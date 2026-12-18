@@ -12,32 +12,48 @@ Each span in ``shown`` is a run of lines with what showed it (``by``):
   reaches the screen: ``nl -ba f | sed -n '30,80p'`` shows lines 30-80, not the file. Sources are ``cat``, ``nl``,
   ``sed -n``, ``head``, ``tail -n +K`` and ``git blame``; ``sed -n``, ``head``, ``tail``, ``cat`` and ``nl`` narrow a
   stream; a ``grep -n``/``rg -n`` places the numbered rows it printed; a ``git diff`` (or ``git show`` of the head)
-  the rows of each hunk it printed, on both sides.
+  the rows of each hunk it printed, on both sides. A leading shell keyword or wrapper (``then``, ``!``, ``time``,
+  ``timeout 5``, ``env X=1``, ``{``) is the command after it.
 
-A runner that shows the model only the first and last lines of a long output (:data:`OUTPUT_LINES`, half each) hides
-the middle of a long read. When the saved output is whole it says how long the output was; when it was saved cut, a
-read longer than the cap is shown only at its two ends, and the draw is ``partial`` (``long_output``).
+A span is claimed only for lines that reached the model. A runner shows the model the two ends of a long output and
+drops the middle, so when a reply was saved cut, how much of a long read the model saw is not in the record:
 
-``partial`` is true when the record cannot rule a line out, with each reason counted in ``reasons``:
+- by default (``--output-bytes 0``) only the lines inside the saved prefix are credited, walking the reads in output
+  order and stopping at any other output: a strict lower bound, since a runner shows at least that much;
+- ``--output-bytes N`` credits the runner's budget instead: ``N/2`` bytes at each end, read as lines of
+  ``max(LINE_BYTES, 2 x the saved prefix's mean line)`` bytes. That is an assumption about line lengths past the
+  prefix, recorded in the manifest's ``cap``. One runner version tried (a coding CLI's 0.178.0, for the model its draws
+  used) budgets 10,000 tokens, counted as bytes / 4, so ``N`` = 40000; a real tokenizer's ~3 bytes per token would
+  leave ~15,000 bytes per end, which the 160-byte line floor still covers for source code.
 
-- ``cut``: a reply or command output was saved cut at :data:`CUT` characters, where its places come from its text;
-- ``long_output``: a read's middle may have been hidden by the runner's output cap;
-- ``unplaced``: a command printed code with nothing to place it: ``grep`` without ``-n``, ``tail`` of the last lines,
-  ``head -n -K`` or ``-c``, ``git show <rev>``, ``git log -p``, a stage that reshapes a file's lines (``awk``,
-  ``cut``, ...), ``sed`` over several files, or a script run on a named file;
+Either way the lines left uncredited make their file partial (``long_output``).
+
+``partial`` is true when the record cannot rule out a line anywhere, with each reason counted in ``reasons``:
+
+- ``cut``: an MCP reply, or a command output whose places come from its text (grep rows, diff rows), was saved cut at
+  :data:`CUT` characters;
+- ``unplaced``: code printed from files the record does not name: a file named by a variable or a glob, ``xargs``, a
+  python/node/ruby script that printed, a diff of another commit saved cut, a grep over several files without ``-n``;
 - ``relative_path``: a read named a path relative to a working directory the record does not say: after a ``cd`` to
   home, ``-``, a variable, or above where the command started (``cd`` to a named folder is followed, back out of a
   subshell too, as is a ``cwd`` the event saved);
-- ``absolute_path``: a span's path is still absolute with no ``--root`` to make it the repo's, so no gold can match it;
+- ``absolute_path``: a path is still absolute with no ``--root`` to make it the repo's, so no gold can match it;
 - ``no_events``: the draw saved no tool events, or each only as its type (no command, no reply);
 - ``events_bare``: some tool events were saved that way, or a command without its output;
+- ``unknown_events``: an event of a type this reader does not know, which may have shown code;
 - ``reads_not_saved``: the draw's own file reads are counted, not saved (a Claude draw's).
+
+``partial_paths`` lists the repo paths whose unshown lines are unknown for reasons that touch only that file, with
+the reasons counted in ``path_reasons``: ``long_output``, and ``unplaced`` for a named file printed with no place
+(``tail -n 30 f``, ``head -n -K f``, ``sed -n '/x/,/y/p' f``, a later file of a ``sed`` or ``cat`` stream, ``cat f |
+awk ...``, ``cat f | grep x``, ``git show rev:f``, ``git blame`` with no range, ``awk``/``perl``/``jq`` on ``f``, a
+diff of another commit saved whole: its files). A bug in any other file can still be called never shown.
 
 Model-free, stdlib only. Only spans are written, never code.
 
 usage: python -m eval.review.shown_events DRAW.json [--injected REVIEW_CONTEXT.txt] [--root PREFIX] --out manifest.json
        python -m eval.review.shown_events --batch draws.jsonl   # one {"draw", "out", "injected"?, "root"?} per line
-       [--output-lines N] [--cut N]   # the runner's output cap (0: none) and the saver's cut, if they differ
+       [--output-bytes N] [--cut N]   # the runner's output budget (0: strict prefix) and the saver's cut
 """
 
 from __future__ import annotations
@@ -57,19 +73,23 @@ from eval.review.draw_valid import Call
 from eval.review.mcp_places import ALIASES, reply_places
 
 J = dict[str, Any]
-FORMAT = "code-intel.shown-events/1"
+FORMAT = "code-intel.shown-events/2"
 #: A saved reply this long was cut there: what followed is not in the record. It must match the runner that saves.
 CUT = 2000
-#: The lines of a command's output a runner shows the model: the first half and the last half (0: all).
-OUTPUT_LINES = 256
+#: The runner's output budget in bytes, both ends together; 0: credit only the saved prefix (a strict lower bound).
+OUTPUT_BYTES = 0
+#: The least mean line length assumed past the saved prefix when crediting a budget.
+LINE_BYTES = 160
 #: The last line of a read that runs to the end of its file.
 TO_END = 10**9
 #: The tools of code-intel's MCP server and of the review's graph tools (a Codex ``tool_call`` of one of these is one).
 CODE_INTEL_TOOLS = frozenset(
     {"search", "query", "callers", "context", "impact", "review_context", "detect_changes", "diff_impact", "coupling", "why", "cypher"}
 )
-#: The event types that put something in front of the model (others: its own messages and reasoning).
+#: The event types that put something in front of the model.
 TOOL_EVENTS = frozenset({"command_execution", "mcp_tool_call", "tool_call"})
+#: The event types known to show no code of the repo: the model's own messages, plans, edits, and web searches.
+OTHER_EVENTS = frozenset({"agent_message", "reasoning", "todo_list", "error", "file_change", "web_search", "user_message", "plan_update"})
 SHELLS = frozenset({"bash", "sh", "zsh"})
 #: Print a file's lines as they are, with the options that take a value.
 _WHOLE = {
@@ -80,13 +100,19 @@ _WHOLE = {
     "more": frozenset(),
 }
 #: Show no code of the lines they read.
-_QUIET = frozenset({"wc", "true", "echo", "printf", "test", "["})
-#: Run a script: code they print cannot be placed.
-_SCRIPTS = frozenset({"python", "python3", "awk", "gawk", "perl", "ruby", "node", "jq"})
+_QUIET = frozenset({"wc", "true", "false", "echo", "printf", "test", "["})
+#: Run a script that may print any file: code they print cannot be placed.
+_SCRIPTS = frozenset({"python", "python3", "ruby", "node"})
+#: Run a script over the files it names: what they print is from those files, unplaced.
+_FILTERS = frozenset({"awk", "gawk", "perl", "jq", "cut", "sort", "uniq", "tr", "column"})
+#: Words that lead a command without being it.
+_KEYWORDS = frozenset({"if", "then", "do", "else", "elif", "while", "until", "!", "time", "nohup", "command", "exec", "builtin", "{"})
+_CLOSERS = frozenset({"fi", "done", "esac", "}"})
 #: Shell operators, longest first: a run of punctuation is split into them (``);`` is ``)`` then ``;``).
 _OPERATORS = ("&>>", "<<<", "&&", "||", ";;", "|&", ">>", "&>", ">&", "<&", "<<", ">|", ";", "&", "|", "(", ")", "<", ">")
 _PUNCT = frozenset(";&|<>()")
 _OPEN, _CLOSE = "\x00(", "\x00)"  # a subshell's start and end, as _pipelines yields them
+_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _SITE = re.compile(r"\(([^()\s]+):(\d+)(?:-(\d+))?\)")
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _NUMBERED = re.compile(r"^(?:(?P<path>[^:\s]+)[:-])?(?P<line>\d+)[:-]")
@@ -125,24 +151,28 @@ def script_of(command: Any) -> str:
     return shlex.join(argv) if isinstance(command, list) else str(command or "")
 
 
-def events_of(draw: J) -> tuple[list[Call], list[tuple[str, str, str]], str | None, bool]:
-    """(code-intel MCP calls, (script, output, cwd) of each command, what of the events the record lacks, file reads
-    saved) of one draw JSON: a Codex draw's ``tool_events`` (``cwd`` when an event saved one), or a Claude draw's
-    ``mcp_items`` with replies (its other tools are counted, not saved).
+def events_of(draw: J) -> tuple[list[Call], list[tuple[str, str | None, str]], Counter[str], bool]:
+    """(code-intel MCP calls, (script, output or None if not saved, cwd) of each command, what the record lacks, file
+    reads saved) of one draw JSON: a Codex draw's ``tool_events`` (``cwd`` when an event saved one), or a Claude
+    draw's ``mcp_items`` with replies (its other tools are counted, not saved).
 
     A tool event saved without its content (a bare type string, a command with no ``command``, a call with no
     ``reply``) showed the model something the record does not hold: ``no_events`` when every tool event is so,
-    ``events_bare`` when some are, or when a command kept its command line but not its output. Either way an unshown
-    line is not proved unshown. Bare non-tool events (messages, reasoning) do not count."""
+    ``events_bare`` when some are, or when a command kept its command line but not its output. An event of a type
+    neither known to show code nor known not to is ``unknown_events``. Known non-tool events do not count."""
+    gaps: Counter[str] = Counter()
     events = draw.get("tool_events")
     if isinstance(events, list):
         found: list[Call] = []
-        commands: list[tuple[str, str, str]] = []
+        commands: list[tuple[str, str | None, str]] = []
         tools = empty = no_output = 0
         for e in events:
             kind = str(e.get("type") or "") if isinstance(e, dict) else str(e)
             tool = str(e.get("tool") or "") if isinstance(e, dict) else ""
-            if kind not in TOOL_EVENTS or (kind == "tool_call" and isinstance(e, dict) and ALIASES.get(tool, tool) not in CODE_INTEL_TOOLS):
+            if kind not in TOOL_EVENTS:
+                gaps["unknown_events"] += kind not in OTHER_EVENTS
+                continue
+            if kind == "tool_call" and isinstance(e, dict) and ALIASES.get(tool, tool) not in CODE_INTEL_TOOLS:
                 continue
             tools += 1
             if not isinstance(e, dict):
@@ -152,13 +182,17 @@ def events_of(draw: J) -> tuple[list[Call], list[tuple[str, str, str]], str | No
                     empty += 1
                     continue
                 no_output += "reply" not in e
-                commands.append((script_of(e.get("command")), str(e.get("reply") or ""), str(e.get("cwd") or "")))
+                reply = None if "reply" not in e else str(e.get("reply") or "")
+                commands.append((script_of(e.get("command")), reply, str(e.get("cwd") or "")))
             elif "reply" not in e:
                 empty += 1
             else:
                 found.append(Call("mcp", tool, _args(e.get("arguments")), True, str(e.get("reply") or ""), "completed"))
-        missing = "no_events" if tools and empty == tools else "events_bare" if empty or no_output else None
-        return found, commands, missing, True
+        if tools and empty == tools:
+            gaps["no_events"] += 1
+        elif empty or no_output:
+            gaps["events_bare"] += 1
+        return found, commands, +gaps, True
     items = draw.get("mcp_items")
     if isinstance(items, list) and any(isinstance(i, dict) and "reply" in i for i in items):
         whole = [i for i in items if isinstance(i, dict) and "reply" in i]
@@ -166,8 +200,10 @@ def events_of(draw: J) -> tuple[list[Call], list[tuple[str, str, str]], str | No
             Call("mcp", str(i.get("tool") or ""), _args(i.get("arguments")), not i.get("error"), str(i.get("reply") or ""), "completed")
             for i in whole
         ]
-        return found, [], "events_bare" if len(whole) < len(items) else None, False
-    return [], [], "no_events", False
+        gaps["events_bare"] += len(whole) < len(items)
+        return found, [], +gaps, False
+    gaps["no_events"] += 1
+    return [], [], gaps, False
 
 
 # -- what a shell command put on the screen ----------------------------------------------------------------------------
@@ -175,17 +211,21 @@ def events_of(draw: J) -> tuple[list[Call], list[tuple[str, str, str]], str | No
 
 @dataclass
 class Shown:
-    """What one command showed: head-side spans (path, first, last) and base-side ones, whether its output placed
-    them (so a cut output hides some), whether it printed code it gives no place for, whether a read was relative to
-    a folder the record does not say, and whether the output cap hid the middle of a long read."""
+    """What one command showed: head-side spans (path, first, last) and base-side ones; whether its output placed
+    them (so a cut output hides some); whether it printed code from files the record does not name; whether a read
+    was relative to a folder the record does not say; and the files whose unshown lines are unknown, with why."""
 
     head: list[Span] = field(default_factory=list)
     base: list[Span] = field(default_factory=list)
     from_output: bool = False
     unplaced: bool = False
     relative: bool = False
-    long_output: bool = False
-    ranged: list[Span] = field(default_factory=list)  # head spans placed by a range on the command line, in output order
+    partial_paths: dict[str, set[str]] = field(default_factory=dict)
+    order: list[Span | None] = field(default_factory=list)  # range-placed reads in output order; None: other output
+
+    @property
+    def long_output(self) -> bool:
+        return any("long_output" in why for why in self.partial_paths.values())
 
 
 @dataclass
@@ -250,6 +290,31 @@ def _pipelines(script: str) -> Iterator[tuple[list[list[str]], bool]]:
         i += 1
     if any(stages):
         yield [s for s in stages if s], to_file
+
+
+def _bare(argv: Sequence[str]) -> list[str]:
+    """*argv* without the keywords, wrappers and assignments that lead it (``then``, ``!``, ``time``, ``timeout 5``,
+    ``env -i X=1``, ``X=1``, ``{``); empty for a closing word (``fi``, ``done``, ``}``)."""
+    i = 0
+    while i < len(argv):
+        w = argv[i]
+        if w in _KEYWORDS or _ASSIGN.match(w):
+            i += 1
+        elif w in ("env", "timeout"):
+            i += 1
+            while i < len(argv) and argv[i].startswith("-"):
+                i += 2 if argv[i] in ("-u", "--unset", "-C", "--chdir", "-s", "--signal", "-k", "--kill-after") else 1
+            if w == "timeout":
+                i += 1  # its duration
+        else:
+            break
+    rest = list(argv[i:])
+    return [] if rest and rest[0] in _CLOSERS else rest
+
+
+def _named(path: str) -> bool:
+    """Whether *path* names one file as written: no variable, command, glob or home to expand."""
+    return not any(c in path for c in "$`*?[{~")
 
 
 def _count(args: Sequence[str], default: int = 10) -> tuple[int, str] | None:
@@ -345,58 +410,85 @@ def _cd(cwd: str, args: Sequence[str]) -> str:
     return _UNKNOWN_DIR if new == ".." or new.startswith("../") else ("" if new == "." else new)
 
 
-def _cap(spans: list[Span], output: str, lines: int, cut: int) -> tuple[list[Span], bool]:
-    """The lines of *spans* (a command's range-placed reads, in output order) that a runner showing only the first and
-    last ``lines / 2`` lines of an output let through, and whether it hid any. A whole saved output says how long the
-    output was; a cut one does not, so then the reads' own lengths do (a read to the end of its file: unknown)."""
-    if not lines or not spans or (len(output) < cut and len(output.splitlines()) <= lines):
-        return spans, False
-    sizes = [None if b >= TO_END else b - a + 1 for _, a, b in spans]
-    known = [n for n in sizes if n is not None]
-    if len(known) == len(sizes) and sum(known) <= lines:
-        return spans, False
-    out: list[Span] = []
-    left = lines // 2
-    for (path, a, _), n in zip(spans, sizes, strict=True):
-        if left <= 0:
+def _cap(order: list[Span | None], output: str, *, whole: bool, cut: int, output_bytes: int) -> tuple[list[Span], set[str]]:
+    """The lines of a command's range-placed reads (*order*, in output order; None for other output) that the model is
+    credited with, and the files some of whose read lines are not. A whole saved output reached the model whole. A cut
+    one is credited from its start (and, with a budget, its end), read by read, stopping at any other output or at a
+    read whose length is unknown: the saved prefix's lines with no budget; ``output_bytes / 2`` bytes at each end with
+    one, as lines of ``max(LINE_BYTES, 2 x the prefix's mean line)`` bytes."""
+    spans = [s for s in order if s is not None]
+    if whole or not spans:
+        return spans, set()
+    prefix = output[:cut]
+    saved = prefix.count("\n")  # complete lines in the saved prefix
+    head_n, tail_n = saved, 0
+    if output_bytes:
+        line = max(LINE_BYTES, 2 * len(prefix) / saved if saved else len(prefix) or LINE_BYTES)
+        head_n = max(saved, int(output_bytes // 2 / line))
+        tail_n = int((output_bytes - output_bytes // 2) / line)
+    size = [None if s is None or s[2] >= TO_END else s[2] - s[1] + 1 for s in order]
+    taken = [0] * len(order)
+    kept: list[Span] = []
+    left = head_n
+    for i, s in enumerate(order):
+        if s is None or left <= 0:
             break
+        n = size[i]
         take = left if n is None else min(left, n)
-        out.append((path, a, a + take - 1))
+        kept.append((s[0], s[1], s[1] + take - 1))
+        taken[i] += take
         left -= take
-    if len(known) == len(sizes):  # the tail is placed only when every read's end is known
-        left = lines - lines // 2
-        for (path, _, b), n in reversed(list(zip(spans, known, strict=True))):
-            if left <= 0:
-                break
-            take = min(left, n)
-            out.append((path, b - take + 1, b))
-            left -= take
-    return out, True
+        if n is None:
+            break  # what follows a read to the end of its file starts at an unknown line of the output
+    left = tail_n
+    for i in reversed(range(len(order))):
+        s, n = order[i], size[i]
+        if s is None or n is None or left <= 0:
+            break
+        take = min(left, n - taken[i])
+        if take > 0:
+            kept.append((s[0], s[2] - take + 1, s[2]))
+            taken[i] += take
+        left -= take
+    short = {s[0] for i, s in enumerate(order) if s is not None and (size[i] is None or taken[i] < size[i])}
+    return (kept, short) if short else (spans, set())
 
 
-def shown_by_command(script: str, output: str, cwd: str = "", *, output_lines: int = OUTPUT_LINES, cut: int = CUT) -> Shown:
+def shown_by_command(
+    script: str, output: str, cwd: str = "", *, saved: bool = True, cut: int = CUT, output_bytes: int = OUTPUT_BYTES
+) -> Shown:
     """The lines one shell command put on the screen, from its script and its saved output (the last stage's). *cwd*:
-    where it ran, if the event saved it (else the repo's folder). *output_lines*: the runner's output cap."""
+    where it ran, if the event saved it (else the repo's folder). *saved*: whether its output was saved at all.
+    *output_bytes*: the runner's output budget (0: credit only the saved prefix of a cut output)."""
     out = Shown()
-    saved: list[str] = []
+    pipe = _Pipe(script, output, saved, cwd, out, cut)
+    stack: list[str] = []
     for stages, to_file in _pipelines(script):
-        word = stages[0][0]
-        if word == _OPEN:
-            saved.append(cwd)
-        elif word == _CLOSE:
-            cwd = saved.pop() if saved else cwd  # a subshell's cd ends with it
-        elif word in ("cd", "pushd"):
-            cwd = _cd(cwd, stages[0][1:])
-        elif not to_file:
-            _Pipe(script, output, cwd, out).run(stages)
-    kept, out.long_output = _cap(out.ranged, output, output_lines, cut)
-    if out.long_output:
-        ranged = set(out.ranged)
+        first = _bare(stages[0])
+        if stages[0][0] == _OPEN:
+            stack.append(pipe.cwd)
+        elif stages[0][0] == _CLOSE:
+            pipe.cwd = stack.pop() if stack else pipe.cwd  # a subshell's cd ends with it
+        elif first and first[0] in ("cd", "pushd"):
+            pipe.cwd = _cd(pipe.cwd, first[1:])
+        elif not to_file and first:
+            before = len(out.order)
+            pipe.run([first, *stages[1:]])
+            if len(out.order) == before:
+                out.order.append(None)  # output that is not a placed read: how long it was is unknown
+    kept, short = _cap(out.order, output, whole=saved and len(output) < cut, cut=cut, output_bytes=output_bytes)
+    if short:
+        ranged = {s for s in out.order if s is not None}
         out.head = [s for s in out.head if s not in ranged] + kept
+        for path in short:
+            out.partial_paths.setdefault(path, set()).add("long_output")
     for rows in (out.head, out.base):
         placed = [s for s in rows if not s[0].startswith(_UNKNOWN_DIR)]
         out.relative |= len(placed) < len(rows)
         rows[:] = placed
+    for path in [p for p in out.partial_paths if p.startswith(_UNKNOWN_DIR)]:
+        del out.partial_paths[path]
+        out.relative = True
     return out
 
 
@@ -404,14 +496,27 @@ def shown_by_command(script: str, output: str, cwd: str = "", *, output_lines: i
 class _Pipe:
     script: str
     output: str
+    saved: bool
     cwd: str
     out: Shown
+    cut: int = CUT
+
+    @property
+    def printed(self) -> bool:
+        """Whether the command printed anything (an output not saved may have)."""
+        return not self.saved or bool(self.output.strip())
+
+    def unsure(self, path: str) -> None:
+        """A named file printed with nothing to place its lines: its unshown lines are unknown."""
+        if self.printed:
+            self.out.partial_paths.setdefault(_join(self.cwd, path), set()).add("unplaced")
 
     def run(self, stages: list[list[str]]) -> None:
+        stages = [s for s in (stages[0], *(_bare(s) for s in stages[1:])) if s]
         last = len(stages) - 1
         stream: _Stream | None = None
         if any(argv[0].rsplit("/", 1)[-1] == "xargs" for argv in stages):
-            self.out.unplaced |= bool(self.output.strip())  # files named by the stream: not in the record
+            self.out.unplaced |= self.printed  # files named by the stream: not in the record
             return None
         for n, argv in enumerate(stages):
             prog, args = argv[0].rsplit("/", 1)[-1], argv[1:]
@@ -434,7 +539,7 @@ class _Pipe:
     def read(self, path: str, first: int, last: int) -> None:
         span = (_join(self.cwd, path), first, last)
         self.out.head.append(span)
-        self.out.ranged.append(span)
+        self.out.order.append(span)
 
     def source(self, prog: str, args: list[str], *, piped: bool) -> _Stream | None:
         """The first stage of a pipe: the lines of one file it reads (several files, unpiped, are spans of their own)."""
@@ -453,17 +558,24 @@ class _Pipe:
                 ranges = None  # bytes, all but the last lines, or the last lines of a file of unknown length
             else:
                 ranges = [(1, count[0])] if prog == "head" else [(count[0], TO_END)]
-        elif prog in _SCRIPTS:  # a script that names a file and printed something: code, perhaps, with no place
+        elif prog in _SCRIPTS:  # a script that names a file and printed something: code, perhaps, from any file
             text = " ".join(args) + (self.script if "<<" in self.script else "")
-            self.out.unplaced |= bool(self.output.strip()) and bool(_SOURCE.search(text))
+            self.out.unplaced |= self.printed and bool(_SOURCE.search(text))
             return None
+        elif prog in _FILTERS:  # it prints from the files it names, reshaped
+            files, ranges = [a for a in args if _SOURCE.fullmatch(a.strip("'\""))], None
         if not files:
             return None
+        if not all(_named(f) for f in files):
+            self.out.unplaced |= self.printed  # which files, the record does not say
+            return None
         if ranges is None:
-            self.out.unplaced |= bool(self.output.strip())
+            for f in files:
+                self.unsure(f)
             return None
         if one_stream and len(files) > 1:
-            self.out.unplaced = True  # past the first file, its lines are not the files' own
+            for f in files[1:]:
+                self.unsure(f)  # past the first file, a stream line is not that file's line
             files = files[:1]
             if piped:
                 return None
@@ -471,7 +583,8 @@ class _Pipe:
             numbered = prog == "nl" or (prog == "cat" and "-n" in args)
             return _Stream(files[0], *ranges[0], offset=0 if numbered else None)
         if piped:
-            self.out.unplaced |= bool(self.output.strip())
+            for f in files:
+                self.unsure(f)
             return None
         for f in files:
             for a, b in ranges:
@@ -502,25 +615,36 @@ class _Pipe:
         elif prog in _QUIET:
             return None
         if new is None:
-            self.out.unplaced |= bool(self.output.strip())  # a stage that reshapes the lines, or keeps lines it does not say
+            self.unsure(s.path)  # a stage that reshapes the lines, or keeps lines it does not say
             return None
         return new if new.first <= new.last else None  # a range past the stream's end prints nothing
 
     def grep(self, args: list[str], stream: _Stream | None, *, source: bool) -> None:
         """The lines a grep printed, placed by the numbers it (or an ``nl`` before it) put in front of each line. With
         ``-n``, a row with no number is another command's output (the saved output is the whole script's)."""
-        rows = [r for r in self.output.splitlines() if r.strip() and r != "--"]
-        if not rows or any(a in _NO_CODE for a in args):
+        if any(a in _NO_CODE for a in args):
             return
+        rows = [r for r in self.output.splitlines() if r.strip() and r != "--"]
         flagged = any(a in ("-n", "--line-number") or (a[:1] == "-" and a[1:2] != "-" and "n" in a[1:]) for a in args)
         if source:
             operands = _operands(args, _GREP_OPTS)
             files = operands if "-e" in args or "-f" in args else operands[1:]
-            single = files[0] if len(files) == 1 else ""
+            recursive = any(a in ("-r", "-R", "--recursive") or (a[:1] == "-" and a[1:2] != "-" and ("r" in a or "R" in a)) for a in args)
+            one = len(files) == 1 and _named(files[0]) and bool(_SOURCE.fullmatch(files[0])) and not recursive
+            single = files[0] if one else ""  # one file, not a folder: rows without a path are its
+            if not self.saved or not rows:
+                if not self.saved:
+                    self.out.unplaced = not single  # what it printed is not in the record
+                    if single:
+                        self.unsure(single)
+                return
             found = [m for r in rows if (m := _NUMBERED.match(r))]
             # numbered by -n, or every row is "path:line:" as a grep with line numbers on by default prints
             if not flagged and not (len(found) == len(rows) and all(m["path"] for m in found)):
-                self.out.unplaced = True
+                if single:
+                    self.unsure(single)
+                else:
+                    self.out.unplaced = True
                 return
             self.out.from_output = True
             for m in found:
@@ -529,10 +653,10 @@ class _Pipe:
                     self.out.head.append((_join(self.cwd, path), int(m["line"]), int(m["line"])))
             self.out.unplaced |= any(not (m["path"] or single) for m in found)
             return
-        if stream is None:
+        if stream is None or not self.printed:
             return
-        if stream.offset is None and not flagged:
-            self.out.unplaced = True  # the matching lines, with no number to place them
+        if (stream.offset is None and not flagged) or not self.saved:
+            self.unsure(stream.path)  # the matching lines, with no number (or no record) to place them
             return
         self.out.from_output = True
         path = _join(self.cwd, stream.path)
@@ -545,10 +669,10 @@ class _Pipe:
                 self.out.head.append((path, k, k))
 
     def git(self, args: list[str]) -> None:
-        """``git diff`` (and ``git show`` of the head) print the change's hunks, placed by the rows they printed, on
-        both sides; ``git blame`` a file; ``git grep -n`` placed lines. A diff of another commit (``git show <rev>``,
-        ``git log -p``) and a file at a revision (``git show <rev>:<path>``) have that commit's line numbers: not
-        placed."""
+        """``git diff`` (and ``git show`` of the head) print the change's hunks, placed by the rows saved, on both
+        sides; ``git blame`` a file; ``git grep -n`` placed lines. A diff of another commit (``git show <rev>``,
+        ``git log -p``) and a file at a revision (``git show <rev>:<path>``) have that commit's line numbers: their
+        files are unsure."""
         operands = _operands(args, frozenset({"-C", "-c", "--git-dir", "--work-tree"}))
         if not operands:
             return
@@ -561,17 +685,32 @@ class _Pipe:
             span = next((rest[i + 1] for i, a in enumerate(rest[:-1]) if a == "-L"), None)
             span = span or next((a[2:] for a in rest if a.startswith("-L") and len(a) > 2), "1,")
             m = re.fullmatch(r"(\d+),(\d*)", span)
-            if not files or not m:
-                self.out.unplaced |= bool(self.output.strip())
-                return None
-            self.read(files[-1], int(m[1]), int(m[2]) if m[2] else TO_END)
+            if not files or not _named(files[-1]):
+                self.out.unplaced |= self.printed
+            elif not m:
+                self.unsure(files[-1])
+            else:
+                self.read(files[-1], int(m[1]), int(m[2]) if m[2] else TO_END)
             return None
         revs = _operands(rest[: rest.index("--")] if "--" in rest else rest, frozenset())
+        whole = self.saved and len(self.output) < self.cut
+        if sub == "show" and any(":" in r for r in revs):  # a file at a revision
+            for r in revs:
+                if ":" in r and _named(r.split(":", 1)[1]):
+                    self.unsure(r.split(":", 1)[1])
+            return None
         if sub == "diff" or (sub == "show" and all(r == "HEAD" for r in revs)):
             self.out.from_output = True
-            _hunks(self.output, self.out, whole=len(self.output) < CUT)
-        elif sub in ("show", "log") and ("-p" in rest or "--patch" in rest or sub == "show"):
-            self.out.unplaced |= bool(self.output.strip())
+            for path in _hunks(self.output, self.out):
+                if not whole:
+                    self.out.partial_paths.setdefault(path, set()).add("long_output")  # its hunk went on past the save
+            return None
+        if sub in ("show", "log") and ("-p" in rest or "--patch" in rest or sub == "show") and self.printed:
+            if whole:
+                for path in _diff_paths(self.output):
+                    self.unsure(path)
+            else:
+                self.out.unplaced = True  # its files past the save are not in the record
         return None
 
 
@@ -585,9 +724,14 @@ def _runs(path: str, lines: list[int]) -> list[Span]:
     return out
 
 
-def _hunks(diff: str, out: Shown, *, whole: bool) -> None:
-    """Each hunk's lines on both sides: the rows the output printed (a diff cut by ``| head`` shows only those), or,
-    when the saved output was cut, the hunk header's whole range."""
+def _diff_paths(diff: str) -> set[str]:
+    return {row[6:] for row in diff.splitlines() if row.startswith(("--- a/", "+++ b/"))}
+
+
+def _hunks(diff: str, out: Shown) -> set[str]:
+    """Each hunk's lines on both sides, placed by the rows the output holds (a diff cut by ``| head`` shows only
+    those), counted by its header so a removed ``-- x`` row cannot end it. Returns the files whose last hunk the output
+    ended inside."""
     old = new = None
     seen: dict[tuple[str, str], list[int]] = {}
     left_old = left_new = 0
@@ -615,13 +759,9 @@ def _hunks(diff: str, out: Shown, *, whole: bool) -> None:
             o, n = int(m[1]), int(m[3])
             left_old = 1 if m[2] is None else int(m[2])
             left_new = 1 if m[4] is None else int(m[4])
-            if not whole:
-                for path, side, start, count in ((old, out.base, o, left_old), (new, out.head, n, left_new)):
-                    if path and count:
-                        side.append((path, start, start + count - 1))
-                left_old = left_new = 0
     for (path, side), lines in seen.items():
         (out.base if side == "base" else out.head).extend(_runs(path, lines))
+    return {p for p in (old, new) if p} if left_old > 0 or left_new > 0 else set()
 
 
 # -- the manifest ------------------------------------------------------------------------------------------------------
@@ -643,27 +783,31 @@ def _sites(text: str) -> Iterator[tuple[str, int, int]]:
         yield m[1], int(m[2]), int(m[3] or m[2])
 
 
-def manifest(draw: J, injected: str = "", root: str = "", *, output_lines: int = OUTPUT_LINES, cut: int = CUT) -> J:
-    """The ``shown`` spans and ``partial`` flag of one draw, with the reasons counted and its commands tallied."""
+def manifest(draw: J, injected: str = "", root: str = "", *, cut: int = CUT, output_bytes: int = OUTPUT_BYTES) -> J:
+    """The ``shown`` spans, ``partial`` flag and ``partial_paths`` of one draw, with the reasons counted, the output
+    cap's assumption recorded and its commands tallied."""
     spans: set[tuple[str, str, int, int, str]] = set()
     reasons: Counter[str] = Counter()
+    unsure: dict[str, set[str]] = {}
     tally: Counter[str] = Counter()
 
-    def add(path: str, side: str, first: int, last: int, by: str) -> None:
+    def repo_path(path: str) -> str:
+        """*path* as the repo's, "" for none; an absolute path with no root to strip is counted: no gold can match it."""
         path = _clean(path, root)
-        if not path:
-            return
         if path.startswith("/") and not root:
-            reasons["absolute_path"] += 1  # no gold can match it, and it may well be the repo's
-        spans.add((path, side, first, max(first, last), by))
+            reasons["absolute_path"] += 1
+        return path
+
+    def add(path: str, side: str, first: int, last: int, by: str) -> None:
+        if path := repo_path(path):
+            spans.add((path, side, first, max(first, last), by))
 
     if injected and draw.get("review_context_in_prompt", True):
         for path, a, b in _sites(injected):
             add(path, "head", a, b, "review_context")
-    found, commands, missing, reads = events_of(draw)
-    if missing:
-        reasons[missing] += 1
-    if missing != "no_events" and not reads:
+    found, commands, gaps, reads = events_of(draw)
+    reasons.update(gaps)
+    if "no_events" not in gaps and not reads:
         reasons["reads_not_saved"] += 1
     for call in found:
         if not call.ok:
@@ -680,21 +824,26 @@ def manifest(draw: J, injected: str = "", root: str = "", *, output_lines: int =
         for path, a, b in _sites(call.text):
             add(path, "head", a, b, "mcp_reply")
     for script, output, cwd in commands:
-        s = shown_by_command(script, output, cwd, output_lines=output_lines, cut=cut)
-        tally["placed" if s.head or s.base else "unplaced" if s.unplaced or s.relative else "other"] += 1
-        for reason, hit in (("unplaced", s.unplaced), ("relative_path", s.relative), ("long_output", s.long_output)):
-            reasons[reason] += hit
-        if s.from_output and len(output) >= cut:
-            reasons["cut"] += 1
+        s = shown_by_command(script, output or "", cwd, saved=output is not None, cut=cut, output_bytes=output_bytes)
+        tally["placed" if s.head or s.base else "unplaced" if s.unplaced or s.relative or s.partial_paths else "other"] += 1
+        reasons["unplaced"] += s.unplaced
+        reasons["relative_path"] += s.relative
+        reasons["cut"] += s.from_output and output is not None and len(output) >= cut
         for side, rows in (("head", s.head), ("base", s.base)):
             for path, a, b in rows:
                 add(path, side, a, b, "file_read")
-    reasons = +reasons  # drop the zero counts
+        for path, why in s.partial_paths.items():
+            if (repo := repo_path(path)) and not (root and repo.startswith("/")):  # with a root, an absolute one is another tree
+                unsure.setdefault(repo, set()).update(why)
+    reasons = +reasons
     return {
         "format": FORMAT,
         "shown": [{"path": p, "side": side, "start": a, "end": b, "by": by} for p, side, a, b, by in sorted(spans)],
         "partial": bool(reasons),
         "reasons": dict(sorted(reasons.items())),
+        "partial_paths": sorted(unsure),
+        "path_reasons": dict(sorted(Counter(r for why in unsure.values() for r in why).items())),
+        "cap": {"mode": "bytes" if output_bytes else "strict", "output_bytes": output_bytes, "line_bytes": LINE_BYTES, "cut": cut},
         "calls": len(found),
         "commands": dict(sorted(tally.items())),
     }
@@ -703,27 +852,33 @@ def manifest(draw: J, injected: str = "", root: str = "", *, output_lines: int =
 # -- command line ------------------------------------------------------------------------------------------------------
 
 
-def _one(draw: str, out: str, injected: str | None, root: str, output_lines: int, cut: int) -> J:
+def _one(draw: str, out: str, injected: str | None, root: str, cut: int, output_bytes: int) -> J:
     text = Path(injected).read_text() if injected else ""
-    m = manifest(json.loads(Path(draw).read_text()), text, root, output_lines=output_lines, cut=cut)
+    m = manifest(json.loads(Path(draw).read_text()), text, root, cut=cut, output_bytes=output_bytes)
     _write(Path(out), json.dumps(m, indent=1) + "\n")
     return m
 
 
 def summary(manifests: Iterable[J]) -> J:
-    """Counts only: draws, partial draws by reason, spans by what showed them, commands by kind."""
+    """Counts only: draws, partial draws by reason, draws with partial paths by reason, spans by what showed them,
+    commands by kind, and the output cap each draw was read under."""
     ms = list(manifests)
     by: Counter[str] = Counter(s["by"] for m in ms for s in m["shown"])
     reasons: Counter[str] = Counter(r for m in ms for r in m["reasons"])
+    path_reasons: Counter[str] = Counter(r for m in ms for r in m.get("path_reasons", {}))
     commands: Counter[str] = Counter()
     for m in ms:
         commands.update(m["commands"])
+    caps = Counter(f"{m['cap']['mode']}:{m['cap']['output_bytes']}" for m in ms if "cap" in m)
     return {
         "draws": len(ms),
         "partial": sum(m["partial"] for m in ms),
         "partial_by_reason": dict(sorted(reasons.items())),
+        "with_partial_paths": sum(bool(m.get("partial_paths")) for m in ms),
+        "partial_paths_by_reason": dict(sorted(path_reasons.items())),
         "spans_by": dict(sorted(by.items())),
         "commands": dict(sorted(commands.items())),
+        "cap": dict(sorted(caps.items())),
     }
 
 
@@ -734,14 +889,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", default="", help="a path prefix to strip (the repo's folder in absolute paths)")
     ap.add_argument("--out", help="where the manifest goes")
     ap.add_argument("--batch", help='JSON lines, one draw each: {"draw", "out", "injected"?, "root"?}')
-    ap.add_argument("--output-lines", type=int, default=OUTPUT_LINES, help="the runner's output cap in lines (0: none)")
+    ap.add_argument("--output-bytes", type=int, default=OUTPUT_BYTES, help="the runner's output budget in bytes (0: strict)")
     ap.add_argument("--cut", type=int, default=CUT, help="the length the saver cut replies at")
     a = ap.parse_args(argv)
     if a.batch:
         jobs = [json.loads(line) for line in Path(a.batch).read_text().splitlines() if line.strip()]
-        ms = [_one(j["draw"], j["out"], j.get("injected"), j.get("root", a.root), a.output_lines, a.cut) for j in jobs]
+        ms = [_one(j["draw"], j["out"], j.get("injected"), j.get("root", a.root), a.cut, a.output_bytes) for j in jobs]
     elif a.draw and a.out:
-        ms = [_one(a.draw, a.out, a.injected, a.root, a.output_lines, a.cut)]
+        ms = [_one(a.draw, a.out, a.injected, a.root, a.cut, a.output_bytes)]
     else:
         ap.error("give a DRAW and --out, or --batch")
     print(json.dumps(summary(ms)))

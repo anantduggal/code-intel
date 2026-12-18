@@ -86,8 +86,10 @@ writes the manifest `miss_stage --manifest` takes: `shown` spans, each with what
 with no line numbers, a read from a folder the record does not say, a long read whose middle the runner's output cap
 may have hidden, events or file reads not saved). A read's range follows the whole pipe: `nl -ba f | sed -n '30,80p'`
 shows lines 30-80, not the file; a `cd` to a named folder is followed, and a diff is placed by the rows it printed.
-Only spans are written, never code. `--output-lines` is the runner's cap (256 by default, 0 for none), `--cut` the
-length its saver cut replies at.
+Only spans are written, never code. A read saved cut is credited only with the lines that surely reached the model:
+by default the saved prefix's; with `--output-bytes N` (the runner's budget, both ends) an estimate that the manifest's
+`cap` records. `partial_paths` lists files whose unshown lines are unknown while the rest of the draw is whole.
+`--cut` is the length the saver cut replies at.
 
 ```bash
 python -m eval.review.shown_events draw.json --injected review_context.txt --root /work/repo --out manifest.json
