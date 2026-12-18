@@ -132,7 +132,7 @@ class NestPlugin(BaseFrameworkPlugin):
     def _files(self, ctx: FrameworkCtx) -> list[str]:
         cached = ctx.__dict__.get("_nest_files")
         if cached is None:
-            cached = [fp for fp in ctx.files(LANG, scan_only=False) if (src := ctx.source(fp)) is not None and b"@nestjs/" in src]
+            cached = [fp for fp in ctx.files(LANG) if (src := ctx.source(fp)) is not None and b"@nestjs/" in src]
             ctx.__dict__["_nest_files"] = cached
         return cached
 
@@ -246,8 +246,6 @@ class NestPlugin(BaseFrameworkPlugin):
             return
         prefixes = self._global_prefixes(ctx)
         for c in self._controllers(ctx):
-            if ctx.scan_files is not None and c.file not in ctx.scan_files:
-                continue
             gprefix, excluded = prefixes.get(ctx.ts_package_dir(c.file), ("", set())) if prefixes else ("", set())
             for mname, verb, mpaths, line in c.methods:
                 handler = ctx.symbol(c.file, f"{c.name}.{mname}")

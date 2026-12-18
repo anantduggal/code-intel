@@ -61,21 +61,18 @@ class FrameworkCtx:
     """One build's view for framework plug-ins.
 
     ``roots`` maps graph mounts to repository roots (``[("", repo)]`` for one repo; the legacy two-repo build
-    adds ``("frontend/", fe_root)``). ``scan_files`` limits endpoint extraction to those graph paths (an
-    incremental build); ``None`` scans everything.
+    adds ``("frontend/", fe_root)``).
     """
 
     def __init__(
         self,
         graph: KnowledgeGraph,
         roots: Sequence[tuple[str, Path]],
-        scan_files: set[str] | None = None,
         config: Mapping[str, Any] | None = None,
         file_cache: tuple[dict[str, bytes | None], dict[tuple[str, str], Any]] | None = None,
     ) -> None:
         self.graph = graph
         self.roots = sorted(((m, Path(r)) for m, r in roots), key=lambda mr: len(mr[0]), reverse=True)
-        self.scan_files = scan_files
         self.config = config or {}
         # File bytes and trees depend only on the files, not the graph, so one build's endpoint and alive stages
         # share them (stage.py); everything derived from the graph below is per context.
@@ -116,13 +113,11 @@ class FrameworkCtx:
     def file_paths(self) -> list[str]:
         return sorted(n.file_path for n in self.graph.iter_nodes() if n.kind == NodeKind.FILE)
 
-    def files(self, language: str, *, scan_only: bool = True) -> list[str]:
-        """Graph paths of this language's files (only those in ``scan_files`` when ``scan_only``)."""
+    def files(self, language: str) -> list[str]:
+        """Graph paths of this language's files."""
         out = self._files_by_lang.get(language)
         if out is None:
             out = self._files_by_lang[language] = [p for p in self.file_paths if language_for_path(p) == language]
-        if scan_only and self.scan_files is not None:
-            out = [p for p in out if p in self.scan_files]
         return out
 
     @staticmethod

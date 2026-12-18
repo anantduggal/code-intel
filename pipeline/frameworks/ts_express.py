@@ -80,7 +80,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
             return cached
         idx = ts_index(ctx)
         out: dict[str, _FileScan] = {}
-        for fp in ctx.files(LANG, scan_only=False):
+        for fp in ctx.files(LANG):
             src = ctx.source(fp)
             if src is None or not any(g in src for g in _GATE):
                 continue
@@ -348,8 +348,6 @@ class ExpressPlugin(BaseFrameworkPlugin):
         idx = ts_index(ctx)
         prefixes = self._prefixes(ctx)
         for fp, scan in scans.items():
-            if ctx.scan_files is not None and fp not in ctx.scan_files:
-                continue
             for obj, rlist in scan.routes.items():
                 for prefix, unknown in prefixes.get((fp, obj), [("", True)]):
                     for r in rlist:

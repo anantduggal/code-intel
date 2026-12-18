@@ -106,20 +106,22 @@ def endpoint_node(hit: EndpointHit) -> Node:
 def detect_framework_endpoints(
     graph: KnowledgeGraph,
     roots: Sequence[tuple[str, Path]],
-    changed_files: set[str] | None = None,
     *,
     sections: Mapping[str, Mapping[str, Any]] | None = None,
     plugins: list[FrameworkPlugin] | None = None,
 ) -> int:
-    """Add Endpoint nodes and ROUTES_TO edges from every framework plug-in; returns the number of routes added.
+    """Make the graph's framework Endpoint nodes and their ROUTES_TO edges the routes every plug-in finds in every
+    file; returns the number of routes found.
 
-    With *changed_files* only those files' routes are (re)extracted; the rest of the graph keeps its endpoints.
+    Every file is read, in an incremental build too: a route's path can come from another file (a router mounted
+    with a prefix), so a change to that file alone moves routes declared elsewhere. Routes found again keep their
+    nodes, and with them the edges other stages drew to them.
     """
     if sections is None:
         sections = repo_sections(roots[0][1] if roots else None)
     plugins = plugins if plugins is not None else load_frameworks(sections)
     t_start = time.perf_counter()
-    ctx = FrameworkCtx(graph, roots, scan_files=changed_files, config=sections)
+    ctx = FrameworkCtx(graph, roots, config=sections)
     _hand_over(graph, roots, (ctx._sources, ctx._trees))
     hits: list[EndpointHit] = []
     for plugin in plugins:
@@ -130,27 +132,58 @@ def detect_framework_endpoints(
             logger.warning("framework plug-in %s failed on endpoints: %s", plugin.id, exc, exc_info=True)
         _LAST_TIMINGS[f"endpoints:{plugin.id}"] = time.perf_counter() - t0
     hits.sort(key=lambda h: (h.file_path, h.line, h.method, h.path, h.handler_id or ""))
-    edges_seen: set[tuple[str, str]] = set()
-    added = 0
-    for hit in hits:
-        node = endpoint_node(hit)
-        if graph.get_node(node.id) is None:
-            graph.add_node(node)
-        if hit.handler_id is not None and graph.get_node(hit.handler_id) is not None:
-            key = (node.id, hit.handler_id)
-            if key not in edges_seen:
-                edges_seen.add(key)
-                graph.add_edge(Edge(source_id=node.id, target_id=hit.handler_id, type=EdgeType.ROUTES_TO,
-                                    metadata={"framework": hit.framework}))
-        added += 1
+    _place_routes(graph, hits)
     t0 = time.perf_counter()
     linked = link_test_clients(graph, ctx)  # tests that request a route reach its handler
     linked += link_wrapped_calls(graph, ctx)  # and those that call it past its decorators
     _LAST_TIMINGS["test_links"] = time.perf_counter() - t0
     _LAST_TIMINGS["endpoints"] = time.perf_counter() - t_start
-    logger.info("Framework endpoints: %d routes from %d plug-ins, %d test-client and unwrap links, in %.3fs", added, len(plugins),
-                linked, _LAST_TIMINGS["endpoints"])
-    return added
+    logger.info("Framework endpoints: %d routes from %d plug-ins, %d test-client and unwrap links, in %.3fs", len(hits),
+                len(plugins), linked, _LAST_TIMINGS["endpoints"])
+    return len(hits)
+
+
+def _place_routes(graph: KnowledgeGraph, hits: Sequence[EndpointHit]) -> None:
+    """Make the framework endpoints and their ROUTES_TO edges exactly *hits* (sorted): a full build starts with none,
+    an incremental one with those it stored. A route still there keeps its node and edges; a node another stage made
+    under a route's id is left as it is."""
+    ours = {n.id for n in graph.iter_nodes() if n.kind == NodeKind.ENDPOINT and (n.metadata or {}).get("framework")}
+    nodes, routes = _routes_of(graph, hits)
+    gone = ours - nodes.keys()
+    graph.remove_nodes(gone)
+    graph.remove_edges_for_sources(gone)
+    graph.remove_edges_for_targets(gone)
+    holding = _keep_holding_routes(graph, ours, nodes, routes)
+    for nid, node in nodes.items():
+        if nid in ours or graph.get_node(nid) is None:
+            graph.add_node(node)
+    for (nid, handler), framework in routes.items():
+        if (nid, handler) not in holding:
+            graph.add_edge(Edge(source_id=nid, target_id=handler, type=EdgeType.ROUTES_TO, metadata={"framework": framework}))
+
+
+def _routes_of(graph: KnowledgeGraph, hits: Sequence[EndpointHit]) -> tuple[dict[str, Node], dict[tuple[str, str], str]]:
+    """The endpoint node of each route (its first declaration's), and (endpoint, handler) -> framework for each
+    handler the graph has, in declaration order."""
+    nodes: dict[str, Node] = {}
+    routes: dict[tuple[str, str], str] = {}
+    for hit in hits:
+        node = endpoint_node(hit)
+        node = nodes.setdefault(node.id, node)
+        if hit.handler_id is not None and graph.get_node(hit.handler_id) is not None:
+            routes.setdefault((node.id, hit.handler_id), hit.framework)
+    return nodes, routes
+
+
+def _keep_holding_routes(
+    graph: KnowledgeGraph, ours: set[str], nodes: Mapping[str, Node], routes: Mapping[tuple[str, str], str]
+) -> set[tuple[str, str]]:
+    """Remove the stored ROUTES_TO edges of framework endpoints that no route draws any more; returns the
+    (endpoint, handler) pairs whose stored edge still holds."""
+    stored = [e for e in graph.get_edges(EdgeType.ROUTES_TO) if e.source_id in nodes]
+    holding = {(e.source_id, e.target_id) for e in stored if routes.get((e.source_id, e.target_id)) == e.metadata.get("framework")}
+    graph.remove_edges([e for e in stored if e.source_id in ours and (e.source_id, e.target_id) not in holding])
+    return holding
 
 
 def framework_decorator_rules(repo_path: Path | None = None, sections=None, plugins=None):

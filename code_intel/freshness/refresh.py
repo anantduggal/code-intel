@@ -757,6 +757,8 @@ def _reanalyze_changed(
     reanalyze = changes.paths | cascade
     log("Re-detecting entry points...")
     stage("entry_points")
+    # The scope covers workflows and activities. Framework endpoints are found again in every file: a router mounted
+    # with a prefix in one file moves the paths of routes declared in another.
     routes = None if work.replay_routes else changes.paths | work.route_files
     work.graph = detect_entry_points(work.graph, repo_path, changed_files=routes, frontend_root=frontend_root)
     if not reanalyze:

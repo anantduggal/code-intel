@@ -124,7 +124,7 @@ class CliPlugin(BaseFrameworkPlugin):
     def alive(self, ctx: FrameworkCtx) -> dict[str, str]:
         roots = super().alive(ctx)
         idx = py_index(ctx)
-        for fp in ctx.files("python", scan_only=False):
+        for fp in ctx.files("python"):
             src = ctx.source(fp)
             if src is None or not any(k in src for k in (b"typer", b"fire", b"add_command", b"set_defaults", b"add_typer")):
                 continue

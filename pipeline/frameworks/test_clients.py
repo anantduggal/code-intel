@@ -84,7 +84,7 @@ def link_test_clients(graph: KnowledgeGraph, ctx: FrameworkCtx) -> int:
 
 def _requesting_files(ctx: FrameworkCtx, idx: PyIndex) -> Iterator[tuple[str, Any]]:
     """(file, parse tree) of each test file that may make a test-client request, by a byte scan before any parse."""
-    for fp in ctx.files("python", scan_only=False):
+    for fp in ctx.files("python"):
         src = ctx.source(fp) if is_test_path(fp) else None
         root = idx.tree(fp) if src and b"lient" in src and _REQUEST.search(src) else None
         if root is not None:
