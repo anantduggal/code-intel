@@ -233,12 +233,12 @@ def _not_reviewed(fd: FileDiff, new: Reader) -> str:
     return "a generated file" if any(m in head for m in _GENERATED) else ""
 
 
-def owners(lines: list[str]) -> list[_Owner]:
-    """The functions, methods and class bodies of a module that own lines; [] if it does not parse."""
+def owners(lines: list[str]) -> list[_Owner] | None:
+    """The functions, methods and class bodies of a module that own lines; None if it does not parse."""
     try:
         tree = ast.parse("\n".join(lines))
     except (SyntaxError, ValueError, RecursionError):
-        return []
+        return None
     out: list[_Owner] = []
     _walk(tree.body, "", False, out)
     count = Counter((o.qual, o.kind) for o in out)
@@ -301,7 +301,11 @@ def _innermost(found: list[_Owner], line: int) -> _Owner | None:
 
 def _shares(fd: FileDiff, old_lines: list[str], new_lines: list[str]) -> list[_Share]:
     """The file's change, split by owner: each changed line goes to the smallest owner holding it on its side."""
-    old_owners, new_owners = owners(old_lines), owners(new_lines)
+    parsed_old, parsed_new = owners(old_lines), owners(new_lines)
+    # a side that does not parse has no definitions to own lines: then neither side's do, and the file's change is one
+    # module unit (a def still there must not read as removed because its new side cannot be parsed)
+    old_owners = parsed_old if parsed_old is not None and parsed_new is not None else []
+    new_owners = parsed_new if parsed_old is not None and parsed_new is not None else []
     by_key: dict[tuple[str, str, int], _Share] = {}
 
     def share_of(owner: _Owner | None) -> _Share:
