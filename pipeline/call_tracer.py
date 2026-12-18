@@ -106,6 +106,7 @@ def trace_calls(
     value_stats = _ResolutionStats()  # names used as values, kept apart from the calls' counts
     read_stats = _ResolutionStats()  # attributes loaded under a property's name, kept apart too
     properties = _property_names(graph)
+    too_deep = 0
     for file_node in graph.iter_nodes():
         path = file_node.file_path
         if file_node.kind != NodeKind.FILE or not path.endswith(".py"):
@@ -114,7 +115,12 @@ def trace_calls(
             continue
         reads: set[str] = set()
         classes.reads = reads
-        for call in _extract_calls_from_file(path, graph, repo_path, parser):
+        try:
+            calls = _extract_calls_from_file(path, graph, repo_path, parser)
+        except RecursionError:  # an expression nested deeper than a helper's recursion: skip the file, keep the build
+            too_deep += 1
+            calls = []
+        for call in calls:
             if call.as_read and call.call_name not in properties:
                 continue  # no property has that name: nothing a read of it could run
             counted = read_stats if call.as_read else value_stats if call.as_value else stats
@@ -129,6 +135,8 @@ def trace_calls(
         # Even a file that lost its last call must forget its old dependencies.
         graph.set_type_sources(path, reads)
     classes.reads = None
+    if too_deep:
+        logger.warning("Call tracing: %d file(s) nested too deeply to walk were left without calls", too_deep)
 
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
     inits = _add_constructor_inits(graph, classes)
@@ -902,21 +910,25 @@ def _walk_scope_calls(
 ) -> None:
     """Like ``_walk_for_calls``, but a nested ``def`` or ``class`` is collected into ``nested`` instead of walked.
     Each comprehension or lambda is listed in ``comps`` with the span of ``out`` its calls take, outer ones first. It visits
-    every node of every scope, so it reads ``node.type`` once."""
-    kind = node.type
-    if kind in _DEFINITIONS and _collect_nested_def(node, nested):
-        return
-    if kind == "call":
-        _walk_for_calls(node, out, source_node_id, file_path, enclosing_class_id, aliases, descend=False)
-    elif kind in _VALUE_NODES:
-        _add_value_ref(node, out, source_node_id, file_path, enclosing_class_id)
-    here = len(comps)
-    if kind in _INNER_SCOPES:
-        comps.append((node, len(out), -1))
-    for child in node.children:
-        _walk_scope_calls(child, out, source_node_id, file_path, enclosing_class_id, aliases, nested, comps)
-    if kind in _INNER_SCOPES:
-        comps[here] = (node, comps[here][1], len(out))
+    every node of every scope, so it reads ``node.type`` once. An explicit stack, not recursion (see
+    ``_walk_scope_statement``): pre-order, and an inner scope's span closes after its last child, as in a recursive walk."""
+    stack: list[tuple[Any, int]] = [(node, -1)]  # (node, -1) to enter it; (inner scope, its comps index) to close it
+    while stack:
+        node, here = stack.pop()
+        if here >= 0:
+            comps[here] = (node, comps[here][1], len(out))
+            continue
+        kind = node.type
+        if kind in _DEFINITIONS and _collect_nested_def(node, nested):
+            continue
+        if kind == "call":
+            _walk_for_calls(node, out, source_node_id, file_path, enclosing_class_id, aliases, descend=False)
+        elif kind in _VALUE_NODES:
+            _add_value_ref(node, out, source_node_id, file_path, enclosing_class_id)
+        if kind in _INNER_SCOPES:
+            stack.append((node, len(comps)))
+            comps.append((node, len(out), -1))
+        stack.extend([(child, -1) for child in reversed(node.children)])
 
 
 _DEFINITIONS = frozenset({"function_definition", "class_definition", "decorated_definition"})
@@ -949,20 +961,27 @@ def _walk_scope_statement(
     class_name: str | None,
     class_node_id: str | None,
 ) -> None:
-    """Find calls in a module/class-body statement; nested definitions are handled as definitions."""
-    if node.type in ("function_definition", "class_definition", "decorated_definition"):
-        _extract_from_children([node], out, file_path, file_node_id, graph, class_name, class_node_id)
-        return
-    if node.type == "call":
-        owner_id = _existing(graph, class_node_id) if class_name else None
-        raw = _parse_call_node(node, owner_id or file_node_id, file_path, None)
-        if raw is not None:
-            out.append(raw)
-    elif node.type in _VALUE_NODES:
-        owner_id = _existing(graph, class_node_id) if class_name else None
-        _add_value_ref(node, out, owner_id or file_node_id, file_path, None)
-    for child in node.children:
-        _walk_scope_statement(child, out, file_path, file_node_id, graph, class_name, class_node_id)
+    """Find calls in a module/class-body statement; nested definitions are handled as definitions.
+
+    An explicit stack, not recursion: one long expression (a generated table, a sum of thousands of terms) nests
+    thousands of nodes deep. Pre-order, children left to right: the order a recursive walk visits them in.
+    """
+    stack = [node]
+    while stack:
+        node = stack.pop()
+        kind = node.type
+        if kind in _DEFINITIONS:
+            _extract_from_children([node], out, file_path, file_node_id, graph, class_name, class_node_id)
+            continue
+        if kind == "call":
+            owner_id = _existing(graph, class_node_id) if class_name else None
+            raw = _parse_call_node(node, owner_id or file_node_id, file_path, None)
+            if raw is not None:
+                out.append(raw)
+        elif kind in _VALUE_NODES:
+            owner_id = _existing(graph, class_node_id) if class_name else None
+            _add_value_ref(node, out, owner_id or file_node_id, file_path, None)
+        stack.extend(reversed(node.children))
 
 
 def _walk_for_calls(
@@ -974,24 +993,27 @@ def _walk_for_calls(
     aliases: dict[str, Any] | None = None,
     descend: bool = True,
 ) -> None:
-    """Recursively walk AST to find call nodes in a function/method body (``descend=False``: this node only).
+    """Walk the AST to find call nodes in a function/method body (``descend=False``: this node only).
 
     *aliases* maps a local name to the expressions it may be bound to
     (``get_style = console.get_style``); a bare call to that name is parsed as
-    the call of each.
+    the call of each. An explicit stack, not recursion (see ``_walk_scope_statement``), in the same pre-order.
     """
-    if node.type == "call":
-        raws = _alias_calls(node, aliases, source_node_id, file_path, enclosing_class_id)
-        if not raws:
-            raw = _parse_call_node(node, source_node_id, file_path, enclosing_class_id)
-            raws = [raw] if raw is not None else []
-        out.extend(raws)
-    elif node.type in _VALUE_NODES and descend:
-        _add_value_ref(node, out, source_node_id, file_path, enclosing_class_id)
-    if not descend:
-        return
-    for child in node.children:
-        _walk_for_calls(child, out, source_node_id, file_path, enclosing_class_id, aliases)
+    stack = [node]
+    while stack:
+        node = stack.pop()
+        kind = node.type
+        if kind == "call":
+            raws = _alias_calls(node, aliases, source_node_id, file_path, enclosing_class_id)
+            if not raws:
+                raw = _parse_call_node(node, source_node_id, file_path, enclosing_class_id)
+                raws = [raw] if raw is not None else []
+            out.extend(raws)
+        elif descend and kind in _VALUE_NODES:
+            _add_value_ref(node, out, source_node_id, file_path, enclosing_class_id)
+        if not descend:
+            return  # only the first node is ever walked without its children
+        stack.extend(reversed(node.children))
 
 
 #: The nodes a value reference can be: a name, or ``a.b`` (``self.work``, ``jobs.nightly``).

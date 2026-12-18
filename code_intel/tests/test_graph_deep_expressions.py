@@ -1,0 +1,145 @@
+"""One deeply nested expression never stops a build.
+
+A generated table or a sum of thousands of terms nests thousands of tree nodes deep. The call walkers use an explicit
+stack, so the file's calls are still found; a phase that still recurses (name reads, a helper of the call tracer)
+leaves that one file without its facts, counts it in a warning, and the build goes on.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+import pytest
+from tree_sitter import Parser
+
+from code_intel.tests.graph_fixture import build_python_graph, call_pairs
+
+DEEP_SUM = " + ".join(["1"] * 3000)
+HELPER = "def helper():\n    return 1\n"
+
+
+def test_deep_module_expression_keeps_the_build_and_the_file_calls(tmp_path: Path) -> None:
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "app/helpers.py": HELPER,
+            "app/deep.py": f"from app.helpers import helper\n\nX = {DEEP_SUM}\n\n\ndef deep_fn():\n    return helper()\n",
+        },
+        dead_code=False,
+    )
+    assert ("app/deep.py:deep_fn:Function", "app/helpers.py:helper:Function") in call_pairs(graph)
+
+
+def test_deep_expression_inside_a_function_keeps_its_calls(tmp_path: Path) -> None:
+    terms = " + ".join(["helper()"] * 1500)
+    graph = build_python_graph(
+        tmp_path,
+        {"app/helpers.py": HELPER, "app/inner.py": f"from app.helpers import helper\n\n\ndef f():\n    y = {terms}\n    return y\n"},
+        dead_code=False,
+    )
+    assert ("app/inner.py:f:Function", "app/helpers.py:helper:Function") in call_pairs(graph)
+
+
+def test_walkers_keep_the_recursive_pre_order() -> None:
+    from code_intel.graph import KnowledgeGraph
+    from pipeline.call_tracer import PY_LANGUAGE, _walk_for_calls, _walk_scope_statement
+
+    tree = Parser(PY_LANGUAGE).parse(b"a(b(c()), d())\n")
+    statement = tree.root_node.children[0]
+    in_body: list[Any] = []
+    _walk_for_calls(statement, in_body, "src", "m.py", None)
+    at_module: list[Any] = []
+    _walk_scope_statement(statement, at_module, "m.py", "m.py:m.py:File", KnowledgeGraph(), None, None)
+    for out in (in_body, at_module):
+        assert [r.call_name for r in out if not r.as_value and not r.as_read] == ["a", "b", "c", "d"]
+
+
+def test_a_file_too_deep_for_a_tracer_helper_is_skipped_and_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import pipeline.call_tracer as tracer
+
+    real = tracer._collect_receiver_hints
+
+    def too_deep_for_one_file(root: Any, *args: Any, **kwargs: Any) -> Any:
+        if b"TOO_DEEP" in root.text:
+            raise RecursionError
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(tracer, "_collect_receiver_hints", too_deep_for_one_file)
+    with caplog.at_level(logging.WARNING, logger="pipeline.call_tracer"):
+        graph = build_python_graph(
+            tmp_path,
+            {
+                "app/helpers.py": HELPER,
+                "app/bad.py": "from app.helpers import helper\n\nTOO_DEEP = 1\n\n\ndef g():\n    return helper()\n",
+                "app/good.py": "from app.helpers import helper\n\n\ndef h():\n    return helper()\n",
+            },
+            dead_code=False,
+        )
+    pairs = call_pairs(graph)
+    assert ("app/good.py:h:Function", "app/helpers.py:helper:Function") in pairs
+    assert not any(src.startswith("app/bad.py") for src, _ in pairs)
+    assert "1 file(s) nested too deeply" in caplog.text
+
+
+def test_a_file_too_deep_for_name_reads_is_read_conservatively(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    deep_src = f"import json\nimport os\n\nX = {DEEP_SUM}\nY = os.sep\n__all__ = ['Y']\n"
+    with caplog.at_level(logging.WARNING, logger="pipeline.references"):
+        graph = build_python_graph(
+            tmp_path, {"app/deep.py": deep_src, "app/plain.py": "import json\nimport os\n\nY = os.sep\n"}, dead_code=False
+        )
+    deep, plain = graph.get_node("app/deep.py:deep.py:File"), graph.get_node("app/plain.py:plain.py:File")
+    assert deep is not None and plain is not None
+    meta, plain_meta = deep.metadata or {}, plain.metadata or {}
+    # every identifier is a read (a superset: `json` is never read, and still counts), and nothing is claimed unread
+    assert {"json", "os", "sep", "X", "Y"} <= set(meta["name_reads"])
+    assert meta["name_reads"]["os"] == [2, 5]
+    assert "unread_imports" not in meta and "unread_nested" not in meta
+    assert meta["dunder_all"] == ["Y"]
+    # the plain file is read exactly, as before: its unread `json` import is claimed
+    assert "json" not in plain_meta["name_reads"] and plain_meta["unread_imports"]
+    assert "1 file(s) nested too deeply" in caplog.text
+
+
+MAIN = (
+    "from app.dispatch import dispatch\nfrom app.visitor import V\n\n\n"
+    "def main():\n    return dispatch(), V().run('a'), V().any('b')\n\n\nif __name__ == '__main__':\n    main()\n"
+)
+DISPATCH = (
+    "from app import handlers\n\n{deep}\n\ndef dispatch(name='go'):\n"
+    "    return getattr(handlers, 'on_create')(), getattr(handlers, 'cmd_' + name)()\n"
+)
+VISITOR = (
+    "{deep}\n\nclass V:\n    def visit_a(self):\n        return 1\n\n    def handle_b(self):\n        return 2\n\n"
+    "    def run(self, kind):\n        return getattr(self, 'visit_' + kind)()\n\n"
+    "    def any(self, name):\n        return getattr(self, name)()\n"
+)
+
+
+@pytest.mark.parametrize("deep", [False, True], ids=["plain", "deep_reader"])
+def test_string_reads_keep_their_targets_alive_in_a_deep_reader(tmp_path: Path, deep: bool) -> None:
+    """A symbol reached only through a string read (a getattr name, a getattr prefix on a module or on self, a computed
+    getattr on self) stays alive whether or not its reader file is too deep for name reads."""
+    from code_intel.tests.graph_fixture import dead_status
+
+    d = f"X = {DEEP_SUM}\n" if deep else ""
+    graph = build_python_graph(
+        tmp_path,
+        {
+            "app/__init__.py": "",
+            "app/main.py": MAIN,
+            "app/handlers.py": "def on_create():\n    return 1\n\n\ndef cmd_go():\n    return 2\n",
+            "app/dispatch.py": DISPATCH.format(deep=d),
+            "app/visitor.py": VISITOR.format(deep=d),
+        },
+    )
+    for node_id in (
+        "app/handlers.py:on_create:Function",
+        "app/handlers.py:cmd_go:Function",
+        "app/visitor.py:V.visit_a:Method",
+        "app/visitor.py:V.handle_b:Method",
+    ):
+        assert dead_status(graph, node_id) not in (None, "dead"), node_id
