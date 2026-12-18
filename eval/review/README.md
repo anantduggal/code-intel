@@ -64,6 +64,19 @@ taskpolicy -c background python -m eval.review.describe_bench --repo ../click --
     --out eval/review/results/click-describe.json
 ```
 
+## The places MCP replies showed (`mcp_places.py`)
+
+A noise audit of code-intel's own answers labels every place code-intel put in front of the model.
+`tools/review_places.py` reads the review JSON; this reads the MCP replies. From a run's Codex event files or Claude
+stream-json, read with `draw_valid.calls`, each place a reply names becomes one row, in the audit's from-places shape.
+The row holds the facts the reply states about that place, in neutral words, under the stratum `mcp/<tool>:<section>`.
+Rows are deduped across calls and draws, every occurrence kept. review_context replies, failed calls and CLI runs are
+counted, not listed.
+
+```bash
+python -m eval.review.mcp_places manifest.jsonl out/ --gold gold.json   # out/places.jsonl, STRATA.json, CALLS.json
+```
+
 ## Where a missed bug sat (`reach_shown.py`)
 
 When a reviewer misses a known bug, the first question is whether code-intel ever showed the model its lines. This
