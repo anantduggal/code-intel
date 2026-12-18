@@ -478,6 +478,8 @@ def test_a_unit_reply_with_no_answer_is_asked_once_more_and_twice_stops_the_revi
     assert (ran.calls, ran.retries) == (3, 1) and [c["line"] for c in ran.issues] == [3]  # the second reply is read
     with pytest.raises(RuntimeError, match="no readable answer for the unit total, asked twice"):
         unit_pass.run(review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: "I could not finish.", "m", repo=shop.path)
+    with pytest.raises(RuntimeError, match="asked twice"):  # an object with neither a verdict nor issues is no answer
+        unit_pass.run(review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: '{"note": "see above"}', "m", repo=shop.path)
 
 
 def test_one_replys_claims_a_line_apart_are_one_place(shop, units):

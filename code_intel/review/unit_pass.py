@@ -195,8 +195,8 @@ def run(
     log: Callable[[str], None] = lambda _m: None,
 ) -> UnitRun:
     """Review each unit alone: one call per unit and draw. A place any draw raised is kept once (the first wording),
-    also within one reply. A reply with no answer object (cut off, or not JSON) is asked once more; a second such
-    reply stops the review with an error, never a unit read as "no issues"."""
+    also within one reply. A reply with no answer (cut off, not JSON, or an object with neither a verdict nor issues)
+    is asked once more; a second such reply stops the review with an error, never a unit read as "no issues"."""
     from code_intel.review.llm import _answer_object, _near, parse_issues
 
     started = time.perf_counter()
@@ -216,10 +216,10 @@ def run(
         for _ in range(max(1, draws)):
             text = complete(prompt, model)
             out.calls += 1
-            if not (answer := _answer_object(text)):
+            if not _answered(answer := _answer_object(text)):
                 text = complete(prompt, model)
                 out.calls, out.retries = out.calls + 1, out.retries + 1
-                if not (answer := _answer_object(text)):
+                if not _answered(answer := _answer_object(text)):
                     raise RuntimeError(f"no readable answer for the unit {unit.id}, asked twice: {text.strip()[:120]!r}")
             verdicts.append(str(answer.get("verdict", "")).strip().lower())
             for claim in parse_issues(text):
@@ -245,6 +245,12 @@ def run(
 #: How strongly a shown span ties a line to its unit: the unit's own change, then its own body, then any line it shows
 #: of a neighbour (a caller, a callee, a linked unit). A body also shows context lines around the unit's own lines.
 _TIER = {"diff": 0, "body": 1}
+
+
+def _answered(answer: dict[str, Any]) -> bool:
+    """Whether a unit reply's object is an answer: it gives a verdict or an issues list. An object with neither (a
+    note, an apology in JSON) is read as no answer, never as "no issues"."""
+    return "verdict" in answer or "issues" in answer
 
 
 def _claim(claim: dict[str, Any], unit: Any) -> dict[str, Any]:
