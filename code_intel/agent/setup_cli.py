@@ -32,8 +32,23 @@ DEFAULT_DB_PATH = ".code-intel/graph.db"  # the same default as `code-intel buil
     help="Claude Code: annotate every Grep result with the graph (enclosing symbol, resolved callee, callers)",
 )
 @click.option("--no-mcp", is_flag=True, default=False, help="Leave MCP registrations and rules alone (with --grep-hook)")
+@click.option(
+    "--tools",
+    default=None,
+    help="Tools the server serves, written into its registration as CODE_INTEL_TOOLS: core, all, a group "
+    "(advanced) or tool names, comma separated (default: the server's own, core; with --review: all)",
+)
 def setup(
-    repo: Path, db: str, agents: str, python_exe: str | None, dry_run: bool, remove: bool, show_rules: bool, grep_hook: bool, no_mcp: bool
+    repo: Path,
+    db: str,
+    agents: str,
+    python_exe: str | None,
+    dry_run: bool,
+    remove: bool,
+    show_rules: bool,
+    grep_hook: bool,
+    no_mcp: bool,
+    tools: str | None,
 ) -> None:
     """Connect this repository's graph to coding agents: register the MCP server and write the trigger rules.
 
@@ -47,7 +62,15 @@ def setup(
 
     try:
         changes, block = run_setup(
-            repo, db, agents.split(","), python=python_exe, dry_run=dry_run, remove=remove, grep_hook=grep_hook, no_mcp=no_mcp
+            repo,
+            db,
+            agents.split(","),
+            python=python_exe,
+            dry_run=dry_run,
+            remove=remove,
+            grep_hook=grep_hook,
+            no_mcp=no_mcp,
+            tools=tools,
         )
     except ValueError as e:
         raise click.UsageError(str(e)) from e

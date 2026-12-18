@@ -761,13 +761,16 @@ def register(cli: click.Group) -> None:
 def _add_review_option(setup: click.Command, inner: Callable[..., Any]) -> None:
     setup.params.append(click.Option(
         ["--review"], is_flag=True, default=False,
-        help="Also install the code-intel-review skill and its reviewer agents into .claude/ (Claude Code)"))
+        help="Also install the code-intel-review skill and its reviewer agents into .claude/ (Claude Code), and serve "
+        "every tool they call (--tools all, unless --tools is given)"))
 
     @functools.wraps(inner)
     def callback(*args, review: bool = False, **kwargs):
         refused = False
         if review:
-            from code_intel.review.install import install_review_pack
+            from code_intel.review.install import REVIEW_TOOLS, install_review_pack
+
+            kwargs["tools"] = kwargs.get("tools") or REVIEW_TOOLS
 
             repo = Path(kwargs.get("repo") or ".")
             dry = bool(kwargs.get("dry_run"))

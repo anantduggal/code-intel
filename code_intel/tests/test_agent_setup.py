@@ -89,3 +89,16 @@ def test_db_inside_the_repo_is_written_relative(tmp_path):
     changes, _ = st.run_setup(tmp_path, str(tmp_path / ".code-intel" / "graph.db"), ["claude"], python="/p")
     args = json.loads((tmp_path / ".mcp.json").read_text())["mcpServers"][st.SERVER_NAME]["args"]
     assert args[-1] == ".code-intel/graph.db"
+
+
+def test_the_tools_go_into_every_registration_and_the_rules_follow_them(tmp_path):
+    from code_intel.mcp.surface import ENV_VAR
+
+    assert _run(tmp_path, "--tools", "core,detect_changes").exit_code == 0
+
+    want = {ENV_VAR: "core,detect_changes"}  # the agent starts the server: a variable in setup's shell never reaches it
+    assert json.loads((tmp_path / ".mcp.json").read_text())["mcpServers"][st.SERVER_NAME]["env"] == want
+    assert json.loads((tmp_path / ".cursor" / "mcp.json").read_text())["mcpServers"][st.SERVER_NAME]["env"] == want
+    assert tomllib.loads((tmp_path / ".codex" / "config.toml").read_text())["mcp_servers"][st.SERVER_NAME]["env"] == want
+    assert "detect_changes" in (tmp_path / "AGENTS.md").read_text()
+    assert st.ENV_TOOLS == ENV_VAR

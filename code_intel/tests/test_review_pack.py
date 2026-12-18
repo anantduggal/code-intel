@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -83,6 +84,30 @@ def test_setup_review_installs_the_pack_next_to_the_mcp_setup(tmp_path):
     assert not (tmp_path / ".claude/skills/code-intel-review/SKILL.md").exists()
     plain = CliRunner().invoke(cli, ["setup", "--repo", str(tmp_path / "other"), "--agents", "claude", "--dry-run"])
     assert "code-intel-review" not in plain.output  # without --review nothing of the pack is touched
+
+
+def test_setup_review_serves_every_tool_the_pack_calls(tmp_path):
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+    from code_intel.mcp.surface import CORE_TOOLS, ENV_VAR, OPTIONAL_TOOLS, enabled_tools
+    from code_intel.review.install import REVIEW_TOOLS, pack_files
+
+    server_tools = set(CORE_TOOLS) | set(OPTIONAL_TOOLS)
+    called: set[str] = set()
+    for src, _ in pack_files():
+        text = src.read_text(encoding="utf-8")
+        called |= set(re.findall(r"mcp__codeintel__([a-z_]+)", text)) | (set(re.findall(r"`([a-z_]+)`", text)) & server_tools)
+
+    def registered_env(*extra):
+        res = CliRunner().invoke(cli, ["setup", "--repo", str(tmp_path), "--agents", "claude", *extra])
+        assert res.exit_code == 0, res.output
+        return json.loads((tmp_path / ".mcp.json").read_text())["mcpServers"]["codeintel"]["env"]
+
+    assert called <= enabled_tools({ENV_VAR: REVIEW_TOOLS})  # a tool the server does not serve is skipped silently
+    assert registered_env("--review") == {ENV_VAR: REVIEW_TOOLS}
+    assert registered_env("--review", "--tools", "core") == {ENV_VAR: "core"}  # an explicit choice wins
+    assert registered_env() == {}  # plain setup: the server's own default
 
 
 def test_review_context_flag_prints_the_graph_context(shop):
