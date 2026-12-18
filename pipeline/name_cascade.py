@@ -15,8 +15,10 @@ those names (definitions added, removed or changed in kind in the changed files,
 module names of added or removed files, and names of directories the change
 creates or empties) and the unchanged files whose text may bind any of them
 (:class:`_Matcher`). The match is textual, a superset of
-what can bind (a call inside a string counts), which is safe: an extra cascade
-file costs time, a missing one costs correctness.
+what can bind (an import line inside a string counts), which is safe: an extra
+cascade file costs time, a missing one costs correctness. A bare call found in
+the text is confirmed in the file's syntax, since ``name(`` in a string, a
+comment or a ``def name(`` line is the commonest false match.
 
 Only a module-scope definition can bind such a name: an import binds a module,
 a function, a class or a constant, and a name-only call reaches only a
@@ -31,6 +33,7 @@ adds or removes one.
 
 from __future__ import annotations
 
+import ast
 import re
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
@@ -442,6 +445,28 @@ def _importers(recs: Mapping[str, list[PyImport]], defs: AbstractSet[str], chang
     return frozenset({f for f, module in named if _may_name(module, keys)} | {f for f, _ in components})
 
 
+_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _calls_one_of(node: ast.AST, names: AbstractSet[str]) -> bool:
+    """A bare call ``name(...)`` (a decorator call too), a bare decorator ``@name``, or a class pattern ``case name():``
+    of one of ``names``."""
+    if isinstance(node, ast.Call | ast.MatchClass):
+        target = node.func if isinstance(node, ast.Call) else node.cls
+        return isinstance(target, ast.Name) and target.id in names
+    return isinstance(node, _DEFS) and any(isinstance(d, ast.Name) and d.id in names for d in node.decorator_list)
+
+
+def _called_in_syntax(text: str, names: AbstractSet[str]) -> bool:
+    """Whether the file's syntax holds a bare call or decorator of one of ``names``: the call tracer's name-only tier
+    sees no other. A file Python cannot parse keeps the text's verdict, a superset."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return True
+    return any(_calls_one_of(node, names) for node in ast.walk(tree))
+
+
 @dataclass
 class _Matcher:
     """Whether a file's text may resolve differently after the change.
@@ -459,10 +484,12 @@ class _Matcher:
     nor by a module-scope import. A file the graph holds no import records for falls back to its text.
 
     Each test runs only when the ones before it found nothing, and each looks for one way to bind: a module stem as a
-    whole identifier (``str.find``), a bare call as ``name(`` (one pattern per name, whose literal head lets the regex
-    engine skip ahead; a ``\\b`` heading an alternation of every name makes it try each position of the text), a
-    decorator as ``@name``, the name inside the file's import statements, read from the graph or found from their few
-    ``import`` words, and last, the name after a dot whose owner those statements bind.
+    whole identifier (``str.find``); the name inside the file's import statements, read from the graph or found from
+    their few ``import`` words; the name after a dot whose owner those statements bind; and last a bare call as
+    ``name(`` (one pattern per name, whose literal head lets the regex engine skip ahead; a ``\\b`` heading an
+    alternation of every name makes it try each position of the text) or a decorator as ``@name``. A bare call or
+    decorator found in the text is confirmed in the file's syntax tree (:func:`_called_in_syntax`), so only the files
+    the text alone keeps are parsed.
     """
 
     names: ChangedNames
@@ -474,6 +501,7 @@ class _Matcher:
         self.stems = sorted(self.names.modules)
         self.members = frozenset(defs)
         self.imported = re.compile(r"\b(?:" + _alternation(defs) + r")\b") if defs else None
+        self.callable = frozenset(callable_)
         self.calls = [(name, re.compile(re.escape(name) + r"\s*\(")) for name in callable_]
         self.decorators = re.compile(r"@[ \t]*(" + _alternation(callable_) + r")\b") if callable_ else None
 
@@ -481,10 +509,14 @@ class _Matcher:
         bound = self.bindings.bound.get(path, frozenset()) if self.bindings is not None else frozenset()
         return (
             _has_identifier(text, self.stems)
-            or any(_called_bare(text, name, call) for name, call in self.calls if name not in bound)
-            or (self.decorators is not None and any(m.group(1) not in bound for m in self.decorators.finditer(text)))
             or self._imports(text, path)
             or _member_of_import(text, self.members)
+            or (self._bare_in_text(text, bound) and _called_in_syntax(text, self.callable - bound))
+        )
+
+    def _bare_in_text(self, text: str, bound: AbstractSet[str]) -> bool:
+        return any(_called_bare(text, name, call) for name, call in self.calls if name not in bound) or (
+            self.decorators is not None and any(m.group(1) not in bound for m in self.decorators.finditer(text))
         )
 
     def _imports(self, text: str, path: str) -> bool:

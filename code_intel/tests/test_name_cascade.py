@@ -389,3 +389,24 @@ def test_an_import_of_a_changed_name_under_an_alias_follows_the_change(tmp_path)
         assert step.incremental_path_taken
         assert not step.strict, step.name
         assert not step.db_diff, step.name
+
+
+def test_a_bare_call_counts_only_where_the_syntax_has_one(tmp_path) -> None:
+    """``render_total(`` in a string, a comment, or a ``def``/``class`` line of that name is no call the tracer can
+    match by name. A real call counts wherever it stands (an f-string, a lambda, a decorator call), and so does a
+    class pattern in a ``case``. A file that does not parse keeps the text's verdict."""
+    files = {
+        "in_string.py": 'HELP = "call render_total(x) to sum"\n',
+        "in_comment.py": "def f():\n    return 1  # was render_total(1)\n",
+        "method_def.py": "class Cart:\n    def render_total(self):\n        return 1\n",
+        "class_def.py": "class render_total(object):\n    pass\n",
+        "fstring.py": 'def f(x):\n    return f"{render_total(x)}"\n',
+        "lambda.py": "g = lambda x: render_total(x)\n",
+        "decorator_call.py": "@render_total(1)\ndef f():\n    pass\n",
+        "case_pattern.py": "def f(x):\n    match x:\n        case render_total():\n            return 1\n",
+        "unparsed.py": "def f(:\n    render_total(1)\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    hits = files_mentioning(tmp_path, ChangedNames(frozenset({"render_total"})), sorted(files))
+    assert hits == {"fstring.py", "lambda.py", "decorator_call.py", "case_pattern.py", "unparsed.py"}
