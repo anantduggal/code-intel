@@ -464,6 +464,9 @@ def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws:
         click.echo(f"Error: the unit review failed ({type(exc).__name__}: {exc})", err=True)
         sys.exit(2)
     ran.backend = name
+    if ran.failed:  # never refused for one unit: the review goes on, and says which units it could not read
+        shown = "; ".join(f"{f['unit']}: {f['reason'][:160]}" for f in ran.failed[:3])
+        report.notes.append(f"UNIT REVIEW: {len(ran.failed)} unit(s) left out, no answer after a retry ({shown})")
     return ran
 
 

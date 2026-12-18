@@ -228,6 +228,8 @@ class UnitRun:
     skipped: list[Any] = field(default_factory=list)
     calls: int = 0
     retries: int = 0  # unit calls asked again because their reply held no answer object
+    call_errors: int = 0  # unit calls that raised and were made once more (:data:`UNIT_RETRY_WAIT`)
+    failed: list[dict[str, Any]] = field(default_factory=list)  # units with no answer at all: {unit, path, reason}
     seconds: float = 0.0
     workers: int = 1  # unit calls in flight at once
     backend: str = ""  # the backend that answered (the CLI sets it)
@@ -238,28 +240,57 @@ class _Asked:
     """One unit's calls, made apart from the other units': each draw's readable reply, and what asking took."""
 
     replies: list[str]
-    calls: int
+    calls: int  # calls that returned a reply
     retries: int
     seconds: float
+    errors: int = 0  # calls that raised and were made once more
+    failed: list[str] = field(default_factory=list)  # each draw left with no answer, and why
+
+
+#: Seconds before a unit call that raised is made once more: a rate limit or a dropped connection often clears by then.
+UNIT_RETRY_WAIT = 10.0
+
+
+def _wait(seconds: float) -> None:
+    """The pause before a unit call is made once more (its own name, so a spec can stand in for it alone)."""
+    time.sleep(seconds)
 
 
 def _ask_unit(prompt: str, unit_id: str, complete: Callable[[str, str], str], model: str, draws: int) -> _Asked:
-    """One unit's draws. A reply with no answer is asked once more; a second such reply is an error."""
+    """One unit's draws. A reply with no answer is asked once more, and a call that raises is made once more after
+    :data:`UNIT_RETRY_WAIT`. A draw that still has no answer is left out with why: the unit is then read from its other
+    draws, or, with none, listed as failed (:attr:`UnitRun.failed`). One unit never stops the review."""
     from code_intel.review.llm import _answer_object
 
     started = time.perf_counter()
     replies: list[str] = []
-    calls = retries = 0
+    failed: list[str] = []
+    calls = retries = errors = 0
+
+    def ask() -> str:
+        nonlocal errors
+        try:
+            return complete(prompt, model)
+        except Exception:  # noqa: BLE001 -- once more; a second error leaves this draw out
+            errors += 1
+            _wait(UNIT_RETRY_WAIT)
+            return complete(prompt, model)
+
     for _ in range(max(1, draws)):
-        text = complete(prompt, model)
-        calls += 1
-        if not _answered(_answer_object(text)):
-            text = complete(prompt, model)
-            calls, retries = calls + 1, retries + 1
+        try:
+            text = ask()
+            calls += 1
             if not _answered(_answer_object(text)):
-                raise RuntimeError(f"no readable answer for the unit {unit_id}, asked twice: {text.strip()[:120]!r}")
+                text = ask()
+                calls, retries = calls + 1, retries + 1
+                if not _answered(_answer_object(text)):
+                    failed.append(f"no readable answer for the unit {unit_id}, asked twice: {text.strip()[:120]!r}")
+                    continue
+        except Exception as exc:  # noqa: BLE001 -- the call failed twice: this draw is left out, and why kept
+            failed.append(f"the call for the unit {unit_id} failed twice: {type(exc).__name__}: {str(exc)[:160]}")
+            continue
         replies.append(text)
-    return _Asked(replies, calls, retries, time.perf_counter() - started)
+    return _Asked(replies, calls, retries, time.perf_counter() - started, errors, failed)
 
 
 def run(
@@ -280,8 +311,10 @@ def run(
     """Review each unit alone: one call per unit and draw, up to *workers* units at once. A place any draw raised is
     kept once (the first wording), also within one reply; replies are read in unit order, so the result is the same at
     any *workers*. A reply with no answer (cut off, not JSON, or an object with neither a verdict nor issues) is asked
-    once more; a second such reply stops the review with an error (the first such unit's, in unit order), never a unit
-    read as "no issues". *peers*: with the graph, each unit also shows its peers (:mod:`code_intel.review.peers`)."""
+    once more, and a call that raises is made once more (:func:`_ask_unit`); a unit with no answer after that is left
+    out and listed in :attr:`UnitRun.failed` with why, never read as "no issues", and the other units go on. Only when
+    every unit failed does the review stop, with the first one's reason: then nothing was reviewed. *peers*: with the
+    graph, each unit also shows its peers (:mod:`code_intel.review.peers`)."""
     started = time.perf_counter()
     units, skipped = build_units(report, graph=graph, repo=repo, packages=packages, peers=peers)
     _contracts_not_shown(report, log, packages)
@@ -298,6 +331,10 @@ def run(
     for unit, got in zip(units, asked, strict=True):
         _fold(out, unit, got)
     out.seconds = time.perf_counter() - started
+    if units and len(out.failed) == len(units):
+        raise RuntimeError(f"every unit failed; the first: {out.failed[0]['reason']}")
+    if out.failed:
+        log(f"unit review: {len(out.failed)} unit(s) left out with no answer: {', '.join(f['unit'] for f in out.failed)}")
     return out
 
 
@@ -312,7 +349,9 @@ def _fold(out: UnitRun, unit: Any, got: _Asked) -> None:
         for claim in parse_issues(text):
             if not any(_near(claim, r) for r in raised):
                 raised.append(_claim(claim, unit))
-    out.calls, out.retries = out.calls + got.calls, out.retries + got.retries
+    out.calls, out.retries, out.call_errors = out.calls + got.calls, out.retries + got.retries, out.call_errors + got.errors
+    if got.failed and not got.replies:  # no draw answered: the unit is left out, and said so; the others go on
+        out.failed.append({"unit": unit.id, "path": getattr(unit, "path", ""), "reason": got.failed[0]})
     out.issues += [c for c in raised if not any(_near(c, d) for d in out.issues)]
     out.records.append(
         {
@@ -325,6 +364,8 @@ def _fold(out: UnitRun, unit: Any, got: _Asked) -> None:
             "issues": [{"path": c.get("path", ""), "line": c.get("line"), "what": str(c.get("what", ""))[:160]} for c in raised],
             "seconds": round(got.seconds, 3),
         }
+        | ({"call_errors": got.errors} if got.errors else {})
+        | ({"failed": got.failed} if got.failed else {})
     )
 
 
@@ -546,12 +587,15 @@ def record(report: Report, run_: UnitRun, verify_records: list[dict[str, Any]], 
     if "" in by_unit:  # findings in no unit (a claim placed outside every unit's span)
         report.stats["unit_review_unplaced_verify"] = by_unit[""]
     report.stats["units"] = run_.records
+    report.stats["units_failed"] = run_.failed
     report.stats["unit_review"] = {
         "graph": graph,
         "units": len(run_.units),
         "skipped": len(run_.skipped),
         "model_calls": run_.calls,
         "retries": run_.retries,
+        "call_errors": run_.call_errors,
+        "units_failed": len(run_.failed),
         "verify_calls": verify_calls,
         "seconds": round(run_.seconds, 3),
         "workers": run_.workers,

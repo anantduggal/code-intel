@@ -13,7 +13,6 @@ what a failure does, and how places merge. The models are fakes; the rules pinne
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -290,22 +289,69 @@ def test_past_max_units_the_largest_diffs_are_reviewed_and_the_rest_recorded_as_
     assert [u.id for u in ran.units] == [u.id for u in units if u.id not in cut]  # the builder's order kept
 
 
-def test_a_unit_call_that_fails_stops_the_whole_review_with_no_partial_result(git_repo, monkeypatch):
-    repo = _shop(git_repo("shop"))
-    calls: list[str] = []
-    lock = threading.Lock()  # unit calls run several at once: exactly one of them is the second
+def _units_answer(fail: Callable[[str], str | None]) -> Callable[[str, str], str]:
+    """A fake model: the whole-change prompt (it has a "## Diff" section) gets one issue; a unit's prompt gets what
+    *fail* says for it (an exception's text to raise, "prose" for an unreadable reply), else a bug at line 1."""
 
     def complete(prompt: str, _model: str) -> str:
-        with lock:
-            calls.append(prompt)
-            second = len(calls) == 2
-        if second:
-            raise RuntimeError("the model went away")
+        if "## Diff" in prompt:
+            return '{"issues": [{"path": "shop/m.py", "line": 1, "what": "LIMIT doubled", "evidence": []}]}'
+        why = fail(prompt)
+        if why == "prose":
+            return "I looked at the unit but could not finish my answer."
+        if why:
+            raise RuntimeError(why)
         return '{"verdict": "bug", "issues": [{"path": "shop/m.py", "line": 1, "what": "LIMIT doubled", "evidence": []}]}'
 
+    return complete
+
+
+def _units_review(repo: GitRepo, complete: Callable[[str, str], str], monkeypatch) -> Any:
+    monkeypatch.setattr(unit_pass, "_wait", lambda _s: None)
     monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
-    monkeypatch.setattr(backend, "checker", lambda _name: pytest.fail("no verify after a failed unit"))
-    res = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(repo.path), "--no-cache", "--units", "--format", "json"])
-    assert res.exit_code == 2
-    assert "the unit review failed (RuntimeError: the model went away)" in res.stderr
-    assert res.stdout.strip() == ""  # nothing of the first unit's finding is printed as if the review had run
+    return CliRunner().invoke(
+        cli, ["review", "HEAD~1..HEAD", "--repo", str(repo.path), "--no-cache", "--units", "--checker", "none", "--format", "json"]
+    )
+
+
+@pytest.mark.parametrize("why", ["prose", "the model went away"], ids=["unreadable twice", "raises twice"])
+def test_a_unit_with_no_answer_is_left_out_and_the_review_still_prints(git_repo, monkeypatch, why):
+    """Never refused for one unit: that unit is listed with why; the whole-change review and the other units print."""
+    repo = _shop(git_repo("shop"))
+    res = _units_review(repo, _units_answer(lambda p: why if "double (" in p else None), monkeypatch)
+    assert res.exit_code == 0, res.stderr
+    data = json.loads(res.stdout)
+    [failed] = data["stats"]["units_failed"]
+    assert failed["unit"].endswith("Order.double:Method") and ("asked twice" in failed["reason"] or why in failed["reason"])
+    assert data["stats"]["unit_review"]["units_failed"] == 1 and data["stats"]["unit_review"]["units"] > 1
+    assert ("shop/m.py", 1) in [(i["path"], i["line"]) for i in data["issues"]]  # the rest of the review is there
+    assert any(n.startswith("UNIT REVIEW: 1 unit(s) left out") for n in data["notes"])
+
+
+def test_when_every_unit_fails_the_review_stops_with_the_reason(git_repo, monkeypatch):
+    """Nothing reviewed is never a clean pass: with no unit answered, the review stops (exit 2), saying why."""
+    repo = _shop(git_repo("shop"))
+    res = _units_review(repo, _units_answer(lambda _p: "the model went away"), monkeypatch)
+    assert res.exit_code == 2 and res.stdout.strip() == ""
+    assert "the unit review failed (RuntimeError: every unit failed; the first: the call for the unit" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        'I read `f"{name}"` and the dict {a: 1} first.\n{"verdict": "bug", "issues": []}',  # braces in the prose
+        'Here is my answer:\n```json\n{"verdict": "bug", "issues": []}\n```\nI hope the {notes} help.',  # a brace after
+        '{"note": "first, my notes"} and then {"verdict": "bug", "issues": []}',  # an object that is no answer, first
+    ],
+)
+def test_a_reply_with_prose_or_another_object_before_its_json_is_read(reply):
+    from code_intel.review.llm import _answer_object
+
+    assert _answer_object(reply)["verdict"] == "bug"
+
+
+def test_an_answer_that_parsed_before_parses_the_same():
+    from code_intel.review.llm import _answer_object
+
+    assert _answer_object('noise {"verdict": "no bug", "issues": [{"path": "a.py", "line": 1}]} noise')["issues"][0]["line"] == 1
+    assert _answer_object("no json at all") == {}

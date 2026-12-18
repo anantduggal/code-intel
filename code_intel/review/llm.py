@@ -415,14 +415,32 @@ class Drafts:
     walk: list[dict[str, Any]] = field(default_factory=list)
 
 
+_ANSWER_KEYS = frozenset({"verdict", "issues", "findings", "comments", "bugs", "verdicts", "walk", "wrong_at_this_commit"})
+
+
 def _answer_object(text: str) -> dict[str, Any]:
-    """The first JSON object in *text* (tolerant of prose around it); {} for none."""
-    m = re.search(r"\{.*\}", text or "", re.DOTALL)
+    """The JSON object in *text*, prose around it allowed; {} for none. First the span from the first "{" to the last
+    "}" (an answer as a whole); when that is not JSON (prose before it with a brace of its own, a note after it), each
+    object that decodes from a "{", the first with an answer's key (a verdict, issues, ...) or else the first one."""
+    text = text or ""
+    m = re.search(r"\{.*\}", text, re.DOTALL)
     try:
-        data = json.loads(m.group(0)) if m else {}
+        data = json.loads(m.group(0)) if m else None
     except json.JSONDecodeError:
-        return {}
-    return data if isinstance(data, dict) else {}
+        data = None
+    if isinstance(data, dict):
+        return data
+    decoder, first = json.JSONDecoder(), None
+    for start in (m.start() for m in re.finditer(r"\{", text)):
+        try:
+            found, _ = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(found, dict):
+            if _ANSWER_KEYS & found.keys():
+                return found
+            first = first if first is not None else found
+    return first or {}
 
 
 def parse_walk(text: str) -> list[dict[str, Any]]:
