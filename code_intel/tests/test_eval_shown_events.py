@@ -174,6 +174,13 @@ LONG = ("y" * 39 + "\n") * 100  # 4000 bytes of 40-byte lines, saved cut at 2000
             ["shop/b.py"],
         ),
         ("grep -n x shop/z.py; sed -n '1,400p' shop/cart.py", LONG, 0, [], ["shop/cart.py"]),  # after other output: none
+        (  # head's "==> f <==" lines are output too: the prefix's 50 lines are 1 + a.py's 40 + 2 + b.py's first 7
+            "head -n 40 shop/a.py shop/b.py",
+            "==> shop/a.py <==\n" + LONG,
+            0,
+            [("shop/a.py", 1, 40), ("shop/b.py", 1, 7)],
+            ["shop/b.py"],
+        ),
     ],
 )
 def test_a_read_saved_cut_is_credited_only_with_what_reached_the_model(script, output, budget, head, short):
@@ -228,6 +235,16 @@ def test_a_codex_draws_manifest_has_every_span_with_what_showed_it():
         {"path": "shop/cart.py", "side": "head", "start": 30, "end": 80, "by": "file_read"},
     ]
     assert (m["partial"], m["reasons"], m["calls"], m["commands"]) == (False, {}, 2, {"placed": 1})
+
+
+def test_a_grep_of_one_file_saved_cut_leaves_only_that_file_in_doubt():
+    rows = "".join(f"{k}:total\n" for k in range(1, 400))  # over 2000 chars: saved cut
+    m = se.manifest(codex(run("grep -n total shop/cart.py", rows)))
+    assert (m["partial"], m["partial_paths"], m["path_reasons"]) == (False, ["shop/cart.py"], {"cut": 1})
+    m = se.manifest(codex(run("cat shop/cart.py | grep -n total", rows)))
+    assert (m["partial"], m["partial_paths"]) == (False, ["shop/cart.py"])
+    many = "".join(f"shop/cart.py:{k}:total\n" for k in range(1, 200))
+    assert se.manifest(codex(run("grep -rn total shop", many)))["reasons"] == {"cut": 1}  # its other files: unknown
 
 
 def test_a_reply_saved_cut_makes_the_record_partial_but_a_read_whose_range_the_command_says_does_not():
