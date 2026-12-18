@@ -1525,8 +1525,8 @@ def _collect_receiver_hints(
             else:
                 unknown_targets(alias)
     hints = dict(declared)
-    for name, found in seen.items():
-        if name not in hints and (hint := _assignments_hint(name, found)) is not None:
+    for name, values in seen.items():
+        if name not in hints and (hint := _assignments_hint(name, values)) is not None:
             hints[name] = hint
     bound = set(declared) | set(seen) | param_names
 
