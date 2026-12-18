@@ -118,18 +118,21 @@ def test_after_a_failed_call_no_call_starts():
 
 
 def test_calls_at_once_overlap_and_keep_their_order():
+    # No clock: all six calls must be running at once to pass the barrier, and then they finish last call first.
+    inside = threading.Barrier(6)
+    finished = [threading.Event() for _ in range(6)]
+
     def call(n: int):
         def go() -> int:
-            time.sleep(0.2)
+            inside.wait(timeout=5)  # BrokenBarrierError unless all six run at once
+            if n + 1 < len(finished):
+                assert finished[n + 1].wait(timeout=5)  # the call after this one finishes first
+            finished[n].set()
             return n
 
         return go
 
-    t = time.perf_counter()
-    got = in_order([call(n) for n in range(6)], workers=6)
-    took = time.perf_counter() - t
-
-    assert got == list(range(6)) and took < 0.6  # six 0.2 s calls one after another take 1.2 s
+    assert in_order([call(n) for n in range(6)], workers=6) == list(range(6))
 
 
 def test_the_run_records_how_many_calls_it_made_at_once(change):
