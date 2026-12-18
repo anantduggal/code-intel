@@ -70,8 +70,9 @@ How each part is read:
 
 git reads almost any text as a date: "garbage" is now, and "8.1.6" is a date in 2006. So `since` is read as a ref
 first. When it is not a ref, it is read as a date only when it reads like one: words with a space ("30 days ago",
-"last week"), an ISO date (`2026-11-01`), or `yesterday`. The date must be in the past. Anything else is an error that
-says so. Ranges (`A..B`) are refused: the window always ends at HEAD, where the graph's lines are.
+"last week"), an ISO date (`2026-11-01`), or `yesterday`. An ISO date is that day's local midnight (an ISO date and
+time, that local time on that date), whatever the hour the command runs. The date must be in the past. Anything else
+is an error that says so. Ranges (`A..B`) are refused: the window always ends at HEAD, where the graph's lines are.
 
 ## Limits
 

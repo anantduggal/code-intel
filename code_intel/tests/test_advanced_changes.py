@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
-from code_intel.advanced.changes import changes, format_changes
+from code_intel.advanced.changes import _epoch, changes, format_changes
 from code_intel.advanced.mcp import register_advanced_tools
 from code_intel.constants import NodeKind
 from code_intel.db import KuzuAdapter
@@ -165,6 +167,38 @@ def test_a_date_opens_the_window_at_the_last_commit_before_it(shop):
     assert r.window is not None and r.window.sha == shas["save20"]
     assert r.window.label == f"2024-03-15 (2024-03-15: from {shas['save20'][:10]}, the last commit before it)"
     assert r.total_commits == 4
+
+
+@pytest.fixture
+def dst_zone(monkeypatch):
+    """Local time in America/Los_Angeles, a zone with daylight saving: 2024-03-15 is in daylight time (UTC-7) and the
+    winter is not (UTC-8), so a date read at today's offset, or at the current time of day, lands on another instant."""
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.mark.parametrize(
+    ("since", "utc"),
+    [
+        ("2024-03-15", "2024-03-15T07:00:00"),  # its midnight, in daylight time
+        ("2024-03-15 12:30", "2024-03-15T19:30:00"),
+        ("2024-03-15T12:30:05", "2024-03-15T19:30:05"),
+        ("2024-01-15", "2024-01-15T08:00:00"),  # its midnight, in winter time
+    ],
+)
+def test_a_calendar_date_is_its_own_local_time_whatever_the_hour_it_is_read(shop, dst_zone, since, utc):
+    _, repo, _, _ = shop
+    assert _epoch(repo, since) == int(datetime.fromisoformat(utc).replace(tzinfo=UTC).timestamp())
+
+
+def test_the_window_and_its_label_name_the_date_given_whatever_the_hour(shop, dst_zone):
+    adapter, repo, _, shas = shop
+    r = changes(adapter, "", "2024-03-15", repo=repo)
+    assert r.window is not None and r.window.sha == shas["save20"]
+    assert r.window.label.startswith("2024-03-15 (2024-03-15: from ")
 
 
 def test_a_date_before_the_first_commit_takes_the_whole_history(shop):

@@ -11,9 +11,10 @@ time. This reads the window between a point and HEAD:
   they match the graph, ranked by lines changed. A symbol whose every line is new is marked "new";
 - for a symbol, its callers and callees that changed in the window: a regression next door is the usual suspect.
 
-``since`` is a ref (a tag, a branch, a sha) or a date git reads ("30 days ago", "2026-11-01"); a date means the last
-commit before it. git reads almost any text as a date ("garbage" is now, "v8" is eight days ago), so a ref is tried
-first, a date must fall before now, and the answer always shows the commit and date the window starts from.
+``since`` is a ref (a tag, a branch, a sha) or a date ("30 days ago", "2026-11-01"); a date means the last commit
+before it, and a calendar date means its local midnight, whatever the hour the question is asked. git reads almost
+any text as a date ("garbage" is now, "v8" is eight days ago), so a ref is tried first, a date must fall before now,
+and the answer always shows the commit and date the window starts from.
 Nothing leaves the machine.
 """
 
@@ -48,6 +49,7 @@ _GIT_TIMEOUT_S = 60.0
 #: What is read as a date when it is not a ref: words ("30 days ago", "last week"), an ISO date, or "yesterday".
 #: git reads "8.1.6" as a date too, so a mistyped tag would otherwise open a window nobody asked for.
 _DATE = re.compile(r"\s|^\d{4}-\d{2}-\d{2}(?:[T ][\d:]+)?$|^yesterday$", re.IGNORECASE)
+_CALENDAR = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?$")  # a date, or a date and a time, no zone
 _FILE = "File"
 
 
@@ -226,6 +228,15 @@ def _date_window(repo: Path, text: str) -> Window:
 
 
 def _epoch(repo: Path, text: str) -> int:
+    """When *text* begins. A calendar date (or a date and a time) is read here, as local wall time on that date at
+    that date's own UTC offset (daylight saving included), a bare date at its midnight. git reads "2024-03-15" as
+    that day at the current time of day with today's offset, so the window, and the day its label names, would move
+    with the hour the question is asked. Anything else ("30 days ago", "yesterday") is git's reading."""
+    if _CALENDAR.match(text):
+        try:
+            return int(datetime.fromisoformat(text).timestamp())
+        except ValueError:  # not a real date ("2024-02-30"): git's reading, and its error, decide
+            pass
     out = run_git(repo, "rev-parse", f"--since={text}").strip()  # "--max-age=<epoch>"
     return int(out.rpartition("=")[2])
 
