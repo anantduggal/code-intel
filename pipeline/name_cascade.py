@@ -30,7 +30,7 @@ adds or removes one.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -130,17 +130,58 @@ def _alternation(names: Iterable[str]) -> str:
     return "|".join(re.escape(n) for n in sorted(names))
 
 
-#: An import statement, as text: at a line start (after indentation) or after ``;`` or ``:`` (``if T: import x``),
-#: ``from m import`` with a parenthesised list (a comment inside it is skipped whole, ``)`` and all) or a line
-#: (backslash continuations kept), or ``import`` and its line.
-#: A superset is safe (comments that read like imports match too); a statement it missed would not be.
-_IMPORT_STATEMENT = re.compile(
-    r"(?:^|[;:])[ \t]*(?:from[ \t]+[.\w]+[ \t]+import[ \t]*(?:\((?:#[^\n]*|[^)#])*\)|(?:[^\n\\]|\\\n)*)|import[ \t]+(?:[^\n\\;]|\\\n)*)",
-    re.MULTILINE,
-)
+#: What precedes an ``import`` that starts a statement: the logical line's start (after indentation) or ``;`` or ``:``
+#: (``if TYPE_CHECKING: from m import name``), and ``from <module>`` for a from-import.
+_IMPORT_HEAD = re.compile(r"(?:^|[;:])[ \t]*(?:from[ \t]+[.\w]+[ \t]+)?$", re.MULTILINE)  # ^: a line's start too
 
 
-def _matcher(names: ChangedNames) -> Callable[[str], bool] | None:
+def _line_start(text: str, at: int) -> int:
+    """Where the logical line holding ``at`` starts (physical lines ending in a backslash join the next)."""
+    begin = text.rfind("\n", 0, at) + 1
+    while begin >= 2 and text[begin - 2] == "\\":
+        begin = text.rfind("\n", 0, begin - 1) + 1
+    return begin
+
+
+def _list_end(text: str, i: int) -> int:
+    """The ``)`` closing the parenthesised import list opened at ``i``; a comment's ``)`` does not count."""
+    while i < len(text) and text[i] != ")":
+        i = text.find("\n", i) if text[i] == "#" else i + 1
+        i = len(text) if i < 0 else i
+    return i
+
+
+def _logical_end(text: str, at: int) -> int:
+    """The end of the logical line holding ``at`` (a line ending in a backslash runs on)."""
+    end = text.find("\n", at)
+    while end > 0 and text[end - 1] == "\\":
+        end = text.find("\n", end + 1)
+    return len(text) if end < 0 else end
+
+
+def _statement_end(text: str, at: int) -> int:
+    """The end of the import whose names start at ``at``: a parenthesised list's ``)``, else the logical line's end."""
+    i = at
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    return _list_end(text, i) if i < len(text) and text[i] == "(" else _logical_end(text, at)
+
+
+def _import_spans(text: str) -> Iterator[tuple[int, int]]:
+    """The spans of the names each import statement of the file lists (found from its few ``import`` words)."""
+    at = text.find("import")
+    while at >= 0:
+        after = at + len("import")
+        word = (at == 0 or not (text[at - 1].isalnum() or text[at - 1] == "_")) and not (
+            after < len(text) and (text[after].isalnum() or text[after] == "_")
+        )
+        if word and _IMPORT_HEAD.search(text, _line_start(text, at), at):
+            yield after, _statement_end(text, after)
+        at = text.find("import", after)
+
+
+@dataclass
+class _Matcher:
     """Whether a file's text may resolve differently after the change.
 
     A module stem counts anywhere, as a whole identifier. A definition name counts only where another file can bind
@@ -149,34 +190,38 @@ def _matcher(names: ChangedNames) -> Callable[[str], bool] | None:
     types resolve a bare name only through the file itself or its imports (pipeline/type_names.TypeNames.resolve);
     ``x.name`` is a typed receiver or a member of an imported module, which the edge and type-source cascades cover.
     A local variable, a parameter, a comment or a string that only reads like the name binds nothing.
+
+    Cheapest test first: a whole-word search drops most files at once; the file's import statements are found from its
+    few ``import`` words; only then is the text scanned for bare calls.
     """
-    defs = names.definitions - names.modules
-    stems = re.compile(r"\b(?:" + _alternation(names.modules) + r")\b") if names.modules else None
-    in_import = re.compile(r"\b(?:" + _alternation(defs) + r")\b") if defs else None
-    callable_ = sorted(defs - BUILTIN_BLOCKLIST)
-    called = (
-        re.compile(r"(?<![.\w])(?:" + _alternation(callable_) + r")\s*\(|@[ \t]*(?:" + _alternation(callable_) + r")\b")
-        if callable_
-        else None
-    )
-    if stems is None and in_import is None:
-        return None
 
-    def matches(text: str) -> bool:
-        if stems is not None and stems.search(text):
-            return True
-        if called is not None and called.search(text):
-            return True
-        return in_import is not None and any(in_import.search(m.group(0)) for m in _IMPORT_STATEMENT.finditer(text))
+    names: ChangedNames
 
-    return matches
+    def __post_init__(self) -> None:
+        defs, stems = self.names.definitions - self.names.modules, self.names.modules
+        self.word = re.compile(r"\b(?:" + _alternation(defs | stems) + r")\b")
+        self.stems = re.compile(r"\b(?:" + _alternation(stems) + r")\b") if stems else None
+        self.defs = re.compile(r"\b(?:" + _alternation(defs) + r")\b") if defs else None
+        callable_ = defs - BUILTIN_BLOCKLIST
+        alt = _alternation(callable_)
+        self.calls = re.compile(r"\b(?:" + alt + r")\s*\(|@[ \t]*(?:" + alt + r")\b") if callable_ else None
+
+    def __call__(self, text: str) -> bool:
+        if not self.word.search(text):
+            return False
+        if self.stems is not None and self.stems.search(text):
+            return True
+        if self.defs is not None and any(self.defs.search(text, a, b) for a, b in _import_spans(text)):
+            return True
+        # a bare call or decorator: not ``x.name(...)``, whose name follows a dot
+        return self.calls is not None and any(m.start() == 0 or text[m.start() - 1] != "." for m in self.calls.finditer(text))
 
 
 def files_mentioning(repo_path: Path, names: ChangedNames, candidates: Iterable[str]) -> set[str]:
-    """Candidate files that may resolve differently after the change (:func:`_matcher`): one read of each."""
-    matches = _matcher(names)
-    if matches is None:
+    """Candidate files that may resolve differently after the change (:class:`_Matcher`): one read of each."""
+    if not names:
         return set()
+    matches = _Matcher(names)
     hits: set[str] = set()
     for f in candidates:
         try:

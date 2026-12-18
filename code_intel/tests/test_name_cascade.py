@@ -120,7 +120,8 @@ def test_a_definition_name_counts_only_where_another_file_can_bind_it(tmp_path) 
         "bare.py": "def f():\n    return render_total(1)\n",
         "decorated.py": "@render_total\ndef f():\n    pass\n",
         "imported.py": "from shop.helpers import render_total\n",
-        "multiline.py": "from shop.helpers import (\n    fmt,  # see (a)\n    render_total,\n)\n",
+        "multiline.py": '"""Helpers."""\nfrom shop.helpers import (\n    fmt,  # import order: see (a)\n    render_total,\n)\n',
+        "deferred.py": "def f():\n    from shop.helpers import render_total\n    return 1\n",
         "inline.py": "if TYPE_CHECKING: from shop.helpers import render_total\n",
         "builtin_import.py": "from shop.helpers import len\n",
         "pkg_attr.py": "import reminders\n\nreminders.send()\n",
@@ -130,8 +131,8 @@ def test_a_definition_name_counts_only_where_another_file_can_bind_it(tmp_path) 
         (tmp_path / name).write_text(text)
     names = ChangedNames(frozenset({"render_total", "len"}), frozenset({"reminders"}))
     hits = files_mentioning(tmp_path, names, sorted(files))
-    assert hits == {"bare.py", "decorated.py", "imported.py", "multiline.py", "inline.py", "builtin_import.py",
-                    "pkg_attr.py", "stem_attr.py"}
+    assert hits == {"bare.py", "decorated.py", "imported.py", "multiline.py", "deferred.py", "inline.py",
+                    "builtin_import.py", "pkg_attr.py", "stem_attr.py"}
 
 
 CART_CLASS = "class Cart:\n    def total(self):\n        return 1\n"
