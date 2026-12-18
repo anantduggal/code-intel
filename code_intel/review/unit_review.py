@@ -496,6 +496,7 @@ class _Side:
         self.read = read
         self._tokens: dict[str, list[tuple[int, int, int, str]] | None] = {}
         self._trees: dict[str, ast.Module | None] = {}
+        self._placements: dict[tuple[str, str], _Placement | None] = {}
 
     def tokens(self, path: str) -> list[tuple[int, int, int, str]] | None:
         """The file's code tokens as (line, block depth, type, text); None when it does not tokenize."""
@@ -512,14 +513,21 @@ class _Side:
                 self._trees[path] = None
         return self._trees[path]
 
+    def placement(self, path: str, scope: str) -> _Placement | None:
+        """The order of one scope of the file (:func:`_placement`); None when the file does not parse."""
+        if (path, scope) not in self._placements:
+            tree = self.tree(path)
+            self._placements[path, scope] = None if tree is None else _placement(tree, scope)
+        return self._placements[path, scope]
+
 
 def _skip_reason(share: _Share, path: str, old: _Side, new: _Side) -> str | None:
     """Why the share makes no unit, or None when it is a change of code. Its owner's code is compared as Python tokens
     on both sides: comments, blank lines, the owner's docstring and whitespace inside a line drop out, while the order
     of statements, their indentation (block structure) and every string stay. A def moved to another file is never
-    trivial: its place changed. Nor is a def or statement moved across the other in its scope (:func:`_placed_alike`):
-    a def moved below the module line that uses it at import time breaks the import. A side that does not tokenize is
-    a change."""
+    trivial: its place changed. Nor is a def or statement moved across the other in its scope, or a def moved below code
+    that reads it when it runs (:func:`_placed_alike`): a def moved below the module line that uses it at import time
+    breaks the import. A side that does not tokenize is a change."""
     if share.old_path and share.old_path != path and share.removed and share.added:
         return None
     old_path = share.old_path or path
@@ -531,7 +539,7 @@ def _skip_reason(share: _Share, path: str, old: _Side, new: _Side) -> str | None
     removed = Counter(t.rstrip() for t in share.removed.values() if _code(t))
     if not added and not removed:  # only comments and blank lines: nothing moved that runs
         return TRIVIAL
-    if not all(_placed_alike(old.tree(old_path), new.tree(path), s) for s in _scopes(share)):
+    if not all(_placed_alike(old.placement(old_path, s), new.placement(path, s)) for s in _scopes(share)):
         return None
     return MOVED if added and added == removed else TRIVIAL
 
@@ -546,31 +554,91 @@ def _scopes(share: _Share) -> list[str]:
     return [parent, qual] if kind == "class" else [parent]
 
 
-def _placed_alike(old_tree: ast.Module | None, new_tree: ast.Module | None, scope: str) -> bool:
-    """Whether every statement of *scope* has the same defs above it on both sides. Only defs and statements that both
-    sides have count: defs moved past each other are alike, a def or a statement moved across the other is not. A side
-    that does not parse is not alike."""
-    if old_tree is None or new_tree is None:
+@dataclass(frozen=True)
+class _Placement:
+    """The order of one scope's defs and statements: for each statement (its syntax tree, without positions, comments
+    or whitespace, and which copy of it it is) the names of the scope's defs and classes above it; all of their names;
+    and, per name, how many of the scope's defs and statements read it when they run before any def of that name above
+    them (:func:`_reads_when_run`)."""
+
+    above: dict[tuple[str, int], frozenset[str]]
+    names: frozenset[str]
+    early: Counter[str]
+
+
+def _placed_alike(base: _Placement | None, head: _Placement | None) -> bool:
+    """Whether a scope's defs and statements sit alike on both sides. Only defs and statements that both sides have
+    count. Every statement must have the same defs above it: defs moved past each other are alike, a def or a statement
+    moved across the other is not. And the same defs must be read, when the scope runs, before they are defined: so a
+    def moved below a statement that uses it is a change even when the change also edits that statement, and so is a
+    decorator or a base class moved below its user. Early reads are counted per name, so a second reader moved above
+    the def (its name read early already, as an import's) is a change too. A side that does not parse is not alike."""
+    if base is None or head is None:
         return False
-    base, head = _defined_before(old_tree, scope), _defined_before(new_tree, scope)
-    names = base[1] & head[1]
-    return all(base[0][s] & names == head[0][s] & names for s in base[0].keys() & head[0].keys())
+    names = base.names & head.names
+    if {n: k for n, k in base.early.items() if n in names} != {n: k for n, k in head.early.items() if n in names}:
+        return False
+    return all(base.above[s] & names == head.above[s] & names for s in base.above.keys() & head.above.keys())
 
 
-def _defined_before(tree: ast.Module, scope: str) -> tuple[dict[str, frozenset[str]], frozenset[str]]:
-    """For each statement of *scope* (its syntax tree, without positions, comments or whitespace), the names of the
-    scope's defs and classes above it; and all of their names."""
+def _placement(tree: ast.Module, scope: str) -> _Placement:
+    """The :class:`_Placement` of *scope* (a dotted class qual; "" is the module) in *tree*."""
     body = tree.body
     for name in filter(None, scope.split(".")):
         body = next((n.body for n in body if isinstance(n, ast.ClassDef) and n.name == name), [])
+    lazy = _defers_annotations(tree)
     seen: set[str] = set()
-    above: dict[str, frozenset[str]] = {}
+    above: dict[tuple[str, int], frozenset[str]] = {}
+    copies: Counter[str] = Counter()
+    early: Counter[str] = Counter()
     for node in body:
+        early.update(_reads_when_run(node, lazy) - seen)
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             seen.add(node.name)
-        else:
-            above.setdefault(ast.dump(node), frozenset(seen))
-    return above, frozenset(seen)
+            continue
+        key = ast.dump(node)
+        above[key, copies[key]] = frozenset(seen)  # each copy of a repeated statement in its own place
+        copies[key] += 1
+    return _Placement(above, frozenset(seen), early)
+
+
+def _reads_when_run(node: ast.AST, lazy: bool) -> set[str]:
+    """The names *node* reads when it runs: a statement's, a def's decorators and defaults, a class's bases and body.
+    Never a function's or a lambda's body, which runs at a call; nor an annotation when *lazy* (the module defers
+    them)."""
+    out: set[str] = set()
+    todo = [node]
+    while todo:
+        n = todo.pop()
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+            out.add(n.id)
+        todo.extend(_run_parts(n, lazy))
+    return out
+
+
+def _run_parts(n: ast.AST, lazy: bool) -> list[ast.AST]:
+    """The parts of *n* that run when *n* runs (:func:`_reads_when_run`)."""
+    if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+        a = n.args
+        notes = [] if lazy or isinstance(n, ast.Lambda) else _annotations(n)
+        return [*getattr(n, "decorator_list", []), *a.defaults, *filter(None, a.kw_defaults), *notes]
+    if isinstance(n, ast.AnnAssign) and lazy:
+        return [n.target, *filter(None, [n.value])]
+    return list(ast.iter_child_nodes(n))
+
+
+def _annotations(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.expr]:
+    """A def's parameter and return annotations."""
+    a = fn.args
+    params = [*a.posonlyargs, *a.args, *filter(None, [a.vararg]), *a.kwonlyargs, *filter(None, [a.kwarg])]
+    return [x for x in (*(p.annotation for p in params), fn.returns) if x is not None]
+
+
+def _defers_annotations(tree: ast.Module) -> bool:
+    """Whether the module has ``from __future__ import annotations``: its annotations are then never run."""
+    return any(
+        isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names) for n in tree.body
+    )
 
 
 def _code(text: str) -> bool:
