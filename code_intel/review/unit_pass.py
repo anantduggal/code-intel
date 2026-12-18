@@ -1,0 +1,275 @@
+"""Unit review: the model reviews ONE changed unit at a time, then one call per finding verifies it.
+
+code-intel splits the change into units (each changed function, method, class block or module block, with its diff,
+its whole new body and, with the graph, its direct callers, callees, tests and linked changed units:
+:func:`code_intel.review.unit_review.review_units`). A reply that shows dozens of places at once is skimmed; a unit
+alone, with one generic question set, is read. Each unit gets its own model call; every claim goes through the
+review's answer as any model's claims do (grounding, the same-place dedupe). Then each finding gets one verify call,
+by the other model family: is it wrong at this commit? A "yes" that quotes code the checker was shown drops it;
+anything else keeps it. What each unit and each verify call did is kept in the report's stats.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from code_intel.review.issues import Issue
+    from code_intel.review.model import Report
+
+MAX_UNITS = 40  # units reviewed per change; past this the largest changes go first and the rest are recorded as cut
+VERIFY_LINES = 12  # lines each side of a finding shown to its verify call
+
+#: The question set when no prompt module is installed (:mod:`code_intel.review.unit_prompts` replaces it): generic,
+#: the same for every unit, keyed to no particular bug.
+UNIT_PROMPT = """You are reviewing ONE changed unit of a code change before it merges: {unit}.{description}
+
+THE UNIT'S DIFF:
+{diff}
+
+ITS WHOLE NEW BODY (head line numbers):
+{body}
+{context}
+Answer from the code above:
+1. Does the change break what a caller expects (values, None, empty, exceptions, types, order)?
+2. Does it break an error path (an exception now raised, unhandled, swallowed, or of another type)?
+3. Does it break state or data consistency (a write without its paired write, a partial update, stale state)?
+4. Does it break concurrency (check then act on shared state, a lock not held)?
+5. Did it leave something that should have changed with it (another caller, a sibling, a test, a config)?
+
+Answer with one JSON object and nothing else:
+{{"verdict": "bug" or "no bug", "issues": [{{"path": "<file>", "line": <line>, "what": "<ONE sentence: what goes \
+wrong, for which input or caller>", "evidence": [{{"path": "<file>", "line": <line>, "text": "<the line that shows \
+it>"}}], "fix": "<one sentence>", "confidence": <0-10>}}]}}. "issues" is [] when the verdict is "no bug"."""
+
+VERIFY_PROMPT = """You are checking ONE finding of a code review. Is it WRONG at this commit: does the code below NOT \
+behave as the finding says?
+
+FINDING: {finding}
+
+THE CODE AROUND IT (head):
+{code}
+
+ITS UNIT'S BODY:
+{body}
+
+THE UNIT'S DIFF:
+{diff}
+
+Answer with one JSON object and nothing else: {{"wrong_at_this_commit": "yes" or "no" or "unsure", "proof": "<one \
+line of the code above that shows it, copied exactly>"}}."""
+
+_CONTEXT = (
+    ("linked", "OTHER CHANGED UNITS IT CALLS OR IS CALLED BY"),
+    ("callers", "ITS DIRECT CALLERS"),
+    ("callees", "ITS DIRECT CALLEES"),
+    ("tests", "THE TESTS THAT REACH IT"),
+)
+
+
+class _Blank(dict):
+    """A template's fields: a field the unit does not give reads as empty."""
+
+    def __missing__(self, key: str) -> str:
+        return ""
+
+
+def _prompt_module() -> Any | None:
+    """:mod:`code_intel.review.unit_prompts` (the question set and the verify prompt) when installed, else None."""
+    try:
+        from code_intel.review import unit_prompts  # pyright: ignore[reportAttributeAccessIssue]
+    except ImportError:
+        return None
+    return unit_prompts
+
+
+def prompts() -> tuple[str, str]:
+    """The unit and verify templates of this module's fallback (the prompt module renders its own)."""
+    return UNIT_PROMPT, VERIFY_PROMPT
+
+
+def build_units(report: Report, *, graph: bool) -> tuple[list[Any], list[Any]]:
+    """The change's units and the changes no unit holds (:func:`code_intel.review.unit_review.review_units`)."""
+    from code_intel.review import unit_review  # pyright: ignore[reportAttributeAccessIssue]
+
+    made = unit_review.review_units(report, graph=graph)
+    units, skipped = made if isinstance(made, tuple) else (made, getattr(made, "skipped", []))
+    return list(units), list(skipped)
+
+
+def render_unit(unit: Any, *, graph: bool, description: str = "") -> str:
+    """The unit's prompt: the prompt module's ``unit_prompt`` when installed (without the graph, its four graph parts
+    are None, so the arms differ in the context block alone; with it, an empty part is code-intel finding none), else
+    this module's template."""
+    mod = _prompt_module()
+    if mod is None or not callable(getattr(mod, "unit_prompt", None)):
+        return unit_prompt(unit, UNIT_PROMPT, description)
+    f = unit.fields()
+    parts = {k: (str(f.get(k, "")) if graph else None) for k in ("callers", "callees", "tests", "linked")}
+    return mod.unit_prompt(
+        unit=str(f.get("unit", "")), diff=str(f.get("diff", "")), body=str(f.get("body", "")), description=description, **parts
+    )
+
+
+def render_verify(*, finding: str, code: str, body: str, diff: str) -> str:
+    """The verify prompt: the prompt module's ``verify_prompt`` when installed, else this module's template."""
+    mod = _prompt_module()
+    if mod is not None and callable(getattr(mod, "verify_prompt", None)):
+        return mod.verify_prompt(finding=finding, code=code, body=body, diff=diff)
+    return VERIFY_PROMPT.format_map(_Blank(finding=finding, code=code, body=body, diff=diff))
+
+
+def unit_prompt(unit: Any, template: str, description: str = "") -> str:
+    """The unit's prompt from *template*, filled from its fields; a ``{context}`` slot gets its graph sections."""
+    fields = _Blank(unit.fields())
+    fields["description"] = f"\n\nTHE CHANGE'S DESCRIPTION:\n{description}" if description else ""
+    blocks = [f"\n{title}:\n{fields[key]}" for key, title in _CONTEXT if fields.get(key)]
+    fields.setdefault("context", "".join(blocks))
+    return template.format_map(fields)
+
+
+@dataclass
+class UnitRun:
+    """What the units' calls answered: the claims (each with its unit's id), and a record per unit."""
+
+    issues: list[dict[str, Any]] = field(default_factory=list)
+    records: list[dict[str, Any]] = field(default_factory=list)
+    units: list[Any] = field(default_factory=list)
+    skipped: list[Any] = field(default_factory=list)
+    calls: int = 0
+    seconds: float = 0.0
+
+
+def run(
+    report: Report,
+    complete: Callable[[str, str], str],
+    model: str,
+    *,
+    graph: bool = True,
+    draws: int = 1,
+    description: str = "",
+    max_units: int = MAX_UNITS,
+    log: Callable[[str], None] = lambda _m: None,
+) -> UnitRun:
+    """Review each unit alone: one call per unit and draw. A place any draw raised is kept once (the first wording)."""
+    from code_intel.review.llm import _answer_object, _near, parse_issues
+
+    started = time.perf_counter()
+    units, skipped = build_units(report, graph=graph)
+    if len(units) > max_units:  # the largest changes first; the rest recorded as cut
+        order = sorted(units, key=lambda u: -len(str(u.fields().get("diff", "")).splitlines()))
+        kept = {id(u) for u in order[:max_units]}
+        skipped += [{"unit": u.id, "reason": f"past {max_units} units"} for u in units if id(u) not in kept]
+        units = [u for u in units if id(u) in kept]
+    out = UnitRun(units=units, skipped=skipped)
+    log(f"unit review: {len(units)} unit(s), {draws} draw(s) each")
+    for unit in units:
+        t = time.perf_counter()
+        prompt = render_unit(unit, graph=graph, description=description)
+        raised: list[dict[str, Any]] = []
+        verdicts: list[str] = []
+        for _ in range(max(1, draws)):
+            text = complete(prompt, model)
+            out.calls += 1
+            verdicts.append(str(_answer_object(text).get("verdict", "")).strip().lower())
+            raised += [c | {"unit": unit.id} for c in parse_issues(text) if not any(_near(c, r) for r in raised)]
+        out.issues += [c for c in raised if not any(_near(c, d) for d in out.issues)]
+        out.records.append(
+            {
+                "id": unit.id,
+                "kind": getattr(unit, "kind", ""),
+                "path": getattr(unit, "path", ""),
+                "span": list(getattr(unit, "span", ()) or ()),
+                "tokens": getattr(unit, "tokens", 0),
+                "verdict": "bug" if "bug" in verdicts else (verdicts[0] if verdicts else ""),
+                "issues": [{"path": c.get("path", ""), "line": c.get("line"), "what": str(c.get("what", ""))[:160]} for c in raised],
+                "seconds": round(time.perf_counter() - t, 3),
+            }
+        )
+    out.seconds = time.perf_counter() - started
+    return out
+
+
+def _unit_of(units: list[Any], issue: Issue) -> Any | None:
+    """The unit an issue's place sits in (its path, its span), or None."""
+    for u in units:
+        span = tuple(getattr(u, "span", ()) or ())
+        if getattr(u, "path", "") == issue.path and len(span) == 2 and issue.line is not None and span[0] <= issue.line <= span[1]:
+            return u
+    return None
+
+
+def _around(repo: Path, report: Report, path: str, line: int | None) -> str:
+    """The head's lines around *line* of *path*, numbered ("" without a line)."""
+    if line is None:
+        return ""
+    if report.context is not None:
+        lines = report.context.head.lines(path)
+    else:
+        from code_intel.review.snapshot import git
+
+        lines = str(git(repo, "show", f"{report.head_sha}:{path}", check=False)).splitlines()
+    lo, hi = max(1, line - VERIFY_LINES), min(len(lines), line + VERIFY_LINES)
+    return "\n".join(f"{n:5d}  {lines[n - 1]}" for n in range(lo, hi + 1))
+
+
+def verify(
+    repo: Path, report: Report, issues: list[Issue], units: list[Any], complete: Callable[[str, str], str], model: str
+) -> tuple[list[Issue], list[dict[str, Any]]]:
+    """One verify call per finding (:data:`VERIFY_PROMPT`): kept unless the answer is "yes, wrong at this commit" with
+    a quoted line of the code it was shown. Returns the kept issues and one record per finding."""
+    from code_intel.review.llm import _answer_object
+
+    kept: list[Issue] = []
+    records: list[dict[str, Any]] = []
+    for issue in issues:
+        unit = _unit_of(units, issue)
+        fields = _Blank(unit.fields()) if unit is not None else _Blank()
+        code = _around(repo, report, issue.path, issue.line)
+        shown = "\n".join((code, fields["body"], fields["diff"]))
+        place = f"{issue.path}:{issue.line}" if issue.line else issue.path
+        prompt = render_verify(finding=f"{place}: {issue.what}", code=code, body=fields["body"], diff=fields["diff"])
+        try:
+            answer = _answer_object(complete(prompt, model))
+        except Exception as exc:  # noqa: BLE001 -- a verify call that fails keeps its finding, marked
+            answer = {"wrong_at_this_commit": "unsure", "proof": f"verify failed: {type(exc).__name__}"}
+        said = str(answer.get("wrong_at_this_commit", "")).strip().lower()
+        proof = " ".join(str(answer.get("proof", "")).split())
+        quoted = bool(proof) and proof in " ".join(shown.split())
+        if said == "yes" and quoted:
+            outcome = "dropped"
+        else:
+            outcome = {"no": "confirmed", "yes": "unquoted-yes"}.get(said, "unsure")
+            issue.why += f"; verify ({model}): {outcome}" + (f": {proof}" if proof else "")
+            kept.append(issue)
+        records.append(
+            {"unit": getattr(unit, "id", ""), "path": issue.path, "line": issue.line, "outcome": outcome, "kept": outcome != "dropped"}
+        )
+    return kept, records
+
+
+def record(report: Report, run_: UnitRun, verify_records: list[dict[str, Any]], *, graph: bool, verify_calls: int) -> None:
+    """The run in the report's stats: ``unit_review`` (counts) and ``units``: one record per unit, in review order:
+    {id, kind, path, span, tokens, verdict, issues: [{path, line, what}] its call raised, verify: [{path, line,
+    outcome, kept}] for each grounded finding in its span, seconds}. Grounding runs before the verify calls."""
+    by_unit: dict[str, list[dict[str, Any]]] = {}
+    for r in verify_records:
+        by_unit.setdefault(str(r["unit"]), []).append({k: r[k] for k in ("path", "line", "outcome", "kept")})
+    for rec in run_.records:
+        rec["verify"] = by_unit.get(str(rec["id"]), [])
+    if "" in by_unit:  # findings in no unit (a claim placed outside every unit's span)
+        report.stats["unit_review_unplaced_verify"] = by_unit[""]
+    report.stats["units"] = run_.records
+    report.stats["unit_review"] = {
+        "graph": graph,
+        "units": len(run_.units),
+        "skipped": len(run_.skipped),
+        "model_calls": run_.calls,
+        "verify_calls": verify_calls,
+        "seconds": round(run_.seconds, 3),
+    }

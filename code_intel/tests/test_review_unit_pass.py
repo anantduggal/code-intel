@@ -1,0 +1,197 @@
+"""Unit review: one model call per unit with one generic question set, one verify call per finding, and what each did
+kept in the report. The unit builder is a stand-in here (its own specs cover it); the models are fakes."""
+
+from __future__ import annotations
+
+import json
+import sys
+import types
+from dataclasses import dataclass, field
+
+import pytest
+from click.testing import CliRunner
+
+import code_intel.review as review_pkg
+from code_intel.cli import cli
+from code_intel.review import backend, unit_pass
+
+CART = "def total(items):\n    return sum(items)\n\n\ndef count(items):\n    return len(items)\n"
+CART_HEAD = (
+    "def total(items):\n    if not items:\n        return None\n    return sum(items)\n\n\ndef count(items):\n    return len(items) + 0\n"
+)
+
+
+@dataclass
+class StandIn:
+    id: str
+    path: str
+    span: tuple[int, int]
+    kind: str = "function"
+    qual: str = ""
+    tokens: int = 40
+    cut: list[str] = field(default_factory=list)
+    graph: bool = True
+
+    def fields(self) -> dict[str, str]:
+        callers = "shop/api.py:5  return total(items) + 1" if self.graph else ""
+        return {
+            "unit": f"{self.id} ({self.path}:{self.span[0]}-{self.span[1]})",
+            "diff": f"+ changed in {self.id}",
+            "body": "    1  def total(items):\n    2      if not items:\n    3          return None",
+            "callers": callers,
+        }
+
+    def spans(self) -> list[tuple[str, int, int, str]]:
+        return [(self.path, self.span[0], self.span[1], "body")]
+
+
+@pytest.fixture
+def shop(git_repo):
+    repo = git_repo("shop")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/cart.py", CART)
+    repo.commit("cart")
+    repo.write("shop/cart.py", CART_HEAD)
+    repo.commit("an empty cart has no total")
+    return repo
+
+
+@pytest.fixture
+def units(monkeypatch):
+    """The builder's stand-in: two units of shop/cart.py; ``graph`` is recorded as the run asked for it."""
+    asked: list[bool] = []
+
+    def review_units(_report, *, graph=True, max_tokens=6000):
+        asked.append(graph)
+        return [StandIn("total", "shop/cart.py", (1, 4), graph=graph), StandIn("count", "shop/cart.py", (7, 8), graph=graph)], [
+            {"path": "README.md", "reason": "not Python"}
+        ]
+
+    stub = types.ModuleType("code_intel.review.unit_review")
+    stub.review_units = review_units  # pyright: ignore[reportAttributeAccessIssue]
+    monkeypatch.setitem(sys.modules, "code_intel.review.unit_review", stub)
+    monkeypatch.setattr(review_pkg, "unit_review", stub, raising=False)
+    return asked
+
+
+NONE_TOTAL = {
+    "path": "shop/cart.py",
+    "line": 3,
+    "what": "total() returns None for an empty cart; a caller adding 1 raises TypeError.",
+    "evidence": [{"path": "shop/cart.py", "line": 3, "text": "return None"}],
+    "fix": "Return 0.",
+    "confidence": 8,
+}
+
+
+def test_each_unit_is_asked_alone_with_its_own_fields_and_a_place_any_draw_raised_is_kept_once(shop, units):
+    from code_intel.review.engine import review
+
+    prompts: list[str] = []
+
+    def complete(prompt: str, _model: str) -> str:
+        prompts.append(prompt)
+        if "count (shop/cart.py" in prompt:
+            return json.dumps({"verdict": "no bug", "issues": []})
+        return json.dumps({"verdict": "bug", "issues": [NONE_TOTAL]})
+
+    ran = unit_pass.run(review(shop.path, "HEAD~1..HEAD"), complete, "m", draws=2)
+    assert len(prompts) == 4 and ran.calls == 4  # one call per unit and draw
+    assert "+ changed in total" in prompts[0] and "ITS DIRECT CALLERS" in prompts[0] and "count" not in prompts[0].split("\n")[0]
+    assert [(c["path"], c["line"], c["unit"]) for c in ran.issues] == [("shop/cart.py", 3, "total")]  # once, over draws
+    assert [(r["id"], r["verdict"], len(r["issues"])) for r in ran.records] == [("total", "bug", 1), ("count", "no bug", 0)]
+    assert ran.skipped == [{"path": "README.md", "reason": "not Python"}]
+
+
+def test_without_the_graph_a_unit_is_its_diff_and_body_alone(shop, units):
+    from code_intel.review.engine import review
+
+    prompts: list[str] = []
+    unit_pass.run(
+        review(shop.path, "HEAD~1..HEAD", graphs=False), lambda p, _m: prompts.append(p) or '{"verdict": "no bug"}', "m", graph=False
+    )
+    assert units == [False] and all("ITS DIRECT CALLERS" not in p for p in prompts) and "+ changed in total" in prompts[0]
+
+
+@pytest.mark.parametrize(
+    "said, proof, outcome, kept",
+    [
+        ("yes", "return sum(items)", "dropped", False),  # wrong at this commit, quoting code it was shown
+        ("yes", "a line it was not shown", "unquoted-yes", True),
+        ("no", "return None", "confirmed", True),
+        ("maybe", "", "unsure", True),
+    ],
+)
+def test_one_verify_call_per_finding_drops_it_only_on_a_yes_that_quotes_shown_code(shop, units, said, proof, outcome, kept):
+    from code_intel.review.engine import review
+    from code_intel.review.issues import Issue
+
+    report = review(shop.path, "HEAD~1..HEAD")
+    asked: list[str] = []
+
+    def check(prompt: str, _model: str) -> str:
+        asked.append(prompt)
+        return json.dumps({"wrong_at_this_commit": said, "proof": proof})
+
+    issue = Issue("minor", "shop/cart.py", 3, NONE_TOTAL["what"])
+    made, _ = unit_pass.build_units(report, graph=True)
+    out, records = unit_pass.verify(shop.path, report, [issue], made, check, "checker-x")
+    assert len(asked) == 1 and "shop/cart.py:3: total() returns None" in asked[0]
+    assert "    3          return None" in asked[0]  # the head's lines around it, numbered
+    assert (len(out) == 1) is kept and records == [{"unit": "total", "path": "shop/cart.py", "line": 3, "outcome": outcome, "kept": kept}]
+
+
+def test_the_review_command_runs_units_verifies_and_records_each(shop, units, monkeypatch):
+    def complete(prompt: str, _model: str) -> str:
+        found = [NONE_TOTAL] if "total (shop/cart.py" in prompt else []
+        return json.dumps({"verdict": "bug" if found else "no bug", "issues": found})
+
+    def check(prompt: str, _model: str) -> str:
+        return json.dumps({"wrong_at_this_commit": "no", "proof": "return None"})
+
+    monkeypatch.setattr(backend, "pick", lambda _name: ("fake", complete))
+    monkeypatch.setattr(backend, "checker", lambda _name: ("fake", check, "checker-x"))
+    res = CliRunner().invoke(
+        cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--units", "--draws", "1", "--format", "json"]
+    )
+    assert res.exit_code == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert [(i["path"], i["line"]) for i in data["issues"] if not i.get("candidate")] == [("shop/cart.py", 3)]
+    stats = data["stats"]
+    assert stats["unit_review"] == stats["unit_review"] | {"graph": True, "units": 2, "skipped": 1, "model_calls": 2, "verify_calls": 1}
+    total = next(r for r in stats["units"] if r["id"] == "total")
+    assert total["verdict"] == "bug" and total["verify"] == [{"path": "shop/cart.py", "line": 3, "outcome": "confirmed", "kept": True}]
+
+
+def test_dump_units_prints_every_unit_and_calls_no_model(shop, units, monkeypatch):
+    monkeypatch.setattr(backend, "pick", lambda _name: pytest.fail("no model for a dump"))
+    res = CliRunner().invoke(
+        cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--units", "--dump-units", "--no-graph-context"]
+    )
+    assert res.exit_code == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert data["graph"] is False and [u["id"] for u in data["units"]] == ["total", "count"]
+    assert data["units"][0]["spans"] == [["shop/cart.py", 1, 4, "body"]] and data["skipped"] == [
+        {"path": "README.md", "reason": "not Python"}
+    ]
+
+
+def test_the_unit_flags_need_units_and_units_refuses_the_other_arms(shop):
+    for extra in (["--dump-units"], ["--no-graph-context"], ["--units", "--plain"]):
+        res = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", *extra])
+        assert res.exit_code != 0 and ("needs --units" in res.output or "unit review has its own" in res.output)
+
+
+def test_the_prompt_module_renders_both_arms_and_the_arm_without_the_graph_passes_none(monkeypatch):
+    seen: list[dict] = []
+    mod = types.ModuleType("code_intel.review.unit_prompts")
+    mod.unit_prompt = lambda **kw: seen.append(kw) or "rendered"  # pyright: ignore[reportAttributeAccessIssue]
+    mod.verify_prompt = lambda **kw: f"verify {kw['finding']}"  # pyright: ignore[reportAttributeAccessIssue]
+    monkeypatch.setitem(sys.modules, "code_intel.review.unit_prompts", mod)
+    monkeypatch.setattr(review_pkg, "unit_prompts", mod, raising=False)
+    unit = StandIn("total", "shop/cart.py", (1, 4))
+    assert unit_pass.render_unit(unit, graph=True) == "rendered" and unit_pass.render_unit(unit, graph=False) == "rendered"
+    with_graph, without = seen
+    assert with_graph["callers"].startswith("shop/api.py:5") and with_graph["tests"] == ""  # "" = code-intel found none
+    assert [without[k] for k in ("callers", "callees", "tests", "linked")] == [None] * 4  # the other arm: not given
+    assert unit_pass.render_verify(finding="f", code="", body="", diff="") == "verify f"
