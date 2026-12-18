@@ -83,9 +83,11 @@ The stage tool (`miss_stage.py`) asks whether the model was shown a missed bug's
 more than the diff: code-intel's MCP replies and the files it read itself. This reads one draw's saved tool events and
 writes the manifest `miss_stage --manifest` takes: `shown` spans, each with what showed it (`mcp_reply`,
 `review_context`, `file_read`), and `partial` when the record cannot rule a line out (a reply saved cut, code printed
-with no line numbers, a read from a folder the record does not say, file reads not saved). A read's range follows the
-whole pipe: `nl -ba f | sed -n '30,80p'` shows lines 30-80, not the file; a `cd` to a named folder is followed. Only
-spans are written, never code.
+with no line numbers, a read from a folder the record does not say, a long read whose middle the runner's output cap
+may have hidden, events or file reads not saved). A read's range follows the whole pipe: `nl -ba f | sed -n '30,80p'`
+shows lines 30-80, not the file; a `cd` to a named folder is followed, and a diff is placed by the rows it printed.
+Only spans are written, never code. `--output-lines` is the runner's cap (256 by default, 0 for none), `--cut` the
+length its saver cut replies at.
 
 ```bash
 python -m eval.review.shown_events draw.json --injected review_context.txt --root /work/repo --out manifest.json
