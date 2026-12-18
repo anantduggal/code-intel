@@ -29,6 +29,7 @@ def render_text(report: Report, max_evidence: int = 5) -> str:
         (f"{len(report.files)} file(s), {len(report.changed)} changed symbol(s): "
          f"{c['error']} error(s), {c['warning']} warning(s), {c['info']} note(s) — {report.verdict()}"),
         *_prefixed("INCOMPLETE REVIEW: ", report.problems),
+        *_prefixed("NOT IN THE GRAPH: ", report.not_in_graph),
         "",
     ]
     for f in report.ranked():
@@ -100,6 +101,7 @@ def render_markdown(report: Report, max_evidence: int = 8) -> str:
          f"**{c['error']}** error(s), **{c['warning']}** warning(s), {c['info']} note(s)"),
         "",
         *_prefixed("> **Incomplete review:** ", report.problems, end="\n"),
+        *_prefixed("> **Not in the graph:** ", report.not_in_graph, end="\n"),
     ]
     if not report.findings:
         lines += ["No findings from the graph checks.", ""]
@@ -125,7 +127,8 @@ def render_answer(report: Report, answer: Answer) -> str:
     """Terminal text: the header, the count line, each issue (severity, place, one sentence, code-intel's evidence,
     the fix), then the BUGS ALREADY THERE, the DESIGN NOTES, NOTES and SUMMARY. The count line is first, whatever the
     review found."""
-    out = [_header(report, answer), "", answer.headline(), *_prefixed("INCOMPLETE REVIEW: ", report.problems)]
+    out = [_header(report, answer), "", answer.headline(), *_prefixed("INCOMPLETE REVIEW: ", report.problems),
+           *_prefixed("NOT IN THE GRAPH: ", report.not_in_graph)]
     out += [line for n, issue in enumerate(answer.issues, 1) for line in _issue_text(n, issue)]
     if answer.pre_existing:
         out += ["", "BUGS ALREADY THERE (not from this change; real, and worth fixing)"]
@@ -146,7 +149,8 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
     """The PR body: the count line, a table of the issues, each issue with its evidence folded, then NOTES, SUMMARY
     and a machine line for CI (``<!-- code-intel-review: {...} -->``)."""
     lines = ["### code-intel review", "", f"**{answer.headline()}**", "",
-             *_prefixed("> **Incomplete review:** ", report.problems, end="\n")]
+             *_prefixed("> **Incomplete review:** ", report.problems, end="\n"),
+             *_prefixed("> **Not in the graph:** ", report.not_in_graph, end="\n")]
     if answer.issues:
         lines += ["| # | severity | where | what |", "|---|---|---|---|"]
         lines += [f"| {n} | {i.severity} | `{_loc(i.path, i.line)}` | {_cell(i.what)} |" for n, i in enumerate(answer.issues, 1)]

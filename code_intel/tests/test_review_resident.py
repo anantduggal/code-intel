@@ -108,7 +108,7 @@ def test_unread_side_does_not_turn_a_touched_symbol_into_a_change(git_repo, drop
         monkeypatch.setattr(KnowledgeGraph, "iter_nodes", _no_walk)
         monkeypatch.setattr(KnowledgeGraph, "iter_edges", _no_walk)
         report = review_snapshots(left, right, git_diff(repo.path, base, head))
-        assert any(f"not in the {dropped_side} graph" in problem and "prices.py" in problem for problem in report.problems)
+        assert any(f"not in the {dropped_side} graph" in problem and "prices.py" in problem for problem in report.not_in_graph)
         assert not report.context.added_ids
         assert not report.context.removed_ids
         assert not report.context.modified_ids
