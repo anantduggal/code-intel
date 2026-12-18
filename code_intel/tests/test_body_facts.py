@@ -680,6 +680,57 @@ CLEAN_TWINS = [
         setting="added",
     ),
     Case(
+        "an attribute declared by annotation only",
+        "state_mutated",
+        src("""
+            class C:
+                def setup(self):
+                    self.a = 1
+        """),
+        src("""
+            class C:
+                def setup(self):
+                    self.a = 1
+                    self.b: int
+        """),
+        "C.setup",
+    ),
+    Case(
+        "a constructor sets a new attribute of its own",
+        "state_mutated",
+        src("""
+            class C:
+                def __init__(self, a):
+                    self.a = a
+        """),
+        src("""
+            class C:
+                def __init__(self, a):
+                    self.a = a
+                    self.cache = {}
+        """),
+        "C.__init__",
+    ),
+    Case(
+        "set and read inside the same loop body",
+        "read_before_set",
+        src("""
+            def g(xs):
+                out = 0
+                for x in xs:
+                    out = x
+                return out
+        """),
+        src("""
+            def g(xs, log):
+                for x in xs:
+                    out = x
+                    log(out)
+                return 0
+        """),
+        "g",
+    ),
+    Case(
         "exports reordered",
         "export_changed",
         src("""
@@ -858,6 +909,26 @@ CLEAN_TWINS = [
 ]
 
 NOISE = [
+    Case(
+        "a new local before an unchanged guard",
+        "",
+        src("""
+            def f(flags):
+                mode = 1
+                if "r" in flags or mode:
+                    return 1
+                return 0
+        """),
+        src("""
+            def f(flags):
+                verbose = False
+                mode = 1
+                if "r" in flags or mode:
+                    return 1
+                return 0
+        """),
+        "f",
+    ),
     Case(
         "module comments, docstring and import order edited",
         "",
@@ -1050,6 +1121,15 @@ def test_the_same_edit_done_safely_does_not_yield_that_fact(case: Case) -> None:
 @pytest.mark.parametrize("case", NOISE, ids=lambda c: c.name)
 def test_an_edit_a_reader_need_not_check_yields_no_fact(case: Case) -> None:
     assert body_facts(PATH, case.base, case.head) == []
+
+
+@pytest.mark.parametrize("case", ADDED_PLANTS, ids=lambda c: c.name)
+def test_a_planted_bug_in_a_new_file_yields_its_fact(case: Case) -> None:
+    """A whole new file is added code too: its functions get the head-only kinds (an empty base is a new file)."""
+    for base in (None, ""):
+        facts = body_facts(PATH, base, case.head)
+        want = line_of(case.head, case.at)
+        assert [f for f in facts if f.kind == case.kind and abs(f.line - want) <= LINE_SLACK], f"{base!r}: {facts}"
 
 
 def test_a_removed_guard_points_at_the_code_it_guarded_and_names_the_guard() -> None:

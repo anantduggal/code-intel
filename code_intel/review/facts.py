@@ -214,7 +214,7 @@ def evidence_block(
     docs = docs_section(report)
     graph = _graph_section(report, cap, code_entries, budget, tools)
     body = body_section(report)
-    graph = "\n".join([*body, "", graph]) if body else graph
+    graph = "\n".join([graph, "", *body]) if body else graph  # after the graph section, whose heading a prompt titles
     return "\n".join([graph, "", *docs, "", DOC_RULE]) if docs else graph
 
 
