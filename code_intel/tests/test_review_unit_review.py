@@ -184,3 +184,14 @@ def test_a_huge_body_keeps_signature_changes_and_exits(git_repo):
     assert "v100 = 100" not in text and "lines …" in text
     shown = [(a, b) for _, a, b, part in u.spans() if part == "body"]
     assert any(a <= 303 <= b for a, b in shown) and not any(a <= 103 <= b for a, b in shown)
+
+
+def test_a_side_that_does_not_parse_makes_one_module_unit(git_repo):
+    repo = git_repo("broken")
+    repo.write("broken/__init__.py", "")
+    repo.write("broken/core.py", "def keep(a):\n    return a\n\n\ndef also(b):\n    return b\n")
+    repo.commit("base")
+    repo.write("broken/core.py", "def keep(a):\n    return a +\n\n\ndef also(b):\n    return b\n")
+    repo.commit("head")
+    units = review_units(review(repo.path, "HEAD~1..HEAD", checks=()))
+    assert [(u.kind, u.symbol) for u in units] == [("module", "<module>")]  # no def reads as removed
