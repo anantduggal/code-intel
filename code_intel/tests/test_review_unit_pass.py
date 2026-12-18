@@ -145,7 +145,10 @@ def test_one_verify_call_per_finding_drops_it_only_on_a_yes_that_quotes_shown_co
     assert "    3          return None" in asked[0]  # the head's lines around it, numbered
     assert "shop/api.py:5  return total(items) + 1" in asked[0]  # code-intel's evidence for it: its unit's caller
     assert (len(out) == 1) is kept
-    assert records == [{"unit": "total", "path": "shop/cart.py", "line": 3, "outcome": outcome, "kept": kept, "at_base": ""}]
+    answer = {"wrong_at_this_commit": said, "proof": proof, "at_base": ""}  # as the verify call said it
+    assert records == [
+        {"unit": "total", "path": "shop/cart.py", "line": 3, "outcome": outcome, "kept": kept, "at_base": "", "answer": answer}
+    ]
 
 
 def test_a_finding_the_verify_call_says_the_base_already_had_is_listed_apart_as_pre_existing(shop, units, monkeypatch):
@@ -189,7 +192,8 @@ def test_the_review_command_runs_units_verifies_and_records_each(shop, units, mo
     assert stats["unit_review"] == stats["unit_review"] | {"graph": True, "units": 2, "skipped": 1, "model_calls": 2, "verify_calls": 1}
     total = next(r for r in stats["units"] if r["id"] == "total")
     assert total["verdict"] == "bug"
-    assert total["verify"] == [{"path": "shop/cart.py", "line": 3, "outcome": "confirmed", "kept": True, "at_base": ""}]
+    answer = {"wrong_at_this_commit": "no", "proof": "return None", "at_base": ""}
+    assert total["verify"] == [{"path": "shop/cart.py", "line": 3, "outcome": "confirmed", "kept": True, "at_base": "", "answer": answer}]
 
 
 def test_dump_units_prints_every_unit_and_calls_no_model(shop, units, monkeypatch):
