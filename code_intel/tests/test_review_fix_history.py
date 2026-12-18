@@ -238,7 +238,7 @@ def test_an_actual_file_deletion_is_still_a_removal(shop):
     assert finding.facts["commit"] == fix and finding.path == path
 
 
-@pytest.mark.parametrize(("budget", "allowed"), [(0, []), (3, [3, 1]), (30, [10, 8, 6])])
+@pytest.mark.parametrize(("budget", "allowed"), [(0, []), (3, [3, 1]), (30, [10, 10, 10])])  # per call, never shared
 def test_search_and_shared_deadlines_cover_every_git_call(tmp_path, monkeypatch, budget, allowed):
     from types import SimpleNamespace
 
@@ -260,3 +260,28 @@ def test_search_and_shared_deadlines_cover_every_git_call(tmp_path, monkeypatch,
     [found] = fix_history._search(tmp_path, "base", [("fees.py", "fees.py", 1, "fee")], budget)
     assert timeouts == allowed
     assert (found is not None) == (budget == 30)
+
+
+def test_a_slow_clock_finds_the_same_re_added_fix(shop, monkeypatch):
+    from code_intel.review import fix_history
+
+    fix = _history(shop, "Fix double discount on carts (#7)")
+    _commit(shop, "shop/pricing.py", ANCHOR, BUGGY + ANCHOR, "Simplify the discount")
+    [plain] = _found(shop)
+    now = [0.0]
+
+    def slow() -> float:  # a loaded machine: every look at the clock, six seconds later
+        now[0] += 6.0
+        return now[0]
+
+    import time
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(fix_history, "time", SimpleNamespace(monotonic=slow, time=time.time))  # this module's clock only
+    [slowed] = _found(shop)
+    assert slowed.facts["commit"] == plain.facts["commit"] == fix
+    assert (slowed.title, slowed.line, sorted(e.snippet for e in slowed.evidence)) == (
+        plain.title,
+        plain.line,
+        sorted(e.snippet for e in plain.evidence),
+    )

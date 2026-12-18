@@ -8,12 +8,14 @@ and is a code fix (the test ``undoes-recent-fix`` uses; a revert is not a fix, e
 fix and the tests it changed. One finding per fix and file.
 
 Only the base's history is read, so no later commit can leak in. The check is bounded and never fails a review: at
-most ``MAX_SEARCHES`` lines (modified files first, each text once), each search ``SEARCH_TIMEOUT`` seconds and all of
-them ``TOTAL_SECONDS``; a git error, a timeout or an over-long line skips that line.
+most ``MAX_SEARCHES`` lines (modified files first, each text once), each git call at most ``SEARCH_TIMEOUT`` seconds; a
+git error, a timeout or an over-long line skips that line. The clock never cuts the searches short: only a hard
+safety guard (``GUARD_SECONDS``) does, and it says so in the log.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 import subprocess
 import time
@@ -36,8 +38,8 @@ MAX_FINDINGS = 3
 LINES_PER_HUNK = 2  # the most distinctive lines of each added hunk
 MIN_CHARS = 16  # shorter lines (`return None`, `else:`) recur everywhere and tell no history apart
 MAX_CHARS = 240  # longer lines are data or minified code, and a search argument has a size limit
-SEARCH_TIMEOUT = 10.0
-TOTAL_SECONDS = 30.0
+SEARCH_TIMEOUT = 10.0  # one git call
+GUARD_SECONDS = 300.0  # a hard safety only, never a budget (MAX_SEARCHES is): past it no git call starts, logged
 
 _NOT_SOURCE = frozenset(
     {".md", ".rst", ".txt", ".lock", ".sum", ".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg",
@@ -70,7 +72,7 @@ def check_readds_fixed_code(ctx: Context) -> list[Finding]:
     if repo is None:
         return []  # a folder snapshot without git: no history to read
     fixes: dict[tuple[str, str], _Fix] = {}
-    deadline = time.monotonic() + TOTAL_SECONDS
+    deadline = time.monotonic() + GUARD_SECONDS
     candidates = _candidates(ctx)[:MAX_SEARCHES]
     matches = _search(repo, ctx.base.sha, candidates, deadline)
     for (new_path, _, line, text), found in zip(candidates, matches, strict=True):
@@ -139,8 +141,7 @@ def _search(repo: Path, base: str, candidates: list[tuple[str, str, int, str]], 
 
     def lookup(candidate: tuple[str, str, int, str]) -> _Fix | None:
         _, path, _, text = candidate
-        until = min(deadline, time.monotonic() + SEARCH_TIMEOUT)
-        return _fix_that_removed(repo, base, path, text, until)
+        return _fix_that_removed(repo, base, path, text, deadline)  # each git call gets SEARCH_TIMEOUT of its own
 
     if len(candidates) < 2:
         return [lookup(c) for c in candidates]
@@ -178,6 +179,9 @@ def _read(repo: Path, deadline: float, *args: str) -> bytes | None:
     """Each git call gets only the remaining allowance. Do not start work after expiry."""
     remaining = min(SEARCH_TIMEOUT, deadline - time.monotonic())
     if remaining <= 0:
+        logging.getLogger(__name__).warning(
+            "fix history: past its deadline, a git call was not started (%s)", args[-1][:80] if args else ""
+        )
         return None
     try:
         out = git(repo, *args, binary=True, timeout=remaining)

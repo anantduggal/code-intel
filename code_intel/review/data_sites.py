@@ -26,7 +26,8 @@ first the names whose other sites go the other way in another file of code, not 
 write, or writes what others read), the rarest first; within a name, those sites first (for a name the change reads,
 its writers elsewhere: the link the graph misses), then its declarations, then the other way elsewhere, then the same
 way; code before tests, other files before the change's own. A unit shows no test's site (its tests are listed
-apart). Every list is capped, and the search stops at ``SECONDS``.
+apart). Every list is capped, and the search reads at most ``MAX_FILES`` files, in a fixed order, whatever the clock
+says (a hard safety guard, ``GUARD_SECONDS``, logs when it stops it).
 
 It is the ``fields`` part of the peers block (:mod:`code_intel.review.peers`): in a whole-change prompt, and as each
 unit's ``fields`` rows (:mod:`code_intel.review.unit_review`).
@@ -35,6 +36,7 @@ unit's ``fields`` rows (:mod:`code_intel.review.unit_review`).
 from __future__ import annotations
 
 import ast
+import logging
 import re
 import subprocess
 import time
@@ -58,8 +60,8 @@ MAX_QUERY = 60  # the change's names searched for, in diff order
 MAX_NAMES = 6  # names the fields part lists
 SITES_PER_NAME = 4
 MAX_TOKENS = 1_200  # the fields part's cap: the peers block shares the reach context's budget with the code
-MAX_FILES = 400  # files whose syntax trees are read for sites
-SECONDS = 8.0  # no new file is read after this
+MAX_FILES = 400  # files whose syntax trees are read for sites, in a fixed order: the only cap on what is read
+GUARD_SECONDS = 300.0  # a hard safety only, never a budget: past it no new file is read, and that is logged
 GIT_TIMEOUT = 20.0
 LINE_CHARS = 160
 _KEY = re.compile(r"[A-Za-z_][\w.\-]{1,63}")
@@ -130,6 +132,7 @@ class Sites:
     candidates: int = 0
     read: int = 0
     changed: frozenset[str] = frozenset()  # the change's files, both sides
+    guarded: bool = False  # the safety guard stopped the reads (GUARD_SECONDS): the sites are not complete
 
     @property
     def complete(self) -> bool:
@@ -322,11 +325,17 @@ def find(ctx: Context) -> Sites:
 
 
 def _collect(ctx: Context, files: list[str], wanted: set[str], internal: frozenset[str], sites: Sites) -> dict[str, list[Use]]:
-    """Each wanted name's uses in *files*, outside the change's own head lines, while the file cap and the time allow."""
-    deadline = time.monotonic() + SECONDS
+    """Each wanted name's uses in *files*, outside the change's own head lines: the first :data:`MAX_FILES` of them, in
+    their (sorted) order, whatever the clock says, so the same change always lists the same sites. Only the safety
+    guard (:data:`GUARD_SECONDS`) can stop the reads earlier; it says so in the log and in ``sites.guarded``."""
+    started = time.monotonic()
     found: defaultdict[str, list[Use]] = defaultdict(list)
     for path in files[:MAX_FILES]:
-        if time.monotonic() > deadline:
+        if time.monotonic() - started > GUARD_SECONDS:
+            sites.guarded = True
+            logging.getLogger(__name__).warning(
+                "data sites: the safety guard stopped the reads after %.0f s, %d of %d files read", GUARD_SECONDS, sites.read, len(files)
+            )
             break
         own = ctx.added_by_file.get(path, set())
         for u in uses_in(ctx.head, path, internal):

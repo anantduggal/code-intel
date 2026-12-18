@@ -29,6 +29,7 @@ in one of them as placed.
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import time
 from collections import Counter, defaultdict
@@ -48,7 +49,7 @@ PEERS = "peers"  # the one --peers adds, built apart (code_intel.review.peers)
 LABELS = {"history": "history", "cochange": "co-change", "tests": "tests", "contracts": "package contracts", PEERS: "peers"}
 MAX_HUNKS = 8  # blamed hunks per review, in diff order; each is one git blame (more past formatting commits)
 COMMITS_PER_HUNK = 3
-HISTORY_SECONDS = 10.0  # no new hunk is blamed after this
+HISTORY_GUARD_SECONDS = 120.0  # a hard safety only, never a budget (MAX_HUNKS is): past it no new hunk is blamed, logged
 LOG_COMMITS = 1_000  # the newest non-merge commits at the base that co-change is read from
 BULK_FILES = 50  # pipeline.coupling's cut: a commit touching more files is a sweep, not a coupling
 MIN_CO_CHANGES = 2
@@ -112,10 +113,13 @@ def history(ctx: Context) -> Section:
     repo = _base_repo(ctx)
     if repo is None:
         return section
-    deadline = time.monotonic() + HISTORY_SECONDS
+    started = time.monotonic()  # the first MAX_HUNKS hunks are blamed whatever the clock says; only the guard stops early
     blamed: list[tuple[str, str, list[Reason]]] = []
     for path, label, lines in list(_hunks(ctx))[:MAX_HUNKS]:
-        if time.monotonic() > deadline:
+        if time.monotonic() - started > HISTORY_GUARD_SECONDS:
+            logging.getLogger(__name__).warning(
+                "history: the safety guard stopped the blame after %.0f s, %d hunk(s) blamed", HISTORY_GUARD_SECONDS, len(blamed)
+            )
             break
         try:
             blamed.append((path, label, why_of_lines(repo, ctx.base.sha, path, lines)))

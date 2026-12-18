@@ -12,6 +12,7 @@ repository and keywords of their calls are not data; a name used everywhere is n
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -199,3 +200,39 @@ def test_without_git_the_snapshot_files_are_searched_by_word():
 
 def test_the_repositorys_own_module_names_include_a_src_layout():
     assert ds.internal_names(["src/shop/api.py", "README.md"]) == frozenset({"src", "shop", "api"})
+
+
+def _sites(found: ds.Sites) -> dict[str, list[tuple[str, int, str]]]:
+    return {name: [(u.path, u.line, u.role) for u in uses] for name, uses in found.listed.items()}
+
+
+def test_a_slow_clock_reads_the_same_files_and_lists_the_same_sites(shop, monkeypatch):
+    repo, base, head = shop
+    ctx = _review(repo, base, head).context
+    plain = ds.find(ctx)
+    now = [0.0]
+
+    def slow() -> float:  # a loaded machine: every look at the clock, five seconds later
+        now[0] += 5.0
+        return now[0]
+
+    monkeypatch.setattr(ds, "time", SimpleNamespace(monotonic=slow))  # this module's clock only
+    slowed = ds.find(ctx)
+    assert plain.candidates > 2 and slowed.read == plain.read == plain.candidates
+    assert _sites(slowed) == _sites(plain) and slowed.common == plain.common and not slowed.guarded
+
+
+def test_only_the_safety_guard_stops_the_reads_early_and_it_says_so(shop, monkeypatch, caplog):
+    repo, base, head = shop
+    ctx = _review(repo, base, head).context
+    now = [0.0]
+
+    def stuck() -> float:  # each file takes longer than the guard
+        now[0] += ds.GUARD_SECONDS + 1
+        return now[0]
+
+    monkeypatch.setattr(ds, "time", SimpleNamespace(monotonic=stuck))
+    with caplog.at_level("WARNING", logger=ds.__name__):
+        found = ds.find(ctx)
+    assert found.guarded and found.read < found.candidates and not found.complete
+    assert "safety guard stopped the reads" in caplog.text
