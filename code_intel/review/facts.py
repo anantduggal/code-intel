@@ -514,9 +514,18 @@ def check_facts(ctx: Context | None, findings: list[Finding]) -> list[Fact]:
     return list(out.values())
 
 
+def in_symbol_on() -> bool:
+    """Whether the review adds facts about what the change did inside the code it edits
+    (``CODE_INTEL_REVIEW_IN_SYMBOL=1``). Off by default until measured: golds gained without noise on clean PRs."""
+    return os.environ.get("CODE_INTEL_REVIEW_IN_SYMBOL") == "1"
+
+
 def in_symbol(ctx: Context) -> tuple[list[Fact], list[Finding]]:
     """:mod:`code_intel.review.body_facts` for each changed Python file (tests left out), as ``body`` facts for the
-    evidence block and as ``in-symbol-<kind>`` findings (info) for the review's flags and stored findings."""
+    evidence block and as ``in-symbol-<kind>`` findings (info) for the review's flags and stored findings; nothing
+    (and nothing computed) unless :func:`in_symbol_on`."""
+    if not in_symbol_on():
+        return [], []
     from code_intel.review.body_facts import body_facts
 
     facts: list[Fact] = []
