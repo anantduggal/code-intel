@@ -12,8 +12,9 @@ edge:
 
 Both are keyed by a NAME whose set of definitions changed. This module finds
 those names (definitions added, removed or changed in kind in the changed files,
-plus module names of added or removed files) and the unchanged files whose text
-may bind any of them (:class:`_Matcher`). The match is textual, a superset of
+module names of added or removed files, and names of directories the change
+creates or empties) and the unchanged files whose text may bind any of them
+(:class:`_Matcher`). The match is textual, a superset of
 what can bind (a call inside a string counts), which is safe: an extra cascade
 file costs time, a missing one costs correctness.
 
@@ -31,6 +32,7 @@ adds or removes one.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -98,12 +100,48 @@ def module_names(path: str) -> set[str]:
     return {p.stem}
 
 
+def _directories(path: str) -> Iterator[str]:
+    """The directories holding ``path``, innermost first (``a/b/c.py``: ``a/b``, then ``a``)."""
+    at = path.rfind("/")
+    while at > 0:
+        path = path[:at]
+        yield path
+        at = path.rfind("/")
+
+
+def _held(files: Iterable[str]) -> Counter[str]:
+    """How many of ``files`` each directory holds, at any depth."""
+    return Counter(d for f in files for d in _directories(f))
+
+
+def changed_directory_names(old_files: Iterable[str], added: Iterable[str], gone: Iterable[str]) -> set[str]:
+    """Names of the directories a change creates or empties.
+
+    Such a name can bind differently although no edited file is named like it. The import resolver takes ``extkit``
+    as the repository's own once a top-level folder of that name holds any file, or a src/ or lib/ root holds it, and
+    a namespace package (no ``__init__.py``) is only a directory: the first module of ``extkit/`` is ``zz_mod``. A
+    directory that loses its last file and gains another in the same change counts too, a superset that costs time
+    only. On this repository's last 400 commits, 5 created or emptied a directory.
+
+    Args:
+        old_files: Every file the previous build walked (its File nodes).
+        added: Files the change adds (rename targets included).
+        gone: Files the change removes (rename sources included).
+    """
+    before = _held(old_files)
+    after = before - _held(gone)  # a Counter difference keeps positive counts only
+    created = {d for d in _held(added) if not before[d]}
+    emptied = {d for d in _held(gone) if not after[d]}
+    names = {d.rsplit("/", 1)[-1] for d in created | emptied}
+    return {n for n in names if n.isidentifier()}  # only an identifier can be imported (not ``safe-delete``, ``.github``)
+
+
 @dataclass(frozen=True)
 class ChangedNames:
     """The names a change can rebind elsewhere, by how another file can reach them."""
 
     definitions: frozenset[str] = frozenset()  # module-scope defs added, removed or changed in kind
-    modules: frozenset[str] = frozenset()  # module stems of added or removed files: any whole-word mention
+    modules: frozenset[str] = frozenset()  # stems of added or removed files, created or emptied directories: any mention
 
     def __bool__(self) -> bool:
         return bool(self.definitions or self.modules)
@@ -117,6 +155,7 @@ def changed_definition_names(
     repo_path: Path,
     present_files: Iterable[str],
     added_or_gone_files: Iterable[str],
+    old_files: Iterable[str],
 ) -> ChangedNames:
     """Names whose definitions changed between the previous build and the working tree: added, removed, or kept
     under another kind.
@@ -126,6 +165,7 @@ def changed_definition_names(
         repo_path: Repository root (current sources are read from disk and parsed as a build parses them).
         present_files: Changed files that exist now (added or modified, rename targets).
         added_or_gone_files: Files that were added, deleted or renamed (old and new path).
+        old_files: Every file the previous build walked.
     """
     changed: set[str] = set()
     present = set(present_files)
@@ -133,7 +173,9 @@ def changed_definition_names(
         old = old_by_file.get(f, set())
         new = parsed_definitions(repo_path, f) if f in present and f.endswith(".py") else set()
         changed |= {name for name, _ in old ^ new}
-    modules = {m for f in added_or_gone_files for m in module_names(f)}
+    added_or_gone = set(added_or_gone_files)
+    modules = {m for f in added_or_gone for m in module_names(f)}
+    modules |= changed_directory_names(old_files, added_or_gone & present, added_or_gone - present)
     return ChangedNames(frozenset(changed), frozenset(modules))
 
 
