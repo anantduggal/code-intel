@@ -105,32 +105,11 @@ _RENAME_CUTOFF = 0.6  # on names lower-cased with underscores dropped; pairs are
 _QUIET_CALLS = frozenset({"debug", "info", "warning", "warn", "error", "exception", "log", "print", "critical"})
 _EXITS = (ast.Raise, ast.Return, ast.Continue, ast.Break)
 _TRY_STAR: tuple[type, ...] = (ast.TryStar,) if hasattr(ast, "TryStar") else ()
-# calls whose result is a module-level helper, not a value read at import: typing constructs and loggers
-# modules whose names compute and read nothing outside the process at import: a constant built only from them is pure
-_PURE_MODULES = frozenset(
-    {
-        "re",
-        "functools",
-        "itertools",
-        "operator",
-        "string",
-        "math",
-        "collections",
-        "typing",
-        "typing_extensions",
-        "enum",
-        "dataclasses",
-        "decimal",
-        "fractions",
-        "abc",
-        "types",
-        "numbers",
-    }
-)
 _BUILTIN_TYPES = frozenset(
     {"list", "dict", "tuple", "set", "frozenset", "type", "int", "str", "bytes", "float", "bool", "complex", "object"}
 )
 _TYPING_HOMES = frozenset({"typing", "typing_extensions", "collections.abc", "collections"})
+# calls whose result is a module-level helper, not a value read at import: typing constructs and loggers
 _QUIET_MAKERS = frozenset(
     {"TypeVar", "ParamSpec", "TypeVarTuple", "NewType", "NamedTuple", "namedtuple", "TypedDict", "TypeAliasType", "getLogger", "get_logger"}
 )
@@ -569,7 +548,7 @@ def _module_statements(path: str, base: ast.Module, head: ast.Module) -> Iterato
     b_values, h_values = _scoped_values(base), _scoped_values(head)
     yield from _effects(path, base, head)
     yield from _values(path, b_values, h_values, set(_constants(base)) & set(_constants(head)))
-    yield from _added_constants(path, {k for s, k in b_values if s == MODULE}, head, _outside_names(head))
+    yield from _added_constants(path, {k for s, k in b_values if s == MODULE}, head)
     yield from _retargets(path, _bindings(base), _bindings(head))
 
 
@@ -685,34 +664,18 @@ def _changed_value(b_vals: list[tuple[str, ast.stmt]], h_vals: list[tuple[str, a
     return was, new
 
 
-def _added_constants(path: str, b_names: set[str], head: ast.Module, outside: set[str]) -> Iterator[BodyFact]:
-    """New UPPER_CASE module-level names whose value is computed at import from something outside the module (a name
-    imported from a module that is not pure computation, ``open`` or ``__file__``): not a literal, a typing helper or a
-    logger, and not a pure computation over the module's own names."""
+def _added_constants(path: str, b_names: set[str], head: ast.Module) -> Iterator[BodyFact]:
+    """New UPPER_CASE module-level names whose value is computed at import (not a literal, a typing helper or a logger)."""
     for s in _flat(head.body):
         key, value = _value_key(s), getattr(s, "value", None)
-        if key and key.isupper() and "[" not in key and key not in b_names and _reads_outside(value, outside):
+        if key and key.isupper() and "[" not in key and key not in b_names and _computed(value):
             what = f"new `{key}` = `{_text(value)}`, computed once at import"
             yield BodyFact(path, s.lineno, MODULE, "constant_added", what, RISK["constant_added"], None, key)
 
 
-def _reads_outside(value: ast.expr | None, outside: set[str]) -> bool:
-    """A computed value (not a literal, a typing helper or a logger) that names something from outside the module."""
-    if value is None or _literal(value) or _quiet_maker(value):
-        return False
-    return any(isinstance(n, ast.Name) and n.id in outside for n in ast.walk(value))
-
-
-def _outside_names(tree: ast.Module) -> set[str]:
-    """Names in *tree* that read outside the module at import: those bound by an import from a module that is not
-    pure computation, the module's own functions and classes, ``open`` and ``__file__``."""
-    imported = {name for name, sources in _bindings(tree).items() if any(not _pure(src) for src in sources)}
-    own = {s.name for s in _flat(tree.body) if isinstance(s, (*_FUNCS, ast.ClassDef))}  # calling them runs any code
-    return imported | own | {"open", "__file__"}
-
-
-def _pure(source: str) -> bool:
-    return not source.startswith(".") and source.split(".", 1)[0] in _PURE_MODULES
+def _computed(value: ast.expr | None) -> bool:
+    """A value computed at import: not a literal, a typing helper or a logger."""
+    return value is not None and not _literal(value) and not _quiet_maker(value)
 
 
 def _same_kind_of_type(b: ast.expr | None, h: ast.expr | None) -> bool:
