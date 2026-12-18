@@ -18,13 +18,13 @@ import hashlib
 import subprocess
 from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.freshness.delta import StorageDelta, StorageFingerprint, compute_storage_delta, storage_fingerprint
+from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
 from pipeline.api_client_mapper import map_api_clients
@@ -51,6 +51,7 @@ from pipeline.fingerprint import (
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
 from pipeline.name_cascade import changed_definition_names, files_mentioning, graph_definition_names
+from pipeline.parse_cache import release_build_trees
 from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
 from pipeline.references import collect_name_reads
@@ -73,7 +74,7 @@ Log = Callable[[str], None]
 # Past these, re-analysing the change costs about as much as a full build, so the build runs one instead.
 MAX_CHANGED_FILE_SHARE = 0.30  # of the graph's files
 MAX_COMMITS = 100  # between the stored graph and HEAD
-MAX_CASCADE_FILES = 500  # changed files plus the unchanged files that must be re-resolved with them
+MAX_CASCADE_FILES = 500  # files requiring a fresh parse, including dependents without reusable definitions
 
 
 @dataclass(frozen=True)
@@ -84,13 +85,21 @@ class Fallback:
 
 
 @dataclass
-class _Work:
-    """The stored graph being brought up to date, with what the persist step needs from the stored build."""
+class SourceState:
+    """The mutable compiler state shared by CLI builds and in-memory reviews."""
 
-    manifest: BuildManifest
     graph: KnowledgeGraph
     symbols: SymbolTable
-    base_rows: StorageFingerprint | None  # the database copy's rows, to diff against; None: no copy to patch
+    replay_routes: bool = field(default=False, kw_only=True)
+    route_files: set[str] = field(default_factory=set, init=False)
+
+
+@dataclass
+class _Work(SourceState):
+    """Only a persisted build has an old manifest and database rows to patch."""
+
+    manifest: BuildManifest
+    base_rows: StorageFingerprint | None
 
 
 @dataclass(frozen=True)
@@ -293,17 +302,49 @@ def refresh(
     changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths)
     if isinstance(changes, Fallback):
         return changes
-    cascade = _invalidate(work, changes, repo_path, log)
-    if isinstance(cascade, Fallback):
-        return cascade
-    _reparse(work, changes, cascade, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
-    _reresolve(work, changes, cascade, repo_path, frontend_root, log)
-    _reanalyze_changed(work, changes, cascade, repo_path, frontend_root, log)
+    sync_tree = changes.be_head != manifest.be_commit_sha or bool(changes.be_dirty)
+    refused = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths, sync_tree)
+    if refused:
+        return refused
     _recompute_global(work, changes, repo_path, log)
     delta_files = changes.paths
     checksum, delta = _write_graph_and_database(work, delta_files, db_path, log)
     _write_search_and_manifest(work, delta, output_dir, repo_path, frontend_root, scan, digest, checksum, log, ts_real_paths)
     log("Incremental build complete")
+    return None
+
+
+def refresh_sources(
+    work: SourceState, changed: ChangedFileSet, root: Path, ts: TsSource, log: Log, disabled: AbstractSet[str]
+) -> Fallback | None:
+    """Update a private review graph. The caller owns global analysis and publication.
+
+    The exported tree is authoritative even for a non-Python edit, which can
+    affect File nodes without invalidating a single definition.
+    """
+    changes = _Changes(changed, ChangedFileSet(), "", frozenset())
+    return _update_sources(work, changes, root, None, ts.scan, log, disabled, ts.real_paths, sync_tree=True)
+
+
+def _update_sources(
+    work: SourceState,
+    changes: _Changes,
+    repo_path: Path,
+    frontend_root: Path | None,
+    scan: ScanContext,
+    log: Log,
+    disabled: AbstractSet[str],
+    ts_real_paths: bool,
+    sync_tree: bool,
+) -> Fallback | None:
+    """Both callers must invalidate exactly the same dependents, including shared routes."""
+    cascade = _invalidate(work, changes, repo_path, log)
+    if isinstance(cascade, Fallback):
+        return cascade
+    _reparse(work, changes, cascade.reparse, repo_path, frontend_root, scan, log, disabled, ts_real_paths, sync_tree)
+    _reresolve(work, changes, cascade.resolve, repo_path, frontend_root, log)
+    _reanalyze_changed(work, changes, cascade.resolve, repo_path, frontend_root, log)
+    release_build_trees()
     return None
 
 
@@ -349,8 +390,8 @@ def _load_stored_graph(output_dir: Path, db_path: Path, manifest: BuildManifest)
     # The stored rows of the base, taken before anything changes: the database in staging is a copy of exactly
     # this graph (the pickle and the DB are written from the same normalised graph), so the diff against the final
     # graph is what the database needs. About 0.3 s on Django (52k nodes, 135k edges), against ~19 s for a rewrite.
-    base_rows = storage_fingerprint(graph) if db_path.exists() else None
-    return _Work(manifest, graph, symbols, base_rows)
+    base_rows = storage_fingerprint(graph, normalized=True) if db_path.exists() else None
+    return _Work(graph, symbols, manifest, base_rows)
 
 
 def _find_changes(
@@ -473,8 +514,16 @@ def changed_by_full_build_languages(
     return sorted(p for p in paths | set(dirty) if owned(p))
 
 
-def _invalidate(work: _Work, changes: _Changes, repo_path: Path, log: Log) -> set[str] | Fallback:
-    """Drop what the changed files contributed; return the unchanged files that must be re-resolved with them."""
+@dataclass(frozen=True)
+class _Cascade:
+    """Unchanged files needing resolution, and the subset needing fresh definitions."""
+
+    resolve: set[str]
+    reparse: set[str]
+
+
+def _invalidate(work: SourceState, changes: _Changes, repo_path: Path, log: Log) -> _Cascade | Fallback:
+    """Keep parsed definitions for tracked Python consumers, but recheck all their derived edges."""
     stage("cascade")
     graph = work.graph
     old_def_names = graph_definition_names(graph, changes.be_paths)
@@ -487,14 +536,43 @@ def _invalidate(work: _Work, changes: _Changes, repo_path: Path, log: Log) -> se
     # Type-source cascade: unchanged files whose calls were typed with a declaration in a changed file they need
     # no edge into (``make().cart.total()`` reads ``cart: Cart`` in box.py; ``pkg.Cart`` reads pkg's re-export).
     cascade |= graph.files_typed_by(changes.paths)
-    if len(cascade) + len(changes.paths) > MAX_CASCADE_FILES:
-        return Fallback(f"Cascade set too large ({len(cascade)} + {len(changes.paths)} > {MAX_CASCADE_FILES})")
+    # Reuse only when every dependent has a known Python parse. Mixed-language edits keep the old budget.
+    reuse = changes.fe.is_empty and cascade <= tracked_py and all(p.endswith(".py") for p in changes.paths)
+    reparse = set() if reuse else cascade
+    if len(reparse) + len(changes.paths) > MAX_CASCADE_FILES:
+        return Fallback(f"Cascade set too large ({len(reparse)} + {len(changes.paths)} > {MAX_CASCADE_FILES})")
     if cascade:
-        log(f"Cascade: {len(cascade)} additional files need re-resolution")
-    cascade_ids = {node.id for node in graph.iter_nodes() if node.file_path in cascade}
-    graph.remove_edges_for_sources(removed | cascade_ids)
-    work.symbols.remove_for_files(changes.paths | cascade)
-    return cascade
+        log(f"Cascade: {len(cascade)} additional files need re-resolution, {len(reparse)} need parsing")
+    work.route_files = _invalidate_routes(graph, removed, cascade)
+    if reparse:
+        removed.update(node.id for node in graph.iter_nodes() if node.file_path in reparse)
+    graph.remove_edges_for_sources(removed, recheck_files=cascade if reuse else None)
+    work.symbols.remove_for_files(changes.paths | reparse)
+    return _Cascade(cascade, reparse)
+
+
+def _invalidate_routes(graph: KnowledgeGraph, removed: set[str], cascade: set[str]) -> set[str]:
+    """Find all surviving declarations of routes whose outgoing edges are about to disappear.
+
+    A route ID may be shared across files. Its node remembers just one file,
+    but each handler owns a registration. Recover the other files before
+    dropping the edges, without adding those files to call resolution.
+    """
+    routes = graph.get_edges(EdgeType.ROUTES_TO)
+    # A handler may keep its ID but lose its registration. Drop the old
+    # link now, since filtering dangling edges cannot catch that case.
+    replaced = [edge for edge in routes if edge.target_id in removed]
+    if replaced:
+        graph.remove_edges(replaced)
+    owners = {n.id for n in graph.iter_nodes() if n.kind in ROUTE_NODE_KINDS and n.file_path in cascade}
+    owners.update(edge.source_id for edge in replaced)
+    paths = {node.file_path for key in owners if (node := graph.get_node(key)) is not None}
+    for edge in routes:
+        if edge.source_id in removed or edge.source_id in owners:
+            handler = graph.get_node(edge.target_id)
+            if handler is not None:
+                paths.add(handler.file_path)
+    return paths
 
 
 def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]:
@@ -534,19 +612,19 @@ def _name_cascade(
 
 
 def _reparse(
-    work: _Work,
+    work: SourceState,
     changes: _Changes,
     cascade: set[str],
     repo_path: Path,
     frontend_root: Path | None,
     scan: ScanContext,
     log: Log,
-    disabled: AbstractSet[str] = frozenset(),
-    ts_real_paths: bool = False,
+    disabled: AbstractSet[str],
+    ts_real_paths: bool,
+    sync_tree: bool,
 ) -> None:
-    """Re-read the changed files (and the file/folder skeleton) and re-parse them with the cascade."""
-    manifest = work.manifest
-    if not changes.be.is_empty or changes.be_head != manifest.be_commit_sha or changes.be_dirty:
+    """Update the file skeleton and parse only files whose definitions were invalidated."""
+    if not changes.be.is_empty or sync_tree:
         # sizes of non-source files change too
         _resync_structure(work, changes, repo_path, scan, log, disabled, ts_real_paths)
     if not changes.be.is_empty:
@@ -560,7 +638,7 @@ def _reparse(
 
 
 def _resync_structure(
-    work: _Work,
+    work: SourceState,
     changes: _Changes,
     repo_path: Path,
     scan: ScanContext,
@@ -608,7 +686,7 @@ def _frontend_reprocess(changes: _Changes, cascade: set[str]) -> set[str]:
 
 
 def _reparse_frontend(
-    work: _Work,
+    work: SourceState,
     changes: _Changes,
     cascade: set[str],
     frontend_root: Path,
@@ -632,7 +710,7 @@ def _reparse_frontend(
 
 
 def _reresolve(
-    work: _Work,
+    work: SourceState,
     changes: _Changes,
     cascade: set[str],
     repo_path: Path,
@@ -660,7 +738,7 @@ def _reresolve(
 
 
 def _reanalyze_changed(
-    work: _Work,
+    work: SourceState,
     changes: _Changes,
     cascade: set[str],
     repo_path: Path,
@@ -668,7 +746,7 @@ def _reanalyze_changed(
     log: Log,
 ) -> None:
     """Scoped analysis stages: only when files changed, and only over the changed and cascade files."""
-    if changes.count == 0:
+    if changes.count == 0 and not work.replay_routes:
         return
     if not changes.fe.is_empty and frontend_root:
         log("Re-detecting feature flags and API clients...")
@@ -676,15 +754,13 @@ def _reanalyze_changed(
         work.graph = detect_feature_flags(work.graph, frontend_root, repo_path)
         stage("api_clients")
         work.graph = map_api_clients(work.graph, frontend_root)
-    # Cascade files lost all their outgoing edges in _invalidate, so what these stages derive from a file is rebuilt
-    # for them too, not only for changed files. A route (an endpoint, a workflow, ...) is a node of the file that
-    # declares it, so its ROUTES_TO edge went with that file's edges: the cascade files holding one are read again
-    # for routes, and only they (dify: 4 of 303).
     reanalyze = changes.paths | cascade
-    routed = {n.file_path for n in work.graph.iter_nodes() if n.kind in ROUTE_NODE_KINDS and n.file_path in cascade}
     log("Re-detecting entry points...")
     stage("entry_points")
-    work.graph = detect_entry_points(work.graph, repo_path, changed_files=changes.paths | routed, frontend_root=frontend_root)
+    routes = None if work.replay_routes else changes.paths | work.route_files
+    work.graph = detect_entry_points(work.graph, repo_path, changed_files=routes, frontend_root=frontend_root)
+    if not reanalyze:
+        return
     log("Running scoped analysis stages...")
     stage("heritage")
     work.graph = analyze_heritage(work.graph, work.symbols, repo_path, changed_files=reanalyze)
@@ -744,7 +820,8 @@ def _write_graph_and_database(
     stage("delta")
     delta = None
     if work.base_rows is not None:
-        delta, _ = compute_storage_delta(work.base_rows, work.graph, files_changed=changed)
+        delta = consume_normalized_delta(work.base_rows, work.graph, files_changed=changed)
+        work.base_rows = None
         log(f"Storage delta: {delta.summary()}")
     stage("database")
     log("Writing KuzuDB...")

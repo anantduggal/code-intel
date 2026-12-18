@@ -433,6 +433,16 @@ def _extract_resource_from_ray_actor_options(decorator_node: Any, resource_key: 
 # ---------------------------------------------------------------------------
 
 
+def _register(graph: KnowledgeGraph, node: Node) -> None:
+    """Keep the last declaration in git file order, even during a partial replay.
+
+    A full walk visits tracked paths in order. Replaying an earlier file must
+    still add its handler edge without overwriting a later file's metadata.
+    Within one file the last decorator still wins.
+    """
+    existing = graph.get_node(node.id)
+    if existing is None or existing.file_path <= node.file_path:
+        graph.add_node(node)
 
 
 def _handle_workflow(
@@ -477,7 +487,7 @@ def _handle_workflow(
             "business_domain": business_domain,
         },
     )
-    graph.add_node(workflow_node)
+    _register(graph, workflow_node)
 
     # ROUTES_TO the Class (not the method) per CONTEXT.md decision
     target_id = _find_target_node_id(graph, file_path, cls_name, None, NodeKind.CLASS)
@@ -532,7 +542,7 @@ def _handle_activity(
             "has_heartbeater": has_heartbeater,
         },
     )
-    graph.add_node(activity_node)
+    _register(graph, activity_node)
 
     # Target: Method if inside class, Function if standalone
     if parent_class:
@@ -591,7 +601,7 @@ def _handle_rayserve_deployment(
             "has_ingress": has_ingress,
         },
     )
-    graph.add_node(deployment_node)
+    _register(graph, deployment_node)
 
     # ROUTES_TO the Class node
     target_id = _find_target_node_id(graph, file_path, cls_name, None, NodeKind.CLASS)

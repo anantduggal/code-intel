@@ -1,4 +1,4 @@
-"""A review builds its base and head graphs at once, in two worker processes: the same graphs, about half the wait."""
+"""The optional independent workers and default refresh return the same review."""
 
 from __future__ import annotations
 
@@ -31,7 +31,8 @@ def _shape(graph):
     return nodes, sorted((e.source_id, e.target_id, str(e.type)) for e in graph.iter_edges())
 
 
-def test_two_commits_build_at_once_into_the_graphs_one_at_a_time_builds(git_repo):
+def test_two_commits_build_at_once_into_the_graphs_one_at_a_time_builds(git_repo, monkeypatch):
+    monkeypatch.setenv("CODE_INTEL_REVIEW_AT_ONCE", "1")
     repo, base, head = _shop(git_repo)
     with SnapshotBuilder(repo.path) as sb:
         bsnap, hsnap, secs = sb.pair(base, head)
@@ -44,6 +45,7 @@ def test_two_commits_build_at_once_into_the_graphs_one_at_a_time_builds(git_repo
 
 def test_a_review_reports_the_same_findings_built_at_once(git_repo, monkeypatch):
     repo, base, head = _shop(git_repo)
+    monkeypatch.setenv("CODE_INTEL_REVIEW_AT_ONCE", "1")
     at_once = review(repo.path, f"{base}...{head}").to_dict()
 
     monkeypatch.setattr(SnapshotBuilder, "pair", SnapshotBuilder._in_turn)
@@ -64,6 +66,7 @@ def test_the_working_tree_side_builds_here_in_turn(git_repo):
 
 def test_a_side_that_fails_raises_with_its_reason(git_repo, monkeypatch, tmp_path):
     repo, base, head = _shop(git_repo)
+    monkeypatch.setenv("CODE_INTEL_REVIEW_AT_ONCE", "1")
     broken = tmp_path / "python"
     broken.write_text("#!/bin/sh\necho 'out of memory' >&2\nexit 1\n")
     broken.chmod(0o755)
@@ -80,7 +83,7 @@ def test_a_caller_reading_its_code_from_stdin_still_builds_at_once(git_repo, tmp
         f"with SnapshotBuilder(Path({str(repo.path)!r})) as sb:\n"
         f"    print(sb.pair({base!r}, {head!r})[2]['graphs_at_once'])\n"
     )
-    env = os.environ | {"PYTHONPATH": str(Path(snapshot.__file__).resolve().parents[2])}
+    env = os.environ | {"CODE_INTEL_REVIEW_AT_ONCE": "1", "PYTHONPATH": str(Path(snapshot.__file__).resolve().parents[2])}
     done = subprocess.run([sys.executable, "-"], input=code, capture_output=True, text=True, env=env, check=False)
     assert (done.returncode, done.stdout.strip()) == (0, "1"), done.stderr[-500:]
 
@@ -118,10 +121,9 @@ def test_a_side_git_cannot_read_raises_with_gits_reason(git_repo, tmp_path):
         snapshot.extract(repo.path, head, tmp_path / "out")
 
 
-@pytest.mark.parametrize(("limit", "forced", "at_once"), [(1, "", 0), (10_000, "", 1), (1, "1", 1), (10_000, "0", 0)])
-def test_a_tree_too_large_for_two_builds_builds_in_turn_unless_told(git_repo, monkeypatch, limit, forced, at_once):
-    repo, base, head = _shop(git_repo)  # two files
-    monkeypatch.setattr(snapshot, "AT_ONCE_MAX_FILES", limit)
+@pytest.mark.parametrize(("forced", "at_once"), [("", 0), ("1", 1), ("0", 0)])
+def test_reviews_build_in_turn_unless_told(git_repo, monkeypatch, forced, at_once):
+    repo, base, head = _shop(git_repo)
     monkeypatch.setenv("CODE_INTEL_REVIEW_AT_ONCE", forced)
     with SnapshotBuilder(repo.path) as sb:
         bsnap, hsnap, secs = sb.pair(base, head)
