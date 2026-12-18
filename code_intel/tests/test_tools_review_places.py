@@ -40,6 +40,7 @@ def replies(git_repo, tmp_path):
     for name, args in {
         "review": ["review", f"{base}..{head}", "--repo", str(repo.path), "--no-model", "--format", "json"],
         "context": ["review-context", f"{base}..{head}", "--repo", str(repo.path), "--format", "json"],
+        "reach": ["review", f"{base}..{head}", "--repo", str(repo.path), "--no-model", "--reach", "--format", "json"],
     }.items():
         result = runner.invoke(cli, args)
         assert result.exit_code == 0, result.output
@@ -63,7 +64,7 @@ def _run(tmp_path, manifest_rows, gold=None):
 def test_each_place_the_model_saw_is_one_neutral_row_with_its_strata(replies, tmp_path):
     rows, strata = _run(
         tmp_path,
-        [{"case": "c001", "review": str(replies["review"]), "context": str(replies["context"])}],
+        [{"case": "c001", "review": str(replies["review"]), "context": str(replies["context"]), "reach": str(replies["reach"])}],
         gold={"c001": ["shop/pricing.py"]},
     )
     at = {s for r in rows if (r["item"]["path"], r["item"]["line"]) == ("shop/models.py", 4) for s in r["key"]["strata"]}
@@ -71,6 +72,9 @@ def test_each_place_the_model_saw_is_one_neutral_row_with_its_strata(replies, tm
     assert any("check/broken-call" in r["key"]["strata"] for r in rows if r["item"]["path"] == "shop/pricing.py")  # its site
     assert any("evidence/caller" in r["key"]["strata"] for r in rows)  # the caller fact
     assert any(s.startswith("review_context/") for r in rows for s in r["key"]["strata"])  # the flag the model reads first
+    [walked] = [r for r in rows if "reach/caller" in r["key"]["strata"]]  # the code outside the diff in the prompt
+    assert (walked["item"]["path"], walked["item"]["line"]) == ("shop/pricing.py", 4)
+    assert walked["item"]["text"] == "`price` (Function) is a caller of `total`, 1 hop(s) from the change"
     for r in rows:
         assert set(r["item"]) == {"case", "path", "line", "side", "text"} and r["item"]["text"]
         assert not rp._LEAK.search(r["item"]["text"]) and "broken-call" not in r["item"]["text"]
