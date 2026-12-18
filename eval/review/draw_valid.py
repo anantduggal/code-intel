@@ -6,8 +6,10 @@ it, never score it. A unit review run without graph context is the ablation arm,
 server that never came up is reported apart, as a harness error: not the model's doing.
 
 Sources, any of them (a draw is the union of what they say about it):
-- ``--review``: the review's JSON. Injection: ``stats.code_intel_context.injected`` (with ``chars`` > 0); a report
-  older than that key falls back to ``stats.model_prompt.facts`` > 0. ``stats.unit_review.graph``: true injects
+- ``--review``: the review's JSON. Injection: ``stats.code_intel_context.injected`` (with ``chars`` > 0). A model
+  review older than that key injected code-intel's graph context unless it was the plain control (its ``model``
+  says ``plain: no code-intel``); its fact count can be 0 for a change with no callers, so it is not the test.
+  ``stats.unit_review.graph``: true injects
   into every unit prompt, false is the ablation. Per draw, ``stats.graph_tool_calls`` (``{tool: count}``, draw order)
   and ``stats.graph_tools_started`` (false: the relay never came up).
 - ``--events``: a ``CODE_INTEL_CODEX_EVENTS`` folder, one ``<draw:03d>-<attempt>.jsonl`` per Codex call (attempts of
@@ -22,8 +24,10 @@ another). Draws are numbered from 1, as the review numbers them.
 
     python -m eval.review.draw_valid [--review R.json] [--events DIR] [--stream S.jsonl]
 
-It prints one JSON object (``valid``, ``retry``: the invalid draws, and per draw why) and exits 0 when every draw is
-valid, 3 when one is not.
+It prints one JSON object (``valid``, ``retry``: the invalid draws, and per draw why). Exit 0: every draw is valid.
+Exit 3: retry the draws in ``retry``. A draw can be invalid on every retry (a model with no reason to call code-intel
+calls it no more the next time), so retries are capped: with ``--attempt N`` at ``--max-attempts`` (default 3, the
+draw and two retries), an invalid draw is final instead (``final``, exit 4): count it as invalid, never drop it.
 """
 
 from __future__ import annotations
@@ -38,13 +42,79 @@ from pathlib import Path
 from typing import Any
 
 SERVERS = ("code_intel", "codeintel", "code-intel")
-# The CLI as the PROGRAM of a command: at its start, after a shell separator, or after a wrapper (``bash -lc``,
-# ``uv run``, ``env``), with or without a path; or ``python -m code_intel``. Not as an argument (``rg code-intel``).
-_CLI = re.compile(
-    r"(?:^|[;&|(`]|\b(?:ba|z)?sh\s+-l?c\s+['\"]?|\b(?:uv\s+run|uvx|env|exec|time|nice)\s+)\s*(?:\S*/)?"
-    r"(?:code-intel(?=\s|$|['\"])|python3?(?:\s+-\w+)*\s+-m\s+code_intel\b)"
-)
+PLAIN = "plain: no code-intel"  # the plain control's mark in the answer's model name
+# A command runs the CLI when the PROGRAM of one of its segments is code-intel (any path) or ``python -m code_intel``.
+# Segments: split on ``&&``, ``||``, ``;``, ``|``, ``$(`` and backticks. Before the program: env assignments
+# (``X=1``) and wrappers (``bash -lc``, ``uv run``/``uvx`` with their options, ``env``, ``time``...). Never an argument
+# (``rg code-intel``).
+_SEGMENTS = re.compile(r"&&|\|\||[;|\n`]|\$\(")
+_ASSIGN = re.compile(r"^\w+=")
+_PYTHON = re.compile(r"^python(?:\d+(?:\.\d+)?)?$")
+_PLAIN_WRAPPERS = {"env", "exec", "time", "nice", "command", "sudo", "nohup"}
+_SHELLS = {"sh", "bash", "zsh"}
+_UV_VALUE_OPTIONS = {
+    "--python",
+    "-p",
+    "--project",
+    "--from",
+    "--with",
+    "--directory",
+    "--package",
+    "--extra",
+    "--group",
+    "--index",
+    "--index-url",
+    "--env-file",
+    "--with-requirements",
+}
 _EVENT_FILE = re.compile(r"^(\d+)-(\d+)$")
+
+
+def _skip_uv_options(words: Sequence[str], i: int) -> int:
+    """The index past ``uv run``/``uvx`` options, a value-taking one with its value (``--from code-intel``)."""
+    while i < len(words) and words[i].startswith("-"):
+        i += 2 if words[i] in _UV_VALUE_OPTIONS else 1
+    return i
+
+
+def _program(words: Sequence[str]) -> int:
+    """The index of a segment's program: past env assignments and wrappers."""
+    i = 0
+    while i < len(words):
+        w, nxt = words[i], words[i + 1] if i + 1 < len(words) else ""
+        if _ASSIGN.match(w) or w in _PLAIN_WRAPPERS:
+            i += 1
+        elif w in _SHELLS and nxt.startswith("-") and "c" in nxt:
+            i += 2
+        elif w == "uv" and nxt == "run":
+            i = _skip_uv_options(words, i + 2)
+        elif w == "uvx":
+            i = _skip_uv_options(words, i + 1)
+        else:
+            return i
+    return i
+
+
+def _is_cli(words: Sequence[str]) -> bool:
+    """Whether the program of these words is code-intel, or ``python -m code_intel``."""
+    i = _program(words)
+    name = words[i].rsplit("/", 1)[-1] if i < len(words) else ""
+    if name == "code-intel":
+        return True
+    rest = list(words[i + 1 :])
+    if not _PYTHON.match(name) or "-m" not in rest:
+        return False
+    module = (rest[rest.index("-m") + 1 :] or [""])[0]
+    return module == "code_intel" or module.startswith("code_intel.")
+
+
+def runs_cli(command: str) -> bool:
+    """Whether *command* runs the code-intel CLI in any of its segments."""
+    for segment in _SEGMENTS.split(command):
+        words = segment.replace("'", " ").replace('"', " ").replace("(", " ").replace(")", " ").split()
+        if words and _is_cli(words):
+            return True
+    return False
 
 
 @dataclass
@@ -67,9 +137,8 @@ def injected(review: dict[str, Any] | None) -> tuple[bool | None, str]:
     unit = stats.get("unit_review")
     if isinstance(unit, dict) and isinstance(unit.get("graph"), bool):
         return unit["graph"], "unit_review"
-    prompt = stats.get("model_prompt")
-    if isinstance(prompt, dict) and "facts" in prompt:
-        return int(prompt.get("facts") or 0) > 0, "model_prompt"
+    if isinstance(stats.get("model_prompt"), dict):  # a model review older than code_intel_context
+        return PLAIN not in str((review or {}).get("model") or ""), "not the plain control"
     return None, ""
 
 
@@ -121,7 +190,7 @@ def count_codex(lines: Iterable[str], d: Draw, servers: Sequence[str]) -> None:
             d.mcp += 1
         elif kind == "command_execution":
             cmd = item.get("command")
-            d.cli += bool(_CLI.search(" ".join(cmd) if isinstance(cmd, list) else str(cmd or "")))
+            d.cli += runs_cli(" ".join(cmd) if isinstance(cmd, list) else str(cmd or ""))
 
 
 def from_events(folder: Path, draws: dict[int, Draw], servers: Sequence[str]) -> None:
@@ -146,7 +215,7 @@ def count_claude(lines: Iterable[str], d: Draw, servers: Sequence[str]) -> None:
         for use in (i for i in _dicts(event) if i.get("type") == "tool_use"):
             name, command = str(use.get("name") or ""), str((use.get("input") or {}).get("command") or "")
             d.mcp += _tool(name, servers)
-            d.cli += name == "Bash" and bool(_CLI.search(command))
+            d.cli += name == "Bash" and runs_cli(command)
 
 
 def draw_numbers(review: dict[str, Any] | None, draws: dict[int, Draw]) -> list[int]:
@@ -180,6 +249,13 @@ def verdicts(review: dict[str, Any] | None, draws: dict[int, Draw]) -> dict[str,
     return {"valid": not retry, "retry": retry, "injected": done, "injected_from": how or None, "draws": rows}
 
 
+def capped(out: dict[str, Any], attempt: int, max_attempts: int) -> dict[str, Any]:
+    """*out* with ``attempt`` and ``final``: an invalid draw at the last allowed attempt is not retried again."""
+    final = not out["valid"] and attempt >= max_attempts
+    verdict = f"invalid after {attempt} attempt(s): count it as invalid, do not retry" if final else None
+    return out | {"attempt": attempt, "final": final, "verdict": verdict}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m eval.review.draw_valid", description="Is each draw valid: did the model get code-intel's answers?"
@@ -188,6 +264,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--events", help="a CODE_INTEL_CODEX_EVENTS folder (Codex calls)")
     parser.add_argument("--stream", help="a Claude Code stream-json transcript (one draw)")
     parser.add_argument("--server", action="append", default=[], help="another name of the code-intel MCP server")
+    parser.add_argument("--attempt", type=int, default=1, help="which attempt of these draws this is (1 = the first)")
+    parser.add_argument("--max-attempts", type=int, default=3, help="the draw and its retries (default 3)")
     args = parser.parse_args(argv)
     if not (args.review or args.events or args.stream):
         parser.error("give at least one of --review, --events, --stream")
@@ -200,9 +278,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         from_events(Path(args.events), draws, servers)
     if args.stream:
         count_claude(Path(args.stream).read_text().splitlines(), draws.setdefault(1, Draw()), servers)
-    out = verdicts(review, draws)
+    out = capped(verdicts(review, draws), args.attempt, args.max_attempts)
     print(json.dumps(out))
-    return 0 if out["valid"] else 3
+    return 0 if out["valid"] else 4 if out["final"] else 3
 
 
 if __name__ == "__main__":

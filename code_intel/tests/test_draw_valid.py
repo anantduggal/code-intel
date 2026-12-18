@@ -21,12 +21,17 @@ def test_injected_context_makes_every_draw_valid():
     assert out["injected_from"] == "code_intel_context" and "injected" in out["draws"][0]["why"]
 
 
-def test_an_older_report_falls_back_to_the_prompts_facts():
-    assert dv.injected(review(model_prompt={"chars": 9000, "facts": 12, "docs": 0, "draws": 1})) == (True, "model_prompt")
-    out = dv.verdicts(review(model_prompt={"chars": 900, "facts": 0, "docs": 0, "draws": 1}), {})
+def test_an_older_report_injected_unless_it_was_the_plain_control():
+    """Before code_intel_context, every non-plain model review carried code-intel's graph section, even with 0 facts
+    (a change that only adds functions nothing calls yet); the plain control is the one without."""
+    new_fns = review(model_prompt={"chars": 9000, "facts": 0, "docs": 0, "draws": 1}) | {"model": "gpt-6 via codex"}
+    assert dv.injected(new_fns) == (True, "not the plain control") and dv.verdicts(new_fns, {})["valid"]
+    plain = review(model_prompt={"chars": 900, "facts": 0, "draws": 1}) | {"model": "gpt-6 via codex (plain: no code-intel)"}
+    out = dv.verdicts(plain, {})
     assert (out["valid"], out["retry"]) == (False, [1])
     assert out["draws"][0]["why"] == "no code-intel context injected and no code-intel call"
     assert dv.injected({"stats": {"code_intel_context": {"injected": True, "chars": 0}}}) == (False, "code_intel_context")
+    assert dv.injected({"stats": {}}) == (None, "")
 
 
 def test_unit_review_injects_with_the_graph_and_the_ablation_is_valid_by_design():
@@ -40,6 +45,7 @@ def test_unit_review_injects_with_the_graph_and_the_ablation_is_valid_by_design(
 def test_graph_tools_draws_are_judged_one_by_one_from_the_reviews_own_record():
     r = review(
         model_prompt={"facts": 0, "draws": 3},
+        code_intel_context={"injected": False, "chars": 0},  # nothing injected: each draw stands on its own calls
         graph_tool_calls=[{"review_context": 1, "callers": 2}, {}, {}],
         graph_tools_started=[True, True, False],
     )
@@ -81,6 +87,16 @@ def test_codex_events_count_code_intel_calls_per_draw(tmp_path):
         ("rg code-intel docs/", 0),
         ("cat code_intel/cli.py", 0),
         ("echo code-intel", 0),
+        ("cd /repo && code-intel review-context A..B --format markdown", 1),
+        ("code-intel review-context A..B --format markdown | head -50", 1),
+        ("X=1 Y=2 code-intel why z", 1),
+        ("uvx --from code-intel code-intel review-context A..B", 1),
+        ("uv run -q --python 3.12 code-intel callers x", 1),
+        ("(cd w; python -m code_intel.cli context y)", 1),
+        ("echo $(code-intel why z)", 1),
+        ("uv run ruff check code_intel/", 0),
+        ("git log -- code-intel", 0),
+        ("python -m pytest code_intel/tests", 0),
         ("bash -lc 'code-intel impact x'", 1),
         ('zsh -lc "cd /w && /w/.venv/bin/code-intel callers y"', 1),
         ("/w/.venv/bin/python -P -m code_intel.cli context z", 1),
@@ -122,7 +138,8 @@ def test_another_server_name_can_be_added():
 
 
 def test_the_command_line_exits_3_when_a_draw_must_be_retried(tmp_path, capsys):
-    (tmp_path / "r.json").write_text(json.dumps(review(model_prompt={"facts": 0, "draws": 2})))
+    plain = review(model_prompt={"facts": 0, "draws": 2}) | {"model": "m (plain: no code-intel)"}  # no injection
+    (tmp_path / "r.json").write_text(json.dumps(plain))
     (tmp_path / "ev").mkdir()
     (tmp_path / "ev" / "001-1.jsonl").write_text(_event("mcp_tool_call", server="code_intel") + "\n")
     assert dv.main(["--review", str(tmp_path / "r.json"), "--events", str(tmp_path / "ev")]) == 3
@@ -132,3 +149,15 @@ def test_the_command_line_exits_3_when_a_draw_must_be_retried(tmp_path, capsys):
     assert dv.main(["--review", str(tmp_path / "r.json"), "--events", str(tmp_path / "ev")]) == 0
     with pytest.raises(SystemExit):
         dv.main([])
+
+
+def test_retries_are_capped_and_a_draw_still_invalid_at_the_last_is_final(tmp_path, capsys):
+    """A model with no reason to call code-intel calls it no more the next time: the loop stops, and the draw is
+    counted as invalid, not dropped."""
+    plain = review(model_prompt={"facts": 0, "draws": 1}) | {"model": "m (plain: no code-intel)"}
+    (tmp_path / "r.json").write_text(json.dumps(plain))
+    argv = ["--review", str(tmp_path / "r.json"), "--max-attempts", "3"]
+    assert dv.main([*argv, "--attempt", "2"]) == 3 and json.loads(capsys.readouterr().out)["final"] is False
+    assert dv.main([*argv, "--attempt", "3"]) == 4
+    out = json.loads(capsys.readouterr().out)
+    assert out["final"] and out["verdict"].startswith("invalid after 3 attempt") and out["retry"] == [1]
