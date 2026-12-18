@@ -138,6 +138,40 @@ def test_without_site_packages_the_contracts_are_left_out_and_the_stats_say_why(
     assert report.stats["package_contracts"] == {"site_packages": 1}
 
 
+def test_a_unit_gets_contracts_from_package_contracts_and_the_help_says_where_each_flag_puts_them(shop, tmp_path):
+    import json
+
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+    from code_intel.review.cli import review_command
+
+    helps = {o.name: getattr(o, "help", None) or "" for o in review_command.params}
+    assert all(name in helps["reach_sections"] for name in context_sections.SECTIONS)
+    assert "--reach-sections contracts" in helps["package_contracts"]
+    site = _install(tmp_path / "site")
+    args = [
+        "review",
+        "HEAD~1..HEAD",
+        "--repo",
+        str(shop.path),
+        "--no-cache",
+        "--units",
+        "--dump-units",
+        "--no-graph-context",
+        "--site-packages",
+        str(site),
+    ]
+
+    def contracts(*extra: str):
+        res = CliRunner().invoke(cli, [*args, *extra])
+        assert res.exit_code == 0, res.output
+        return next(u for u in json.loads(res.stdout)["units"] if u["qual"].endswith("pay"))["contracts"]
+
+    assert contracts("--reach-sections", "contracts") is None  # the whole change's section only, not the units
+    assert "shoplib.charge" in contracts("--package-contracts")
+
+
 def test_a_prompt_module_without_the_contracts_slot_is_recorded_not_run_as_the_arm_without(shop, tmp_path, monkeypatch):
     from types import SimpleNamespace
 

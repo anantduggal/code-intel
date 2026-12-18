@@ -106,7 +106,8 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--reach-sections", "reach_sections", default="", metavar="NAMES", callback=_sections_option,
               help="Put these sections ahead of the reach context's code, in the same budget: history (the newest "
                    "commits that wrote each changed hunk), cochange (files outside the change that usually change "
-                   "with it), tests (the tests that reach each changed function). Comma-separated; default none")
+                   "with it), tests (the tests that reach each changed function), contracts (the contracts of the "
+                   "installed package functions the change calls; see --site-packages). Comma-separated; default none")
 @click.option("--peers/--no-peers", "peers", default=False, show_default=True,
               help="Show the peers and contracts of the change, facts outside the diff: the contracts of the "
                    "repository's functions it calls (signature, raises, None returns), how other code calls them, and "
@@ -166,10 +167,11 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "call no model")
 @click.option("--package-contracts", "package_contracts", is_flag=True, default=False,
               help="Show the contract (signature, docstring head, raise lines) of each installed package function the "
-                   "change's added lines call, read from the repository's own site-packages: in each unit (--units), and "
-                   "as the reach section 'contracts'")
+                   "change's added lines call, read from the repository's own site-packages, in each unit (--units). "
+                   "--reach-sections contracts shows the whole change's in the reach context")
 @click.option("--site-packages", "site_packages", multiple=True, type=click.Path(file_okay=False, path_type=Path),
-              help="A site-packages directory for --package-contracts (repeatable); default: CODE_INTEL_SITE_PACKAGES, "
+              help="A site-packages directory for --package-contracts and --reach-sections contracts (repeatable); "
+                   "default: CODE_INTEL_SITE_PACKAGES, "
                    "else the repository's .venv, venv or env")
 @click.option("--out", "out_path", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the JSON report to this file")
@@ -216,7 +218,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     packages = _packages(report, repo_path, site_packages, log) if package_contracts or "contracts" in reach_sections else None
     report.stats["peers"] = peers
     if dump_units:
-        click.echo(json.dumps(_units_dump(report, graph=not no_graph_context, repo=repo_path, packages=packages, peers=peers), indent=1))
+        click.echo(json.dumps(_units_dump(report, graph=not no_graph_context, repo=repo_path,
+                                          packages=packages if package_contracts else None, peers=peers), indent=1))
         return
     if verify_path:
         checkers = None if no_model or checker == "none" else _checkers(checker, review_model, backend)
