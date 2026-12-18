@@ -218,10 +218,13 @@ def test_a_print_is_read_off_its_command_word(command, level):
         ("bash -lc 'cat shop/cart.py >&2'", "lines"),  # to stderr, which the event's output holds
         ("bash -lc 'cat shop/cart.py >> /tmp/all'", "file"),
         ("bash -lc 'cat shop/cart.py &> /tmp/all'", "file"),
+        ("bash -lc 'cat shop/cart.py>/tmp/all'", "file"),  # no space: still the file, still sent away
+        ("bash -lc 'sed -n 30,60p shop/cart.py 2>>/tmp/err'", "lines"),
         ("bash -lc 'nl -ba shop/cart.py | sed -n 30,60p > /tmp/s; sed -n 35,45p shop/cart.py'", "lines"),  # the second
     ],
 )
 def test_a_segment_whose_output_went_to_a_file_prints_nothing(command, level):
+    """With no output recorded, so only the command decides."""
     assert uw.read_level(uw.reads([_event("item.completed", command)]), uw.gold_span(GOLD)) == level
 
 
@@ -234,3 +237,17 @@ def test_a_no_graph_gold_is_grounding_only_when_every_claim_there_was_noted():
     assert uw.walk(draw, {"g": {"unit": "u1"}}, [GOLD])[0]["where"] != "grounding"
     draw["notes"].append("not on the change (diff only): y (shop/cart.py:44)")
     assert uw.walk(draw, {"g": {"unit": "u1"}}, [GOLD])[0]["where"] == "grounding"
+
+
+def test_the_fold_window_is_the_reviews_and_a_place_past_it_needs_its_own_note():
+    """unit_pass._fold folds a claim into an earlier one within llm.NEAR_LINES of it: such a place shares its note.
+    A place three lines away went to grounding on its own, so without its own note it was not dropped there."""
+    from code_intel.review import llm
+
+    assert uw.FOLD_LINES == llm.NEAR_LINES
+    draw = answer(raised=[40, 42])
+    del draw["stats"]["pre_gate_issues"]
+    draw["notes"] = ["not on the change (diff only): x (shop/cart.py:40)"]
+    assert uw.walk(draw, {"g": {"unit": "u1"}}, [GOLD])[0]["where"] == "grounding"
+    draw["stats"]["units"][0]["issues"][1]["line"] = 43
+    assert uw.walk(draw, {"g": {"unit": "u1"}}, [GOLD])[0]["where"] != "grounding"

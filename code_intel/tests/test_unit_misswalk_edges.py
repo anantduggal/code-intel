@@ -299,7 +299,6 @@ def test_a_missing_file_whose_name_ends_in_the_golds_does_not_fail_its_print():
 # -- third pass ----------------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="a raised place the review folded into a near one never went to grounding, so it has no note")
 def test_a_near_duplicate_raised_by_another_unit_does_not_hide_the_grounding_drop():
     """u1 raised 50 and u2 raised 51. unit_pass._fold passes a claim on only when no earlier one is within
     llm.NEAR_LINES (2) on the same file, so only 50 went to grounding, and the no-graph filter dropped it. Nothing at
@@ -312,14 +311,12 @@ def test_a_near_duplicate_raised_by_another_unit_does_not_hide_the_grounding_dro
     assert where(answer, "u1") == "grounding"
 
 
-@pytest.mark.xfail(strict=True, reason="'No such file' is read only on a nonzero exit, which a pipe's last stage hides")
 def test_a_print_that_failed_behind_a_pipe_is_not_a_lines_read():
     out = "nl: /repo/shop/cart.py: No such file or directory\n"
     ran = uw.reads([event("bash -lc 'nl -ba /repo/shop/cart.py | sed -n 30,60p'", out, 0)])
     assert uw.read_level(ran, uw.gold_span(GOLD)) != "lines"
 
 
-@pytest.mark.xfail(strict=True, reason="a recorded empty output reads as lines")
 def test_a_print_with_an_empty_recorded_output_is_not_a_lines_read():
     """The event recorded what the command printed: nothing. (An event with no output recorded still counts.)"""
     assert uw.read_level(uw.reads([event("bash -lc 'sed -n 35,45p shop/cart.py'", "", 0)]), uw.gold_span(GOLD)) != "lines"
