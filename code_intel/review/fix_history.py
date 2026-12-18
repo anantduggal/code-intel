@@ -176,7 +176,8 @@ def _is_fix(subject: str) -> bool:
 
 
 def _read(repo: Path, deadline: float, *args: str) -> bytes | None:
-    """Each git call gets only the remaining allowance. Do not start work after expiry."""
+    """Each git call gets only the remaining allowance. Do not start work after expiry; a call the clock stops is
+    logged, as one never started is."""
     remaining = min(SEARCH_TIMEOUT, deadline - time.monotonic())
     if remaining <= 0:
         logging.getLogger(__name__).warning(
@@ -185,6 +186,11 @@ def _read(repo: Path, deadline: float, *args: str) -> bytes | None:
         return None
     try:
         out = git(repo, *args, binary=True, timeout=remaining)
+    except subprocess.TimeoutExpired:  # stopped by the clock (the guard's remainder or its own timeout): said, never silent
+        logging.getLogger(__name__).warning(
+            "fix history: past its deadline, a git call was stopped after %.0f s (%s)", remaining, args[-1][:80] if args else ""
+        )
+        return None
     except _GIT_ERRORS:
         return None
     return out if isinstance(out, bytes) else None

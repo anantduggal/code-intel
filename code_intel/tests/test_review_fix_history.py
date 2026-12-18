@@ -6,6 +6,7 @@ lines that never existed before, a test file, a single line, and text the file s
 
 from __future__ import annotations
 
+import logging
 import subprocess
 
 import pytest
@@ -285,3 +286,20 @@ def test_a_slow_clock_finds_the_same_re_added_fix(shop, monkeypatch):
         plain.line,
         sorted(e.snippet for e in plain.evidence),
     )
+
+
+@pytest.mark.parametrize("deadline", [3.0, 1e6])  # the safety guard's remainder, or the call's own SEARCH_TIMEOUT
+def test_a_git_call_stopped_at_its_deadline_is_logged_never_silent(tmp_path, monkeypatch, caplog, deadline):
+    from types import SimpleNamespace
+
+    from code_intel.review import fix_history
+
+    def stopped(_repo, *_args, timeout, **_kwargs):
+        raise subprocess.TimeoutExpired("git", timeout)
+
+    monkeypatch.setattr(fix_history, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    monkeypatch.setattr(fix_history, "git", stopped)
+    with caplog.at_level(logging.WARNING, logger=fix_history.__name__):
+        assert fix_history._read(tmp_path, deadline, "show", "abc:shop/fees.py") is None
+    [record] = [r for r in caplog.records if r.name == fix_history.__name__]
+    assert "past its deadline" in record.getMessage() and "abc:shop/fees.py" in record.getMessage()
