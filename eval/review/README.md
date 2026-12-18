@@ -103,6 +103,8 @@ window with no vote) and `NOT-RAISED` (nothing raised, and what was shown unknow
 comment on a range (`start_line` to `line`) is near when any of its lines is. Each row keeps every stage's facts, the
 bug's `kind` and the change's `size` (from `--diff`); the counts (per stage and reason, misses per kind, median size per
 stage) go to stdout.
+For a reviewer with tools, pass the manifest `shown_events.py` writes from its saved tool events (`--manifest`):
+without it, the files it read itself and the replies its tools gave count as never shown, and CONTEXT is overstated.
 
 ```bash
 python -m eval.review.miss_stage --gold gold.jsonl --report review.json --draft d1.json --draft d2.json \

@@ -134,6 +134,41 @@ def test_a_reach_shown_manifest_counts_what_it_showed():
     assert one(report(), manifest=man)["shown_by"] == ["reach"]
 
 
+@pytest.mark.parametrize("by", ["mcp_reply", "file_read", "review_context"])
+def test_a_manifests_shown_spans_land_in_shown_by_with_what_showed_them(by):
+    man = {"shown": [{"path": "shop/cart.py", "side": "head", "start": 38, "end": 41, "by": by}]}
+    row = one(report(), manifest=man)
+    assert (row["stage"], row["shown_by"]) == ("SHOWN-IGNORED", [by])
+
+
+def test_a_shown_span_reads_its_side_and_defaults_its_end_and_label():
+    gold = {"id": "g3", "path": "shop/cart.py", "line": 36, "side": "LEFT"}
+    head = {"shown": [{"path": "shop/cart.py", "start": 36}]}  # no side: the head; no end: one line; no by: "manifest"
+    assert one(report(), gold, manifest=head)["stage"] == "CONTEXT"
+    base = {"shown": [{"path": "shop/cart.py", "side": "LEFT", "start": 36}]}
+    assert one(report(), gold, manifest=base)["shown_by"] == ["manifest"]
+
+
+def test_a_partial_record_that_shows_nothing_of_the_bug_is_not_raised_never_context():
+    man = {"shown": [{"path": "shop/other.py", "start": 1, "end": 9, "by": "mcp_reply"}], "partial": True}
+    row = one(report(), manifest=man)
+    assert (row["stage"], row["shown"], row["shown_partial"]) == ("NOT-RAISED", False, True)
+    assert one(report(), manifest=man | {"partial": False})["stage"] == "CONTEXT"
+
+
+def test_a_partial_record_that_shows_the_bug_keeps_it_shown():
+    man = {"shown": [{"path": "shop/cart.py", "start": 41, "end": 41, "by": "file_read"}], "partial": True}
+    row = one(report(), manifest=man)
+    assert (row["stage"], row["shown_by"]) == ("SHOWN-IGNORED", ["file_read"]) and "shown_partial" not in row
+
+
+def test_the_counts_keep_a_partial_records_unshown_bug_out_of_context_and_still_a_miss():
+    golds = [GOLD, {"id": "g5", "path": "shop/far.py", "line": 3}]
+    man = {"shown": [{"path": "shop/cart.py", "start": 40, "end": 42, "by": "mcp_reply"}], "partial": True}
+    c = ms.counts(ms.stages(golds, report(), manifest=man))
+    assert (c["stages"]["SHOWN-IGNORED"], c["stages"]["NOT-RAISED"], c["stages"]["CONTEXT"], c["missed"]) == (1, 1, 0, 2)
+
+
 def test_the_counts_per_stage_and_reason():
     golds = [GOLD, {"id": "g2", "path": "x.py"}, {"id": "g5", "path": "shop/far.py", "line": 3}]
     rep = report(issues=[{"path": "shop/cart.py", "line": 41, "what": "x"}], facts=[{"path": "shop/cart.py", "line": 1}])
