@@ -4,13 +4,20 @@ A model often states a bug at the line where it BITES (a caller, a later use) ra
 introduces it. A reviewer reading the diff, and a judge that looks near the change, then miss it. This step moves an
 issue whose line is off every changed hunk:
 1. to the nearest changed line of the Python function that encloses its line, when that function changed;
-2. else to the first changed line of the changed function it cites: its ``symbol``, or one function of the change named
-   in its text (only when exactly one matches);
+2. else, for an issue in a Python file, to the first changed line of the changed function it cites: its ``symbol``, or
+   one function of the change its text names in code form (``name(``, ``x.name``, or backticked), only when exactly one
+   matches. A name in plain prose does not count: ``run``, ``get`` or ``save`` are also English words;
 3. else it stays where it is.
 
 A moved issue keeps the old place as ``bites_at`` and in its text ("bites at path:line"), and records ``anchored``
-(``from`` and ``rule``). An issue already on a changed hunk, or on a line the change removed, stays. One general rule:
-no case is keyed to a file, a name or a bug.
+(``from``, ``rule`` and ``function``). An issue stays when it is on a changed hunk, within the diff's context of a line
+the change removed, or on the base side (``side`` LEFT): removed code is numbered in the old file, and a line number does
+not say which file it counts in, so a line near either kind of change counts as on it. One general rule: no case is
+keyed to a file, a name or a bug.
+
+This is a step on a review's FINAL issues, after grounding, the cross-check and the merge of draws: placed earlier, two
+issues citing one function would land on one line and merge into one, and grounding would judge a claim about a caller
+at the changed line instead of where its evidence is.
 
 ``python -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json`` re-places stored drafts (a ``findings`` or
 ``issues`` list, or a bare list, of objects with ``path`` and ``line``) and prints how many moved, by rule.
@@ -29,8 +36,12 @@ from typing import Any
 
 from code_intel.review.linemap import Diff, FileDiff, git_diff
 
-#: A word that can name a function in an issue's text.
-_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+#: A function named in code form in an issue's text: backticked (`name`, `x.name`, `name(...)`), after a dot (x.name),
+#: or called: name(...).
+_CODE_NAME = re.compile(r"`(?:[A-Za-z_]\w*\.)*([A-Za-z_]\w*)(?:\([^`]*\))?`|(?<=[\w)]\.)([A-Za-z_]\w*)|\b([A-Za-z_]\w*)\(")
+
+#: The ``side`` values of an issue placed in the old file.
+_BASE_SIDES = {"left", "base", "old"}
 
 #: Lines of context the model's diff shows around a change (``git diff -U3``): a line that close is on the hunk it saw.
 CONTEXT = 3
@@ -110,10 +121,13 @@ class Anchors:
         return [ln for ln in self.changes[f.path].lines if f.start <= ln <= f.end]
 
     def on_change(self, path: str, line: int) -> bool:
-        """Whether *line* of *path* is on a changed hunk as the model's diff shows it (with :data:`CONTEXT` lines around
-        each change), or is a base line the change removed."""
+        """Whether *line* of *path* is on a changed hunk as the model's diff shows it: within :data:`CONTEXT` lines of
+        a changed head line, or of a base line the change removed (the number may count in either file)."""
         ch = self.changes.get(path)
-        return ch is not None and (any(a - CONTEXT <= line <= b + CONTEXT for a, b in ch.spans) or line in ch.removed)
+        if ch is None:
+            return False
+        near_changed = any(a - CONTEXT <= line <= b + CONTEXT for a, b in ch.spans)
+        return near_changed or any(abs(n - line) <= CONTEXT for n in ch.removed)
 
     def _enclosing(self, path: str, line: int) -> Function | None:
         inside = [f for f in self.funcs.get(path, []) if f.start <= line <= f.end and self._lines_in(f)]
@@ -126,7 +140,8 @@ class Anchors:
             by_symbol = [f for f in by_symbol if f.path == path] or by_symbol
         if len(by_symbol) == 1:
             return by_symbol[0]
-        words = set(_NAME.findall(" ".join(str(issue.get(k) or "") for k in ("what", "title", "body"))))
+        text = " ".join(str(issue.get(k) or "") for k in ("what", "title", "body"))
+        words = {name for m in _CODE_NAME.finditer(text) for name in m.groups() if name}
         named = {f for f in self.changed_funcs if f.name in words and len(f.name) > 2}
         return next(iter(named)) if len(named) == 1 else None
 
@@ -136,11 +151,11 @@ class Anchors:
         line = _int(issue.get("line"))
         if line is None or (path not in self.changes and not self.changed_funcs):
             return issue
-        if self.on_change(path, line):
+        if self.on_change(path, line) or str(issue.get("side") or "").lower() in _BASE_SIDES:
             return _with_bites(issue)
         if f := self._enclosing(path, line):
             rule, to = "enclosing", min(self._lines_in(f), key=lambda ln: (abs(ln - line), ln))
-        elif f := self._cited(issue, path):
+        elif path.endswith(".py") and (f := self._cited(issue, path)):
             rule, to = "cited", self._lines_in(f)[0]
         else:
             return issue
