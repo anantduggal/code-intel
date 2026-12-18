@@ -494,8 +494,9 @@ def _unknown(prog: str, args: Sequence[str], *, first: bool) -> str | None:
     return f"program:{prog}"
 
 
-#: A row a counter prints: ``wc``'s count (and file), ``grep -c``'s (``path:count`` over several files).
-_COUNT_ROW = re.compile(r"^\s*(?:\d+(?:\s+\S.*)?|\S+:\d+)\s*$")
+#: A row a counter prints: ``wc``'s one to four counts and its file (or ``total``), ``grep -c``'s ``path:count``. A
+#: numbered code row (``41\treturn x``, a linter's ``41 |``) is not one.
+_COUNT_ROW = re.compile(r"^\s*(?:\d+(?:[ \t]+\d+){0,3}(?:[ \t]+(?:total|[^\s()]*[./][^\s()]*))?|[^\s:()]+:\d+)\s*$")
 
 
 def _counted(stages: Sequence[Sequence[str]], output: str | None) -> bool:
@@ -738,16 +739,27 @@ def _cap(order: list[Span | None], output: str, *, whole: bool, cut: int, output
 def _seen(order: list[Span | None], view: View) -> tuple[list[Span], set[str]]:
     """The lines of a command's range-placed reads (*order*, in output order; None for other output) that a runner
     showed: output lines 1..h and L - t + 1..L (format 2), each placed by the read it falls in, and the files some of
-    whose lines cannot be placed either way. A read's place in the output is known from the start up to the first read
-    (or other output) of unknown length, and from the end back to the last one; with only one such, the line count
-    gives its length too. A line whose place is known and lies between the two ends is proved unshown. A read's stated
-    range is taken as what it printed, as :func:`_cap` takes it."""
-    spans = [s for s in order if s is not None and s[0] != _FILLER]
-    if not spans:
+    whose shown lines may be left uncredited.
+
+    A read's stated range is only an upper bound (a file can end first), so a read is placed for the head only from
+    the output's start (assuming the reads before it printed in full) and for the tail only from its end (assuming
+    the reads after it did): either way a read really sat at or before that place on its side, so the lines credited
+    are a subset of the lines shown. The places are exact, and what lies between the two ends is proved unshown, only
+    when the stated sizes add up to the line count (every read printed its whole range) or the command printed one
+    read of unknown length and nothing else, whose length the line count then gives. Otherwise every read is in doubt:
+    a length worked out from the line count past another stated range would credit lines never shown."""
+    reads = [i for i, s in enumerate(order) if s is not None and s[0] != _FILLER]
+    if not reads:
         return [], set()
     total, h = view.lines, min(view.head_lines, view.lines)
     first_tail = max(total - view.tail_lines + 1, 1)
     size = [None if s is None or s[2] >= TO_END else s[2] - s[1] + 1 for s in order]
+    unknown = [i for i, n in enumerate(size) if n is None]
+    known = sum(n for n in size if n is not None)
+    exact = not unknown and known == total
+    if unknown == reads and len(reads) == 1 and total - known >= 1:  # the one read, of unknown length: L gives it
+        size[reads[0]] = total - known
+        exact = True
     start: list[int | None] = [None] * len(order)  # placed from the output's start
     end: list[int | None] = [None] * len(order)  # placed from its end
     pos = 1
@@ -763,27 +775,16 @@ def _seen(order: list[Span | None], view: View) -> tuple[list[Span], set[str]]:
             break
         pos -= size[i] or 0
     kept: list[Span] = []
-    short: set[str] = set()
-    for i, s in enumerate(order):
-        if s is None or s[0] == _FILLER:
-            continue
-        a, b, n = start[i], end[i], size[i]
-        if n is None and a is not None and b is not None:
-            n = b - a + 1 if b >= a else None  # the one read of unknown length: the line count gives it
-        elif n is not None and a is not None and b is None:
-            b = a + n - 1  # before the read of unknown length: placed from the start alone
-        elif n is not None and b is not None and a is None:
-            a = b - n + 1  # after it: placed from the end alone
-        last = s[1] + n - 1 if n is not None else None
+    for i in reads:
+        s, a, b, n = order[i], start[i], end[i], size[i]
+        assert s is not None
         if a is not None and h >= a:  # the head reaches into this read
             k = h - a + 1 if n is None else min(h - a + 1, n)
             kept.append((s[0], s[1], s[1] + k - 1))
-        if b is not None and last is not None and first_tail <= b:  # the tail reaches back into it
-            k = b - first_tail + 1 if n is None else min(b - first_tail + 1, n)
-            kept.append((s[0], last - k + 1, last))
-        if n is None or a is None or b is None or b - a + 1 != n:
-            short.add(s[0])  # where some of its lines sat in the output is not known
-    return kept, short
+        if b is not None and n is not None and first_tail <= b:  # the tail reaches back into it
+            k = min(b - first_tail + 1, n)
+            kept.append((s[0], s[1] + n - k, s[1] + n - 1))
+    return kept, set() if exact else {s[0] for i in reads if (s := order[i]) is not None}
 
 
 def shown_by_command(
@@ -1017,6 +1018,8 @@ class _Pipe:
             return
         rows = [r for r in self.output.splitlines() if r.strip() and r != "--"]
         flagged = any(a in ("-n", "--line-number") or (a[:1] == "-" and a[1:2] != "-" and "n" in a[1:]) for a in args)
+        if self.view is not None:
+            rows = self.cut_rows(self.view)
         if source:
             operands = _operands(args, _GREP_OPTS)
             files = operands if "-e" in args or "-f" in args else operands[1:]
@@ -1067,12 +1070,37 @@ class _Pipe:
                 k = stream.first + int(m["line"]) - 1
                 self.out.head.append((path, k, k))
 
+    def cut_rows(self, view: View) -> list[str]:
+        """A grep's rows as a runner that cut its output showed them (format 2). A runner cuts by characters, so the
+        head's last row and the tail's first may be fragments, and a fragment of a row's path or number names a wrong
+        place ("500:" from "5500:"). The head's last row is kept only when its place parses whole; the tail's first
+        only when its path is one the other rows name or, with no path, its number lies between theirs. A row dropped
+        so is never a row without a path: it is the one row the cut went through."""
+        whole = [r for r in view.head.split("\n") if r.strip() and r != "--"]
+        if whole and view.head and not view.head.endswith("\n") and not _place(whole[-1]):
+            whole.pop()
+        tail = [r for r in view.tail.split("\n") if r.strip() and r != "--"]
+        if not tail:
+            return whole
+        first, rest = _place(tail[0]), tail[1:]
+        before = [q for r in whole if (q := _place(r))]
+        after = [q for r in rest if (q := _place(r))]
+        keep = first is not None and (
+            any(q[0] == first[0] for q in before + after)
+            if first[0]
+            else not any(q[0] for q in before + after)
+            and (not before or before[-1][1] < first[1])
+            and (not after or first[1] < after[0][1])
+        )
+        return whole + tail[:1] * keep + rest
+
     def diff_tail(self, view: View) -> None:
         """A diff a runner cut: the head's rows placed as any diff's, the tail's from its first file header on. Rows
         above that header have no file or hunk to place them, unless the tail is found in the change's own diff, whose
         rows place them; else they are code the record cannot place (``diff_tail``). The dropped middle is unshown."""
         _hunks(view.head, self.out)
-        if self.change and (at := self.change.find(view.tail)) >= 0 and view.tail:
+        at = self.change.find(view.tail) if self.change and view.tail else -1
+        if at >= 0 and self.change.find(view.tail, at + 1) < 0:  # found once in the change's diff: its rows place it
             rows = _diff_rows(self.change)
             first = self.change.count("\n", 0, at)
             seen: dict[tuple[str, str], list[int]] = {}
@@ -1201,6 +1229,13 @@ def _hunks(diff: str, out: Shown) -> set[str]:
     for (path, side), lines in seen.items():
         (out.base if side == "base" else out.head).extend(_runs(path, lines))
     return {p for p in (old, new) if p} if left_old > 0 or left_new > 0 else set()
+
+
+def _place(row: str) -> tuple[str, int] | None:
+    """A grep or ``nl`` row's (path or "", line number), or None when it has none."""
+    if m := _NUMBERED.match(row):
+        return m["path"] or "", int(m["line"])
+    return ("", int(m[1])) if (m := _NL.match(row)) else None
 
 
 def _diff_rows(diff: str) -> list[tuple[str | None, int | None, str | None, int | None]]:
