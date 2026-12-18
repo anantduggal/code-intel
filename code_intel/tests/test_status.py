@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -81,7 +82,7 @@ def test_status_reports_pending_layer2_from_current(tmp_path: Path) -> None:
     assert fs.freshness_status(repo.path, db.parent)["layer2"] == "pending"
 
 
-def test_status_command_text_json_and_slo_exit(tmp_path: Path) -> None:
+def test_status_command_text_json_and_slo_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _shop(tmp_path)
     db = tmp_path / ".code-intel" / "graph.db"
     res = _cli("status", "--repo", str(repo.path), "--db", str(db))
@@ -94,6 +95,9 @@ def test_status_command_text_json_and_slo_exit(tmp_path: Path) -> None:
     assert res.exit_code == 0 and json.loads(res.output)["commits_behind"] == 0
 
     repo.write("shop/cart/discount.py", "def apply_discount(total):\n    return total\n")
+    # Dated a minute back: the lag counts from the commit's whole second and is rounded to 0.1 s, so a commit made just
+    # after a second began could read 0.0 s behind and pass --max-lag 0.
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"@{int(time.time()) - 60} +0000")
     repo.commit("unbuilt")
     res = _cli("status", "--repo", str(repo.path), "--db", str(db), "--max-lag", "3600")
     assert res.exit_code == 0  # behind, but within the SLO
