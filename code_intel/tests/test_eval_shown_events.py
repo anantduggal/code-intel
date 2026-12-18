@@ -31,8 +31,7 @@ END = se.TO_END
             "grep -rn -A 1 total shop",
             "shop/cart.py:41:  total\nshop/cart.py-42-  pass\n--\nshop/api.py:5:x",
             [
-                ("shop/cart.py", 41, 41),
-                ("shop/cart.py", 42, 42),
+                ("shop/cart.py", 41, 42),  # a match and its context row: one span
                 ("shop/api.py", 5, 5),
             ],
         ),
