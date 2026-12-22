@@ -305,7 +305,8 @@ def _not_held(root: Path) -> tuple[list[str], set[str]]:
             _ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory")
         )
     except subprocess.CalledProcessError as exc:
-        logger.warning("Files that git does not hold in %s are not known: %s", root, os.fsdecode(exc.stderr).strip())
+        if _repository(os.path.realpath(root)):  # elsewhere, as in the folder a review reads a commit from, there are none
+            logger.warning("Files that git does not hold in %s are not known: %s", root, os.fsdecode(exc.stderr).strip())
         return [], set()
 
 
