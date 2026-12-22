@@ -26,4 +26,5 @@
 # imports in branches may be each of them (2026-12-22).
 # 16: a module has its name back when the package beside it goes, which an update had lost (2026-12-22).
 # 17: two forms of valid TypeScript that the grammar rejects keep the symbols and calls around them (2026-12-22).
-GRAPH_FORMAT = 17
+# 18: Rust glob lookups respect import visibility and follow long re-export chains (2026-12-22).
+GRAPH_FORMAT = 18
