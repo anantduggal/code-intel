@@ -324,24 +324,33 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
 def _seed_members(adapter: KuzuAdapter | ServingGraph, symbol_id: str) -> list[str]:
     """What changing ``symbol_id`` also changes: the methods of a class, an interface or an enum; a file's symbols and their
     methods."""
-    kind = symbol_id.rsplit(":", 1)[-1]
-    if kind not in (*_METHOD_OWNERS, "File"):
-        return []
-    members: list[str] = []
-    frontier = [symbol_id]
-    for _ in range(2 if kind == "File" else 1):
+    return _members_of(adapter, [symbol_id]).get(symbol_id, [])
+
+
+def _members_of(adapter: KuzuAdapter | ServingGraph, symbol_ids: Collection[str]) -> dict[str, list[str]]:
+    """The members of each of the symbols that has any (``_seed_members``)."""
+    owners = {s: [s] for s in symbol_ids if s.rsplit(":", 1)[-1] in (*_METHOD_OWNERS, "File")}  # a symbol -> whose members count
+    members: dict[str, list[str]] = {s: [] for s in owners}
+    while owners:
+        frontier = sorted({o for found in owners.values() for o in found})
         if isinstance(adapter, ServingGraph):
-            rows = adapter.defines(frontier)
+            rows = [(owner, *row) for owner in frontier for row in adapter.defines([owner])]
         else:
             rows = adapter.query(
                 "MATCH (a:CodeNode)-[r:CodeRelation]->(m:CodeNode) WHERE a.id IN $ids AND r.type = 'DEFINES' "
-                "RETURN m.id, m.kind",
+                "RETURN a.id, m.id, m.kind",
                 {"ids": frontier},
             )
-        members.extend(r[0] for r in rows)
-        frontier = [r[0] for r in rows if r[1] in _METHOD_OWNERS]
-        if not frontier:
-            break
+        defined: dict[str, list[Any]] = {}
+        for owner, member, kind in rows:
+            defined.setdefault(owner, []).append((member, kind))
+        deeper: dict[str, list[str]] = {}
+        for symbol, found in owners.items():
+            new = [row for owner in found for row in defined.get(owner, ())]
+            members[symbol] += [member for member, _ in new]
+            if found == [symbol] and symbol.endswith(":File") and (classes := [m for m, kind in new if kind in _METHOD_OWNERS]):
+                deeper[symbol] = classes
+        owners = deeper
     return members
 
 
@@ -522,12 +531,33 @@ def _batch_bfs(
         Dict mapping tier names to lists of caller dicts (with ``depth`` and
         ``path_confidence`` fields).
     """
+    return batch_bfs_each(adapter, [symbol_id], max_depth)[symbol_id]
+
+
+def batch_bfs_each(
+    adapter: KuzuAdapter | ServingGraph, symbol_ids: Collection[str], max_depth: int
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """The dependents by tier of each of the symbols (``_batch_bfs``). What depends on a symbol is read once for all of
+    them: one query a level, however many symbols there are."""
     hubs = getattr(adapter, "impact_hubs", None)
-    if max_depth == 3 and isinstance(hubs, dict) and symbol_id in hubs:
-        return hubs[symbol_id]
-    seeds = {symbol_id, *_seed_members(adapter, symbol_id)}
-    declared = {s for s in seeds if _interface_of(s) in seeds}
-    return _traverse(seeds, max_depth, lambda ids: _batch_query_callers(adapter, ids), declared)
+    ready = {s: hubs[s] for s in symbol_ids if s in hubs} if max_depth == 3 and isinstance(hubs, dict) else {}
+    members = _members_of(adapter, [s for s in symbol_ids if s not in ready])
+    seeds = {s: {s, *members.get(s, ())} for s in symbol_ids if s not in ready}
+    known: dict[str, list[dict[str, Any]]] = {}
+    level = {s for found in seeds.values() for s in found}
+    for _ in range(max_depth):
+        known.update((s, []) for s in level)
+        for caller in _batch_query_callers(adapter, sorted(level)):
+            known[caller["target_id"]].append(caller)
+        level = {c["id"] for s in level for c in known[s] if c["kind"] != "File"} - known.keys()
+        if not level:
+            break
+
+    def walk(own: set[str]) -> dict[str, list[dict[str, Any]]]:
+        declared = {s for s in own if _interface_of(s) in own}
+        return _traverse(own, max_depth, lambda ids: [c for s in ids for c in known[s]], declared)
+
+    return {s: ready[s] if s in ready else walk(seeds[s]) for s in symbol_ids}
 
 
 def _interface_of(symbol_id: str) -> str:

@@ -121,8 +121,6 @@ def _headline(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
         f"({tiers}) · **{_n(c['outside_callers'], 'caller')} outside the diff**"
     ]
     flags = [text.format(c[key]) for key, text in _FLAGS if c.get(key)]
-    if r.get("capped"):
-        flags.append(f"traversed the {r['traversed']} most-called changed symbols")
     if flags:
         lines += ["", " · ".join(flags)]
     return [*lines, ""]

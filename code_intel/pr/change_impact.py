@@ -10,7 +10,7 @@ from typing import Any
 from code_intel.advanced.graphview import as_view
 from code_intel.advanced.trace import OVERRIDE_CONFIDENCE
 from code_intel.cli_graph.queries import hub_scores, merge_tiers
-from code_intel.mcp.tools.impact import _TIER_ORDER, _affected_symbol, _batch_bfs, _batch_query_callers, _classify_tier
+from code_intel.mcp.tools.impact import _TIER_ORDER, _affected_symbol, _batch_query_callers, _classify_tier, batch_bfs_each
 from code_intel.pr.diff import DiffError, touched_in_graph
 from code_intel.pr.removed import RemovedImpact, removed_impact
 from code_intel.review.removed_uses import is_dunder, unnoticed
@@ -58,7 +58,7 @@ def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
 
 def dependents(adapter: Any, seeds: list[dict[str, Any]], removed: RemovedImpact, depth: int) -> Dependents:
     """Everything that depends on the changed symbols ``seeds`` or still uses what was removed."""
-    per_seed = {s["id"]: _batch_bfs(adapter, s["id"], depth) for s in seeds}
+    per_seed = batch_bfs_each(adapter, [s["id"] for s in seeds], depth)
     merged = merge_tiers(per_seed)
     for row, seed in _through_base(adapter, seeds):
         _add_direct(merged, row, {seed})
@@ -88,14 +88,37 @@ def _through_base(adapter: Any, seeds: list[dict[str, Any]]) -> list[tuple[dict[
     would stand on a guess."""
     view = as_view(adapter)
     methods = {s["id"]: s["name"] for s in seeds if s["kind"] == "Method" and not is_dunder(s["name"])}
-    found = []
-    for method, owner in view.defines_into(methods, ["Class"]):
-        above, level = {owner}, {owner}
-        while level := {base for _, base in view.bases(level)} - above:
-            above |= level
-        overridden = [m for _, m, name, _ in view.defines_from(above - {owner}, ["Method"]) if name == methods[method]]
-        for caller in _batch_query_callers(adapter, overridden):
-            if caller["via"] == "CALLS" and caller["id"] != method:
-                row = _affected_symbol({**caller, "via": "OVERRIDE"}, 1, caller["confidence"] * OVERRIDE_CONFIDENCE)
-                found.append((row, method))
-    return found
+    owners = view.defines_into(methods, ["Class"])
+    bases: dict[str, set[str]] = {}
+    level = {owner for _, owner in owners}
+    while level:
+        bases.update((cls, set()) for cls in level)
+        for cls, base in view.bases(level):
+            bases[cls].add(base)
+        level = {base for cls in level for base in bases[cls]} - bases.keys()
+    of_name: dict[tuple[str, str], list[str]] = {}
+    for cls, method, name, _ in view.defines_from(set(bases), ["Method"]):
+        of_name.setdefault((cls, name), []).append(method)
+    overridden = {
+        method: [m for base in _above(owner, bases) for m in of_name.get((base, methods[method]), ())] for method, owner in owners
+    }
+    callers: dict[str, list[dict[str, Any]]] = {}
+    for caller in _batch_query_callers(adapter, sorted({m for found in overridden.values() for m in found})):
+        callers.setdefault(caller["target_id"], []).append(caller)
+    return [
+        (_affected_symbol({**caller, "via": "OVERRIDE"}, 1, caller["confidence"] * OVERRIDE_CONFIDENCE), method)
+        for method, above in overridden.items()
+        for m in above
+        for caller in callers.get(m, ())
+        if caller["via"] == "CALLS" and caller["id"] != method
+    ]
+
+
+def _above(cls: str, bases: dict[str, set[str]]) -> list[str]:
+    """The classes that ``cls`` derives from, however far up."""
+    above, todo = {cls}, [cls]
+    while todo:
+        new = bases[todo.pop()] - above
+        above |= new
+        todo += new
+    return sorted(above - {cls})

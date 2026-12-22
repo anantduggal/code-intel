@@ -1,15 +1,14 @@
-"""Tests for the diff_impact tool: merge/dedup, symbol cap, include parameter, hints.
+"""Tests for the diff_impact tool: merge/dedup, include parameter, hints.
 
 Tests cover:
   - merge_tiers: deduplication keeping highest severity per symbol, root tracking
-  - _rank_symbols_by_callers: ordering by inbound CALLS edge count
   - format_diff_impact: integration tests with mocked git, real KuzuDB
   - diff_impact_hints: hint suppression via include_hints parameter
 """
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -20,7 +19,6 @@ from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools import diff_impact
 from code_intel.mcp.tools.diff_impact import (
-    _rank_symbols_by_callers,
     format_diff_impact,
     tiers_of,
 )
@@ -161,105 +159,6 @@ class TestMergedTiers:
 
         likely_ids = {s["id"] for s in merged[_TIER_LIKELY_AFFECTED]}
         assert "x.py:x:Function" in likely_ids
-
-
-# ---------------------------------------------------------------------------
-# Integration tests: _rank_symbols_by_callers
-# ---------------------------------------------------------------------------
-
-
-class TestRankSymbolsByCallers:
-    """Integration tests with KuzuDB for caller-count ranking."""
-
-    def _build_ranking_graph(self, db_path):
-        """Build graph with symbols having different caller counts."""
-        graph = KnowledgeGraph()
-
-        # Target symbols
-        graph.add_node(Node(
-            id="a.py:popular:Function", name="popular",
-            kind=NodeKind.FUNCTION, file_path="a.py", start_line=1,
-        ))
-        graph.add_node(Node(
-            id="a.py:moderate:Function", name="moderate",
-            kind=NodeKind.FUNCTION, file_path="a.py", start_line=10,
-        ))
-        graph.add_node(Node(
-            id="a.py:lonely:Function", name="lonely",
-            kind=NodeKind.FUNCTION, file_path="a.py", start_line=20,
-        ))
-
-        # 3 callers for popular
-        for i in range(3):
-            caller_id = f"callers.py:caller_p{i}:Function"
-            graph.add_node(Node(
-                id=caller_id, name=f"caller_p{i}",
-                kind=NodeKind.FUNCTION, file_path="callers.py", start_line=100 + i,
-            ))
-            graph.add_edge(Edge(
-                source_id=caller_id, target_id="a.py:popular:Function",
-                type=EdgeType.CALLS, confidence=0.9,
-            ))
-
-        # 1 caller for moderate
-        graph.add_node(Node(
-            id="callers.py:caller_m0:Function", name="caller_m0",
-            kind=NodeKind.FUNCTION, file_path="callers.py", start_line=200,
-        ))
-        graph.add_edge(Edge(
-            source_id="callers.py:caller_m0:Function", target_id="a.py:moderate:Function",
-            type=EdgeType.CALLS, confidence=0.9,
-        ))
-
-        # 0 callers for lonely (no edges)
-
-        adapter = KuzuAdapter(db_path)
-        adapter.init_db()
-        adapter.bulk_load(graph)
-        return adapter
-
-    def test_ranking_order_descending(self, tmp_path):
-        """Symbols ranked by caller count descending: popular > moderate > lonely."""
-        adapter = self._build_ranking_graph(tmp_path / "db_rank")
-        symbol_ids = ["a.py:popular:Function", "a.py:moderate:Function", "a.py:lonely:Function"]
-        ranked = _rank_symbols_by_callers(adapter, symbol_ids)
-
-        assert ranked[0] == ("a.py:popular:Function", 3)
-        assert ranked[1] == ("a.py:moderate:Function", 1)
-        assert ranked[2] == ("a.py:lonely:Function", 0)
-
-    def test_zero_callers_appended(self, tmp_path):
-        """Symbols with 0 callers appear at end of ranking."""
-        adapter = self._build_ranking_graph(tmp_path / "db_rank_zero")
-        symbol_ids = ["a.py:lonely:Function", "a.py:popular:Function"]
-        ranked = _rank_symbols_by_callers(adapter, symbol_ids)
-
-        ranked_ids = [r[0] for r in ranked]
-        assert ranked_ids[-1] == "a.py:lonely:Function"
-        assert ranked_ids[0] == "a.py:popular:Function"
-
-
-class _RowsInStorageOrder:
-    """An adapter that returns fixed rows in a given order, as two databases with the same rows can."""
-
-    def __init__(self, rows: list[list[object]]) -> None:
-        self.rows = rows
-
-    def query(self, cypher: str, parameters: dict[str, object] | None = None) -> list[list[object]]:
-        return self.rows
-
-
-def test_tied_symbols_rank_the_same_whatever_order_the_database_returns_them_in():
-    tied = [["b.py:two:Function", 2], ["a.py:one:Function", 2], ["c.py:top:Function", 5]]
-    ids = ["c.py:top:Function", "b.py:two:Function", "z.py:none:Function", "a.py:one:Function", "y.py:none:Function"]
-    first = _rank_symbols_by_callers(cast("KuzuAdapter", _RowsInStorageOrder(tied)), ids)
-    second = _rank_symbols_by_callers(cast("KuzuAdapter", _RowsInStorageOrder(tied[::-1])), ids[::-1])
-
-    assert first == second == [
-        ("c.py:top:Function", 5),
-        ("a.py:one:Function", 2), ("b.py:two:Function", 2),  # a tie: by id
-        ("y.py:none:Function", 0), ("z.py:none:Function", 0),  # no callers: last, by id
-    ]
 
 
 # ---------------------------------------------------------------------------

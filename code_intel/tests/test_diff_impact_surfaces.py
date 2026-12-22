@@ -77,19 +77,10 @@ def test_a_use_in_no_tier_is_in_the_short_reply_too(tmp_path):
     }
 
 
-def test_the_overlay_says_it_analysed_fewer_symbols_only_when_a_cap_applied(tmp_path, monkeypatch):
-    head = LIB.replace("def keep(x):\n", 'def keep(x):\n    """Keep."""\n').replace("return 1", "return 2")
-    overlay = _surfaces(tmp_path, {}, {"lib/core.py": head})[2]
-    assert (overlay["changed_total"], overlay["analysed"]) == (2, 2)
-    monkeypatch.setattr("code_intel.mcp.tools.diff_impact._MAX_CHANGED_SYMBOLS", 1)
-    many = _surfaces(tmp_path / "many", {}, {"lib/core.py": LIB.replace("return x", "return x + 1")})[2]
-    assert many["changed_total"] > many["analysed"] == 1
-
-
 def test_a_changed_symbol_lists_its_callers_through_a_base_class(tmp_path):
     base = {"app/run.py": "from lib.core import Rule\n\n\ndef run(rules):\n    return Rule().other()\n"}
     lib = LIB + "\n\nclass Own(Rule):\n    def other(self):\n        return 3\n"
     report, reply, _ = _surfaces(tmp_path, {**base, "lib/core.py": lib}, {"lib/core.py": lib.replace("return 3", "return 4")})
     assert "run" in {r["name"] for rows in report["tiers"].values() for r in rows}
     own = reply[reply.index("## Per-Symbol Breakdown") :]
-    assert "run" in own and ": 0 affected" not in own
+    assert "### other " in own and ": 0 affected" not in own
