@@ -1147,11 +1147,9 @@ class TestIntegration:
 # Error tolerance and definition coverage
 # ---------------------------------------------------------------------------
 
-# tree-sitter-typescript fails on newline-separated call signatures in a type literal (valid TS); the error must
-# drop only that statement, not the store module around it.
+# A syntax error must drop only its own statement, not the store module around it.
 _TOLERANT_SRC = """type UseCart = {
-  (): CartState
-  <U>(selector: (s: CartState) => U): U
+  (): CartState = }
 }
 
 export const createCart = ((init) => init ? build(init) : build) as CreateCart

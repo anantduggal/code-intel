@@ -21,6 +21,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.scan import held, read_file
+from pipeline.ts_recover import parse_ts
 
 logger = logging.getLogger(__name__)
 
@@ -340,7 +341,7 @@ def _extract_api_calls(frontend_root: Path) -> list[dict[str, Any]]:
             lang = _TS_LANGUAGE
 
         parser = Parser(lang)
-        tree = parser.parse(source_bytes)
+        tree = parse_ts(parser, source_bytes)
 
         rel_path = str(filepath.relative_to(frontend_root))
 

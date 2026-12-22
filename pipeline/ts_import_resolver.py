@@ -24,6 +24,7 @@ from pipeline import repo_files
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_files import frontend_files
+from pipeline.ts_recover import parse_ts
 
 logger = logging.getLogger(__name__)
 
@@ -667,7 +668,7 @@ def _parse_reexports(source: str) -> list[dict[str, list[str] | str]]:
         return _parse_reexports_regex(source)
 
     parser = Parser(TSX_LANGUAGE)
-    tree = parser.parse(source.encode("utf-8"))
+    tree = parse_ts(parser, source.encode("utf-8"))
 
     reexports: list[dict[str, list[str] | str]] = []
 

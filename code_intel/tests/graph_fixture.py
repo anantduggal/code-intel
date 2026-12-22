@@ -39,6 +39,23 @@ def write_repo(root: Path, files: dict[str, str]) -> Path:
     return root
 
 
+def build_graph(root: Path, files: dict[str, str]) -> KnowledgeGraph:
+    """Build the graph of a fixture repo in any language with ``code-intel build --repo``."""
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+    from code_intel.graph_diff import load_graph
+
+    repo = write_repo(root / "repo", files)
+    commit = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init"]
+    subprocess.run(commit, cwd=repo, check=True, env=_GIT_ENV)
+    result = CliRunner(env={"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}).invoke(
+        cli, ["build", "--repo", str(repo), "--db", str(root / "out" / "graph.db")]
+    )
+    assert result.exit_code == 0, result.output
+    return load_graph(root / "out")
+
+
 def build_python_graph(root: Path, files: dict[str, str], *, dead_code: bool = True) -> KnowledgeGraph:
     """Build the graph for a fixture repo through the real pipeline stages."""
     from pipeline.call_tracer import trace_calls
