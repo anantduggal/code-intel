@@ -280,6 +280,14 @@ def test_a_failing_query_returns_its_error_with_suggestions(error):
     assert "Check your query syntax" in out  # the hints for a query that found nothing
 
 
+def test_a_misspelled_property_is_named_and_the_next_query_works(kuzu):
+    """Kuzu ends the transaction itself when a query fails, so there is nothing left to roll back."""
+    assert "**Query error:** Binder exception: Cannot find property nme for n." in format_cypher(
+        kuzu, "MATCH (n:CodeNode) RETURN n.nme", ""
+    )
+    assert "| 7 " in format_cypher(kuzu, "UNWIND [7] AS x RETURN x", "")
+
+
 @pytest.mark.parametrize("answer", [[["a"]], [], RuntimeError("boom")])
 def test_hints_can_be_left_out(answer):
     out = format_cypher(_Adapter(answer), "MATCH (n) RETURN n", "", include_hints=False)  # type: ignore[arg-type]

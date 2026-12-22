@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -339,7 +340,8 @@ class KuzuAdapter:
         except TypeError:
             raise
         except Exception:
-            conn.execute("ROLLBACK")
+            with contextlib.suppress(RuntimeError):  # Kuzu has ended the transaction already when a query fails
+                conn.execute("ROLLBACK")
             raise
 
     def _merge_small_delta(self, delta: StorageDelta) -> None:
