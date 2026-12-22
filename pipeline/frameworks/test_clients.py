@@ -74,9 +74,9 @@ def link_test_clients(graph: KnowledgeGraph, ctx: FrameworkCtx) -> int:
     routes = _routes(graph)
     if not routes:
         return 0
-    idx, added = py_index(ctx), 0
+    idx, added, by_length = py_index(ctx), 0, _by_length(routes)
     for fp, root in _requesting_files(ctx, idx):
-        for edge in _TestFile(ctx, idx, fp, root, routes).edges():
+        for edge in _TestFile(ctx, idx, fp, root, routes, by_length).edges():
             graph.add_edge(edge)
             added += 1
     return added
@@ -121,8 +121,10 @@ def _parts(path: str) -> tuple[str, ...]:
 class _TestFile:
     """One test file's requests, each tied to the test function or method that makes it."""
 
-    def __init__(self, ctx: FrameworkCtx, idx: PyIndex, fp: str, root: Any, routes: list[_Route]) -> None:
-        self.ctx, self.idx, self.fp, self.root, self.routes = ctx, idx, fp, root, routes
+    def __init__(
+        self, ctx: FrameworkCtx, idx: PyIndex, fp: str, root: Any, routes: list[_Route], by_length: dict[int | None, list[_Route]]
+    ) -> None:
+        self.ctx, self.idx, self.fp, self.root, self.routes, self.by_length = ctx, idx, fp, root, routes, by_length
         self.defs = [d for d in pyast.iter_definitions(self.root) if d.kind == "function"]
         self._imported: set[str] | None = None
 
@@ -243,7 +245,7 @@ class _TestFile:
 
     def _handlers(self, method: str, path: str | None, name: str | None) -> list[str]:
         """The handlers the best-fitting routes name (see the module doc)."""
-        found = _best(self.routes, method, _parts(path)) if path is not None else _by_name(self.routes, method, name or "")
+        found = _best(self.by_length, method, _parts(path)) if path is not None else _by_name(self.routes, method, name or "")
         if len({r.handler for r in found}) > 1:
             found = [r for r in found if r.file in self._imported_files()] or found
         handlers = sorted({r.handler for r in found})
@@ -269,8 +271,18 @@ def _by_name(routes: list[_Route], method: str, name: str) -> list[_Route]:
     return []
 
 
-def _best(routes: list[_Route], method: str, asked: tuple[str, ...]) -> list[_Route]:
+def _by_length(routes: list[_Route]) -> dict[int | None, list[_Route]]:
+    """The routes by how many segments a request must have to fit one; None: those with an unread prefix, which fit
+    longer requests too."""
+    out: dict[int | None, list[_Route]] = {}
+    for route in routes:
+        out.setdefault(None if route.open_prefix else len(route.parts), []).append(route)
+    return out
+
+
+def _best(by_length: dict[int | None, list[_Route]], method: str, asked: tuple[str, ...]) -> list[_Route]:
     """The routes that fit a request best (none when none fits)."""
+    routes = [*by_length.get(len(asked), ()), *by_length.get(None, ())]
     scored = [(s, r) for r in routes if (s := _score(r, method, asked)) is not None]
     best = max((s for s, _ in scored), default=None)
     return [r for s, r in scored if s == best]

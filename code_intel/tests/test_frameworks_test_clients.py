@@ -299,6 +299,40 @@ def test_a_route_whose_prefix_is_not_readable_is_reached_by_the_end_of_the_path(
     assert _links(graph) == {("test_read", "read_item")}  # /items/3/notes ends in no route the router declares
 
 
+def test_a_request_is_compared_with_every_route_it_could_fit(tmp_path: Path) -> None:
+    """Routes of the request's length and routes with an unread prefix are both candidates, whichever fits better."""
+    files = {
+        "svc/__init__.py": "",
+        "svc/main.py": (
+            "import os\n\n"
+            "from fastapi import APIRouter, FastAPI\n\n"
+            "router = APIRouter()\n"
+            "app = FastAPI()\n\n\n"
+            '@router.get("/items/{item_id}")\n'
+            "def read_mounted(item_id: int):\n    return item_id\n\n\n"
+            '@app.get("/api/items/{item_id}")\n'
+            "def read_api(item_id: int):\n    return item_id\n\n\n"
+            '@app.get("/")\n'
+            "def home():\n    return 1\n\n\n"
+            'app.include_router(router, prefix=os.environ["API_PREFIX"])\n'
+        ),
+        "tests/__init__.py": "",
+        "tests/test_svc.py": (
+            "from fastapi.testclient import TestClient\n\n"
+            "from svc.main import app\n\n"
+            "client = TestClient(app)\n\n\n"
+            "def test_api():\n"
+            '    client.get("/api/items/3")\n\n\n'
+            "def test_mounted():\n"
+            '    client.get("/v2/items/3")\n\n\n'
+            "def test_home():\n"
+            '    client.get("/")\n'
+        ),
+    }
+    graph = build_python_graph(tmp_path, files)
+    assert _links(graph) == {("test_api", "read_api"), ("test_mounted", "read_mounted"), ("test_home", "home")}
+
+
 def test_graphs_with_test_client_and_unwrap_links_pass_code_intel_check(tmp_path: Path) -> None:
     """A graph built with these links passes the invariant `code-intel check` runs (CI's dogfood job failed on it)."""
     for name, files, tier in (("shop", SHOP, TIER), ("wrapped", WRAPPED, UNWRAP)):

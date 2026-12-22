@@ -209,6 +209,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Finding routes and the tests that request them takes less work** (on Django, 23% fewer instructions for that stage
+  of a one-file update). The framework plug-ins find syntax nodes with a tree-sitter query, and a request is compared
+  only with routes of its length.
 - **An edit behind a re-exporting package re-traces only the files it can affect.** An incremental build used to re-trace
   every file that reads the package's imports, even when they still bound the same things (decision 0150).
 - **An incremental build follows a name through a package to a module that is new.** With `from .box import *` in
