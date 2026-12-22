@@ -7,6 +7,7 @@ ExternalModule placeholder nodes for third-party/stdlib imports.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -143,6 +144,7 @@ def resolve_imports(
     external_modules: dict[str, Node] = {}
     module_scope_pairs: set[tuple[str, str, str | None]] = set()
     choices = _ImportChoices(graph)
+    bound: dict[str, list[str]] = {path: [] for path in sources}  # file -> all that a reader of its imports can see
     for imp in sorted(all_imports, key=lambda i: i.deferred):
         if imp.is_star:
             continue
@@ -173,8 +175,12 @@ def resolve_imports(
             else:
                 module_scope_pairs.add(pair)
             graph.add_edge(edge)
-    choices.record()
+            bound[imp.source_file].append(repr((edge.target_id, edge.confidence, sorted(edge.metadata.items()))))
+    for path, names in choices.record().items():
+        bound[path].append(repr(sorted(names.items())))
     _keep_import_sources(graph, sources)
+    for path, seen in bound.items():
+        graph.set_import_digest(path, hashlib.sha256("\n".join(sorted(seen)).encode()).hexdigest()[:16])
 
     return graph
 
@@ -205,19 +211,19 @@ class _ImportChoices:
                 found.clear()
             found.append((choice, taken))
 
-    def record(self) -> None:
-        """Keep on each File the names with several choices."""
-        several: dict[tuple[str, str], list[ImportChoice]] = {}
-        for key, bound in self._bound.items():
+    def record(self) -> dict[str, dict[str, list[ImportChoice]]]:
+        """Keep on each File the names with several choices, and return them by file."""
+        several: dict[str, dict[str, list[ImportChoice]]] = {}
+        for (path, name), bound in self._bound.items():
             found = [c for choice, taken in reversed(bound) for c in self._followed(choice, taken)]
             distinct = {choice["target"] or choice["module"]: choice for choice in reversed(found)}
             if len(distinct) > 1:
-                several[key] = list(reversed(distinct.values()))
-        for (path, name), choices in several.items():
+                several.setdefault(path, {})[name] = list(reversed(distinct.values()))
+        for path, names in several.items():
             node = self._graph.get_node(self._files.get(path, ""))
             if node is not None:
-                node.metadata = node.metadata or {}
-                node.metadata.setdefault("import_choices", {})[name] = choices
+                node.metadata = {**(node.metadata or {}), "import_choices": names}
+        return several
 
     def _followed(self, choice: ImportChoice, taken: tuple[str, str] | None) -> list[ImportChoice]:
         """What an import of ``taken`` may bind: followed from module to module, each looked at once."""

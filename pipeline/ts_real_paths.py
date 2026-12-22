@@ -131,6 +131,7 @@ def _join(rest: KnowledgeGraph, ts: KnowledgeGraph, ts_symtab: SymbolTable) -> t
     # on the next edit just because an unrelated JS file exists in the tree.
     joined.graph._import_sources = rest._import_sources.copy()
     joined.graph._type_sources = rest._type_sources.copy()
+    joined.graph._import_digests = rest._import_digests.copy()
     joined.graph._sources_kept = rest.sources_kept
     return joined.graph, joined.symtab
 

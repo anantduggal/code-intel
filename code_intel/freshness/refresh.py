@@ -348,8 +348,8 @@ def _update_sources(
     if isinstance(cascade, Fallback):
         return cascade
     _reparse(work, changes, cascade.reparse, repo_path, frontend_root, scan, log, disabled, ts_real_paths, sync_tree)
-    _reresolve(work, changes, cascade.resolve, repo_path, frontend_root, log)
-    _reanalyze_changed(work, changes, cascade.resolve, repo_path, frontend_root, log)
+    resolved = _reresolve(work, changes, cascade, repo_path, frontend_root, log)
+    _reanalyze_changed(work, changes, resolved, repo_path, frontend_root, log)
     release_build_trees()
     return None
 
@@ -522,10 +522,13 @@ def changed_by_full_build_languages(
 
 @dataclass(frozen=True)
 class _Cascade:
-    """Unchanged files needing resolution, and the subset needing fresh definitions."""
+    """Unchanged files needing resolution, and the subset needing fresh definitions. ``follow_imports``: the files typed
+    through the imports of ``resolve`` are not in it, and join when such an import moves
+    (:func:`_resolve_python_imports`)."""
 
     resolve: set[str]
     reparse: set[str]
+    follow_imports: bool
 
 
 def _tracked_files(graph: KnowledgeGraph) -> tuple[set[str], set[str]]:
@@ -548,9 +551,13 @@ def _invalidate(work: SourceState, changes: _Changes, repo_path: Path, log: Log)
     # Source cascade: unchanged files that read a changed file they need no edge into. Their imports were looked up
     # in a changed package (``from pkg import Cart`` follows pkg's re-export), or their calls were typed there
     # (``make().cart.total()`` reads ``cart: Cart`` in box.py) or through the imports of a file redone.
-    cascade |= graph.files_reading(changes.paths)
+    readers = graph.files_reading(changes.paths)
     # Reuse only when every dependent has a known Python parse. Mixed-language edits keep the old budget.
-    reuse = changes.fe.is_empty and cascade <= tracked_py and all(p.endswith(".py") for p in changes.paths)
+    reuse = changes.fe.is_empty and cascade | readers <= tracked_py and all(p.endswith(".py") for p in changes.paths)
+    # With reuse, readers of a redone file's imports wait until those are resolved: most still bind what they bound.
+    if reuse:
+        readers = graph.files_importing_through(changes.paths) | graph.files_typed_by(changes.paths)
+    cascade |= readers
     reparse = set() if reuse else cascade
     if len(reparse) + len(changes.paths) > MAX_CASCADE_FILES:
         return Fallback(f"Cascade set too large ({len(reparse)} + {len(changes.paths)} > {MAX_CASCADE_FILES})")
@@ -561,7 +568,7 @@ def _invalidate(work: SourceState, changes: _Changes, repo_path: Path, log: Log)
         removed.update(node.id for node in graph.iter_nodes() if node.file_path in reparse)
     graph.remove_edges_for_sources(removed, recheck_files=cascade if reuse else None)
     work.symbols.remove_for_files(changes.paths | reparse)
-    return _Cascade(cascade, reparse)
+    return _Cascade(cascade, reparse, follow_imports=reuse)
 
 
 def _invalidate_routes(graph: KnowledgeGraph, removed: set[str], cascade: set[str]) -> set[str]:
@@ -728,20 +735,42 @@ def _reparse_frontend(
         work.symbols.add(node)
 
 
+def _resolve_python_imports(work: SourceState, files: set[str], follow: bool, repo_path: Path, log: Log) -> set[str]:
+    """Resolve the imports of ``files`` and, with ``follow``, of the files typed through an import that now binds
+    something else. Returns every file resolved. A reader of imports that did not move has nothing new to see: what it
+    read beyond them is a type source of its own (0018)."""
+    before = work.graph.import_digests(files)
+    work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=files)
+    if not follow:
+        return files
+    after = work.graph.import_digests(files)
+    readers = work.graph.files_typed_by({f for f in files if before[f] is None or before[f] != after[f]}) - files
+    if not readers:
+        return files
+    log(f"Cascade: {len(readers)} more files read an import that moved")
+    work.route_files |= _invalidate_routes(work.graph, set(), readers)
+    work.graph.remove_edges_for_sources(set(), recheck_files=readers)
+    # Their own imports were looked up in no changed file, so they bind what they bound: no reader of theirs joins.
+    work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=readers)
+    return files | readers
+
+
 def _reresolve(
     work: SourceState,
     changes: _Changes,
-    cascade: set[str],
+    invalid: _Cascade,
     repo_path: Path,
     frontend_root: Path | None,
     log: Log,
-) -> None:
-    """Re-resolve imports and calls of the changed and cascade files."""
+) -> set[str]:
+    """Re-resolve imports and calls of the changed and cascade files. Returns the unchanged files among them."""
+    cascade = invalid.resolve
     if not changes.be.is_empty:
         log("Re-resolving Python imports and calls...")
         python = (changes.be_paths | {f for f in cascade if f.endswith(".py")}) - changes.be_gone
         stage("resolve_imports")
-        work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=python)
+        python = _resolve_python_imports(work, python, invalid.follow_imports, repo_path, log)
+        cascade = cascade | (python - changes.be_paths)
         stage("trace_calls")
         work.graph = trace_calls(work.graph, work.symbols, repo_path, changed_files=python)
         work.graph = collect_name_reads(work.graph, repo_path, changed_files=python)
@@ -754,6 +783,7 @@ def _reresolve(
 
         stage("ts_trace_calls")  # its own mark, so --profile shows the tracer's cost apart from Python's
         trace_ts_calls(work.graph, frontend_root, changed_files=typescript)
+    return cascade
 
 
 def _reanalyze_changed(

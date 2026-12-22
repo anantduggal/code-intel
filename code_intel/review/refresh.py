@@ -69,7 +69,11 @@ def _private(node: Node) -> Node:
 def _state(base: KnowledgeGraph) -> SourceState:
     # Rebuild registrations together: the same route may be declared by multiple
     # files. Storage deduplication would also erase distinct call sites in review.
-    graph = KnowledgeGraph(_import_sources=base._import_sources.copy(), _type_sources=base._type_sources.copy())
+    graph = KnowledgeGraph(
+        _import_sources=base._import_sources.copy(),
+        _type_sources=base._type_sources.copy(),
+        _import_digests=base._import_digests.copy(),
+    )
     symbols = SymbolTable()
     for node in base.iter_nodes():
         if node.kind in ROUTE_NODE_KINDS:
