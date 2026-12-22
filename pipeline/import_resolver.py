@@ -383,6 +383,11 @@ class ModuleFiles:
             return self._files.get(_resolve_relative_import(importing_file, dots, module or None))
         return self._files.get(_under_source_root(module, self._roots, self._source_roots))
 
+    def places(self, module: str) -> tuple[str, str]:
+        """Where the file of ``module`` stands or would stand: a package before a module of the same name."""
+        path = _under_source_root(module, self._roots, self._source_roots).replace(".", "/")
+        return f"{path}/__init__.py", f"{path}.py"
+
 
 # ---------------------------------------------------------------------------
 # ReExportMap builder

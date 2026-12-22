@@ -65,7 +65,7 @@ class RawCall:
     caller_file: str  # file_path of source file
     call_name: str  # Resolved callable name
     call_line: int  # 1-indexed source line
-    call_type: str  # "simple", "self_method", "self_attr_method", "attribute"
+    call_type: str  # "simple", "self_method", "self_attr_method", "attribute", "path" (``"shop.cart.total"``, as text)
     arg_count: int  # Number of arguments at the call site
     receiver: str | None  # For attribute calls: object name
     attr_chain: list[str] | None  # For self.client.method: ["client", "method"]
@@ -214,6 +214,8 @@ def _as_reference(edge: Edge, graph: KnowledgeGraph, read_only: bool = False, on
     meta = edge.metadata or {}
     if meta.get("resolution_tier") == _FUZZY_TIER or edge.source_id == edge.target_id:
         return None
+    if meta.get("call_type") == "path":
+        return edge
     if not edge.target_id.endswith((f":{NodeKind.FUNCTION}", f":{NodeKind.METHOD}")):
         return None
     kept = {k: v for k, v in meta.items() if k != "arg_count"}
@@ -1214,6 +1216,10 @@ def _collect_nested_def(node: Any, nested: list[tuple[Any, list[Any]]]) -> bool:
     return True
 
 
+def _file_id(path: str) -> str:
+    return f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}"
+
+
 def _existing(graph: KnowledgeGraph, *node_ids: str | None) -> str | None:
     """The first of *node_ids* that is a node in the graph (callers must never dangle)."""
     for nid in node_ids:
@@ -1287,7 +1293,8 @@ def _walk_for_calls(
 
 
 #: The nodes a value reference can be: a name, or ``a.b`` (``self.work``, ``jobs.nightly``).
-_VALUE_NODES = frozenset({"identifier", "attribute"})
+#: Or a path written as text (``"shop.cart.total"``).
+_VALUE_NODES = frozenset({"identifier", "attribute", "string"})
 #: Parents in which any child is a value: an argument, an element, a returned or yielded value, an operand of
 #: ``and``/``or`` or of ``a if c else b``.
 _VALUE_PARENTS = frozenset({
@@ -1308,12 +1315,30 @@ def _add_value_ref(node: Any, out: list[RawCall], source_node_id: str, file_path
     (``box.size + 1``, ``if self.flag``, ``box.name.upper()``) is marked ``as_read``: an edge only if it is a
     property's. Neither is a name called, assigned to, deleted, or a bare name in any other place."""
     value = _in_value_position(node)
+    if node.type == "string":
+        path = _path_in(node) if value else None
+        if path is not None:
+            owner, _, name = path.rpartition(".")
+            out.append(RawCall(
+                caller_node_id=source_node_id, caller_file=file_path, call_name=name, call_line=node.start_point[0] + 1,
+                call_type="path", arg_count=0, receiver=owner, attr_chain=None, enclosing_class_id=enclosing_class_id, as_value=True,
+            ))
+        return
     if not value and not (node.type == "attribute" and _is_load(node)):
         return
     raw = _parse_callee(node, node.start_point[0] + 1, 0, source_node_id, file_path, enclosing_class_id)
     if raw is not None:
         raw.as_value, raw.as_read = value, not value
         out.append(raw)
+
+
+def _path_in(string: Any) -> str | None:
+    """The dotted path that a string is, whole: ``"shop.cart.total"``."""
+    parts = string.named_children
+    if len(parts) != 3 or parts[1].type != "string_content" or parts[1].named_child_count:
+        return None
+    text = _node_text(parts[1])
+    return text if "." in text and all(part.isidentifier() for part in text.split(".")) else None
 
 
 _STORES = {"assignment": "left", "for_statement": "left", "for_in_clause": "left", "as_pattern": "alias"}
@@ -2521,6 +2546,28 @@ class _ClassResolver:
         self._note(module_file)
         return _module_member(module_id, name, self.same_file, self.imports) or self.star_member(module_file, name)
 
+    def at_path(self, path: str) -> str | None:
+        """The definition at a dotted path, found as ``pkgutil.resolve_name`` finds it: the modules as far as there are any,
+        then attributes. Every place where a module of the path may stand is a file read: one that appears there decides."""
+        parts = path.split(".")
+        module = None
+        for n in range(1, len(parts)):
+            places = self._module_files.places(".".join(parts[:n]))
+            for place in places:
+                self._note(place)
+            found = next((place for place in places if self.graph.get_node(_file_id(place)) is not None), None)
+            if found is not None:
+                module = (found, n)
+        if module is None:
+            return None
+        file_path, n = module
+        target = self.module_member(_file_id(file_path), parts[n]) or _existing(self.graph, f"{file_path}:{parts[n]}:{NodeKind.CONSTANT}")
+        for name in parts[n + 1:]:
+            if target is None or not target.endswith(f":{NodeKind.CLASS}"):
+                return None
+            target = self.lookup(target, name)
+        return target
+
     def star_member(self, file_path: str, name: str) -> str | None:
         """The def or class a star import binds as ``name`` in ``file_path``."""
         source = self._star_source(file_path, name)
@@ -3579,6 +3626,8 @@ def _resolve_call(
 ) -> Edge | None:
     """Resolve a single call through the 4-tier cascade. First match wins."""
     stats.total += 1
+    if call.call_type == "path":
+        return _resolve_path(call, classes, stats)
     simple = call.call_type == "simple"
     # A bare name bound in the caller's own scope is that local binding, never a
     # module-level symbol; one bound by a local import is resolved only via imports.
@@ -3678,6 +3727,20 @@ def _resolve_call(
         call.call_line,
     )
     return None
+
+
+def _resolve_path(call: RawCall, classes: _ClassResolver | None, stats: _ResolutionStats) -> Edge | None:
+    """What a path written as text names. It only may be used as one: nothing here says what is done with the text."""
+    target = classes.at_path(f"{call.receiver}.{call.call_name}") if classes is not None else None
+    if target is None or target == call.caller_node_id:
+        stats.skipped += 1
+        return None
+    stats.resolved += 1
+    stats.import_resolved += 1
+    return Edge(
+        source_id=call.caller_node_id, target_id=target, type=EdgeType.REFERENCES, confidence=MAY_RUN,
+        metadata=_build_edge_metadata(call, "import_resolved"),
+    )
 
 
 def _resolve_tier1(
