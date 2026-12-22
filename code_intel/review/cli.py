@@ -62,7 +62,8 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "claude-agent = the claude CLI that may also read the repository at the change's head (read-only "
                    "tools, many turns): slower and costlier, it follows callers and callees the prompt does not show; "
                    "codex = the codex CLI reading the change's head in a read-only sandbox with no network and no MCP "
-                   "server (its issues are checked by Claude)")
+                   "server (its issues are checked by Claude). It runs commands on this machine and can see your "
+                   "tokens: use it only on changes you trust")
 @click.option("--model", "review_model", default=None,
               help="Model for the review [default: claude-opus-5-5; with --backend codex, the codex model]")
 @click.option("--max-issues", type=int, default=10, show_default=True, help="Most issues the model reports")
@@ -191,7 +192,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
-    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL
+    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, CODEX_REACH
 
     started = time.perf_counter()
     review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
@@ -208,6 +209,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     if units and (plain or graph_tools or prompt_file):
         raise click.BadParameter("unit review has its own prompt and arms (--no-graph-context for no graph)", param_hint="--units")
     repo_path = Path(repo).resolve()
+    if backend == "codex" and not (no_model or dump_units or verify_path):
+        click.echo(f"Note: {CODEX_REACH}", err=True)
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
     # a changed file the graphs will lack is said before they build (reviewed anyway, from its diff and text)
     report = _review(repo_path, range_spec, cache=cache, graphs=not plain and not no_graph_context, log=log,

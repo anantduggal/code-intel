@@ -165,6 +165,8 @@ def _claude(prompt: str, model: str, cwd: str, *, turns: int, tools: str, timeou
 
 CODEX_MODEL = "gpt-6.3-astra"
 CLAUDE_MODEL = "claude-opus-5-5"  # the model of a Claude review, and of the Claude check of a Codex review
+#: Said before a review by codex starts: it has a shell, and the change it reads may come from anyone.
+CODEX_REACH = "codex runs commands on this machine and can see your tokens: use it only on changes you trust"
 
 
 def checker(name: str) -> tuple[str, Complete, str] | None:
