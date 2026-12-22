@@ -68,6 +68,7 @@ def _builtins() -> list[FrameworkPlugin]:
     from pipeline.frameworks.ts_express import ExpressPlugin
     from pipeline.frameworks.ts_nest import NestPlugin
     from pipeline.frameworks.ts_next import NextPlugin
+    from pipeline.frameworks.ts_storybook import StorybookPlugin
 
     return [
         FastAPIPlugin(),
@@ -85,6 +86,7 @@ def _builtins() -> list[FrameworkPlugin]:
         ExpressPlugin(),
         NestPlugin(),
         NextPlugin(),
+        StorybookPlugin(),
     ]
 
 
