@@ -12,21 +12,26 @@ from __future__ import annotations
 
 import errno
 import functools
+import hashlib
+import io
+import os
+import subprocess
+import time
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ParamSpec, TypeVar
 
-from pipeline.file_state import UNREAD, FileState, file_state
+from pipeline.file_state import MIXED, UNREAD, FileState, file_state
 from pipeline.scan import Scanner, leads_out
 
 P = ParamSpec("P")
 R = TypeVar("R")
 
 
-def _folded(name: str) -> str:
+def folded(name: str) -> str:
     """The same for every spelling of a name by which a Mac finds one file."""
     return unicodedata.normalize("NFC", name).casefold()
 
@@ -44,7 +49,7 @@ class LookedFor:
 
     def reads(self, path: str, in_git: bool = True) -> bool:
         """Whether the text of ``path`` was, or would be, read."""
-        name = _folded(path.rsplit("/", 1)[-1])
+        name = folded(path.rsplit("/", 1)[-1])
         return name in self.names or path.endswith(tuple(self.endings)) or (in_git and name in self.held)
 
     def asks_whether_exists(self, path: str, in_git: bool = True) -> bool:
@@ -74,6 +79,9 @@ class RepoReads:
     whole_graph: LookedFor = field(default_factory=LookedFor)
     states: dict[Path, FileState | None] = field(default_factory=dict)  # taken before the file was read
     scanner: Scanner | None = None  # the build's scan, which knows where the links among its files lead
+    since: int = field(default_factory=time.time_ns)  # when the build began
+    late: set[Path] = field(default_factory=set)  # of the files in ``states``, those that changed or came after that
+    at_start: Mapping[str, FileState] | None = None  # by graph path, what an update found when it looked for changes
 
     def includes(self, path: str, in_git: bool = True) -> bool:
         return any(notes.asks_whether_exists(path, in_git) for notes in (self.links, self.whole_graph))
@@ -89,7 +97,9 @@ class RepoReads:
         return cls(LookedFor.from_json(stored.get("links", {})), LookedFor.from_json(stored.get("whole_graph", {})))
 
     def merge(self, other: RepoReads) -> RepoReads:
-        return RepoReads(self.links.merge(other.links), self.whole_graph.merge(other.whole_graph), {**other.states, **self.states})
+        """These notes, and what ``other`` looked for."""
+        links, whole_graph = self.links.merge(other.links), self.whole_graph.merge(other.whole_graph)
+        return replace(self, links=links, whole_graph=whole_graph, states={**other.states, **self.states})
 
 
 _build: ContextVar[RepoReads | None] = ContextVar("repo_reads", default=None)
@@ -137,13 +147,30 @@ def _notes() -> LookedFor:
 def look_for(*names: str, endings: Iterable[str] = ()) -> None:
     """Note names a stage finds by listing files; it then reads each one with the functions below."""
     notes = _notes()
-    notes.names.update(map(_folded, names))
+    notes.names.update(map(folded, names))
     notes.endings.update(endings)
+
+
+def look_for_listed(root: Path, *names: str) -> None:
+    """As :func:`look_for`, by a stage that has just listed the folders on disk. A file that an earlier stage read, or that
+    was there when the build began, may be gone by now: the list does not say so, and the stage works without it."""
+    look_for(*names)
+    reads = noted()
+    known = {path for path, state in reads.states.items() if state is not None and path.name in names and path.is_relative_to(root)}
+    if reads.scanner is not None:
+        try:
+            listed = [*reads.scanner.files(root), *reads.scanner.untracked(root)]
+        except (subprocess.CalledProcessError, OSError):  # no repository
+            listed = []
+        known.update(root / name for name in listed if name.rsplit("/", 1)[-1] in names)
+    for path in known:
+        if not path.is_file():
+            _note_state(path, None)
 
 
 def look_for_held(path: Path, there: bool) -> None:
     """Note a source file that a stage reads only when git holds it. ``there``: git does, and the stage reads it next."""
-    _notes().held.add(_folded(path.name))
+    _notes().held.add(folded(path.name))
     if there:
         _take_state(path)
 
@@ -152,6 +179,23 @@ def _take_state(path: Path) -> None:
     states = noted().states
     if path not in states:
         states[path] = file_state(path)
+        if _is_later_than(noted().since, path):
+            noted().late.add(path)
+
+
+def _note_state(path: Path, found: FileState | None) -> None:
+    """Note that a stage found the file outside the repository (``UNREAD``) or not at all (None). Where an earlier one
+    found something else, the two worked with different files."""
+    states = noted().states
+    states[path] = found if path not in states or states[path] == found else MIXED
+
+
+def _is_later_than(moment: int, path: Path) -> bool:
+    """Whether the file, or the link that is one, changed or came after ``moment``."""
+    try:
+        return max(os.stat(path).st_ctime_ns, os.lstat(path).st_ctime_ns) > moment
+    except OSError:
+        return False
 
 
 def look_for_module(path: str) -> None:
@@ -166,11 +210,13 @@ def refused() -> list[Path]:
 
 def is_file(root: Path, path: Path) -> bool:
     """Whether ``path`` is a file of the repository at ``root``."""
-    _notes().names.add(_folded(path.name))
+    _notes().names.add(folded(path.name))
     there = path.is_file()
     outside = there and _leads_out(root, str(path.relative_to(root) if path.is_relative_to(root) else path))
-    if outside:
-        noted().states[path] = UNREAD
+    if outside or not there:
+        _note_state(path, UNREAD if outside else None)
+    elif noted().states.get(path, MIXED) in (None, UNREAD):  # it was not there, or not to be read, for an earlier stage
+        noted().states[path] = MIXED
     else:
         _take_state(path)
     return there and not outside
@@ -185,4 +231,19 @@ def read_text(root: Path, path: Path, errors: str = "strict") -> str:
     """The text of a file of the repository at ``root``; FileNotFoundError for any other."""
     if not is_file(root, path):
         raise FileNotFoundError(errno.ENOENT, "no such file in the repository", str(path))
-    return path.read_text(encoding="utf-8", errors=errors)
+    return io.TextIOWrapper(io.BytesIO(read_as_noted(path)), encoding="utf-8", errors=errors).read()
+
+
+def read_as_noted(path: Path) -> bytes:
+    """The bytes of a file that :func:`is_file` has just found. Another text than at the first question, or a file that
+    was not there then, is noted as ``MIXED``."""
+    states = noted().states
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:  # gone since
+        states[path] = MIXED
+        raise
+    first = states.get(path)
+    if first is None or first.sha256 != hashlib.sha256(data).hexdigest():
+        states[path] = MIXED
+    return data

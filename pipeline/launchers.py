@@ -138,4 +138,5 @@ def _read(root: Path, path: Path) -> str:
             return ""
         return repo_files.read_text(root, path, errors="replace")
     except OSError:
+        repo_files.is_file(root, path)  # noted: git lists it, and it may be gone
         return ""

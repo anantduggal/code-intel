@@ -378,8 +378,9 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
         Mapping of directory (relative to repo_path) to intent paragraph text.
     """
     intents: dict[str, str] = {}
-    repo_files.look_for("AGENTS.md")
-    for agents_file in files_named("AGENTS.md", repo_path):
+    guides = files_named("AGENTS.md", repo_path)
+    repo_files.look_for_listed(repo_path, "AGENTS.md")
+    for agents_file in guides:
         try:
             text = repo_files.read_text(repo_path, agents_file)
         except OSError:

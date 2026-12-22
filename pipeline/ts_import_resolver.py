@@ -210,6 +210,7 @@ def _build_workspace_index(frontend_root: Path) -> dict[str, str]:
             if pkg_name:
                 rel_dir = str(pkg_dir.relative_to(frontend_root))
                 index[pkg_name] = rel_dir
+    repo_files.look_for_listed(frontend_root, "package.json")
 
     return index
 

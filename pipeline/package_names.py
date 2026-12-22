@@ -49,7 +49,7 @@ def read_small(root: Path, path: Path) -> str:
         st = path.lstat()
         if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_BYTES:
             return ""
-        return path.read_bytes().decode("utf-8", errors="replace")
+        return repo_files.read_as_noted(path).decode("utf-8", errors="replace")
     except OSError:
         return ""
 

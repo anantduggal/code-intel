@@ -69,7 +69,7 @@ LISTS_FOLDERS = {
 # The functions that touch other files without the helper. The walk sizes every tracked file and runs in every update, the
 # recorder takes states, and the build reads its configuration before it starts. The others ask the helper for the file first.
 TOUCHES_FILES = {
-    "pipeline/file_state.py:_stamp",
+    "pipeline/file_state.py:stamp",
     "pipeline/file_state.py:file_state",
     "pipeline/file_walker.py:count_lines",
     "pipeline/file_walker.py:walk_repo",
@@ -104,7 +104,7 @@ class _Seen:
     def _where(self) -> str:
         frames = [f for f in traceback.extract_stack() if "/pipeline/" in f.filename and not f.name.startswith("<")]
         where = [f"{Path(f.filename).relative_to(ROOT)}:{f.name}" for f in frames]
-        while where and where[-1] == "pipeline/scan.py:read_file":  # it reads for the stage that calls it
+        while where and where[-1] in ("pipeline/scan.py:read_file", "pipeline/scan.py:leads_out"):  # for the stage that calls it
             where.pop()
         return where[-1] if where else ""
 

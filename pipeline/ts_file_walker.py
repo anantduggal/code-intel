@@ -113,6 +113,7 @@ def _discover_packages(frontend_root: Path) -> list[str]:
             p = Path(m)
             if p.is_dir() and repo_files.is_file(frontend_root, p / "package.json"):
                 pkg_dirs.append(p)
+    repo_files.look_for_listed(frontend_root, "package.json")
 
     # Determine source roots for each package
     subdirs: list[str] = []

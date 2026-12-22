@@ -227,6 +227,9 @@
   test fails when a build opens any source file that git does not hold.
 - **An edit behind a re-exporting package re-traces only the files it can affect.** An incremental build used to re-trace
   every file that reads the package's imports, even when they still bound the same things (decision 0150).
+- **A file that changes while a build runs is no longer taken for known.** The build kept the state from before it read the
+  file, or one stage read the old text and another the new one, so the next incremental build saw nothing new once the
+  file was back to what it was. It now looks at such a file again, a source file or one that decides links.
 - **An incremental build follows a name through a package to a module that is new.** With `from .box import *` in
   `stock/__init__.py`, a file that takes `Cart` from `stock` kept a doubtful link after `stock/box/__init__.py` was added.
 - **A folder's README gives its module page a purpose.** When a folder has no docstring to quote, its page quotes the

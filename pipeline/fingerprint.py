@@ -24,11 +24,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pipeline
-from pipeline.file_state import FOLDER, MISSING, UNREAD, FileState, as_read, aside, file_state, is_source, was_read
+from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, FileState, as_read, aside, file_state, is_source, was_read
 from pipeline.file_walker import DEFAULT_EXTENSIONS  # noqa: F401 — available for future use
 from pipeline.git_head import damaged_branch
 from pipeline.languages import load_plugins
-from pipeline.repo_files import RepoReads
+from pipeline.repo_files import RepoReads, folded
 from pipeline.scan import ScanContext, leads_out
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS, _should_exclude
@@ -241,6 +241,7 @@ def source_states(
         tracked = set(scan.scanner.files(root))
         folders = _folders(tracked)
         untracked, ignored = set(scan.scanner.untracked(root)), scan.scanner.ignored(root)
+        listed = tracked | untracked  # when the build began: each list is made once
         untracked |= {p.relative_to(root).as_posix() for p in looked_for.states if p.is_relative_to(root)}
         untracked |= {
             rel for p, state in stored.items() if p.startswith(mount) and not (owned(rel := p.removeprefix(mount)) and is_source(state))
@@ -251,17 +252,22 @@ def source_states(
             if not indexed and not looked_for.includes(rel, rel in tracked):
                 continue
             path, stored_state = root / rel, stored.get(mount + rel)
+            touched = scan.scanner.touched(path)
             is_ignored = rel not in tracked and any(part in ignored for part in (rel, *_folders_above(rel)))
             if rel.endswith("/"):
                 state = FOLDER
+            elif path in looked_for.states:
+                there = looked_for.states[path] is not None  # most were looked for in vain
+                came = there and (path in looked_for.late or not _was_listed(rel, listed))
+                state = _seen_by_all(looked_for, path, mount + rel, came, updated=bool(stored))
             elif rel in linked or (rel not in tracked and not looked_for.reads(rel, in_git=False)):
                 state = UNREAD if os.path.lexists(path) else None
-            elif path in looked_for.states:  # None: not there when a stage asked, whatever came since
-                state = looked_for.states[path]
             elif rel in tracked or was_read(stored_state, is_ignored):
                 state = scan.scanner.state(path, as_read(stored_state))
             else:  # set aside, so that a stage is asked again once the file is no longer ignored
                 state = aside(UNREAD, is_ignored) if path.is_file() else None
+            if touched and not (looked_for.reads(rel, rel in tracked) and _same_text(root, rel, state)):
+                state = MIXED  # which text a stage read is not known; settings that a tool only writes again are the same
             if state is None and not indexed and rel.rpartition("/")[0] not in folders:
                 state = MISSING
             elif state is not None and state != UNREAD and not indexed and (owned(rel) or rel not in tracked):
@@ -269,6 +275,40 @@ def source_states(
             if state is not None:
                 states[mount + rel.removesuffix("/")] = state
     return states
+
+
+def _same_text(root: Path, rel: str, state: FileState | None) -> bool:
+    """Whether the file still holds the text of ``state``. One that by now leads out of the repository is not opened."""
+    if (known := as_read(state)) in (None, UNREAD) or leads_out(root, [rel]):
+        return False
+    now = file_state(root / rel)
+    return now is not None and now.sha256 == known.sha256
+
+
+def _was_listed(rel: str, listed: set[str]) -> bool:
+    """Whether git's lists name the file, or cannot tell: they do not open an ignored folder, a link or another repository."""
+    above = _folders_above(rel)
+    names = {rel, *above, *(folder[:-1] for folder in above)}
+    if ".." in rel.split("/") or not names.isdisjoint(listed):
+        return True
+    return not {folded(name) for name in names}.isdisjoint(folded(name) for name in listed)  # asked by another spelling
+
+
+def _seen_by_all(reads: RepoReads, path: Path, graph_path: str, came: bool, updated: bool) -> FileState | None:
+    """The state in which every stage saw a file that this build read, or ``MIXED``: the next update then sees a change,
+    also when the file is by then what it was at first.
+
+    A full build reads the text only after a stage first asked, but an earlier one may have listed the files without this
+    one. An update leaves the links of unchanged files as they are, so it must have found the text at its start."""
+    state, before = reads.states[path], (reads.at_start or {}).get(graph_path)
+    if before is None:  # no stage had looked for it, or it was not there
+        return MIXED if came and state != UNREAD else state
+    if before in (MISSING, UNREAD):  # none to any stage before
+        return state if state in (None, UNREAD) else MIXED
+    known = as_read(before)
+    if not updated or known == UNREAD:  # it was there, and nothing was made of its text
+        return state
+    return state if state is not None and known is not None and state.sha256 == known.sha256 else MIXED
 
 
 def _folders_above(path: str) -> list[str]:
@@ -287,11 +327,12 @@ def _folders(files: Iterable[str]) -> set[str]:
 
 def changed_sources(stored: Mapping[str, FileState], now: Mapping[str, FileState]) -> ChangedFileSet:
     """What differs between two builds' files, of those git holds. A renamed file is one removed and one added, and so
-    is one that joins or leaves git and was on disk all the time."""
+    is one that joins or leaves git and was on disk all the time. One that changed while the build read it counts as added:
+    what other files took from it is then looked up again too."""
     then, today = ({p: s for p, s in states.items() if is_source(s)} for states in (stored, now))
     return ChangedFileSet(
-        added=sorted(today.keys() - then.keys()),
-        modified=sorted(p for p, state in today.items() if p in then and state.sha256 != then[p].sha256),
+        added=sorted(p for p in today if then.get(p) in (None, MIXED)),
+        modified=sorted(p for p, state in today.items() if then.get(p) not in (None, MIXED) and state.sha256 != then[p].sha256),
         removed=sorted(then.keys() - today.keys()),
     )
 

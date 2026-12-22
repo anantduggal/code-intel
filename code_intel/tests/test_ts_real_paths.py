@@ -220,7 +220,7 @@ def test_an_incremental_build_with_nothing_to_do_lists_the_files_once(tmp_path: 
     _build(repo, db)
     listed: list[Path] = []
 
-    def counted(root: Path) -> dict[str, bool]:
+    def counted(root: Path) -> tuple[list[str], dict[str, tuple[str, bool]]]:
         listed.append(root)
         return tracked(root)
 

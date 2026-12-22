@@ -46,6 +46,7 @@ import means. An update looked only at source files. When one of these changed a
 stored column; all seven failed before. For the project files the test first checks that the change does move a link.
 `test_update_sees_files_outside_git.py` does the same with files that git does not hold and with links that lead out of the
 repository.
+`test_update_sees_a_file_that_changes_during_a_build.py` changes a file while a build runs.
 
 ## Consequences
 

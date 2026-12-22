@@ -90,8 +90,9 @@ class GoFile:
 def _module_paths(root: Path) -> dict[str, str]:
     """Repository-relative directory -> module path, for every go.mod under root (nearest wins)."""
     mods: dict[str, str] = {}
-    repo_files.look_for("go.mod")
-    for gomod in root.rglob("go.mod"):
+    gomods = list(root.rglob("go.mod"))
+    repo_files.look_for_listed(root, "go.mod")
+    for gomod in gomods:
         rel = gomod.parent.relative_to(root).as_posix()
         if any(part in ("vendor", "testdata") or part.startswith((".", "_")) for part in PurePosixPath(rel).parts):
             continue

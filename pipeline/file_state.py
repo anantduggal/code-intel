@@ -27,6 +27,7 @@ class FileState(NamedTuple):
 MISSING = FileState(0, 0, 0, 0, "missing")  # looked for where git would not show it coming
 FOLDER = FileState(0, 0, 0, 0, "folder")  # one that git ignores, at a path looked for
 UNREAD = FileState(0, 0, 0, 0, "unread")  # there, and never opened: behind a link not to follow, or asked for only whether it is there
+MIXED = FileState(0, 0, 0, 0, "mixed")  # it changed while the build ran, and stages may have seen different texts: equal to no file
 _ASIDE = "aside: "
 _IGNORED = "ignored: "
 
@@ -57,7 +58,7 @@ def is_source(state: FileState) -> bool:
     return state not in (MISSING, FOLDER, UNREAD) and not state.sha256.startswith((_ASIDE, _IGNORED))
 
 
-def _stamp(path: Path) -> tuple[int, int, int, int] | None:
+def stamp(path: Path) -> tuple[int, int, int, int] | None:
     try:
         info = os.stat(path)
     except (OSError, ValueError):
@@ -71,15 +72,15 @@ def file_state(path: Path, stored: FileState | None = None) -> FileState | None:
     A file whose stamp is still ``stored``'s is not read again.
     """
     now = time.time_ns()  # before the stamp is taken: a write after this moment must not look old
-    stamp = _stamp(path)
-    if stamp is None:
+    found = stamp(path)
+    if found is None:
         return None
-    if stored is not None and stamp == stored[:4]:
+    if stored is not None and found == stored[:4]:
         return stored
     try:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
         digest = "unreadable"  # there, as the file walk sees it, but never equal to a state that was read
-    if digest == "unreadable" or max(stamp[2:]) > now - _CLOCK_TICK_NS:
-        stamp = (0, 0, 0, 0)
-    return FileState(*stamp, digest)
+    if digest == "unreadable" or max(found[2:]) > now - _CLOCK_TICK_NS:
+        found = (0, 0, 0, 0)
+    return FileState(*found, digest)

@@ -12,6 +12,7 @@ Lines in an ``--exclude-file`` are patterns too; blank lines and ``#`` comments 
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
@@ -24,7 +25,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from pipeline.file_state import FileState, file_state
+from pipeline.file_state import FileState, file_state, stamp
 
 if TYPE_CHECKING:
     from code_intel.repo_config import RepoConfig, RepoSpec
@@ -128,6 +129,13 @@ def leads_out(root: Path, names: Iterable[str]) -> list[str]:
     repository, or to a file in it that git ignores or gives no answer about. They are not read: a repository may link
     to anything on the machine, a key or another project, and what is read here is stored in a graph and shown to a
     model."""
+    names = list(names)
+    led = _followed(root, names)
+    return [n for n in names if n in led and led[n][1]]
+
+
+def _followed(root: Path, names: list[str]) -> dict[str, tuple[str, bool]]:
+    """Where each of *names* that goes through a link or a ".." leads, and whether :func:`leads_out` names it."""
     base = os.path.realpath(root)
     linked = {"": False}  # path -> where it leads has to be looked up: it goes through a link or a "..", or is absolute
 
@@ -145,16 +153,13 @@ def leads_out(root: Path, names: Iterable[str]) -> list[str]:
             found = linked[step] = found or os.path.basename(step) == ".." or os.path.islink(os.path.join(base, step))
         return found
 
-    def beyond(folder: str, names: list[str]) -> list[str]:
-        return [n for n in names if not _is_under(os.path.realpath(os.path.join(base, n)), folder)]
-
-    through = [n for n in names if under_link(n)]
-    out = beyond(base, through)
-    out = beyond(_top(base), out) if out else []
-    target = {n: os.path.realpath(os.path.join(base, n)) for n in set(through).difference(out)}
-    ignored = _ignored(base, sorted(set(target.values()))) if target else set()
-    left = {*out, *(n for n, path in target.items() if path in ignored)}
-    return [n for n in through if n in left]
+    target = {n: os.path.realpath(os.path.join(base, n)) for n in names if under_link(n)}
+    out = [n for n, path in target.items() if not _is_under(path, base)]
+    top = _top(base) if out else base
+    out = [n for n in out if not _is_under(target[n], top)]
+    inside = {target[n] for n in target.keys() - set(out)}
+    ignored = _ignored(base, sorted(inside)) if inside else set()
+    return {n: (path, n in out or path in ignored) for n, path in target.items()}
 
 
 def _ignored(base: str, paths: Iterable[str]) -> set[str]:
@@ -291,14 +296,14 @@ def _ls_files(root: Path, *options: str) -> list[str]:
 
 def tracked_files(root: Path) -> list[str]:
     """All files tracked by git under *root* (one ``git ls-files -z``), without those :func:`leads_out` names."""
-    return [f for f, out in _tracked(root).items() if not out]
+    names, led = _tracked(root)
+    return [f for f in names if f not in led or not led[f][1]]
 
 
-def _tracked(root: Path) -> dict[str, bool]:
-    """All of them, each with whether :func:`leads_out` names it."""
+def _tracked(root: Path) -> tuple[list[str], dict[str, tuple[str, bool]]]:
+    """All of them, and what :func:`_followed` says of the links among them."""
     names = _ls_files(root)
-    out = set(leads_out(root, names))
-    return {f: f in out for f in names}
+    return names, _followed(root, names)
 
 
 def held(root: Path, names: Iterable[str]) -> list[str]:
@@ -348,31 +353,34 @@ class Scanner:
 
     def __init__(self) -> None:
         self._cache: dict[Path, list[str]] = {}
-        self._out: dict[Path, dict[str, bool]] = {}
+        self._led: dict[Path, dict[str, tuple[str, bool]]] = {}
         self._untracked: dict[Path, list[str]] = {}
         self._ignored: dict[Path, set[str]] = {}
         self._states: dict[Path, FileState | None] = {}
+        self._stamps: dict[Path, tuple[int, int, int, int] | None] = {}  # of the files in _states, taken just before
 
     def files(self, root: Path) -> list[str]:
         """Tracked files under *root* that no link takes out; git runs once per root, later calls reuse the list."""
         key = root.resolve()
         if key not in self._cache:
-            tracked = self._out[root] = _tracked(key)
-            self._cache[key] = [f for f, out in tracked.items() if not out]
+            names, led = _tracked(key)
+            self._led[root] = led
+            self._cache[key] = [f for f in names if f not in led or not led[f][1]]
         return self._cache[key]
 
     def leads_out(self, root: Path, name: str) -> bool:
-        """Whether :func:`leads_out` names *name*: known for the tracked files, asked once for any other."""
-        if root not in self._out:
-            try:
-                files = self.files(root)
-            except (subprocess.CalledProcessError, OSError):  # no repository
-                files = []
-            self._out.setdefault(root, dict.fromkeys(files, False))
-        known = self._out[root]
-        if name not in known:
-            known[name] = bool(leads_out(root, [name]))
-        return known[name]
+        """Whether :func:`leads_out` names *name*. git is asked once for each place to which a link leads: a file may
+        become a link, or a link lead elsewhere, while the build runs."""
+        if root not in self._led:
+            with contextlib.suppress(subprocess.CalledProcessError, OSError):  # no repository
+                self.files(root)
+        led, base = self._led.setdefault(root, {}), os.path.realpath(root)
+        target = os.path.realpath(os.path.join(base, name))
+        if target == os.path.join(base, name) and not os.path.isabs(name):
+            return False
+        if name not in led or led[name][0] != target:
+            led[name] = target, bool(leads_out(root, [name]))
+        return led[name][1]
 
     def untracked(self, root: Path) -> list[str]:
         """Files under *root* that git does not track: no source file, but a stage may read one (a new
@@ -391,8 +399,13 @@ class Scanner:
         """``path``'s state (:func:`pipeline.file_state.file_state`) when the build first asked, before it parsed the
         file: an edit made during the build then differs from it, and the next update reads the file again."""
         if path not in self._states:
+            self._stamps[path] = stamp(path)
             self._states[path] = file_state(path, stored)
         return self._states[path]
+
+    def touched(self, path: Path) -> bool:
+        """Whether the file was written, came or went after the build first asked for its state, whatever it holds now."""
+        return path in self._stamps and stamp(path) != self._stamps[path]
 
 
 def read_pattern_file(path: Path) -> list[str]:

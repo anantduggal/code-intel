@@ -18,6 +18,7 @@ import fnmatch
 import posixpath
 import re
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Protocol
 
 from pipeline import repo_files
@@ -34,6 +35,8 @@ _DEPTH = 4
 
 class Repo(Protocol):
     """The repository's files by their path from its root (the plug-in's `_Sources`)."""
+
+    root: Path
 
     def read_rel(self, rel: str) -> bytes: ...
 
@@ -96,13 +99,13 @@ class Builds:
     def __init__(self, source_dirs: Iterable[str], repo: Repo) -> None:
         self.by_dir: dict[str, _BuildFile] = {}
         self._installers: dict[str, str | None] = {}
-        repo_files.look_for(*BUILD_FILES)
         for d in {p for s in source_dirs for p in _parents(s)}:
             names = set(repo.names_in(d))  # listed, not guessed: a case-insensitive disk opens `makefile` as `Makefile`
             rels = [posixpath.join(d, n) for n in BUILD_FILES if n in names]
             found = [(rel, repo.read_rel(rel).decode("utf-8", "replace")) for rel in rels]
             if found:
                 self.by_dir[d] = _BuildFile(found[0][0], "\n".join(t for _, t in found))
+        repo_files.look_for_listed(repo.root, *BUILD_FILES)
 
     def installer(self, header: str) -> str | None:
         """The build file that installs a header (its path from the repository root), if one does."""
