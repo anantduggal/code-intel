@@ -10,6 +10,7 @@ said, never guessed.
 from __future__ import annotations
 
 import abc
+import argparse
 import ast
 import builtins
 import collections.abc
@@ -17,7 +18,7 @@ import enum
 import re
 import typing
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import cached_property
@@ -36,8 +37,6 @@ from code_intel.review.ts_names import TsFiles
 from pipeline.languages import load_plugins
 from pipeline.scan import read_file
 
-#: At most this many Python files are read per name; the uses in the rest are counted as unclear, from their text.
-MAX_FILES = 200
 #: Standard modules whose classes are asked what they define when a class of the repository extends one.
 _ASKED = {"builtins": builtins, "abc": abc, "enum": enum, "typing": typing, "collections.abc": collections.abc}
 #: Class decorators whose documentation says that they add dunder methods or nothing.
@@ -135,12 +134,12 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
     if not home.endswith(".py"):
         return [Use(p, ln, Verdict.UNCLEAR) for p in sorted(hits) for ln in code_uses(head.text(p).splitlines(), gone.name, python=False)]
     now = replace(gone, file_path=home, id=home + gone.id.removeprefix(gone.file_path))
-    near = head.near(now) if len(hits) > MAX_FILES else set()
-    order = sorted(hits, key=lambda p: (p not in near, p))
     out: set[Use] = set()
     read: list[tuple[Module, list[Ref]]] = []
-    for i, path in enumerate(order):
-        module = head.module(path) if i < MAX_FILES else None
+    for path in sorted(hits):
+        if path != home and class_id_of(gone) is not None and not _may_name_a_member(hits[path].values(), gone.name):
+            continue
+        module = head.module(path)
         if module is None:
             out |= _by_text(head, path, now, hits[path])
         else:
@@ -153,8 +152,16 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
     return sorted(out, key=lambda u: (u.path, u.line))
 
 
+def _may_name_a_member(lines: Iterable[str], name: str) -> bool:
+    """Whether one of the *lines* can name a member of a class: after a dot, which may end the line before, or in a string. A
+    bare name can only do so in the class itself."""
+    return any(
+        before.rstrip()[-1:] in ("", ".", "'", '"') for text in lines for before in re.split(rf"(?<!\w){re.escape(name)}(?!\w)", text)[:-1]
+    )
+
+
 def _by_text(head: _Head, path: str, gone: Node, lines: dict[int, str]) -> set[Use]:
-    """The uses in a Python file that is not parsed, or that this Python cannot parse."""
+    """The uses in a Python file that this Python cannot parse."""
     used = code_uses(head.text(path).splitlines(), gone.name, python=True) or lines
     attribute = re.compile(rf"\.{re.escape(gone.name)}\b") if "." in qual_of(gone.id) else re.compile("")
     return {Use(path, ln, Verdict.UNCLEAR) for ln in used if attribute.search(lines.get(ln, ""))}
@@ -202,7 +209,7 @@ def _member_verdict(head: _Head, module: Module, ref: Ref, name: str, owner: str
     if ref.on is None:
         return _in_class_body(module, ref, name, owner)
     thing = head.type_of(module, ref.on, ref.at)
-    if thing is None:
+    if thing is None or (thing.id == _OPTIONS and head.extends(owner, _OPTIONS)):
         return Verdict.UNCLEAR
     if thing.what not in ("class", "instance", "super"):
         return None
@@ -236,6 +243,9 @@ class _Thing:
 
 
 _EXTERNAL = _Thing("external")
+#: Python's documentation of ``ArgumentParser.parse_args``: without ``namespace`` it gives a new ``Namespace``, whose attributes are
+#: the script's options.
+_PARSER, _OPTIONS = (f"{c.__module__}.{c.__name__}" for c in (argparse.ArgumentParser, argparse.Namespace))
 
 
 @dataclass
@@ -301,16 +311,6 @@ class _Head:
             old = _parsed(path, source.decode("utf-8", "replace")) if source is not None else None
             self._old[path] = old.bound_in(old.tree) if old is not None else {}
         return self._old[path]
-
-    def near(self, gone: Node) -> set[str]:
-        """The files most likely to use it: its own, and those of the code linked to its class or file."""
-        home = f"{gone.file_path}:{PurePosixPath(gone.file_path).name}:File"
-        cid = class_id_of(gone) or home
-        ids = [home, cid, *self._below(cid)]
-        rows = self.adapter.query(
-            "MATCH (s:CodeNode)-[:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids RETURN DISTINCT s.file_path", {"ids": ids}
-        )
-        return {gone.file_path, *(r[0] for r in rows)}
 
     # -- modules
 
@@ -494,8 +494,29 @@ class _Head:
             return replace(thing, what="class") if thing is not None and thing.what == "instance" else None
         if _builtin_class(called):
             return _EXTERNAL
+        if isinstance(node.func, ast.Attribute) and node.func.attr == argparse.ArgumentParser.parse_args.__name__:
+            fresh = len(node.args) < 2 and all(k.arg == "args" for k in node.keywords)
+            return _Thing("external", _OPTIONS) if fresh and self._made_by(module, node.func.value, at) == _PARSER else None
         made = self.type_of(module, node.func, at)
         return _Thing("instance", made.id) if made is not None and made.what == "class" else None
+
+    def _made_by(self, module: Module, node: ast.expr, at: Place) -> str | None:
+        """The full name of what a call makes it with, also when a variable that is set once holds the result."""
+        if isinstance(node, ast.Name) and (found := module.binding(node.id, at)) is not None and found[0] == [None]:
+            body = getattr(found[1].scopes[-1], "body", None)
+            set_to = [n.value for n in _own_nodes(body if isinstance(body, list) else []) if isinstance(n, ast.Assign)
+                      and any(isinstance(t, ast.Name) and t.id == node.id for t in n.targets)]  # fmt: skip
+            node, at = (set_to[0], found[1]) if len(set_to) == 1 else (node, at)
+        return module.origin(node.func, at) if isinstance(node, ast.Call) else None
+
+    def extends(self, cid: str, outside: str) -> bool:
+        """The class, or one that extends it, may have the class *outside*, of a library, among its bases."""
+        said = [self._statement(c) for d in (cid, *self._below(cid)) for c in self._line(d)]
+        if None in said:
+            return True
+        bases = [(m, b.value if isinstance(b, ast.Subscript) else b, m.place[id(n)]) for m, n in filter(None, said) for b in n.bases]
+        inside = [(m, b, at) for m, b, at in bases if (t := self.type_of(m, b, at)) is None or t.what != "class"]
+        return any(m.origin(b, at) in (None, outside) for m, b, at in inside)
 
     def _stays(self, module: Module, name: str, at: Place, cid: str) -> bool:
         """The code around does not ask whether the variable is of a class that is neither above nor below *cid*: where it is
@@ -635,8 +656,9 @@ class _Head:
             return self._annotated(module, annotation.slice, at) if optional else None
         if not isinstance(annotation, (ast.Name, ast.Attribute)):
             return None
-        if _builtin_class(module.origin(annotation, at) or ""):
-            return _EXTERNAL
+        written = module.origin(annotation, at) or ""
+        if _builtin_class(written) or written == _OPTIONS:
+            return _Thing("external", _OPTIONS) if written == _OPTIONS else _EXTERNAL
         named = self.type_of(module, annotation, at)
         return _Thing("instance", named.id) if named is not None and named.what == "class" else None
 
