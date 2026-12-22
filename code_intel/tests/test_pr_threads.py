@@ -38,7 +38,7 @@ class FakeGitHubWithThreads(FakeGitHubWithReviews):
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        if request.method == "POST" and path == "/graphql":
+        if request.method == "POST" and path == "/graphql" and "viewerDidAuthor" not in json.loads(request.content)["query"]:
             self.graphql_calls += 1
             return self._graphql(json.loads(request.content))
         if request.method == "POST" and path.startswith(f"/repos/{self.repo}/pulls/7/comments/") and path.endswith("/replies"):
