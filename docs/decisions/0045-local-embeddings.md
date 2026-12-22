@@ -65,7 +65,8 @@ From that commit. The index comes from `code-intel build` with granite. Each sco
 - With a model present, the first build costs about one second per ~22 non-test symbols on 2 threads (click: 594
   records). Under background QoS on a loaded machine, it was 2.3 records/s. Later builds embed only what changed.
 - Queries cost one model call, a few ms (cached per process for repeated queries).
-- On Python 3.13, fastembed needs numpy ≥ 2.1, above the core pin, so there's no pyproject extra yet.
+- At the time of this decision, fastembed needed NumPy ≥ 2.1 on Python 3.13, above the core pin. The core
+  now uses NumPy 2.1 on Python 3.13. Fastembed remains a separate install.
 - onnxruntime 1.32 includes Microsoft telemetry on macOS. `ORT_DISABLE_TELEMETRY=1` is set before it loads, unless
   the user has set it.
 - The embedding index lives in separate files (`embedding_local.*`), so the Gemini index can't overwrite it.

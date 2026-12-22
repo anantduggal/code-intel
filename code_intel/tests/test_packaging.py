@@ -19,8 +19,10 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from packaging.markers import Marker
 from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name
+from packaging.tags import sys_tags
+from packaging.utils import canonicalize_name, parse_wheel_filename
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -62,6 +64,19 @@ def test_kuzu_pinned_exactly_and_locked() -> None:
     m = re.fullmatch(r"kuzu==([\d.]+)", spec)
     assert m, f"kuzu must be pinned with ==, got {spec!r}"
     assert _locked_version("kuzu") == m.group(1)
+
+
+def test_locked_numpy_has_a_wheel_for_this_runner() -> None:
+    """Each Python in CI should install NumPy without compiling it from source."""
+    with (ROOT / "uv.lock").open("rb") as f:
+        packages = tomllib.load(f)["package"]
+    [numpy] = [
+        p
+        for p in packages
+        if p["name"] == "numpy" and ("resolution-markers" not in p or any(Marker(m).evaluate() for m in p["resolution-markers"]))
+    ]
+    supported = set(sys_tags())
+    assert any(parse_wheel_filename(w["url"].rsplit("/", 1)[-1])[3] & supported for w in numpy["wheels"]), numpy["version"]
 
 
 def test_mcp_below_2_and_lock_agrees() -> None:

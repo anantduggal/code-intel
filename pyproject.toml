@@ -11,7 +11,9 @@ dependencies = [
     # Graph database (KuzuDB is archived upstream: pin the last release; wheels exist for cp311-cp313 only)
     "kuzu==0.11.3",
     "pyarrow>=24,<27",
-    "numpy>=1.24,<2.1",
+    # NumPy 2.1 is the first release with Python 3.13 wheels.
+    "numpy>=1.24,<2.1; python_version < '3.13'",
+    "numpy>=2.1,<2.2; python_version >= '3.13'",
     # AST parsing
     "tree-sitter>=0.23",
     "tree-sitter-python>=0.23",

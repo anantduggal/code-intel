@@ -87,8 +87,8 @@ build on a laptop.
 
 ## Limits
 
-- Python 3.13: fastembed needs numpy ≥ 2.1 there, and the core install pins numpy below 2.1, so there's no
-  local-embed install on 3.13 yet.
+- The local embedding setup above targets Python 3.11 and 3.12. The core install also supports Python 3.13,
+  where it uses NumPy 2.1.
 - Build time grows with the number of non-test symbols: about 25 records/s on 2 threads with granite, more with all
   cores. Use potion, or `CODE_INTEL_EMBED_MODEL=off`, where build time matters more than concept search.
 - Telemetry: onnxruntime 1.32 on macOS includes Microsoft telemetry, which saves a device id and logs events.
