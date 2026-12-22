@@ -202,7 +202,7 @@
   took every symbol of a changed file as changed. All four now read the diff from both sides through one function. On
   click #3929, which deletes unused code, "will break" goes from 289 to 0 in the report and from 1,169 to 1 in the MCP
   tool. Code that still uses what a diff removes, which no tier showed, is now "will break". `changes` and
-  `tests-for --diff` had the same deletion error and are fixed too. See decision 0149.
+  `tests-for --diff` had the same deletion error and are fixed too. See decision 0151.
 - A Python file that CPython parses is no longer dropped from the graph because of a grammar gap. The tree-sitter
   grammar lags the language: it rejects `return 1, *[x for x in y]`, for example. Its error recovery then swallowed
   the statements after the error, and the build kept only error-free trees, so the whole file left the graph: its
