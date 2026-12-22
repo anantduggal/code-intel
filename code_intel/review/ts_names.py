@@ -79,7 +79,7 @@ class TsFiles:
                     found = self._lost(path, specifier, name, home)
                     yield from self._answer(line, "unclear" if found and on in file.declared else found)
             elif name not in file.imports and not member and path == home and name not in file.declared:
-                yield line, "broken"
+                yield line, "unclear"  # the platform or a declaration file may give a global of that name
 
     @staticmethod
     def _answer(line: int, found: Answer | None) -> Iterator[tuple[int, Answer]]:

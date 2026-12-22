@@ -17,7 +17,10 @@ from code_intel.pr.markdown import render_markdown
 from code_intel.pr.removed import removed_impact
 from code_intel.review.findings import _mark_covered
 from code_intel.review.linemap import Diff
-from code_intel.review.removed_uses import named_in_code
+from code_intel.review.removed_uses import Verdict, named_in_code, removed_uses
+from code_intel.review.touched import range_diff, touched_symbols
+from code_intel.tests.graph_fixture import write_repo
+from code_intel.tests.review_fixture import git
 from code_intel.tests.test_pr_report import _report
 
 LIB = """def keep(x):
@@ -446,11 +449,6 @@ def test_what_the_symbols_do_not_show_is_said(tmp_path, capsys, core, note):
 
 
 def test_a_removed_typescript_function_is_named_where_it_is_still_used(tmp_path):
-    from code_intel.review.removed_uses import Verdict, removed_uses
-    from code_intel.review.touched import range_diff, touched_symbols
-    from code_intel.tests.graph_fixture import write_repo
-    from code_intel.tests.review_fixture import git
-
     class NoGraph:
         def query(self, cypher, params=None):
             return [["src/a.ts"], ["src/b.ts"]] if "'File'" in cypher else []
@@ -470,6 +468,25 @@ def test_a_removed_typescript_function_is_named_where_it_is_still_used(tmp_path)
     (gone,) = touched_symbols(root, diff).removed
     uses = removed_uses(NoGraph(), root, diff, [gone])[gone.id]
     assert [(u.path, u.line, u.verdict) for u in uses] == [("src/b.ts", 1, Verdict.BROKEN), ("src/b.ts", 3, Verdict.BROKEN)]
+
+
+@pytest.mark.parametrize("name", ["fetch", "grab"])
+def test_a_name_that_no_typescript_file_declares_any_more_may_be_the_platforms(tmp_path, name):
+    """``fetch`` has another definition in every browser. That ``grab`` has none, no file of the project says."""
+
+    class Graph:
+        def query(self, cypher, params=None):
+            return [["src/a.ts"]] if "'File'" in cypher else []
+
+    root = tmp_path / "repo"
+    use = f"export function load() {{ return {name}('x'); }}\n"
+    write_repo(root, {"src/a.ts": f"function {name}(u: string) {{ return u; }}\n{use}"})
+    git(root, "commit", "-q", "-m", "base")
+    write_repo(root, {"src/a.ts": use})
+    git(root, "commit", "-q", "-am", "head")
+    diff = range_diff(root, "HEAD~1..HEAD")
+    (gone,) = touched_symbols(root, diff).removed
+    assert [(u.line, u.verdict) for u in removed_uses(Graph(), root, diff, [gone])[gone.id]] == [(1, Verdict.UNCLEAR)]
 
 
 def test_a_use_of_a_removed_name_is_direct_whatever_surer_path_also_reaches_it(tmp_path):
