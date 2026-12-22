@@ -4,7 +4,7 @@ It is the single source for ``code-intel diff-impact``, ``code-intel prepush`` a
 three always agree. Input: a graph built at the diff's new side, plus the diff itself. Output: a JSON-ready dict.
 
 Sections:
-- ``changed``: the Function / Method / Class whose lines the diff touches (innermost, see ``review.diff``)
+- ``changed``: the Function / Method / Class whose lines the diff touches (see ``review.touched``)
 - ``tiers``: everything that depends on them (impact BFS), each symbol once at its most severe tier
 - ``outside_callers``: direct dependents the diff did not touch -- the code a reviewer has not seen
 - ``importers``: files that import changed code (module-level dependents; not counted in the tiers)
@@ -37,10 +37,11 @@ from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _is_test_path
 from code_intel.pr.diff import (
     FileDiff,
     line_in_diff,
-    map_hunks_to_symbols,
     read_diff,
     removed_definitions,
+    touched_in_graph,
 )
+from code_intel.review.touched import Touched, range_diff, touched_symbols
 
 #: A changed symbol with at least this many direct callers is a hub.
 HUB_MIN_CALLERS = 8
@@ -120,15 +121,13 @@ def build_report(
     adapter: Any,
     repo: str,
     spec: str | None = None,
-    diffs: list[FileDiff] | None = None,
     depth: int = 3,
     max_seeds: int = MAX_SEEDS,
 ) -> dict[str, Any]:
-    """Build the diff report. ``diffs`` overrides reading ``git diff <spec>`` (tests, a PR's patch)."""
+    """Build the report for the diff ``spec`` names in ``repo``."""
     t0 = time.perf_counter()
-    if diffs is None:
-        diffs = read_diff(repo, spec)
-    changed = _changed(adapter, diffs)
+    diffs = read_diff(repo, spec)
+    changed = _changed(adapter, touched_symbols(Path(repo), range_diff(Path(repo), spec)))
     seeds = _seeds(changed, max_seeds)
     tiers, outside, importers = _affected(adapter, changed, seeds, diffs, depth)
     infos = node_infos(adapter, [c["id"] for c in changed])
@@ -170,9 +169,9 @@ def _files(diffs: list[FileDiff]) -> list[dict[str, Any]]:
     return [{"path": d.path or d.old_path, "status": d.status, "added": d.added_lines, "removed": d.removed_lines} for d in diffs]
 
 
-def _changed(adapter: Any, diffs: list[FileDiff]) -> list[dict[str, Any]]:
+def _changed(adapter: Any, touched: Touched) -> list[dict[str, Any]]:
     """The symbols the diff touches, each with how many callers it has."""
-    changed = map_hunks_to_symbols(adapter, diffs)
+    changed = touched_in_graph(adapter, touched.symbols)
     callers_n = hub_scores(adapter, [c["id"] for c in changed])
     for c in changed:
         c["callers"] = callers_n.get(c["id"], 0)

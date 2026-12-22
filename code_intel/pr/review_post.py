@@ -43,7 +43,8 @@ _EVIDENCE_LIMIT = 4
 
 
 def anchorable(diffs: list[FileDiff], path: str, line: int | None, side: str) -> bool:
-    """True if GitHub shows ``path:line`` on ``side`` in this pull request's diff (a changed line, or a new file)."""
+    """True if GitHub shows ``path:line`` on ``side`` in this pull request's diff: a changed line, the line a deletion
+    follows (shown as context), or a new file."""
     if not path or not line:
         return False
     for d in diffs:
@@ -51,7 +52,7 @@ def anchorable(diffs: list[FileDiff], path: str, line: int | None, side: str) ->
             if d.old_path == path:
                 return any(lo <= line <= hi for lo, hi in d.old_ranges)
         elif d.path == path:
-            return d.status == "added" or any(lo <= line <= hi for lo, hi in d.ranges)
+            return d.status == "added" or line in d.deletions or any(lo <= line <= hi for lo, hi in d.ranges)
     return False
 
 

@@ -157,9 +157,9 @@ def test_prepush_compares_the_branch_with_main(shop):
     assert gate.exit_code == 1
 
 
-def _report(tmp_path, base: dict[str, str], head: dict[str, str], *, pickled: bytes | bool = False) -> dict:
-    """The report for one commit that turns *base* into *head*, from a graph built at the head. ``pickled``: also
-    write the graph's ``graph.pickle`` beside the database (True), or these bytes there."""
+def _report(tmp_path, base: dict[str, str], head: dict[str, str | None], *, pickled: bytes | bool = False) -> dict:
+    """The report for one commit that turns *base* into *head* (None: the file is deleted), from a graph built at the
+    head. ``pickled``: also write the graph's ``graph.pickle`` beside the database (True), or these bytes there."""
     from code_intel.db import KuzuAdapter
     from code_intel.graph import KnowledgeGraph
     from code_intel.pr.report import build_report
@@ -170,7 +170,9 @@ def _report(tmp_path, base: dict[str, str], head: dict[str, str], *, pickled: by
     root = tmp_path / "repo"
     write_repo(root, base)
     g(root, "commit", "-q", "-m", "base")
-    graph = build_python_graph(root, head)
+    for gone in (path for path, text in head.items() if text is None):
+        (root / gone).unlink()
+    graph = build_python_graph(root, {path: text for path, text in head.items() if text is not None})
     g(root, "commit", "-q", "-am", "head")
     store = tmp_path / "graph"
     store.mkdir(parents=True)

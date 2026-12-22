@@ -1,8 +1,8 @@
-"""Read a git diff at hunk level and map it onto graph symbols.
+"""Read a git diff at hunk level, and find in the graph what it touches and what it deletes.
 
 ``detect_changes`` maps a changed *file* to every symbol in it. A review wants the symbols whose lines changed:
 a one-line fix in a 40-function module touches one function, not 40. This module parses ``git diff -U0`` into
-per-file line ranges (new side) and returns the innermost Function / Method / Class each range overlaps.
+per-file line ranges; :mod:`code_intel.review.touched` says which symbols those lines are in, on both sides.
 """
 
 from __future__ import annotations
@@ -14,10 +14,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.gitref import why_git_failed
+from code_intel.review.touched import TouchedSymbol
 
 _GIT_LINE = re.compile(r"^diff --git a/(.*) b/(.*)$")
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-_IDENT = re.compile(r"[A-Za-z_$][\w$]*")
 # A definition on a removed line: Python def/class, JS/TS function/class, Go func (with or without a receiver).
 _DEF = re.compile(
     r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:def|class|function\*?|func)\s+(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)"
@@ -34,11 +34,11 @@ class FileDiff:
     path: str  # new path ("" when the file was deleted)
     old_path: str  # old path ("" when the file was added)
     status: str  # added | deleted | modified | renamed
-    ranges: list[tuple[int, int]] = field(default_factory=list)  # changed line spans on the new side, inclusive
+    ranges: list[tuple[int, int]] = field(default_factory=list)  # added line spans on the new side, inclusive
+    deletions: list[int] = field(default_factory=list)  # new-side lines that a pure deletion follows
     old_ranges: list[tuple[int, int]] = field(default_factory=list)  # removed line spans on the old side
     added_lines: int = 0
     removed_lines: int = 0
-    removed_idents: set[str] = field(default_factory=set)  # identifiers on removed lines (was this name here before?)
     removed_defs: list[tuple[str, int]] = field(default_factory=list)  # (name, old line) of definitions on removed lines
     added_defs: set[str] = field(default_factory=set)  # names defined on added lines
 
@@ -119,7 +119,7 @@ def _file_from(git_line: str) -> FileDiff:
 
 
 def _read_hunk_line(cur: FileDiff, line: str, old_line: int) -> int:
-    """Note the definition on a removed or added line, and the names on a removed line.
+    """Note the definition on a removed or added line.
 
     Returns the old-side number of the next removed line.
     """
@@ -129,7 +129,6 @@ def _read_hunk_line(cur: FileDiff, line: str, old_line: int) -> int:
         if defined:
             cur.added_defs.add(defined.group(1))
         return old_line
-    cur.removed_idents.update(_IDENT.findall(code))
     if defined:
         cur.removed_defs.append((defined.group(1), old_line))
     return old_line + 1
@@ -138,8 +137,8 @@ def _read_hunk_line(cur: FileDiff, line: str, old_line: int) -> int:
 def _start_hunk(cur: FileDiff, hunk: re.Match[str]) -> int:
     """Count and record a hunk's line spans from its ``@@ -a,b +c,d @@`` header.
 
-    A missing length is 1. A pure deletion (``+c,0``) has no new lines, but the code around line ``c`` changed, so
-    ``(c, c)`` is recorded, unless the deletion is at the top of the file (``c`` is 0). Returns ``a``: the old-side
+    A missing length is 1. A pure deletion (``+c,0``) has no new lines: line ``c``, which it follows, is recorded in
+    ``deletions``, unless the deletion is at the top of the file (``c`` is 0). Returns ``a``: the old-side
     number of the hunk's first removed line (for a pure insertion, the line before it; nothing is counted from it).
     """
     old_from, old_count, new_from, new_count = hunk.groups()
@@ -153,7 +152,7 @@ def _start_hunk(cur: FileDiff, hunk: re.Match[str]) -> int:
     if new_len:
         cur.ranges.append((new_start, new_start + new_len - 1))
     elif new_start > 0:
-        cur.ranges.append((new_start, new_start))
+        cur.deletions.append(new_start)
     return old_start
 
 
@@ -190,11 +189,6 @@ def read_diff(repo: str, spec: str | None) -> list[FileDiff]:
     return parse_unified_diff(run_git_diff(repo, spec))
 
 
-def _overlaps(a: tuple[int, int], b: tuple[int, int]) -> bool:
-    """The inclusive spans ``a`` and ``b`` share a line."""
-    return a[0] <= b[1] and b[0] <= a[1]
-
-
 def symbols_in_files(adapter: Any, paths: list[str]) -> list[dict[str, Any]]:
     """Function / Method / Class nodes defined in ``paths``, with their line spans."""
     if not paths:
@@ -212,86 +206,17 @@ def symbols_in_files(adapter: Any, paths: list[str]) -> list[dict[str, Any]]:
     ]
 
 
-def map_hunks_to_symbols(adapter: Any, diffs: list[FileDiff]) -> list[dict[str, Any]]:
-    """The symbols whose lines a diff touches, innermost only: a changed method, not also its class.
+def touched_in_graph(adapter: Any, touched: list[TouchedSymbol]) -> list[dict[str, Any]]:
+    """The graph's rows of the symbols a diff touches, by file and line, each with its ``change`` and ``lines_changed``.
 
-    Each result carries ``change`` and ``lines_changed`` (how many changed lines fall inside it). ``change`` is
-    ``added`` for a symbol in a new file, or one whose every line is changed and whose name is on no removed line
-    (so a rewritten function stays ``modified``); else ``modified``. A whole new file yields all its symbols. "Changed"
-    includes the line a pure deletion follows (see :func:`_start_hunk`), so an unchanged one-line function just before
-    deleted lines is ``added``.
-    """
-    live = [d for d in diffs if d.path and d.status != "deleted"]
-    by_file: dict[str, list[dict[str, Any]]] = {}
-    for sym in symbols_in_files(adapter, sorted({d.path for d in live})):
-        by_file.setdefault(sym["file_path"], []).append(sym)
-    out: list[dict[str, Any]] = []
-    for d in live:
-        symbols = by_file.get(d.path, [])
-        out.extend(_all_added(symbols) if d.status == "added" else _touched(d, symbols))
-    return out
-
-
-def _last_line(sym: dict[str, Any]) -> int:
-    """A symbol's last line; one with no recorded end is taken to be one line long."""
-    return sym["end_line"] or sym["start_line"]
-
-
-def _all_added(symbols: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """A new file: each of its symbols is added, and every line of it changed."""
-    return [{**s, "change": "added", "lines_changed": _last_line(s) - s["start_line"] + 1} for s in symbols]
-
-
-def _touched(d: FileDiff, symbols: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The innermost symbols a modified file's changed ranges overlap, in line order, with their changed lines."""
-    if not d.ranges:  # a rename, a mode change, a binary file: nothing to map
-        return []
-    covered = {ln for lo, hi in d.ranges for ln in range(lo, hi + 1)}
-    spans = _spans(symbols)  # once per file, not once per range
-    hits: dict[str, dict[str, Any]] = {}
-    for rng in d.ranges:
-        over = [s for s, span in spans if _overlaps(rng, span)]
-        for s in _innermost(over):
-            lines = max(0, min(rng[1], _last_line(s)) - max(rng[0], s["start_line"]) + 1)
-            entry = hits.get(s["id"])
-            if entry is None:
-                entry = hits[s["id"]] = {**s, "change": _change_kind(s, d, covered), "lines_changed": 0}
-            entry["lines_changed"] += lines
-    return sorted(hits.values(), key=lambda s: s["start_line"])
-
-
-def _spans(symbols: list[dict[str, Any]]) -> list[tuple[dict[str, Any], tuple[int, int]]]:
-    """Each symbol that has a start line, with its span (start, last line). One without a start is never mapped."""
-    return [(s, (s["start_line"], _last_line(s))) for s in symbols if s["start_line"] is not None]
-
-
-def _innermost(over: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop each symbol that contains another one in ``over``: a changed method is listed, not also its class.
-
-    Precisely: ``s`` is dropped when another ``o`` starts no earlier and ends no later, with a different
-    (start, end). Here a missing end counts as 0, unlike :func:`_last_line`, as it always has: so a class is dropped
-    for a symbol inside it that has no end, two symbols with an equal span both stay, and (5, None) and (5, 0) drop
-    each other.
-    """
-    return [
-        s for s in over
-        if not any(o is not s and s["start_line"] <= o["start_line"] and (o["end_line"] or 0) <= (s["end_line"] or 0)
-                   and (o["start_line"], o["end_line"]) != (s["start_line"], s["end_line"]) for o in over)
-    ]
-
-
-def _change_kind(sym: dict[str, Any], d: FileDiff, covered: set[int]) -> str:
-    """``added`` when every line of the symbol changed and its name is on no removed line, else ``modified``.
-
-    A rewritten function keeps its name on a removed line (its old ``def``), so it stays ``modified``.
-    """
-    span = range(sym["start_line"], _last_line(sym) + 1)
-    new = sym["name"] not in d.removed_idents and all(ln in covered for ln in span)
-    return "added" if new else "modified"
+    A symbol the graph does not have is left out (a graph from before the change, a file the build excludes)."""
+    by_id = {t.node.id: t for t in touched}
+    rows = symbols_in_files(adapter, sorted({t.node.file_path for t in touched}))
+    return [{**r, "change": by_id[r["id"]].change, "lines_changed": by_id[r["id"]].lines} for r in rows if r["id"] in by_id]
 
 
 def line_in_diff(diffs: list[FileDiff], file_path: str, line: int | None) -> bool:
-    """True if ``file_path:line`` sits in a changed range of the diff (or in a new file)."""
+    """True if the diff added or rewrote ``file_path:line`` (or it is in a new file)."""
     for d in diffs:
         if d.path != file_path:
             continue

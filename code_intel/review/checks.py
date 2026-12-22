@@ -488,12 +488,20 @@ def _class_level_change(ctx: Context, cls: Node) -> bool:
         if n is None:
             continue
         a, b = own_span(n, snap)
-        members = [own_span(m, snap) for m in ix.by_file.get(n.file_path, []) if m is not n and a < span(m)[0] and span(m)[1] <= b]
-        changed = by_file.get(n.file_path, set())
-        for ln in range(a, b + 1):
-            text = snap.line(n.file_path, ln).strip() if ln in changed else ""
-            if text and not text.startswith("#") and not any(ma <= ln <= mb for ma, mb in members):
-                return True
+        members = [m for m in ix.by_file.get(n.file_path, []) if m is not n and a < span(m)[0] and span(m)[1] <= b]
+        if own_lines_changed(n, members, by_file.get(n.file_path, set()), snap):
+            return True
+    return False
+
+
+def own_lines_changed(n: Node, members: list[Node], changed: set[int], snap: Snapshot) -> bool:
+    """A line of *changed* is in *n* and in none of its *members*; blank and comment-only lines do not count."""
+    a, b = own_span(n, snap)
+    inside = [own_span(m, snap) for m in members]
+    for ln in range(a, b + 1):
+        text = snap.line(n.file_path, ln).strip() if ln in changed else ""
+        if text and not text.startswith("#") and not any(ma <= ln <= mb for ma, mb in inside):
+            return True
     return False
 
 

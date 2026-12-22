@@ -1,6 +1,7 @@
-"""What a PR review reads from a diff: changed ranges, the symbols they touch, and definitions that went away.
+"""What a PR review reads from a diff: changed ranges, the graph's rows of the symbols touched, and definitions that
+went away. (Which symbols a diff touches: test_pr_touched.py.)
 
-``parse_unified_diff`` reads ``git diff -U0`` text. ``map_hunks_to_symbols`` and ``removed_definitions`` run against a
+``parse_unified_diff`` reads ``git diff -U0`` text. ``touched_in_graph`` and ``removed_definitions`` run against a
 real graph; ``removed_definitions`` finds who still names a deleted function from the File nodes' ``name_reads``.
 """
 
@@ -14,7 +15,9 @@ from code_intel.constants import NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
-from code_intel.pr.diff import FileDiff, line_in_diff, map_hunks_to_symbols, parse_unified_diff, removed_definitions
+from code_intel.pr.diff import FileDiff, line_in_diff, parse_unified_diff, removed_definitions, touched_in_graph
+from code_intel.pr.review_post import anchorable
+from code_intel.review.touched import TouchedSymbol
 
 
 def _diff(*lines: str) -> str:
@@ -47,7 +50,7 @@ def test_a_hunk_records_the_changed_spans_on_both_sides_and_counts_the_lines():
     assert (f.added_lines, f.removed_lines) == (4, 3)
 
 
-def test_a_pure_deletion_marks_the_line_it_follows_except_at_the_top_of_the_file():
+def test_a_pure_deletion_adds_no_range_and_records_the_line_it_follows_except_at_the_top_of_the_file():
     (f,) = parse_unified_diff(
         _diff(
             "diff --git a/a.py b/a.py",
@@ -62,11 +65,14 @@ def test_a_pure_deletion_marks_the_line_it_follows_except_at_the_top_of_the_file
             "-c",
         )
     )
-    assert f.ranges == [(6, 6)]
+    assert (f.ranges, f.deletions) == ([], [6])
     assert f.old_ranges == [(1, 2), (9, 11)]
+    # Line 6 did not change, so a caller there is outside the diff. GitHub shows it, so a comment can go on it.
+    assert not line_in_diff([f], "a.py", 6)
+    assert [anchorable([f], "a.py", n, "RIGHT") for n in (5, 6, 7)] == [False, True, False]
 
 
-def test_removed_and_added_lines_give_the_names_defined_and_the_names_read():
+def test_removed_and_added_lines_give_the_names_defined():
     (f,) = parse_unified_diff(
         _diff(
             "diff --git a/a.py b/a.py",
@@ -85,8 +91,6 @@ def test_removed_and_added_lines_give_the_names_defined_and_the_names_read():
     )
     assert f.removed_defs == [("price_of", 10), ("tax", 12), ("Basket", 20)]  # each with its old line number
     assert f.added_defs == {"cost_of", "checkout"}
-    # Every word on a removed line, keywords too: a rewritten function's old "def name" is how it stays "modified".
-    assert f.removed_idents == {"def", "price_of", "product", "return", "price", "tax", "x", "class", "Basket", "Base"}
 
 
 def test_the_next_file_ends_a_hunk_and_a_malformed_hunk_header_does_not():
@@ -121,7 +125,7 @@ def test_inside_a_hunk_a_line_that_looks_like_a_header_is_a_removed_or_added_lin
         )
     )
     assert (f.path, f.old_path) == ("notes.md", "notes.md")
-    assert f.removed_idents == {"old", "rule"}
+    assert (f.removed_lines, f.added_lines) == (1, 1)
 
 
 def test_added_deleted_renamed_and_binary_files():
@@ -209,49 +213,22 @@ def adapter(tmp_path: Path) -> KuzuAdapter:
     return adapter
 
 
-def _changed(adapter: KuzuAdapter, diff: FileDiff) -> list[tuple[str, str, int]]:
-    return [(c["name"], c["change"], c["lines_changed"]) for c in map_hunks_to_symbols(adapter, [diff])]
+def test_touched_symbols_are_the_graphs_rows_by_line_and_one_it_lacks_is_left_out(adapter):
+    def touched(path: str, name: str, kind: NodeKind, change: str, lines: int) -> TouchedSymbol:
+        return TouchedSymbol(Node(id=f"{path}:{name}:{kind.value}", name=name, kind=kind, file_path=path), change, lines)
 
-
-def test_a_change_inside_a_method_lists_the_method_not_its_class(adapter):
-    diff = FileDiff(path="cart.py", old_path="cart.py", status="modified", ranges=[(4, 4), (10, 15)], removed_idents={"items"})
-    # 10-15 reaches total (10-12) and the class body after it (13-15): the class holds total, so only total is listed.
-    assert _changed(adapter, diff) == [("add", "modified", 1), ("total", "modified", 3)]
-
-
-def test_a_change_in_the_class_body_alone_lists_the_class(adapter):
-    diff = FileDiff(path="cart.py", old_path="cart.py", status="modified", ranges=[(14, 15)], removed_idents=set())
-    assert _changed(adapter, diff) == [("Cart", "modified", 2)]
-
-
-def test_a_symbol_whose_every_line_changed_is_added_unless_its_name_was_on_a_removed_line(adapter):
-    new_helper = FileDiff(path="cart.py", old_path="cart.py", status="modified", ranges=[(21, 25)], removed_idents=set())
-    rewritten = FileDiff(path="cart.py", old_path="cart.py", status="modified", ranges=[(21, 25)], removed_idents={"def", "helper"})
-    assert _changed(adapter, new_helper) == [("helper", "added", 3)]
-    assert _changed(adapter, rewritten) == [("helper", "modified", 3)]
-
-
-def test_changed_lines_add_up_across_ranges_and_symbols_come_in_line_order(adapter):
-    # Ranges out of order; total gets lines 10 and 11 from two ranges. ghost (no start line) is never listed.
-    diff = FileDiff(path="cart.py", old_path="cart.py", status="modified", ranges=[(10, 10), (3, 3), (11, 11)], removed_idents={"q"})
-    assert _changed(adapter, diff) == [("add", "modified", 1), ("total", "modified", 2)]
-
-
-def test_two_symbols_with_the_same_span_are_both_listed(adapter):
-    diff = FileDiff(path="twins.py", old_path="twins.py", status="modified", ranges=[(2, 2)], removed_idents={"q"})
-    assert sorted(_changed(adapter, diff)) == [("left", "modified", 1), ("right", "modified", 1)]
-
-
-def test_a_symbol_with_no_recorded_end_is_one_line_long(adapter):
-    diff = FileDiff(path="cart.py", old_path="cart.py", status="modified", ranges=[(30, 31)], removed_idents={"x"})
-    assert _changed(adapter, diff) == [("lookup", "added", 1)]
-
-
-def test_every_symbol_of_a_new_file_is_added_and_deleted_files_have_none(adapter):
-    added = FileDiff(path="new.py", old_path="", status="added")
-    deleted = FileDiff(path="", old_path="cart.py", status="deleted")
-    assert _changed(adapter, added) == [("fresh", "added", 3)]
-    assert map_hunks_to_symbols(adapter, [deleted]) == []
+    rows = touched_in_graph(
+        adapter,
+        [
+            touched("cart.py", "total", NodeKind.METHOD, "modified", 2),
+            touched("cart.py", "add", NodeKind.METHOD, "added", 5),
+            touched("cart.py", "not_built", NodeKind.FUNCTION, "added", 9),
+        ],
+    )
+    assert [(r["name"], r["change"], r["lines_changed"], r["start_line"]) for r in rows] == [
+        ("add", "added", 5, 2),
+        ("total", "modified", 2, 8),
+    ]
 
 
 def test_a_removed_definition_lists_the_other_files_that_still_name_it_most_named_first(adapter):

@@ -8,7 +8,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.pr.diff import FileDiff, map_hunks_to_symbols, parse_unified_diff
+from code_intel.pr.diff import parse_unified_diff
 from code_intel.tests.review_fixture import build_head_db, make_shop_pr_repo
 
 
@@ -73,33 +73,16 @@ deleted file mode 100644
 """
 
 
-def test_parse_unified_diff_ranges_status_and_removed_names():
+def test_parse_unified_diff_ranges_and_status():
     files = {f.path or f.old_path: f for f in parse_unified_diff(DIFF)}
     cart = files["shop/cart.py"]
     assert cart.status == "modified"
-    assert cart.ranges == [(6, 6), (15, 18), (23, 23)]  # the pure deletion marks the line it follows
+    assert cart.ranges == [(6, 6), (15, 18)]
+    assert cart.deletions == [23]  # the line the pure deletion follows
     assert cart.old_ranges == [(6, 6), (20, 21)]
-    assert "price" in cart.removed_idents and "legacy_discount" not in cart.removed_idents
     assert cart.path == "shop/cart.py"  # a removed "-- ..." line inside a hunk is not a file header
     assert files["shop/new.py"].status == "added" and files["shop/new.py"].ranges == [(1, 2)]
     assert files["shop/old.py"].status == "deleted" and files["shop/old.py"].path == ""
-
-
-def test_hunks_map_to_the_innermost_symbol_and_new_symbols_are_added(adapter):
-    # Line numbers of the head fixture: price_of 4-6, legacy_discount 17-18.
-    files = [FileDiff(path="shop/cart.py", old_path="shop/cart.py", status="modified", ranges=[(6, 6), (16, 18)],
-                      removed_idents={"return", "product", "price"})]
-    changed = {c["name"]: c for c in map_hunks_to_symbols(adapter, files)}
-    assert set(changed) == {"price_of", "legacy_discount"}
-    assert changed["price_of"]["change"] == "modified"
-    assert changed["legacy_discount"]["change"] == "added"
-
-
-def test_a_rewritten_function_stays_modified(adapter):
-    files = [FileDiff(path="shop/cart.py", old_path="shop/cart.py", status="modified", ranges=[(4, 6)],
-                      removed_idents={"def", "price_of", "product"})]
-    (only,) = map_hunks_to_symbols(adapter, files)
-    assert only["name"] == "price_of" and only["change"] == "modified"
 
 
 # -- resolver ----------------------------------------------------------------------------------------------
