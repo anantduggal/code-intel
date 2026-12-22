@@ -67,6 +67,17 @@ def test_a_name_that_names_several_symbols_lists_them_and_asks_for_one_id(change
     assert "No symbol named `nowhere`" in gt.callers(ix, "nowhere")
 
 
+def test_an_owner_is_matched_as_a_whole_name_and_never_by_its_ending(git_repo):
+    repo = git_repo()
+    repo.write("a.py", "class WishCart:\n    def total(self):\n        return 0\n")
+    repo.commit("a wish list alone")
+    repo.write("b.py", "class Cart:\n    def total(self):\n        return 1\n")
+    repo.commit("and a cart")
+    report = review(repo.path, "HEAD~1..HEAD")
+    assert gt.resolve(report.context.hix, "Cart.total") == ("b.py:Cart.total:Method", "")
+    assert gt.resolve(report.context.bix, "Cart.total", "base")[0] is None  # only WishCart has one there
+
+
 def test_a_name_that_is_not_a_symbol_says_to_search_the_files_for_it(change):
     repo, report = change
     ix = report.context.hix
