@@ -11,7 +11,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from code_intel.review.snapshot import OWN_DIR, WORKTREE, git
+from code_intel.review.snapshot import OWN_DIR, WORKTREE, git, read_file
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -170,10 +170,8 @@ def git_diff(repo: Path, base_sha: str, head: str) -> Diff:
         for rel in (f for f in out.split("\x00") if f):
             if rel in known or rel.startswith(OWN_DIR) or not (repo / rel).is_file():
                 continue
-            try:
-                lines = (repo / rel).read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                continue
+            data = read_file(repo, rel)  # None: unreadable, or a link that leads out; it is named, not shown
+            lines = data.decode("utf-8", errors="replace").splitlines() if data is not None else []
             h = Hunk(0, 0, 1, len(lines), added={i + 1: t for i, t in enumerate(lines)})
             diff.files.append(FileDiff(None, rel, [h]))
     return diff

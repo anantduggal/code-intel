@@ -24,6 +24,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.file_walker import count_lines
+from pipeline.scan import tracked_files
 
 logger = logging.getLogger(__name__)
 
@@ -256,17 +257,10 @@ def walk_ts_repo(
     # 1. Discover tracked files via git ls-files (or use the build's single scan)
     if files is None:
         try:
-            result = subprocess.run(
-                ["git", "ls-files", "-z"],
-                cwd=frontend_root,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
+            files = tracked_files(frontend_root)
         except subprocess.CalledProcessError:
             logger.warning("git ls-files failed in %s, returning empty graph", frontend_root)
             return graph
-        files = [f for f in result.stdout.split("\x00") if f]
 
     all_tracked = files if path_filter is None else [f for f in files if path_filter(f)]
 

@@ -29,7 +29,7 @@ from code_intel.advanced.why import _DOC_GLOBS
 from code_intel.review.checks import qual_of
 from code_intel.review.facts import Fact
 from code_intel.review.model import Report
-from code_intel.review.snapshot import WORKTREE, git
+from code_intel.review.snapshot import WORKTREE, git, read_file
 
 MAX_DOCS = 10  # doc facts kept; the block shows the first few (facts.DOC_ENTRIES)
 CAP_CHARS = 6_000  # all passages together: about 1,500 tokens
@@ -85,9 +85,10 @@ def _repo_passages(repo: Path, rev: str, terms: list[str], rx: re.Pattern[str]) 
         line = rest.split(":", 1)[0]
         if line.isdigit():
             hits.setdefault(path, []).append(int(line))
-    for path, lines in hits.items():
-        text = str(git(repo, "show", f"{rev}:{path}")) if rev else (repo / path).read_text(errors="replace")
-        yield from _passages(path, text.splitlines(), lines, rx)
+    for path, found in hits.items():
+        text = str(git(repo, "show", f"{rev}:{path}")) if rev else (read_file(repo, path) or b"").decode(errors="replace")
+        lines = text.splitlines()  # none of a file a link leads out to, though git searched it
+        yield from _passages(path, lines, [n for n in found if n <= len(lines)], rx)
 
 
 def _root_passages(root: Path, rx: re.Pattern[str]) -> Iterator[Ranked]:

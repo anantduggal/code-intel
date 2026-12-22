@@ -29,6 +29,7 @@ from code_intel.cli import _fail  # the CLI's one error style; cli imports this 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.workspace import RepoMount, Workspace
+from pipeline.scan import left_out
 from pipeline.ts_real_paths import build_languages_at_real_paths, map_api_clients_at_real_paths
 from pipeline.workspace_graph import RepoGraph, WorkspaceGraph, stamp_derived
 
@@ -70,6 +71,8 @@ def build_workspace(
     _require_git(workspace)
     merged, scans = _build_repositories(workspace, scan, plugins, disabled, log)
     _report_excluded(scans)
+    if not_read := left_out((repo.root for repo in workspace.repos), verbose):
+        click.echo(f"  {not_read}")
     graph = _whole_graph_stages(merged.graph, workspace, log)
     _write_outputs(graph, merged.symtab, workspace, scans, config_dir, db_path, log)
     _print_summary(graph, workspace, db_path, start)

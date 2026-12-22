@@ -33,6 +33,7 @@ from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
+from pipeline.scan import leads_out
 from pipeline.unused_imports import mark_dead_imports
 
 logger = logging.getLogger(__name__)
@@ -907,6 +908,8 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
             continue
 
         agents_file = Path(root) / "AGENTS.md"
+        if leads_out(repo_path, [str(agents_file.relative_to(repo_path))]):
+            continue
         try:
             text = agents_file.read_text(encoding="utf-8")
         except OSError:

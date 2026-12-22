@@ -22,6 +22,7 @@ from pipeline.call_tracer import import_bindings
 from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
 from pipeline.py_imports import ImportChoice
+from pipeline.scan import leads_out
 from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
@@ -1018,7 +1019,8 @@ def _star_binding(
 def _stub_binds(name: str, module_file: str, repo_path: Path) -> bool:
     """A ``.pyi`` stub next to the module may declare what the module makes at run time (generated gRPC stubs:
     ``AgentRpcAsyncStub`` only in ``agent_worker_pb2_grpc.pyi``), and type checkers read the stub."""
-    stub = read_module_scope((repo_path / module_file).with_suffix(".pyi"))
+    stub_file = Path(module_file).with_suffix(".pyi")
+    stub = None if leads_out(repo_path, [str(stub_file)]) else read_module_scope(repo_path / stub_file)
     return stub is not None and (name in stub.names or name in stub.imports or bool(stub.stars) or stub.dynamic)
 
 

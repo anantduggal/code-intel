@@ -7,13 +7,13 @@ and returns a populated :class:`~code_intel.graph.KnowledgeGraph`.
 
 from __future__ import annotations
 
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.scan import tracked_files
 
 DEFAULT_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -84,14 +84,7 @@ def walk_repo(
 
     # 1. Discover tracked files via git ls-files (or use the build's single scan)
     if files is None:
-        result = subprocess.run(
-            ["git", "ls-files", "-z"],
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        files = [f for f in result.stdout.split("\x00") if f]
+        files = tracked_files(repo_path)
     all_tracked = files if path_filter is None else [f for f in files if path_filter(f)]
 
     # 2. Filter by extension or exact name

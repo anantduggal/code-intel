@@ -24,6 +24,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
+from pipeline.scan import leads_out
+
 #: Directories skipped when there is no git to say which files are the project's (build output, dependencies, caches).
 _WALK_SKIP = frozenset(
     {
@@ -117,7 +119,8 @@ def source_files(root: Path) -> list[str]:
     if res.returncode != 0:
         return _walk(root)
     files = [f for f in res.stdout.decode("utf-8", errors="replace").split("\0") if f]
-    return [f for f in files if not f.startswith(_OWN_STATE)]
+    outside = set(leads_out(root, files))
+    return [f for f in files if not f.startswith(_OWN_STATE) and f not in outside]
 
 
 def _walk(root: Path) -> list[str]:

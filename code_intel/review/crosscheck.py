@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.review.preconditions import CallerView, caller_context
 from code_intel.review.python_sites import Sources
-from code_intel.review.snapshot import WORKTREE, git
+from code_intel.review.snapshot import WORKTREE, git, read_file
 
 if TYPE_CHECKING:
     from code_intel.models import Node
@@ -358,8 +358,8 @@ def _excluded(view: CallerView | None, reachable: str, proof: str) -> str:
 def _excerpt(repo: Path, sha: str, path: str, line: int | None) -> str:
     """Numbered lines of *path* at *sha* around *line* (the file's start when there is no line)."""
     try:
-        text = (repo / path).read_text(errors="replace") if sha == WORKTREE else str(git(repo, "show", f"{sha}:{path}"))
-    except (OSError, RuntimeError):
+        text = (read_file(repo, path) or b"").decode(errors="replace") if sha == WORKTREE else str(git(repo, "show", f"{sha}:{path}"))
+    except RuntimeError:
         return ""
     lines = text.splitlines()
     at = max(1, line or 1)

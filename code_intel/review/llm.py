@@ -27,7 +27,7 @@ from typing import Any
 from code_intel.review.latency import together
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.pack import pack_context
-from code_intel.review.snapshot import WORKTREE, git
+from code_intel.review.snapshot import WORKTREE, git, read_file
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
@@ -506,10 +506,10 @@ def unseen_files(repo: Path, report: Report) -> str:
             out.append(f"Not shown here (read them in the diff): {', '.join(paths[n:])}")
             break
         if report.head_sha == WORKTREE:
-            try:
-                text = (repo / path).read_text(errors="replace")
-            except OSError:
+            data = read_file(repo, path)
+            if data is None:
                 continue
+            text = data.decode(errors="replace")
         else:
             text = str(git(repo, "show", f"{report.head_sha}:{path}", check=False))
         lines = text.splitlines()

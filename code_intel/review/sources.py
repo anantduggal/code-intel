@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from code_intel.graph import KnowledgeGraph
+from pipeline.scan import read_file
 
 WORKTREE = "WORKTREE"
 
@@ -33,10 +34,9 @@ class Snapshot:
     def lines(self, rel_path: str) -> list[str]:
         """Source lines of a file of this side ([] when it is absent or unreadable)."""
         if rel_path not in self._lines:
-            try:
-                self._lines[rel_path] = (self.root / rel_path).read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                self._lines[rel_path] = self._from_git(rel_path)
+            data = read_file(self.root, rel_path)
+            lines = self._from_git(rel_path) if data is None else data.decode("utf-8", errors="replace").splitlines()
+            self._lines[rel_path] = lines
         return self._lines[rel_path]
 
     def _from_git(self, rel_path: str) -> list[str]:

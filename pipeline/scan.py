@@ -13,6 +13,7 @@ Lines in an ``--exclude-file`` are patterns too; blank lines and ``#`` comments 
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 from collections import Counter
@@ -115,10 +116,95 @@ class PathFilter:
         return dict(sorted(self.counts.items()))
 
 
-def tracked_files(root: Path) -> list[str]:
-    """All files tracked by git under *root* (one ``git ls-files -z``)."""
+def leads_out(root: Path, names: Iterable[str]) -> list[str]:
+    """Those of *names* (paths under *root*) that a symbolic link, the file's own or a folder's, takes out of the
+    repository. They are not read: a repository may link to anything on the machine, a key or another project, and
+    what is read here is stored in a graph and shown to a model."""
+    base = os.path.realpath(root)
+    linked = {"": False}  # path -> where it leads has to be looked up: it goes through a link or a "..", or is absolute
+
+    def under_link(path: str) -> bool:
+        below = []
+        while path not in linked:
+            above = os.path.dirname(path)
+            if above == path:  # "/" or "//"
+                linked[path] = True
+                break
+            below.append(path)
+            path = above
+        found = linked[path]
+        for step in reversed(below):
+            found = linked[step] = found or os.path.basename(step) == ".." or os.path.islink(os.path.join(base, step))
+        return found
+
+    def beyond(folder: str, names: list[str]) -> list[str]:
+        return [n for n in names if not _is_under(os.path.realpath(os.path.join(base, n)), folder)]
+
+    out = beyond(base, [n for n in names if under_link(n)])
+    return beyond(_top(base), out) if out else []
+
+
+def _is_under(path: str, folder: str) -> bool:
+    """Whether *folder* is *path* or a folder above it, as the disk sees it: one folder can have several spellings
+    (letter case, Unicode form), and git, a link and the caller need not use the same one."""
+    at = os.stat(folder)
+    for above in (path, *map(str, Path(path).parents)):
+        try:
+            if os.path.samestat(os.stat(above), at):
+                return True
+        except OSError:
+            continue  # a broken link: the folders above its target still tell
+    return False
+
+
+def _top(root: str) -> str:
+    """The repository's own root: *root* may be a folder of it, which may link to the folders beside it."""
+    try:
+        res = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, capture_output=True, text=True, check=False)
+    except OSError:
+        return root  # no git: the folder is all there is
+    return res.stdout.removesuffix("\n") if res.returncode == 0 and res.stdout.strip() else root
+
+
+def read_file(root: Path, rel_path: str) -> bytes | None:
+    """*rel_path*'s bytes on disk; None when it is absent or unreadable, or a link takes it out of the repository. For
+    a path that does not come from a list :func:`leads_out` has been through, such as one a model wrote."""
+    try:
+        return None if leads_out(root, [rel_path]) else (root / rel_path).read_bytes()
+    except (OSError, ValueError):  # ValueError: a null character
+        return None
+
+
+def _listed(root: Path) -> list[str]:
     result = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, text=True, check=True)
     return [f for f in result.stdout.split("\x00") if f]
+
+
+def tracked_files(root: Path) -> list[str]:
+    """All files tracked by git under *root* (one ``git ls-files -z``), without those a link takes out of it."""
+    names = _listed(root)
+    out = set(leads_out(root, names))
+    return [f for f in names if f not in out]
+
+
+def left_out(roots: Iterable[Path | None], verbose: bool = False) -> str:
+    """The line that names what a build of *roots* did not read because a link leads out, all of it when *verbose*; ""
+    when there is nothing."""
+    names: list[str] = []
+    present = [r for r in roots if r is not None and r.is_dir()]
+    for root in present:
+        try:
+            out = leads_out(root, _listed(root))
+            names += [f"{root.name}/{n}" for n in out] if len(present) > 1 else out
+        except (OSError, subprocess.CalledProcessError):
+            continue  # not a git repository: the walk of it says so
+    shown = ", ".join(names) if verbose else some(names, "--verbose")
+    return f"Not read, a link leads out of the repository: {shown}" if names else ""
+
+
+def some(names: list[str], option: str, most: int = 10) -> str:
+    """The first names of a list for people; *option* is the one that gives them all."""
+    return ", ".join(names[:most]) + (f" and {len(names) - most} more ({option} names all)" if len(names) > most else "")
 
 
 class Scanner:

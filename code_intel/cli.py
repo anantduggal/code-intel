@@ -61,7 +61,7 @@ from pipeline.fingerprint import (
 from pipeline.heritage import analyze_heritage
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.process_detector import detect_processes
-from pipeline.scan import ScanContext, build_scan_context, disabled_languages
+from pipeline.scan import ScanContext, build_scan_context, disabled_languages, left_out
 from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats, validate_call_depth
 from search.bm25 import build_bm25_index
@@ -404,6 +404,8 @@ def _build_into(
 
     ts, scan = _ts_source(repo_path, frontend, plugins, disabled, scan)
     frontend_root = ts.frontend  # the deprecated --frontend tree: its TS/JS stays under frontend/
+    if not_read := left_out([repo_path, frontend_root], verbose):
+        click.echo(f"  {not_read}")
 
     # ── Incremental build (Phase 46) ──
     digest: str | None = inputs_digest(scan, frontend_root, no_language)

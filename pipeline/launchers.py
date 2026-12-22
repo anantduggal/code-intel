@@ -25,6 +25,8 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
+from pipeline.scan import tracked_files
+
 _SUFFIXES = (".sh", ".bash", ".zsh", ".yml", ".yaml")
 _NAMES = frozenset({"Makefile", "makefile", "GNUmakefile", "Dockerfile", "Procfile", "justfile", "Justfile"})
 _MAX_BYTES = 256 * 1024
@@ -120,10 +122,9 @@ def _launcher_script(args: list[str]) -> str | None:
 def _launchers(repo_path: Path) -> list[str]:
     """Tracked launcher files, at most _MAX_FILES of them; none outside a git repository."""
     try:
-        out = subprocess.run(["git", "ls-files", "-z"], cwd=repo_path, capture_output=True, text=True, check=True)
+        names = tracked_files(repo_path)
     except (OSError, subprocess.CalledProcessError):
         return []
-    names = (f for f in out.stdout.split("\x00") if f)
     return [f for f in names if f.rsplit("/", 1)[-1] in _NAMES or f.endswith(_SUFFIXES)][:_MAX_FILES]
 
 

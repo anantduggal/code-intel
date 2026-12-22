@@ -25,6 +25,7 @@ from pipeline.languages.cfamily_includes import add_include_edges, include_macro
 from pipeline.languages.cfamily_macros import macro_rewriter
 from pipeline.languages.cfamily_text import outside_cplusplus, text_guard
 from pipeline.languages.engine import Grammar, LanguageSpec
+from pipeline.scan import read_file
 
 C_SOURCES = frozenset({".c"})
 CPP_SOURCES = frozenset({".cc", ".cpp", ".cxx", ".c++"})
@@ -86,10 +87,7 @@ class _Sources:
     def read(self, path: str) -> bytes:
         """The file's bytes; empty when it cannot be read."""
         if path not in self._cache:
-            try:
-                self._cache[path] = (self.root / self.rel(path)).read_bytes()
-            except OSError:
-                self._cache[path] = b""
+            self._cache[path] = read_file(self.root, self.rel(path)) or b""
         return self._cache[path]
 
     def read_rel(self, rel: str) -> bytes:

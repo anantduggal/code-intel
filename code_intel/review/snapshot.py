@@ -33,8 +33,10 @@ from code_intel.review.cache_versions import GraphReader, compatible_versions
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.sources import WORKTREE, Snapshot
 from code_intel.review.sources import read_blob as read_blob
+from code_intel.review.sources import read_file as read_file
 from pipeline.build_memory import build_collection_interval
 from pipeline.parse_cache import release_build_trees, with_parse_session
+from pipeline.scan import leads_out
 
 if TYPE_CHECKING:
     from pipeline.build import RepoPlan
@@ -390,4 +392,6 @@ def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path 
 def tracked_worktree(repo: Path) -> list[str]:
     """Tracked files plus untracked, non-ignored ones (a new file in a PR is usually not committed yet)."""
     out = str(git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard"))
-    return [f for f in out.split("\x00") if f and not f.startswith(OWN_DIR) and (repo / f).is_file()]
+    files = [f for f in out.split("\x00") if f and not f.startswith(OWN_DIR) and (repo / f).is_file()]
+    outside = set(leads_out(repo, files))
+    return [f for f in files if f not in outside]

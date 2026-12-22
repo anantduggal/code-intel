@@ -27,6 +27,7 @@ import graspologic_native
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.scan import leads_out
 
 logger = logging.getLogger(__name__)
 
@@ -385,6 +386,8 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
             continue
 
         agents_file = Path(root) / "AGENTS.md"
+        if leads_out(repo_path, [str(agents_file.relative_to(repo_path))]):
+            continue
         try:
             text = agents_file.read_text(encoding="utf-8")
         except OSError:

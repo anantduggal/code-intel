@@ -18,6 +18,7 @@ from tree_sitter_typescript import language_tsx
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.scan import read_file
 
 logger = logging.getLogger(__name__)
 
@@ -84,11 +85,11 @@ def _extract_fe_flags(frontend_root: Path) -> dict[str, dict[str, object]]:
     Returns mapping of flag_key -> {schema_type, possible_values}.
     """
     fe_path = frontend_root / _FE_FLAG_FILE
-    if not fe_path.exists():
+    source_bytes = read_file(frontend_root, _FE_FLAG_FILE)
+    if source_bytes is None:
         logger.warning("FE flag file not found: %s", fe_path)
         return {}
 
-    source_bytes = fe_path.read_bytes()
     tsx_lang = Language(language_tsx())
     parser = Parser(tsx_lang)
     tree = parser.parse(source_bytes)
@@ -210,11 +211,12 @@ def _extract_be_flags(be_repo_path: Path) -> dict[str, dict[str, str]]:
     Returns mapping of flag_key -> {enum_name, enum_class, category}.
     """
     be_path = be_repo_path / _BE_SCHEMA_FILE
-    if not be_path.exists():
+    source = read_file(be_repo_path, _BE_SCHEMA_FILE)
+    if source is None:
         logger.warning("BE schema file not found: %s", be_path)
         return {}
 
-    text = be_path.read_text(encoding="utf-8")
+    text = source.decode("utf-8")
 
     # Find class boundaries
     class_spans: list[tuple[str, int]] = []

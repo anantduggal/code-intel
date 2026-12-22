@@ -41,8 +41,10 @@ from code_intel.review.snapshot import (
     Snapshot,
     SnapshotBuilder,
     git,
+    read_file,
     resolve_ref,
 )
+from pipeline.scan import leads_out, some
 
 _SEV_RANK = {s: i for i, s in enumerate(reversed(SEVERITIES))}  # info 0, warning 1, error 2
 HISTORY_CHECKS = (check_undoes_recent_fix, check_readds_fixed_code)
@@ -154,6 +156,9 @@ def review(
         bsnap, hsnap, built = sb.pair(base_sha, head_sha)
         timings |= built | {"graphs_s": round(time.perf_counter() - t, 3)}  # graphs_s: both sides, built at once
         review_snapshots(bsnap, hsnap, diff, checks=checks, report=report, timings=timings)
+        if head_sha == WORKTREE and (outside := leads_out(repo, sorted(diff.changed_paths()))):
+            report.notes.append(f"not read, a link leads out of the repository: {some(outside, '--format json')}")
+            report.stats["not_read"] = outside
         report.stats["elapsed_s"] = round(time.perf_counter() - t0, 3)
     return report
 
@@ -161,10 +166,7 @@ def review(
 def _blob(repo: Path, sha: str, path: str) -> bytes | None:
     """*path*'s bytes at *sha* (the file on disk for the working tree); None when it has none there."""
     if sha == WORKTREE:
-        try:
-            return (repo / path).read_bytes()
-        except OSError:
-            return None
+        return read_file(repo, path)
     out = git(repo, "show", f"{sha}:{path}", check=False, binary=True)
     return out if isinstance(out, bytes) and out else None
 
