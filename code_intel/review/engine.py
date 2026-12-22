@@ -11,7 +11,7 @@ from collections.abc import Callable, Collection
 from dataclasses import replace
 from pathlib import Path
 
-from code_intel.qa.history import attach_fix_tests, check_undoes_recent_fix, recent_fix_findings
+from code_intel.qa.history import attach_fix_tests, check_undoes_recent_fix, cut_history_note, recent_fix_findings
 from code_intel.review.checks import (
     ALL_CHECKS,
     Context,
@@ -209,6 +209,8 @@ def review_snapshots(
     report.stats["not_in_graph"] = parsed.files
     report.not_in_graph += parsed.not_in_graph
     report.notes += parsed.notes
+    if check_undoes_recent_fix in checks and (note := cut_history_note(ctx)):
+        report.notes.append(note)
     if _has_non_python_code(report):
         report.notes.append("signature checks cover Python; removed-symbol and dead-code checks cover every "
                             "indexed language")

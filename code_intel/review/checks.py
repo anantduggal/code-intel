@@ -382,6 +382,8 @@ class Context:
     moved: dict[str, str]  # base id -> head id (same qualified name, another file)
     renamed: dict[str, str]  # base id -> head id (same file and kind, different name, similar body)
     hub_min: int
+    unknown_authors: set[tuple[str, int]] = field(default_factory=set)  # removed lines that the history check looked at and
+    # that are older than a shallow clone's history: (base path, line)
 
     def in_diff(self, path: str, line: int | None, side: str = "RIGHT") -> bool:
         lines = self.added_by_file.get(path) if side == "RIGHT" else self.removed_by_file.get(path)

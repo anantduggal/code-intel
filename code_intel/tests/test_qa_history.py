@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
+from code_intel.cli import cli
 from code_intel.qa.history import RULE, check_undoes_recent_fix
 from code_intel.review.checks import ALL_CHECKS
 from code_intel.review.describe import check_description, parse
@@ -143,3 +148,70 @@ def test_a_change_that_only_reformats_is_quiet(shop):
     _change(shop, "shop/pricing.py", GUARD, GUARD.replace("value or 0", "value or 0  # noqa"))
     shop.git("commit", "-q", "--amend", "-m", "apply pyupgrade")
     assert not _undone(shop)
+
+
+def _shallow(shop, depth: int) -> Path:
+    """A clone that holds only the last *depth* commits, as a CI job's often does."""
+    to = shop.path.parent / f"depth-{depth}"
+    subprocess.run(["git", "clone", "-q", "--depth", str(depth), shop.path.as_uri(), str(to)], check=True, capture_output=True)
+    return to
+
+
+def _said(repo: Path) -> tuple[list[str], list[str]]:
+    report = review(repo, "HEAD~1..HEAD")
+    return [f.facts["commit"] for f in report.findings if f.rule == RULE], [n for n in report.notes if "shallow clone" in n]
+
+
+def test_a_shallow_clone_blames_no_fix_for_the_lines_from_before_its_history(shop):
+    _add_guard(shop, "Default missing prices to 0")
+    shop.write("shop/mail.py", "def send(to):\n    return to.strip()\n")
+    shop.commit("Fix crash on an address with a space")
+    _remove_guard(shop)
+    assert _said(shop.path) == ([], [])
+    found, notes = _said(cut := _shallow(shop, 2))
+    assert found == [] and len(notes) == 1 and "and 1 of the removed or rewritten lines may be older" in notes[0]
+    for form in ("text", "markdown", "json"):
+        res = CliRunner().invoke(cli, ["review", "--repo", str(cut), "HEAD~1..HEAD", "--no-model", "--format", form])
+        assert res.exit_code == 0 and res.output.count("a shallow clone") == 1, res.output
+    assert not [f for f in json.loads(res.output)["findings"] if f["rule"] == RULE]
+
+
+def test_a_worktree_of_a_shallow_clone_counts_every_line_that_may_be_older(shop):
+    """Also with the setting that makes git blame hide where the history was cut."""
+    _add_guard(shop, "Default missing prices to 0")
+    shop.write("shop/mail.py", "def send(to):\n    return to.strip()\n")
+    shop.commit("Fix crash on an address with a space")
+    text = (shop.path / "shop/pricing.py").read_text()
+    shop.write("shop/pricing.py", text.replace(GUARD, "").replace("(100 - percent) / 100", "(1 - percent)"))
+    shop.commit("Take the percentage as a share")
+    cut = _shallow(shop, 2)
+    for args in (["config", "blame.showRoot", "true"], ["worktree", "add", "-q", "../beside", "HEAD"]):
+        subprocess.run(["git", "-C", str(cut), *args], check=True, capture_output=True)
+    found, [note] = _said(cut.parent / "beside")
+    assert found == [] and "and 2 of the removed or rewritten lines may be older" in note
+
+
+def test_a_shallow_clone_still_finds_a_fix_that_its_history_holds(shop):
+    fix = _add_guard(shop, "Fix crash on None prices (#12)")
+    _remove_guard(shop)
+    assert _said(_shallow(shop, 3)) == ([fix], [])
+    assert _said(_shallow(shop, 2))[0] == []  # the fix is where the history starts: it may be older
+
+
+def test_the_first_commit_of_a_whole_history_can_be_the_fix(git_repo):
+    repo = git_repo("young")
+    repo.write("shop/pricing.py", base.PRICING)
+    fix = repo.commit("Fix crash on None prices")
+    line = next(ln for ln in base.PRICING.splitlines(keepends=True) if ln.startswith("    return "))
+    _change(repo, "shop/pricing.py", line, "    return 0\n")
+    assert _said(repo.path) == ([fix], [])
+
+
+def test_a_change_that_only_reformats_is_not_called_unchecked(shop):
+    _add_guard(shop, "Default missing prices to 0")
+    shop.write("shop/mail.py", "def send(to):\n    return to.strip()\n")
+    shop.commit("Fix crash on an address with a space")
+    text = (shop.path / "shop/pricing.py").read_text()
+    shop.write("shop/pricing.py", text.replace(GUARD, ""))
+    shop.commit("Run black on everything")
+    assert _said(_shallow(shop, 2)) == ([], [])

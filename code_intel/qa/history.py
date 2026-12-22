@@ -68,7 +68,7 @@ def recent_fix_findings(ctx: Context, window_days: int = WINDOW_DAYS) -> list[Fi
     out: list[Finding] = []
     seen: set[str] = set()
     for sid, node, lines in rewritten_lines(ctx):
-        for r in why_of_lines(repo, ctx.base.sha, node.file_path, lines):
+        for r in why_of_lines(repo, ctx.base.sha, node.file_path, lines, unknown=ctx.unknown_authors):
             if r.sha in seen or not is_code_fix(r):
                 continue
             age_days = (now - _commit_time(repo, r.sha)) / 86400
@@ -79,6 +79,16 @@ def recent_fix_findings(ctx: Context, window_days: int = WINDOW_DAYS) -> list[Fi
             if len(out) >= MAX_FINDINGS:
                 return out
     return out
+
+
+def cut_history_note(ctx: Context) -> str:
+    """What :func:`recent_fix_findings` could not check in a shallow clone; "" when it knew the author of every line."""
+    if not (n := len(ctx.unknown_authors)):
+        return ""
+    return (
+        f"this clone has only the latest part of the history (a shallow clone), and {n} of the removed or rewritten lines may be "
+        "older: whether the change undoes a recent fix there was not checked. `git fetch --unshallow` brings the missing commits"
+    )
 
 
 def rewritten_lines(ctx: Context) -> Iterator[tuple[str, Node, list[int]]]:

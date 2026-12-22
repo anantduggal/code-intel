@@ -161,6 +161,12 @@
 
 ### Fixed
 
+- `code-intel review` in a shallow clone, as many CI jobs make one, could report that a change undoes a recent fix when
+  it does not. git names the commit where the clone's history starts for every older line, and when that commit was a
+  fix, the review took it for the author. A review now takes no line for the work of such a commit, in the
+  findings, the history facts and the history section that a model reads. That includes the lines the commit did write:
+  the clone cannot tell them apart. The review says once how many removed lines it could not check for that reason.
+  `git fetch --unshallow` brings the missing commits.
 - `code-intel build` and `code-intel review` stopped with `StopIteration` on Python code with a method whose only
   parameter is a typed `*args` or `**kwargs`, such as `def join(*parts: str)` in a class.
 - `code-intel build` stopped with a Python traceback in a project without a first commit, even after the
