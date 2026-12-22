@@ -7,7 +7,7 @@ import random
 from collections.abc import Iterable
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from code_intel.freshness.delta import StorageDelta
@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 import kuzu
 
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.cypher_conditions import with_safe_conditions
 from code_intel.graph import KnowledgeGraph, outranks
 from code_intel.models import Edge, GraphDelta, Node
 
@@ -276,18 +277,19 @@ class KuzuAdapter:
 
     def query(self, cypher: str, parameters: dict[str, Any] | None = None) -> list[list[Any]]:
         """Execute parameterized Cypher and return results as list of rows."""
-        conn = self._get_conn()
-        result = conn.execute(cypher, parameters or {})
+        # Kuzu gives a row as a dict only after ``rows_as_dict``, which nothing here calls.
+        return cast("list[list[Any]]", self._execute(cypher, parameters).get_all())
+
+    def _execute(self, cypher: str, parameters: dict[str, Any] | None = None) -> kuzu.QueryResult:
+        """Run one query, with its conditions in the form that Kuzu tests on the right rows."""
+        result = self._get_conn().execute(with_safe_conditions(cypher), parameters or {})
         if isinstance(result, list):
             raise TypeError("Multiple statements not supported; pass a single Cypher query.")
-        return result.get_all()
+        return result
 
     def read_columns(self, cypher: str):
         """Export one scan without building a Python list per result row."""
-        result = self._get_conn().execute(cypher)
-        if isinstance(result, list):
-            raise TypeError("Expected a single read query")
-        with result:
+        with self._execute(cypher) as result:
             return result.get_as_arrow()
 
     def find_node(self, node_id: str) -> list[Any] | None:
@@ -329,15 +331,9 @@ class KuzuAdapter:
         conn = self._get_conn()
         conn.execute("BEGIN TRANSACTION READ ONLY")
         try:
-            result = conn.execute(cypher, parameters or {})
-            if isinstance(result, list):
-                conn.execute("ROLLBACK")
-                raise TypeError("Multiple statements not supported.")
-            rows = result.get_all()
+            rows = self._execute(cypher, parameters).get_all()
             conn.execute("COMMIT")
             return rows
-        except TypeError:
-            raise
         except Exception:
             conn.execute("ROLLBACK")
             raise
@@ -482,7 +478,7 @@ class KuzuAdapter:
         if delta.removed_node_ids:
             for i in range(0, len(delta.removed_node_ids), _BATCH_SIZE):
                 batch_ids = delta.removed_node_ids[i : i + _BATCH_SIZE]
-                conn.execute(
+                self.query(
                     "MATCH (n:CodeNode) WHERE n.id IN $ids DETACH DELETE n",
                     {"ids": batch_ids},
                 )
