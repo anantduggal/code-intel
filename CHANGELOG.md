@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Security
+- **`code-intel review --backend codex` now says what it can do before it starts.** codex runs commands on your machine and
+  can see your tokens: use it only on changes you trust.
+- **`code-intel review --run-tests` now says what it does before it starts.** It runs the change's own code on your machine,
+  with your network and your tokens: use it only on changes you trust.
 - **A review of uncommitted work could send the text of a file that git ignores to a model.** This concerns every
   `code-intel review` of uncommitted work that asked a model, with or without options, since the command was added
   (2026-12-16). The model names the places it found a problem at, and the review looked each place up on the disk
@@ -34,6 +38,8 @@
   build again.
 
 ### Added
+- `eval/oracle` judges every call place of a TypeScript, Go or Rust repository by the language's own compiler or
+  analyzer, and counts the calls that a graph links rightly, wrongly or not at all.
 - **`code-intel review`: a change reviewed with the code graph.** It builds the graphs of both sides of a diff in
   memory (cached by git tree) and compares them, so every finding is a fact about the code with `path:line`
   evidence, including the call sites in files the change never touched. Its graph rules catch a call that no longer
@@ -160,6 +166,16 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`tests-for` and `trace` search to the end.** Where one step of the search reached more than 20,000 symbols,
+  `tests-for` left the rest out without a word; `trace` did at 5,000 and said so. Neither cuts any more. Among very many
+  paths `trace` could say that there is none; the best one is now always found. Only the list of further paths still
+  stops, after 50,000 partial ones, and says so.
+- `code-intel review` of a range of commits stopped with exit 2 when the commits are signed and git is set to show it
+  (`log.showSignature`): git prints the check of the signature into what code-intel reads. Every git that a command or
+  the MCP server starts now runs with that setting off; your own setting stays as it is.
+- Two forms of valid TypeScript that the grammar rejects keep the symbols and calls around them: a generic call signature on
+  a line of its own after a member without a semicolon, and `export type * from`. Other gaps of the grammar are as before.
+  Existing graphs are rebuilt once.
 - The `cypher` tool answered "No active transaction for ROLLBACK" to some failed queries, such as one with a misspelled
   property. It now shows what the database says about the query.
 - **`diff-impact` and the pull request report follow every changed symbol.** The MCP tool and the explorer looked for the
