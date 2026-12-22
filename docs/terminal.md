@@ -7,7 +7,7 @@ so the terminal and an agent give the same answer for the same graph.
 ```bash
 code-intel build                             # once; then code-intel build --incremental after changes
 code-intel where format_price                # every definition of a name, with callers and dead/alive
-code-intel callers Cart.add_item             # direct dependents, production code first
+code-intel callers Cart.add_item             # who calls it, and who only refers to it
 code-intel impact shop/cart.py:42 --depth 2  # dependents by tier, and the tests that reach the symbol
 code-intel dead shop/ --possibly             # confirmed and suspected dead code under a path
 code-intel diff-impact main...HEAD           # what this branch changes, and what to check before merging
@@ -89,12 +89,13 @@ kind     ┃ name         ┃ where             ┃ callers ┃ status ┃ id
 Function │ format_price │ shop/pricing.py:1 │ 1       │ alive  │ shop/pricing.py:format_price:Function
 ```
 
-`callers` lists direct dependents, production code first. `conf` is the edge's confidence (see [Tiers](#tiers)):
+`callers` lists what calls a symbol, production code first; code that only refers to it (imports it, passes it on,
+extends it) stands in a table of its own. `conf` is the edge's confidence (see [Tiers](#tiers)):
 
 ```console
 $ code-intel callers Cart.add_item
 Callers of Method shop.cart:Cart.add_item  shop/cart.py:8
-2 direct dependents
+2 callers
 caller       ┃ kind     ┃ where                ┃ via   ┃ conf
 ━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━
 quick_buy    │ Function │ shop/checkout.py:4   │ CALLS │ 0.80
