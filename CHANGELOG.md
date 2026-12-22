@@ -223,6 +223,8 @@
   links. Those that decide links now lead to a full build; the others run the whole-graph stages again. Decision 0153.
 - **A project file behind a link that leads out of the repository is not read**, as a source file there is not, and the build
   names it. That holds for `.code-intel.toml` too: name one that is kept elsewhere with `--config`.
+- **A build does not read what git ignores, except project settings** such as a generated `tsconfig.json`, for import paths. A
+  test fails when a build opens any source file that git does not hold.
 - **An edit behind a re-exporting package re-traces only the files it can affect.** An incremental build used to re-trace
   every file that reads the package's imports, even when they still bound the same things (decision 0150).
 - **An incremental build follows a name through a package to a module that is new.** With `from .box import *` in

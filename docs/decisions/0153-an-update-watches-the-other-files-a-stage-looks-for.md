@@ -21,6 +21,9 @@ import means. An update looked only at source files. When one of these changed a
 - **A file that a link or a `..` takes out of the repository is as good as absent**, for a project file as for source code:
   the module does not open it, and the build names it. An update sees such a link come and go. What the file behind it holds
   decides nothing, so no trace of it is kept, not even a digest.
+- **A file that git ignores is not read, except project settings**: a generated `tsconfig.json` or a `pyproject.toml` that
+  is not committed gives import paths, package names and the names of entry points, and nothing else of its text is kept.
+  Source code is read only when git holds it, and an ignored `AGENTS.md` is not read, because its words are shown.
 - **Where links lead is found out once per build**: for all files git holds with one question, for another file when a
   stage comes to it.
 - **What it does depends on who asked.** A name asked for only by stages that run over the whole graph (communities,

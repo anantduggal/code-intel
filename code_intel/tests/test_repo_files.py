@@ -20,7 +20,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import load_plugins
-from pipeline.repo_files import LookedFor
+from pipeline.repo_files import LookedFor, RepoReads, look_for, noted, noting_reads
 from pipeline.scan import LINKED
 
 ROOT = Path(__file__).parents[2]
@@ -201,6 +201,15 @@ def test_what_was_looked_for_is_found_by_name_ending_or_module() -> None:
     assert not LookedFor().asks_whether_exists("setup.py")
 
 
+def test_a_name_is_looked_for_as_a_mac_finds_it() -> None:
+    @noting_reads
+    def build() -> RepoReads:
+        look_for("Caf\u00e9.def")
+        return noted()
+
+    assert build().reads("native/cafe\u0301.def")
+
+
 @pytest.mark.parametrize(
     ("path", "text", "says"),
     [
@@ -336,3 +345,84 @@ def test_a_base_config_outside_the_repository_is_named_and_not_read(tmp_path: Pa
     assert named == ["../base.json"]
     (tmp_path / "base.json").unlink()
     assert _content(graph) == _content(_build_graph(repo, tmp_path / "absent" / "graph.db")[1])
+
+
+#: source text beside what the sample repository holds, each at a place where a stage could come across it
+NOT_HELD = {
+    "shop/new.py": "def JOINS():\n    return 1\n",  # the one that joins git later on
+    "shop/plain.pyi": "def other() -> int: ...  # MARK\n",
+    "native/new.c": "int MARK(void) { return 1; }\n",
+    "native/rows.def": "twice,  /* MARK */\n",
+    "a/new.go": "package a\n\nfunc MARK() int { return 1 }\n",
+    "src/new.rs": "pub fn MARK() {}\n",
+    "packages/web/new.ts": "export const MARK = 1\n",
+    "scratch/setup.py": "KEY = 'MARK'\n",  # a name that a stage looks for, at a place where none does
+    "scratch/next.config.js": "module.exports = { key: 'MARK' }\n",
+    "packages/app/src/api/new.ts": "export function MARK() {\n  return request.get('/v1/MARK')\n}\n",
+    "packages/app/src/featureflags/useFeatureFlag.ts": "export const FeatureFlagSchemas = {\n  'MARK': z.boolean(),\n}\n",
+    "example/core/models/flags/flag_schema.py": "class FlagExperiment(str, Enum):\n    MARK = 'MARK'\n",
+}
+
+
+@pytest.mark.parametrize("ignored", [True, False], ids=["ignored", "not added yet"])
+@pytest.mark.parametrize("frontend", [True, False], ids=["with --frontend", "alone"])
+def test_a_build_opens_no_source_file_that_git_does_not_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frontend: bool, ignored: bool
+) -> None:
+    """Such a file can hold a key. A generated project file is read, for the paths it gives, and nothing of its text is
+    kept."""
+    repo, db = Repo(tmp_path / "repo"), tmp_path / "out" / "graph.db"
+    generated = {
+        "packages/web/.gen/tsconfig.json": '{"compilerOptions": {"paths": {"@/*": ["./*"]}}}  // MARK\n',
+        "plugins/new/pyproject.toml": '[project]\nname = "new"\ndescription = "MARK"\n',
+    }
+    for path, text in FILES.items():
+        repo.write(path, text)
+    repo.write("shop/plain.py", "x = 1\n")
+    repo.write("shop/asks.py", "from shop import new\nfrom shop.plain import other\n\n\ndef ask():\n    return other(new)\n")
+    repo.write("packages/web/tsconfig.json", '{"extends": "./.gen/tsconfig.json"}\n')
+    repo.write("native/table.c", 'int twice(int x);\nint (*table[])(int) = {\n#include "rows.def"\n};\n')
+    repo.write("plugins/new/new.py", "x = 1\n")
+    if ignored:
+        repo.write(".gitignore", "".join(f"/{path}\n" for path in [*NOT_HELD, *generated]))
+    repo.commit("base")
+    for path, text in {**NOT_HELD, **generated}.items():
+        repo.write(path, text)
+    monkeypatch.setattr(sys.modules[__name__], "_noting_opened", True)
+    options = ["--frontend", str(repo.path)] if frontend else []
+    root = os.path.realpath(repo.path)
+    not_held = set(NOT_HELD)
+    changes = {  # what follows on each step, and the file that joins or leaves git by it
+        "full": None,
+        "update": "shop/new.py",
+        "a module joins git": "shop/new.py",
+        "it leaves": "native/rows.def",
+        "a text joins git": "native/rows.def",
+        "that leaves": None,
+        "all are edited": None,
+    }
+    for step, path in changes.items():
+        update = step != "full"
+        mode = ["--verbose", "--incremental"] if update else ["--verbose"]
+        _opened.clear()
+        result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *options, *mode])
+        assert result.exit_code == 0, result.output
+        decides_links = step in ("a text joins git", "that leaves")
+        assert ("Incremental build complete" in result.output) == (update and not decides_links), step
+        opened = {os.path.relpath(path, root) for path in _opened}
+        assert opened & not_held == set(), step
+        assert update or "packages/web/.gen/tsconfig.json" in opened
+        repo.write("shop/plain.py", f"x = {len(step)}\n")
+        stored = b"".join(f.read_bytes() for f in graph_dir(db).rglob("*") if f.is_file())
+        assert b"MARK" not in stored, step
+        if step in ("full", "update", "a module joins git"):  # nothing is promised of the space it had in a database that is updated
+            assert (b"JOINS" in stored) == (step == "a module joins git"), step
+        if path in not_held:
+            repo.git("add", "-f", path)
+            not_held.remove(path)
+        elif path is not None:
+            repo.git("rm", "-q", "--cached", path)
+            not_held.add(path)
+        elif step == "that leaves":
+            for name, text in NOT_HELD.items():
+                repo.write(name, text + "\n")
