@@ -1841,6 +1841,13 @@ def detect_dead_code(
     for user, used, confidence in _implied_uses(graph):
         callers_of[used].add(user)
         caller_confidence.setdefault((user, used), confidence)
+    # A symbol passed on, or a constant read, is used by whoever does so.
+    for edge in graph.get_edges(edge_type=EdgeType.REFERENCES):
+        if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
+            continue
+        callers_of[edge.target_id].add(edge.source_id)
+        pair = (edge.source_id, edge.target_id)
+        caller_confidence[pair] = max(caller_confidence.get(pair, 0.0), edge.confidence)
     # 2a. Uses a language plug-in sees that are not calls (a Rust function passed as a value, a call written in a
     # macro body): metadata["dead_code_refs"] lists the symbols a node keeps alive while it is alive itself
     # (docs/decisions/0060-plugin-dead-code-roots.md)
