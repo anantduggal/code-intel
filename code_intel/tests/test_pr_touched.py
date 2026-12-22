@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 
 from code_intel.cli_graph.queries import merge_tiers
+from code_intel.review import touched
+from code_intel.review.checks import qual_of
 from code_intel.review.touched import range_diff, touched_symbols
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.review_fixture import git
@@ -434,3 +436,15 @@ def test_a_call_to_a_base_constructor_does_not_reach_a_subclass_constructor(tmp_
     base = PARAMS.replace("def text(self):", "def __init__(self):").replace("return", "self.x =").replace("p.text()", "Param()")
     report = _report(tmp_path, {"app.py": base}, {"app.py": base.replace('"option"', '"an option"')})
     assert "show" not in [r["name"] for r in report["outside_callers"]]
+
+
+def test_the_work_grows_with_the_definitions_of_a_file_and_not_with_their_square(tmp_path, monkeypatch):
+    """Each symbol asked every other one whether it is a member of it: 4,000 functions took 8 s."""
+    asked = {}
+    for n in (50, 100):
+        code = "".join(f"def f{i}():\n    return {i}\n\n\n" for i in range(n))
+        calls = []
+        monkeypatch.setattr(touched, "qual_of", lambda node_id, calls=calls: calls.append(node_id) or qual_of(node_id))
+        _touched(tmp_path / str(n), {"a.py": code}, {"a.py": code.replace("return 5\n", "return 6\n")})
+        asked[n] = len(calls)
+    assert asked[100] <= 2 * asked[50]

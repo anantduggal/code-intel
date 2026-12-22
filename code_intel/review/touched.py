@@ -8,6 +8,7 @@ is all this needs: no import is resolved and no call traced, so a usual change t
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -151,6 +152,12 @@ class _File:
         self.path = path or ""
         self.quiet: set[int] = set()
         self.definitions: dict[str, list[Definition]] = {}
+        self.members: defaultdict[str, list[Node]] = defaultdict(list)  # qualified name -> the symbols in it, at any depth
+        for n in self.symbols:
+            around = qual_of(n.id).rpartition(".")[0]
+            while around:
+                self.members[around].append(n)
+                around = around.rpartition(".")[0]
         if path and self.symbols:
             source = (self.snap.root / path).read_bytes()
             if path.endswith(".py"):
@@ -188,7 +195,7 @@ class _File:
     def changed_in(self, n: Node) -> list[int]:
         """The changed lines of the symbol outside its members; a blank line between members is nobody's."""
         spans = self.spans(n)
-        members = [s for m in self.symbols if m is not n and qual_of(m.id).startswith(qual_of(n.id) + ".") for s in self.spans(m)]
+        members = [s for m in self.members[qual_of(n.id)] for s in self.spans(m)]
         lines = lines_outside(self.changed, spans, members)
         return [ln for ln in lines if self.snap.line(n.file_path, ln).strip()] if members else lines
 
