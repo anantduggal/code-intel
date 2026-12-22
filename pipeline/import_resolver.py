@@ -21,10 +21,9 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
-from pipeline.call_tracer import import_bindings
 from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
-from pipeline.py_imports import ImportChoice
+from pipeline.py_imports import ImportChoice, import_bindings
 from pipeline.scan import leads_out
 from pipeline.symbol_table import SymbolTable
 
@@ -362,6 +361,27 @@ def _build_source_root_packages(file_index: dict[str, str], root_packages: set[s
                 if top not in root_packages:
                     found.setdefault(top, source_root)
     return found
+
+
+def _under_source_root(module: str, root_packages: set[str], source_root_packages: dict[str, str]) -> str:
+    """The module as the index names it. src layout: ``shop.tax`` lives at src/shop/tax.py, indexed as
+    ``src.shop.tax``."""
+    root = module.split(".")[0]
+    return f"{source_root_packages[root]}.{module}" if root not in root_packages and root in source_root_packages else module
+
+
+class ModuleFiles:
+    """Which repository file ``from <dots><module> import ...`` reads."""
+
+    def __init__(self, graph: KnowledgeGraph) -> None:
+        self._files = _build_file_index(graph)
+        self._roots = _build_root_packages(graph)
+        self._source_roots = _build_source_root_packages(self._files, self._roots)
+
+    def find(self, importing_file: str, dots: int, module: str) -> str | None:
+        if dots:
+            return self._files.get(_resolve_relative_import(importing_file, dots, module or None))
+        return self._files.get(_under_source_root(module, self._roots, self._source_roots))
 
 
 # ---------------------------------------------------------------------------
@@ -759,6 +779,7 @@ def _resolve_import(
     import_style = "relative" if imp.is_relative else imp.import_style
 
     # Determine if this is an internal or external import
+    resolved_module = _under_source_root(resolved_module, root_packages, source_root_packages or {})
     root_pkg = resolved_module.split(".")[0] if resolved_module else ""
     is_internal = root_pkg in root_packages
 

@@ -30,12 +30,14 @@ from code_intel.constants import BUILTIN_BLOCKLIST, CONSTRUCTOR_INIT, PYTHON_EXT
 from code_intel.graph import KnowledgeGraph, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.class_scope import class_in_scope, names_in_full
+from pipeline.import_resolver import ModuleFiles
+from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
 from pipeline.py_declared_types import holds_class as _is_type_of
 from pipeline.py_declared_types import module_type_aliases
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
-from pipeline.py_imports import ImportChoice
+from pipeline.py_imports import ImportChoice, import_bindings
 from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
@@ -566,62 +568,6 @@ def _import_line(lines: dict[tuple[str, int, str, str], int], key: tuple[str, st
     path, name = key
     dots = edge.metadata.get("dots", 1) if edge.metadata.get("import_style") == "relative" else 0
     return lines.get((path, dots, edge.metadata.get("import_path") or "", name), lines.get((path, dots, "", name), 0))
-
-
-def import_bindings(edge: Edge, files: dict[str, str]) -> list[tuple[str, str]]:
-    """The (local name, node id) pairs one IMPORTS edge binds in the importing file.
-
-    An alias wins (``import a.b as w``, ``from x import y as w``). ``from x import y`` binds ``y``, and a module import
-    binds module names (see ``_module_bindings``). ``from m import Y``, Y having no node, binds nothing: the edge only
-    points at m's File, and neither ``m`` (rich's ``repr(self)`` next to ``from .repr import Result`` is the builtin)
-    nor ``Y`` names that File.
-    """
-    if edge.metadata.get("name_without_node"):
-        return []
-    alias = edge.metadata.get("alias")
-    if alias:
-        return [(alias, edge.target_id)]
-    target_parts = edge.target_id.rsplit(":", 2)  # "{file_path}:{name}:{kind}"
-    if len(target_parts) < 3:
-        return []
-    if target_parts[2] != NodeKind.FILE:
-        return [(target_parts[1], edge.target_id)]
-    return _module_bindings(edge, target_parts[0], files)
-
-
-def _module_bindings(edge: Edge, module_file: str, files: dict[str, str]) -> list[tuple[str, str]]:
-    """The names an unaliased module import binds, with their nodes.
-
-    ``from pkg import mod`` binds ``mod``; ``import a`` binds ``a``. ``import a.b.c`` binds ``a`` as Python does, and
-    makes ``a.b`` and ``a.b.c`` what they name: the packages map to their ``__init__.py`` when that file is in the graph
-    (a namespace package has none, and nothing is guessed), and ``a.b.c`` to the module the statement resolved to.
-    """
-    if edge.metadata.get("import_style") != "import":  # ``from pkg import mod`` / ``from . import mod``
-        path = PurePosixPath(module_file)
-        return [((path.parent.name if path.stem == "__init__" else path.stem), edge.target_id)]
-    import_path = edge.metadata.get("import_path") or ""
-    if "." not in import_path:
-        return [(import_path, edge.target_id)] if import_path else []
-    names = import_path.split(".")
-    packages = _package_dirs(names, module_file)
-    if packages is None:
-        return []
-    bound = [(".".join(names[: k + 1]), files.get(str(d / "__init__.py"))) for k, d in enumerate(packages)]
-    return [(name, target) for name, target in bound if target] + [(import_path, edge.target_id)]
-
-
-def _package_dirs(names: Sequence[str], module_file: str) -> list[PurePosixPath] | None:
-    """The folders of the packages on the path of ``import a.b.c`` (``a``, ``a/b``), from the file that statement
-    resolved to.
-
-    None unless that file is module ``a.b.c`` itself (its path ends ``a/b/c.py`` or ``a/b/c/__init__.py``), so a
-    resolver fallback to some other file can never bind ``a`` to the wrong package.
-    """
-    path = PurePosixPath(module_file)
-    path = path.parent if path.stem == "__init__" else path.with_suffix("")
-    if path.parts[-len(names) :] != tuple(names):
-        return None
-    return [path.parents[len(names) - 2 - k] for k in range(len(names) - 1)]
 
 
 def import_bound_names(file_node: Node) -> frozenset[str]:
@@ -2172,6 +2118,11 @@ class _ClassResolver:
         self._imports_by_file: dict[str, list[Edge]] | None = None
         self._import_names: dict[str, frozenset[str]] = {}
         self._return_types: dict[str, str | None] = {}
+        self._star_cache: dict[tuple[str, str], _Kept] = {}
+
+    @functools.cached_property
+    def _module_files(self) -> ModuleFiles:
+        return ModuleFiles(self.graph)
 
     def _note(self, path: str) -> None:
         """The declarations in ``path`` are being read: a type source of the call being resolved."""
@@ -2317,7 +2268,8 @@ class _ClassResolver:
             module = self._import_target(file_path, imp.get("module_path")) if original is not None else None
             if module is not None and original is not None:
                 return module, original
-        return None
+        source = self._star_source(file_path, name)
+        return (source, name) if source is not None else None
 
     def _import_target(self, file_path: str, module_path: str | None) -> str | None:
         """The repository file an import of ``module_path`` in ``file_path`` resolved to (its module File edge)."""
@@ -2349,7 +2301,7 @@ class _ClassResolver:
                 return None
             member = self.module_member(self.imports.get((file_path, head)), tail)
             return member if member is not None and member.endswith(f":{NodeKind.CLASS}") else None
-        target = self.imports.get((file_path, name)) or self.same_file.get((file_path, name))
+        target = self.imports.get((file_path, name)) or self.same_file.get((file_path, name)) or self.star_member(file_path, name)
         if target is not None and target.endswith(f":{NodeKind.CLASS}"):
             return target
         return None
@@ -2565,8 +2517,49 @@ class _ClassResolver:
         """``m.<name>`` for the module ``module_id`` (``_module_member``), its file noted: a re-export there decides."""
         if module_id is None:
             return None
-        self._note(module_id.rsplit(":", 2)[0])
-        return _module_member(module_id, name, self.same_file, self.imports)
+        module_file = module_id.rsplit(":", 2)[0]
+        self._note(module_file)
+        return _module_member(module_id, name, self.same_file, self.imports) or self.star_member(module_file, name)
+
+    def star_member(self, file_path: str, name: str) -> str | None:
+        """The def or class a star import binds as ``name`` in ``file_path``."""
+        source = self._star_source(file_path, name)
+        return (self.same_file.get((source, name)) or self.imports.get((source, name))) if source is not None else None
+
+    def _star_source(self, file_path: str, name: str) -> str | None:
+        """The module whose own statement binds the ``name`` that a star import brings into ``file_path``. The last
+        star import that has it wins; a name the file binds itself is not looked for."""
+        if file_path not in self._with_stars:
+            return None
+        return self._memo(self._star_cache, (file_path, name), None, self._find_star_source, file_path, name)
+
+    @functools.cached_property
+    def _with_stars(self) -> set[str]:
+        files = (n for n in self.graph.iter_nodes() if n.kind == NodeKind.FILE)
+        return {n.file_path for n in files if any(rec.get("is_star") for rec in (n.metadata or {}).get("py_imports") or ())}
+
+    def _find_star_source(self, file_path: str, name: str) -> str | None:
+        todo, seen = [file_path], set()
+        while todo:
+            here = todo.pop()
+            scope = self._scope(here)
+            if here in seen or scope is None:
+                continue
+            seen.add(here)
+            if name in scope.names or name in scope.imports:
+                return here if here != file_path else None
+            for dots, module in scope.stars:  # the last one is looked at first
+                source = self._module_files.find(here, dots, module)
+                if source is None:
+                    continue
+                self._note(source)
+                inner = self._scope(source)
+                if inner is not None and inner.gives(name):
+                    todo.append(source)
+        return None
+
+    def _scope(self, file_path: str) -> ModuleScope | None:
+        return read_module_scope(self.repo_path / file_path) if self.repo_path is not None else None
 
     def _method(self, owner: str, name: str) -> Node | None:
         return self.graph.get_node(self.lookup(owner, name) or "")
@@ -3722,6 +3715,8 @@ def _resolve_tier2(
     """Tier 2: Import-resolved (confidence 1.0)."""
     if call.call_type == "simple":
         target_id = import_name_index.get((call.caller_file, call.call_name))
+        if target_id is None and classes is not None:
+            target_id = classes.star_member(call.caller_file, call.call_name)
         if target_id is not None:
             return Edge(
                 source_id=call.caller_node_id,
@@ -3734,6 +3729,8 @@ def _resolve_tier2(
     # For attribute calls: receiver.method() where receiver is an imported name
     if call.call_type == "attribute" and call.receiver:
         target_id = import_name_index.get((call.caller_file, call.receiver))
+        if target_id is None and classes is not None:
+            target_id = classes.star_member(call.caller_file, call.receiver)
         if target_id is not None:
             # The import resolves to a class -- look up the method on it -- or to a
             # module: a name it defines at top level, else one it imports (re-export).

@@ -180,6 +180,12 @@
   To keep values intact, `graph.db` now uses more space. In three local Mac builds per project, its size rose from
   6.36 to 10.91 MiB for HTTPX, 10.33 to 21.38 MiB for TanStack Query and 19.02 to 47.61 MiB for GitHub CLI.
 
+- **Calls through a star re-export are linked.** With `from ._client import *` in a package's `__init__.py`,
+  `import httpx; httpx.Client()` linked nothing, and neither did any call on that client, so `impact` and `tests-for`
+  named almost no test of such a package. The name is now followed to the module that defines it, through chains of star
+  imports, and `__all__` decides what a star import brings. What gains is code that uses such a package from outside, its
+  tests above all: in httpx 0.29.0 all but 19 of the 1,454 new pairs of caller and callee start in a test. A project
+  without such imports keeps the links it had. Existing graphs are rebuilt once.
 - **`tests-for --diff` leaves no changed symbol out, and lists the nearest tests first.** Of a diff with more than 60
   changed symbols it looked at the first 60 by file. And a test file named after any of them came before a test that calls
   the changed code directly.

@@ -8,9 +8,12 @@ answers to its path from the repository root and to every shorter suffix of it.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from pathlib import PurePosixPath
 from typing import TypedDict, cast
 
-from code_intel.models import Node
+from code_intel.constants import NodeKind
+from code_intel.models import Edge, Node
 
 PACKAGE_INITS = ("__init__.py", "__init__.pyi")
 
@@ -90,3 +93,59 @@ def _bound_by_import(module: str, names: list[list[str | None]]) -> dict[str, st
         return {str(names[0][1] or names[0][0]): module}
     root = module.split(".", 1)[0]  # `import a.b` binds `a`
     return {root: root} if root else {}
+
+
+def import_bindings(edge: Edge, files: dict[str, str]) -> list[tuple[str, str]]:
+    """The (local name, node id) pairs one IMPORTS edge binds in the importing file.
+
+    An alias wins (``import a.b as w``, ``from x import y as w``). ``from x import y`` binds ``y``, and a module import
+    binds module names (see ``_module_bindings``). ``from m import Y``, Y having no node, binds nothing: the edge only
+    points at m's File, and neither ``m`` (rich's ``repr(self)`` next to ``from .repr import Result`` is the builtin)
+    nor ``Y`` names that File.
+    """
+    if edge.metadata.get("name_without_node"):
+        return []
+    alias = edge.metadata.get("alias")
+    if alias:
+        return [(alias, edge.target_id)]
+    target_parts = edge.target_id.rsplit(":", 2)  # "{file_path}:{name}:{kind}"
+    if len(target_parts) < 3:
+        return []
+    if target_parts[2] != NodeKind.FILE:
+        return [(target_parts[1], edge.target_id)]
+    return _module_bindings(edge, target_parts[0], files)
+
+
+def _module_bindings(edge: Edge, module_file: str, files: dict[str, str]) -> list[tuple[str, str]]:
+    """The names an unaliased module import binds, with their nodes.
+
+    ``from pkg import mod`` binds ``mod``; ``import a`` binds ``a``. ``import a.b.c`` binds ``a`` as Python does, and
+    makes ``a.b`` and ``a.b.c`` what they name: the packages map to their ``__init__.py`` when that file is in the graph
+    (a namespace package has none, and nothing is guessed), and ``a.b.c`` to the module the statement resolved to.
+    """
+    if edge.metadata.get("import_style") != "import":  # ``from pkg import mod`` / ``from . import mod``
+        path = PurePosixPath(module_file)
+        return [((path.parent.name if path.stem == "__init__" else path.stem), edge.target_id)]
+    import_path = edge.metadata.get("import_path") or ""
+    if "." not in import_path:
+        return [(import_path, edge.target_id)] if import_path else []
+    names = import_path.split(".")
+    packages = _package_dirs(names, module_file)
+    if packages is None:
+        return []
+    bound = [(".".join(names[: k + 1]), files.get(str(d / "__init__.py"))) for k, d in enumerate(packages)]
+    return [(name, target) for name, target in bound if target] + [(import_path, edge.target_id)]
+
+
+def _package_dirs(names: Sequence[str], module_file: str) -> list[PurePosixPath] | None:
+    """The folders of the packages on the path of ``import a.b.c`` (``a``, ``a/b``), from the file that statement
+    resolved to.
+
+    None unless that file is module ``a.b.c`` itself (its path ends ``a/b/c.py`` or ``a/b/c/__init__.py``), so a
+    resolver fallback to some other file can never bind ``a`` to the wrong package.
+    """
+    path = PurePosixPath(module_file)
+    path = path.parent if path.stem == "__init__" else path.with_suffix("")
+    if path.parts[-len(names) :] != tuple(names):
+        return None
+    return [path.parents[len(names) - 2 - k] for k in range(len(names) - 1)]

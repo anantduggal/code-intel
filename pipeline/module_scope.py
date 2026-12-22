@@ -31,6 +31,11 @@ class ModuleScope:
     imports: dict[str, tuple[int, str, str]]  # local name -> (dots, module, name) of the module's own ``from`` import
     stars: tuple[tuple[int, str], ...]  # (dots, module) of each ``from module import *``
     dynamic: bool  # a module ``__getattr__`` or ``globals()``/``exec``: any name may be bound
+    listed: frozenset[str] | None = None  # the names in ``__all__``; None without one, or when it can't be read in full
+
+    def gives(self, name: str) -> bool:
+        """Whether ``from module import *`` takes *name*, if the module binds it."""
+        return name in self.listed if self.listed is not None else not name.startswith("_")
 
 
 _cache: dict[tuple[str, int, int], ModuleScope | None] = {}
@@ -68,7 +73,27 @@ def module_scope(tree: ast.Module) -> ModuleScope:
     while stack:
         stack.extend(reversed(found.add(stack.pop())))
     found.names.update(n for g in ast.walk(tree) if isinstance(g, ast.Global) for n in g.names)
-    return ModuleScope(frozenset(found.names - found.imports.keys()), found.imports, tuple(found.stars), _is_dynamic(tree))
+    names = frozenset(found.names - found.imports.keys())
+    return ModuleScope(names, found.imports, tuple(found.stars), _is_dynamic(tree), _listed(tree))
+
+
+def _listed(tree: ast.Module) -> frozenset[str] | None:
+    """The names ``__all__`` holds, when every statement that names it is a plain list or tuple of strings, set once
+    and added to with ``+=``."""
+    listed: set[str] = set()
+    uses = sum(isinstance(n, ast.Name) and n.id == "__all__" for n in ast.walk(tree))
+    for node in tree.body:
+        targets = (
+            node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, (ast.AugAssign, ast.AnnAssign)) else []
+        )
+        if not any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
+            continue
+        items = node.value.elts if isinstance(node.value, (ast.List, ast.Tuple)) else None
+        if items is None or not all(isinstance(i, ast.Constant) and isinstance(i.value, str) for i in items):
+            return None
+        listed.update(i.value for i in items)
+        uses -= 1
+    return frozenset(listed) if listed and not uses else None
 
 
 @dataclass
