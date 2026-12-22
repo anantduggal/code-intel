@@ -133,10 +133,16 @@ class Index:
         return int(r[0]) if r else 0
 
 
-def _ast_enclosing(path: str, lines: list[int]) -> dict[int, str]:
-    """Fresh innermost def per line, for a file edited since the graph was built."""
+def _ast_enclosing(root: str, rel: str, lines: list[int]) -> dict[int, str]:
+    """Fresh innermost def per line, for a file edited since the graph was built. None for one behind a symbolic link:
+    it may lead out of the repository, and this script cannot import what tells (pipeline.scan.leads_out)."""
     import ast
 
+    path = root
+    for part in rel.split("/"):
+        path = os.path.join(path, part)
+        if os.path.islink(path):
+            return {}
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             tree = ast.parse(fh.read())
@@ -214,7 +220,7 @@ def hit_lines(idx: Index, content: str, cwd: str) -> tuple[list[str], dict]:
             stats["stale_files"] += 1
             if ast_files < MAX_AST_FILES:
                 ast_files += 1
-                enc = _ast_enclosing(os.path.join(idx.root, rel), by_file[rel])
+                enc = _ast_enclosing(idx.root, rel, by_file[rel])
                 rows = [
                     f"  {ln}: in {enc[ln]} (file edited since the graph was built; callee not resolved)" for ln in by_file[rel] if ln in enc
                 ]

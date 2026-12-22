@@ -31,6 +31,7 @@ from typing import Any
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from search.text_repr import resolve_source_path
 
 MANIFEST_NAME = "docs.json"
 MANIFEST_VERSION = 1
@@ -266,9 +267,9 @@ class _Sources:
         self._doc: dict[str, str] = {}
 
     def _abs(self, rel: str) -> Path | None:
-        if rel.startswith(FRONTEND_MOUNT):
-            return self.frontend_root / rel.removeprefix(FRONTEND_MOUNT) if self.frontend_root else None
-        return self.repo_root / rel
+        if rel.startswith(FRONTEND_MOUNT) and self.frontend_root is None:
+            return None
+        return resolve_source_path(rel, {"": self.repo_root} | ({FRONTEND_MOUNT: self.frontend_root} if self.frontend_root else {}))
 
     def text(self, rel: str) -> str:
         path = self._abs(rel)

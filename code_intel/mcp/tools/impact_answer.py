@@ -19,6 +19,7 @@ from code_intel.mcp.formatting import qualified_name_of, stable_key
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, callees_by_depth
 from search.symbols import looks_like_test_path
+from search.text_repr import resolve_source_path
 
 #: Production symbols listed by default (all of them, up to ``_MAX_ALL``, with include=["all"]).
 _DEFAULT_SHOWN = 15
@@ -128,8 +129,7 @@ def _code_lines(roots: dict[str, Path], file_path: str, start_line: int | None, 
     if start_line is None or not roots:
         return []
     if file_path not in cache:
-        prefix = max((p for p in roots if file_path.startswith(p)), key=len, default=None)
-        path = roots[prefix] / file_path[len(prefix):] if prefix is not None else None
+        path = resolve_source_path(file_path, roots)
         try:
             cache[file_path] = path.read_text(errors="replace").splitlines() if path is not None else []
         except OSError:

@@ -29,7 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import metrics
-from run import TOP_K, code_commit, unmounted
+from run import TOP_K, code_commit, repo_pipeline, unmounted
 
 NAME = "code-intel-retrieval"
 #: The answer's length: the agents are asked for at most 10, and the scorer reads the first 10.
@@ -98,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     try:
+        repo_pipeline()
         import search.engine  # noqa: F401
     except ImportError:
         _reexec_under_test()

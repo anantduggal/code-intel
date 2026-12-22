@@ -19,6 +19,7 @@ from tree_sitter import Language, Parser
 from code_intel.db import KuzuAdapter
 from code_intel.intent.models import IntentRecord
 from code_intel.intent.store import IntentStore
+from pipeline.scan import read_file
 
 logger = logging.getLogger(__name__)
 
@@ -144,10 +145,8 @@ def _extract_file_comments(file_path: str, repo_path: Path) -> list[dict[str, An
     Returns:
         List of dicts with keys: text, start_line, end_line.
     """
-    full_path = repo_path / file_path
-    try:
-        source = full_path.read_bytes()
-    except (OSError, FileNotFoundError):
+    source = read_file(repo_path, file_path)
+    if source is None:
         return []
 
     parser = Parser(PY_LANGUAGE)

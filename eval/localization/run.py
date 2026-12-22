@@ -138,7 +138,7 @@ def checkout_and_build(
     return graph_dir(db), src
 
 
-def _repo_pipeline() -> None:
+def repo_pipeline() -> None:
     """Import the repo's ``pipeline`` package, which a graph.pickle's symbol table names (pipeline.symbol_table). Run as
     a script, this folder is first on sys.path and its pipeline.py (the A/B harness's retrieval agent) would stand for
     the package, so the package is imported with this folder off the path; once imported, it stays the one used."""
@@ -162,7 +162,6 @@ def index_from_graph(graphs: Path, sources: Path, work: Path, sha: str, rebuild:
     out = work / sha / "index"
     if rebuild or not (out / "symbols.json").exists():
         out.mkdir(parents=True, exist_ok=True)
-        _repo_pipeline()
         graph = load_graph(graphs / sha / "graph.pickle")
         write_search_indexes(graph, out, generate_text_representations(graph), source_roots={"": sources / sha})
     return out, sources / sha
@@ -341,6 +340,7 @@ def code_commit() -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
     """Score the set, print the summary (and the comparison with ``--baseline``), write ``--out``; exit status 0."""
+    repo_pipeline()  # first: ``search`` imports it, and so does a graph.pickle
     args = parse_args(argv)
     ids = set(args.ids.read_text().split()) if args.ids else None
     sets = parse_sets(args.sets)

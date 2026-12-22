@@ -1,4 +1,5 @@
-"""A symbolic link that leads out of the repository is not read: not by a build, not by a review of the working tree."""
+"""A symbolic link that leads out of the repository is not read: not by a build, not by a review of the working
+tree, not by an answer after either."""
 
 from __future__ import annotations
 
@@ -9,6 +10,7 @@ import unicodedata
 import pytest
 from click.testing import CliRunner
 
+from code_intel.advanced.resolve import NodeInfo
 from code_intel.cli import cli
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -268,3 +270,95 @@ def test_a_commit_side_is_read_as_before(linked):
     with SnapshotBuilder(linked.path) as builder:
         side: Snapshot = builder.at("HEAD")
         assert side.lines("ext_py/in.py")[0] == "def replaced_py(a):" and _outside(side.graph) == []
+
+
+@pytest.fixture
+def replaced(tmp_path) -> GitRepo:
+    """A repository whose files a link to another one replaced after the graph was built."""
+    other, repo = GitRepo(tmp_path / "other"), GitRepo(tmp_path / "repo")
+    code = '# {0} because of a limit\ndef find_{0}(tracer):\n    with tracer.start_as_current_span("{0}"):\n        return 1\n'
+    for r, word in ((other, "outside"), (repo, "within")):
+        r.write("app/a.py", code.format(word))
+        r.write("docs/notes.md", f"find_replaced_function is {word}.\n")
+        r.commit(f"{word} commit")
+    for name in ("app", "docs"):
+        shutil.rmtree(repo.path / name)
+        (repo.path / name).symlink_to(other.path / name)
+    repo.write("real/b.py", code.format("within"))
+    (repo.path / "near.py").symlink_to("real/b.py")
+    return repo
+
+
+def test_an_answer_reads_no_file_that_a_link_replaced_after_the_build(replaced):
+    from code_intel.advanced.spans import SpanIndex, _source_lines
+    from code_intel.advanced.tests_for import Source
+    from code_intel.intent.comment_extractor import _extract_file_comments
+    from code_intel.mcp.tools.impact_answer import _code_lines
+    from search.text_repr import resolve_source_path
+
+    roots = {"": replaced.path}
+    spans = SpanIndex(["app/a.py", "near.py"], roots)
+    spans.refresh()
+    assert "outside" not in repr(spans._state) and "within" in repr(spans._state)
+    for path, read in (("app/a.py", False), ("near.py", True)):
+        assert (resolve_source_path(path, roots) is not None) is read
+        assert bool(_source_lines({path}, roots)[path]) is read
+        assert bool(Source(roots).lines(path)) is read
+        assert bool(_code_lines(roots, path, 1, {})) is read
+        assert bool(_extract_file_comments(path, replaced.path)) is read
+
+
+def test_a_file_that_came_back_is_read_again(replaced):
+    """Its size and time are those of the file the link led to."""
+    from code_intel.advanced.spans import SpanIndex
+
+    spans = SpanIndex(["app/a.py"], {"": replaced.path})
+    spans.refresh()
+    (replaced.path / "app").unlink()
+    (replaced.path.parent / "other/app").rename(replaced.path / "app")
+    spans.refresh()
+    assert [s.file_path for s in spans.sites()] == ["app/a.py"]
+
+
+def test_a_folder_that_became_a_link_does_not_cost_a_git_call_per_file(replaced, monkeypatch):
+    from pipeline import scan
+
+    ran, real = [], scan.subprocess.run
+    monkeypatch.setattr(scan.subprocess, "run", lambda *a, **k: ran.append(a) or real(*a, **k))
+    assert not any(read_file(replaced.path, f"app/{n}.py") for n in range(20)) and len(ran) <= 1
+
+
+def test_a_docs_page_quotes_no_file_that_a_link_replaced(replaced):
+    from code_intel.synthesis.module_docs import _Sources
+
+    other = replaced.path.parent / "other"
+    (other / "app/a.py").write_text('"""Doc from outside."""\n')
+    (replaced.path / "real/b.py").write_text('"""Doc from within."""\n')
+    front = GitRepo(replaced.path.parent / "front")
+    (front.path / "a.py").symlink_to(other / "app/a.py")
+    sources = _Sources(replaced.path, front.path)
+    assert [sources.module_doc(p) for p in ("app/a.py", "near.py", "frontend/a.py")] == ["", "Doc from within.", ""]
+    assert [bool(sources.text(p)) for p in ("app/a.py", "near.py", "frontend/a.py")] == [False, True, False]
+
+
+def test_why_tells_nothing_of_another_repository(replaced):
+    from code_intel.advanced.why import _locate, _Repo, doc_mentions
+
+    def node(path, name):
+        return NodeInfo(id=f"{path}:{name}:Function", name=name, kind="Function", file_path=path, start_line=2, end_line=4, is_test=False)
+
+    assert _locate(node("app/a.py", "find_outside"), {"": replaced.path}, None) is None
+    replaced.write("README.md", "find_replaced_function is within.\n")
+    replaced.git("add", "README.md")
+    found = doc_mentions(_Repo(replaced.path), node("near.py", "find_replaced_function"))
+    assert [d.path for d in found] == ["README.md"]
+
+
+def test_a_search_of_a_folder_without_git_follows_no_link_out(tmp_path):
+    from code_intel.skills.source import source_files
+
+    (tmp_path / "folder").mkdir()
+    (tmp_path / "folder/a.py").write_text(INSIDE)
+    (tmp_path / "b.py").write_text(INSIDE)
+    (tmp_path / "folder/b.py").symlink_to(tmp_path / "b.py")
+    assert source_files(tmp_path / "folder") == ["a.py"]

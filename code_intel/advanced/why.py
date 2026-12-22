@@ -44,6 +44,8 @@ from code_intel.advanced.resolve import (
     resolution_note,
     resolve,
 )
+from pipeline.scan import leads_out
+from search.text_repr import resolve_source_path
 
 if TYPE_CHECKING:
     from code_intel.db import KuzuAdapter
@@ -554,6 +556,9 @@ def doc_mentions(repo: _Repo, node: NodeInfo, timeout: float = 5.0) -> list[DocM
             continue
         text = " ".join(parts[2].split())
         hits.append(DocMention(parts[0], int(parts[1]), text if len(text) <= 160 else text[:157] + "..."))
+    if not repo.at:  # git searches the work tree through a link to a folder
+        outside = set(leads_out(repo.cwd, {d.path for d in hits}))
+        hits = [d for d in hits if d.path not in outside]
 
     def rank(d: DocMention) -> tuple[int, str, int]:
         low = d.path.lower()
@@ -576,9 +581,7 @@ def doc_mentions(repo: _Repo, node: NodeInfo, timeout: float = 5.0) -> list[DocM
 
 def _locate(node: NodeInfo, roots: dict[str, Path], git_dir: Path | None) -> tuple[Path, str, Path | None] | None:
     """(cwd for git, path inside the repository, file on disk) for the node's file."""
-    from code_intel.advanced.spans import _disk_path
-
-    disk = _disk_path(node.file_path, roots) if roots else None
+    disk = resolve_source_path(node.file_path, roots)
     if git_dir is not None:
         root = roots.get("", Path("."))
         return root, node.file_path, disk

@@ -46,6 +46,7 @@ from code_intel.advanced.resolve import (
 )
 from code_intel.advanced.trace import EdgeInfo
 from code_intel.db import KuzuAdapter
+from search.text_repr import resolve_source_path
 
 #: Reads a repository file's text by its graph path (None, or "", when it is absent).
 ReadText = Callable[[str], "str | None"]
@@ -232,13 +233,11 @@ class Source:
                 return self.read_text(path)
             except OSError:
                 return None
-        for prefix in sorted(self.roots, key=len, reverse=True):
-            if path.startswith(prefix):
-                try:
-                    return (self.roots[prefix] / path[len(prefix) :]).read_text(errors="replace")
-                except OSError:
-                    return None
-        return None
+        disk = resolve_source_path(path, self.roots)
+        try:
+            return disk.read_text(errors="replace") if disk else None
+        except OSError:
+            return None
 
     def lines(self, path: str) -> list[str]:
         """The file's lines ([] when there is no text for it), read once and kept."""

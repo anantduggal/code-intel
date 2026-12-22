@@ -7,6 +7,7 @@ from pathlib import Path
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
+from pipeline.scan import leads_out
 
 logger = logging.getLogger(__name__)
 
@@ -259,10 +260,12 @@ _HEADER_NEIGHBOURS = 3
 
 
 def resolve_source_path(file_path: str, source_roots: dict[str, Path]) -> Path | None:
-    """Map a graph ``file_path`` to a file on disk using the longest matching prefix in ``source_roots``."""
+    """Map a graph ``file_path`` to a file on disk using the longest matching prefix in ``source_roots``; None for one
+    that a link, made after the graph was built, takes out of its repository."""
     for prefix in sorted(source_roots, key=len, reverse=True):
         if file_path.startswith(prefix):
-            return source_roots[prefix] / file_path[len(prefix) :]
+            root, rel = source_roots[prefix], file_path[len(prefix) :]
+            return None if leads_out(root, [rel]) else root / rel
     return None
 
 

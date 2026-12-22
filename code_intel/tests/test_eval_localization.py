@@ -186,6 +186,15 @@ def test_gold_from_a_patch_takes_existing_innermost_definitions():
     assert gold.files == ["pkg/m.py"]
 
 
+def test_the_harness_script_runs_the_code_it_stands_in(tmp_path):
+    """Its own name, pipeline.py, must not stand for the package that ``search`` imports: it would then take
+    code-intel for missing and answer with the install on PATH (here: none)."""
+    env = {"PATH": str(tmp_path), "PYTHONPATH": str(_EVAL_DIR.parents[1])}
+    cmd = [sys.executable, str(_EVAL_DIR / "pipeline.py"), "--help"]
+    proc = subprocess.run(cmd, env=env, cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
 def test_run_as_a_script_loads_a_prebuilt_graph_whose_pickle_names_the_repos_pipeline_package(tmp_path):
     """Run as a script, the harness's folder is first on sys.path, and its pipeline.py must not stand for the repo's
     ``pipeline`` package: a graph.pickle from ``code-intel build`` holds a SymbolTable (pipeline.symbol_table)."""

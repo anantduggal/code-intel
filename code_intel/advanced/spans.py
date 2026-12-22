@@ -35,6 +35,7 @@ from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
 from code_intel.advanced.resolve import NodeInfo, node_infos
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import stable_key
+from search.text_repr import resolve_source_path
 
 _STR = r"""(?P<prefix>[fFrRuUbB]{0,2})(?P<q>"|'|`)(?P<name>(?:\\.|(?!(?P=q)).){1,200}?)(?P=q)"""
 #: (label, regex, file extensions or None, substrings one of which the file must contain for the regex to run).
@@ -222,7 +223,11 @@ class SpanIndex:
                 old = self._state.get(gp)
                 if old is not None and old[:2] == key:
                     continue
-                sites = extract_spans(_read_text(disk), gp) if st.st_size <= _MAX_FILE_BYTES else []
+                inside = resolve_source_path(gp, self.roots)
+                if inside is None:  # not kept: the file itself can come back with the size and time of the link's target
+                    self._state.pop(gp, None)
+                    continue
+                sites = extract_spans(_read_text(inside), gp) if st.st_size <= _MAX_FILE_BYTES else []
                 self._state[gp] = (*key, sites)
                 read += 1
         return read
@@ -419,17 +424,13 @@ def _add_matches(
 
 def _source_lines(file_paths: set[str], roots: dict[str, Path]) -> dict[str, list[str]]:
     """Each file's lines as they are on disk now ([] for a file that can't be read)."""
-    texts: dict[str, list[str]] = {}
-    for file_path in file_paths:
-        disk = _disk_path(file_path, roots)
-        texts[file_path] = _read_text(disk).splitlines() if disk else []
-    return texts
+    return {file_path: _read_text(resolve_source_path(file_path, roots)).splitlines() for file_path in file_paths}
 
 
-def _read_text(disk: Path) -> str:
+def _read_text(disk: Path | None) -> str:
     """A source file's text ("" if it can't be read); undecodable bytes are replaced."""
     try:
-        return disk.read_text(encoding="utf-8", errors="replace")
+        return disk.read_text(encoding="utf-8", errors="replace") if disk else ""
     except OSError:
         return ""
 

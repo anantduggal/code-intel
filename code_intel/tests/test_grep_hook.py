@@ -163,6 +163,24 @@ def test_hook_never_uses_the_graph_for_an_edited_file(tmp_path):
     assert "ParamType.fail" not in text
 
 
+@pytest.mark.parametrize("target", ["../moved.py", "../other/pkg/types.py", "beside/pkg/types.py"])
+@pytest.mark.parametrize("folder", [True, False])
+def test_hook_names_nothing_of_an_edited_file_behind_a_link(tmp_path, target, folder):
+    """The graph can cover several repositories in one folder: a link to the one beside (beside/) leads out too."""
+    repo, db = _repo(tmp_path)
+    idx = Path(build_index(db, repo)["index"])
+    there = repo / target
+    there.parent.mkdir(parents=True, exist_ok=True)
+    there.write_text("import os\n\n" + TYPES)
+    (repo / "pkg" / "types.py").unlink()
+    if folder and there.name == "types.py":
+        (repo / "pkg").rmdir()
+        (repo / "pkg").symlink_to(there.parent)
+    else:
+        (repo / "pkg" / "types.py").symlink_to(there)
+    assert "in Choice.convert" not in _hook(repo, idx, "pkg/types.py:9:        self.fail('bad')\n", pattern="self")
+
+
 def test_hook_is_silent_when_it_has_nothing_to_say_or_fails(tmp_path):
     repo, db = _repo(tmp_path)
     idx = Path(build_index(db, repo)["index"])

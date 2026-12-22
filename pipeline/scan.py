@@ -157,6 +157,7 @@ def _is_under(path: str, folder: str) -> bool:
     return False
 
 
+@lru_cache(maxsize=128)  # an answer asks file by file
 def _top(root: str) -> str:
     """The repository's own root: *root* may be a folder of it, which may link to the folders beside it."""
     try:

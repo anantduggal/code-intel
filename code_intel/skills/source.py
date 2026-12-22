@@ -128,7 +128,8 @@ def _walk(root: Path) -> list[str]:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in _WALK_SKIP and not d.startswith(_OWN_STATE))
         out.extend(os.path.relpath(os.path.join(dirpath, f), root).replace(os.sep, "/") for f in sorted(filenames))
-    return out
+    outside = set(leads_out(root, out))
+    return [f for f in out if f not in outside]
 
 
 def _read_text(path: Path) -> str | None:
