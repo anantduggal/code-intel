@@ -363,3 +363,35 @@ def test_code_that_builds_an_object_is_a_direct_caller_of_a_changed_constructor(
     assert _changed(report) == {"Cart.__init__:Method": "modified"}
     assert {"build", "build_basket"} <= {r["name"] for r in report["outside_callers"]}
     assert "show" not in {r["name"] for r in report["outside_callers"]}
+
+
+PARAMS = """class Param:
+    def text(self):
+        return ""
+
+
+class Named(Param):
+    pass
+
+
+class Option(Named):
+    def text(self):
+        return "option"
+
+
+def show(params: list[Param]):
+    for p in params:
+        p.text()
+"""
+
+
+def test_a_call_to_a_base_method_is_a_likely_direct_caller_of_a_changed_override(tmp_path):
+    report = _report(tmp_path, {"app.py": PARAMS}, {"app.py": PARAMS.replace('"option"', '"an option"')})
+    assert [c["name"] for c in report["changed"]] == ["text"]
+    assert [(r["name"], r["depth"], r["via"], r["tier"]) for r in report["outside_callers"]] == [("show", 1, "OVERRIDE", "likely_affected")]
+
+
+def test_a_call_to_a_base_constructor_does_not_reach_a_subclass_constructor(tmp_path):
+    base = PARAMS.replace("def text(self):", "def __init__(self):").replace("return", "self.x =").replace("p.text()", "Param()")
+    report = _report(tmp_path, {"app.py": base}, {"app.py": base.replace('"option"', '"an option"')})
+    assert "show" not in [r["name"] for r in report["outside_callers"]]

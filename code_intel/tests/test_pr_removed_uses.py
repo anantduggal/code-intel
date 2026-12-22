@@ -322,3 +322,11 @@ def test_a_removed_typescript_function_is_named_where_it_is_still_used(tmp_path)
     (gone,) = touched_symbols(root, diff).removed
     uses = removed_uses(NoGraph(), root, diff, [gone])[gone.id]
     assert [(u.path, u.line, u.verdict) for u in uses] == [("src/b.ts", 1, Verdict.BROKEN), ("src/b.ts", 3, Verdict.BROKEN)]
+
+
+def test_a_use_of_a_removed_name_is_direct_whatever_surer_path_also_reaches_it(tmp_path):
+    bill = "from lib.core import keep\n\n\ndef mid(x):\n    return keep(x)\n\n\ndef bill(rule):\n    return rule.apply_rule(mid(1))\n"
+    report = _impact(tmp_path, {"app/bill.py": bill}, {"lib/core.py": GONE.replace("return x", "return x + 1", 1)})
+    (row,) = (r for r in report["outside_callers"] if r["name"] == "bill")
+    assert (row["depth"], row["via"], row["confidence"]) == (1, "REMOVED", 1.0)
+    assert set(row["reaches"]) == {"apply_rule", "keep"}
