@@ -17,16 +17,17 @@ import bisect
 import functools
 import logging
 import re
-from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeVar
 
 import tree_sitter_python
 from tree_sitter import Language, Parser
 
 from code_intel.constants import BUILTIN_BLOCKLIST, PYTHON_EXTENSIONS, EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.class_scope import class_in_scope, names_in_full
 from pipeline.parse_cache import cached_parse
@@ -34,9 +35,14 @@ from pipeline.py_declared_types import call_hint as _declared_call_hint
 from pipeline.py_declared_types import holds_class as _is_type_of
 from pipeline.py_declared_types import module_type_aliases
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
+from pipeline.py_imports import ImportChoice
 from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+_Kept = tuple[list[Any], bool, frozenset[str]]  # what an answer may be, whether that is unsure, the files read
+_Slot = tuple[str, int]  # the place of a base in the list of a class
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
 
@@ -128,17 +134,24 @@ def trace_calls(
             if call.as_read and call.call_name not in properties:
                 continue  # no property has that name: nothing a read of it could run
             counted = read_stats if call.as_read else value_stats if call.as_value else stats
-            edge = _resolve_call(
-                call, same_file_index, import_name_index, class_method_index,
-                name_to_nodes, graph, counted, module_import_names, classes,
-            )
-            if edge is None and _is_open_self_call(call):
+
+            once = iter((counted,))  # a call counts once, however often it is worked out
+
+            def link(call: RawCall = call, once: Iterator[_ResolutionStats] = once) -> Edge | None:
+                edge = _resolve_call(
+                    call, same_file_index, import_name_index, class_method_index,
+                    name_to_nodes, graph, next(once, _ResolutionStats()), module_import_names, classes,
+                )
+                if edge is not None and (call.as_value or call.as_read):
+                    return _as_reference(edge, graph, read_only=call.as_read, on_class=_on_class_object(call, classes))
+                return edge
+
+            links = _links(*classes.ways.answers(link))
+            for edge in links:
+                graph.add_edge(edge)
+            if not links and _is_open_self_call(call):
                 made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
                 made.append([call.call_name, call.call_line, call.arg_count])
-            if edge is not None and (call.as_value or call.as_read):
-                edge = _as_reference(edge, graph, read_only=call.as_read, on_class=_on_class_object(call, classes))
-            if edge is not None:
-                graph.add_edge(edge)
         # Even a file that lost its last call must forget its old dependencies.
         graph.set_type_sources(path, reads)
         if open_calls:
@@ -171,6 +184,7 @@ def trace_calls(
     return graph
 
 
+MAY_RUN = 0.6  # the confidence of a link that only may be what runs: an override, one of several imports
 _DISPATCH_TIER = "override_dispatch"
 _INIT_TIER = "constructor_init"
 _FUZZY_TIER = "global_fuzzy"
@@ -251,10 +265,14 @@ def _add_constructor_inits(graph: KnowledgeGraph, classes: _ClassResolver) -> in
                           if e.target_id.endswith(f":{NodeKind.CLASS}")})
     added = 0
     for class_id in constructed:
-        init = classes.lookup(class_id, "__init__")
-        if init is not None:
-            graph.add_edge(Edge(source_id=class_id, target_id=init, type=EdgeType.CALLS,
-                                metadata={"resolution_tier": _INIT_TIER, "call_type": "constructor"}))
+        def link(class_id: str = class_id) -> Edge | None:
+            init = classes.lookup(class_id, "__init__")
+            return None if init is None else Edge(
+                source_id=class_id, target_id=init, type=EdgeType.CALLS,
+                metadata={"resolution_tier": _INIT_TIER, "call_type": "constructor"})
+
+        for edge in _links(*classes.ways.answers(link)):
+            graph.add_edge(edge)
             added += 1
     return added
 
@@ -281,7 +299,7 @@ def _add_override_dispatch(
     for node in graph.iter_nodes():
         if node.kind == NodeKind.CLASS:
             held.update(a for a, hint in ((node.metadata or {}).get("attr_types") or {}).items() if _holds_class(hint))
-            for base in classes._bases(node.id):
+            for base in classes.possible_bases(node.id):
                 children.setdefault(base, set()).add(node.id)
     descendants: dict[str, list[str]] = {}
 
@@ -316,7 +334,7 @@ def _add_override_dispatch(
             extra = {k: v for k, v in meta.items() if k != "dispatch_from"}
             extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=edge.target_id)
             added.append(Edge(source_id=edge.source_id, target_id=override, type=EdgeType.CALLS,
-                              confidence=0.6, metadata=extra))
+                              confidence=MAY_RUN, metadata=extra))
     for file_node in graph.iter_nodes():
         open_calls = (file_node.metadata or {}).get(_OPEN_SELF_CALLS, ())
         for caller, owner, name, line, args in ((*who, *call) for *who, made in open_calls for call in made):
@@ -324,7 +342,7 @@ def _add_override_dispatch(
                 if (caller, target, line) in seen_edges:
                     continue
                 seen_edges.add((caller, target, line))
-                added.append(Edge(source_id=caller, target_id=target, type=EdgeType.CALLS, confidence=0.6, metadata={
+                added.append(Edge(source_id=caller, target_id=target, type=EdgeType.CALLS, confidence=MAY_RUN, metadata={
                     "call_line": line, "resolution_tier": _DISPATCH_TIER, "call_type": "self_method", "arg_count": args,
                     "is_method": True, "source_line": line}))
     for edge in added:
@@ -371,11 +389,106 @@ class _ResolutionStats:
 # ---------------------------------------------------------------------------
 
 
+class _Ways:
+    """Works out everything an answer may be when it depends on names with several choices, by running the work again for
+    each option of each question it asks on its way. A sub-answer that is kept (``_ClassResolver._memo``) is worked out on
+    its own and then is one question, whose options are its different values: so work grows with the number of values, not
+    with the combinations of choices behind them. Some values may belong to choices that never meet."""
+
+    def __init__(self) -> None:
+        self.unsure = False  # whether the run in progress met a name with several choices
+        self._path: list[int] = []  # the option taken at each question of this run
+        self._sizes: list[int] = []
+        self._names: dict[tuple[str, str], int] = {}  # a name keeps its choice for a whole run
+        self._running = False
+
+    def answers(self, work: Callable[[], _T]) -> tuple[list[_T], bool]:
+        """The different values of ``work()``, and whether a name with several choices had a part in them."""
+        outer = self.unsure, self._path, self._sizes, self._names, self._running
+        found: list[_T] = []
+        unsure, path = False, []
+        try:
+            while True:
+                self.unsure, self._path, self._sizes, self._names, self._running = False, path, [], {}, True
+                value = work()
+                if value not in found:
+                    found.append(value)
+                unsure = unsure or self.unsure
+                while path and path[-1] == self._sizes[len(path) - 1] - 1:
+                    path.pop()
+                if not path:
+                    return found, unsure
+                path[-1] += 1
+        finally:
+            self.unsure, self._path, self._sizes, self._names, self._running = outer
+
+    def take(self, options: Sequence[_T], unsure: bool) -> _T:
+        """One of the options, in the end each of them; the first outside ``answers``."""
+        self.unsure = self.unsure or unsure
+        if len(options) == 1 or not self._running:
+            return options[0]
+        at = len(self._sizes)
+        self._sizes.append(len(options))
+        if at == len(self._path):
+            self._path.append(0)
+        return options[self._path[at]]
+
+    def choice(self, key: tuple[str, str], options: Sequence[ImportChoice]) -> ImportChoice:
+        """The choice for a name, the same one all through a run."""
+        if key not in self._names:
+            self._names[key] = self.take(range(len(options)), unsure=True)
+        self.unsure = True
+        return options[self._names[key]]
+
+
+class _Imports(Mapping[tuple[str, str], str]):
+    """(file, local name) -> the node its import binds it to; for a name that may be several, one of them (``_Ways``)."""
+
+    def __init__(self, bound: Mapping[tuple[str, str], str], several: Mapping[tuple[str, str], list[ImportChoice]], ways: _Ways) -> None:
+        self._bound = bound
+        self._several = several
+        self._ways = ways
+
+    def choice(self, key: tuple[str, str]) -> ImportChoice | None:
+        """What a name bound by several imports is, else None."""
+        found = self._several.get(key)
+        return self._ways.choice(key, found) if found is not None else None
+
+    def get(self, key: tuple[str, str], default: Any = None) -> Any:
+        choice = self.choice(key)
+        target = self._bound.get(key) if choice is None else choice["target"]
+        return default if target is None else target
+
+    def __getitem__(self, key: tuple[str, str]) -> str:
+        target = self.get(key)
+        if target is None:
+            raise KeyError(key)
+        return target
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, tuple) and self.get(key) is not None
+
+    def __iter__(self) -> Iterator[tuple[str, str]]:
+        return iter(self._bound)
+
+    def __len__(self) -> int:
+        return len(self._bound)
+
+
+def _links(answers: Sequence[Edge | None], unsure: bool) -> list[Edge]:
+    """The links a call's answers make (``_Ways.answers``): the one there is, or each as a link that only may be."""
+    found: dict[str, Edge] = {}
+    for edge in answers:
+        if edge is not None and (edge.target_id not in found or outranks(edge, found[edge.target_id])):
+            found[edge.target_id] = edge
+    return [replace(edge, confidence=min(edge.confidence, MAY_RUN)) if unsure else edge for edge in found.values()]
+
+
 def class_resolver(graph: KnowledgeGraph, repo_path: Path | None) -> _ClassResolver:
     """The class resolver over ``graph``'s indexes, as call tracing builds it: heritage and type analysis name base
     classes and annotations with it too (pipeline.type_names), so all three resolve a name alike."""
-    same_file_index = _build_same_file_index(graph)
-    return _ClassResolver(graph, _build_import_name_index(graph), same_file_index, _build_class_method_index(graph), repo_path)
+    return _ClassResolver(
+        graph, _build_import_name_index(graph), _build_same_file_index(graph), _build_class_method_index(graph), repo_path)
 
 
 def _build_same_file_index(
@@ -431,12 +544,12 @@ def _build_import_name_index(
     for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
         # source_id format: "{file_path}:{filename}:File"
         source_parts = edge.source_id.rsplit(":", 2)
-        for local_name, target in _import_bindings(edge, files) if len(source_parts) == 3 else ():
+        for local_name, target in import_bindings(edge, files) if len(source_parts) == 3 else ():
             key = (source_parts[0], local_name)
             if edge.metadata.get("deferred"):
                 prev = deferred.get(key, target)
                 deferred[key] = target if prev == target else None
-            else:  # the later statement binds the name (``try: import a as x`` / ``except ImportError: import b as x``)
+            else:  # the later statement binds the name; between branches none is picked (see _Ways)
                 at = (_import_line(lines, key, edge), target)
                 if at >= bound_at.get(key, at):
                     index[key], bound_at[key] = target, at
@@ -454,7 +567,7 @@ def _import_line(lines: dict[tuple[str, int, str, str], int], key: tuple[str, st
     return lines.get((path, dots, edge.metadata.get("import_path") or "", name), lines.get((path, dots, "", name), 0))
 
 
-def _import_bindings(edge: Edge, files: dict[str, str]) -> list[tuple[str, str]]:
+def import_bindings(edge: Edge, files: dict[str, str]) -> list[tuple[str, str]]:
     """The (local name, node id) pairs one IMPORTS edge binds in the importing file.
 
     An alias wins (``import a.b as w``, ``from x import y as w``). ``from x import y`` binds ``y``, and a module import
@@ -697,15 +810,27 @@ def _depth(node: Any) -> int:
     return depth
 
 
-def _merged(cid: str, bases: list[str], orders: list[list[str]]) -> list[str]:
-    """The search order of a class from those of its ``bases``."""
+def _merged(cid: _T, bases: list[_T], orders: list[list[_T]]) -> tuple[list[_T], bool]:
+    """The search order of a class from those of its ``bases``: next comes the first class at the front of a list that no
+    list has further back; and whether each had one further back at some point, so that Python would reject the bases."""
     if len(bases) == 1:
-        return [cid, *(c for c in orders[0] or bases if c != cid)]
-    waiting, out = [*orders, bases], [cid]
-    while waiting := [left for w in waiting if (left := [c for c in w if c not in out])]:
-        free = (w[0] for w in waiting if not any(w[0] in other[1:] for other in waiting))
-        out.append(next(free, waiting[0][0]))
-    return out
+        return [cid, *(c for c in orders[0] or bases if c != cid)], False
+    waiting = [iter(order) for order in (*orders, bases)]
+    fronts = [next(order, None) for order in waiting]
+    behind = Counter(c for order in (*orders, bases) for c in order[1:])
+    out, rejected = {cid: None}, False
+    while True:
+        for at, front in enumerate(fronts):
+            while front is not None and front in out:
+                front = fronts[at] = next(waiting[at], None)
+                if front is not None:
+                    behind[front] -= 1
+        left = [front for front in fronts if front is not None]
+        if not left:
+            return list(out), rejected
+        free = next((front for front in left if not behind[front]), None)
+        rejected = rejected or free is None
+        out[left[0] if free is None else free] = None
 
 
 def _names(node: Any, name: str) -> bool:
@@ -2014,30 +2139,34 @@ class _ClassResolver:
     def __init__(
         self,
         graph: KnowledgeGraph,
-        import_name_index: dict[tuple[str, str], str],
+        import_name_index: Mapping[tuple[str, str], str],
         same_file_index: dict[tuple[str, str], str],
         class_method_index: dict[tuple[str, str], str],
         repo_path: Path | None = None,
     ) -> None:
         self.graph = graph
-        self.imports = import_name_index
+        self.ways = _Ways()
+        self.imports = _Imports(import_name_index, {
+            (n.file_path, name): found for n in graph.iter_nodes() if n.kind == NodeKind.FILE
+            for name, found in ((n.metadata or {}).get("import_choices") or {}).items()}, self.ways)
         self.same_file = same_file_index
         self.methods = class_method_index
         self.repo_path = repo_path  # module type aliases are read from source: None, none are expanded
         # The type sources of the file whose call is being resolved (trace_calls sets it): every file whose
         # declarations the resolution reads, so an incremental build re-traces the caller when one changes.
         self.reads: set[str] | None = None
-        # Each answer is cached with the files read to work it out (see _memo).
-        self._method_cache: dict[tuple[str, str], tuple[str | None, frozenset[str]]] = {}
+        # Each answer is cached as all it may be, with the files read to work it out (see _memo).
+        self._method_cache: dict[tuple[str, str], _Kept] = {}
         self._bound_cache: dict[str, tuple[frozenset[str], list[Any]]] = {}
-        self._attr_cache: dict[tuple[str, str], tuple[str | None, frozenset[str]]] = {}
+        self._attr_cache: dict[tuple[str, str], _Kept] = {}
         self._attr_nesting = 0  # attr_type calls in progress (see _ATTR_NESTING)
-        self._bases_cache: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {}
-        self._type_cache: dict[tuple[str, str], tuple[frozenset[str], frozenset[str]]] = {}
+        self._bases_cache: dict[str, _Kept] = {}
+        self._order_cache: dict[str, _Kept] = {}
+        self._type_cache: dict[tuple[str, str], _Kept] = {}
         self._alias_cache: dict[str, dict[str, str]] = {}
         self._hints_cache: dict[str, dict[str, tuple[str, str]]] = {}
         self._defs_cache: dict[str, dict[int, Any]] = {}
-        self._returned_cache: dict[tuple[str, str | None], tuple[str | None, frozenset[str]]] = {}
+        self._returned_cache: dict[tuple[str, str | None], _Kept] = {}
         self._imports_by_file: dict[str, list[Edge]] | None = None
         self._import_names: dict[str, frozenset[str]] = {}
         self._return_types: dict[str, str | None] = {}
@@ -2047,29 +2176,31 @@ class _ClassResolver:
         if self.reads is not None:
             self.reads.add(path)
 
-    def _memo(
-        self,
-        cache: dict[Any, tuple[Any, frozenset[str]]],
-        key: Any,
-        pending: Any,
-        work: Callable[..., Any],
-        *args: Any,
-    ) -> Any:
-        """``work(*args)``, worked out once per ``key``. The files it read are kept with the answer and noted again on
-        every use, so each caller records them although the answer comes from the cache. ``pending`` answers a
-        cycle back to ``key`` while it is worked out."""
+    def _memo(self, cache: dict[Any, _Kept], key: Any, pending: Any, work: Callable[..., Any], *args: Any) -> Any:
+        """``work(*args)``, worked out once per ``key``: all it may be, of which this run takes one (``_Ways``). The files it
+        read are kept with the answer and noted again on every use, so each caller records them although the answer comes
+        from the cache. ``pending`` answers a cycle back to ``key`` while it is worked out."""
         hit = cache.get(key)
         if hit is None:
-            cache[key] = (pending, frozenset())
+            cache[key] = ([pending], False, frozenset())
             outer, self.reads = self.reads, set()
             try:
-                value = work(*args)
+                found, unsure = self.ways.answers(lambda: work(*args))
             finally:
                 read, self.reads = self.reads, outer
-            hit = cache[key] = (value, frozenset(read))
+            hit = cache[key] = (found, unsure, frozenset(read))
         if self.reads is not None:
-            self.reads |= hit[1]
-        return hit[0]
+            self.reads |= hit[2]
+        return self.ways.take(hit[0], hit[1])
+
+    def _the_one(self, parts: Iterable[Callable[[], str | None]]) -> str | None:
+        """The one class that all ``parts`` give, else None. When a name with several choices has a part in it, each class
+        that one of them may give is possible."""
+        found = [self.ways.answers(part) for part in parts]
+        given = list(dict.fromkeys(value for values, _ in found for value in values))
+        if any(unsure for _, unsure in found):
+            return self.ways.take([*filter(None, given), None], unsure=True)
+        return given[0] if len(given) == 1 else None
 
     def class_ref(self, ann: str, file_path: str) -> str | None:
         """The one project class type text ``ann`` names in ``file_path``'s scope: a class, or a union's only
@@ -2089,7 +2220,11 @@ class _ClassResolver:
         if depth > 4:
             return frozenset()
         if len(members) != 1:
-            return frozenset(c for m in members for c in self._type_classes(m, file_path, depth + 1))
+            found = [self.ways.answers(lambda m=m: self._type_classes(m, file_path, depth + 1)) for m in members]
+            classes = dict.fromkeys(c for values, _ in found for value in values for c in sorted(value))
+            if any(unsure for _, unsure in found):  # any of them may be the only one
+                return self.ways.take([*(frozenset({c}) for c in classes), frozenset()], unsure=True)
+            return frozenset(classes)
         cls = self._named_class(members[0], file_path)
         if cls is not None:
             return frozenset({cls})
@@ -2173,7 +2308,10 @@ class _ClassResolver:
         """(module file, name there) of ``from m import x`` binding ``name`` in ``file_path``, else None."""
         node = self.graph.get_node(f"{file_path}:{PurePosixPath(file_path).name}:File")
         imports = ((node.metadata or {}).get("py_imports") if node is not None else None) or ()
+        chosen = self.imports.choice((file_path, name))
         for imp, original in ((imp, _imported_name(imp, name)) for imp in imports):
+            if chosen is not None and chosen["module"] != "." * (imp.get("dot_count") or 0) + (imp.get("module_path") or ""):
+                continue
             module = self._import_target(file_path, imp.get("module_path")) if original is not None else None
             if module is not None and original is not None:
                 return module, original
@@ -2279,8 +2417,8 @@ class _ClassResolver:
         scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> str | None:
         """Several hints (``x = A() if c else b``): their class when they all name the same one."""
-        found = {self.from_hint(_unpack(x), file_path, ctx_class, scope, depth + 1) for x in hint[1].split(_SEP)}
-        return found.pop() if len(found) == 1 else None
+        return self._the_one(
+            lambda x=x: self.from_hint(_unpack(x), file_path, ctx_class, scope, depth + 1) for x in hint[1].split(_SEP))
 
     def _applied_rule(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
@@ -2300,8 +2438,8 @@ class _ClassResolver:
         """``for x in it``: the class of an element of ``it``'s declared type, through ``_element_text``; for a union,
         the one class every member's elements have (``Union[list[Text], Lines]`` with ``Lines`` iterating ``Text``)."""
         ann, where = self._declared_text(_unpack(hint[1]), file_path, ctx_class, scope, depth)
-        found = {self._text_class(*self._element_text(m, where)) for m in _union_members(ann)} if ann else {None}
-        return found.pop() if len(found) == 1 else None
+        members = _union_members(ann) if ann else ()
+        return self._the_one(lambda m=m: self._text_class(*self._element_text(m, where)) for m in members)
 
     def _element_text(self, ann: str, file_path: str) -> tuple[str | None, str]:
         """The type text of an element of one (non-union) type, and its file: T of ``list[T]`` / ``Iterator[T]`` /
@@ -2343,10 +2481,16 @@ class _ClassResolver:
         """``not_instance`` ``C1,C2|<receiver>``: the one class the receiver may be that is none of the Ci (nor a
         subclass of one): of its declared type's classes (``type_classes``), else of the class its hint names."""
         excluded, packed = hint[1].split("|", 1)
-        gone = [c for c in (self.class_ref(x, file_path) for x in excluded.split(",")) if c is not None]
-        left = {c for c in self._hint_classes(_unpack(packed), file_path, ctx_class, scope, depth)
-                if not any(self._is_subclass(c, g) for g in gone)}
-        return left.pop() if len(left) == 1 else None
+        named = [self.ways.answers(lambda x=x: self.class_ref(x, file_path)) for x in excluded.split(",")]
+        gone = [values[0] for values, unsure in named if not unsure and values[0] is not None]
+        left, unsure = [], any(unsure for _, unsure in named)
+        for cls in sorted(self._hint_classes(_unpack(packed), file_path, ctx_class, scope, depth)):
+            excludes, doubt = self.ways.answers(lambda cls=cls: any(self._is_subclass(cls, g) for g in gone))
+            unsure = unsure or doubt
+            left += [cls] if False in excludes else []
+        if unsure:
+            return self.ways.take([*left, None], unsure=True)
+        return left[0] if len(left) == 1 else None
 
     def _hint_classes(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
@@ -2359,13 +2503,8 @@ class _ClassResolver:
         return declared or (frozenset({found}) if found is not None else frozenset())
 
     def _is_subclass(self, class_id: str, base_id: str) -> bool:
-        order, i = [class_id], 0
-        while i < len(order) and i < 32:
-            if order[i] == base_id:
-                return True
-            order.extend(b for b in self._bases(order[i]) if b not in order)
-            i += 1
-        return False
+        order, _ = self._search_order(class_id)
+        return base_id in self._certain_bases(class_id) or self.ways.take([True, False] if base_id in order else [False], unsure=base_id in order)
 
     def _chain_class(
         self, how: str, text: str, file_path: str, ctx_class: str | None,
@@ -2590,8 +2729,8 @@ class _ClassResolver:
             return None
         scope = _collect_receiver_hints(func, outer=self._module_hints(fn.file_path), scope=(self.graph, fn))
         hints = [_returned_hint(value, scope) for value in values]
-        found = {self.from_hint(h, fn.file_path, ctx_class=owner, scope=scope, depth=1) if h else None for h in hints}
-        return found.pop() if len(found) == 1 else None
+        return self._the_one(
+            lambda h=h: self.from_hint(h, fn.file_path, ctx_class=owner, scope=scope, depth=1) if h else None for h in hints)
 
     def _defs(self, file_path: str) -> dict[int, Any]:
         """``file_path``'s ``def`` and ``class`` statements by line, read from the module itself (the build's view)."""
@@ -2607,21 +2746,101 @@ class _ClassResolver:
             self._defs_cache[file_path] = found
         return self._defs_cache[file_path]
 
-    def _bases(self, class_id: str) -> tuple[str, ...]:
-        """The project classes ``class_id`` declares as bases, in order."""
+    def _bases(self, class_id: str) -> tuple[tuple[tuple[str | None, ...], bool], ...]:
+        """For each base ``class_id`` declares, in order: the project classes it may be, None for one outside, and whether
+        that is unsure."""
         return self._memo(self._bases_cache, class_id, (), self._declared_bases, class_id)
 
-    def _declared_bases(self, class_id: str) -> tuple[str, ...]:
+    def _declared_bases(self, class_id: str) -> tuple[tuple[tuple[str | None, ...], bool], ...]:
         self._note(class_id.rsplit(":", 2)[0])
         node = self.graph.get_node(class_id)
         out = []
         for base in ((node.metadata or {}).get("base_classes") if node is not None else None) or ():
             if "=" in base:  # metaclass=..., keyword arguments
                 continue
-            bid = self._base(node, base) if node is not None else None
-            if bid is not None:
-                out.append(bid)
+            found, unsure = self.ways.answers(lambda base=base: self._base(node, base) if node is not None else None)
+            out.append((tuple(found), unsure))
         return tuple(out)
+
+    def possible_bases(self, class_id: str) -> list[str]:
+        """The project classes that ``class_id``'s declared bases are or may be, in order."""
+        return list(dict.fromkeys(base for options, _ in self._bases(class_id) for base in options if base is not None))
+
+    def _nearest(self, class_id: str, have: Callable[[str], _T | None]) -> _T | None:
+        """What ``have`` gives for ``class_id``, else for the nearest of its bases that has something (breadth-first; with a
+        base that may be one of several classes on the way, in the order Python searches them)."""
+        order, seen = [class_id], {class_id}
+        for cid in order:  # grows on the way
+            self._note(cid.rsplit(":", 2)[0])  # each class searched: something added there would be found first
+            if (value := have(cid)) is not None:
+                return value
+            slots = self._bases(cid)
+            if any(unsure for _, unsure in slots):
+                return self._nearest_of_several(class_id, have)
+            new = [base for options, _ in slots for base in options if base is not None and base not in seen]
+            order += dict.fromkeys(new)
+            seen.update(new)
+        return None
+
+    def _nearest_of_several(self, class_id: str, have: Callable[[str], _T | None]) -> _T | None:
+        """``_nearest`` where a base may be one of several classes: each thing found before the first class that is certainly
+        a base and has something, which is certain itself when no such place comes before it."""
+        order, sure = self._search_order(class_id)
+        unsure, found = False, []
+        for cid in order:
+            if isinstance(cid, tuple):
+                unsure = True
+                continue
+            self._note(cid.rsplit(":", 2)[0])
+            if (value := have(cid)) is not None:
+                found += [value] if value not in found else []
+                if cid in sure:
+                    break
+        else:
+            found.append(None)
+        return self.ways.take(found, unsure)
+
+    def _search_order(self, class_id: str) -> tuple[list[str | _Slot], frozenset[str]]:
+        """``class_id`` and all that its bases are or may be, in the order Python searches them, the place of each base that is
+        unsure before the classes it may be; and which of them certainly stand after all that is before them."""
+        return self._memo(self._order_cache, class_id, ([class_id], frozenset({class_id})), self._ordered, class_id)
+
+    def _ordered(self, class_id: str) -> tuple[list[str | _Slot], frozenset[str]]:
+        orders: dict[str | _Slot, list[str | _Slot]] = {}
+        certain = self._certain_bases(class_id)
+        no_order: set[str | _Slot] = set()  # what stands behind a class whose bases Python would reject with some choice
+        begun: set[str | _Slot] = set()
+        todo: list[str | _Slot] = [class_id]
+        while todo:
+            cid = todo[-1]
+            bases: list[str | _Slot] = []
+            if isinstance(cid, str):
+                for at, (options, unsure) in enumerate(self._bases(cid)):
+                    bases += [(cid, at)] if unsure else []
+                    others = [b for b in options if b not in certain] if unsure else options  # a certain base has its own place
+                    bases += [base for base in others if base is not None and base not in bases]
+            if cid not in begun:
+                begun.add(cid)
+                todo += [b for b in reversed(bases) if b not in begun]
+                continue
+            todo.pop()
+            if cid not in orders:
+                order, rejected = _merged(cid, bases, [orders.get(b, []) for b in bases])  # no order yet: an inheritance cycle
+                if rejected and isinstance(cid, str) and any(isinstance(base, tuple) for base in order):
+                    no_order.update(order[1:])
+                    order.insert(1, (cid, -1))
+                orders[cid] = order
+        return orders[class_id], certain - no_order
+
+    def _certain_bases(self, class_id: str) -> frozenset[str]:
+        """``class_id`` and the classes that are its bases whatever is chosen."""
+        sure = {class_id: None}
+        todo_sure = [class_id]
+        for cid in todo_sure:  # grows on the way
+            new = [base for options, unsure in self._bases(cid) if not unsure for base in options if base is not None and base not in sure]
+            sure.update(dict.fromkeys(new))
+            todo_sure += dict.fromkeys(new)
+        return frozenset(sure)
 
     def _base(self, cls: Node, base: str) -> str | None:
         """The class a base written on ``cls`` names: the one its scope sees (pipeline.class_scope), as heritage reads
@@ -2643,32 +2862,33 @@ class _ClassResolver:
         if file_path not in self._import_names:
             file_node = self.graph.get_node(f"{file_path}:{PurePosixPath(file_path).name}:File")
             self._import_names[file_path] = import_bound_names(file_node) if file_node is not None else frozenset()
-        return (file_path, name) in self.imports or name in self._import_names[file_path]
+        return name in self._import_names[file_path] or (file_path, name) in self.imports
 
     def lookup_bases(self, class_id: str, method_name: str) -> str | None:
         """``super().m()``: ``m`` on the bases of ``class_id``, in order."""
-        for base in self._bases(class_id):
-            found = self.lookup(base, method_name)
+        for options, unsure in self._bases(class_id):
+            def on_base(options: tuple[str | None, ...] = options, unsure: bool = unsure) -> str | None:
+                base = self.ways.take(options, unsure)
+                return self.lookup(base, method_name) if base is not None else None
+
+            found = self.ways.take(*self.ways.answers(on_base))
             if found is not None:
                 return found
         return None
 
     def attr_hint(self, class_id: str, attr: str) -> tuple[list[str] | None, str]:
         """The raw ``self.<attr>`` hint on ``class_id`` or its nearest base, with the declaring file."""
-        order, seen, i = [class_id], {class_id}, 0
-        while i < len(order) and i < 32:
-            cid = order[i]
-            i += 1
-            self._note(cid.rsplit(":", 2)[0])
+        def declared(cid: str) -> tuple[list[str], str] | None:
             node = self.graph.get_node(cid)
             hint = ((node.metadata or {}).get("attr_types") or {}).get(attr) if node is not None else None
-            if hint and node is not None:
-                in_def = "." in cid.rsplit(":", 2)[1]  # the functions around the class may define the one it names
-                return [hint[0], names_in_full(self.graph, hint[1], node, inside=True)] if in_def else hint, node.file_path
-            for bid in self._bases(cid):
-                if bid not in seen:
-                    seen.add(bid)
-                    order.append(bid)
+            if not hint or node is None:
+                return None
+            in_def = "." in cid.rsplit(":", 2)[1]  # the functions around the class may define the one it names
+            return [hint[0], names_in_full(self.graph, hint[1], node, inside=True)] if in_def else hint, node.file_path
+
+        found = self._nearest(class_id, declared)
+        if found is not None:
+            return found
         # ``self.options`` where ``options`` is a ``@property`` (or cached_property) with a return type
         prop = self.graph.get_node(self.lookup(class_id, attr) or "")
         ret = self._return_type(prop) if prop is not None else None
@@ -2679,31 +2899,37 @@ class _ClassResolver:
 
     def own_or_inherited(self, class_id: str, name: str, inherited: bool) -> list[str]:
         """The method that Python finds as ``name`` on ``class_id``: none where a class before it always binds the name to
-        something else."""
-        for cid in self._lineage(class_id) if inherited else [class_id]:
+        something else, and each one it may be where a base is not certain."""
+        found: list[str] = []
+        lineage = self._lineage(class_id) if inherited else [class_id]
+        sure = not any(unsure for cid in lineage for _, unsure in self._bases(cid))
+        for cid in lineage:
             if (method := self.methods.get((cid, name))) is not None:
-                return [method]
+                found.append(method)
             node = self.graph.get_node(cid)
-            if node is not None and self._binds(node, name):
+            if sure and (found or (node is not None and self._binds(node, name))):
                 break
-        return []
+        return found
 
     def held_classes(self, class_id: str, attr: str, inherited: bool) -> list[str]:
         """The classes that the class attribute ``attr`` may hold (``box_class = Box``, ``box_class: type[Box] | None``):
         ``class_id``'s own, and with ``inherited`` each base's down to the first class that always binds ``attr``."""
         held: list[str] = []
         passed: list[Node] = []
-        for cid in self._lineage(class_id) if inherited else [class_id]:
+        lineage = self._lineage(class_id) if inherited else [class_id]
+        sure = not any(unsure for cid in lineage for _, unsure in self._bases(cid))
+        for cid in lineage:
             node = self.graph.get_node(cid)
             if node is None:
                 continue
             hint = ((node.metadata or {}).get("attr_types") or {}).get(attr)
             if hint and _holds_class(hint):
-                if any(self._binds(p, attr) for p in passed):
+                if sure and any(self._binds(p, attr) for p in passed):
                     break
                 names = filter(None, map(_normalize_annotation, _union_members(hint[1])))
-                found = {cls for name in names if (cls := self._class_seen(node, name, attr)) is not None}
-                held += found if len(found) == 1 else ()
+                seen = [self.ways.answers(lambda name=name, node=node: self._class_seen(node, name, attr)) for name in names]
+                found = list(dict.fromkeys(cls for values, _ in seen for cls in values if cls is not None))
+                held += found if len(found) == 1 or any(unsure for _, unsure in seen) else ()
                 passed = []
             passed.append(node)
         return held
@@ -2711,20 +2937,7 @@ class _ClassResolver:
     def _lineage(self, class_id: str) -> list[str]:
         """``class_id`` and its bases in the order Python searches them (C3): a class before its bases, bases as written.
         Where Python would reject the bases, the first one still waiting comes next."""
-        orders: dict[str, list[str]] = {}
-        begun: set[str] = set()
-        todo = [class_id]
-        while todo:
-            cid = todo[-1]
-            bases = list(self._bases(cid))
-            if cid not in begun:
-                begun.add(cid)
-                todo += [b for b in reversed(bases) if b not in begun]
-                continue
-            todo.pop()
-            if cid not in orders:
-                orders[cid] = _merged(cid, bases, [orders.get(b, []) for b in bases])  # no order yet: an inheritance cycle
-        return orders[class_id]
+        return [cid for cid in self._search_order(class_id)[0] if isinstance(cid, str)]
 
     def _binds(self, cls: Node, attr: str) -> bool:
         """Whether ``cls``'s own body always binds ``attr``. A binding in a branch or a loop, a declaration without a value,
@@ -2800,25 +3013,11 @@ class _ClassResolver:
         return found
 
     def lookup(self, class_id: str, method_name: str) -> str | None:
-        """Method ``method_name`` on ``class_id`` or its bases (breadth-first, depth-bounded)."""
+        """Method ``method_name`` on ``class_id`` or its bases (breadth-first)."""
         return self._memo(self._method_cache, (class_id, method_name), None, self._lookup, class_id, method_name)
 
     def _lookup(self, class_id: str, method_name: str) -> str | None:
-        found = None
-        order, seen = [class_id], {class_id}
-        i = 0
-        while i < len(order) and i < 32:
-            cid = order[i]
-            i += 1
-            self._note(cid.rsplit(":", 2)[0])  # each class searched: a method added there would be found first
-            found = self.methods.get((cid, method_name))
-            if found is not None:
-                break
-            for bid in self._bases(cid):
-                if bid not in seen:
-                    seen.add(bid)
-                    order.append(bid)
-        return found
+        return self._nearest(class_id, lambda cid: self.methods.get((cid, method_name)))
 
     _HINT_RULES: ClassVar[dict[str, Callable[..., str | None]]] = {
         "annotation": _annotation_rule,
@@ -3375,7 +3574,7 @@ def _typed_receiver_call(
 def _resolve_call(
     call: RawCall,
     same_file_index: dict[tuple[str, str], str],
-    import_name_index: dict[tuple[str, str], str],
+    import_name_index: Mapping[tuple[str, str], str],
     class_method_index: dict[tuple[str, str], str],
     name_to_nodes: dict[str, list[Node]],
     graph: KnowledgeGraph,
@@ -3514,7 +3713,7 @@ def _resolve_tier1(
 
 def _resolve_tier2(
     call: RawCall,
-    import_name_index: dict[tuple[str, str], str],
+    import_name_index: Mapping[tuple[str, str], str],
     class_method_index: dict[tuple[str, str], str],
     classes: _ClassResolver | None = None,
 ) -> Edge | None:
@@ -3552,7 +3751,7 @@ def _resolve_tier2(
 
 
 def _module_member(
-    module_id: str, name: str, same_file_index: dict[tuple[str, str], str], import_name_index: dict[tuple[str, str], str],
+    module_id: str, name: str, same_file_index: dict[tuple[str, str], str], import_name_index: Mapping[tuple[str, str], str],
 ) -> str | None:
     """What ``m.<name>`` is, ``module_id`` being module m's File node: a top-level def or class of m, else a name m
     imports (a re-export: ``from .core import Option`` in a package's ``__init__.py``). A submodule, or a
@@ -3567,7 +3766,7 @@ def _module_member(
 def _resolve_tier3(
     call: RawCall,
     class_method_index: dict[tuple[str, str], str],
-    import_name_index: dict[tuple[str, str], str],
+    import_name_index: Mapping[tuple[str, str], str],
     same_file_index: dict[tuple[str, str], str],
     graph: KnowledgeGraph,
     classes: _ClassResolver | None = None,
@@ -3660,7 +3859,7 @@ def _resolve_self_attr_type(
     class_node_id: str,
     attr_name: str,
     class_method_index: dict[tuple[str, str], str],
-    import_name_index: dict[tuple[str, str], str],
+    import_name_index: Mapping[tuple[str, str], str],
     same_file_index: dict[tuple[str, str], str],
     graph: KnowledgeGraph,
 ) -> str | None:
@@ -3717,7 +3916,7 @@ def _extract_param_type(parameters: str, param_name: str) -> str | None:
 def _resolve_type_name(
     type_name: str,
     file_path: str,
-    import_name_index: dict[tuple[str, str], str],
+    import_name_index: Mapping[tuple[str, str], str],
     same_file_index: dict[tuple[str, str], str],
 ) -> str | None:
     """Resolve a type name to a class node ID."""

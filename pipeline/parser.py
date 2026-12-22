@@ -687,7 +687,7 @@ _IMPORT_CONTAINERS = frozenset({
 })
 
 
-def _collect_import_metadata(node: Any, file_path: str, out: list[dict[str, Any]], deferred: bool) -> None:
+def _collect_import_metadata(node: Any, file_path: str, out: list[dict[str, Any]], deferred: bool, branch: bool = False) -> None:
     for child in node.children:
         if child.type == "import_statement":
             recs = _parse_import_stmt_meta(child, file_path)
@@ -700,13 +700,15 @@ def _collect_import_metadata(node: Any, file_path: str, out: list[dict[str, Any]
                 _collect_import_metadata(body, file_path, out, deferred=True)
             continue
         elif child.type in _IMPORT_CONTAINERS:
-            _collect_import_metadata(child, file_path, out, deferred)
+            _collect_import_metadata(child, file_path, out, deferred, branch=True)
             continue
         else:
             continue
         for rec in recs:
             if deferred:
                 rec["deferred"] = True
+            elif branch:
+                rec["branch"] = True
             out.append(rec)
 
 

@@ -14,6 +14,7 @@ Edge semantics:
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
@@ -67,31 +68,28 @@ def analyze_heritage(
                 continue
             base_name = base_name.split("[", 1)[0].strip()  # ``Base[int]``: a subscripted generic is still Base
 
-            target_id = names.resolve(base_name, node, runs_in_order=True)
-            if target_id is None:
-                continue
+            for target_id, confidence in names.resolve(base_name, node, runs_in_order=True).items():
+                # Don't create self-referential edges
+                if target_id == node.id:
+                    continue
 
-            # Don't create self-referential edges
-            if target_id == node.id:
-                continue
+                # Determine edge type: IMPLEMENTS for Protocol, EXTENDS otherwise
+                edge_type = _determine_edge_type(base_name, target_id, protocol_set, names.imports, node.file_path)
 
-            # Determine edge type: IMPLEMENTS for Protocol, EXTENDS otherwise
-            edge_type = _determine_edge_type(base_name, target_id, protocol_set, names.imports, node.file_path)
-
-            graph.add_edge(
-                Edge(
-                    source_id=node.id,
-                    target_id=target_id,
-                    type=edge_type,
-                    confidence=1.0,
-                    metadata={"is_direct": True},
+                graph.add_edge(
+                    Edge(
+                        source_id=node.id,
+                        target_id=target_id,
+                        type=edge_type,
+                        confidence=confidence,
+                        metadata={"is_direct": True},
+                    )
                 )
-            )
 
-            if edge_type == EdgeType.EXTENDS:
-                extends_count += 1
-            else:
-                implements_count += 1
+                if edge_type == EdgeType.EXTENDS:
+                    extends_count += 1
+                else:
+                    implements_count += 1
 
     names.record_sources()
     logger.info(
@@ -130,7 +128,7 @@ def _determine_edge_type(
     base_name: str,
     target_id: str,
     protocol_set: set[str],
-    import_name_index: dict[tuple[str, str], str],
+    import_name_index: Mapping[tuple[str, str], str],
     file_path: str,
 ) -> EdgeType:
     """Determine whether inheritance is EXTENDS or IMPLEMENTS.

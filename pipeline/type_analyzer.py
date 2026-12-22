@@ -94,44 +94,44 @@ def analyze_types(
         # Parameter types
         param_types = _extract_param_types(func_ast)
         for type_name in param_types:
-            target_id = names.resolve(type_name, node)
-            if target_id is None or target_id == node.id:
-                continue
-            edge_key = (target_id, "param")
-            if edge_key in seen_edges:
-                continue
-            seen_edges.add(edge_key)
-            graph.add_edge(
-                Edge(
-                    source_id=node.id,
-                    target_id=target_id,
-                    type=EdgeType.USES_TYPE,
-                    confidence=1.0,
-                    metadata={"context": "param"},
+            for target_id, confidence in names.resolve(type_name, node).items():
+                if target_id == node.id:
+                    continue
+                edge_key = (target_id, "param")
+                if edge_key in seen_edges:
+                    continue
+                seen_edges.add(edge_key)
+                graph.add_edge(
+                    Edge(
+                        source_id=node.id,
+                        target_id=target_id,
+                        type=EdgeType.USES_TYPE,
+                        confidence=confidence,
+                        metadata={"context": "param"},
+                    )
                 )
-            )
-            uses_type_count += 1
+                uses_type_count += 1
 
         # Return type
         return_types = _extract_return_types(func_ast)
         for type_name in return_types:
-            target_id = names.resolve(type_name, node)
-            if target_id is None or target_id == node.id:
-                continue
-            edge_key = (target_id, "return")
-            if edge_key in seen_edges:
-                continue
-            seen_edges.add(edge_key)
-            graph.add_edge(
-                Edge(
-                    source_id=node.id,
-                    target_id=target_id,
-                    type=EdgeType.USES_TYPE,
-                    confidence=1.0,
-                    metadata={"context": "return"},
+            for target_id, confidence in names.resolve(type_name, node).items():
+                if target_id == node.id:
+                    continue
+                edge_key = (target_id, "return")
+                if edge_key in seen_edges:
+                    continue
+                seen_edges.add(edge_key)
+                graph.add_edge(
+                    Edge(
+                        source_id=node.id,
+                        target_id=target_id,
+                        type=EdgeType.USES_TYPE,
+                        confidence=confidence,
+                        metadata={"context": "return"},
+                    )
                 )
-            )
-            uses_type_count += 1
+                uses_type_count += 1
 
     names.record_sources()
     logger.info("Type analysis complete: %d USES_TYPE edges created", uses_type_count)

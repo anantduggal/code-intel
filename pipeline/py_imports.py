@@ -15,6 +15,13 @@ from code_intel.models import Node
 PACKAGE_INITS = ("__init__.py", "__init__.pyi")
 
 
+class ImportChoice(TypedDict):
+    """One thing an import may bind a name to (a File node's ``import_choices``: name -> these, last in the source first)."""
+
+    target: str | None  # its node; None for one outside the repository, or without a node
+    module: str  # what the import takes it from, as written: ``a.b``, ``..m``
+
+
 class PyImport(TypedDict, total=False):
     """One import statement's record, as pipeline/parser.py writes it (``import a.b as c`` / ``from .m import x``)."""
 
@@ -25,6 +32,8 @@ class PyImport(TypedDict, total=False):
     dot_count: int
     is_star: bool
     line: int
+    deferred: bool  # in a function or class body: bound only when that runs
+    branch: bool  # at module scope in an ``if``, a ``try``, a ``with`` or a loop: it may not run, or not last
 
 
 def records(file_node: Node | None) -> list[PyImport]:

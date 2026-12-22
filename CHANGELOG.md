@@ -130,6 +130,11 @@
 
 ### Fixed
 
+- **A name that imports in different branches bind is linked to each of them, as possible.** After
+  `try: from fast import run` / `except ImportError: from slow import run`, a call of `run` had one certain link, to
+  `slow.run`, though Python takes `fast.run` when that module is there. It now has a link to both, at 0.6. The same holds
+  for `if` / `else`, for a base class or an annotation, and for a file that takes the name from such a module (decision
+  0149).
 - **A class extends the parent Python gives it when a file defines that name more than once.** `class Child(Parent)` in
   one test method was linked to another test's `Parent`, `item: Item` in a method of a class with its own `Item` typed
   the object by another `Item`, and an incremental build picked a different wrong one from a

@@ -20,12 +20,13 @@ so an incremental build re-runs these stages there when the re-export changes (`
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
-from pipeline.call_tracer import class_resolver
+from pipeline.call_tracer import MAY_RUN, class_resolver
 
 
 class TypeNames:
@@ -39,19 +40,25 @@ class TypeNames:
         self._read: dict[str, set[str]] = {}
 
     @property
-    def imports(self) -> dict[tuple[str, str], str]:
+    def imports(self) -> Mapping[tuple[str, str], str]:
         """(file, local name) -> node id: what each file's imports bind, as call tracing reads them."""
         return self._classes.imports
 
-    def resolve(self, text: str, user: Node, *, runs_in_order: bool = False) -> str | None:
-        """The node ``text`` names where ``user`` is defined, or None (first-party, but no class). ``runs_in_order``
-        for a base class, which is read as the ``class`` statement runs."""
-        if "." in text:
-            return self._dotted(text, user.file_path)
-        target = self._classes.in_scope(user, text, runs_in_order=runs_in_order)
-        if target is None:
-            return self._external(text)
-        return None if target.endswith(f":{NodeKind.FILE}") else target
+    def resolve(self, text: str, user: Node, *, runs_in_order: bool = False) -> dict[str, float]:
+        """The node ``text`` names where ``user`` is defined, with the confidence of the link to it; none for a
+        first-party name of no class, and all it may be, none of them certain, when imports in different branches bind
+        the name. ``runs_in_order`` for a base class, which is read as the ``class`` statement runs."""
+
+        def target() -> str | None:
+            if "." in text:
+                return self._dotted(text, user.file_path)
+            found = self._classes.in_scope(user, text, runs_in_order=runs_in_order)
+            if found is None:
+                return self._external(text)
+            return None if found.endswith(f":{NodeKind.FILE}") else found
+
+        found, unsure = self._classes.ways.answers(target)
+        return {node_id: MAY_RUN if unsure else 1.0 for node_id in found if node_id is not None}
 
     def record_sources(self) -> None:
         """Add the files the resolutions read, per resolved file, to what call tracing recorded for it."""

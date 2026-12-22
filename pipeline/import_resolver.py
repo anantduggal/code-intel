@@ -18,8 +18,10 @@ from tree_sitter import Language, Parser
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.call_tracer import import_bindings
 from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
+from pipeline.py_imports import ImportChoice
 from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
@@ -64,6 +66,7 @@ class RawImport:
     is_star: bool  # True if "from X import *"
     line: int  # Source line number
     deferred: bool = False  # True if inside a function/class body (bound only when it runs)
+    branch: bool = False  # True at module scope inside an ``if``, ``try``, ... (see _ImportChoices)
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +120,8 @@ def resolve_imports(
         if changed_files is not None and node.file_path not in changed_files:
             continue
         if node.metadata:
-            node.metadata.pop("unbound_imports", None)  # this resolution finds them again
+            for key in ("unbound_imports", "import_choices"):  # this resolution finds them again
+                node.metadata.pop(key, None)
         sources[node.file_path] = set()
         if node.metadata and "py_imports" in node.metadata:
             imports = _build_raw_imports_from_metadata(node.file_path, node.metadata["py_imports"])
@@ -137,6 +141,7 @@ def resolve_imports(
     # ``_C``: its edge stays (storage keeps one edge per pair; the tracer reads both).
     external_modules: dict[str, Node] = {}
     module_scope_pairs: set[tuple[str, str, str | None]] = set()
+    choices = _ImportChoices(graph)
     for imp in sorted(all_imports, key=lambda i: i.deferred):
         if imp.is_star:
             continue
@@ -153,6 +158,7 @@ def resolve_imports(
             source_root_packages,
         )
         sources[imp.source_file] |= reexports.take()
+        choices.add(imp, edges, file_index.get(_absolute_module(imp, root_packages, source_root_packages)))
         for edge in edges:
             if edge.metadata.pop("unbound", False):
                 _record_unbound(graph, edge, imp)
@@ -166,9 +172,75 @@ def resolve_imports(
             else:
                 module_scope_pairs.add(pair)
             graph.add_edge(edge)
+    choices.record()
     _keep_import_sources(graph, sources)
 
     return graph
+
+
+class _ImportChoices:
+    """What a module-level name may be when imports in branches bind it too (``try`` / ``except ImportError``, ``if`` /
+    ``else``). Which of them runs last is not told by the source, so none is picked: each is a choice. An import outside
+    any branch settles the name again, but one of a name that has choices in its own module takes them all."""
+
+    def __init__(self, graph: KnowledgeGraph) -> None:
+        self._graph = graph
+        self._files = {n.file_path: n.id for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
+        # (file, name) -> each import that may bind it, with the (file, name) it takes when that is in the repository
+        self._bound: dict[tuple[str, str], list[tuple[ImportChoice, tuple[str, str] | None]]] = {}
+
+    def add(self, imp: RawImport, edges: list[Edge], module_file: str | None) -> None:
+        """Take in one import of a file, in source order: the edges it resolved to, and the file of its module."""
+        if imp.deferred:
+            return
+        targets = {name: target for edge in edges for name, target in import_bindings(edge, self._files)}
+        for name, alias in imp.imported_names or [(imp.module_path.split(".", 1)[0], None)]:
+            target = targets.get(alias or name)
+            choice = ImportChoice(target=target, module="." * imp.dot_count + imp.module_path)
+            own = imp.import_style == "import" or module_file is None or (target or "").startswith(f"{module_file}:")
+            taken = None if own or module_file is None else (module_file, name)
+            found = self._bound.setdefault((imp.source_file, alias or name), [])
+            if not imp.branch:
+                found.clear()
+            found.append((choice, taken))
+
+    def record(self) -> None:
+        """Keep on each File the names with several choices."""
+        several: dict[tuple[str, str], list[ImportChoice]] = {}
+        for key, bound in self._bound.items():
+            found = [c for choice, taken in reversed(bound) for c in self._followed(choice, taken)]
+            distinct = {choice["target"] or choice["module"]: choice for choice in reversed(found)}
+            if len(distinct) > 1:
+                several[key] = list(reversed(distinct.values()))
+        for (path, name), choices in several.items():
+            node = self._graph.get_node(self._files.get(path, ""))
+            if node is not None:
+                node.metadata = node.metadata or {}
+                node.metadata.setdefault("import_choices", {})[name] = choices
+
+    def _followed(self, choice: ImportChoice, taken: tuple[str, str] | None) -> list[ImportChoice]:
+        """What an import of ``taken`` may bind: followed from module to module, each looked at once."""
+        found: dict[str, ImportChoice] = {}
+        todo, seen = [(choice["target"], taken)], {taken}
+        while todo:
+            target, key = todo.pop()
+            further = self._last(key) if key is not None else []
+            if not further:
+                found.setdefault(target or choice["module"], ImportChoice(target=target, module=choice["module"]))
+            for there, after in reversed(further):
+                if after is None or after not in seen:
+                    seen.add(after)
+                    todo.append((there["target"] or (target if len(further) == 1 else None), after))
+        return list(found.values()) or [choice]
+
+    def _last(self, key: tuple[str, str]) -> list[tuple[ImportChoice, tuple[str, str] | None]]:
+        """The choices of a name in its module, the last in the source first, and the (file, name) each takes."""
+        if key in self._bound:
+            return self._bound[key][::-1]
+        # no import binds it, or an update that did not resolve this file again
+        node = self._graph.get_node(self._files.get(key[0], ""))
+        choices = ((node.metadata or {}).get("import_choices") or {}).get(key[1]) if node is not None else None
+        return [(choice, None) for choice in choices or ()]
 
 
 def _record_unbound(graph: KnowledgeGraph, edge: Edge, imp: RawImport) -> None:
@@ -437,6 +509,7 @@ def _build_raw_imports_from_metadata(file_path: str, py_imports: list[dict]) -> 
                 is_star=rec.get("is_star", False),
                 line=rec.get("line", 0),
                 deferred=bool(rec.get("deferred", False)),
+                branch=bool(rec.get("branch", False)),
             )
         )
     return results
@@ -639,6 +712,18 @@ def _extract_from_try_block(try_node: Any, file_path: str) -> list[RawImport]:
 # ---------------------------------------------------------------------------
 
 
+def _absolute_module(imp: RawImport, root_packages: set[str], source_root_packages: dict[str, str]) -> str:
+    """The dotted path, as the file index has it, of the module an import names."""
+    module = imp.module_path
+    if imp.is_relative:
+        module = _resolve_relative_import(imp.source_file, imp.dot_count, imp.module_path or None)
+    root = module.split(".")[0] if module else ""
+    if root not in root_packages and root in source_root_packages:
+        # src layout: ``shop.tax`` lives at src/shop/tax.py, indexed as ``src.shop.tax``
+        return f"{source_root_packages[root]}.{module}"
+    return module
+
+
 def _resolve_import(
     imp: RawImport,
     file_index: dict[str, str],
@@ -656,18 +741,11 @@ def _resolve_import(
     source_node_id = f"{imp.source_file}:{Path(imp.source_file).name}:File"
 
     # Resolve relative imports to absolute module path
-    resolved_module = imp.module_path
-    import_style = imp.import_style
-    if imp.is_relative:
-        resolved_module = _resolve_relative_import(imp.source_file, imp.dot_count, imp.module_path or None)
-        import_style = "relative"
+    resolved_module = _absolute_module(imp, root_packages, source_root_packages or {})
+    import_style = "relative" if imp.is_relative else imp.import_style
 
     # Determine if this is an internal or external import
     root_pkg = resolved_module.split(".")[0] if resolved_module else ""
-    if source_root_packages and root_pkg not in root_packages and root_pkg in source_root_packages:
-        # src layout: ``shop.tax`` lives at src/shop/tax.py, indexed as ``src.shop.tax``
-        resolved_module = f"{source_root_packages[root_pkg]}.{resolved_module}"
-        root_pkg = source_root_packages[root_pkg]
     is_internal = root_pkg in root_packages
 
     if not is_internal:
