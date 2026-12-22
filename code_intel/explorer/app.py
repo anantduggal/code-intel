@@ -874,10 +874,7 @@ def create_serve_app(
         tool_args = params.get("arguments", {})
 
         def _query_as_dicts(cypher: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-            conn = _adapter._get_conn()
-            result = conn.execute(cypher, params or {})
-            if isinstance(result, list):
-                raise ValueError("one statement per query")
+            result = _adapter._execute(cypher, params)
             columns = result.get_column_names()
             return [dict(zip(columns, row)) for row in result.get_all()]
 
