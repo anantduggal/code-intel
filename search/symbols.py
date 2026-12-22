@@ -92,7 +92,7 @@ def _symbol_key(node: Node) -> str:
 def _repo_of(node: Node) -> str:
     from code_intel.db import _derive_repo  # the same rule that fills the database's repo column
 
-    meta = json.dumps(node.metadata) if node.metadata else None
+    meta = json.dumps(node.metadata) if node.metadata and "repo" in node.metadata else None  # the rule reads only that key
     return _derive_repo(node.id, node.kind.value, meta)
 
 
