@@ -7,7 +7,7 @@ deterministic checks (:mod:`code_intel.review.checks`) → merge findings about 
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import replace
 from pathlib import Path
 
@@ -41,9 +41,10 @@ from code_intel.review.snapshot import (
     Snapshot,
     SnapshotBuilder,
     git,
-    read_file,
     resolve_ref,
+    tracked_worktree,
 )
+from code_intel.review.sources import read_listed
 from pipeline.scan import LINKED, leads_out, some
 
 _SEV_RANK = {s: i for i, s in enumerate(reversed(SEVERITIES))}  # info 0, warning 1, error 2
@@ -150,7 +151,8 @@ def review(
         if not graphs:
             report.stats = {"timings": timings, "elapsed_s": round(time.perf_counter() - t0, 3)}
             return report
-        for line in before_build(diff, lambda side, path: _blob(repo, base_sha if side == "base" else head_sha, path)):
+        files = frozenset(tracked_worktree(repo)) if head_sha == WORKTREE else frozenset()
+        for line in before_build(diff, lambda side, path: _blob(repo, base_sha if side == "base" else head_sha, path, files)):
             note(line)
         t = time.perf_counter()
         bsnap, hsnap, built = sb.pair(base_sha, head_sha)
@@ -163,10 +165,10 @@ def review(
     return report
 
 
-def _blob(repo: Path, sha: str, path: str) -> bytes | None:
-    """*path*'s bytes at *sha* (the file on disk for the working tree); None when it has none there."""
+def _blob(repo: Path, sha: str, path: str, files: Collection[str]) -> bytes | None:
+    """*path*'s bytes at *sha* (for the working tree, on disk and only one of *files*); None when it has none there."""
     if sha == WORKTREE:
-        return read_file(repo, path)
+        return read_listed(repo, path, files)
     out = git(repo, "show", f"{sha}:{path}", check=False, binary=True)
     return out if isinstance(out, bytes) and out else None
 

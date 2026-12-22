@@ -3,6 +3,19 @@
 ## Unreleased
 
 ### Security
+- **A review of uncommitted work could send the text of a file that git ignores to a model.** This concerns every
+  `code-intel review` of uncommitted work that asked a model, with or without options, since the command was added
+  (2026-12-16). The model names the places it found a problem at, and the review looked each place up on the disk
+  without asking whether git ignores the file. So lines of an ignored file, such as local settings with a password in
+  them, could go into a question to the model. That happened when a model named the file, for example because the
+  change imports it, or when a file of findings given to `--verify` did. With `--units` a line of the change could do it
+  too, if it was written to look like a diff of the ignored file. Reviews of commits were not affected: they read the
+  commit, not the folder.
+
+  Now such a place is looked up only in files that git holds and in new ones that it does not ignore.
+
+  **What to do:** if you reviewed uncommitted work beside ignored files that hold a password or key, change it.
+
 - **Text of files that git ignores could reach a model, a graph and the generated docs.** It happened when a symbolic
   link led to such a file: a tracked file or folder replaced by the link, or a new link beside the code. The text behind
   the link was read as if it were the project's own.

@@ -243,7 +243,7 @@ def test_a_changed_file_that_became_a_link_shows_nothing_of_its_target(linked):
     (linked.path / "app/real.py").unlink()
     (linked.path / "app/real.py").symlink_to(linked.path.parent / "outside/py/in.py")
     (linked.path / "app/new.py").symlink_to(linked.path.parent / "outside/py/in.py")
-    assert _blob(linked.path, WORKTREE, "app/real.py") is None
+    assert _blob(linked.path, WORKTREE, "app/real.py", tracked_worktree(linked.path)) is None
     diff = git_diff(linked.path, linked.git("rev-parse", "HEAD"), WORKTREE)
     assert "outside_py" not in repr(diff.files) and "app/new.py" in diff.changed_paths()
 
@@ -251,8 +251,9 @@ def test_a_changed_file_that_became_a_link_shows_nothing_of_its_target(linked):
 def test_the_checker_is_shown_nothing_of_a_file_that_became_a_link(linked):
     from code_intel.review.crosscheck import _excerpt
 
-    assert "inside" in _excerpt(linked.path, WORKTREE, "app/inside.py", 1)
-    assert _excerpt(linked.path, WORKTREE, "ext_py/in.py", 1) == ""
+    files = frozenset(tracked_worktree(linked.path))
+    assert "inside" in _excerpt(linked.path, WORKTREE, "app/inside.py", 1, files)
+    assert _excerpt(linked.path, WORKTREE, "ext_py/in.py", 1, files) == ""
 
 
 def test_the_docs_search_of_the_working_tree_quotes_nothing_from_outside(linked):

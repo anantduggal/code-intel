@@ -39,7 +39,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.review.preconditions import CallerView, caller_context
 from code_intel.review.python_sites import Sources
-from code_intel.review.snapshot import WORKTREE, git, read_file
+from code_intel.review.snapshot import WORKTREE, git, tracked_worktree
+from code_intel.review.sources import read_listed
 
 if TYPE_CHECKING:
     from code_intel.models import Node
@@ -142,7 +143,8 @@ def verdicts_for(
     """Check a batch. A rejection needs a quote from the candidate's block or the diff."""
     if views is None:
         views = _batch_sites(report, issues)
-    blocks = [_candidate(n, i, repo, report, view) for n, (i, view) in enumerate(zip(issues, views, strict=True), 1)]
+    files = frozenset(tracked_worktree(repo)) if report.head_sha == WORKTREE else frozenset()
+    blocks = [_candidate(n, i, repo, report, view, files) for n, (i, view) in enumerate(zip(issues, views, strict=True), 1)]
     prompt = QUESTION.format(diff=diff[:MAX_DIFF], context=_context(report), candidates="\n\n".join(blocks))
     try:
         got = _verdicts(complete(prompt, model))
@@ -289,14 +291,14 @@ def _context(report: Report) -> str:
     return f"\n## What the reviewer was shown: code-intel's facts about the change\n{facts}\n" if facts else ""
 
 
-def _candidate(n: int, issue: Issue, repo: Path, report: Report, view: CallerView | None) -> str:
+def _candidate(n: int, issue: Issue, repo: Path, report: Report, view: CallerView | None, files: frozenset[str]) -> str:
     from code_intel.review.facts import cited_code
 
     ids = [m.group(1) for c in issue.evidence if (m := re.match(r"\[([^\]]+)\]", c.fact))]
     cited = cited_code(report, ids) if ids and report.context is not None else ""
     evidence = "; ".join(f"{c.kind} {c.path}:{c.line} {c.text}".strip() for c in issue.evidence[:4])
-    head = _excerpt(repo, report.head_sha, issue.path, issue.line)
-    base = _excerpt(repo, report.base_sha, issue.path, issue.line)
+    head = _excerpt(repo, report.head_sha, issue.path, issue.line, files)
+    base = _excerpt(repo, report.base_sha, issue.path, issue.line, files)
     # a line the change removed is the base's: numbered b12 as the units write it, so it is never read as head code
     place = (
         f"{issue.path}:b{issue.line} (a line the change removed: read the base)" if issue.side == "LEFT" else f"{issue.path}:{issue.line}"
@@ -355,10 +357,13 @@ def _excluded(view: CallerView | None, reachable: str, proof: str) -> str:
     return ""
 
 
-def _excerpt(repo: Path, sha: str, path: str, line: int | None) -> str:
-    """Numbered lines of *path* at *sha* around *line* (the file's start when there is no line)."""
+def _excerpt(repo: Path, sha: str, path: str, line: int | None, files: frozenset[str]) -> str:
+    """Numbered lines of *path* at *sha* around *line* (the file's start when there is no line). *files*: the working
+    tree's, for that side."""
     try:
-        text = (read_file(repo, path) or b"").decode(errors="replace") if sha == WORKTREE else str(git(repo, "show", f"{sha}:{path}"))
+        text = (
+            (read_listed(repo, path, files) or b"").decode(errors="replace") if sha == WORKTREE else str(git(repo, "show", f"{sha}:{path}"))
+        )
     except RuntimeError:
         return ""
     lines = text.splitlines()

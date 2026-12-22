@@ -7,8 +7,10 @@ outside the tree cache signature so a reader fix costs no reanalysis.
 from __future__ import annotations
 
 import atexit
+import os
 import subprocess
 import threading
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,6 +18,15 @@ from code_intel.graph import KnowledgeGraph
 from pipeline.scan import read_file
 
 WORKTREE = "WORKTREE"
+
+
+def read_listed(root: Path, rel_path: str, files: Collection[str]) -> bytes | None:
+    """*rel_path*'s bytes in the working tree at *root*; None unless it is one of *files*, what git holds there or would
+    take (:func:`code_intel.review.snapshot.tracked_worktree`), however the path is written. A model, a file of findings
+    or a line of the change can name any file, and what is read is shown to a model: one that git ignores may hold a
+    password."""
+    name = os.path.relpath(os.path.join(root, rel_path), root)
+    return read_file(root, name) if name in files else None
 
 
 @dataclass
@@ -34,16 +45,19 @@ class Snapshot:
     def lines(self, rel_path: str) -> list[str]:
         """Source lines of a file of this side ([] when it is absent or unreadable)."""
         if rel_path not in self._lines:
-            data = read_file(self.root, rel_path)
+            data = read_listed(self.root, rel_path, self._held()) if self.sha == WORKTREE else read_file(self.root, rel_path)
             lines = self._from_git(rel_path) if data is None else data.decode("utf-8", errors="replace").splitlines()
             self._lines[rel_path] = lines
         return self._lines[rel_path]
 
-    def _from_git(self, rel_path: str) -> list[str]:
+    def _held(self) -> frozenset[str]:
         known = getattr(self, "_known", None)  # a snapshot pickled before the field has none
         if known is None:
             known = self._known = frozenset(self.files)
-        if self.repo is None or self.sha in (WORKTREE, "") or len(self.sha) < 40 or rel_path not in known:
+        return known
+
+    def _from_git(self, rel_path: str) -> list[str]:
+        if self.repo is None or self.sha in (WORKTREE, "") or len(self.sha) < 40 or rel_path not in self._held():
             return []
         data = read_blob(self.repo, self.sha, rel_path)
         return data.decode("utf-8", errors="replace").splitlines() if data is not None else []

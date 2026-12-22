@@ -27,7 +27,8 @@ from typing import Any
 from code_intel.review.latency import together
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.pack import pack_context
-from code_intel.review.snapshot import WORKTREE, git, read_file
+from code_intel.review.snapshot import WORKTREE, git, tracked_worktree
+from code_intel.review.sources import read_listed
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
@@ -499,6 +500,7 @@ def unseen_files(repo: Path, report: Report) -> str:
     files aside), so the model reviews it from its diff and its text: code-intel has no graph context for it. At most
     :data:`UNSEEN_FILES` files and :data:`UNSEEN_CHARS` characters; a file past them is named, to read in the diff."""
     paths = [str(f["path"]) for f in report.stats.get("not_in_graph", []) if f.get("side") == "head" and not f.get("deliberate")]
+    files = frozenset(tracked_worktree(repo)) if paths and report.head_sha == WORKTREE else frozenset()
     out: list[str] = []
     left = UNSEEN_CHARS
     for n, path in enumerate(paths):
@@ -506,7 +508,7 @@ def unseen_files(repo: Path, report: Report) -> str:
             out.append(f"Not shown here (read them in the diff): {', '.join(paths[n:])}")
             break
         if report.head_sha == WORKTREE:
-            data = read_file(repo, path)
+            data = read_listed(repo, path, files)
             if data is None:
                 continue
             text = data.decode(errors="replace")

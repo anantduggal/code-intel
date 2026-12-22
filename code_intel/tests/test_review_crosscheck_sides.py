@@ -44,7 +44,7 @@ def test_the_fixture_has_a_base_side_finding_at_a_number_the_head_uses_for_other
 def test_a_base_side_candidate_is_presented_as_a_base_line(removal):
     """Its heading must not read as head line 5 (def helper): it names the base, or numbers it as the units do (b5)."""
     repo, report, issue = removal
-    heading = cc._candidate(1, issue, repo.path, report, None).splitlines()[0]
+    heading = cc._candidate(1, issue, repo.path, report, None, frozenset()).splitlines()[0]
     assert any(mark in heading.lower() for mark in ("base", "removed", ":b5")), heading
 
 
