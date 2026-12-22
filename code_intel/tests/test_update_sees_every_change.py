@@ -6,6 +6,9 @@ a full build of the same tree on every stored column.
 
 from __future__ import annotations
 
+import hashlib
+import os
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 
@@ -223,8 +226,15 @@ RUST = {
 @pytest.mark.parametrize(
     ("files", "path", "text"),
     [
-        pytest.param({**TS, "packages/web/tsconfig.json": TSCONFIG.format("old")}, "packages/web/tsconfig.json", TSCONFIG.format("new"), id="tsconfig.json"),
-        pytest.param(PACKAGES, "packages/a/package.json", PACKAGES["packages/a/package.json"].replace("@shop/a", "@shop/z"), id="package.json"),
+        pytest.param(
+            {**TS, "packages/web/tsconfig.json": TSCONFIG.format("old")},
+            "packages/web/tsconfig.json",
+            TSCONFIG.format("new"),
+            id="tsconfig.json",
+        ),
+        pytest.param(
+            PACKAGES, "packages/a/package.json", PACKAGES["packages/a/package.json"].replace("@shop/a", "@shop/z"), id="package.json"
+        ),
         pytest.param(GO, "go.mod", GO["go.mod"].replace("/x", "/y"), id="go.mod"),
         pytest.param(RUST, "Cargo.toml", RUST["Cargo.toml"].replace('"x"', '"y"'), id="Cargo.toml"),
     ],
@@ -240,3 +250,184 @@ def test_a_changed_project_file_moves_the_links_it_decides(tmp_path: Path, files
     assert after.diff.empty, after.diff.summary()
     assert after.db_diff == "", after.db_diff
     assert after.strict == [], [str(v) for v in after.strict]
+
+
+def _aliases(repo: Repo, folder: str) -> None:
+    repo.write("packages/web/.gen/tsconfig.json", TSCONFIG.format(f"../{folder}"))
+
+
+def _generated_aliases(repo: Repo) -> None:
+    for path, text in {**TS, "packages/web/tsconfig.json": '{"extends": "./.gen/tsconfig.json"}\n', ".gitignore": ".gen/\n"}.items():
+        repo.write(path, text)
+
+
+def _web_app(repo: Repo) -> None:
+    repo.write("app.py", "from flask import Flask\n\napp = Flask(__name__)\n\n\n@app.route('/pay')\ndef pay():\n    return 'ok'\n")
+    repo.write(".gitignore", ".code-intel.toml\n")
+
+
+def _package_with_a_compiled_part(repo: Repo) -> None:
+    repo.write("fast/__init__.py", "")
+    repo.write("use.py", "from fast import _speed\n\n\ndef go():\n    return _speed.go()\n")
+    repo.write(".gitignore", "*.so\n_speed/\n")
+
+
+def _crate(held: bool) -> Step:
+    def step(repo: Repo) -> None:
+        for path, text in CRATE.items():
+            repo.write(path, text)
+        repo.write(".gitignore", "Cargo.toml\n")
+        if held:
+            repo.git("add", "-f", "Cargo.toml")
+
+    return step
+
+
+def _ignored_setup(repo: Repo) -> None:
+    repo.write("setup.py", "from setuptools import setup\n\nsetup(name='x')\n")
+    repo.write(".gitignore", "setup.py\n")
+
+
+def _links_out(name: str, text: str) -> Step:
+    """``name`` is a link to a file of its own beside the repository, which holds ``text``."""
+
+    def step(repo: Repo) -> None:
+        outside = repo.path.parent / f"outside_{Path(name).name}"
+        outside.write_text(text)
+        _link(repo, name, str(outside))
+
+    return step
+
+
+GUIDE = "# Hooks\n\nWhat a sale runs.\n"
+
+
+def _ignored_guide_links_out(repo: Repo) -> None:
+    repo.write(".gitignore", "AGENTS.md\n")
+    _links_out("hooks/AGENTS.md", GUIDE)(repo)
+
+
+def _file_replaces_the_guide(repo: Repo) -> None:
+    (repo.path / "hooks/AGENTS.md").unlink()
+    repo.write("hooks/AGENTS.md", GUIDE)
+
+
+def _crate_manifest_links_out(repo: Repo) -> None:
+    for path, text in CRATE.items():
+        repo.write(path, text)
+    _links_out("Cargo.toml", CRATE["Cargo.toml"])(repo)
+
+
+def _git(*args: str) -> Step:
+    def step(repo: Repo) -> None:
+        repo.git(*args)
+
+    return step
+
+
+#: ``main`` calls the crate's own library by its name, which only the manifest gives
+CRATE = {
+    "Cargo.toml": '[package]\nname = "counter"\nversion = "0.1.0"\nedition = "2021"\n',
+    "src/lib.rs": "pub fn next_total() -> i32 {\n    42\n}\n",
+    "src/main.rs": "fn main() {\n    counter::next_total();\n}\n",
+}
+
+NOT_IN_GIT = {
+    "settings appear": (_web_app, [_named(".code-intel.toml", '[frameworks]\ndisabled = ["flask"]\n')]),
+    "settings go": (_web_app, [_named(".code-intel.toml", '[frameworks]\ndisabled = ["flask"]\n'), _deleted(".code-intel.toml")]),
+    "an extended tsconfig appears in an ignored folder": (_generated_aliases, [lambda repo: _aliases(repo, "new")]),
+    "it is edited": (_generated_aliases, [lambda repo: _aliases(repo, "old"), lambda repo: _aliases(repo, "new")]),
+    "it goes": (_generated_aliases, [lambda repo: _aliases(repo, "old"), _deleted("packages/web/.gen/tsconfig.json")]),
+    "a compiled module appears": (_package_with_a_compiled_part, [_named("fast/_speed.cpython-312-darwin.so", "")]),
+    "a folder of that name appears": (_package_with_a_compiled_part, [_named("fast/_speed/data.txt", "")]),
+    "setup.py stays on disk": (
+        _named("setup.py", "from setuptools import setup\n\nsetup(name='x')\n"),
+        [_git("rm", "-q", "--cached", "setup.py")],
+    ),
+    "setup.py joins git unchanged": (_ignored_setup, [_git("add", "-f", "setup.py")]),
+    "Cargo.toml joins git unchanged": (_crate(held=False), [_git("add", "-f", "Cargo.toml")]),
+    "Cargo.toml leaves git and stays on disk": (_crate(held=True), [_git("rm", "-q", "--cached", "Cargo.toml")]),
+}
+
+
+#: a link that leads out of the repository: a source file behind it is not read, a project file is
+LINKS_OUT = {
+    "a source file becomes one": (_named("shop.py", STORES), [_links_out("shop.py", FORGETS)]),
+    "it was one": (_links_out("shop.py", STORES), [lambda repo: (repo.path / "shop.py").unlink(), _named("shop.py", STORES)]),
+    "a project file behind one is edited": (
+        _crate_manifest_links_out,
+        [_links_out("Cargo.toml", CRATE["Cargo.toml"].replace("counter", "other"))],
+    ),
+    "a guide becomes one": (_named("hooks/AGENTS.md", GUIDE), [_links_out("hooks/AGENTS.md", GUIDE)]),
+    "a guide of the same text replaces one, in no commit": (
+        _ignored_guide_links_out,
+        [_file_replaces_the_guide],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", LINKS_OUT)
+def test_an_update_sees_a_link_out_of_the_repository_come_and_go(tmp_path: Path, name: str) -> None:
+    before, changes = LINKS_OUT[name]
+    steps = [("base", _base), ("before", before), *((f"dirty_{n}", step) for n, step in enumerate(changes))]
+    for step in run_replay(tmp_path, [*steps, ("dirty_edit", _named("hooks/other.py", "x = 3\n"))]):
+        assert step.diff.empty, (step.name, step.diff.summary())
+        assert step.db_diff == "", (step.name, step.db_diff)
+        assert step.strict == [], (step.name, [str(v) for v in step.strict])
+
+
+@pytest.mark.parametrize("name", NOT_IN_GIT)
+def test_an_update_sees_a_file_git_does_not_hold(tmp_path: Path, name: str) -> None:
+    before, changes = NOT_IN_GIT[name]
+    steps = [("base", _base), ("before", before), *((f"dirty_{n}", step) for n, step in enumerate(changes))]
+    results = run_replay(tmp_path, [*steps, ("dirty_edit", _named("hooks/other.py", "x = 3\n"))])
+    for step in results:
+        assert step.diff.empty, (step.name, step.diff.summary())
+        assert step.db_diff == "", (step.name, step.db_diff)
+        assert step.strict == [], (step.name, [str(v) for v in step.strict])
+    assert results[-1].incremental_path_taken  # what git does not hold is no reason to rebuild every time
+
+
+def _manifest(db: Path) -> str:
+    return (graph_dir(db) / "manifest.json").read_text()
+
+
+def _build(repo: Repo, db: Path, *options: str) -> str:
+    done = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *options])
+    assert done.exit_code == 0, done.output
+    return done.output
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["in git", "not in git"])
+def test_no_digest_of_a_file_outside_the_repository_is_kept(tmp_path: Path, held: bool) -> None:
+    text = "[project]\nname = 'another'\n"
+    repo = Repo(tmp_path / "repo")
+    _base(repo)
+    repo.commit("base")
+    _links_out("pyproject.toml", text)(repo)
+    if held:
+        repo.commit("a link")
+    _build(repo, tmp_path / "out" / "graph.db")
+    kept = _manifest(tmp_path / "out" / "graph.db")
+    assert '"pyproject.toml"' in kept  # an update still notices when it changes
+    assert hashlib.sha256(text.encode()).hexdigest() not in kept
+
+
+def test_a_name_that_is_no_utf8_stops_no_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linux allows any bytes in a name. A Mac's disk does not, so git's answer is given them here."""
+    real = shutil.which("git")
+    fake = tmp_path / "bin" / "git"
+    fake.parent.mkdir()
+    fake.write_text(f"""#!/bin/sh
+"{real}" "$@" || exit $?
+case "$*" in *--ignored*) ;; *ls-files*--others*) printf 'caf\\351/AGENTS.md\\0caf\\351.py\\0' ;; esac
+""")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    repo = Repo(tmp_path / "repo")
+    _base(repo)
+    repo.commit("base")
+    db = tmp_path / "out" / "graph.db"
+    _build(repo, db)
+    repo.write("hooks/other.py", "x = 3\n")
+    assert "Incremental build complete" in _build(repo, db, "--incremental", "--verbose")

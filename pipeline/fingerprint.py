@@ -17,17 +17,17 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pipeline
-from pipeline.file_state import FileState, file_state
+from pipeline.file_state import FOLDER, MISSING, FileState, as_read, aside, file_state, is_source, outside
 from pipeline.file_walker import DEFAULT_EXTENSIONS  # noqa: F401 — available for future use
 from pipeline.languages import load_plugins
 from pipeline.repo_files import RepoReads
-from pipeline.scan import ScanContext
+from pipeline.scan import ScanContext, leads_out
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS, _should_exclude
 
@@ -225,30 +225,54 @@ def source_states(
     some plug-in reads. The root's own TS/JS counts when the graph holds it at its real paths. A file whose stamp is
     still the one in ``stored`` is not read. Raises when git cannot list the files.
 
-    The other files are those of a name looked for, wherever git tracks one, and those a stage read untracked.
+    The other files are those of a name looked for, tracked by git or not, with one list for the whole tree. That list
+    does not open a folder that git ignores, so a file looked for in vain in a folder without tracked files counts as
+    ``MISSING`` (``extends`` of a generated ``.svelte-kit/tsconfig.json``). One behind a link that leads out of the
+    repository keeps no digest.
     """
     stored = stored or {}
     plugins = [p for p in load_plugins() if ts_at_real_paths or p.id != "typescript"]
-    sides: list[tuple[str, Path, str, Callable[[str], bool]]] = [
-        ("be", repo_path, "", lambda rel: any(p.owns(rel) for p in plugins))
-    ]
+    sides: list[tuple[str, Path, str, Callable[[str], bool]]] = [("be", repo_path, "", lambda rel: any(p.owns(rel) for p in plugins))]
     if frontend_root is not None and frontend_root.exists():
         sides.append(("fe", frontend_root, "frontend/", _is_ts_source))
     states: dict[str, FileState] = {}
     for side, root, mount, owned in sides:
         source = scan.source_predicate(side, owned)
         tracked = set(scan.scanner.files(root))
+        folders = _folders(tracked)
         untracked = set(scan.scanner.untracked(root))
         untracked |= {p.relative_to(root).as_posix() for p in looked_for.states if p.is_relative_to(root)}
-        untracked |= {p.removeprefix(mount) for p in stored if p.startswith(mount) and not owned(p.removeprefix(mount))}
+        untracked |= {
+            rel for p, state in stored.items() if p.startswith(mount) and not (owned(rel := p.removeprefix(mount)) and is_source(state))
+        }
+        linked = set(leads_out(root, [rel for rel in untracked - tracked if looked_for.includes(rel)]))
         for rel in tracked | untracked:
-            if not (rel in tracked and source(rel)) and not looked_for.includes(rel):
+            indexed = rel in tracked and source(rel)
+            if not indexed and not looked_for.includes(rel):
                 continue
             path = root / rel
-            state = looked_for.states.get(path) or scan.scanner.state(path, stored.get(mount + rel))
+            if rel.endswith("/"):
+                state = FOLDER
+            elif rel in linked:
+                state = outside(path, looked_for.states.get(path))
+            else:
+                state = looked_for.states.get(path) or scan.scanner.state(path, as_read(stored.get(mount + rel)))
+            if state is None and not indexed and rel.rpartition("/")[0] not in folders:
+                state = MISSING
+            elif state is not None and rel not in linked and not indexed and (owned(rel) or rel not in tracked):
+                state = aside(state)
             if state is not None:
-                states[mount + rel] = state
+                states[mount + rel.removesuffix("/")] = state
     return states
+
+
+def _folders(files: Iterable[str]) -> set[str]:
+    """Every folder around one of the files, the root (``""``) too."""
+    found = {""}
+    for path in files:
+        while (path := path.rpartition("/")[0]) not in found:
+            found.add(path)
+    return found
 
 
 def changed_sources(stored: Mapping[str, FileState], now: Mapping[str, FileState]) -> ChangedFileSet:

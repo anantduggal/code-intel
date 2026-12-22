@@ -14,7 +14,12 @@ import means. An update looked only at source files. When one of these changed a
 - **A stage asks for such a file through `pipeline/repo_files.py`**, which notes the *name* it looked for, found or not. The
   manifest keeps the names (`looked_for`) and, in `read_files`, the state of each file that has one.
 - **An update compares every file of a noted name**, in any folder, so a new `setup.py` is seen too. Files git does not track
-  yet count, since a stage reads them from disk.
+  count, ignored or not, since a stage reads them from disk. Joining or leaving git is a change too, with the same bytes: a
+  `Cargo.toml` names a crate only while git holds it. Git lists an ignored folder as one entry, so `node_modules`
+  costs nothing. What was looked for in vain in a folder without tracked files is recorded as missing: `extends` of
+  `.svelte-kit/tsconfig.json`, which a tool writes later.
+- **A file behind a link that leads out of the repository keeps no digest**, only its stamp: some stages read such a project
+  file, but nothing of its text should stay with the graph.
 - **What it does depends on who asked.** A name asked for only by stages that run over the whole graph (communities,
   processes, dead code) runs those again. A name that decides links leads to a full build, because an update resolves only the
   changed files.
@@ -32,11 +37,11 @@ import means. An update looked only at source files. When one of these changed a
 ## Evidence
 
 `test_update_sees_every_change.py`: seven of its cases change one such file and compare the update with a full build on every
-stored column; all seven failed before. For the project files the test first checks that the change does move a link.
+stored column; all seven failed before. For the project files the test first checks that the change does move a link. Eleven
+more change a file that git does not hold, and five a link that leads out of the repository.
 
 ## Consequences
 
 - A commit that touches a packaging file is a full build where it was an update, which could be wrong. In the last 1,000
   commits of click that is 50, of Django 10, of CPython 1. Most of them do not change what decides links (a version, a
   dependency), so comparing that instead of the file is the next step if it matters.
-- A new file that git ignores, in a folder below the root, is still not seen until the next full build.

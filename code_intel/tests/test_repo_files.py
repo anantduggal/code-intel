@@ -67,6 +67,7 @@ LISTS_FOLDERS = {
 # The functions that touch other files without the helper. The walk sizes every tracked file and runs in every update, the
 # recorder takes states, and the build reads its configuration before it starts. The others ask the helper for the file first.
 TOUCHES_FILES = {
+    "pipeline/file_state.py:_stamp",
     "pipeline/file_state.py:file_state",
     "pipeline/file_walker.py:count_lines",
     "pipeline/file_walker.py:walk_repo",

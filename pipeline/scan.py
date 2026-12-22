@@ -227,10 +227,11 @@ class Scanner:
         return self._cache[key]
 
     def untracked(self, root: Path) -> list[str]:
-        """Files under *root* that git neither tracks nor ignores: no source file, but a stage may read one
-        (a new ``pyproject.toml``)."""
+        """Files under *root* that git does not track: no source file, but a stage may read one (a new
+        ``pyproject.toml``). A folder that git ignores as a whole is one entry, ending in ``/``."""
         if root not in self._untracked:
-            self._untracked[root] = _ls_files(root, "--others", "--exclude-standard")
+            ignored = _ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory")
+            self._untracked[root] = _ls_files(root, "--others", "--exclude-standard") + ignored
         return self._untracked[root]
 
     def state(self, path: Path, stored: FileState | None = None) -> FileState | None:
