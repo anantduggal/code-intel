@@ -158,6 +158,7 @@ def test_a_graph_pickled_before_import_sources_were_kept_is_no_incremental_base(
         "be_commit_sha": "aaa111",
         "fe_commit_sha": "",
         "build_timestamp": "2026-01-01T00:00:00Z",
+        "languages_off": [],
         "graph_format": GRAPH_FORMAT,  # current, so the missing sources are the only reason to rebuild
     }
     (tmp_path / "manifest.json").write_text(json.dumps({**manifest, "node_count": 0, "edge_count": 0, "symbol_names": []}))

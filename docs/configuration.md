@@ -43,6 +43,7 @@ out by `[languages]` or `--no-language` is not built.
   as before, and prints a warning. For a frontend in another repository, list both as `[[repos]]` (below).
 - `--incremental` in a repository with TypeScript/JavaScript stays incremental for Python changes. A changed TS/JS
   file rebuilds in full, as a changed Go, Rust or Java file does.
+- `--incremental` with other languages than the last build, by `[languages]` or `--no-language`, builds everything again.
 - A repository that tracks any TS/JS gets it built, so a Python project's bundled or static `.js` files join its
   graph too. Leave them out with an `exclude` pattern.
   ([decision 0053](decisions/0053-ts-js-at-its-real-paths.md))
