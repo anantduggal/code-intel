@@ -151,6 +151,16 @@ def test_dogfood_job_builds_and_checks_this_repo() -> None:
     assert checkout.get("with", {}).get("fetch-depth") == 0, "the PR comparison needs the base commit"
 
 
+def test_changelog_check_reads_all_open_pr_heads_and_propagates_lookup_failures() -> None:
+    job = _load("test.yml")["jobs"]["dogfood"]
+    assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
+    step = next(s for s in job["steps"] if "tools/changelog.py" in s.get("run", ""))
+    assert step["if"] == "github.event_name == 'pull_request'"
+    assert step["shell"] == "bash"  # Actions enables pipefail for an explicit bash shell.
+    assert "gh api --paginate" in step["run"] and ".[].head.sha" in step["run"]
+    assert "python3 tools/changelog.py --pull-request" in step["run"]
+
+
 # Every workflow and composite action, as GitHub reads them. GitHub substitutes `${{ ... }}` in a run script before the
 # shell sees it, comment lines included, and refuses to load a file whose expression is empty or unclosed: the whole
 # workflow or action then fails at load time ("An expression was expected"), on every run, with no step output.

@@ -14,10 +14,10 @@ LOG = Path("CHANGELOG.md")
 CHANGES = Path("changes")
 
 
-def check_pr(base: str) -> None:
-    """The first parent of a PR merge is its tested base, even if main has since moved."""
+def check_pr(base: str, head: str = "HEAD") -> None:
+    """Require this PR to add one entry without modifying the notes it inherited."""
     result = subprocess.run(
-        ["git", "diff", "--no-renames", "--name-status", "-z", "--end-of-options", base, "HEAD", "--", str(LOG), str(CHANGES)],
+        ["git", "diff", "--no-renames", "--name-status", "-z", "--end-of-options", base, head, "--", str(LOG), str(CHANGES)],
         capture_output=True,
         text=True,
         check=True,
@@ -26,6 +26,19 @@ def check_pr(base: str) -> None:
         case ["A", name, ""] if Path(name).parent == CHANGES and Path(name).suffix == ".md":
             return
     raise ValueError("Add one changes/<name>.md and leave CHANGELOG.md and existing entries unchanged.")
+
+
+def check_merge(open_heads: set[str]) -> None:
+    """GitHub merges the PR tip (second parent) into the tested base (first parent)."""
+    history = subprocess.run(
+        ["git", "rev-list", "--first-parent", "HEAD^1..HEAD^2"], capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+    # Skip the PR's own tip. A stacked PR owns the commits above the nearest open parent.
+    for commit in history[1:]:
+        if commit in open_heads:
+            check_pr(commit, "HEAD^2")
+            return
+    check_pr("HEAD^1")
 
 
 def render() -> tuple[str, list[Path]]:
@@ -69,13 +82,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--base", help="check the PR diff against this commit")
+    mode.add_argument("--pull-request", action="store_true", help="check a GitHub merge with open PR commit IDs on stdin")
     mode.add_argument("--apply", action="store_true", help="update CHANGELOG.md and consume the entries in a release checkout")
     args = parser.parse_args()
     try:
-        if args.base:
+        if args.pull_request:
+            check_merge(set(sys.stdin.read().splitlines()))
+        elif args.base:
             check_pr(args.base)
         text, paths = render()
-        if args.base:
+        if args.base or args.pull_request:
             return 0
         if not args.apply:
             sys.stdout.write(text)
