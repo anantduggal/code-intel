@@ -115,7 +115,7 @@ def format_diff_impact(
     parts += _report_lines(radius, include)
     if include_hints:
         found = _tier_total(radius.merged) + sum(len(_places(x)) for x in change.removed.listed)
-        parts.append(diff_impact_hints(found, len(radius.symbols), radius.capped))
+        parts.append(diff_impact_hints(found, len(radius.merged["WILL BREAK"]), radius.capped))
     return "\n".join(parts)
 
 
@@ -193,7 +193,7 @@ def _header_lines(radius: _BlastRadius) -> list[str]:
         lines = [
             f"# Diff Impact ({_MAX_CHANGED_SYMBOLS} of {changed} symbols, capped at {_MAX_CHANGED_SYMBOLS})\n",
             f"*{code} symbols changed in code (showing top {_MAX_CHANGED_SYMBOLS} by caller count). "
-            "Use detect_changes for full list, then impact on specific symbols.*\n",
+            "Pass a narrower ref to see the others, or run impact on one of them.*\n",
         ]
     else:
         lines = [f"# Diff Impact ({changed} changed symbols)\n"]
@@ -211,7 +211,7 @@ def _removed_lines(removed: list[dict[str, Any]]) -> list[str]:
     """What the diff removed and code still uses. It is always shown: a use at module level is in no tier, and one on an
     object of unknown class is in none either."""
     lines: list[str] = []
-    for key, title in (("referenced_by", "Removed, but still used"), ("unclear", "Removed names used on objects of unknown class")):
+    for key, title in (("referenced_by", "Removed, but still used"), ("unclear", "Unclear uses of removed names")):
         used = [x for x in removed if x[key]]
         if not used:
             continue

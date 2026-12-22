@@ -3,7 +3,7 @@
 The traversal is ``impact._batch_bfs`` (reverse CALLS, confidence tiers); this module only decides what to say:
 
 1. one line with the size of the change: symbols, files, tests;
-2. the production code affected, most certain first (tier, then hops), grouped by file, with names that the
+2. the production code affected, most certain first (then the fewest hops), grouped by file, with names that the
    other tools accept back;
 3. the tests to run, as files;
 4. how complete the answer is: "no callers found" is not proof of safety, and a depth cut makes it a lower bound.

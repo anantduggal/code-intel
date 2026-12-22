@@ -145,12 +145,12 @@ def _removed(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
 
 
 def _unclear(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
-    unclear = [x for x in r.get("removed", []) if x.get("unclear") and not x.get("covered_by_checks")]
+    unclear = [x for x in r.get("removed", []) if x.get("unclear")]
     if not unclear:
         return []
     uses = sum(len(ref["lines"]) for x in unclear for ref in x["unclear"])
     rows = [[f"`{x['name']}`", f"`{x['file_path']}:{x['old_line']}` (old)", _still_named_in(x["unclear"], links)] for x in unclear[:limit]]
-    intro = [f"#### Removed names used on objects of unknown class ({uses})", "", "The code does not say whether these are the removed ones:", ""]
+    intro = [f"#### Unclear uses of removed names ({uses})", "", "The code does not say whether these are the removed ones:", ""]
     return _list(intro, ["name", "was defined", "used in"], rows, len(unclear) - limit)
 
 

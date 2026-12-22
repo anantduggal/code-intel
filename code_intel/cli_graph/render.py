@@ -222,7 +222,7 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
                   styles=["bold red"] * min(limit, len(removed)), more=max(0, len(removed) - limit))
     unclear = [x for x in r.get("removed", []) if x.get("unclear")]
     if unclear:
-        out.table(f"Removed names used on objects of unknown class ({c['unclear_uses']} uses): check these",
+        out.table(f"Unclear uses of removed names ({c['unclear_uses']}): check these",
                   ["name", "was defined", "used at"],
                   [[x["name"], f"{x['file_path']}:{x['old_line']} (old)",
                     ", ".join(f"{ref['file_path']}:{line}" for ref in x["unclear"] for line in ref["lines"][:3])]

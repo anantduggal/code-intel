@@ -41,7 +41,7 @@ def changes_payload(adapter: KuzuAdapter, repo_path: str, ref: str | None, max_d
         return {"status": "bad_ref", "error": bad_ref_message(exc).strip().replace("**", "")}
     change = read_change(adapter, repo_path, ref)
     changed = change.changed
-    roots, _capped = _cap_changed(adapter, change.code)  # the tool's most-called few when there are more
+    roots, capped = _cap_changed(adapter, change.code)  # the tool's most-called few when there are more
     found = dependents(adapter, roots, change.removed, depth).merged
     merged = tiers_of(found)
     affected = _affected_rows(merged, {sid: e["roots"] for sid, e in found.items()}, {s["id"] for s in changed})
@@ -53,11 +53,12 @@ def changes_payload(adapter: KuzuAdapter, repo_path: str, ref: str | None, max_d
         "other_files": other_files,
         "changed": changed[:CHANGES_MAX_SYMBOLS],
         "changed_total": len(changed),
-        "analysed": len(roots),
+        "analysed": len(roots) if capped else len(changed),
         "counts": {t: len(merged[t]) for t in _TIER_ORDER},
         "total": len(affected),
         "truncated": len(affected) > CHANGES_MAX_SYMBOLS,
         "affected": affected[:CHANGES_MAX_SYMBOLS],
+        "removed": [x for x in change.removed.listed if x["referenced_by"] or x["unclear"]],
     }
 
 

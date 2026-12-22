@@ -93,6 +93,6 @@ def test_more_than_25_changes_are_capped_and_the_title_says_so(tmp_path, monkeyp
     assert reply(_load(graph, tmp_path), monkeypatch, ["many.py"]) == (
         "# Diff Impact (25 of 26 symbols, capped at 25)\n\n"
         "*26 symbols changed in code (showing top 25 by caller count). "
-        "Use detect_changes for full list, then impact on specific symbols.*\n\n"
+        "Pass a narrower ref to see the others, or run impact on one of them.*\n\n"
         "**0 symbols affected** -- 0 processes impacted\n"
     )

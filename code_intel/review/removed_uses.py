@@ -24,6 +24,7 @@ from code_intel.constants import BUILTIN_BLOCKLIST, NodeKind
 from code_intel.models import Node
 from code_intel.review.checks import _COMMON_NAMES, _external_may_define, class_id_of, code_uses, module_file, qual_of
 from code_intel.review.linemap import Diff
+from code_intel.review.listed import DEFS
 from code_intel.review.snapshot import git
 from code_intel.review.sources import WORKTREE, read_blob
 
@@ -37,7 +38,6 @@ _FAMILIES = (
     frozenset({".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp"}),
 )
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
-_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 
 class Verdict(StrEnum):
@@ -88,7 +88,7 @@ def _grep(repo: Path, head: str, names: list[str]) -> dict[str, dict[str, dict[i
     if not names:
         return {}
     args = ("grep", "-z", "-n", "-I", "-w", "-F", *at, *(a for n in names for a in ("-e", n)), *rev, "--")
-    rows = str(git(repo, *args, check=False))  # git grep exits 1 when nothing matches
+    rows = str(git(repo, *args, ok=(0, 1)))  # 1: nothing matches
     known = set(names)
     for row in rows.split("\n"):
         path, _, rest = row.partition("\0")
@@ -127,9 +127,10 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]], with_its_
         module = head.module(path)
         if module is not None:
             out += _in_module(head, module, gone, member, distinctive)
-    if member is not None:
-        attribute = re.compile(rf"\.{re.escape(gone.name)}\b")
-        out += [Use(p, ln, Verdict.UNCLEAR) for p in order[MAX_FILES:] for ln, text in hits[p].items() if attribute.search(text)]
+    attribute = re.compile(rf"\.{re.escape(gone.name)}\b")
+    for path in order[MAX_FILES:]:
+        lines = code_uses(head.text(path).splitlines(), gone.name, python=True)
+        out += [Use(path, ln, Verdict.UNCLEAR) for ln in lines if member is None or attribute.search(hits[path].get(ln, ""))]
     return sorted(set(out), key=lambda u: (u.path, u.line))
 
 
@@ -171,7 +172,7 @@ class _Ref:
 
     @property
     def owners(self) -> tuple[int, ...]:
-        return tuple(s.lineno for s in self.scopes if isinstance(s, _DEFS))
+        return tuple(s.lineno for s in self.scopes if isinstance(s, DEFS))
 
 
 def _name_verdict(head: _Head, module: _Module, ref: _Ref, gone: Node) -> Verdict | None:
@@ -253,7 +254,7 @@ class _Module:
 
         def walk(body: list[ast.stmt], prefix: str) -> None:
             for node in body:
-                if isinstance(node, _DEFS):
+                if isinstance(node, DEFS):
                     if isinstance(node, ast.ClassDef):
                         out.setdefault(prefix + node.name, node)
                     walk(node.body, f"{prefix}{node.name}.")
@@ -271,7 +272,7 @@ class _Module:
         todo: list[tuple[ast.AST, tuple[ast.AST, ...]]] = [(self.tree, ())]
         while todo:
             node, scopes = todo.pop()
-            if isinstance(node, (*_DEFS, ast.Lambda)):
+            if isinstance(node, (*DEFS, ast.Lambda)):
                 scopes = (*scopes, node)
             todo.extend((child, scopes) for child in ast.iter_child_nodes(node))
             ref = self._reference(node, name, aliases, scopes)
@@ -304,7 +305,7 @@ def _bound(body: list[ast.stmt]) -> set[str]:
     todo: list[ast.AST] = list(body)
     while todo:
         node = todo.pop()
-        if isinstance(node, _DEFS):
+        if isinstance(node, DEFS):
             out.add(node.name)
             continue
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -525,7 +526,7 @@ class _Head:
         at = next((i for i in range(len(scopes) - 1, -1, -1) if isinstance(scopes[i], ast.ClassDef)), None)
         if at is None or at == len(scopes) - 1:
             return None
-        qual = ".".join(s.name for s in scopes[: at + 1] if isinstance(s, _DEFS))
+        qual = ".".join(s.name for s in scopes[: at + 1] if isinstance(s, DEFS))
         return f"{module.path}:{qual}:{NodeKind.CLASS}"
 
     def _name(self, module: _Module, name: str, scopes: tuple[ast.AST, ...]) -> _Thing | None:
@@ -685,7 +686,7 @@ def _own_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
     while todo:
         node = todo.pop()
         yield node
-        if not isinstance(node, (*_DEFS, ast.Lambda)):
+        if not isinstance(node, (*DEFS, ast.Lambda)):
             todo.extend(ast.iter_child_nodes(node))
 
 

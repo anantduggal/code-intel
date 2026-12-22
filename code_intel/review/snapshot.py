@@ -51,13 +51,13 @@ _CACHE_VERSION = "review-snapshot-1"
 
 
 def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin: str | None = None,
-        timeout: float = 120) -> str | bytes:
+        timeout: float = 120, ok: tuple[int, ...] = (0,)) -> str | bytes:
     """Run git in *repo*; ``--`` guards are the caller's job for paths, refs are validated by rev-parse first. Text
     output replaces the bytes it cannot decode, as worktree reads do: a file in another encoding must not stop a
-    review."""
+    review. *ok*: the exit codes that are no failure."""
     res = subprocess.run(["git", *args], cwd=repo, capture_output=True, check=False, text=not binary,
                          errors=None if binary else "replace", input=stdin, timeout=timeout)
-    if check and res.returncode != 0:
+    if check and res.returncode not in ok:
         err = res.stderr if isinstance(res.stderr, str) else res.stderr.decode(errors="replace")
         raise RuntimeError(f"git {' '.join(args[:3])} failed: {err.strip()[:300]}")
     return res.stdout

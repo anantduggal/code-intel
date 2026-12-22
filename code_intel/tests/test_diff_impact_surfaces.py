@@ -67,5 +67,29 @@ def test_a_use_in_no_tier_is_in_the_short_reply_too(tmp_path):
     adapter.init_db(read_only=True)
     reply = format_diff_impact(adapter, str(tmp_path / "repo"), SPEC, 3, "")
     assert "## Removed, but still used (1)\n\n- fetch_rate (was lib/core.py:5): app/rate.py:1, app/rate.py:3\n" in reply
-    assert "## Removed names used on objects of unknown class (1)\n\n- apply_rule (was lib/core.py:10): app/bill.py:3\n" in reply
-    assert "safe to ship" not in reply
+    assert "## Unclear uses of removed names (1)\n\n- apply_rule (was lib/core.py:10): app/bill.py:3\n" in reply
+    assert "safe to ship" not in reply and "Review WILL BREAK symbols first" not in reply
+    overlay = changes_payload(adapter, str(tmp_path / "repo"), SPEC)
+    assert (overlay["changed_total"], overlay["counts"]["WILL BREAK"]) == (0, 0)
+    assert {x["name"]: (x["referenced_by"], x["unclear"]) for x in overlay["removed"]} == {
+        "fetch_rate": ([{"file_path": "app/rate.py", "lines": [1, 3]}], []),
+        "apply_rule": ([], [{"file_path": "app/bill.py", "lines": [3]}]),
+    }
+
+
+def test_the_overlay_says_it_analysed_fewer_symbols_only_when_a_cap_applied(tmp_path, monkeypatch):
+    head = LIB.replace("def keep(x):\n", 'def keep(x):\n    """Keep."""\n').replace("return 1", "return 2")
+    overlay = _surfaces(tmp_path, {}, {"lib/core.py": head})[2]
+    assert (overlay["changed_total"], overlay["analysed"]) == (2, 2)
+    monkeypatch.setattr("code_intel.mcp.tools.diff_impact._MAX_CHANGED_SYMBOLS", 1)
+    many = _surfaces(tmp_path / "many", {}, {"lib/core.py": LIB.replace("return x", "return x + 1")})[2]
+    assert many["changed_total"] > many["analysed"] == 1
+
+
+def test_a_changed_symbol_lists_its_callers_through_a_base_class(tmp_path):
+    base = {"app/run.py": "from lib.core import Rule\n\n\ndef run(rules):\n    return Rule().other()\n"}
+    lib = LIB + "\n\nclass Own(Rule):\n    def other(self):\n        return 3\n"
+    report, reply, _ = _surfaces(tmp_path, {**base, "lib/core.py": lib}, {"lib/core.py": lib.replace("return 3", "return 4")})
+    assert "run" in {r["name"] for rows in report["tiers"].values() for r in rows}
+    own = reply[reply.index("## Per-Symbol Breakdown") :]
+    assert "run" in own and ": 0 affected" not in own

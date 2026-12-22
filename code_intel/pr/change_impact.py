@@ -11,7 +11,7 @@ from code_intel.advanced.graphview import as_view
 from code_intel.advanced.trace import OVERRIDE_CONFIDENCE
 from code_intel.cli_graph.queries import hub_scores, merge_tiers
 from code_intel.mcp.tools.impact import _TIER_ORDER, _affected_symbol, _batch_bfs, _batch_query_callers, _classify_tier
-from code_intel.pr.diff import touched_in_graph
+from code_intel.pr.diff import DiffError, touched_in_graph
 from code_intel.pr.removed import RemovedImpact, removed_impact
 from code_intel.review.removed_uses import is_dunder, unnoticed
 from code_intel.review.touched import range_diff, touched_symbols
@@ -37,9 +37,13 @@ class Dependents:
 
 
 def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
-    """What the diff ``spec`` names in ``repo`` changed and removed, as the graph (built at its new side) has it."""
+    """What the diff ``spec`` names in ``repo`` changed and removed, as the graph (built at its new side) has it.
+    :class:`DiffError` when ``spec`` does not name the two sides of a diff."""
     root = Path(repo)
-    diff = range_diff(root, spec)
+    try:
+        diff = range_diff(root, spec)
+    except ValueError as exc:
+        raise DiffError(str(exc)) from exc
     touched = touched_symbols(root, diff)
     changed = touched_in_graph(adapter, touched.symbols)
     callers = hub_scores(adapter, [c["id"] for c in changed])
@@ -56,6 +60,8 @@ def dependents(adapter: Any, seeds: list[dict[str, Any]], removed: RemovedImpact
     merged = merge_tiers(per_seed)
     for row, seed in _through_base(adapter, seeds):
         _add_direct(merged, row, {seed})
+        if all(row["id"] != s["id"] for tier in per_seed[seed].values() for s in tier):
+            per_seed[seed][_classify_tier(row["path_confidence"], row["path_confidence"])].append(row)
     for user in removed.users.values():
         _add_direct(merged, {k: v for k, v in user.items() if k != "uses"}, user["uses"])
     return Dependents(per_seed, merged)

@@ -22,7 +22,7 @@ from code_intel.review.linemap import Diff, LineIndex, git_diff
 from code_intel.review.own_code import Definition, dropped_attributes, python_code, quiet_lines
 from code_intel.review.removed_uses import is_dunder
 from code_intel.review.scratch import ScratchDir
-from code_intel.review.snapshot import _plans, resolve_ref
+from code_intel.review.snapshot import _plans, git, resolve_ref
 from code_intel.review.sources import WORKTREE, Snapshot, read_blob
 from pipeline.languages.base import LanguagePlugin
 from pipeline.parse_cache import with_parse_session
@@ -50,9 +50,18 @@ class Touched:
 
 
 def range_diff(repo: Path, spec: str | None) -> Diff:
-    """The diff a range names (as :func:`code_intel.review.engine.parse_range` reads it), with both ends resolved."""
-    base, head = parse_range(repo, spec)
+    """The diff a range names (as :func:`code_intel.review.engine.parse_range` reads it, or git's own form for one commit,
+    ``A^!`` or ``A^-``), with both ends resolved."""
+    base, head = _one_commit(repo, spec) or parse_range(repo, spec)
     return git_diff(repo, resolve_ref(repo, base), head if head == WORKTREE else resolve_ref(repo, head))
+
+
+def _one_commit(repo: Path, spec: str | None) -> tuple[str, str] | None:
+    """(parent, commit) of ``A^!`` or ``A^-`` for a commit with one parent; None for any other spec."""
+    if not spec or spec.startswith("-") or not spec.endswith(("^!", "^-")):
+        return None
+    revs = str(git(repo, "rev-parse", "--revs-only", "--end-of-options", spec, check=False)).split()
+    return (revs[1][1:], revs[0]) if len(revs) == 2 and revs[1].startswith("^") else None
 
 
 def touched_symbols(repo: Path, diff: Diff) -> Touched:

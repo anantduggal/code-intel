@@ -11,7 +11,9 @@ import pytest
 from code_intel.cli_graph.render import Out, render_report
 from code_intel.pr.markdown import render_markdown
 from code_intel.pr.removed import removed_impact
+from code_intel.review.findings import _mark_covered
 from code_intel.review.linemap import Diff
+from code_intel.review.removed_uses import named_in_code
 from code_intel.tests.test_pr_report import _report
 
 LIB = """def keep(x):
@@ -170,6 +172,7 @@ def test_a_receiver_that_now_gets_the_inherited_method_is_likely_affected(tmp_pa
     assert [(r["name"], r["via"]) for r in report["tiers"]["likely_affected"]] == [("bill", "REMOVED")]
 
 
+MEMBER_USER = "from lib.core import Rule\n\n\ndef sure(x):\n    return Rule().apply_rule(x)\n"
 UNSETTLED = {
     "an object of unknown class": (TWIN, "def bill(rules, x):\n    for rule in rules:\n        rule.apply_rule(x)\n", 3),
     "a base outside the repository": (
@@ -237,6 +240,38 @@ def test_the_removed_section_lists_what_is_gone_everywhere_or_still_used_most_us
     assert [(x["name"], x["old_line"]) for x in report["removed"]] == [("fetch_rate", 5), ("apply_rule", 10), ("unused", 22)]
 
 
+@pytest.mark.parametrize(
+    ("name", "user"),
+    [("fetch_rate", FUNCTION_USERS["from import"]), ("apply_rule", UNSETTLED["an object of unknown class"][1])],
+)
+def test_a_use_in_a_file_past_the_limit_is_unclear(tmp_path, monkeypatch, name, user):
+    monkeypatch.setattr("code_intel.review.removed_uses.MAX_FILES", 1)
+    report = _impact(tmp_path, {**TWIN, "app/a.py": user, "app/b.py": user + f"# {name}\n"}, {})
+    (gone,) = (x for x in report["removed"] if x["name"] == name)
+    lines = [i for i, text in enumerate(user.splitlines(), 1) if name in text]
+    assert {"file_path": "app/b.py", "lines": lines} in gone["unclear"]
+    assert "app/b.py" not in {ref["file_path"] for ref in gone["referenced_by"]}
+
+
+def test_a_search_that_git_cannot_run_is_an_error_and_not_no_use(tmp_path):
+    with pytest.raises(RuntimeError, match="git grep"):
+        named_in_code(NoFiles(), tmp_path, "no-such-commit", {"fetch_rate"})
+
+
+class NoFiles:
+    def query(self, *_):
+        return []
+
+
+def test_the_comment_shows_an_unclear_use_of_a_name_that_a_check_reports(tmp_path):
+    base = {**TWIN, "app/sure.py": MEMBER_USER, "app/bill.py": UNSETTLED["an object of unknown class"][1]}
+    report = _impact(tmp_path, base, {})
+    report["findings"] = [{"rule": "removed-still-referenced", "symbol": "lib/core.py:Rule.apply_rule:Method"}]
+    _mark_covered(report)
+    text = render_markdown({k: v for k, v in report.items() if k != "findings"})
+    assert "app/bill.py:3" in text
+
+
 def test_nothing_removed_queries_nothing():
     class NoQueries:
         def query(self, *_):
@@ -249,7 +284,7 @@ def test_the_terminal_and_the_comment_say_where_an_unclear_use_is(tmp_path, caps
     report = _impact(tmp_path, {**TWIN, "app/bill.py": UNSETTLED["an object of unknown class"][1]}, {})
     render_report(Out(color=False), report, 15)
     for text in (capsys.readouterr().out, render_markdown(report)):
-        assert "objects of unknown class" in text and "apply_rule" in text and "app/bill.py:3" in text
+        assert "nclear uses of removed names" in text and "apply_rule" in text and "app/bill.py:3" in text
 
 
 # -- what a class loses ------------------------------------------------------------------------------------------

@@ -177,31 +177,32 @@ def _affected(
     merged = dependents(adapter, seeds, change.removed, depth).merged
     code = {c["id"]: c["name"] for c in change.code}
     name_of = code | change.removed.names
+    edited = {c["id"] for c in change.changed}
     tiers: dict[str, list[dict[str, Any]]] = {TIER_KEYS[t]: [] for t in _TIER_ORDER}
     outside: list[dict[str, Any]] = []
     importers: list[dict[str, Any]] = []
     for sid, entry in merged.items():
         if sid in code and entry["sym"]["via"] != "REMOVED":
             continue
-        row = _row(entry, name_of, diffs)
+        row = _row(entry, name_of, diffs, edited)
         if entry["sym"].get("kind") == "File":
             importers.append(row)
             continue
         tiers[row["tier"]].append(row)
-        if entry["sym"]["depth"] == 1 and not row["in_diff"] and sid not in code:
+        if entry["sym"]["depth"] == 1 and not row["in_diff"]:
             outside.append(row)
     outside.sort(key=_outside_order)
     return {key: sort_affected(rows) for key, rows in tiers.items()}, outside, importers
 
 
-def _row(entry: dict[str, Any], name_of: dict[str, Any], diffs: list[FileDiff]) -> dict[str, Any]:
+def _row(entry: dict[str, Any], name_of: dict[str, Any], diffs: list[FileDiff], edited: set[str]) -> dict[str, Any]:
     """One dependent: the symbol, its tier, the changed symbols it reaches, and whether the diff touches it."""
     sym = entry["sym"]
     return {
         **_slim(sym),
         "tier": TIER_KEYS[entry["tier"]],
         "reaches": sorted(name_of.get(r, r) for r in entry["roots"]),
-        "in_diff": line_in_diff(diffs, sym["file_path"], sym["start_line"]),
+        "in_diff": sym["id"] in edited or line_in_diff(diffs, sym["file_path"], sym["start_line"]),
     }
 
 

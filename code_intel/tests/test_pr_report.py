@@ -13,7 +13,10 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.db import KuzuAdapter
+from code_intel.pr.diff import DiffError
 from code_intel.pr.markdown import MARKER
+from code_intel.pr.report import build_report
 from code_intel.tests.review_fixture import build_head_db, git, make_shop_pr_repo
 
 
@@ -210,6 +213,31 @@ PRICING = {
     "tests/__init__.py": "",
 }
 PRICE_CHANGED = {"shop/pricing.py": "def price_of(item):\n    return round(item[\"price\"], 2)\n"}
+
+
+def test_a_caller_edited_only_in_a_comment_is_not_outside_the_diff(tmp_path):
+    user = "from shop.pricing import price_of\n\n\ndef total(item):\n    return price_of(item)\n"
+    base = {**PRICING, "shop/cart.py": user}
+    report = _report(tmp_path, base, {**base, **PRICE_CHANGED, "shop/cart.py": user.rstrip() + "  # rounded\n"})
+    assert "total" not in {r["name"] for r in report["outside_callers"]} and len(report["outside_callers"]) == 8
+    assert {r["name"]: r["in_diff"] for r in report["tiers"]["will_break"]}["total"]
+
+
+def test_the_diff_of_one_commit_can_be_named_as_git_names_it(tmp_path):
+    report = _report(tmp_path, PRICING, {**PRICING, **PRICE_CHANGED})
+    adapter = KuzuAdapter(tmp_path / "graph" / "graph.db")
+    adapter.init_db(read_only=True)
+    for spec in ("HEAD^!", "HEAD^-"):
+        same = build_report(adapter, str(tmp_path / "repo"), spec)
+        assert (same["changed"], same["tiers"]) == (report["changed"], report["tiers"])
+
+
+def test_a_spec_that_names_no_two_sides_is_refused_with_a_message(tmp_path):
+    _report(tmp_path, PRICING, {**PRICING, **PRICE_CHANGED})
+    adapter = KuzuAdapter(tmp_path / "graph" / "graph.db")
+    adapter.init_db(read_only=True)
+    with pytest.raises(DiffError, match="unknown git ref"):
+        build_report(adapter, str(tmp_path / "repo"), "HEAD^@")
 
 
 def test_a_hub_whose_only_test_is_four_calls_away_is_tested(tmp_path):
