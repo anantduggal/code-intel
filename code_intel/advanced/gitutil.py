@@ -36,8 +36,9 @@ def git_env(git_dir: str | Path | None = None) -> dict[str, str]:
     return env
 
 
-def run_git(cwd: str | Path, *args: str, timeout: float = DEFAULT_TIMEOUT_S, git_dir: str | Path | None = None) -> str:
-    """stdout of ``git <args>`` run in ``cwd``; :class:`GitError` on failure or timeout."""
+def run_git(cwd: str | Path, *args: str, timeout: float = DEFAULT_TIMEOUT_S, git_dir: str | Path | None = None,
+            ok: tuple[int, ...] = (0,)) -> str:
+    """stdout of ``git <args>`` run in ``cwd``; :class:`GitError` on timeout or an exit status that is not in ``ok``."""
     try:
         proc = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=str(cwd), capture_output=True,
                               text=True, timeout=timeout, env=git_env(git_dir), errors="replace", check=False)
@@ -45,7 +46,7 @@ def run_git(cwd: str | Path, *args: str, timeout: float = DEFAULT_TIMEOUT_S, git
         raise GitError(f"git {args[0] if args else ''} took over {timeout:g} s", timed_out=True) from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise GitError(f"git {args[0] if args else ''} failed: {exc}") from exc
-    if proc.returncode != 0:
+    if proc.returncode not in ok:
         raise GitError(f"git {args[0] if args else ''} failed: {why_git_failed(cwd, proc.stderr, git_env(git_dir))[:300]}")
     return proc.stdout
 

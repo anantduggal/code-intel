@@ -10,7 +10,9 @@ import http.server
 import json
 import os
 import re
+import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import tomllib
@@ -19,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.review import backend
+from code_intel.review import backend, folder_tools
 from code_intel.review.scratch import LOCK
 
 needs_codex = pytest.mark.program("codex")
@@ -105,6 +107,14 @@ class Catcher:
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
 
+    def outputs(self, call: Callable[[str, str], str], asks: list[dict[str, str]]) -> list[str]:
+        """What the tools answer when the model of *call* asks for *asks* and then gives its own answer."""
+        self.bodies.clear()
+        answer = {"type": "message", "id": "m", "role": "assistant", "content": [{"type": "output_text", "text": "{}"}]}
+        self.replies = [_stream(*asks), _stream(answer)]
+        assert call(QUESTION, MODEL) == "{}"
+        return [json.dumps(i["output"]) for i in json.loads(self.bodies[-1])["input"] if i["type"].endswith("_call_output")]
+
     def marks(self) -> set[str]:
         assert any("THE-REVIEWS-OWN-QUESTION" in body for body in self.bodies), "the program sent no question here: nothing is shown"
         return {m for body in self.bodies for m in re.findall(r"MARK-[A-Z-]*[A-Z]", body)}
@@ -175,24 +185,73 @@ def test_of_the_users_codex_setup_a_call_has_the_service_they_chose_and_nothing_
 
 
 @needs_codex
-def test_the_checker_runs_no_command_and_the_reviewer_does(catcher, folder):
+def test_no_codex_call_runs_a_command_but_one_for_which_the_caller_installed_an_environment(catcher, folder, tmp_path, monkeypatch):
     line = {"cmd": "echo $((6 * 7))-is-the-answer", "login": False}
     asks = [  # the two ways in which codex offers its shell to a model, by its version
         {"type": "function_call", "id": "a", "call_id": "a", "name": "exec_command", "arguments": json.dumps(line)},
         {"type": "custom_tool_call", "id": "b", "call_id": "b", "name": "exec", "namespace": "functions"}
         | {"input": f"text(await tools.exec_command({json.dumps(line)}))"},
     ]
-    answer = {"type": "message", "id": "m", "role": "assistant", "content": [{"type": "output_text", "text": "{}"}]}
 
     def ran(call: Callable[[str, str], str]) -> bool:
-        catcher.bodies.clear()
-        catcher.replies = [_stream(*asks), _stream(answer)]
-        assert call(QUESTION, MODEL) == "{}"
-        outputs = [i["output"] for i in json.loads(catcher.bodies[-1])["input"] if i["type"].endswith("_call_output")]
+        outputs = catcher.outputs(call, asks)
         assert len(outputs) == len(asks)
         return "42-is-the-answer" in json.dumps(outputs)
 
-    assert ran(backend.codex_review_complete(folder)) and not ran(backend.codex_complete)
+    assert not ran(backend.codex_complete) and not ran(backend.codex_review_complete(folder))
+    _put(tmp_path / "env/python", "#!/bin/sh\n")
+    (tmp_path / "env/python").chmod(0o755)
+    monkeypatch.setenv(backend.EXEC_ENV, str(tmp_path / "env"))
+    assert ran(backend.codex_review_complete(folder))  # seen when there
+
+
+@needs_codex
+def test_the_reviewer_reads_the_change_and_nothing_else_with_our_tools(catcher, folder, tmp_path, monkeypatch):
+    table = folder_tools.server(folder)
+    late = ["-c", f"sleep 2; exec {sys.executable} -m {folder_tools.__name__} {shlex.quote(str(folder))}"]
+    monkeypatch.setattr(folder_tools, "server", lambda _tree: table | {"command": "/bin/sh", "args": late})  # as on a busy machine
+    _put(folder / "shop/cart.py", "def total(items):\n    return sum(items)\n")
+    _put(tmp_path / "outside.txt", "MARK-OUTSIDE\n")
+    (folder / "link.txt").symlink_to(tmp_path / "outside.txt")
+    asked = [("search", {"pattern": r"\btotal\("}), ("read", {"path": "shop/cart.py", "first": 2}), ("files", {"path": "shop"})]
+    asked += [("read", {"path": path}) for path in ("link.txt", "../../outside.txt", str(tmp_path / "outside.txt"))]
+    asks = [
+        {"type": "function_call", "id": f"c{n}", "call_id": f"c{n}", "name": name, "namespace": f"mcp__{folder_tools.SERVER}"}
+        | {"arguments": json.dumps(arguments)}
+        for n, (name, arguments) in enumerate(asked)
+    ]
+    found, line, names, *refused = catcher.outputs(backend.codex_review_complete(folder), asks)
+    assert "shop/cart.py:1: def total(items):" in found and "2:     return sum(items)" in line and "shop/cart.py" in names
+    assert all("no file" in answer and "MARK" not in answer for answer in refused)
+
+
+@needs_codex
+def test_no_model_reviews_when_its_tools_do_not_start(catcher, folder, monkeypatch):
+    broken = folder_tools.server(folder) | {"command": "/usr/bin/false"}
+    monkeypatch.setattr(folder_tools, "server", lambda _tree: broken)
+    with pytest.raises(RuntimeError, match=folder_tools.SERVER):
+        backend.codex_review_complete(folder)(QUESTION, MODEL)
+    assert not catcher.bodies
+
+
+@needs_codex
+def test_the_model_cannot_find_out_which_files_the_user_has(catcher, folder, tmp_path):
+    """codex's patch tool answers in other words when a file is there, and when a line stands in it."""
+    _put(tmp_path / "outside.txt", "one line\n")
+    patches = [
+        f"*** Begin Patch\n*** Update File: {tmp_path / name}\n@@\n-{line}\n+x\n*** End Patch"
+        for name, line in (("outside.txt", "one line"), ("outside.txt", "another"), ("missing.txt", "one line"))
+    ]
+    script = "const said = [];" + "".join(
+        f"try {{ said.push(await tools.apply_patch({json.dumps(patch)})); }} catch (e) {{ said.push(String(e)); }}" for patch in patches
+    )
+    asks = [{"type": "custom_tool_call", "id": "s", "call_id": "s", "name": "exec", "input": f"{script} text(String(new Set(said).size));"}]
+    asks += [
+        {"type": "custom_tool_call", "id": f"p{n}", "call_id": f"p{n}", "name": "apply_patch", "input": p} for n, p in enumerate(patches)
+    ]
+    for call in (backend.codex_complete, backend.codex_review_complete(folder)):
+        scripted, *said = catcher.outputs(call, asks)
+        assert ('"text": "1"' in scripted or "unsupported" in scripted) and len(said) == len(patches) and len(set(said)) == 1
 
 
 @needs_codex
