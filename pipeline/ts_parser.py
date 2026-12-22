@@ -20,6 +20,7 @@ from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_files import frontend_files
+from pipeline.ts_recover import parse_ts
 
 # The TypeScript grammar is used only for TS files without JSX; .tsx and every JavaScript file (which may hold
 # JSX) use the TSX grammar, which parses plain JavaScript as well.
@@ -486,7 +487,7 @@ def parse_ts_repo(
             continue
 
         parser = ts_parser_obj if real_path.suffix in _TS_GRAMMAR_EXTENSIONS else tsx_parser
-        tree = parser.parse(source)
+        tree = parse_ts(parser, source)
         PARSED[file_path] = (source, tree)
 
         _update_file_metadata(node, tree, source)

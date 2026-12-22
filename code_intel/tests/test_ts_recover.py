@@ -1,0 +1,51 @@
+"""Valid TypeScript that the grammar rejects keeps its symbols, calls and positions (pipeline/ts_recover.py)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from tree_sitter import Parser
+
+from code_intel.tests.graph_fixture import build_graph
+from pipeline.ts_parser import TS_LANGUAGE, TSX_LANGUAGE
+from pipeline.ts_recover import parse_ts
+
+SIGNATURES = b"""export interface Get {
+  (): Response
+  <T>(value: T): Response
+  <
+    T extends string,
+    U,
+  >(value: T, other: U): Response
+}
+export function after() { return 1 }
+"""
+
+
+@pytest.mark.parametrize(
+    "source", [SIGNATURES, b'export type * from "./a"\nexport const f = () => 1\n', b'export type * as ns from "./a"\n']
+)
+def test_valid_source_is_read_in_place(source: bytes) -> None:
+    assert Parser(TS_LANGUAGE).parse(source).root_node.has_error  # when this fails the grammar reads it: drop the edit
+    tree = parse_ts(Parser(TS_LANGUAGE), source)
+    assert not tree.root_node.has_error
+    assert tree.root_node.end_byte == len(source)
+    last = tree.root_node.children[-1]
+    assert source[last.start_byte : last.end_byte].startswith(b"export")
+
+
+def test_an_edit_that_does_not_help_is_not_kept() -> None:
+    source = b"const a = (\n  <div>\n    <b>x</b>\n  </div>\n)\nfunction broken( {\n"
+    assert parse_ts(Parser(TSX_LANGUAGE), source).root_node.text == source
+
+
+def test_calls_after_the_signature_are_linked(tmp_path: Path) -> None:
+    files = {
+        "lib.ts": SIGNATURES.decode(),
+        "types.ts": "export interface T {}\n",
+        "index.ts": 'export type * from "./types"\nexport { after } from "./lib"\n',
+        "use.ts": 'import { after } from "./index"\nexport function caller() { return after() }\n',
+    }
+    graph = build_graph(tmp_path, files)
+    assert any(e.source_id == "use.ts:caller:Function" and e.target_id == "lib.ts:after:Function" for e in graph.iter_edges())

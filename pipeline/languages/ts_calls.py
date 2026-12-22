@@ -32,6 +32,7 @@ from tree_sitter import Parser
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
+from pipeline.ts_recover import parse_ts
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +161,7 @@ class TsCallTracer:
                 source = (self.root / path.removeprefix("frontend/")).read_bytes()
             except OSError:
                 return None
-            tree = self._parsers["ts" if Path(path).suffix in self._ts_ext else "tsx"].parse(source)
+            tree = parse_ts(self._parsers["ts" if Path(path).suffix in self._ts_ext else "tsx"], source)
         m = Module(path=path, tree=tree)
         self._index(m)
         self.modules[path] = m
