@@ -135,6 +135,7 @@ Choosing the model:
   file and no exec-policy rules, and no MCP server. Web search, apps, plugins, the browser, computer use, image
   generation, hooks, memories, project docs, the saved session and analytics are all off. Its issues are checked by
   the other family, Claude (`--checker auto` or `claude`); `--checker codex` is refused for a Codex review.
+- **Use `--backend codex` only on changes you trust.** codex runs commands on this machine and can see your tokens.
 - `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, the codex model); `--max-issues` caps
   the answer (default 10).
 - With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.

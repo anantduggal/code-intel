@@ -723,6 +723,14 @@ def test_the_codex_backend_without_the_codex_cli_is_an_error_with_what_to_do(sho
     assert (code, out) == (2, "") and "Error: the codex backend needs the codex CLI on PATH" in err
 
 
+def test_a_review_by_codex_first_says_what_codex_can_do_on_this_machine(shop, monkeypatch):
+    monkeypatch.setattr(backend.shutil, "which", lambda _name: None)  # so no review runs: the line comes before it
+    said = "Note: codex runs commands on this machine and can see your tokens: use it only on changes you trust"
+    assert run(shop, "--backend", "codex")[2].splitlines()[0] == said
+    for asked in (("--backend", "codex", "--no-model"), ("--backend", "claude")):
+        assert said not in run(shop, *asked)[2]
+
+
 TEMPLATE = 'Review {base}..{head}. Answer as ```json\n{"findings": [{"file": "", "start_line": 0, "title": ""}]}```\n{diff}'
 
 
