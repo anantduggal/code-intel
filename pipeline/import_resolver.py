@@ -247,7 +247,7 @@ class _StarNames:
             if here in scopes or here in self._given:
                 continue
             scope = scopes[here] = read_module_scope(self._repo_path / here)
-            follow = scope.stars if scope is not None and scope.listed is None else ()
+            follow = scope.stars if scope is not None else ()
             stars[here] = [self._modules.find(here, dots, module) for dots, module in follow]
             todo.extend(m for m in stars[here] if m is not None)
         # Modules may take names from each other in a circle: until nothing is added. The last found goes first, so a
@@ -268,7 +268,8 @@ class _StarNames:
         names = scope.given.union(*(t.names for t in taken))
         read = frozenset({here}).union(*(t.read for t in taken))
         branched = scope.branched or any(t.branched for t in taken)
-        return _Given(frozenset(n for n in names if scope.gives(n)), all(t.all_known for t in taken), read, branched)
+        all_known = scope.listed is not None or all(t.all_known for t in taken)
+        return _Given(frozenset(n for n in names if scope.gives(n)), all_known, read, branched)
 
 
 class _ImportChoices:

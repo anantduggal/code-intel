@@ -160,6 +160,10 @@ CHOICES = {
     "an override that may be missing": ({"__init__": SETTINGS, "_fast": OTHER}, EITHER),
     "in if and else": ({"__init__": "import os\n\nif os.name == 'nt':\n    from ._fast import *\nelse:\n    from ._core import *\n", "_fast": OTHER}, EITHER),
     "behind another star": ({"__init__": "from ._api import *\n", "_api": OPTIONAL, "_fast": OTHER}, EITHER),
+    "behind a star that a list limits": (
+        {"__init__": "from ._api import *\n", "_api": "from ._any import *\n\n__all__ = ['fetch']\n", "_any": OPTIONAL, "_fast": OTHER},
+        EITHER,
+    ),
     "only one has the name": ({"__init__": OPTIONAL, "_fast": "x = 1\n"}, SURE_CORE),
     "one that is not in the repository": ({"__init__": OPTIONAL}, {("_core.py:fetch", MAY_RUN)}),
     "a later one that is not in the repository": ({"__init__": "from ._core import *\nfrom os.path import *\n"}, {("_core.py:fetch", MAY_RUN)}),

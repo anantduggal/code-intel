@@ -196,6 +196,9 @@
   `except ImportError: from .slow import *`, each is a possible link, as it is for named imports. What gains is code that
   uses such a package from outside, its tests above all: in httpx 0.29.0 all but 19 of the 1,454 new pairs of caller and
   callee start in a test. A project without such imports keeps the links it had. Existing graphs are rebuilt once.
+- **A name that a package lists in `__all__` may still be one of several.** When such a name comes from a star import
+  further down that stands in `try` / `except ImportError`, `from pkg import cost` had one certain link, to the fallback.
+  Each is a possible link now. Existing graphs are rebuilt once.
 - **`tests-for --diff` leaves no changed symbol out, and lists the nearest tests first.** Of a diff with more than 60
   changed symbols it looked at the first 60 by file. And a test file named after any of them came before a test that calls
   the changed code directly.
