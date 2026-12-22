@@ -9,7 +9,8 @@ The comment shows:
 - the changed symbols (hunk-level, most-called first) and every dependent by tier (will break / likely / may need
   testing);
 - **callers outside the diff**: code that depends on the change but that the pull request does not touch;
-- **removed but still referenced**: a deleted definition whose name another file still reads;
+- **removed but still referenced**: a deleted definition that code still uses, and, listed apart, uses of its name on
+  an object whose class the code does not tell;
 - dead code the diff adds, and hubs (8+ callers) it touches, with the tests that reach them;
 - the tests to run, as a `pytest` command. Every location links to the head commit.
 

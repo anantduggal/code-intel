@@ -80,5 +80,5 @@ is an error that says so. Ranges (`A..B`) are refused: the window always ends at
   difference; rebuild, or use the MCP server's freshness header.
 - A commit brought in by a merge is shown with the PR number its own subject gives. The merge's PR, which `why`
   finds by walking merges, is not looked up here yet.
-- A removed line counts in the symbol where it was removed. A deletion right at a symbol's end can count in the
-  symbol before it.
+- A removed line counts in the symbol that was around it. When that symbol is gone, it counts in the new one that
+  replaced it (a rename), else in the class or function around it that is still there, else in none.

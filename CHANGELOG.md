@@ -196,6 +196,13 @@
   impact walk from it found no caller. The call now reaches each subclass's method, and `self.form_class()` reaches the
   class that the attribute holds, both as `override_dispatch` (0.6). Existing graphs are rebuilt once.
 
+- `diff-impact`, the pull-request comment, the MCP tool `diff_impact` and the explorer's changes overlay no longer say
+  that unchanged code will break. A deletion was pinned to the line before it, so the function above a deleted one
+  counted as changed, and so did its class; a docstring or comment counted as code; and the MCP tool and the overlay
+  took every symbol of a changed file as changed. All four now read the diff from both sides through one function. On
+  click #3929, which deletes unused code, "will break" goes from 289 to 0 in the report and from 1,169 to 1 in the MCP
+  tool. Code that still uses what a diff removes, which no tier showed, is now "will break". `changes` and
+  `tests-for --diff` had the same deletion error and are fixed too. See decision 0149.
 - A Python file that CPython parses is no longer dropped from the graph because of a grammar gap. The tree-sitter
   grammar lags the language: it rejects `return 1, *[x for x in y]`, for example. Its error recovery then swallowed
   the statements after the error, and the build kept only error-free trees, so the whole file left the graph: its

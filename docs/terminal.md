@@ -171,9 +171,11 @@ single uncertain hop can move even a direct caller down a tier.
 
 ## `diff-impact`: what a diff can break
 
-`diff-impact` reads the diff hunk by hunk. A symbol counts as changed only if a changed line falls inside it, and the
-change is attributed to the innermost symbol: a method, not its class. A one-line fix in a module with 40 functions
-reports one changed function, not 40. On click 8.3.2...8.3.3 (32 files changed), counting every symbol in a touched
+`diff-impact` reads the diff line by line, from both sides: an added line counts in the symbol around it now, a removed
+line in the symbol that was around it. The change is attributed to the innermost symbol: a method, not its class. A
+one-line fix in a module with 40 functions reports one changed function, not 40, and deleting a function does not mark
+the one above it. A symbol whose docstring, comments or layout alone changed is listed as `text`: it still selects
+tests, but nothing that calls it is reported as breaking. On click 8.3.2...8.3.3 (32 files changed), counting every symbol in a touched
 file gives 468 changed symbols; hunks give 41.
 
 It reports:
@@ -182,7 +184,8 @@ It reports:
 - every dependent by tier;
 - **callers outside the diff**: code that depends on the change but that the diff does not touch, which is the part
   a reviewer has not seen;
-- definitions the diff deletes whose names other files still read;
+- **what still uses a definition the diff deletes**: that code will break, so it is in the tiers too (via `REMOVED`).
+  A use the code cannot settle, `x.name` on an object of unknown class, is listed and counted apart;
 - dead code the diff adds;
 - hubs it touches (8+ callers), and whether any test reaches them;
 - the tests to run.
