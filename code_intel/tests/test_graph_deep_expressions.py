@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tree_sitter import Parser
+from tree_sitter import Node, Parser
 
 from code_intel.tests.graph_fixture import build_python_graph, call_pairs
 
@@ -54,6 +54,31 @@ def test_walkers_keep_the_recursive_pre_order() -> None:
     _walk_scope_statement(statement, at_module, "m.py", "m.py:m.py:File", KnowledgeGraph(), None, None)
     for out in (in_body, at_module):
         assert [r.call_name for r in out if not r.as_value and not r.as_read] == ["a", "b", "c", "d"]
+
+
+class _NoWayUp:
+    """A tree node that cannot be asked for its parent, which tree-sitter finds from the file's root each time."""
+
+    def __init__(self, node: Node) -> None:
+        self.type, self.id, self.start_byte, self.end_byte = node.type, node.id, node.start_byte, node.end_byte
+
+
+def test_the_nodes_of_a_scope_are_found_without_climbing_from_each() -> None:
+    """In code nested d levels deep one climb costs d searches from the root: cpython's test_traceback.py has 800."""
+    from pipeline.call_tracer import _LOCAL_BINDING_FENCES, _LOCAL_BINDING_TYPES, PY_LANGUAGE, _own_nodes, _scope_nodes
+
+    source = b"a = 1\nif a:\n  b = 2\n  def f():\n    c = 3\n    def g(): d = 4\n    e = 5\nh = [i for i in (j := [a])]\nk = 6\n"
+    root = Parser(PY_LANGUAGE).parse(source).root_node
+    read = tuple(sorted({*_LOCAL_BINDING_TYPES, *_LOCAL_BINDING_FENCES}))
+    found = [_NoWayUp(node) for node in _scope_nodes(root, read)]
+    own = _own_nodes(root, _LOCAL_BINDING_TYPES, _LOCAL_BINDING_FENCES, found)
+    assert [(n.type, source[n.start_byte : n.end_byte].split()[0]) for n in own] == [
+        ("assignment", b"a"),
+        ("assignment", b"b"),
+        ("function_definition", b"def"),
+        ("assignment", b"h"),
+        ("assignment", b"k"),
+    ]
 
 
 def test_a_file_too_deep_for_a_tracer_helper_is_skipped_and_counted(

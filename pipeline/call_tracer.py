@@ -793,18 +793,18 @@ def _names(node: Any, name: str) -> bool:
 def _own_nodes(root: Any, types: tuple[str, ...], fences: frozenset[str], found: list[Any] | None = None) -> list[Any]:
     """The nodes of *types* below *root* that no node of *fences* holds below *root*, in source order: what a walk of
     *root*'s children that never enters a fence meets, a fence itself included. *found*: ``_scope_nodes(root, ...)``
-    for types that include these, when the caller has it."""
+    for types that include these and the fences, when the caller has it. A fence comes before the nodes it holds, so
+    its end tells which those are: climbing from each node costs a search from the file's root per step."""
     wanted = frozenset(types)
-    stop = root.id
     own: list[Any] = []
-    for node in _scope_nodes(root, types) if found is None else found:
-        if node.type not in wanted:
-            continue
-        parent = node.parent
-        while parent is not None and parent.id != stop and parent.type not in fences:
-            parent = parent.parent
-        if parent is not None and parent.id == stop:
-            own.append(node)
+    fenced = 0  # where the last fence ends
+    for node in _scope_nodes(root, tuple(sorted(wanted | fences))) if found is None else found:
+        kind = node.type
+        if (kind in wanted or kind in fences) and node.start_byte >= fenced:
+            if kind in wanted:
+                own.append(node)
+            if kind in fences:
+                fenced = node.end_byte
     return own
 
 
@@ -3193,9 +3193,9 @@ def _is_alias_head(obj: Any) -> bool:
 
 
 _BINDINGS = ("assignment", "augmented_assignment", "for_statement", "with_item", "named_expression")
-#: Every node type _collect_local_bindings, _collect_receiver_hints and _collect_local_aliases read: one query of a
-#: def's body serves the three.
-_SCOPE_READS = tuple(dict.fromkeys(_LOCAL_BINDING_TYPES + _HINT_TYPES + _BINDINGS))
+#: Every node type _collect_local_bindings, _collect_receiver_hints and _collect_local_aliases read, and the scopes they
+#: stay out of: one query of a def's body serves the three.
+_SCOPE_READS = tuple(dict.fromkeys(_LOCAL_BINDING_TYPES + _HINT_TYPES + _BINDINGS + tuple(sorted(_HINT_FENCES))))
 
 
 def _bound_name(node: Any) -> str | None:
