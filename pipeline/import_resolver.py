@@ -1171,13 +1171,11 @@ def _get_or_create_external(
     """Get or create an ExternalModule placeholder node."""
     if root_package in external_modules:
         return external_modules[root_package]
-    node = Node(
-        id=f"<external>:{root_package}:ExternalModule",
-        name=root_package,
-        kind=NodeKind.EXTERNAL_MODULE,
-        file_path="<external>",
-    )
-    graph.add_node(node)
+    node_id = f"<external>:{root_package}:ExternalModule"
+    node = graph.get_node(node_id)  # an update finds the one that another language's files import too
+    if node is None:
+        node = Node(id=node_id, name=root_package, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>")
+        graph.add_node(node)
     external_modules[root_package] = node
     return node
 

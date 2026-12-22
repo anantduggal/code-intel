@@ -66,3 +66,23 @@ def test_a_c_file_leaves_the_nodes_of_other_languages_as_they_were(tmp_path: Pat
     _, after = run_replay(tmp_path, [("files", files), ("edit", edit)])
     assert after.incremental_path_taken
     assert after.strict == [], [str(v) for v in after.strict]
+
+
+@pytest.mark.parametrize(
+    "python",
+    ["import os\n\n\ndef where():\n    return os.getcwd()\n", "def where():\n    return 1\n"],
+    ids=["still imports it", "no longer imports it"],
+)
+def test_a_module_two_languages_import_stays_as_a_full_build_stores_it(tmp_path: Path, python: str) -> None:
+    pytest.importorskip("tree_sitter_go")
+
+    def files(repo: Repo) -> None:
+        repo.write("go.mod", "module example.com/x\n\ngo 1.22\n")
+        repo.write("main.go", 'package main\n\nimport "os"\n\nfunc main() { os.Exit(0) }\n')
+        repo.write("a.py", "import os\n\n\ndef where():\n    return os.name\n")
+        for name in "bcd":
+            repo.write(f"{name}.py", "x = 1\n")
+
+    _, after = run_replay(tmp_path, [("files", files), ("edit", lambda repo: repo.write("a.py", python))])
+    assert after.incremental_path_taken
+    assert after.strict == [], [str(v) for v in after.strict]
