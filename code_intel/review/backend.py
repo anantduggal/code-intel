@@ -27,10 +27,14 @@ import subprocess
 import tarfile
 import tempfile
 import threading
-from collections.abc import Callable
+import tomllib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from code_intel.review.scratch import ScratchDir
 
 if TYPE_CHECKING:
     from code_intel.review.graph_tools import GraphTools
@@ -238,7 +242,10 @@ class Checking:
             except Exception as exc:  # the same family answers instead, and the run says why
                 with self._lock:
                     self.errors.append(f"{type(exc).__name__}: {str(exc)[:200]}")
-                    self.why = self.why or f"the {other[0]} check failed: {type(exc).__name__}"
+                    # code-intel's own words only: a service's error can hold a piece of a key or an inner address, and this
+                    # line can go into a pull request's comment. The error itself is in ``errors``.
+                    reason = str(exc) if isinstance(exc, NoBackend) else type(exc).__name__
+                    self.why = self.why or f"the {other[0]} check failed: {reason}"
                 if self.same is None:
                     raise
             else:
@@ -278,44 +285,32 @@ def checking(name: str, reviewer: str) -> Checking | None:
 
 
 def codex_complete(prompt: str, model: str) -> str:
-    """One answer from ``codex exec``: read-only, no memories, no session, no AGENTS.md from the folders above (the
-    recipe verified on the shared devbox), and no analytics: its built-in metrics exporter is off. Raises on any
-    failure."""
-    argv = [
-        "codex",
-        "exec",
-        "-m",
-        model,
-        "--sandbox",
-        "read-only",
-        "--skip-git-repo-check",
-        "--ephemeral",
-        "--disable",
-        "memories",
-        "-c",
-        "project_doc_max_bytes=0",
-        "-c",
-        "analytics.enabled=false",  # no metrics to the vendor's analytics endpoint: code-intel sends no telemetry by default
-        "-o",
-        "answer.txt",
-        "-",
-    ]
-    with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work:
-        proc = subprocess.run(argv, input=prompt, cwd=work, capture_output=True, text=True, timeout=CLI_TIMEOUT, check=False)
+    """One answer from ``codex exec`` in an empty folder. The prompt holds all it needs, so it gets no shell and opens no
+    file. Raises on any failure."""
+    with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work, codex_env(shell=False) as env:
+        if left := _hands_left(env, work):
+            raise NoBackend(
+                f"this codex cannot switch off its {' and '.join(left)}, so a check could read your files and it was not asked: "
+                "update codex to 0.147 or newer"
+            )
         answer = os.path.join(work, "answer.txt")
+        argv = codex_review_argv(model, answer)
+        proc = subprocess.run(argv, input=prompt, cwd=work, env=env, capture_output=True, text=True, timeout=CLI_TIMEOUT, check=False)
         text = open(answer).read() if os.path.exists(answer) else ""
     if not text:
-        raise RuntimeError(f"codex exec rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-300:]}")
+        raise _no_answer(proc)
     return text
 
 
 # -- the codex reviewer (``--backend codex``) -------------------------------------------------------------------------
 
-#: What the codex reviewer runs without: tools that reach past its folder or the machine (apps and plugins, the
-#: browser, computer use, image generation), hooks, and memories.
+#: What every codex call runs without: tools that reach past its folder or the machine (apps and plugins, the browser,
+#: computer use, image generation), hooks, memories, and the login shell that codex starts to note its settings, which runs
+#: the user's own start-up files.
 CODEX_REVIEW_OFF = (
     "memories",
     "hooks",
+    "shell_snapshot",
     "apps",
     "plugins",
     "remote_plugin",
@@ -325,8 +320,47 @@ CODEX_REVIEW_OFF = (
     "computer_use",
     "image_generation",
 )
-#: One-run overrides: no project docs, no analytics, no MCP server at all, no web search.
-CODEX_REVIEW_CONFIG = ("project_doc_max_bytes=0", "analytics.enabled=false", "mcp_servers={}", 'web_search="disabled"')
+#: What a codex call does not get when its prompt holds all it needs: a shell, and a way to open a picture. The names are
+#: codex's own; it can switch both off since 0.147.
+CODEX_HANDS = ("shell_tool", "view_image")
+#: The settings of every codex call: no project docs, nothing from the folders above its own, no analytics, no web search,
+#: no list of skills, and none of the skills that codex brings along.
+CODEX_REVIEW_CONFIG: dict[str, object] = {
+    "project_doc_max_bytes": 0,
+    "project_root_markers": [],
+    "analytics": {"enabled": False},
+    "web_search": "disabled",
+    "skills": {"include_instructions": False, "bundled": {"enabled": False}},
+}
+#: What codex keeps a login in, the locks that keep two calls from writing it at once, and the file of variables it reads
+#: at its start, where the key of the user's own service can stand.
+CODEX_LOGIN = ("auth.json", "auth.json.lock", "auth.lock", ".env")
+#: codex's own variables that a call keeps: a login, and how its service is reached. The others name folders, servers and
+#: logs of the user's codex.
+CODEX_VARIABLES = (
+    "CODEX_API_KEY",
+    "CODEX_ACCESS_TOKEN",
+    "CODEX_AUTHAPI_BASE_URL",
+    "CODEX_AGENT_IDENTITY_AUTHAPI_BASE_URL",
+    "CODEX_AGENT_IDENTITY_JWKS_BASE_URL",
+    "CODEX_APP_SERVER_LOGIN_CLIENT_ID",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "CODEX_CA_CERTIFICATE",
+    "CODEX_OSS_BASE_URL",
+    "CODEX_OSS_PORT",
+)
+#: What codex itself reads in the home folder to log in to a cloud.
+CODEX_CLOUD_LOGIN = (".aws", ".config/gcloud")
+#: The settings of the user's that say where the model is reached (a company's own service, a proxy, a local model) and
+#: with which login.
+CODEX_SERVICE = (
+    "model_provider",
+    "model_providers",
+    "openai_base_url",
+    "chatgpt_base_url",
+    "forced_login_method",
+    "forced_chatgpt_workspace_id",
+)
 #: When set, a folder: each ``codex exec`` call of the codex reviewer also writes its JSON event stream there (``--json``),
 #: one file per call, ``<draw>-<attempt>.jsonl`` (attempt 2 is a re-prompt), so a run can be read call by call. Off by
 #: default; the files stay where the caller points.
@@ -364,23 +398,130 @@ CODEX_EXEC_PATHS = (
 
 
 def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None, *, events: bool = False, execute: bool = False) -> list[str]:
-    """The ``codex exec`` command of the codex reviewer: read-only sandbox (no writes, no network), no session saved,
-    no user config file (so no profile or MCP server of the machine's), no exec-policy rules files, the features of
-    :data:`CODEX_REVIEW_OFF` off, and :data:`CODEX_REVIEW_CONFIG`. The answer goes to *answer*; the prompt to stdin.
-    *mcp*: ``-c`` values for the one MCP server ``--graph-tools`` gives it (:mod:`code_intel.review.graph_tools`), set
-    after ``mcp_servers={}``, so it is the only one; without them the command is as it was. *events*: also print the
-    JSON event stream on stdout (``--json``; :data:`EVENTS_ENV`). *execute*: a workspace-write sandbox with no network
-    (:data:`EXEC_ENV`), so the model can run code."""
+    """The ``codex exec`` command of the codex reviewer and of the codex checker: read-only sandbox (no writes, no
+    network), no session saved, no exec-policy rules files; its settings are those of :func:`codex_env`. The answer goes to
+    *answer*; the prompt to stdin. *mcp*: ``-c`` values for the one MCP server ``--graph-tools`` gives it
+    (:mod:`code_intel.review.graph_tools`). *events*: also print the JSON event stream on stdout (``--json``;
+    :data:`EVENTS_ENV`). *execute*: a workspace-write sandbox with no network (:data:`EXEC_ENV`), so the model can run
+    code."""
     sandbox = (
         ["--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=false"] if execute else ["--sandbox", "read-only"]
     )
-    argv = ["codex", "exec", "-m", model, *sandbox, "--skip-git-repo-check", "--ephemeral"]
-    argv += ["--ignore-user-config", "--ignore-rules"]
-    for feature in CODEX_REVIEW_OFF:
-        argv += ["--disable", feature]
-    for override in (*CODEX_REVIEW_CONFIG, *(mcp or ())):
+    argv = ["codex", "exec", "-m", model, *sandbox, "--skip-git-repo-check", "--ephemeral", "--ignore-rules"]
+    for override in mcp or ():
         argv += ["-c", override]
     return [*argv, *(["--json"] if events else []), "-o", answer, "-"]
+
+
+@contextmanager
+def codex_env(*, shell: bool = True) -> Iterator[dict[str, str]]:
+    """The environment of one codex call: a new home folder, with a ``.codex`` that is its ``CODEX_HOME``. They hold what a
+    login needs and nothing else: links to :data:`CODEX_LOGIN` and :data:`CODEX_CLOUD_LOGIN`, and a config file with the
+    settings of the call and :data:`CODEX_SERVICE` of the user's. Of codex's own variables it keeps
+    :data:`CODEX_VARIABLES` and those that the user's provider names. So what codex looks for in a home folder is not there: it
+    puts the ``AGENTS.md`` of its folder into every prompt, and a skill when its name stands in the prompt behind a dollar
+    sign, and no setting turns either off as a whole. A renewed login lands in the user's own file: codex follows the link.
+
+    In a config file codex passes over a feature that it does not know, on the command line it refuses to start. Without
+    *shell* the model runs no command and opens no picture."""
+    off = (*CODEX_REVIEW_OFF, *(() if shell else CODEX_HANDS))
+    service = _codex_service()
+    config = CODEX_REVIEW_CONFIG | {"features": dict.fromkeys(off, False)} | service
+    provider = _chosen_provider(service)  # it can name variables that hold a key or a header
+    keep = {*CODEX_VARIABLES, provider.get("env_key"), *_table(provider.get("env_http_headers")).values()}
+    scratch = ScratchDir.create()  # its removal never follows a link; a TemporaryDirectory can, in older Pythons
+    try:
+        home = scratch.path
+        codex = home / ".codex"
+        codex.mkdir()
+        for name in CODEX_LOGIN:
+            (codex / name).symlink_to(_codex_home().resolve() / name)
+        for name in CODEX_CLOUD_LOGIN:
+            if (mine := Path.home().resolve() / name).exists():
+                (home / name).parent.mkdir(exist_ok=True)
+                (home / name).symlink_to(mine)
+        (codex / "config.toml").write_text("".join(f"{key} = {_toml(value)}\n" for key, value in config.items()))
+        kept = {name: value for name, value in os.environ.items() if not name.startswith("CODEX_") or name in keep}
+        yield kept | {"HOME": str(home), "CODEX_HOME": str(codex)}
+    finally:
+        scratch.remove()
+
+
+def _hands_left(env: dict[str, str], cwd: str) -> list[str]:
+    """Which of :data:`CODEX_HANDS` a call in *env* would still have, by what codex itself says. A codex that does not
+    know a name passes over its setting without a word, and the model keeps the tool. Raises when codex cannot say it."""
+    argv = ["codex", "features", "list"]  # a line each: the name, its stage, whether it is on
+    said = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False)
+    if said.returncode:  # such as a provider of the user's that this codex does not take
+        raise NoBackend("codex could not say which tools it has, so it was not asked: run `codex features list` to see why")
+    rows = [line.split() for line in said.stdout.splitlines()]
+    off = {row[0] for row in rows if len(row) > 2 and row[-1] == "false" and "removed" not in row}
+    return [hand for hand in CODEX_HANDS if hand not in off]
+
+
+def _codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def _codex_service() -> dict[str, object]:
+    """Where the user's own Codex config sends its calls. Without this the code would go to the default service, although
+    the user chose another one."""
+    path = _codex_home() / "config.toml"
+    try:
+        config = tomllib.loads(path.read_text()) if path.exists() else {}
+    except (OSError, ValueError) as exc:  # it may name another service, so nothing is sent
+        reason = exc.strerror if isinstance(exc, OSError) else exc  # the whole text of an OSError names the user's folder
+        raise NoBackend(f"your Codex config cannot be read: {reason}") from exc
+    config |= _table(_table(config.get("profiles")).get(str(config.get("profile"))))
+    if "authorization_url" in _table(
+        _chosen_provider(config).get("gateway_oauth")
+    ):  # that login is codex's own, in the keychain or its folder
+        raise NoBackend("a review cannot use the login that codex keeps for a company's gateway (gateway_oauth)")
+    return {key: _with_the_users_home(config[key]) for key in CODEX_SERVICE if key in config}
+
+
+def _table(value: object) -> dict[str, object]:
+    """*value*, or an empty table for a setting of another shape: codex refuses that one itself, and says why."""
+    return value if isinstance(value, dict) else {}
+
+
+def _chosen_provider(config: dict[str, object]) -> dict[str, object]:
+    return _table(_table(config.get("model_providers")).get(str(config.get("model_provider"))))
+
+
+def _with_the_users_home(settings: object, name: str = "") -> object:
+    """*settings* of the user's config, in which a program that prints a token starts with the user's own home folder, as
+    before: codex itself has another one."""
+    if not isinstance(settings, dict):
+        return settings
+    mine = {key: _with_the_users_home(value, key) for key, value in settings.items()}
+    args, start = mine.get("args", []), mine.get("cwd", "")
+    if name in ("auth", "credential_export") and "command" in mine and isinstance(args, list) and isinstance(start, str):
+        codex = _codex_home().resolve()
+        own = [f"HOME={Path.home()}", f"CODEX_HOME={codex}"]
+        mine |= {"command": "/usr/bin/env", "args": [*own, mine["command"], *args]}
+        if name == "auth":  # in the folder the user names, else in that of the config: never in the one codex runs in
+            mine["cwd"] = str(codex / os.path.expanduser(start))
+    return mine
+
+
+def _toml(value: object) -> str:
+    """*value* as TOML writes it on one line; strings, numbers and booleans look as in JSON."""
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{json.dumps(key)} = {_toml(one)}" for key, one in value.items()) + "}"
+    return "[" + ", ".join(map(_toml, value)) + "]" if isinstance(value, list) else json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _no_answer(proc: subprocess.CompletedProcess[str]) -> RuntimeError:
+    """Why ``codex exec`` gave no answer: its own error, or, where a review finds no login, what the user can do. A login
+    that codex keeps in the system's keychain belongs to the user's own CODEX_HOME and is not found from another one."""
+    known = (_codex_home() / "auth.json").exists() or any(os.environ.get(k) for k in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN"))
+    if known or _codex_service().get("model_provider", "openai") != "openai":
+        return RuntimeError(f"codex exec rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-300:]}")
+    return NoBackend(
+        "codex gave no answer, and there is no login in its auth.json: run `codex login`, with `cli_auth_credentials_store = "
+        '"file"` in your Codex config if it uses the system\'s keychain, or set CODEX_API_KEY'
+    )
 
 
 def pick_codex(tree: Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> tuple[str, Complete]:
@@ -407,11 +548,10 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
 
     def run(prompt: str, model: str, mcp: list[str] | None, tag: str) -> str:
         events = os.environ.get(EVENTS_ENV) or ""
-        with tempfile.TemporaryDirectory(prefix="code-intel-review-codex-") as out:
-            env = None
+        with tempfile.TemporaryDirectory(prefix="code-intel-review-codex-") as out, codex_env() as env:
             if bin_dir:  # an empty ZDOTDIR: zsh reads no user profile that could put another python first
                 os.mkdir(zdotdir := os.path.join(out, "zdotdir"))
-                env = os.environ | {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "ZDOTDIR": zdotdir}
+                env |= {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "ZDOTDIR": zdotdir}
             answer = os.path.join(out, "answer.txt")
             proc = subprocess.run(
                 codex_review_argv(model, answer, mcp, events=bool(events), execute=bool(bin_dir)),
@@ -431,7 +571,7 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
             # a sandbox that hides the answer file's folder: the final message is on stdout (the last one, with --json)
             text = last_agent_message(proc.stdout) if events else proc.stdout.strip()
         if not text:
-            raise RuntimeError(f"codex exec rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-300:]}")
+            raise _no_answer(proc)
         return text
 
     def complete(prompt: str, model: str) -> str:

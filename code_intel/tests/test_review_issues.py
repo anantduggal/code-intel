@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import threading
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -640,11 +642,18 @@ def test_a_reviewed_repos_own_mcp_servers_and_settings_never_start_in_the_agents
     assert "--restricted" in argv and "--setting-sources" not in argv
 
 
-def test_the_codex_checker_runs_read_only_with_no_memories_no_project_docs_and_no_analytics(monkeypatch):
+def _codex_settings(env: dict[str, str]) -> dict[str, Any]:
+    """The settings of a codex call: the config file in the folder it gets as its home."""
+    return tomllib.loads((Path(env["CODEX_HOME"]) / "config.toml").read_text())
+
+
+def test_the_codex_checker_runs_read_only_with_no_shell_no_project_docs_and_no_analytics(monkeypatch):
     seen = {}
 
     def fake_run(argv, **kw):
-        seen.update(argv=argv, cwd=kw["cwd"])
+        if argv[1] == "features":
+            return subprocess.CompletedProcess(argv, 0, "shell_tool  stable  false\nview_image  stable  false\n", "")
+        seen.update(argv=argv, cwd=kw["cwd"], settings=_codex_settings(kw["env"]))
         (Path(kw["cwd"]) / "answer.txt").write_text("ok")
         return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
 
@@ -652,9 +661,10 @@ def test_the_codex_checker_runs_read_only_with_no_memories_no_project_docs_and_n
     assert backend.codex_complete("prompt", "m") == "ok"
     argv = seen["argv"]
     assert argv[argv.index("--sandbox") + 1] == "read-only" and "--ephemeral" in argv
-    overrides = [argv[i + 1] for i, a in enumerate(argv) if a == "-c"]
-    assert "project_doc_max_bytes=0" in overrides
-    assert "analytics.enabled=false" in overrides  # no metrics to the vendor's analytics endpoint
+    settings = seen["settings"]
+    assert settings["project_doc_max_bytes"] == 0 and "mcp_servers" not in settings
+    assert not any(settings["features"][hand] for hand in backend.CODEX_HANDS)
+    assert settings["analytics"] == {"enabled": False}  # no metrics to the vendor's analytics endpoint
 
 
 def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "yes"):
@@ -669,6 +679,7 @@ def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "
         files = sorted(p.relative_to(cwd).as_posix() for p in cwd.rglob("*") if p.is_file())
         calls.append({"cli": argv[0], "argv": argv, "cwd": cwd, "prompt": kw["input"], "files": files})
         if argv[0] == "codex":
+            calls[-1]["settings"] = _codex_settings(kw["env"])
             Path(argv[argv.index("-o") + 1]).write_text(json.dumps({"issues": [CALLER]}))
             return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
         n = kw["input"].count("### candidate ")
@@ -693,11 +704,12 @@ def test_the_codex_backend_reads_the_heads_files_read_only_offline_and_with_no_m
     argv = review["argv"]
     assert argv[argv.index("-m") + 1] == backend.CODEX_MODEL  # the codex model by default, not the Claude one
     assert argv[argv.index("--sandbox") + 1] == "read-only"  # no writes, and no network for its commands
-    assert {"--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check"} <= set(argv)
-    overrides = [argv[i + 1] for i, a in enumerate(argv) if a == "-c"]
-    assert {"mcp_servers={}", 'web_search="disabled"', "project_doc_max_bytes=0", "analytics.enabled=false"} <= set(overrides)
-    off = {argv[i + 1] for i, a in enumerate(argv) if a == "--disable"}
+    assert {"--ephemeral", "--ignore-rules", "--skip-git-repo-check"} <= set(argv)
+    settings = review["settings"]
+    assert (settings["web_search"], settings["project_doc_max_bytes"], settings["analytics"]) == ("disabled", 0, {"enabled": False})
+    off = {name for name, on in settings["features"].items() if not on}
     assert {"memories", "hooks", "apps", "plugins", "browser_use", "computer_use", "image_generation"} <= off
+    assert "mcp_servers" not in settings and not off & set(backend.CODEX_HANDS)  # it reads the folder with its shell
     assert review["files"] == ["shop/api.py", "shop/cart.py"]  # the head's files, no .git
     assert not Path(argv[argv.index("-o") + 1]).is_relative_to(review["cwd"])  # its answer is written outside them
     assert not review["cwd"].exists()  # removed once the review has its answer
@@ -1046,7 +1058,8 @@ def test_codex_exec_lets_the_model_run_code_in_the_callers_env_named_by_absolute
     monkeypatch.delenv(backend.EXEC_ENV, raising=False)
     backend.codex_review_complete(tmp_path)("review", "m")
     off = seen[-1]
-    assert off["argv"][off["argv"].index("--sandbox") + 1] == "read-only" and off["env"] is None  # unset: as it was
+    assert off["argv"][off["argv"].index("--sandbox") + 1] == "read-only" and not off["zdotdir_empty"]  # unset: as it was
+    assert off["env"]["PATH"] == os.environ["PATH"]
     assert off["prompt"] == "review" + backend.CODEX_NOTE
     bin_dir = tmp_path / "envs" / "row" / "bin"
     bin_dir.mkdir(parents=True)

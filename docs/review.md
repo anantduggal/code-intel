@@ -93,7 +93,12 @@ SUMMARY
    call site of the function it is about, 12 lines either side of its place at the base and the head, and the diff.
    For each candidate it answers, quoting the code: is the claim true (yes / no / unsure), how bad (major / minor), is
    it new or did the base already have it, and can a listed call site pass the input it needs. A model's answer is
-   not evidence, so it never removes a candidate:
+   not evidence, so it never removes a candidate. The prompt holds all it needs: it has no shell and is shown no file.
+   Each call runs in a new home folder, which holds what a login needs and nothing else: links to the login and the
+   `.env` file of your Codex folder, to `~/.aws` and to `~/.config/gcloud`, and the model provider you chose. So it has
+   none of your rules, skills, MCP servers or other settings. A program of your provider's that prints a token starts
+   with your own home folder; one that an AWS profile names (`credential_process`) does not. What an administrator set
+   for Codex on the whole machine, or in your ChatGPT workspace, still holds. The verdicts:
    - Confirmed: it stays an issue.
    - No, quoting code it was shown: it stays, marked DISPUTED with the quote, after the undisputed issues. A no
      without such a quote counts as unsure.
@@ -104,7 +109,11 @@ SUMMARY
      call site the graph knows: it stays, minor and last, marked UNREACHABLE INPUT with those call sites as evidence.
    - Unsure, or no verdict: it stays, marked UNVERIFIED and counted.
 
-   Without the codex CLI, every issue says UNVERIFIED. Only evidence removes a candidate, and that happens in
+   When the codex CLI is missing or gives no answer, the family that wrote the issues checks them. That is weaker, so the
+   review says it (with `--verify` the findings stay unverified). codex takes your login from `auth.json`: one that it
+   keeps in the system's keychain is not found, and the review tells you what to do. A codex older than 0.147 cannot
+   switch off its tool for opening pictures: it is not asked, and the review says so. With `--checker none`, every issue
+   says UNVERIFIED. Only evidence removes a candidate, and that happens in
    grounding (step 4).
 6. **Severity from the evidence**, never from the model's own score:
    - **blocker:** code-intel proved it (a test that reaches the change passes at the base and fails at the head);
@@ -131,8 +140,9 @@ Choosing the model:
   change's head. It works in an export of that commit, with read-only tools (Read, Grep, Glob) and up to 40 turns.
   It is slower and costs more. It is meant for following callers and callees the prompt does not show.
 - `--backend codex` sends the same prompt to the `codex` CLI (`codex exec`), working in an export of the change's
-  head. Its sandbox is read-only, so it writes nothing and its commands reach no network. It loads no user config
-  file and no exec-policy rules, and no MCP server. Web search, apps, plugins, the browser, computer use, image
+  head. Its sandbox is read-only, so it writes nothing and its commands reach no network, but they can open any
+  file you can read. Each call runs in a new home folder, as the check above, so it has your login and the
+  model provider you chose, and none of your rules, skills, exec-policy files or MCP servers. Web search, apps, plugins, the browser, computer use, image
   generation, hooks, memories, project docs, the saved session and analytics are all off. Its issues are checked by
   the other family, Claude (`--checker auto` or `claude`); `--checker codex` is refused for a Codex review.
 - **Use `--backend codex` only on changes you trust.** codex runs commands on this machine and can see your tokens.
