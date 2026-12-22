@@ -91,6 +91,9 @@ def open_database(path: str | Path, read_only: bool = False) -> kuzu.Database:
     """Every Kuzu database in code-intel is opened here, with a bounded address-space reservation."""
     return kuzu.Database(
         str(path), read_only=read_only, max_db_size=max_db_size(), buffer_pool_size=_buffer_pool_size(path, read_only),
+        # Kuzu 0.11.3 can change a packed string index's bit width when appending a null without
+        # repacking the old rows. A later scan then reads other symbols' values or past the file.
+        compression=False,
         # COPY allocates buffers per worker. Limit the writer's concurrency on large hosts
         # instead of shrinking its buffer pool, which can make a broad refresh fail.
         max_num_threads=0 if read_only else min(2, os.cpu_count() or 1),

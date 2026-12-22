@@ -17,7 +17,7 @@
   The build and the review name what they left out.
 
   **What to do:** if a password or key was behind such a link, change it. The next build makes the graph anew (format
-  11), but the revision before it stays on disk until later builds replace it. To remove it at once, delete
+  12), but the revision before it stays on disk until later builds replace it. To remove it at once, delete
   `.code-intel/graphs` and build again.
 
 ### Added
@@ -147,6 +147,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+
+- An incremental update, for example after removing a file, could make `code-intel dead` fail or give a symbol
+  another symbol's metadata. The next build, including `build --incremental`, rebuilds the database automatically.
+  To keep values intact, `graph.db` now uses more space. In three local Mac builds per project, its size rose from
+  6.36 to 10.91 MiB for HTTPX, 10.33 to 21.38 MiB for TanStack Query and 19.02 to 47.61 MiB for GitHub CLI.
 
 - **A name that imports in different branches bind is linked to each of them, as possible.** After
   `try: from fast import run` / `except ImportError: from slow import run`, a call of `run` had one certain link, to

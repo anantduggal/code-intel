@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import pytest
 
 from code_intel.constants import EdgeType
-from code_intel.tests.differential import StepResult, run_replay
+from code_intel.tests.differential import Repo, StepResult, run_replay
 from pipeline.invariants import check_invariants
 
 # ---------------------------------------------------------------------------
@@ -207,6 +207,30 @@ def test_incremental_equals_full(replay: list[StepResult]) -> None:
         assert step.strict == [], (step.name, [str(v) for v in step.strict])  # every stored column
         assert step.db_diff == "", (step.name, step.db_diff)  # and the database rows themselves
 
+
+
+def test_all_rows_after_a_module_joins_and_leaves_a_larger_project(tmp_path) -> None:
+    # A small fixture missed this. The distribution of strings across compressed dictionary pages matters.
+    files = {f"pad/m{i}.py": f"def pad{i}(a):\n    return a + {i}\n\n\ndef use{i}():\n    return pad{i}({i})\n" for i in range(30)}
+    files.update({"pad/__init__.py": "", "pkg/__init__.py": "", "main.py": "import pkg.foo\n\n\ndef main():\n    return pkg.foo\n"})
+
+    def add(repo: Repo) -> None:
+        repo.write("pkg/foo.py", "def zeta():\n    return 1\n")
+
+    def remove(repo: Repo) -> None:
+        (repo.path / "pkg/foo.py").unlink()
+
+    def rename(repo: Repo) -> None:
+        repo.git("mv", "pkg/foo.py", "pkg/bar.py")
+
+    def edit(repo: Repo) -> None:
+        repo.write("pkg/bar.py", "def zeta():\n    return 2\n")
+
+    steps = [("add", add), ("remove", remove), ("again", add), ("rename", rename), ("edit", edit)]
+    for step in run_replay(tmp_path, steps, initial_files=files):
+        assert step.incremental_path_taken, step.name
+        assert step.strict == [], (step.name, step.strict)
+        assert step.db_diff == "", (step.name, step.db_diff)
 
 
 def test_one_file_steps_patch_the_database(replay: list[StepResult]) -> None:

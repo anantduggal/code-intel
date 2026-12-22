@@ -18,4 +18,5 @@
 # test method no longer extends another test's ``Parent`` (2026-12-21). 9: ``self.m()`` that no base answers reaches the
 # subclasses' ``m`` and the class an attribute ``m`` holds (2026-12-21). 10: a file behind a link that leads out of
 # the repository is not read (2026-12-22). 11: nor is one behind a link to a file that git ignores (2026-12-22).
-GRAPH_FORMAT = 11
+# 12: rebuild databases whose compressed columns could have been damaged by an update (2026-12-22).
+GRAPH_FORMAT = 12

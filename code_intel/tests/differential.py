@@ -400,13 +400,18 @@ def load(db: Path) -> KnowledgeGraph:
     return graph
 
 
-def run_replay(workdir: Path, steps: list[tuple[str, Callable[[Repo], None]]] | None = None) -> list[StepResult]:
+def run_replay(
+    workdir: Path,
+    steps: list[tuple[str, Callable[[Repo], None]]] | None = None,
+    *,
+    initial_files: dict[str, str] = INITIAL_FILES,
+) -> list[StepResult]:
     """Build the fixture history: incremental chain vs full build at every commit."""
     for key in ("GCP_CREDENTIALS_JSON", "GOOGLE_CREDENTIALS_JSON"):
         os.environ.pop(key, None)  # embeddings stay off: no network, no keys
 
     repo = Repo(workdir / "repo")
-    for rel, text in INITIAL_FILES.items():
+    for rel, text in initial_files.items():
         repo.write(rel, text)
     prev = repo.commit("initial shop")
 
