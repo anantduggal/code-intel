@@ -1,0 +1,4 @@
+The first set of change names replaces the numbered formats recorded in pipeline/__init__.py.
+A graph with the old number rebuilds once. Each later change to the stored graph adds its own
+permanent .txt file here. Use a unique descriptive filename and explain why a rebuild is needed.
+The format depends on the names, so keep these files even after their changelog entries ship.

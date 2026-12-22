@@ -1,8 +1,23 @@
 """Pipeline modules for code intelligence graph construction."""
 
-# The shape of the graph a build writes. Bump it whenever the same source would now give different nodes or edges
-# (a new node kind, a new tier, symbols extracted that were not before): it is part of the build's inputs digest, so
-# a no-op `build --incremental` never keeps a graph of the old shape. 2: nested defs are nodes, defs under
+import hashlib
+from pathlib import Path
+
+
+# When the same source would now give a different stored graph, add a permanent graph_changes/<unique-name>.txt
+# describing why. Parallel changes then combine without agreeing on a number. Names alone determine the format,
+# so correcting an explanation does not force a rebuild. Keep the manifest's integer representation.
+def _graph_format() -> int:
+    folder = Path(__file__).with_name("graph_changes")
+    names = sorted(path.name for path in folder.iterdir() if path.suffix == ".txt" and path.is_file())
+    if not names:
+        raise ValueError("No graph format markers installed in pipeline/graph_changes")
+    return int.from_bytes(hashlib.sha256("\0".join(names).encode()).digest())
+
+
+GRAPH_FORMAT = _graph_format()
+
+# Earlier numbered formats. 2: nested defs are nodes, defs under
 # module-level blocks are extracted, override_dispatch edges (2026-12-16). 3: receivers typed through chains,
 # re-exports, aliases, guards and unions (2026-12-17). 4: classes nested in defs are nodes; an import of a name
 # without a node binds nothing to its module's File; receivers typed through unannotated returns and unpacked
@@ -31,4 +46,3 @@
 # are nodes, as are the functions in an object that a function returns; an import is no longer a call; a value links to what
 # built it and its readers to the value; and every tracked source file is read, whatever its folder is called (2026-12-22).
 # 18: a Python function that imports its own name calls the imported one (2026-12-22).
-GRAPH_FORMAT = 18

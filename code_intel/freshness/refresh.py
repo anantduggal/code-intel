@@ -381,8 +381,10 @@ def _usable_manifest(
         return Fallback("No manifest found")
     if manifest.path_filter != scan.fingerprint():
         return Fallback("Include/exclude patterns changed")
+    if manifest.graph_format is None:
+        return Fallback("The stored graph has no recorded format")
     if manifest.graph_format != GRAPH_FORMAT:  # the files that did not change would keep the old shape
-        return Fallback(f"Graph format {manifest.graph_format} stored, {GRAPH_FORMAT} built now")
+        return Fallback("The stored graph uses a different format")
     if not _git_sha_exists(repo_path, manifest.be_commit_sha):
         return Fallback(f"BE SHA {manifest.be_commit_sha} not found")
     if frontend_root and frontend_root.exists():
