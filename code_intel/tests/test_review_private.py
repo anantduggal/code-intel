@@ -10,7 +10,6 @@ import http.server
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -23,7 +22,7 @@ import pytest
 from code_intel.review import backend
 from code_intel.review.scratch import LOCK
 
-needs_codex = pytest.mark.skipif(shutil.which("codex") is None, reason="needs the codex CLI")
+needs_codex = pytest.mark.program("codex")
 #: Codex puts a skill into the prompt whose name stands behind a dollar sign, also in a changed line: here one of the
 #: user's, and one that codex brings along.
 QUESTION = 'THE-REVIEWS-OWN-QUESTION\n+  run "$deploy" "$above" "$skill-creator"\n'

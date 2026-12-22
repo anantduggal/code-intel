@@ -212,6 +212,8 @@ pip install -r docs/requirements.txt && mkdocs serve
    If your branch starts from an open pull request, keep its note and add your own. CI checks your branch
    against the nearest open pull request on its first-parent history and validates the combined changelog.
 3. Run `ruff check .`, `ruff format --check .` and `pytest -n 4 code_intel/tests/` before pushing.
+   A test that starts the `claude` or the `codex` CLI names it: `@pytest.mark.program("codex")`. No other test finds one, and
+   where the program is not installed the test is skipped.
 4. Open a PR describing what changed and why. Link any issues / design docs.
 
 When your change touches a pipeline stage, include a minimal synthetic fixture in the integration test suite so the behavior is locked in end-to-end.
