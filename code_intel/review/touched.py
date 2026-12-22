@@ -29,7 +29,18 @@ from pipeline.languages.base import LanguagePlugin
 from pipeline.parse_cache import with_parse_session
 
 #: The kinds a touched symbol can have. A line inside any other kind belongs to the symbol of these kinds around it.
-KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS})
+KINDS = frozenset(
+    {
+        NodeKind.FUNCTION,
+        NodeKind.METHOD,
+        NodeKind.CLASS,
+        NodeKind.COMPONENT,
+        NodeKind.HOOK,
+        NodeKind.INTERFACE,
+        NodeKind.ENUM,
+        NodeKind.TYPE_ALIAS,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -197,8 +208,10 @@ class _File:
 
 
 def _place(n: Node) -> str:
-    """What names a symbol within its file (``Cart.total:Method``): the same on both sides of a rename of the file."""
-    return n.id.removeprefix(n.file_path)
+    """What names a symbol within its file (``Cart.total:Method``): the same on both sides of a rename of the file, and
+    of an edit that makes a function a React component or a hook."""
+    kind = NodeKind.FUNCTION if n.kind in (NodeKind.COMPONENT, NodeKind.HOOK) else n.kind
+    return f":{qual_of(n.id)}:{kind}"
 
 
 def _side(repo: Path, sha: str, paths: list[str], root: Path) -> Index:

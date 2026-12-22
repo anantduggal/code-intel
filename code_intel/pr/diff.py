@@ -14,11 +14,10 @@ from typing import Any
 
 from code_intel.gitref import why_git_failed
 from code_intel.review.snapshot import PLAIN_GIT
-from code_intel.review.touched import TouchedSymbol
+from code_intel.review.touched import KINDS, TouchedSymbol
 
 _GIT_LINE = re.compile(r"^diff --git a/(.*) b/(.*)$")
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-_SYMBOL_KINDS = ("Function", "Method", "Class")
 
 
 class DiffError(RuntimeError):
@@ -165,14 +164,14 @@ def read_diff(repo: str, spec: str | None) -> list[FileDiff]:
 
 
 def symbols_in_files(adapter: Any, paths: list[str]) -> list[dict[str, Any]]:
-    """Function / Method / Class nodes defined in ``paths``, with their line spans."""
+    """The nodes defined in ``paths`` that a diff can touch (``KINDS``), with their line spans."""
     if not paths:
         return []
     rows = adapter.query(
         "MATCH (n:CodeNode) WHERE n.file_path IN $files AND n.kind IN $kinds "
         "RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.is_test "
         "ORDER BY n.file_path, n.start_line",
-        {"files": paths, "kinds": list(_SYMBOL_KINDS)},
+        {"files": paths, "kinds": sorted(KINDS)},
     )
     return [
         {"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4], "end_line": r[5],

@@ -322,6 +322,45 @@ def test_comments_and_code_in_typescript(tmp_path, old, new, touched):
     assert _touched(tmp_path / "repo", {"src/cart.ts": TS_TEXT}, {"src/cart.ts": TS_TEXT.replace(old, new)}) == touched
 
 
+TSX = """import { useState } from "react";
+
+export interface Row {
+  id: string;
+}
+
+export type Rows = Row[];
+
+export enum Size {
+  Small = 1,
+}
+
+export function useRow(first: Row) {
+  return useState(first);
+}
+
+export function Label(props: Row) {
+  return <b>{props.id}</b>;
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "touched"),
+    [
+        ("  id: string;", "  id: number;", {"Row:Interface": ("modified", 1)}),
+        ("Rows = Row[]", "Rows = Row[][]", {"Rows:TypeAlias": ("modified", 1)}),
+        ("Small = 1", "Small = 2", {"Size:Enum": ("modified", 1)}),
+        ("useState(first)", "useState([first])", {"useRow:Hook": ("modified", 1)}),
+        ("<b>{props.id}</b>", "<i>{props.id}</i>", {"Label:Component": ("modified", 1)}),
+        ("<b>{props.id}</b>", "props.id", {"Label:Function": ("modified", 1)}),
+    ],
+    ids=["an interface", "a type alias", "an enum", "a hook", "a component", "a component no more"],
+)
+def test_every_kind_of_typescript_definition_is_named(tmp_path, old, new, touched):
+    assert TSX.count(old) == 1
+    assert _touched(tmp_path / "repo", {"src/row.tsx": TSX}, {"src/row.tsx": TSX.replace(old, new)}) == touched
+
+
 # -- direct callers ------------------------------------------------------------------------------------------------
 
 
