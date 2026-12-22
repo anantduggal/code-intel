@@ -70,7 +70,8 @@ runs:
 
     - name: Install code-intel
       shell: bash
-      run: python -m pip install --quiet "${{ inputs.install }}"
+      # -P, here and below: Python's modules come from its installation, never from the folder it starts in.
+      run: python -P -m pip install --quiet "${{ inputs.install }}"
 
     - name: Check out the pull request head (not the merge commit)
       if: github.event_name == 'pull_request' || github.event_name == 'pull_request_target'
@@ -102,7 +103,7 @@ runs:
         # files under graphs/<rev>/ behind CURRENT, so testing for graph-dir/manifest.json never built incrementally.
         start=$SECONDS
         summary=$(code-intel build --repo . --db "${{ inputs.graph-dir }}/graph.db" --incremental --json ${{ inputs.build-args }})
-        mode=$(python -c 'import json, sys; print(json.loads(sys.argv[1])["mode"])' "$summary")
+        mode=$(python -P -c 'import json, sys; print(json.loads(sys.argv[1])["mode"])' "$summary")
         echo "mode=$mode" >> "$GITHUB_OUTPUT"
         echo "seconds=$((SECONDS - start))" >> "$GITHUB_OUTPUT"
 
