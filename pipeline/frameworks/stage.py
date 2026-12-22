@@ -22,7 +22,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.frameworks import EndpointHit, FrameworkPlugin, load_frameworks
-from pipeline.frameworks.context import FrameworkCtx
+from pipeline.frameworks.context import FileCache, FrameworkCtx
 from pipeline.frameworks.test_clients import link_test_clients
 from pipeline.frameworks.wrapped_calls import link_wrapped_calls
 
@@ -30,11 +30,11 @@ logger = logging.getLogger(__name__)
 
 _LAST_TIMINGS: dict[str, float] = {}
 
-# One build's roots, file bytes and trees, handed from the endpoint stage to the alive stage (which releases them).
+# One build's roots and file cache, handed from the endpoint stage to the alive stage (which releases them).
 # Keyed by id(graph) with a finalizer, so an abandoned build frees them too. Re-reading and re-parsing in the
 # alive stage cost Django 2,788 file reads (17.4 MB) a second time per build. The roots let dead-code detection,
 # which knows only the main repository, read the ``--frontend`` files the endpoint stage read.
-_BUILD_FILES: dict[int, tuple[tuple, tuple[dict, dict], list[tuple[str, Path]]]] = {}
+_BUILD_FILES: dict[int, tuple[tuple, FileCache, list[tuple[str, Path]]]] = {}
 
 
 _WATCHED: set[int] = set()  # graphs with a finalizer already (one per graph, not one per build)
@@ -45,7 +45,7 @@ def _forget(key: int) -> None:
     _WATCHED.discard(key)
 
 
-def _hand_over(graph: KnowledgeGraph, roots: Sequence[tuple[str, Path]], cache: tuple[dict, dict]) -> None:
+def _hand_over(graph: KnowledgeGraph, roots: Sequence[tuple[str, Path]], cache: FileCache) -> None:
     key = id(graph)
     if key not in _WATCHED:
         weakref.finalize(graph, _forget, key)
@@ -53,7 +53,7 @@ def _hand_over(graph: KnowledgeGraph, roots: Sequence[tuple[str, Path]], cache: 
     _BUILD_FILES[key] = (_roots_key(roots), cache, list(roots))
 
 
-def _take_over(graph: KnowledgeGraph, roots: Sequence[tuple[str, Path]]) -> tuple[dict, dict] | None:
+def _take_over(graph: KnowledgeGraph, roots: Sequence[tuple[str, Path]]) -> FileCache | None:
     entry = _BUILD_FILES.pop(id(graph), None)
     if entry is None or entry[0] != _roots_key(roots):
         return None
@@ -124,7 +124,7 @@ def detect_framework_endpoints(
     plugins = plugins if plugins is not None else load_frameworks(sections)
     t_start = time.perf_counter()
     ctx = FrameworkCtx(graph, roots, config=sections)
-    _hand_over(graph, roots, (ctx._sources, ctx._trees))
+    _hand_over(graph, roots, ctx.file_cache)
     hits: list[EndpointHit] = []
     for plugin in plugins:
         t0 = time.perf_counter()

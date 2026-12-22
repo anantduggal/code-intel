@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -58,6 +59,15 @@ def language_for_path(path: str) -> str | None:
     return _EXT_LANG.get(path[dot:])
 
 
+@dataclass
+class FileCache:
+    """What a build has read of its files, which no stage changes: its endpoint and alive stages share it (stage.py)."""
+
+    sources: dict[str, bytes | None] = field(default_factory=dict)
+    trees: dict[tuple[str, str], Any] = field(default_factory=dict)
+    scans: dict[str, Mapping[str, object]] = field(default_factory=dict)  # plug-in id -> file -> what it found in the text
+
+
 class FrameworkCtx:
     """One build's view for framework plug-ins.
 
@@ -70,14 +80,14 @@ class FrameworkCtx:
         graph: KnowledgeGraph,
         roots: Sequence[tuple[str, Path]],
         config: Mapping[str, Any] | None = None,
-        file_cache: tuple[dict[str, bytes | None], dict[tuple[str, str], Any]] | None = None,
+        file_cache: FileCache | None = None,
     ) -> None:
         self.graph = graph
         self.roots = sorted(((m, Path(r)) for m, r in roots), key=lambda mr: len(mr[0]), reverse=True)
         self.config = config or {}
-        # File bytes and trees depend only on the files, not the graph, so one build's endpoint and alive stages
-        # share them (stage.py); everything derived from the graph below is per context.
-        self._sources, self._trees = file_cache if file_cache is not None else ({}, {})
+        # Everything derived from the graph below is per context.
+        self.file_cache = file_cache if file_cache is not None else FileCache()
+        self._sources, self._trees = self.file_cache.sources, self.file_cache.trees
         self._files_by_lang: dict[str, list[str]] = {}
         self._symbols_by_langs: dict[frozenset[str], list[Node]] = {}
 
