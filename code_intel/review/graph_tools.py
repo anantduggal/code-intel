@@ -432,6 +432,7 @@ class GraphTools:
             f"{key}.env={{PYTHONPATH={json.dumps(package_root)}}}",
             f"{key}.enabled_tools={json.dumps(list(TOOLS))}",
             f"{key}.default_tools_approval_mode={json.dumps(APPROVAL)}",
+            f"{key}.required=true",  # else codex asks the model before the relay is up, and also when it never comes up
             f"{key}.startup_timeout_sec={STARTUP_TIMEOUT_S}",
             f"{key}.tool_timeout_sec={TOOL_TIMEOUT_S}",
         ]
