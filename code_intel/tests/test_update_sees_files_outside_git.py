@@ -34,13 +34,15 @@ from code_intel.tests.test_update_sees_every_change import (
 from pipeline import scan
 from pipeline.file_state import FileState
 
+GENERATED = "packages/web/tsconfig.gen.json"
+
 
 def _aliases(repo: Repo, folder: str) -> None:
-    repo.write("packages/web/.gen/tsconfig.json", TSCONFIG.format(f"../{folder}"))
+    repo.write(GENERATED, TSCONFIG.format(folder))
 
 
 def _generated_aliases(repo: Repo) -> None:
-    for path, text in {**TS, "packages/web/tsconfig.json": '{"extends": "./.gen/tsconfig.json"}\n', ".gitignore": ".gen/\n"}.items():
+    for path, text in {**TS, "packages/web/tsconfig.json": '{"extends": "./tsconfig.gen.json"}\n', ".gitignore": "*.gen.json\n"}.items():
         repo.write(path, text)
 
 
@@ -173,9 +175,9 @@ CRATE = {
 NOT_IN_GIT = {
     "settings appear": (_web_app, [_named(".code-intel.toml", '[frameworks]\ndisabled = ["flask"]\n')]),
     "settings go": (_web_app, [_named(".code-intel.toml", '[frameworks]\ndisabled = ["flask"]\n'), _deleted(".code-intel.toml")]),
-    "an extended tsconfig appears in an ignored folder": (_generated_aliases, [lambda repo: _aliases(repo, "new")]),
+    "an extended tsconfig that git ignores appears": (_generated_aliases, [lambda repo: _aliases(repo, "new")]),
     "it is edited": (_generated_aliases, [lambda repo: _aliases(repo, "old"), lambda repo: _aliases(repo, "new")]),
-    "it goes": (_generated_aliases, [lambda repo: _aliases(repo, "old"), _deleted("packages/web/.gen/tsconfig.json")]),
+    "it goes": (_generated_aliases, [lambda repo: _aliases(repo, "old"), _deleted(GENERATED)]),
     "a compiled module appears": (_package_with_a_compiled_part, [_named("fast/_speed.cpython-312-darwin.so", "")]),
     "a folder of that name appears": (_package_with_a_compiled_part, [_named("fast/_speed/data.txt", "")]),
     "setup.py stays on disk": (
@@ -185,7 +187,7 @@ NOT_IN_GIT = {
     "setup.py joins git unchanged": (_ignored_setup, [_git("add", "-f", "setup.py")]),
     "a guide becomes ignored": (_ignores(""), [_named("hooks/AGENTS.md", GUIDE), _ignores("AGENTS.md")]),
     "a guide is no longer ignored": (_ignored_guide, [_ignores("")]),
-    "its folder becomes ignored": (_ignores(""), [_named("hooks/deep/AGENTS.md", GUIDE), _ignores("deep/")]),
+    "its folder becomes ignored": (_ignores(""), [_named("hooks/AGENTS.md", GUIDE), _ignores("hooks/")]),
     "what a link leads to becomes ignored": (_registry_is_a_link, [_target_becomes_ignored]),
     "what a link leads to is no longer ignored": (_registry_is_a_link, [_target_becomes_ignored, _ignores("")]),
     "a module appears, joins git, leaves it and goes": _joins_and_leaves("shop/rows.py"),
