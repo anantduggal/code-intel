@@ -10,7 +10,9 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.impact import _traverse, dependent_weight, is_dependent_edge
 
 _FILE = "hot_graph.json"
-_VERSION = 3  # 2: only a direct use is in WILL BREAK (the tiers are stored); 3: a constructor is known by its edge
+# 2: only a direct use is in WILL BREAK (the tiers are stored); 3: a constructor is known by its edge; 4: a function given
+# as a value counts
+_VERSION = 4
 _LIMIT = 8
 _MAX_ROWS = 8192
 

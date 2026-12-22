@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from code_intel.advanced.resolve import edge_line
 from code_intel.cli_graph.queries import node_info
 from code_intel.freshness.revisions import graph_dir
+from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
 from code_intel.skills.source import Match, Shape, SourceView, Span, innermost, names_itself, receiver, search, use_shape, view_of
 from pipeline.dead_code import is_test_path
 from pipeline.fingerprint import BuildManifest
@@ -37,7 +38,7 @@ if TYPE_CHECKING:
     from code_intel.db import KuzuAdapter
 
 #: Edge types that make the source depend on the target, as ``callers`` reads them.
-DEPENDENT_EDGES = ("CALLS", "EXTENDS", "IMPLEMENTS", "IMPORTS", "USES_TYPE")
+DEPENDENT_EDGES = tuple(DEPENDENT_EDGE_WEIGHTS)
 NAME_MODE_PREFIX = "name:"
 MODULE = "<module>"  # the caller name of a use at module level
 FRONTEND_MOUNT = "frontend/"  # where pipeline.build stores the `--frontend` repository's paths in the graph

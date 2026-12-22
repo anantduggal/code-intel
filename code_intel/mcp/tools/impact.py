@@ -1,9 +1,9 @@
 """Impact tool implementation for the code-intelligence MCP server.
 
 Performs blast-radius analysis via Python-side BFS over reverse dependent edges
-(CALLS, EXTENDS, IMPLEMENTS, USES_TYPE, IMPORTS), classifying affected symbols
+(``DEPENDENT_EDGE_WEIGHTS``), classifying affected symbols
 into three confidence tiers: WILL BREAK, LIKELY AFFECTED, and MAY NEED TESTING.
-A class or file is reached through its members too. Downstream callees are a
+A class, interface, enum or file is reached through its members too. Downstream callees are a
 separate ranked tier after the callers (for a test seed: what the test exercises).
 
 The server and the batched Cypher fallback share the traversal and ranking rules.
@@ -39,9 +39,13 @@ _CUMULATIVE_LIKELY_AFFECTED_THRESHOLD = 0.3
 _MAX_PER_TIER = 20
 
 # Edges whose source depends on their target, and the weight a path through each carries.
-# A subclass breaks with its base; an importer breaks on a rename; a type use rarely breaks at runtime.
-_DEPENDENT_EDGE_WEIGHTS: dict[str, float] = {
+# A subclass breaks with its base, code that passes a function on (``items.map(parse)``) with the function, and a React
+# component with one it renders and a hook it uses; an importer breaks on a rename; a type use rarely breaks at runtime.
+DEPENDENT_EDGE_WEIGHTS: dict[str, float] = {
     "CALLS": 1.0,
+    "REFERENCES": 1.0,
+    "RENDERS": 1.0,
+    "USES_HOOK": 1.0,
     "EXTENDS": 1.0,
     "IMPLEMENTS": 1.0,
     "IMPORTS": 0.9,
@@ -53,17 +57,19 @@ _DEPENDENT_EDGE_WEIGHTS: dict[str, float] = {
 # seeds, see _seed_members), so a method of a class nested in a def reaches the def only through its callers.
 NESTED_KINDS = ("Function", "Class")
 _NESTED_DEF_WEIGHT = 0.9
+# The kinds of the types that a language gives methods.
+_METHOD_OWNERS = ("Class", "Interface", "Enum")
 
 
 def is_dependent_edge(edge_type: str, source_kind: str, target_kind: str) -> bool:
     """Whether an edge's source depends on its target. The one rule for cold queries and the hot hubs."""
-    return edge_type in _DEPENDENT_EDGE_WEIGHTS or (
+    return edge_type in DEPENDENT_EDGE_WEIGHTS or (
         edge_type == "DEFINES" and source_kind in ("Function", "Method") and target_kind in NESTED_KINDS)
 
 
 def dependent_weight(edge_type: str) -> float:
     """The weight a path through a dependent edge carries (see ``is_dependent_edge``)."""
-    return _DEPENDENT_EDGE_WEIGHTS.get(edge_type, _NESTED_DEF_WEIGHT)
+    return DEPENDENT_EDGE_WEIGHTS.get(edge_type, _NESTED_DEF_WEIGHT)
 
 # Downstream tier: what the symbol itself calls (depth 1), ranked after every caller.
 _TIER_CALLEES = "CALLS INTO (downstream)"
@@ -267,8 +273,7 @@ def format_impact(
 def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[str]) -> list[dict[str, Any]]:
     """Query the direct dependents of multiple symbols in a single batch Cypher query.
 
-    A dependent is the source of a CALLS, EXTENDS, IMPLEMENTS, IMPORTS or USES_TYPE edge into a
-    target. Its confidence is the edge confidence times the edge type's weight.
+    A dependent is the source of an edge of a type in ``DEPENDENT_EDGE_WEIGHTS`` into a target. Its confidence is the edge confidence times the edge type's weight.
 
     Args:
         adapter: KuzuAdapter for Cypher queries.
@@ -285,7 +290,7 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
         # The in-memory snapshot gets the same rule as the query below: DEFINES rides in with the weights, and only a
         # def's DEFINES of a nested def is kept, so served and database answers stay identical.
         return [
-            d for d in adapter.dependents(target_ids, {**_DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT})
+            d for d in adapter.dependents(target_ids, {**DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT})
             # str(): a served row mixes str, bool and float values; these two are always str (ids and kinds).
             if d["via"] != "DEFINES" or is_dependent_edge("DEFINES", str(d["kind"]), str(d["target_id"]).rsplit(":", 1)[-1])
         ]
@@ -297,7 +302,7 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
         "WHERE target.id IN $target_ids AND r.type IN $types "
         "RETURN caller.id, caller.name, caller.kind, caller.file_path, caller.start_line, "
         f"r.confidence, target.id, r.type, caller.is_test, caller.kind = 'Class' AND r.metadata CONTAINS '{CONSTRUCTOR_INIT}'",
-        {"target_ids": target_ids, "types": [*_DEPENDENT_EDGE_WEIGHTS, "DEFINES"]},
+        {"target_ids": target_ids, "types": [*DEPENDENT_EDGE_WEIGHTS, "DEFINES"]},
     )
     rows = [r for r in rows if r[7] != "DEFINES" or is_dependent_edge(r[7], r[2], r[6].rsplit(":", 1)[-1])]
     return [
@@ -318,9 +323,10 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
 
 
 def _seed_members(adapter: KuzuAdapter | ServingGraph, symbol_id: str) -> list[str]:
-    """What changing ``symbol_id`` also changes: a class's methods; a file's symbols and their methods."""
+    """What changing ``symbol_id`` also changes: the methods of a class, an interface or an enum; a file's symbols and their
+    methods."""
     kind = symbol_id.rsplit(":", 1)[-1]
-    if kind not in ("Class", "File"):
+    if kind not in (*_METHOD_OWNERS, "File"):
         return []
     members: list[str] = []
     frontier = [symbol_id]
@@ -334,7 +340,7 @@ def _seed_members(adapter: KuzuAdapter | ServingGraph, symbol_id: str) -> list[s
                 {"ids": frontier},
             )
         members.extend(r[0] for r in rows)
-        frontier = [r[0] for r in rows if r[1] == "Class"]
+        frontier = [r[0] for r in rows if r[1] in _METHOD_OWNERS]
         if not frontier:
             break
     return members

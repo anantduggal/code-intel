@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from code_intel.tests.graph_fixture import build_python_graph
 
 FLOW = (
@@ -38,6 +40,7 @@ FLOW = (
     "    def fast_total(order):\n"
     "        return add_item(order)\n"
 )
+ONLY_REGISTERED = FLOW.replace("    return checkout_tool\n", "")
 CART = "def add_item(order):\n    return order\n\n\ndef format_receipt(order):\n    return str(order)\n"
 OUTER = "shop/flow.py:register_checkout_tools:Function"
 TOOL = "shop/flow.py:register_checkout_tools.checkout_tool:Function"
@@ -46,8 +49,8 @@ ONCE = "shop/flow.py:register_checkout_tools.retry.once:Function"
 STEP = "shop/flow.py:Checkout.run.step:Function"
 
 
-def _graph(tmp_path: Path, dead_code: bool = False):
-    return build_python_graph(tmp_path, {"shop/flow.py": FLOW, "shop/cart.py": CART}, dead_code=dead_code)
+def _graph(tmp_path: Path, dead_code: bool = False, flow: str = FLOW):
+    return build_python_graph(tmp_path, {"shop/flow.py": flow, "shop/cart.py": CART}, dead_code=dead_code)
 
 
 def _calls(graph) -> set[tuple[str, str]]:
@@ -94,17 +97,18 @@ def test_a_registered_closure_lives_with_its_owner(tmp_path: Path) -> None:
     assert node is not None and (node.metadata or {}).get("dead_status") == "alive"
 
 
-def test_impact_on_a_callee_names_the_nested_def_then_its_owner(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("flow", "via"), [(FLOW, "REFERENCES"), (ONLY_REGISTERED, "DEFINES")], ids=["returned", "only registered"])
+def test_impact_on_a_callee_names_the_nested_def_then_its_owner(tmp_path: Path, flow: str, via: str) -> None:
     from code_intel.db import KuzuAdapter
     from code_intel.mcp.tools.impact import _batch_bfs
 
-    g = _graph(tmp_path / "repo")
+    g = _graph(tmp_path / "repo", flow=flow)
     adapter = KuzuAdapter(tmp_path / "impact.db")
     adapter.init_db()
     adapter.bulk_load(g)
     affected = {s["id"]: s for syms in _batch_bfs(adapter, "shop/cart.py:format_receipt:Function", max_depth=3).values() for s in syms}
     assert affected[TOOL]["depth"] == 1
-    assert affected[OUTER]["depth"] == 2 and affected[OUTER]["via"] == "DEFINES"
+    assert affected[OUTER]["depth"] == 2 and affected[OUTER]["via"] == via
 
 
 def test_served_impact_follows_a_nested_def_like_the_database(tmp_path: Path) -> None:
@@ -114,7 +118,7 @@ def test_served_impact_follows_a_nested_def_like_the_database(tmp_path: Path) ->
     from code_intel.mcp.tools.impact import _batch_bfs, format_impact
     from code_intel.mcp.tools.impact_answer import format_impact_answer
 
-    g = _graph(tmp_path / "repo")
+    g = _graph(tmp_path / "repo", flow=ONLY_REGISTERED)
     with KuzuAdapter(tmp_path / "served.db") as db:
         db.init_db()
         db.bulk_load(g)

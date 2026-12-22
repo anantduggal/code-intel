@@ -111,3 +111,24 @@ def test_ranked_files_take_callees_only_for_a_test_seed(tmp_path) -> None:
     assert "shop/core.py" in format_impact(TEST_TOTAL, adapter, 3, "").split("top 5): ", 1)[1]
     source_line = format_impact(TOTAL, adapter, 3, "").split("top 5): ", 1)[1].splitlines()[0]
     assert "shop/money.py" not in source_line  # a callee of a source seed is not ranked in
+
+
+def test_every_kind_of_use_and_the_methods_of_every_kind_of_type_count(tmp_path) -> None:
+    parse, load = "lib.rs:parse:Function", "main.rs:load:Function"
+    sink, write, run = "sink.go:Sink:Interface", "sink.go:Sink.Write:Method", "main.go:run:Function"
+    level, label, show = "level.rs:Level:Enum", "level.rs:Level.label:Method", "main.rs:show:Function"
+    badge, page, use_row = "row.tsx:Badge:Component", "app.tsx:Page:Component", "row.tsx:useRow:Hook"
+    g = KnowledgeGraph()
+    for nid in (parse, load, sink, write, run, level, label, show, badge, page, use_row):
+        g.add_node(_node(nid, NodeKind(nid.rsplit(":", 1)[1])))
+    for src, dst, etype in [
+        (load, parse, EdgeType.REFERENCES), (sink, write, EdgeType.DEFINES), (run, write, EdgeType.CALLS),
+        (level, label, EdgeType.DEFINES), (show, label, EdgeType.CALLS),
+        (page, badge, EdgeType.RENDERS), (page, use_row, EdgeType.USES_HOOK),
+    ]:
+        g.add_edge(Edge(source_id=src, target_id=dst, type=etype, confidence=1.0))
+    adapter = KuzuAdapter(tmp_path / "impact.db")
+    adapter.init_db()
+    adapter.bulk_load(g)
+    for changed, user in ((parse, load), (sink, run), (level, show), (badge, page), (use_row, page)):
+        assert [s["id"] for s in _batch_bfs(adapter, changed, max_depth=1)[_TIER_WILL_BREAK]] == [user]

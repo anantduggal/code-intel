@@ -208,6 +208,9 @@
 - **"Will break" is said of direct uses only.** `impact`, `diff-impact`, the pull-request comment, the MCP tools and the
   explorer gave it to a caller of a caller too, when every call on the way was certain. Those rows are now "likely
   affected"; none is dropped. Code that builds an object counts as a direct use of its `__init__`. See decision 0152.
+- `impact`, `callers`, `tests-for` and `diff-impact` list code that passes a function on without calling it
+  (`items.map(parse)`), a React component that renders the changed one or uses the changed hook, and for an interface or
+  an enum the users of its methods, as they do for a class.
 - A Python file that CPython parses is no longer dropped from the graph because of a grammar gap. The tree-sitter
   grammar lags the language: it rejects `return 1, *[x for x in y]`, for example. Its error recovery then swallowed
   the statements after the error, and the build kept only error-free trees, so the whole file left the graph: its

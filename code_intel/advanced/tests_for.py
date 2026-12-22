@@ -46,6 +46,7 @@ from code_intel.advanced.resolve import (
 )
 from code_intel.advanced.trace import EdgeInfo
 from code_intel.db import KuzuAdapter
+from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
 from search.text_repr import resolve_source_path
 
 #: Reads a repository file's text by its graph path (None, or "", when it is absent).
@@ -377,8 +378,6 @@ def _side_params(view: GraphView) -> tuple[dict[str, set[str]], dict[str, NodeIn
     return every, view.infos(every)
 
 
-_DEP_TYPES = ("CALLS", "EXTENDS", "IMPLEMENTS", "IMPORTS", "USES_TYPE")
-_DEP_WEIGHTS = {"CALLS": 1.0, "EXTENDS": 1.0, "IMPLEMENTS": 1.0, "IMPORTS": 0.9, "USES_TYPE": 0.8}
 _FRONTIER_CAP = 20_000
 _TYPE_KINDS = ("Class", "Interface", "Enum")
 # A method runs on an instance of its class, so whatever builds or receives one (a constructor call, a parameter
@@ -584,7 +583,7 @@ class _Hops:
 
     def into(self, frontier: set[_State]) -> list[tuple[str, str, EdgeInfo]]:
         ids = {n for n, _ in frontier}
-        edges = list(self.view.reverse_edges(ids, _DEP_TYPES, self.kinds))
+        edges = list(self.view.reverse_edges(ids, tuple(DEPENDENT_EDGE_WEIGHTS), self.kinds))
         infos = self.view.infos(ids)
         return edges + self._instance_hops(infos, frontier) + self._mention_hops(infos)
 
@@ -619,7 +618,7 @@ def _relax(edges: list[tuple[str, str, EdgeInfo]], frontier: set[_State], best: 
             if (dst, flag) not in frontier or (info.type == INSTANCE and flag):
                 continue  # one INSTANCE hop per path
             state = (src, flag or info.type == INSTANCE)
-            conf = start[(dst, flag)] * info.confidence * _DEP_WEIGHTS.get(info.type, 1.0)
+            conf = start[(dst, flag)] * info.confidence * DEPENDENT_EDGE_WEIGHTS.get(info.type, 1.0)
             if _offer(best, state, (depth, conf, info.type)) and kinds.get(src) != "File":
                 reached.add(state)  # nothing depends on a file's code through the file
     return reached

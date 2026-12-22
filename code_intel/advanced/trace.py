@@ -54,8 +54,8 @@ _DEF_KINDS = ("Function", "Method")
 #: Confidence of an override hop: the base call may reach this subclass's method, or another one.
 OVERRIDE_CONFIDENCE = 0.6
 #: Edge types a trace may follow (CALLS by default). Dependency edges answer "how does A depend on B".
-TRACE_EDGE_TYPES = ("CALLS", "IMPORTS", "EXTENDS", "IMPLEMENTS", "USES_TYPE", "RENDERS", "USES_HOOK", "CALLS_ENDPOINT",
-                    "ROUTES_TO")
+TRACE_EDGE_TYPES = ("CALLS", "REFERENCES", "IMPORTS", "EXTENDS", "IMPLEMENTS", "USES_TYPE", "RENDERS", "USES_HOOK",
+                    "CALLS_ENDPOINT", "ROUTES_TO")
 
 
 def _call_via(etype: str, meta: str | None) -> str:
