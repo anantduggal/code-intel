@@ -47,10 +47,10 @@ def test_repeated_definitions_and_colliding_qualified_names():
     table.add(replacement)
     table.add(replacement)
     assert table.remove_for_files({replacement.file_path}) == 1
-    assert table.get("cart:total") is None
+    assert table.get("cart:total") is original
     assert table.get_by_name("total") == [original]
-    assert table.remove_for_files({"cart.py"}) == 0
-    assert table.get_by_name("total") == [original]
+    assert table.remove_for_files({"cart.py"}) == 1
+    assert table.get_by_name("total") == []
 
 
 def test_shadowed_file_can_be_removed_first():
@@ -61,7 +61,15 @@ def test_shadowed_file_can_be_removed_first():
     table.add(current)
     assert table.remove_for_files({"cart.py"}) == 0
     assert table.get("cart:total") is current
-    assert table.get_by_name("total") == [original, current]
+    assert table.get_by_name("total") == [current]
+
+
+def test_the_package_has_the_name_whichever_is_read_last():
+    table = SymbolTable()
+    package = symbol("cart/__init__.py", "cart:total")
+    table.add(package)
+    table.add(symbol("cart.py", "cart:total"))
+    assert table.get("cart:total") is package
 
 
 def test_legacy_pickle_builds_index_once():
@@ -75,12 +83,11 @@ def test_legacy_pickle_builds_index_once():
     assert table.get_by_name("price") == [table.get("orders:price")]
 
 
-def test_equal_overloads_are_distinguished_by_identity() -> None:
+def test_every_overload_goes_with_its_file() -> None:
     table = SymbolTable()
     first = symbol("cart.py", "cart:total")
     second = symbol("cart.py", "cart:total")
     table.add(first)
     table.add(second)
     assert table.remove_for_files({"cart.py"}) == 1
-    remaining = table.get_by_name("total")
-    assert len(remaining) == 1 and remaining[0] is first
+    assert table.get_by_name("total") == []
