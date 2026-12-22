@@ -31,7 +31,7 @@ from pipeline.languages import load_plugins
 from pipeline.repo_files import RepoReads, folded
 from pipeline.scan import ScanContext, leads_out
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_file_walker import _TS_EXTENSIONS, _should_exclude
+from pipeline.ts_file_walker import is_ts_path
 
 # ---------------------------------------------------------------------------
 # BuildManifest
@@ -197,12 +197,9 @@ def _is_python_source(path: str) -> bool:
 
 
 def _is_ts_source(path: str) -> bool:
-    """Check if path is a TS/TSX source file (matches walk_ts_repo filter).
-
-    Uses _TS_EXTENSIONS and _should_exclude from ts_file_walker to stay
-    consistent with the TS file walking patterns.
-    """
-    return Path(path).suffix in _TS_EXTENSIONS and not _should_exclude(path)
+    """Whether a path can be TS/JS source; the walk also leaves out generated JavaScript, which only its content or the
+    project's settings show."""
+    return is_ts_path(path)
 
 
 # ---------------------------------------------------------------------------

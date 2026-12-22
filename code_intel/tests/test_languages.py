@@ -76,7 +76,7 @@ def test_builtins_registered() -> None:
     assert {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"} <= all_extensions()
     ts = languages.get_plugin("typescript")
     assert ts is not None
-    assert ts.owns("src/cart.ts") and not ts.owns("src/cart.d.ts") and not ts.owns("src/vendor/lib.min.js")
+    assert ts.owns("src/cart.ts") and not ts.owns("src/cart.d.ts") and not ts.owns("node_modules/lib/index.js")
     assert ts.owns("src/cart.test.js")  # test files are walked, marked is_test
 
 

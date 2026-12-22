@@ -197,7 +197,7 @@ def test_a_walk_without_a_scan_leaves_out_what_a_link_takes_out(tmp_path: Path) 
         (tmp_path / name).write_text("")
         (repo / name).symlink_to(tmp_path / name)
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-    for graph in (walk_repo(repo), walk_ts_repo(repo, subdirs=None)):
+    for graph in (walk_repo(repo), walk_ts_repo(repo)):
         assert [n.id for n in graph.iter_nodes() if "away" in n.id] == []
     assert Scanner().files(repo) == tracked_files(repo)
 

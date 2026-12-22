@@ -25,7 +25,7 @@ class TypeScriptPlugin(BaseLanguagePlugin):
         from pipeline.ts_file_walker import walk_ts_repo
 
         ctx.log("Walking Frontend repository...")
-        walked = walk_ts_repo(ctx.root, subdirs=None, **ctx.walk_kwargs())
+        walked = walk_ts_repo(ctx.root, **ctx.walk_kwargs())
         ctx.log(f"Found {walked.node_count} Frontend files/folders")
         return walked
 

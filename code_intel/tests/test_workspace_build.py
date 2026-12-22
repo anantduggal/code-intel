@@ -381,11 +381,12 @@ def test_a_use_moves_with_the_node_it_names_declared_before_or_after(mount: str,
         name="cart",
         kind=NodeKind.FUNCTION,
         file_path=path,
-        metadata={"dead_code_refs": [f"{path}:save:Function"]},
+        metadata={"dead_code_refs": [f"{path}:save:Function"], "nested_in": f"{path}:save:Function"},
     )
     g.add_node(user)
     g.add_node(Node(id=f"{path}:save:Function", name="save", kind=NodeKind.FUNCTION, file_path=path))
     merged = WorkspaceGraph()
     merged.add(RepoGraph("shop", mount, g, SymbolTable(), ts_under_frontend=ts_under_frontend))
     moved_user = merged.graph.get_node(expected.replace(":save:", ":cart:"))
-    assert moved_user is not None and (moved_user.metadata or {}).get("dead_code_refs") == [expected]
+    assert moved_user is not None and moved_user.metadata is not None
+    assert (moved_user.metadata["dead_code_refs"], moved_user.metadata["nested_in"]) == ([expected], expected)

@@ -9,7 +9,6 @@ from __future__ import annotations
 import glob as globmod
 import json
 import logging
-import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +24,7 @@ from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_files import frontend_files
 from pipeline.ts_recover import parse_ts
+from pipeline.tsconfig import read_tsconfig
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +134,8 @@ class _Import(TypedDict):
     source: str
     type_only: NotRequired[bool]
     specifiers: NotRequired[list[_Specifier]]
+    reexport: NotRequired[bool]
+    deferred: NotRequired[bool]
 
 
 def _link_imports(
@@ -146,7 +148,8 @@ def _link_imports(
 ) -> None:
     # One file-level edge per destination. Named specifiers in subsequent
     # imports of the same module can still contribute new symbol edges.
-    seen: set[str] = set()
+    seen: dict[str, Edge] = {}
+    used: set[str] = set()
     source = f"{node.file_path}:{Path(node.file_path).name}:File"
     for item in imports:
         specifier = item["source"]
@@ -155,21 +158,25 @@ def _link_imports(
         target, confidence, method = _resolve_import_specifier(specifier, node.file_path, config, workspace, {}, graph, root)
         if target is None:
             continue
-        metadata = {"resolution_method": method, "source_specifier": specifier}
+        marks = {mark: True for mark in ("reexport", "deferred") if item.get(mark)}
+        metadata = {"resolution_method": method, "source_specifier": specifier, **marks}
         if target not in seen:
-            seen.add(target)
             destination = f"{target}:{Path(target).name}:File"
-            graph.add_edge(Edge(source, destination, EdgeType.IMPORTS, confidence, metadata))
+            seen[target] = Edge(source, destination, EdgeType.IMPORTS, confidence, dict(metadata))
+            graph.add_edge(seen[target])
+        elif "reexport" in marks:
+            seen[target].metadata["reexport"] = True
         for spec in item.get("specifiers", []):
             symbol = _find_symbol_in_file(spec["name"], target, graph)
             if symbol is None:
                 continue
             is_type = spec.get("type_only", False) or item.get("type_only", False)
-            kind = EdgeType.USES_TYPE if is_type else EdgeType.CALLS
-            details = {"import_style": "named", **metadata}
+            kind = EdgeType.USES_TYPE if is_type else EdgeType.IMPORTS
+            graph.add_edge(Edge(source, symbol, kind, confidence, {"import_style": "named", **metadata}))
             if not is_type:
-                details["resolution_tier"] = "import_resolved"
-            graph.add_edge(Edge(source, symbol, kind, confidence, details))
+                used.add(symbol)
+    kept = {key: held for key, held in (node.metadata or {}).items() if key != "dead_code_refs"}
+    node.metadata = {**kept, "dead_code_refs": sorted(used)} if used else kept  # an import is no call, but what it names is not dead
 
 
 # ---------------------------------------------------------------------------
@@ -216,75 +223,6 @@ def _build_workspace_index(frontend_root: Path) -> dict[str, str]:
     return index
 
 
-def strip_jsonc(raw: str) -> str:
-    """JSONC to JSON: drop ``//`` and ``/* */`` comments, then trailing commas, never inside a string (a
-    ``"$schema": "https://..."`` line is not a comment)."""
-    return _scan_jsonc(_scan_jsonc(raw, comments=True), comments=False)
-
-
-def _scan_jsonc(raw: str, comments: bool) -> str:
-    out: list[str] = []
-    i, n = 0, len(raw)
-    while i < n:
-        ch = raw[i]
-        if ch == '"':
-            j = i + 1
-            while j < n and raw[j] != '"':
-                j += 2 if raw[j] == "\\" else 1
-            out.append(raw[i:j + 1])
-            i = j + 1
-        elif comments and raw.startswith("//", i):
-            j = raw.find("\n", i)
-            i = n if j < 0 else j
-        elif comments and raw.startswith("/*", i):
-            j = raw.find("*/", i + 2)
-            i = n if j < 0 else j + 2
-        elif not comments and ch == ",":
-            j = i + 1
-            while j < n and raw[j] in " \t\r\n":
-                j += 1
-            if not (j < n and raw[j] in "}]"):
-                out.append(ch)
-            i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-
-def _read_tsconfig(root: Path, tsconfig_file: Path, depth: int = 0) -> dict | None:
-    """A tsconfig as a dict, with ``extends`` (relative paths, one or a list) merged under it: compilerOptions
-    keys of the file win over its bases'."""
-    try:
-        raw = repo_files.read_text(root, tsconfig_file)
-    except OSError:
-        return None
-    try:
-        data = json.loads(strip_jsonc(raw))
-    except json.JSONDecodeError:
-        logger.warning("Failed to parse tsconfig at %s", tsconfig_file)
-        return None
-    if not isinstance(data, dict):
-        return None
-    bases = data.get("extends")
-    if bases and depth < 8:
-        merged: dict = {}
-        for base in [bases] if isinstance(bases, str) else list(bases):
-            if not isinstance(base, str) or not base.startswith("."):
-                continue  # a package (e.g. "@tsconfig/node18") is not read from node_modules
-            path = Path(os.path.normpath(tsconfig_file.parent / base))  # links kept: one may lead out
-            if path.is_dir():
-                path = path / "tsconfig.json"
-            elif not path.suffix:
-                path = path.with_suffix(".json")
-            parent = _read_tsconfig(root, path, depth + 1)
-            if parent:
-                merged.update(parent.get("compilerOptions", {}))
-        merged.update(data.get("compilerOptions", {}))
-        data = {**data, "compilerOptions": merged}
-    return data
-
-
 def _load_tsconfig(root: Path, tsconfig_file: Path) -> TsconfigPaths | None:
     """Load and parse a single tsconfig.json file with JSONC comment stripping.
 
@@ -293,7 +231,7 @@ def _load_tsconfig(root: Path, tsconfig_file: Path) -> TsconfigPaths | None:
     if not repo_files.is_file(root, tsconfig_file):
         return None
 
-    tsconfig = _read_tsconfig(root, tsconfig_file)
+    tsconfig = read_tsconfig(root, tsconfig_file)
     if tsconfig is None:
         return None
 

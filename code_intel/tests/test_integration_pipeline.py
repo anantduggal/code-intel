@@ -114,7 +114,7 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
     os.system(f"cd {frontend} && git init -q && git add -A && git commit -q -m 'init'")
 
     # Stage 1: Walk TS repo to discover files
-    graph = walk_ts_repo(frontend, subdirs=None)
+    graph = walk_ts_repo(frontend)
 
     # Stage 2: Parse TS/TSX to extract symbols
     graph, symbol_table = parse_ts_repo(graph, frontend)

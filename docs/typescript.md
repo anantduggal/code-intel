@@ -8,9 +8,10 @@ its maturity. Graph paths start with `frontend/`.
 
 | Level | Graph content |
 |---|---|
-| L1 symbols | One File node per source file. Functions (declarations, function expressions, generators, arrows, including ones wrapped in `as` / `satisfies`), classes (abstract too) and their methods, components, hooks, interfaces, type aliases, enums, and exported constants. Each has line spans and `is_test`. |
-| L2 imports | IMPORTS through relative paths, `tsconfig` `paths` / `baseUrl` (JSONC, with relative `extends` followed), and workspace packages (`pnpm-workspace.yaml`). |
-| L3 calls | CALLS from inside function, method and arrow bodies (and from top-level code, owned by the File). RENDERS for JSX tags and USES_HOOK for `useX()` calls. Each edge records `resolution_tier`, `call_line` and `call_kind` (`call`, `new`, `super`, `jsx`). |
+| L1 symbols | One File node per source file. Functions (declarations, function expressions, generators, arrows, including ones wrapped in `as` / `satisfies`), classes (abstract too) and their methods, components, hooks, interfaces, type aliases, enums, and exported constants. Also functions and classes inside a function (`outer.inner`), functions written in the object a function returns (`make.save`), class fields that hold a function, and the methods of an interface. Each has line spans and `is_test`. |
+| L2 imports | IMPORTS through relative paths, `tsconfig` `paths` / `baseUrl` (JSONC, with relative `extends` followed), and workspace packages (`pnpm-workspace.yaml`). `export … from`, `import('./m')` and `require('./m')` link files too. |
+| L3 calls | CALLS from inside function, method and arrow bodies (and from top-level code, owned by the File). RENDERS for JSX tags and USES_HOOK for `useX()` calls. Each edge records `resolution_tier`, `call_line` and `call_kind` (`call`, `new`, `super`, `jsx`, `possible`). |
+| L3 values | REFERENCES from what reads a module-level constant to the constant, and from the constant to the function that built its value (`const api = make()`, with `built_by`). They are no calls, but `impact` can follow them. |
 
 ## How a call is resolved
 
@@ -23,11 +24,14 @@ A call links only to the definition its name binds to. Nothing is matched by nam
 - **Exports follow the ES rules.** An explicit export beats `export *`. A name that two stars both provide is
   ambiguous and binds nothing, and `default` never passes through a star. A barrel (`index.ts`) resolves to the
   real definition.
-- **Method calls use declared types only:** annotations, constructor parameter properties, `this.x = new C()`,
-  `as` / `satisfies`, return annotations (`Promise<T>` through `await`), element types of arrays, sets and maps
-  (through `for…of`, indexing and callbacks such as `.map(x => …)`), interface shapes, and `extends` chains.
-- **Tiers:** `same_file` (confidence 1.0), `import_resolved` (1.0), `receiver_method` (0.8). There is no
-  class-hierarchy fan-out: a call on a base type links to the base method, and `impact` widens from there.
+- **Method calls use types:** annotations, constructor parameter properties, `this.x = new C()`, `as`, return
+  annotations (`Promise<T>` through `await`), element types of arrays, sets and maps (through `for…of`, indexing and
+  callbacks such as `.map(x => …)`), interfaces and `extends` chains. A function without a return annotation that
+  returns an object literal gives that object: after `const api = make()`, `api.save()` is a call of `make.save`.
+- **Tiers:** `same_file` (confidence 1.0), `import_resolved` (1.0), `receiver_method` (0.8). Where only the type
+  checker could choose, for example between two overloads, each candidate gets a `possible` link (0.5) and none a
+  certain one. There is no class-hierarchy fan-out: a call on a base type links to the base method, and `impact`
+  widens from there.
 
 The design and the alternatives that lost are in [decision 0050](decisions/0050-ts-calls-binding-table.md).
 
@@ -37,10 +41,12 @@ Test files are indexed and marked `is_test`: names ending in `.test.*`, `.spec.*
 `__tests__/`, and files under a `test/` or `tests/` folder outside `src/` (inside `src/`, such a folder is often a
 feature module). Their calls count, so `impact` lists the tests that exercise a function, and a
 function that only tests call is not reported dead. Calls inside `describe(...)` / `it(...)` callbacks belong to
-the test File. Mocks (`__mocks__/`), stories (`.stories.*`), declaration files (`.d.ts`), `node_modules`, `dist`
-and `build` are skipped, and so is minified JavaScript: `.min.js`, and a `.js`, `.mjs` or `.cjs` file whose lines
-average more than 110 bytes with under a tenth of its bytes whitespace, such as a bundler's `assets/index-<hash>.js`
-committed next to its source. Its names are the minifier's.
+the test File. Mocks (`__mocks__/`) count as test files.
+
+Every other source file that git tracks is read, whatever its folder is called, `dist` and `build` included. Left out
+are declaration files (`.d.ts`), `node_modules`, and minified JavaScript: `.min.js`, and a `.js`, `.mjs` or `.cjs`
+file whose lines average more than 110 bytes with under a tenth of its bytes whitespace, such as a bundler's
+`assets/index-<hash>.js` committed next to its source. Its names are the minifier's.
 
 Tests add build time (on TanStack query, 153 test files next to 510 others double the TS phases' CPU, to about
 1.9 s). To leave them out, pass `--exclude '__tests__/' --exclude '*.test.*' --exclude '*.spec.*'`, or put those
@@ -48,20 +54,24 @@ patterns under `[exclude]` in `.code-intel.toml`.
 
 ## Files with a syntax error
 
-tree-sitter-typescript fails on some valid TypeScript, such as newline-separated call signatures in a type
-literal. Such a file is still indexed: only the top-level statement holding the error is dropped, and the File node
-carries `metadata.parse_error = true`.
+tree-sitter-typescript fails on some valid TypeScript. Two such forms are read all the same: call signatures on lines
+of their own without semicolons, and `export type * from`. Any other file with an error is still indexed: only the
+top-level statement holding the error is dropped, and the File node carries `metadata.parse_error = true`.
 
 ## How it is graded
 
-Recall and precision are measured against the TypeScript compiler's own call graph, with
-`eval/oracle/ts_truth.py`. On TanStack query v5.62.0, function-to-function recall is 0.978 at precision 1.000. On
-code not used while designing the tracer, recall is 0.966 (TanStack's vue-query, solid-query and
-query-persist-client-core) and 0.926 (jotai v2.10.0), both at precision 1.000. `--tests` scores test files the same
-way.
+`eval/oracle/ts_calls_oracle.mjs` asks the TypeScript compiler what each call calls. With TypeScript 6.0.3, of the calls whose
+target is in the repository (tests, examples and benchmarks included):
+
+| Project | Commit | Calls | Certain link to the right target | Certain links the compiler contradicts |
+|---|---|---|---|---|
+| hono | f740898a | 14,928 | 92% | 2 |
+| TanStack query | 40991b16 | 27,301 | 91% | 2 |
+| ky | 1feef4d0 | 4,239 | 61% | 0 |
 
 ## Not handled yet
 
 - Function values passed as arguments (`arr.map(fn)`, `onClick={handler}`) are not CALLS edges.
+- Functions in an object literal that no function returns are not symbols of their own.
 - Generic return types are not instantiated (`first<T>(xs: T[]): T` returns no known type).
 - `extends` from a package (`"@tsconfig/node20"`) is not followed in tsconfig files.

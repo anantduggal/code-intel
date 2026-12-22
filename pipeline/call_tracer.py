@@ -264,7 +264,8 @@ def _add_constructor_inits(graph: KnowledgeGraph, classes: _ClassResolver) -> in
     ``__init__`` added in a file the constructing file never references is found by an incremental build too.
     """
     graph.remove_edges(
-        [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if (e.metadata or {}).get("resolution_tier") == _INIT_TIER]
+        [e for e in graph.get_edges(edge_type=EdgeType.CALLS)
+         if (e.metadata or {}).get("resolution_tier") == _INIT_TIER and (e.metadata or {}).get("language") is None]
     )
     constructed = sorted({e.target_id for e in graph.get_edges(edge_type=EdgeType.CALLS)
                           if e.target_id.endswith(f":{NodeKind.CLASS}")})

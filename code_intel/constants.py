@@ -55,7 +55,7 @@ class EdgeType(StrEnum):
     DEFINES = "DEFINES"
     IMPORTS = "IMPORTS"
     CALLS = "CALLS"
-    REFERENCES = "REFERENCES"  # a function or method used as a value (passed, stored, assigned), not called there
+    REFERENCES = "REFERENCES"  # a function used as a value, not called there; a constant read; what built a value
     EXTENDS = "EXTENDS"
     IMPLEMENTS = "IMPLEMENTS"
     USES_TYPE = "USES_TYPE"

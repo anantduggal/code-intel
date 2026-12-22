@@ -7,11 +7,12 @@ Component/Hook nodes and DEFINES/CALLS edges.
 
 from __future__ import annotations
 
+import functools
 import re
 from pathlib import Path
 from typing import Any
 
-from tree_sitter import Language, Parser, Tree
+from tree_sitter import Language, Parser, Query, QueryCursor, Tree
 from tree_sitter_typescript import language_tsx, language_typescript
 
 from code_intel.constants import EdgeType, NodeKind
@@ -61,6 +62,13 @@ _DECLARATION_TYPES = frozenset(
 _JSX_TYPES = frozenset({"jsx_element", "jsx_self_closing_element"})
 
 # Function boundary types -- do NOT recurse into these when scanning for JSX returns
+_FUNCTION_VALUES = frozenset({"arrow_function", "function_expression", "generator_function"})
+_CLASS_TYPES = frozenset({"class_declaration", "abstract_class_declaration"})
+_VALUE_HOLDERS = frozenset({"variable_declarator", "public_field_definition", "pair"})  # may hold a function
+_NAMED_HOLDERS = _CLASS_TYPES | _VALUE_HOLDERS | {"function_declaration", "generator_function_declaration", "method_definition"}
+_FUNCTION_NODES = _FUNCTION_VALUES | {"function_declaration", "generator_function_declaration", "method_definition"}
+_PLAIN_NAME_RE = re.compile(r"[\w$]+\Z")  # a name that can stand in ``outer.inner``
+_DEFINITION_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.COMPONENT, NodeKind.HOOK, NodeKind.CLASS, NodeKind.METHOD})
 _FUNC_BOUNDARY_TYPES = frozenset({"arrow_function", "function_declaration", "function_expression", "function"})
 
 # Hook name regex: use followed by uppercase letter (e.g. useAuth, useState)
@@ -603,7 +611,124 @@ def _extract_ts_symbols(
             nodes.extend(lexical_nodes)
             edges.extend(lexical_edges)
 
+    _add_nested_symbols(tree, source, file_path, file_node_id, nodes, edges)
     return nodes, edges
+
+
+_NESTED_QUERY = """[
+  (function_declaration) @definition (generator_function_declaration) @definition
+  (class_declaration) @definition (abstract_class_declaration) @definition
+  (variable_declarator name: (identifier) value: (_)) @definition
+  (object (pair) @definition) (object (method_definition) @definition)
+]"""
+
+
+@functools.cache
+def _nested_query(language: Language) -> Query:
+    return Query(language, _NESTED_QUERY)
+
+
+def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str, nodes: list[Node], edges: list[Edge]) -> None:
+    """Named functions and classes inside a function become symbols of the definition that holds them, named
+    ``outer.inner``, with ``nested_in`` as in Python (pipeline/parser.py). One inside unnamed functions only, as in a
+    test's callback, belongs to the file and is named ``inner#line``, because a file repeats such names.
+    So is a second one of the same name in another block. A function written in the object that a function returns
+    (``return { save() {} }``) is one of them, with ``member`` in its metadata."""
+    at = {(n.start_line, n.name): n for n in nodes}
+    taken = {n.id.rsplit(":", 2)[1] for n in nodes}
+    found = QueryCursor(_nested_query(tree.language)).captures(tree.root_node).get("definition", [])
+    for node in sorted(found, key=lambda n: n.start_byte):
+        function = unwrap_expression(node.child_by_field_name("value")) if node.type in ("variable_declarator", "pair") else node
+        if function is None or (function.type not in _FUNCTION_VALUES and function is not node):
+            continue
+        assert node.parent is not None  # a definition is never the root of the tree
+        member = node.parent.type == "object"
+        name = _member_name(node) if member else _node_text(node.child_by_field_name("name"))
+        inside, owner = _holder(node, at)
+        if not inside or name is None or (not member and (node.start_point[0] + 1, name) in at):
+            continue
+        if member and (owner is None or _holder_of(_returned_by(node.parent), at) is not owner):
+            continue
+        qual = f"{owner.id.rsplit(':', 2)[1]}.{name}" if owner is not None else f"{name}#{node.start_point[0] + 1}"
+        if qual in taken:  # the same name in another block of the same function
+            qual = f"{qual}#{node.start_point[0] + 1}"
+        taken.add(qual)
+        holder_id = owner.id if owner is not None else file_id
+        meta = {"exported": False, "default_export": False, "repo": "fe"}
+        if function.type in _CLASS_TYPES:
+            symbol, methods, method_edges = _build_class_node(node, source, file_path, meta, qual)
+        else:
+            symbol, methods, method_edges = _nested_function(node, function, name, qual, source, file_path, meta), [], []
+        assert symbol is not None  # a definition the query finds has a name
+        symbol.metadata = {**(symbol.metadata or {}), "nested_in": holder_id, **({"member": True} if member else {})}
+        nodes.extend((symbol, *methods))
+        edges.extend((Edge(source_id=holder_id, target_id=symbol.id, type=EdgeType.DEFINES), *method_edges))
+        for n in (symbol, *methods):
+            at.setdefault((n.start_line, n.name), n)
+
+
+def _member_name(node: Any) -> str | None:
+    """The name of a function in an object literal; None for a computed name, a getter and a setter."""
+    key = node.child_by_field_name("key" if node.type == "pair" else "name")
+    if key is None or key.type not in ("property_identifier", "string") or any(c.type in ("get", "set") for c in node.children):
+        return None
+    name = _node_text(key).strip("'\"")
+    return name if _PLAIN_NAME_RE.match(name) else None
+
+
+def _returned_by(node: Any) -> Any:
+    """The function that returns this expression as it stands, if one does."""
+    while node.parent is not None and node.parent.type in _TRANSPARENT_EXPRESSIONS:
+        node = node.parent
+    if node.parent is None or node.parent.type == "arrow_function":
+        return node.parent
+    if node.parent.type != "return_statement":
+        return None
+    while node is not None and node.type not in _FUNCTION_NODES:
+        node = node.parent
+    return node
+
+
+def _holder_of(function: Any, at: dict[tuple[int | None, str], Node]) -> Node | None:
+    """The symbol of a function itself: its own name, or the variable, field or property that holds it."""
+    while function is not None and (function.type in _FUNCTION_VALUES or function.type in _TRANSPARENT_EXPRESSIONS):
+        function = function.parent
+    if function is None or function.type not in _NAMED_HOLDERS:
+        return None
+    name = function.child_by_field_name("key" if function.type == "pair" else "name")
+    return at.get((function.start_point[0] + 1, _node_text(name).strip("'\""))) if name is not None else None
+
+
+def _holder(node: Any, at: dict[tuple[int | None, str], Node]) -> tuple[bool, Node | None]:
+    """Whether *node* is inside a function, and the nearest symbol that holds it."""
+    inside = False
+    while (node := node.parent) is not None:
+        if node.type in _FUNCTION_VALUES:
+            inside = True
+        elif node.type in _NAMED_HOLDERS and (name := node.child_by_field_name("key" if node.type == "pair" else "name")) is not None:
+            inside = inside or (node.type not in _VALUE_HOLDERS and node.type not in _CLASS_TYPES)
+            holder = at.get((node.start_point[0] + 1, _node_text(name).strip("'\"")))
+            if holder is not None and holder.kind in _DEFINITION_KINDS:
+                return inside, holder
+    return inside, None
+
+
+def _nested_function(node: Any, function: Any, name: str, qual: str, source: bytes, file_path: str, meta: dict[str, Any]) -> Node:
+    params = function.child_by_field_name("parameters") or function.child_by_field_name("parameter")
+    _add_layer_metadata(meta, file_path)
+    return Node(
+        id=f"{file_path}:{qual}:{NodeKind.FUNCTION}",
+        name=name,
+        kind=NodeKind.FUNCTION,
+        file_path=file_path,
+        start_line=node.start_point[0] + 1,
+        end_line=node.end_point[0] + 1,
+        qualified_name=f"{file_path}:{qual}",
+        parameters=_node_text(params) if params is not None else None,
+        is_async=any(c.type == "async" for c in function.children),
+        source=_capture_source(node, source),
+        metadata=meta,
+    )
 
 
 def _build_function_node(
@@ -659,12 +784,14 @@ def _build_class_node(
     source: bytes,
     file_path: str,
     meta_base: dict[str, Any],
+    qual: str | None = None,
 ) -> tuple[Node | None, list[Node], list[Edge]]:
-    """Build a Class node plus its Method nodes."""
+    """Build a Class node plus its Method nodes. ``qual`` is the qualified name of a class inside a function."""
     name_node = cls_node.child_by_field_name("name")
     if not name_node:
         return None, [], []
-    cls_name = name_node.text.decode("utf-8", errors="replace")
+    bare_name = name_node.text.decode("utf-8", errors="replace")
+    cls_name = qual or bare_name
     start_line = cls_node.start_point[0] + 1
     end_line = cls_node.end_point[0] + 1
     src = _capture_source(cls_node, source)
@@ -675,7 +802,7 @@ def _build_class_node(
 
     cls_node_obj = Node(
         id=f"{file_path}:{cls_name}:{NodeKind.CLASS}",
-        name=cls_name,
+        name=bare_name,
         kind=NodeKind.CLASS,
         file_path=file_path,
         start_line=start_line,
@@ -691,7 +818,7 @@ def _build_class_node(
     body_node = cls_node.child_by_field_name("body")
     if body_node:
         for member in body_node.children:
-            if member.type == "method_definition":
+            if member.type == "method_definition" or _field_function(member) is not None:
                 method = _build_method_node(member, source, file_path, cls_name, meta_base)
                 if method:
                     methods.append(method)
@@ -702,6 +829,12 @@ def _build_class_node(
     return cls_node_obj, methods, method_edges
 
 
+def _field_function(member: Any) -> Any:
+    """The function a class field holds (``load = async () => {...}``), or None."""
+    value = unwrap_expression(member.child_by_field_name("value")) if member.type == "public_field_definition" else None
+    return value if value is not None and value.type in _FUNCTION_VALUES else None
+
+
 def _build_method_node(
     method_node: Any,
     source: bytes,
@@ -709,7 +842,7 @@ def _build_method_node(
     class_name: str,
     meta_base: dict[str, Any],
 ) -> Node | None:
-    """Build a Method node from a method_definition inside a class."""
+    """Build a Method node from a method_definition, or a field that holds a function, inside a class."""
     name_node = method_node.child_by_field_name("name")
     if not name_node:
         return None
@@ -717,10 +850,11 @@ def _build_method_node(
     qualified_method_name = f"{class_name}.{method_name}"
     start_line = method_node.start_point[0] + 1
     end_line = method_node.end_point[0] + 1
-    is_async = any(c.type == "async" for c in method_node.children)
+    function = _field_function(method_node) or method_node
+    is_async = any(c.type == "async" for c in function.children)
     is_static = any(c.type == "static" for c in method_node.children)
 
-    params_node = method_node.child_by_field_name("parameters")
+    params_node = function.child_by_field_name("parameters") or function.child_by_field_name("parameter")
     parameters = params_node.text.decode("utf-8", errors="replace") if params_node else None
 
     src = _capture_source(method_node, source)
@@ -743,6 +877,18 @@ def _build_method_node(
         source=src,
         metadata=method_meta,
     )
+
+
+def declared_method(member: Any, source: bytes, owner: Node) -> Node:
+    """The Method node of a member that is a function by its declaration alone: a field with a function type
+    (``get!: Handler``) or a method of an interface."""
+    meta = {k: v for k, v in (owner.metadata or {}).items() if k in ("exported", "default_export")}
+    node = _build_method_node(member, source, owner.file_path, owner.name, meta)
+    assert node is not None and node.metadata is not None  # a field always has a name
+    node.is_test = owner.is_test
+    if _field_function(member) is None:
+        node.metadata["dead_code_root"] = "alive_declared: its code is written elsewhere"
+    return node
 
 
 def _build_interface_node(
@@ -867,7 +1013,7 @@ def _handle_lexical_declaration(
         name = name_node.text.decode("utf-8", errors="replace")
         value_node = unwrap_expression(value_node)
 
-        if value_node and value_node.type in ("arrow_function", "function_expression", "generator_function"):
+        if value_node and value_node.type in _FUNCTION_VALUES:
             # Arrow function -> Function/Component/Hook node
             start_line = lexical_node.start_point[0] + 1
             end_line = lexical_node.end_point[0] + 1
@@ -1044,13 +1190,18 @@ def _capture_source(node: Any, source: bytes) -> str:
 def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
     """Extract import metadata from a TS file for downstream Phase 38.
 
-    Returns a list of dicts with keys: source, specifiers, type_only.
+    Returns a list of dicts with keys: source, specifiers, type_only; ``reexport`` marks ``export ... from`` and
+    ``deferred`` marks ``import(...)``, which runs only when the code around it does.
     """
     imports: list[dict[str, Any]] = []
+    own_require = replaces_require(tree.root_node)
 
     for child in tree.root_node.children:
         if child.type in ("lexical_declaration", "variable_declaration"):
-            imports.extend(_extract_require(child))
+            imports.extend([] if own_require else _extract_require(child))
+            continue
+        if child.type == "export_statement" and (reexport := _extract_reexport(child)) is not None:
+            imports.append(reexport)
             continue
         if child.type != "import_statement":
             continue
@@ -1104,7 +1255,135 @@ def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
             "type_only": stmt_type_only,
         })
 
+    if b"import" in source:
+        imports.extend(_extract_dynamic_imports(tree))
     return imports
+
+
+def _extract_reexport(stmt: Any) -> dict[str, Any] | None:
+    """``export { a, b as c } from './m'``, ``export * from './m'`` or ``export * as ns from './m'``."""
+    module = stmt.child_by_field_name("source")
+    if module is None:
+        return None
+    type_only = any(c.type == "type" for c in stmt.children)
+    specifiers = [
+        {"name": _node_text(spec.child_by_field_name("name")), "type_only": type_only or any(c.type == "type" for c in spec.children)}
+        for clause in stmt.named_children
+        if clause.type == "export_clause"
+        for spec in clause.named_children
+        if spec.type == "export_specifier"
+    ]
+    return {"source": _node_text(module).strip("'\""), "specifiers": specifiers, "type_only": type_only, "reexport": True}
+
+
+@functools.cache
+def _import_query(language: Language) -> Query:
+    return Query(language, "(call_expression function: (import)) @call")
+
+
+def _extract_dynamic_imports(tree: Tree) -> list[dict[str, Any]]:
+    """Every ``import('./m')`` with a fixed specifier, and the names ``const { a } = await import('./m')`` takes."""
+    out: list[dict[str, Any]] = []
+    calls = QueryCursor(_import_query(tree.language)).captures(tree.root_node).get("call", [])
+    for node in sorted(calls, key=lambda n: n.start_byte):
+        parent, arguments = node.parent, node.child_by_field_name("arguments")
+        module = next(iter(arguments.named_children), None) if arguments is not None else None
+        if parent is None or module is None or module.type not in ("string", "template_string") or any(c.type == "template_substitution" for c in module.children):
+            continue
+        holder = parent.parent if parent.type == "await_expression" else None
+        pattern = holder.child_by_field_name("name") if holder is not None and holder.type == "variable_declarator" else None
+        specifiers = _pattern_specifiers(pattern) if pattern is not None else []
+        out.append({"source": _node_text(module).strip("'\"`"), "specifiers": specifiers, "type_only": False, "deferred": True})
+    return out
+
+
+def _pattern_specifiers(pattern: Any) -> list[dict[str, Any]]:
+    """The names ``{ a, b: c }`` takes from a module: ``a`` and ``b``."""
+    specifiers: list[dict[str, Any]] = []
+    for p in pattern.children if pattern.type == "object_pattern" else ():
+        key = p if p.type == "shorthand_property_identifier_pattern" else p.child_by_field_name("key") if p.type == "pair_pattern" else None
+        if key is not None:
+            specifiers.append({"name": _node_text(key), "type_only": False})
+    return specifiers
+
+
+def _node_text(node: Any) -> str:
+    return node.text.decode("utf-8", errors="replace")
+
+
+_NODE_MODULE = ("module", "node:module")
+
+
+def replaces_require(root: Any) -> bool:
+    """Whether a file has its own top-level ``require``, which then loads no module. One made by Node's
+    ``createRequire`` (node:module) does load."""
+    loaders: set[str] = set()
+    own = False
+    for child in root.named_children:
+        decl = child.child_by_field_name("declaration") if child.type == "export_statement" else child
+        if decl is None:
+            continue
+        if decl.type == "import_statement":
+            source = decl.child_by_field_name("source")
+            from_node = source is not None and _node_text(source).strip("'\"") in _NODE_MODULE
+            names = [s for clause in decl.named_children if clause.type == "import_clause" for s in _specifiers_of(clause)]
+            for name, local in names if from_node else ():
+                loaders.add(local if name == "createRequire" else f"{local}.createRequire")
+            own |= any(local == "require" for _name, local in names)
+        elif decl.type in ("lexical_declaration", "variable_declaration"):
+            for d in decl.named_children:
+                if d.type != "variable_declarator":
+                    continue
+                value = d.child_by_field_name("value")
+                call = value.named_children[0] if value is not None and value.type == "await_expression" else value
+                made_by = call.child_by_field_name("function") if call is not None and call.type == "call_expression" else None
+                names = _bound_names(d.child_by_field_name("name"))
+                if made_by is not None and _loads_node_module(call, made_by):
+                    for name, local in names:
+                        loaders.add(local if name == "createRequire" else f"{local}.createRequire")
+                own |= any(local == "require" for _name, local in names) and (made_by is None or _node_text(made_by) not in loaders)
+        elif decl.type in ("function_declaration", "generator_function_declaration", "class_declaration"):
+            name = decl.child_by_field_name("name")
+            own |= name is not None and _node_text(name) == "require"
+    return own
+
+
+def _loads_node_module(call: Any, function: Any) -> bool:
+    """``require("node:module")`` or ``import("node:module")``."""
+    arguments = call.child_by_field_name("arguments")
+    first = next(iter(arguments.named_children), None) if arguments is not None else None
+    return _node_text(function) in ("require", "import") and first is not None and _node_text(first).strip("'\"") in _NODE_MODULE
+
+
+def _bound_names(pattern: Any, name: str = "") -> list[tuple[str, str]]:
+    """(property, local name) of every name a declaration's left side binds, however deep in a pattern."""
+    if pattern is None:
+        return []
+    if pattern.type in ("identifier", "shorthand_property_identifier_pattern"):
+        return [(name or _node_text(pattern), _node_text(pattern))]
+    if pattern.type == "pair_pattern":
+        return _bound_names(pattern.child_by_field_name("value"), _node_text(pattern.child_by_field_name("key")))
+    if pattern.type in ("assignment_pattern", "object_assignment_pattern"):  # ``a = 1``: the right side binds nothing
+        return _bound_names(pattern.child_by_field_name("left"), name)
+    if pattern.type in ("object_pattern", "array_pattern", "rest_pattern"):
+        return [bound for p in pattern.named_children for bound in _bound_names(p)]
+    return []
+
+
+def _specifiers_of(clause: Any) -> list[tuple[str, str]]:
+    """(exported name, local name) of what an import clause binds."""
+    out: list[tuple[str, str]] = []
+    for c in clause.named_children:
+        if c.type == "identifier":
+            out.append(("default", _node_text(c)))
+        elif c.type == "namespace_import":
+            out += [("*", _node_text(i)) for i in c.named_children if i.type == "identifier"]
+        elif c.type == "named_imports":
+            for s in c.named_children:
+                name, alias = s.child_by_field_name("name"), s.child_by_field_name("alias")
+                if name is not None:
+                    out.append((_node_text(name), _node_text(alias or name)))
+    return out
 
 
 def _extract_require(decl: Any) -> list[dict[str, Any]]:
@@ -1128,10 +1407,7 @@ def _extract_require(decl: Any) -> list[dict[str, Any]]:
         specifiers: list[dict[str, Any]] = []
         if name is not None and name.type == "identifier":
             specifiers.append({"name": name.text.decode("utf-8", errors="replace"), "type_only": False})
-        elif name is not None and name.type == "object_pattern":
-            for p in name.children:
-                key = p if p.type == "shorthand_property_identifier_pattern" else p.child_by_field_name("key") if p.type == "pair_pattern" else None
-                if key is not None:
-                    specifiers.append({"name": key.text.decode("utf-8", errors="replace"), "type_only": False})
+        elif name is not None:
+            specifiers.extend(_pattern_specifiers(name))
         out.append({"source": module_path, "specifiers": specifiers, "type_only": False})
     return out

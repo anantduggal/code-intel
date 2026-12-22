@@ -224,27 +224,12 @@ def _make_frontend_fixture(tmp_path: Path) -> Path:
 class TestFileWalkerExtension:
     """Tests for walk_ts_repo multi-package discovery."""
 
-    def test_discover_packages_reads_pnpm_workspace(self, tmp_path: Path) -> None:
-        """_discover_packages reads pnpm-workspace.yaml and expands packages/* glob."""
-        frontend = _make_frontend_fixture(tmp_path)
-        from pipeline.ts_file_walker import _discover_packages
-
-        packages = _discover_packages(frontend)
-        # Should find all 8 test packages
-        package_names = [Path(p).parts[1] for p in packages]
-        assert "app" in package_names
-        assert "core" in package_names
-        assert "canvas" in package_names
-        assert "design-system" in package_names
-        assert "types-shared" in package_names
-        assert "tools" in package_names
-
     def test_walk_all_packages_creates_file_nodes(self, tmp_path: Path) -> None:
-        """walk_ts_repo with subdirs=None discovers all packages and creates File nodes."""
+        """walk_ts_repo creates File nodes in every package."""
         frontend = _make_frontend_fixture(tmp_path)
         from pipeline.ts_file_walker import walk_ts_repo
 
-        graph = walk_ts_repo(frontend, subdirs=None)
+        graph = walk_ts_repo(frontend)
         file_nodes = [n for n in graph.nodes() if n.kind == NodeKind.FILE]
         # Should have files from multiple packages
         file_paths = [n.file_path for n in file_nodes]
@@ -253,11 +238,11 @@ class TestFileWalkerExtension:
         assert any("packages/design-system/" in p for p in file_paths), "No design-system files found"
 
     def test_core_lib_is_source_not_excluded(self, tmp_path: Path) -> None:
-        """core package's lib/ directory is source -- NOT excluded by dist/build filter."""
+        """core package's lib/ directory is source."""
         frontend = _make_frontend_fixture(tmp_path)
         from pipeline.ts_file_walker import walk_ts_repo
 
-        graph = walk_ts_repo(frontend, subdirs=None)
+        graph = walk_ts_repo(frontend)
         file_paths = [n.file_path for n in graph.nodes() if n.kind == NodeKind.FILE]
         core_files = [p for p in file_paths if "packages/core/lib/" in p]
         assert len(core_files) >= 2, f"Expected core/lib files but got: {core_files}"
@@ -267,7 +252,7 @@ class TestFileWalkerExtension:
         frontend = _make_frontend_fixture(tmp_path)
         from pipeline.ts_file_walker import walk_ts_repo
 
-        graph = walk_ts_repo(frontend, subdirs=None)
+        graph = walk_ts_repo(frontend)
         file_paths = [n.file_path for n in graph.nodes() if n.kind == NodeKind.FILE]
         canvas_files = [p for p in file_paths if "packages/canvas/" in p]
         assert any("core-v3/" in p for p in canvas_files), f"No canvas/core-v3 files, got: {canvas_files}"
@@ -278,43 +263,22 @@ class TestFileWalkerExtension:
         frontend = _make_frontend_fixture(tmp_path)
         from pipeline.ts_file_walker import walk_ts_repo
 
-        graph = walk_ts_repo(frontend, subdirs=None)
+        graph = walk_ts_repo(frontend)
         file_paths = [n.file_path for n in graph.nodes() if n.kind == NodeKind.FILE]
         td_files = [p for p in file_paths if "packages/types-shared/" in p]
         assert any("types/" in p for p in td_files), f"No types-shared/types files, got: {td_files}"
         assert any("schema_gen/" in p for p in td_files), f"No types-shared/schema_gen files, got: {td_files}"
 
-    def test_should_exclude_still_filters(self, tmp_path: Path) -> None:
-        """Exclusion filters still work: .d.ts, mocks, node_modules, dist. Test files are walked (marked is_test)."""
-        from pipeline.ts_file_walker import _should_exclude, is_ts_test_path
+    def test_paths_that_can_be_source(self) -> None:
+        from pipeline.ts_file_walker import is_ts_path, is_ts_test_path
 
-        assert _should_exclude("packages/app/src/foo.d.ts") is True
-        assert _should_exclude("packages/app/src/__mocks__/foo.ts") is True
-        assert _should_exclude("packages/app/src/foo.test.ts") is False
-        assert _should_exclude("packages/app/src/__tests__/foo.ts") is False
+        assert not is_ts_path("packages/app/src/foo.d.ts") and not is_ts_path("packages/app/node_modules/react/index.ts")
+        assert is_ts_path("packages/app/dist/bundle.ts") and is_ts_path("packages/app/src/Card.stories.tsx")
         assert is_ts_test_path("packages/app/src/foo.test.ts") and is_ts_test_path("frontend/src/__tests__/a.tsx")
         assert is_ts_test_path("packages/app/tests/utils.ts") and is_ts_test_path("src/x.test-d.ts")
         assert not is_ts_test_path("packages/app/src/testing.ts") and not is_ts_test_path("src/contest/a.ts")
         # a feature module named test inside src/ is source, not a test
         assert not is_ts_test_path("packages/app/src/modules/test/components/TestPage.tsx")
-        assert _should_exclude("packages/app/node_modules/react/index.ts") is True
-        assert _should_exclude("packages/app/dist/bundle.ts") is True
-        # BUT core/lib/ should NOT be excluded
-        assert _should_exclude("packages/core/lib/utils.ts") is False
-        # Normal source files should not be excluded
-        assert _should_exclude("packages/app/src/components/Foo.tsx") is False
-
-    def test_backward_compat_single_subdir(self, tmp_path: Path) -> None:
-        """walk_ts_repo with explicit subdir still works (backward compat)."""
-        frontend = _make_frontend_fixture(tmp_path)
-        from pipeline.ts_file_walker import walk_ts_repo
-
-        graph = walk_ts_repo(frontend, subdir="packages/app/src")
-        file_nodes = [n for n in graph.nodes() if n.kind == NodeKind.FILE]
-        assert len(file_nodes) > 0
-        # Only app files
-        for n in file_nodes:
-            assert "packages/app/src" in n.file_path
 
 
 # ---------------------------------------------------------------------------
@@ -960,21 +924,21 @@ def _build_edge_test_graph() -> tuple[KnowledgeGraph, SymbolTable]:
 
 
 class TestEdgeCreation:
-    """Tests for resolve_ts_imports edge creation (IMPORTS, CALLS, USES_TYPE)."""
+    """Tests for resolve_ts_imports edge creation (IMPORTS, USES_TYPE)."""
 
-    def test_value_import_creates_calls_edge(self, tmp_path: Path) -> None:
-        """import { Foo } from '../components/Foo' creates CALLS edge with 0.95 confidence."""
+    def test_value_import_is_an_import_not_a_call(self, tmp_path: Path) -> None:
+        """import { Foo } from '../components/Foo' links the file to Foo as an import; only a call site makes a call."""
         from pipeline.ts_import_resolver import resolve_ts_imports
 
         frontend = _make_frontend_fixture(tmp_path)
         graph, st = _build_edge_test_graph()
         graph = resolve_ts_imports(graph, st, frontend)
 
-        calls = graph.get_edges(edge_type=EdgeType.CALLS)
-        # Should have a CALLS edge targeting the Foo component
-        foo_calls = [e for e in calls if e.target_id.endswith(":Foo:Component")]
-        assert len(foo_calls) >= 1, f"Expected CALLS edge to Foo:Component, got: {calls}"
-        assert foo_calls[0].confidence == 0.95
+        foo = [e for e in graph.get_edges(edge_type=EdgeType.IMPORTS) if e.target_id.endswith(":Foo:Component")]
+        assert foo and foo[0].confidence == 0.95
+        assert not graph.get_edges(edge_type=EdgeType.CALLS)
+        importer = graph.get_node(foo[0].source_id)
+        assert importer is not None and importer.metadata is not None and foo[0].target_id in importer.metadata["dead_code_refs"]  # imported, so not dead
 
     def test_type_import_creates_uses_type_edge(self, tmp_path: Path) -> None:
         """import type { FooType } from '../types' creates USES_TYPE edge (not CALLS)."""
@@ -995,7 +959,7 @@ class TestEdgeCreation:
         assert len(footype_calls) == 0, f"FooType should not have CALLS edge, got: {footype_calls}"
 
     def test_per_specifier_type_creates_mixed_edges(self, tmp_path: Path) -> None:
-        """import { type BarType, Baz } from '../components/Baz' creates USES_TYPE for BarType and CALLS for Baz."""
+        """import { type BarType, Baz } from '../components/Baz' creates USES_TYPE for BarType and IMPORTS for Baz."""
         from pipeline.ts_import_resolver import resolve_ts_imports
 
         frontend = _make_frontend_fixture(tmp_path)
@@ -1006,9 +970,7 @@ class TestEdgeCreation:
         bartype_ut = [e for e in uses_type if "BarType" in e.target_id]
         assert len(bartype_ut) >= 1, f"Expected USES_TYPE edge to BarType, got: {uses_type}"
 
-        calls = graph.get_edges(edge_type=EdgeType.CALLS)
-        baz_calls = [e for e in calls if e.target_id.endswith(":Baz:Component")]
-        assert len(baz_calls) >= 1, f"Expected CALLS edge to Baz:Component, got: {calls}"
+        assert [e for e in graph.get_edges(edge_type=EdgeType.IMPORTS) if e.target_id.endswith(":Baz:Component")]
 
     def test_imports_edge_file_to_file(self, tmp_path: Path) -> None:
         """Each resolved import creates an IMPORTS edge from source File to target File."""
@@ -1031,10 +993,9 @@ class TestEdgeCreation:
         graph, st = _build_edge_test_graph()
         graph = resolve_ts_imports(graph, st, frontend)
 
-        calls = graph.get_edges(edge_type=EdgeType.CALLS)
-        foo_calls = [e for e in calls if e.target_id.endswith(":Foo:Component")]
-        assert len(foo_calls) >= 1
-        meta = foo_calls[0].metadata
+        foo = [e for e in graph.get_edges(edge_type=EdgeType.IMPORTS) if e.target_id.endswith(":Foo:Component")]
+        assert len(foo) >= 1
+        meta = foo[0].metadata
         assert "resolution_method" in meta, f"Expected resolution_method in metadata, got: {meta}"
         assert "import_style" in meta
         assert meta["import_style"] == "named"
@@ -1183,14 +1144,14 @@ class TestEdgeCreation:
 
         graph = resolve_ts_imports(graph, st, frontend)
 
-        calls = graph.get_edges(edge_type=EdgeType.CALLS)
+        imports = graph.get_edges(edge_type=EdgeType.IMPORTS)
         # A -> B (doStuff)
-        a_to_b = [e for e in calls if "PageA" in e.source_id and "doStuff" in e.target_id]
+        a_to_b = [e for e in imports if "PageA" in e.source_id and "doStuff" in e.target_id]
         # B -> C (helper)
-        b_to_c = [e for e in calls if "ServiceB" in e.source_id and "helper" in e.target_id]
+        b_to_c = [e for e in imports if "ServiceB" in e.source_id and "helper" in e.target_id]
 
-        assert len(a_to_b) >= 1, f"Expected CALLS from PageA to doStuff, got: {calls}"
-        assert len(b_to_c) >= 1, f"Expected CALLS from ServiceB to helper, got: {calls}"
+        assert len(a_to_b) >= 1, f"Expected an import of doStuff by PageA, got: {imports}"
+        assert len(b_to_c) >= 1, f"Expected an import of helper by ServiceB, got: {imports}"
 
     def test_unresolvable_third_party_no_edge(self, tmp_path: Path) -> None:
         """Import from react/lodash produces NO edges at all."""
@@ -1266,10 +1227,27 @@ class TestCLIIntegration:
         imports = result.get_edges(edge_type=EdgeType.IMPORTS)
         assert len(imports) >= 1, f"Expected IMPORTS edge, got: {imports}"
 
-        # Verify CALLS edge (File -> Component symbol)
-        calls = result.get_edges(edge_type=EdgeType.CALLS)
-        foo_calls = [e for e in calls if "Foo:Component" in e.target_id]
-        assert len(foo_calls) >= 1, f"Expected CALLS edge to Foo:Component, got: {calls}"
+        # Verify IMPORTS edge (File -> Component symbol)
+        assert [e for e in imports if "Foo:Component" in e.target_id], f"Expected an import of Foo:Component, got: {imports}"
 
         # Verify edge_count increased
         assert result.edge_count >= 2
+
+
+def test_a_file_forgets_what_its_import_no_longer_leads_to(tmp_path: Path) -> None:
+    from pipeline.ts_import_resolver import resolve_ts_imports
+
+    graph = KnowledgeGraph()
+    shop = Node("frontend/shop.ts:shop.ts:File", "shop.ts", NodeKind.FILE, "frontend/shop.ts")
+    shop.metadata = {"repo": "fe", "imports": [{"source": "./pay", "specifiers": [{"name": "pay"}]}]}
+    for node in (
+        shop,
+        Node("frontend/pay.ts:pay.ts:File", "pay.ts", NodeKind.FILE, "frontend/pay.ts"),
+        Node("frontend/pay.ts:pay:Function", "pay", NodeKind.FUNCTION, "frontend/pay.ts"),
+    ):
+        graph.add_node(node)
+    resolve_ts_imports(graph, SymbolTable(), tmp_path)
+    assert shop.metadata["dead_code_refs"] == ["frontend/pay.ts:pay:Function"]
+    shop.metadata["imports"][0]["source"] = "./other"
+    resolve_ts_imports(graph, SymbolTable(), tmp_path)
+    assert "dead_code_refs" not in shop.metadata and shop.metadata["repo"] == "fe"
