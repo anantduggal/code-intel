@@ -1128,8 +1128,8 @@ def _own_object(method: Any) -> str:
     first = next((p for p in params.named_children if p.type != "comment"), None) if params is not None else None
     if first is None or first.type not in ("identifier", "typed_parameter", "default_parameter", "typed_default_parameter"):
         return ""
-    name = next(_param_names(params))
-    if any(c.type.endswith("splat_pattern") for c in first.named_children[:1]) or not all(map(_only_read, _named_at(body, name))):
+    name = next(_param_names(params), None)
+    if name is None or any(c.type.endswith("splat_pattern") for c in first.named_children[:1]) or not all(map(_only_read, _named_at(body, name))):
         return ""
     around = method.parent
     decorators = [d for d in around.named_children if d.type == "decorator"] if around is not None and around.type == "decorated_definition" else []
@@ -1612,7 +1612,8 @@ def _param_names(params: Any | None) -> Iterator[str]:
     for p in params.named_children if params is not None else ():
         ident = p if p.type == "identifier" else p.child_by_field_name("name")
         if ident is None:
-            ident = next((c for c in p.named_children if c.type == "identifier"), None)
+            star = next((c for c in p.named_children if c.type.endswith("splat_pattern")), p)  # ``*args: int``: a level down
+            ident = next((c for c in star.named_children if c.type == "identifier"), None)
         if ident is not None and ident.type == "identifier":
             yield ident.text.decode("utf-8", errors="replace")
 

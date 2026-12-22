@@ -161,6 +161,8 @@
 
 ### Fixed
 
+- `code-intel build` and `code-intel review` stopped with `StopIteration` on Python code with a method whose only
+  parameter is a typed `*args` or `**kwargs`, such as `def join(*parts: str)` in a class.
 - An incremental update, for example after removing a file, could make `code-intel dead` fail or give a symbol
   another symbol's metadata. The next build, including `build --incremental`, rebuilds the database automatically.
   To keep values intact, `graph.db` now uses more space. In three local Mac builds per project, its size rose from

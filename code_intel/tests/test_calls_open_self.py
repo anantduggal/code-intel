@@ -493,3 +493,14 @@ def test_dead_code_reads_a_class_an_attribute_holds(tmp_path, files):
     """A test that holds the class must not turn it into "only reachable through test files"; production that does, uses it."""
     graph = build_python_graph(tmp_path, {"shop/__init__.py": "", "tests/__init__.py": "", **files})
     assert dead_status(graph, "shop/forms.py:Form:Class") == "alive"
+
+
+@pytest.mark.parametrize("stars", ["*", "**"])
+def test_a_method_whose_only_parameter_is_a_typed_star_does_not_end_the_build(tmp_path, stars):
+    """``def join(*parts: str)`` of a class. The name is the method's own too, so a call to it is none of the function
+    that the module calls the same."""
+    code = f"def parts():\n    return 1\n\n\nclass Path:\n    @staticmethod\n    def join({stars}parts: str):\n        return parts()\n"
+    graph = _build(tmp_path, {"path": code})
+    assert not _calls(graph, "path.py:Path.join:Method")
+    untyped = _build(tmp_path / "untyped", {"path": code.replace(": str)", ")")})
+    assert not _calls(untyped, "path.py:Path.join:Method")
