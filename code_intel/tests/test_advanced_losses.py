@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import pytest
 
+import code_intel.advanced.changes as changes_module
 from code_intel.advanced.changes import changes
 from code_intel.advanced.tests_for import tests_for as select_for  # not collected as a test
 from code_intel.constants import NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.models import Node
 from code_intel.tests.graph_fixture import build_python_graph
+from eval.changes import check, mutant
 
 RATES = 'RATES = {\n    "a": 1,\n    "b": 2,\n}\nLIMIT = 1\n'
 FUNCTIONS = "\n\ndef first():\n    one = 1\n    return one\n\n\ndef second():\n    two = 2\n    return two\n"
@@ -80,3 +82,17 @@ def test_a_method_lost_in_a_moved_file_counts_in_its_class(edited):
     adapter, repo = edited(CART, CART.replace(TOTAL, ""), was="old/cart.py")
     assert [(c.node.qualified, c.added, c.removed) for c in changes(adapter, "", "HEAD~1", repo=repo).changed] == [("Cart", 0, 3)]
     assert [t.name for t in select_for(adapter, diff="HEAD~1..HEAD", repo=repo).targets] == ["Cart"]
+
+
+@pytest.mark.parametrize(("before", "after"), [case[:2] for case in CASES.values()], ids=CASES)
+def test_the_checker_counts_a_removed_line_by_the_same_rule(edited, tmp_path, before, after):
+    adapter, repo = edited(before, after)
+    del adapter  # closes the graph, so the checker can open it
+    assert check.main(["check.py", str(tmp_path / "graph.db"), str(repo), "HEAD~1"]) == 0
+
+
+def test_the_checker_finds_the_mutant(edited, tmp_path, monkeypatch):
+    adapter, repo = edited(CART, CART.replace("return 2", "return 3"))
+    del adapter
+    monkeypatch.setattr(changes_module, "_count", mutant._outermost)
+    assert check.main(["check.py", str(tmp_path / "graph.db"), str(repo), "HEAD~1"]) == 1

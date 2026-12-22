@@ -98,7 +98,7 @@ for django).
   Given a maximum, the checker takes the targets evenly spaced through the sorted list (every 12th on django), and
   adds the folders and files a rename touches. So there is no seed. On django the renames add 7 targets the spacing
   missed, which gives 1,507. The window ends at HEAD, so django's 875 files and 18,030 targets hold for 8d9901c only.
-- The mutant, `eval/changes/mutant.py`, replaces `changes._add` with a copy that counts each line in the outermost
+- The mutant, `eval/changes/mutant.py`, replaces `changes._count` with a copy that counts each added line in the outermost
   symbol around it (`owners[0]` in place of `owners[-1]`), then runs the checker with the same arguments.
   - `python eval/changes/mutant.py graphs/django/graph.db django 2024-07-01 200` compares 211 targets (200 plus the
     renames' targets). 63 of them differ, exit status 1.

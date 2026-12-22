@@ -6,15 +6,17 @@ Targets: the repository, and every folder, file and symbol the window changed (o
 spaced, plus every folder and file on either side of a rename). Each symbol target is named by its node id, so it
 resolves to that symbol. For each target, this recomputes from one whole-repository ``git diff -U0 -M SINCE HEAD``
 (renames found across the whole tree) and plain loops over the graph's symbols:
-- symbols changed: the lines each hunk adds, counted in the innermost symbol around each line; the lines it removes,
-  counted where the hunk starts in today's file; "new" when every line of the symbol was added;
+- symbols changed: the lines each hunk adds, counted in the innermost symbol around each line; each line it removes,
+  counted in the innermost symbol that was around it and is still there, or in the new one that stands in the place of a
+  symbol that is gone; "new" when every line of the symbol was added;
 - around a symbol: its direct callers and callees (CALLS edges) that changed; tests counted, not listed;
 - other files: changed files under the target that no changed symbol accounts for. git pairs identical files
   arbitrarily, and the pairing depends on the pathspec: in django's 2024 window an empty ``.keep`` pairs with an empty
   ``__init__.py`` across the tree, but with an empty ``.gitkeep`` under ``tests/migrations/``. So for a file empty at
   HEAD, "added" and "renamed" are one label (no line count depends on it).
 It compares those with ``changes``' answer. The diff is read from the hunk headers alone (``@@ -a,b +c,d @@``), not
-with review's line-by-line parser. What a symbol is and what a test is are shared; the code that counts is not.
+with review's line-by-line parser. What a symbol is, now and before the window, and what a test is are shared; the code
+that counts is not.
 The commits are git's own (``rev-list``, ``log -L``) and are not rechecked.
 Exit status 1 when any target differs. ``mutant.py`` runs this check against a wrong ``changes``, to show
 that it catches one.
@@ -26,6 +28,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,18 +37,22 @@ from code_intel.advanced.changes import changes, read_since
 from code_intel.advanced.resolve import SYMBOL_KINDS
 from code_intel.advanced.tests_for import is_test_file
 from code_intel.db import KuzuAdapter
+from code_intel.review import touched
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _EVERYTHING = 10**6
+#: Kinds that a parse of one file does not find, so the old side of a file has none.
+_NOT_IN_THE_OLD_FILE = ("Constant", "Endpoint")
 
 
 @dataclass
 class FileChange:
-    """One file of the diff: its status, and per hunk (added lines, removed count, the new-file line it starts at)."""
+    """One file of the diff: its status, and per hunk (added lines, removed lines of the old file, the new-file line it
+    starts at)."""
 
     status: str
     path: str
-    hunks: list[tuple[range, int, int]] = field(default_factory=list)
+    hunks: list[tuple[range, range, int]] = field(default_factory=list)
     old: str = ""  # a renamed file's old path
 
 
@@ -57,8 +64,8 @@ def read_diff(repo: Path, base: str) -> list[FileChange]:
         if line.startswith("diff --git "):
             files.append(FileChange("modified", line.rsplit(" b/", 1)[1]))
         elif files and (m := _HUNK.match(line)):
-            removed, start, length = int(m[2] or 1), int(m[3]), int(m[4] or 1)
-            files[-1].hunks.append((range(start, start + length) if length else range(0), removed, max(1, start)))
+            gone, removed, start, length = int(m[1]), int(m[2] or 1), int(m[3]), int(m[4] or 1)
+            files[-1].hunks.append((range(start, start + length), range(gone, gone + removed), start))
         elif files and not files[-1].hunks:
             _header(files[-1], line)
     return files
@@ -107,6 +114,18 @@ class Graph:
         around = [i for i in self.in_file.get(path, ()) if self.symbols[i][1] <= line <= self.symbols[i][2]]
         return max(around, key=lambda i: (self.symbols[i][1], -self.symbols[i][2]), default=None)
 
+    def loser(self, path: str, line: int, was: dict[str, tuple[int, int]], start: int, end: int) -> str | None:
+        """Today's symbol that lost ``line`` of the old file. ``was``: the old file's symbols (today's id -> old span);
+        ``start`` to ``end``: what is around the hunk today."""
+        around = [i for i, (a, b) in was.items() if a <= line <= b]
+        gone = bool(around) and max(around, key=lambda i: (was[i][0], -was[i][1])) not in self.symbols
+        owners = {i for i in around if i in self.symbols}
+        for i in self.in_file.get(path, ()):
+            if self.symbols[i][1] <= start and end <= self.symbols[i][2]:
+                if (gone and i not in was) or i.rsplit(":", 1)[1] in _NOT_IN_THE_OLD_FILE:
+                    owners.add(i)
+        return min(owners, key=lambda i: self.symbols[i][2] - self.symbols[i][1], default=None)
+
     def neighbours(self, node: str) -> dict[str, str]:
         out = {a: "caller" for a, b in self.calls if b == node}
         out.update({b: "callee" for a, b in self.calls if a == node})
@@ -126,7 +145,18 @@ class Window:
         return "added or renamed" if path in self.empty and status in ("added", "renamed") else status
 
 
-def count(graph: Graph, files: list[FileChange]) -> Window:
+def old_symbols(repo: Path, base: str, files: list[FileChange]) -> dict[str, dict[str, tuple[int, int]]]:
+    """Each changed file's symbols as they were: new path -> {the id the symbol has under that path: its old span}."""
+    olds = {f.old or f.path: f.path for f in files if f.status in ("modified", "renamed")}
+    with tempfile.TemporaryDirectory() as scratch:
+        side = touched._side(repo, base, list(olds), Path(scratch) / "base")
+    return {
+        new: {new + touched._place(n): (n.start_line, n.end_line or n.start_line) for n in side.by_file.get(old, ()) if n.start_line}
+        for old, new in olds.items()
+    }
+
+
+def count(graph: Graph, files: list[FileChange], was: dict[str, dict[str, tuple[int, int]]]) -> Window:
     """Lines added and removed per symbol, over every file of the diff, and the symbols all of whose lines are new."""
     counts: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0])
     added: defaultdict[str, set[int]] = defaultdict(set)
@@ -135,7 +165,8 @@ def count(graph: Graph, files: list[FileChange]) -> Window:
             for lines, removed, start in f.hunks:
                 added[f.path].update(lines)
                 _tally(counts, [graph.innermost(f.path, line) for line in lines], 0, 1)
-                _tally(counts, [graph.innermost(f.path, start)] if removed else [], 1, removed)
+                end = max(lines, default=start + 1)  # a pure deletion is between two lines
+                _tally(counts, [graph.loser(f.path, line, was.get(f.path, {}), start, end) for line in removed], 1, 1)
     new = {i for i in counts if all(ln in added[graph.symbols[i][0]] for ln in range(graph.symbols[i][1], graph.symbols[i][2] + 1))}
     return Window(dict(counts), new, files)
 
@@ -222,7 +253,9 @@ def main(argv: list[str]) -> int:
     adapter = KuzuAdapter(Path(db))
     adapter.init_db(read_only=True)
     graph = Graph(adapter)
-    window = count(graph, read_diff(repo, read_since(repo, since).sha))
+    base = read_since(repo, since).sha
+    files = read_diff(repo, base)
+    window = count(graph, files, old_symbols(repo, base, files))
     window.empty = empty_files(repo)
     every = targets(graph, window)
     chosen = sorted({*every[:: max(1, len(every) // limit)][:limit], *moved(graph, window, every)})
