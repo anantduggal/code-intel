@@ -93,6 +93,10 @@ jobs:
         with:
           fetch-depth: 0  # coupling reads git history; the PR comparison needs the base commit
 
+      - name: Check the pull request's changelog entry
+        if: github.event_name == 'pull_request'
+        run: python3 tools/changelog.py --base HEAD^1
+
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
