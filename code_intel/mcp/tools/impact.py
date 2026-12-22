@@ -532,8 +532,7 @@ def _batch_bfs(
 
 def _interface_of(symbol_id: str) -> str:
     """The id of the interface that declares ``symbol_id``, if an interface does."""
-    file_path, name, _ = symbol_id.rsplit(":", 2)
-    return f"{file_path}:{name.rpartition('.')[0]}:Interface"
+    return f"{symbol_id.rpartition(':')[0].rpartition('.')[0]}:Interface"
 
 
 def _traverse(seeds, max_depth, callers_for, declared: Collection[str] = ()):
