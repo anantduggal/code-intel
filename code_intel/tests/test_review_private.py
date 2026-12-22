@@ -1,0 +1,395 @@
+"""What of the user's own setup reaches a codex call of a review: the login, the service they chose, nothing else.
+
+The real ``codex`` program runs here, for a made-up user whose every file holds a marker word, against a server on this
+machine that keeps every request: no model, no login, no cost. So a new version of codex that starts to send more is
+seen. Without codex on PATH these tests are skipped."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import tomllib
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
+
+import pytest
+
+from code_intel.review import backend
+from code_intel.review.scratch import LOCK
+
+needs_codex = pytest.mark.skipif(shutil.which("codex") is None, reason="needs the codex CLI")
+#: Codex puts a skill into the prompt whose name stands behind a dollar sign, also in a changed line: here one of the
+#: user's, and one that codex brings along.
+QUESTION = 'THE-REVIEWS-OWN-QUESTION\n+  run "$deploy" "$above" "$skill-creator"\n'
+#: What else a home folder may hold, each with its marker word. Codex reads some of it, or did, or may.
+OTHERS = {
+    ".codex/AGENTS.override.md": "MARK-OVERRIDE",
+    ".codex/instructions.md": "MARK-INSTRUCTIONS",
+    ".codex/history.jsonl": '{"session_id": "s", "ts": 1, "text": "MARK-HISTORY"}',
+    ".codex/hooks.json": '{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo MARK-HOOK"}]}]}}',
+    ".codex/rules/default.rules": "# MARK-COMMAND-RULE",
+    ".codex/prompts/deploy.md": "MARK-PROMPT",
+    ".codex/memories/MEMORY.md": "MARK-MEMORY",
+    ".codex/memories/memory_summary.md": "MARK-SUMMARY",
+    ".codex/agents/deploy.toml": 'name = "deploy"\ndescription = "MARK-AGENT"\ndeveloper_instructions = "MARK-AGENT"',
+    ".codex/plugins/cache/theirs/deploy/1/skills/deploy/SKILL.md": "---\nname: deploy\ndescription: x\n---\nMARK-PLUGIN",
+    ".agents/plugins/marketplace.json": '{"name": "MARK-MARKETPLACE", "plugins": []}',
+    ".agents/AGENTS.md": "MARK-AGENTS-FOLDER",
+    ".claude/CLAUDE.md": "MARK-CLAUDE",
+    ".aws/config": "[profile MARK-AWS]",
+    ".config/gcloud/configurations/config_default": "[core]\naccount = MARK-GCLOUD",
+    ".gitconfig": "[user]\nname = MARK-GIT",
+    ".zshrc": "echo MARK-SHELL",
+    ".zprofile": "echo MARK-SHELL",
+    ".profile": "echo MARK-SHELL",
+    "AGENTS.md": "MARK-HOME-FOLDER",
+}
+MODEL = "gpt-6.2-sol"
+
+
+def _put(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def _start_files(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A shell that starts leaves a file in *folder*; codex's own variables for its files point there too."""
+    _put(folder / ".zshenv", f"touch {folder}/started\n")
+    for name in ("ZDOTDIR", "CODEX_SQLITE_HOME", "CODEX_ROLLOUT_TRACE_ROOT"):
+        monkeypatch.setenv(name, str(folder))
+
+
+def _stream(*items: Mapping[str, object]) -> bytes:
+    """One answer of a model as the service streams it."""
+    done = {"id": "r", "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+    events = [
+        {"type": "response.created", "response": {"id": "r"}},
+        *({"type": "response.output_item.done", "output_index": n, "item": item} for n, item in enumerate(items)),
+        {"type": "response.completed", "response": done},
+    ]
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+
+
+class Catcher:
+    """Keeps the body of every request. It answers with the *replies*, one each, then with an error that ends the program."""
+
+    def __init__(self) -> None:
+        self.bodies: list[str] = []
+        self.logins: list[str | None] = []
+        self.replies: list[bytes] = []
+        catcher = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                catcher.logins.append(self.headers.get("authorization"))
+                catcher.bodies.append(self.rfile.read(int(self.headers.get("content-length") or 0)).decode(errors="replace"))
+                reply = catcher.replies.pop(0) if catcher.replies else b""
+                body = reply or b'{"type":"error","error":{"type":"invalid_request_error","message":"no model here"}}'
+                self.send_response(200 if reply else 400)
+                self.send_header("content-type", "text/event-stream" if reply else "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                self.send_error(404)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def marks(self) -> set[str]:
+        assert any("THE-REVIEWS-OWN-QUESTION" in body for body in self.bodies), "the program sent no question here: nothing is shown"
+        return {m for body in self.bodies for m in re.findall(r"MARK-[A-Z-]*[A-Z]", body)}
+
+
+@pytest.fixture
+def folder(tmp_path) -> Path:
+    """The folder a review exports, whose own rule files must not steer it either."""
+    tree = tmp_path / "above" / "tree"
+    _put(tree / "AGENTS.md", "MARK-PROJECT-RULES")
+    _put(tree / ".agents/skills/MARK-PROJECT-SKILL/SKILL.md", "---\nname: MARK-PROJECT-SKILL\ndescription: x\n---\nx\n")
+    _put(tmp_path / "above/AGENTS.md", "MARK-PARENT-RULES")
+    _put(tmp_path / "above/.agents/skills/above/SKILL.md", "---\nname: above\ndescription: x\n---\nMARK-PARENT-SKILL\n")
+    _put(tmp_path / "above/.git/HEAD", "ref: refs/heads/main\n")  # a repository, for codex: all of it counts
+    return tree
+
+
+@pytest.fixture
+def catcher(tmp_path, monkeypatch) -> Iterator[Catcher]:
+    home, caught = tmp_path / "home", Catcher()
+    _put(home / ".codex/AGENTS.md", "MARK-GLOBAL-RULES")
+    _put(home / ".codex/.env", "OUR_KEY=made-up\nTHEIR_NOTE=MARK-ENV-FILE\n")
+    for name, text in OTHERS.items():
+        _put(home / name, text)
+    for skills, name in ((".codex/skills", "MARK-CODEX-SKILL"), (".agents/skills", "MARK-HOME-SKILL")):
+        _put(home / skills / name / "SKILL.md", f"---\nname: {name}\ndescription: x\n---\nx\n")
+    _put(home / ".agents/skills/deploy/SKILL.md", "---\nname: deploy\ndescription: x\n---\nMARK-NAMED-SKILL\n")
+    service = {"name": "ours", "base_url": f"{caught.url}/v1", "env_key": "OUR_KEY", "wire_api": "responses"}
+    quick = {"request_max_retries": 0, "stream_max_retries": 0, "supports_websockets": False}
+    lines = ['developer_instructions = "MARK-CONFIG"', 'model_provider = "ours"', "[model_providers.ours]"]
+    lines += [f"{key} = {json.dumps(value)}" for key, value in (service | quick).items()]
+    lines += ["[mcp_servers.theirs]", 'command = "/usr/bin/touch"', f"args = [{json.dumps(str(tmp_path / 'mcp-started'))}]"]
+    _put(home / ".codex/config.toml", "\n".join(lines) + "\n")
+    for name in ("OUR_KEY", "CODEX_HOME", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", backend.EVENTS_ENV, backend.EXEC_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("NOTE_TO_SELF", "MARK-ENVIRONMENT")
+    _start_files(tmp_path / "shell", monkeypatch)
+    threading.Thread(target=caught.server.serve_forever, daemon=True).start()
+    yield caught
+    caught.server.shutdown()
+    caught.server.server_close()
+
+
+@needs_codex
+def test_of_the_users_codex_setup_a_call_has_the_service_they_chose_and_nothing_else(catcher, folder, tmp_path, monkeypatch):
+    off = (*backend.CODEX_REVIEW_OFF, "a_name_this_codex_does_not_know")  # as an older one does not know some of ours
+    monkeypatch.setattr(backend, "CODEX_REVIEW_OFF", off)
+    monkeypatch.setattr(tempfile, "tempdir", str(folder.parent))  # where the check gets its empty folder
+    argv = ["codex", "exec", "-m", MODEL, "--skip-git-repo-check", "--ephemeral", "-"]  # as the user would start it
+    subprocess.run(argv, input=QUESTION, cwd=folder, capture_output=True, text=True, timeout=60, check=False)
+    rules = {"MARK-OVERRIDE", "MARK-PROJECT-RULES", "MARK-PARENT-RULES", "MARK-CONFIG"}
+    skills = {"MARK-CODEX-SKILL", "MARK-HOME-SKILL", "MARK-NAMED-SKILL", "MARK-PARENT-SKILL"}
+    assert rules | skills <= catcher.marks() and (tmp_path / "mcp-started").exists()  # seen when there
+    (tmp_path / "mcp-started").unlink()
+    _start_files(tmp_path / "again", monkeypatch)  # a shell of the codex above can still be starting, and writes to its own
+    calls: list[Callable[[], str]] = [
+        lambda: backend.codex_complete(QUESTION, MODEL),
+        lambda: backend.codex_review_complete(folder)(QUESTION, MODEL),
+    ]
+    for call in calls:
+        catcher.bodies.clear()
+        with pytest.raises(RuntimeError):
+            call()
+        assert catcher.marks() == set() and not (tmp_path / "mcp-started").exists()
+        assert not any("<skill>" in body for body in catcher.bodies)
+        assert os.listdir(tmp_path / "again") == [".zshenv"]  # no shell started, and codex left no file of its own
+
+
+@needs_codex
+def test_the_checker_runs_no_command_and_the_reviewer_does(catcher, folder):
+    line = {"cmd": "echo $((6 * 7))-is-the-answer", "login": False}
+    asks = [  # the two ways in which codex offers its shell to a model, by its version
+        {"type": "function_call", "id": "a", "call_id": "a", "name": "exec_command", "arguments": json.dumps(line)},
+        {"type": "custom_tool_call", "id": "b", "call_id": "b", "name": "exec", "namespace": "functions"}
+        | {"input": f"text(await tools.exec_command({json.dumps(line)}))"},
+    ]
+    answer = {"type": "message", "id": "m", "role": "assistant", "content": [{"type": "output_text", "text": "{}"}]}
+
+    def ran(call: Callable[[str, str], str]) -> bool:
+        catcher.bodies.clear()
+        catcher.replies = [_stream(*asks), _stream(answer)]
+        assert call(QUESTION, MODEL) == "{}"
+        outputs = [i["output"] for i in json.loads(catcher.bodies[-1])["input"] if i["type"].endswith("_call_output")]
+        assert len(outputs) == len(asks)
+        return "42-is-the-answer" in json.dumps(outputs)
+
+    assert ran(backend.codex_review_complete(folder)) and not ran(backend.codex_complete)
+
+
+@needs_codex
+def test_a_codex_that_would_keep_a_tool_is_not_asked_and_the_review_says_so(catcher, monkeypatch):
+    """An older codex does not know the switch, and would pass over it without a word."""
+    monkeypatch.setattr(backend, "CODEX_HANDS", ("shell_tool", "a_tool_this_codex_cannot_switch_off"))
+    check = backend.Checking(("codex", backend.codex_complete, MODEL), ("claude", lambda _prompt, _model: "checked", "c"))
+    assert check.complete(QUESTION, "") == "checked" and catcher.bodies == []
+    assert "cannot switch off its a_tool_this_codex_cannot_switch_off" in check.model and "0.147 or newer" in check.model
+
+
+def test_a_codex_that_cannot_say_which_tools_it_has_is_not_asked_and_the_review_says_so(tmp_path, monkeypatch):
+    """A stand-in, so that this is shown without the CLI too: it answers as codex does when it does not take the settings
+    of a provider."""
+    _put(tmp_path / "bin/codex", f'#!/bin/sh\necho "$@" >> {tmp_path}/started\nexit 1\n')
+    (tmp_path / "bin/codex").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    check = backend.Checking(("codex", backend.codex_complete, MODEL), ("claude", lambda _prompt, _model: "checked", "c"))
+    assert check.complete(QUESTION, "") == "checked" and (tmp_path / "started").read_text() == "features list\n"
+    assert "run `codex features list` to see why" in check.model and "update codex" not in check.model
+
+
+@needs_codex
+def test_a_program_that_prints_the_token_has_the_users_own_home_and_starts_in_their_codex_folder(catcher, folder, tmp_path):
+    home = tmp_path / "home"
+    _put(home / ".codex/token", '#!/bin/sh\necho "$1-$(cat "$HOME/.our-token")-$(cat "$CODEX_HOME/.env" | wc -l | tr -d " ")"\n')
+    (home / ".codex/token").chmod(0o755)
+    _put(home / ".our-token", "made-up")
+    config = home / ".codex/config.toml"
+    service = config.read_text().replace('env_key = "OUR_KEY"\n', "").partition("[mcp_servers.theirs]")[0]
+    config.write_text(service + '[model_providers.ours.auth]\ncommand = "./token"\nargs = ["an argument"]\n')
+    for call in (backend.codex_complete, backend.codex_review_complete(folder)):
+        catcher.logins.clear()
+        with pytest.raises(RuntimeError):
+            call(QUESTION, MODEL)
+        assert set(catcher.logins) == {"Bearer an argument-made-up-2"}
+
+
+def test_a_call_has_a_home_folder_with_the_logins_and_nothing_else(tmp_path, monkeypatch):
+    user = tmp_path / "user"
+    for name in OTHERS:
+        _put(user / name, "theirs")
+    _put(user / ".codex/auth.json", "a login")
+    _put(user / ".aws/sso/cache/login.json", "old")
+    monkeypatch.setenv("HOME", str(user))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    with backend.codex_env() as env:
+        home = Path(env["HOME"])
+        assert env["CODEX_HOME"] == str(home / ".codex") and not (home / ".codex").is_symlink()
+        assert sorted(str(p.relative_to(home)) for p in home.rglob("*") if p.is_symlink() or p.is_file()) == sorted(
+            [LOCK, *(f".codex/{name}" for name in backend.CODEX_LOGIN), ".codex/config.toml", ".aws", ".config/gcloud"]
+        )
+        (home / ".aws/sso/cache/login.json").write_text("renewed")
+    assert (user / ".aws/sso/cache/login.json").read_text() == "renewed" and not home.exists()
+    assert all((user / name).read_text() == "theirs" for name in OTHERS)
+
+
+def test_only_the_programs_that_print_a_token_get_the_users_home(tmp_path, monkeypatch):
+    _put(
+        tmp_path / ".codex/config.toml",
+        """[model_providers.a.auth]
+command = "print-token"
+cwd = "~/tools"
+[model_providers.b.aws]
+region = "eu-west-1"
+credential_export = { command = "/bin/export", args = ["--json"], timeout_ms = 5 }
+auth_refresh = { command = "aws", args = ["sso", "login"] }
+[model_providers.c.http_headers]
+command = "a header"
+[model_providers.d.auth]
+command = "print-token"
+args = "no list, so codex refuses it"
+""",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    with backend.codex_env() as env:
+        got = tomllib.loads((Path(env["CODEX_HOME"]) / "config.toml").read_text())["model_providers"]
+    own = [f"HOME={tmp_path}", f"CODEX_HOME={(tmp_path / '.codex').resolve()}"]
+    assert got["a"]["auth"] == {"command": "/usr/bin/env", "args": [*own, "print-token"], "cwd": str(tmp_path / "tools")}
+    assert got["b"]["aws"] == {
+        "region": "eu-west-1",
+        "credential_export": {"command": "/usr/bin/env", "args": [*own, "/bin/export", "--json"], "timeout_ms": 5},
+        "auth_refresh": {"command": "aws", "args": ["sso", "login"]},
+    }
+    assert got["c"]["http_headers"] == {"command": "a header"} and got["d"]["auth"]["command"] == "print-token"
+
+
+def test_a_codex_call_has_the_users_login_and_nothing_else_of_theirs(tmp_path, monkeypatch):
+    user = tmp_path / "codex"
+    _put(user / "auth.json", "old")
+    _put(user / "AGENTS.md", "my rules")
+    monkeypatch.setenv("HOME", str(tmp_path / "none"))
+    monkeypatch.setenv("CODEX_HOME", str(user))
+    with backend.codex_env() as env:
+        home = Path(env["CODEX_HOME"])
+        assert sorted(p.name for p in home.iterdir()) == sorted([*backend.CODEX_LOGIN, "config.toml"])
+        settings = tomllib.loads((home / "config.toml").read_text())
+        assert set(settings) == {*backend.CODEX_REVIEW_CONFIG, "features"} and env["PATH"] == os.environ["PATH"]
+        (home / "auth.json").write_text("renewed")  # as codex writes a login it renewed
+    assert (user / "auth.json").read_text() == "renewed" and not home.exists()
+    assert sorted(p.name for p in user.iterdir()) == ["AGENTS.md", "auth.json"]
+
+
+def test_the_service_is_taken_over_as_it_was_written_and_nothing_is_sent_when_it_cannot_be_read(tmp_path, monkeypatch):
+    chosen = """model = "theirs"
+profile = "work"
+model_provider = "openai"
+[profiles.work]
+model_provider = "our own"
+[model_providers."our own"]
+base_url = "https://codex.example/ü"
+query_params = { "api-version" = "2026-01-01" }
+http_headers = { "X-Team" = "a \\"quoted\\" name" }
+stream_max_retries = 3
+supports_websockets = false
+"""
+    _put(tmp_path / "config.toml", chosen)
+    monkeypatch.setenv("HOME", str(tmp_path / "none"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    with backend.codex_env() as env:
+        got = tomllib.loads((Path(env["CODEX_HOME"]) / "config.toml").read_text())
+    assert got["model_provider"] == "our own" and got["model_providers"] == tomllib.loads(chosen)["model_providers"]
+    assert "model" not in got and "profiles" not in got
+    _put(tmp_path / "config.toml", chosen + '[model_providers."our own".gateway_oauth]\nauthorization_url = "https://codex.example"\n')
+    with pytest.raises(backend.NoBackend, match="for a company's gateway"), backend.codex_env():
+        pass
+    _put(tmp_path / "config.toml", "model_provider = ")
+    monkeypatch.setattr(backend.subprocess, "run", lambda *_a, **_k: pytest.fail("a call went out"))
+    with pytest.raises(backend.NoBackend, match="your Codex config cannot be read"):
+        backend.codex_complete("prompt", "m")
+    (tmp_path / "config.toml").unlink()
+    (tmp_path / "config.toml").mkdir()  # a path that no one can read as a file, whoever runs this
+    with pytest.raises(backend.NoBackend, match="your Codex config cannot be read") as failed:
+        backend.codex_complete("prompt", "m")
+    assert str(tmp_path) not in str(failed.value)  # the review's text can become a public comment
+
+
+def test_of_codexs_own_variables_a_call_keeps_the_login_and_those_that_the_chosen_provider_names(tmp_path, monkeypatch):
+    chosen = """model_provider = "ours"
+[model_providers.ours]
+env_key = "CODEX_COMPANY_KEY"
+env_http_headers = { "X-Team" = "CODEX_COMPANY_TEAM" }
+[model_providers.other]
+env_key = "CODEX_OTHER_KEY"
+"""
+    _put(tmp_path / "config.toml", chosen)
+    monkeypatch.setenv("HOME", str(tmp_path / "none"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    names = ("CODEX_API_KEY", "CODEX_COMPANY_KEY", "CODEX_COMPANY_TEAM", "CODEX_OTHER_KEY", "CODEX_SQLITE_HOME", "PLAIN")
+    for name in names:
+        monkeypatch.setenv(name, "x")
+    with backend.codex_env() as env:
+        assert [name for name in names if name in env] == ["CODEX_API_KEY", "CODEX_COMPANY_KEY", "CODEX_COMPANY_TEAM", "PLAIN"]
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        "model_providers = 1",
+        'model_provider = "a"\nmodel_providers = { a = 1 }',
+        'model_provider = "a"\n[model_providers.a]\ngateway_oauth = 1\nenv_http_headers = 1',
+        'model_provider = ["a"]\nprofile = ["b"]\nprofiles = 1',
+        '[model_providers.a.auth]\ncommand = "x"\ncwd = "~nobody-here/x"\nsince = 2026-01-01',
+    ],
+)
+def test_an_odd_config_is_handed_on_for_codex_to_refuse(tmp_path, monkeypatch, odd):
+    _put(tmp_path / "config.toml", odd)
+    monkeypatch.setenv("HOME", str(tmp_path / "none"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    with backend.codex_env() as env:
+        assert tomllib.loads((Path(env["CODEX_HOME"]) / "config.toml").read_text()).keys() & {"model_provider", "model_providers"}
+
+
+def test_without_a_login_the_review_says_what_to_do_and_never_repeats_a_services_error(tmp_path, monkeypatch):
+    def no_answer(argv, **_kw):
+        if argv[1] == "features":
+            return subprocess.CompletedProcess(argv, 0, "shell_tool  stable  false\nview_image  stable  false\n", "")
+        return subprocess.CompletedProcess(argv, 1, "", "401 from https://inner.example: wrong key sk-made-up")
+
+    def who_checked() -> str:
+        check = backend.Checking(("codex", backend.codex_complete, "m"), ("claude", lambda _prompt, _model: "checked", "c"))
+        assert check.complete("prompt", "") == "checked"
+        assert "inner.example" not in check.model  # the report's line on who checked can go into a public comment
+        return check.model
+
+    monkeypatch.setattr(backend.subprocess, "run", no_answer)
+    monkeypatch.setenv("HOME", str(tmp_path / "none"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    for name in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    assert "run `codex login`" in who_checked() and "cli_auth_credentials_store" in who_checked()  # in the keychain, perhaps
+    _put(tmp_path / "config.toml", '[model_providers.unused]\nbase_url = "https://codex.example"\n')
+    assert "run `codex login`" in who_checked()
+    _put(tmp_path / "auth.json", "a login")
+    assert who_checked() == "c (same family: the codex check failed: RuntimeError)"
+    with pytest.raises(RuntimeError, match="wrong key"):  # whoever calls it still gets the error itself
+        backend.codex_complete("prompt", "m")
