@@ -30,7 +30,10 @@ from code_intel.advanced.tests_for import (
 from code_intel.advanced.tests_for import (
     tests_for as select_for,  # not collected as a test
 )
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge, Node
 from code_intel.tests.graph_fixture import build_python_graph
 
 CART = (
@@ -812,3 +815,19 @@ def test_reading_the_test_side_parameters_once_selects_what_the_former_pass_sele
     before = Selector(mem, roots={"": repo})
     assert [_key(before.select([t])) for t in targets] == got
     assert any(hit[1] == "fixture" for key in got for hit in key)
+
+
+def test_a_test_behind_the_last_of_many_thousands_is_found():
+    """20,001 functions call the target, and only the last of them is tested."""
+    graph = KnowledgeGraph()
+    target = Node("shop.py:tax:Function", "tax", NodeKind.FUNCTION, "shop.py", start_line=1)
+    callers = [Node(f"shop.py:use{n:05d}:Function", f"use{n:05d}", NodeKind.FUNCTION, "shop.py", start_line=n + 2) for n in range(20_001)]
+    test = Node("tests/test_shop.py:test_it:Function", "test_it", NodeKind.FUNCTION, "tests/test_shop.py", start_line=1, is_test=True)
+    for node in [target, *callers, test]:
+        graph.add_node(node)
+    for caller in callers:
+        graph.add_edge(Edge(caller.id, target.id, EdgeType.CALLS, 1.0))
+    graph.add_edge(Edge(test.id, callers[-1].id, EdgeType.CALLS, 1.0))
+    view = MemoryView(graph)
+    found = Selector(view).select([view.infos([target.id])[target.id]])
+    assert [hit.node.id for hit in found] == [test.id]

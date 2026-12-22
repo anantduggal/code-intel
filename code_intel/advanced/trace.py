@@ -38,10 +38,10 @@ DEFAULT_MAX_HOPS = 6
 DEFAULT_MAX_PATHS = 5
 #: Paths up to this many hops longer than the shortest are listed too (alternatives, not detours).
 DEFAULT_SLACK = 2
-#: A frontier larger than this is cut (the result then says it may be incomplete).
-FRONTIER_CAP = 5000
-#: Most partial paths the listing step expands.
+#: Most partial paths the listing step expands: their number can grow with every hop, unlike that of the symbols. The
+#: result says when it stopped there.
 _MAX_EXPANSIONS = 50_000
+_STOPPED = f"The listing stopped after {_MAX_EXPANSIONS:,} partial paths"
 _CONSTRUCTORS = ("__init__", "__new__", "__post_init__", "constructor")
 _CLASS_KINDS = ("Class", "Interface")
 _CONSTRUCTS = "constructs"
@@ -102,7 +102,7 @@ class TraceResult:
     max_hops: int = DEFAULT_MAX_HOPS
     searched_hops: int = 0
     edge_types: tuple[str, ...] = ("CALLS",)
-    truncated: bool = False  # a frontier was cut, so a path may be missing
+    truncated: bool = False  # the listing stopped: beside the paths given there may be more
     reverse: TracePath | None = None  # when there is no path, the shortest path the other way, if any
     elapsed_ms: float = 0.0
     error: str = ""
@@ -245,11 +245,10 @@ def find_paths(
     max_paths: int = DEFAULT_MAX_PATHS,
     slack: int = DEFAULT_SLACK,
     edge_types: tuple[str, ...] = ("CALLS",),
-    frontier_cap: int = FRONTIER_CAP,
 ) -> tuple[list[tuple[list[str], list[EdgeInfo]]], int, bool]:
     """Paths (node ids and the edges between them) from ``sources`` to ``targets``, shortest first.
 
-    Returns ``(paths, searched_hops, truncated)``.
+    Returns ``(paths, searched_hops, truncated)``; truncated: more paths of the allowed length may exist than were looked at.
     """
     if not sources or not targets or max_hops < 1:
         return [], 0, False
@@ -261,7 +260,6 @@ def find_paths(
     rf = rb = 0
     bound = max_hops
     shortest: int | None = None
-    truncated = False
 
     def meet() -> int | None:
         both = dist_f.keys() & dist_b.keys()
@@ -282,9 +280,6 @@ def find_paths(
                 dist[new] = radius + 1
                 if kinds.get(new) != "ExternalModule":
                     nxt.add(new)
-        if len(nxt) > frontier_cap:
-            truncated = True
-            nxt = set(sorted(nxt)[:frontier_cap])
         if forward:
             rf, front_f = rf + 1, nxt
         else:
@@ -297,21 +292,25 @@ def find_paths(
     if shortest is None:
         shortest = meet()
     if shortest is None:
-        return [], rf + rb, truncated
-    return _list_paths(edges, sources, targets, bound, max_paths), rf + rb, truncated
+        return [], rf + rb, False
+    paths, truncated = _list_paths(edges, sources, targets, bound, max_paths)
+    return paths, rf + rb, truncated
 
 
 def _list_paths(
     edges: dict[tuple[str, str], EdgeInfo], sources: set[str], targets: set[str], bound: int, max_paths: int
-) -> list[tuple[list[str], list[EdgeInfo]]]:
-    """Best-first listing of simple paths of at most ``bound`` hops: fewest hops, then highest confidence."""
+) -> tuple[list[tuple[list[str], list[EdgeInfo]]], bool]:
+    """Best-first listing of simple paths of at most ``bound`` hops: fewest hops, then highest confidence. And whether it
+    stopped at ``_MAX_EXPANSIONS``, which only ever cuts paths after the first: each step knows the hops that are left and
+    the confidence that they can have at best, so the best path is finished before any other is begun."""
     out_adj: dict[str, list[tuple[str, EdgeInfo]]] = {}
     in_adj: dict[str, list[str]] = {}
-    for (src, dst), info in edges.items():
+    for (src, dst), info in sorted(edges.items(), key=lambda edge: edge[0]):  # equal paths come in the same order every time
         out_adj.setdefault(src, []).append((dst, info))
         in_adj.setdefault(dst, []).append(src)
-    # Exact hops-to-target over the edges seen (a lower bound that guides the walk).
+    # Hops to a target over the edges seen, and the best confidence of a way there in so many hops.
     h = dict.fromkeys(targets, 0)
+    best = dict.fromkeys(targets, 1.0)
     level = list(targets)
     while level:
         nxt = []
@@ -319,20 +318,24 @@ def _list_paths(
             for prev in in_adj.get(node, ()):
                 if prev not in h:
                     h[prev] = h[node] + 1
-                    nxt.append(prev)
+                    if prev not in sources:  # a path through another source is a longer copy of that source's own path
+                        nxt.append(prev)
+                if h[prev] == h[node] + 1:
+                    best[prev] = max(best.get(prev, 0.0), edges[prev, node].confidence * best[node])
         level = nxt
 
-    heap: list[tuple[int, float, int, list[str], list[EdgeInfo], float]] = []
+    # (hops in all, -confidence at best, hops left, order, nodes, edges, confidence so far)
+    heap: list[tuple[int, float, int, int, list[str], list[EdgeInfo], float]] = []
     tie = 0
     for s in sorted(sources):
         if s in h and h[s] <= bound and s not in targets:
-            heapq.heappush(heap, (h[s], -1.0, tie, [s], [], 1.0))
+            heapq.heappush(heap, (h[s], -round(best[s], 9), h[s], tie, [s], [], 1.0))
             tie += 1
     paths: list[tuple[list[str], list[EdgeInfo]]] = []
     seen_paths: set[tuple[str, ...]] = set()
     expansions = 0
     while heap and len(paths) < max_paths and expansions < _MAX_EXPANSIONS:
-        _, _, _, nodes, infos, conf = heapq.heappop(heap)
+        _, _, _, _, nodes, infos, conf = heapq.heappop(heap)
         last = nodes[-1]
         if last in targets and infos:
             key = tuple(nodes)
@@ -345,14 +348,14 @@ def _list_paths(
             if nxt in nodes or nxt not in h:
                 continue
             if nxt in sources and nxt not in targets:
-                continue  # a path through another source is a longer copy of that source's own path
+                continue
             length = len(infos) + 1
             if length + h[nxt] > bound:
                 continue
             c = conf * info.confidence
-            heapq.heappush(heap, (length + h[nxt], -c, tie, [*nodes, nxt], [*infos, info], c))
+            heapq.heappush(heap, (length + h[nxt], -round(c * best[nxt], 9), h[nxt], tie, [*nodes, nxt], [*infos, info], c))
             tie += 1
-    return paths
+    return paths, bool(heap) and len(paths) < max_paths
 
 
 def trace(
@@ -471,8 +474,7 @@ def format_trace(result: TraceResult, *, token_budget: int = DEFAULT_TOKEN_BUDGE
             budget.add(note)
     via = "/".join(result.edge_types)
     if not result.paths:
-        budget.add(f"No {via} path from `{src.best.qualified}` to `{dst.best.qualified}` within {result.max_hops} hops"
-                   + (" (search cut on a large frontier: it may exist)" if result.truncated else "") + ".")
+        budget.add(f"No {via} path from `{src.best.qualified}` to `{dst.best.qualified}` within {result.max_hops} hops.")
         if result.reverse:
             budget.add(f"\nThe other way, `{dst.best.qualified}` reaches `{src.best.qualified}` in "
                        f"{result.reverse.length} hops:")
@@ -485,7 +487,7 @@ def format_trace(result: TraceResult, *, token_budget: int = DEFAULT_TOKEN_BUDGE
     n, shortest = len(result.paths), result.paths[0].length
     budget.add(f"{n} path{'s' if n != 1 else ''}, shortest {shortest} hop{'s' if shortest != 1 else ''} "
                f"(over {via}, up to {result.max_hops} hops; {result.elapsed_ms:.0f} ms)."
-               + (" Search cut on a large frontier: longer paths may be missing." if result.truncated else ""))
+               + (f" {_STOPPED}: more paths may exist." if result.truncated else ""))
     shown = 0
     for i, path in enumerate(result.paths, 1):
         block = f"\n{i}. {path.length} hop{'s' if path.length != 1 else ''}" + (

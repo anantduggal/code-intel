@@ -382,7 +382,6 @@ def _side_params(view: GraphView) -> tuple[dict[str, set[str]], dict[str, NodeIn
     return every, view.infos(every)
 
 
-_FRONTIER_CAP = 20_000
 _TYPE_KINDS = ("Class", "Interface", "Enum")
 # A method runs on an instance of its class, so whatever builds or receives one (a constructor call, a parameter
 # typed with the class, a subclass) may run it. The graph has no edge for "holds an instance", so this hop adds it.
@@ -660,12 +659,8 @@ def _offer(best: _Best, state: _State, path: tuple[int, float, str]) -> bool:
 
 
 def _next_frontier(reached: set[_State], best: _Best) -> set[_State]:
-    """The states to expand next, the surest when there are too many: a node reached without an INSTANCE hop needs no
-    second visit with one."""
-    frontier = {st for st in reached if not (st[1] and (st[0], False) in best)}
-    if len(frontier) <= _FRONTIER_CAP:
-        return frontier
-    return set(sorted(frontier, key=lambda state: (-best[state][1], state))[:_FRONTIER_CAP])
+    """The states to expand next: a node reached without an INSTANCE hop needs no second visit with one."""
+    return {st for st in reached if not (st[1] and (st[0], False) in best)}
 
 
 def _per_node(best: _Best, seeds: set[str]) -> dict[str, tuple[int, float, str, bool]]:

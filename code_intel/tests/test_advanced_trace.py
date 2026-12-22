@@ -14,7 +14,10 @@ from code_intel.advanced.budget import estimate_tokens
 from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
 from code_intel.advanced.resolve import resolve
 from code_intel.advanced.trace import format_trace, trace
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge, Node
 from code_intel.tests.graph_fixture import build_python_graph
 
 SHOP = {
@@ -361,3 +364,63 @@ def test_mcp_section_is_a_known_config_section(tmp_path) -> None:
     cfg = parse_config({"mcp": {"tools": ["trace"]}}, tmp_path, tmp_path)
     assert cfg.warnings == ()
     assert list(cfg.section("mcp")["tools"]) == ["trace"]
+
+
+def _function(graph: KnowledgeGraph, name: str) -> str:
+    graph.add_node(Node(f"wide.py:{name}:Function", name, NodeKind.FUNCTION, "wide.py", start_line=1))
+    return f"wide.py:{name}:Function"
+
+
+def test_a_path_through_the_last_of_thousands_is_found(tmp_path: Path) -> None:
+    """Both ends are hubs with 5,001 neighbours each, and one call joins the last of either side."""
+    graph = KnowledgeGraph()
+    start, goal = _function(graph, "start"), _function(graph, "goal")
+    near, far = ([_function(graph, f"{side}{n:04d}") for n in range(5001)] for side in ("near", "far"))
+    links = [*((start, n) for n in near), *((f, goal) for f in far), (near[-1], far[-1])]
+    for source, target in links:
+        graph.add_edge(Edge(source, target, EdgeType.CALLS, 1.0))
+    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter.init_db()
+    adapter.bulk_load(graph)
+    result = trace(adapter, "start", "goal")
+    assert [[hop.node.name for hop in path.hops] for path in result.paths] == [["start", "near5000", "far5000", "goal"]]
+    assert not result.truncated
+
+
+def _layers(confidences: dict[int, float], tmp_path: Path) -> KuzuAdapter:
+    """``start`` calls 12 functions, each of them the next 12, five layers deep, and the last ones call ``goal``: 248,832
+    shortest paths. ``confidences``: of the links into the n-th function of a layer."""
+    graph = KnowledgeGraph()
+    layer = [_function(graph, "start")]
+    for depth in range(5):
+        further = [_function(graph, f"f{depth}_{n:02d}") for n in range(12)]
+        for source in layer:
+            for n, target in enumerate(further):
+                graph.add_edge(Edge(source, target, EdgeType.CALLS, confidences.get(n, 0.8)))
+        layer = further
+    goal = _function(graph, "goal")
+    for source in layer:
+        graph.add_edge(Edge(source, goal, EdgeType.CALLS, 0.9))
+    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter.init_db()
+    adapter.bulk_load(graph)
+    return adapter
+
+
+@pytest.mark.parametrize("confidences", [{}, {7: 1.0}, {n: 0.5 + n / 24 for n in range(12)}], ids=["equal", "one is sure", "mixed"])
+def test_the_best_of_very_many_paths_is_found_both_ways(tmp_path: Path, confidences: dict[int, float]) -> None:
+    adapter = _layers(confidences, tmp_path)
+    best = max(range(12), key=lambda n: confidences.get(n, 0.8))
+    result = trace(adapter, "start", "goal", max_paths=1)
+    assert [hop.node.name for hop in result.paths[0].hops] == ["start", *(f"f{d}_{best:02d}" for d in range(5)), "goal"]
+    other_way = trace(adapter, "goal", "start")
+    assert not other_way.paths and other_way.reverse is not None and other_way.reverse.length == 6
+    assert "No path the other way" not in format_trace(other_way)
+
+
+def test_a_listing_that_stops_says_so(adapter: KuzuAdapter, monkeypatch: pytest.MonkeyPatch) -> None:
+    whole = trace(adapter, "checkout", "round_money")
+    monkeypatch.setattr("code_intel.advanced.trace._MAX_EXPANSIONS", whole.paths[0].length + 1)
+    result = trace(adapter, "checkout", "round_money")
+    assert result.paths[0].hops == whole.paths[0].hops
+    assert result.truncated and "The listing stopped after" in format_trace(result)
