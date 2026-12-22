@@ -29,39 +29,9 @@ from code_intel.pr.change_impact import Change, dependents, read_change
 
 logger = logging.getLogger(__name__)
 
-# Maximum changed symbols to analyse before capping.
-_MAX_CHANGED_SYMBOLS = 25
-# Removed names listed, and places listed for each.
+# Removed names listed, and places listed for each; include=["all"] lists every one.
 _MAX_REMOVED = 10
 _MAX_PLACES = 5
-
-
-def _rank_symbols_by_callers(
-    adapter: KuzuAdapter, symbol_ids: list[str],
-) -> list[tuple[str, int]]:
-    """Rank symbols by inbound CALLS edge count (descending).
-
-    Symbols with 0 inbound callers are appended at end with count 0.
-
-    Args:
-        adapter: KuzuAdapter for Cypher queries.
-        symbol_ids: List of symbol IDs to rank.
-
-    Returns:
-        List of (symbol_id, caller_count) tuples ordered by caller_count desc, then by symbol id.
-    """
-    rows = adapter.query(
-        "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
-        "WHERE target.id IN $ids AND r.type = 'CALLS' "
-        "RETURN target.id, count(caller) AS caller_count",
-        {"ids": symbol_ids},
-    )
-    counts = {r[0]: r[1] for r in rows}
-    # Symbols with 0 callers have no row and rank last. Ties go by id: the cut at _MAX_CHANGED_SYMBOLS must not
-    # depend on the order the database returns tied rows in, which nothing defines. Before this, one click database
-    # answered ref=HEAD~3 with 851 affected symbols in 14 runs of 15 and with 846 in the other.
-    ranked = [(sid, counts.get(sid, 0)) for sid in dict.fromkeys(symbol_ids)]
-    return sorted(ranked, key=lambda r: (-r[1], r[0]))
 
 
 # ---------------------------------------------------------------------------
@@ -108,7 +78,7 @@ def format_diff_impact(
         parts += ["# Diff Impact\n", *_note_lines(change)]
         parts.append("No changed functions, methods or classes in the graph.\n" if change.files else "No changes detected.\n")
         if include_hints:
-            parts.append(diff_impact_hints(0, 0, False, bool(change.notes)))
+            parts.append(diff_impact_hints(0, 0, bool(change.notes)))
         return "\n".join(parts)
 
     radius = _blast_radius(adapter, change, max_depth, scope)
@@ -116,18 +86,16 @@ def format_diff_impact(
     parts += _report_lines(radius, include)
     if include_hints:
         found = _tier_total(radius.merged) + sum(len(_places(x)) for x in change.removed.listed)
-        parts.append(diff_impact_hints(found, len(radius.merged["WILL BREAK"]), radius.capped, bool(change.notes)))
+        parts.append(diff_impact_hints(found, len(radius.merged["WILL BREAK"]), bool(change.notes)))
     return "\n".join(parts)
 
 
 @dataclass(frozen=True)
 class _BlastRadius:
-    """What the traversal found: the changed symbols analysed (``_cap_changed``), each one's own tiers, and the tiers
-    merged across them, with the processes those reach. Only the merged tiers are filtered by the scope."""
+    """What the traversal found: each changed symbol's own tiers, and the tiers merged across them, with the processes
+    those reach. Only the merged tiers are filtered by the scope."""
 
     change: Change
-    symbols: list[dict[str, Any]]
-    capped: bool
     per_symbol: dict[str, dict[str, list[dict[str, Any]]]]
     merged: dict[str, list[dict[str, Any]]]
     processes: dict[str, list[str]]
@@ -136,12 +104,11 @@ class _BlastRadius:
 def _blast_radius(adapter: KuzuAdapter, change: Change, max_depth: int, scope: ScopeType) -> _BlastRadius:
     """Traverse from every changed symbol across all repositories. The scope then filters the merged tiers, and so the
     summary and the tier lists; each changed symbol's own tiers, in the per-symbol section, stay unfiltered."""
-    symbols, capped = _cap_changed(adapter, change.code)
-    found = dependents(adapter, symbols, change.removed, max_depth)
+    found = dependents(adapter, change.code, change.removed, max_depth)
     merged = tiers_of(found.merged)
     if scope is not None:
         merged = _filter_tiers_by_scope(merged, scope)
-    return _BlastRadius(change, symbols, capped, found.per_seed, merged, _batch_process_lookup(adapter, merged))
+    return _BlastRadius(change, found.per_seed, merged, _batch_process_lookup(adapter, merged))
 
 
 def tiers_of(merged: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
@@ -152,39 +119,26 @@ def tiers_of(merged: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, Any]
     return out
 
 
-def _cap_changed(adapter: KuzuAdapter, symbols: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
-    """The changed symbols to traverse from, and whether the cap applied. Up to ``_MAX_CHANGED_SYMBOLS`` symbols are
-    all kept. Beyond that, only those whose ids rank among the ``_MAX_CHANGED_SYMBOLS`` most called are kept, in their
-    original order."""
-    if len(symbols) <= _MAX_CHANGED_SYMBOLS:
-        return symbols, False
-    ranked = _rank_symbols_by_callers(adapter, [s["id"] for s in symbols])
-    top_ids = {sid for sid, _ in ranked[:_MAX_CHANGED_SYMBOLS]}
-    return [s for s in symbols if s["id"] in top_ids], True
-
-
 def _report_lines(radius: _BlastRadius, include: list[str] | None) -> list[str]:
     """The title, the one-line summary, then the sections ``include`` expands, in a fixed order."""
-    sections, list_affected = _expanded(include)
+    sections, everything = _expanded(include)
     process_names = _process_names(radius.processes)
-    lines = [*_header_lines(radius), *_note_lines(radius.change), _summary_line(radius.merged, process_names), "", *_removed_lines(radius.change.removed.listed)]
+    lines = [*_header_lines(radius), *_note_lines(radius.change), _summary_line(radius.merged, process_names), "", *_removed_lines(radius.change.removed.listed, everything)]
     if "summary" in sections:
         lines += _tier_lists(radius.merged)
     if "processes" in sections:
         lines += _process_lines(radius.processes, process_names)
     if "per_symbol" in sections:
-        lines += _per_symbol_lines(radius.symbols, radius.per_symbol, list_affected)
+        lines += _per_symbol_lines(radius.change.code, radius.per_symbol)
     return lines
 
 
 def _expanded(include: list[str] | None) -> tuple[frozenset[str], bool]:
-    """The sections ``include`` expands ("summary", "processes", "per_symbol"), and whether the per-symbol section
-    lists each changed symbol's affected symbols. "all" turns on everything."""
-    expand_all = include is not None and "all" in include
-    tags = frozenset(include or [])
-    if expand_all:
+    """The sections ``include`` expands ("summary", "processes", "per_symbol"), and whether each list is whole. "all" turns
+    on everything."""
+    if include is not None and "all" in include:
         return frozenset({"summary", "processes", "per_symbol"}), True
-    return tags, False
+    return frozenset(include or []), False
 
 
 def _note_lines(change: Change) -> list[str]:
@@ -193,16 +147,9 @@ def _note_lines(change: Change) -> list[str]:
 
 
 def _header_lines(radius: _BlastRadius) -> list[str]:
-    """The title, the cap warning when the changed symbols were capped, and how many changed in text alone."""
+    """The title, and how many changed in text alone."""
     changed, code = len(radius.change.changed), len(radius.change.code)
-    if radius.capped:
-        lines = [
-            f"# Diff Impact ({_MAX_CHANGED_SYMBOLS} of {changed} symbols, capped at {_MAX_CHANGED_SYMBOLS})\n",
-            f"*{code} symbols changed in code (showing top {_MAX_CHANGED_SYMBOLS} by caller count). "
-            "Pass a narrower ref to see the others, or run impact on one of them.*\n",
-        ]
-    else:
-        lines = [f"# Diff Impact ({changed} changed symbols)\n"]
+    lines = [f"# Diff Impact ({changed} changed symbols)\n"]
     if changed > code:
         lines.append(f"*{changed - code} changed only in a docstring, a comment, layout or an attribute that nothing names: not traversed.*\n")
     return lines
@@ -213,10 +160,12 @@ def _places(removed: dict[str, Any]) -> list[str]:
     return [f"{ref['file_path']}:{line}" for key in ("referenced_by", "rebound", "unclear") for ref in removed[key] for line in ref["lines"]]
 
 
-def _removed_lines(removed: list[dict[str, Any]]) -> list[str]:
+def _removed_lines(removed: list[dict[str, Any]], everything: bool) -> list[str]:
     """What the diff removed and code still uses. It is always shown: a use at module level is in no tier, and an unclear
-    one is in none either."""
+    one is in none either. *everything* lists every name and place."""
     lines: list[str] = []
+    most, places = (len(removed), None) if everything else (_MAX_REMOVED, _MAX_PLACES)
+    cut = False
     for key, title in (
         ("referenced_by", "Removed, but still used"),
         ("rebound", "Removed, and another definition answers now"),
@@ -226,13 +175,17 @@ def _removed_lines(removed: list[dict[str, Any]]) -> list[str]:
         if not used:
             continue
         lines.append(f"## {title} ({len(used)})\n")
-        for x in used[:_MAX_REMOVED]:
+        for x in used[:most]:
             at = [f"{ref['file_path']}:{line}" for ref in x[key] for line in ref["lines"]]
-            more = f" (+{len(at) - _MAX_PLACES} more)" if len(at) > _MAX_PLACES else ""
-            lines.append(f"- {x['name']} (was {x['file_path']}:{x['old_line']}): {', '.join(at[:_MAX_PLACES])}{more}")
-        if len(used) > _MAX_REMOVED:
-            lines.append(f"- … and {len(used) - _MAX_REMOVED} more names")
+            more = f" (+{len(at) - len(at[:places])} more)" if len(at) > len(at[:places]) else ""
+            lines.append(f"- {x['name']} (was {x['file_path']}:{x['old_line']}): {', '.join(at[:places])}{more}")
+            cut = cut or bool(more)
+        if len(used) > most:
+            lines.append(f"- … and {len(used) - most} more names")
+            cut = True
         lines.append("")
+    if cut:
+        lines.append('… every name and place: `include=["all"]`\n')
     return lines
 
 
@@ -284,11 +237,9 @@ def _process_lines(tier_processes: dict[str, list[str]], process_names: set[str]
     return [*lines, ""]
 
 
-def _per_symbol_lines(
-    symbols: list[dict[str, Any]], per_symbol_tiers: dict[str, dict[str, list[dict[str, Any]]]], list_affected: bool
-) -> list[str]:
-    """A ``###`` line per changed symbol with its own blast radius by tier, and with ``list_affected`` the symbols
-    it reaches."""
+def _per_symbol_lines(symbols: list[dict[str, Any]], per_symbol_tiers: dict[str, dict[str, list[dict[str, Any]]]]) -> list[str]:
+    """A ``###`` line per changed symbol with the size of its own blast radius by tier. What it reaches is not listed: the
+    merged tiers name each of those once, and the changes of one diff reach the same ones again and again."""
     lines = ["## Per-Symbol Breakdown\n"]
     for sym in symbols:
         sym_tiers = per_symbol_tiers[sym["id"]]
@@ -298,8 +249,4 @@ def _per_symbol_lines(
             lines.append(f"### {ref_str}: {_tier_total(sym_tiers)} affected ({', '.join(counts)})\n")
         else:
             lines.append(f"### {ref_str}: 0 affected\n")
-        if list_affected:
-            for tier_name in _TIER_ORDER:
-                lines += [_affected_line(s) for s in sym_tiers[tier_name]]
-            lines.append("")
-    return [*lines, ""]
+    return [*lines, "What one of them reaches: `impact(symbol=NAME)`.", ""]

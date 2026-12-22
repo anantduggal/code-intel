@@ -45,8 +45,6 @@ from code_intel.pr.diff import (
 
 #: A changed symbol with at least this many direct callers is a hub.
 HUB_MIN_CALLERS = 8
-#: BFS runs for at most this many changed symbols (most-called first); the rest are listed but not traversed.
-MAX_SEEDS = 150
 #: Symbols listed per section in rendered output (JSON keeps everything).
 DISPLAY_LIMIT = 15
 
@@ -122,20 +120,18 @@ def build_report(
     repo: str,
     spec: str | None = None,
     depth: int = 3,
-    max_seeds: int = MAX_SEEDS,
 ) -> dict[str, Any]:
     """Build the report for the diff ``spec`` names in ``repo``."""
     t0 = time.perf_counter()
     diffs = read_diff(repo, spec)
     change = read_change(adapter, repo, spec)
     changed, removed = change.changed, change.removed
-    seeds = _seeds(change.code, max_seeds)
-    tiers, outside, importers = _affected(adapter, change, seeds, diffs, depth)
+    tiers, outside, importers = _affected(adapter, change, diffs, depth)
     infos = node_infos(adapter, [c["id"] for c in changed])
     # One selection for the tests to run and every hub: each source file and test fact is read once, not per hub.
     selector = Selector(_selection_graph(adapter), roots={"": Path(repo)})  # graph paths are relative to the repo
     # Tests, though, may read a docstring: click prints it as help.
-    tests = tests_to_run(selector, [infos[s["id"]] for s in _seeds(changed, max_seeds)], diffs)
+    tests = tests_to_run(selector, [infos[c["id"]] for c in changed], diffs)
     dead, hubs = _dead_and_hubs(adapter, changed, infos, selector)
     files = _files(diffs)
     return {
@@ -151,8 +147,6 @@ def build_report(
         "tests": tests,
         "removed": removed.listed,
         "notes": change.notes,
-        "traversed": len(seeds),
-        "capped": len(change.code) > len(seeds),
         "depth": depth,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000),
     }
@@ -162,21 +156,16 @@ _CHANGED_KEYS = ("id", "name", "kind", "file_path", "start_line", "end_line", "c
 _SYMBOL_KEYS = ("id", "name", "kind", "file_path", "start_line")
 
 
-def _seeds(changed: list[dict[str, Any]], max_seeds: int) -> list[dict[str, Any]]:
-    """The changed symbols to traverse from: the most-called first, at most max_seeds (a capped run says so)."""
-    return sorted(changed, key=lambda c: (-c["callers"], c["file_path"], c["start_line"] or 0))[:max_seeds]
-
-
 def _files(diffs: list[FileDiff]) -> list[dict[str, Any]]:
     return [{"path": d.path or d.old_path, "status": d.status, "added": d.added_lines, "removed": d.removed_lines} for d in diffs]
 
 
 def _affected(
-    adapter: Any, change: Change, seeds: list[dict[str, Any]], diffs: list[FileDiff], depth: int
+    adapter: Any, change: Change, diffs: list[FileDiff], depth: int
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """What depends on the seeds or still uses what was removed, by tier; the direct callers outside the diff; the files
+    """What depends on the changed code or still uses what was removed, by tier; the direct callers outside the diff; the files
     that import changed code (module-level dependents, kept apart). A changed symbol is a dependent only when it breaks."""
-    merged = dependents(adapter, seeds, change.removed, depth).merged
+    merged = dependents(adapter, change.code, change.removed, depth).merged
     code = {c["id"]: c["name"] for c in change.code}
     name_of = code | change.removed.names
     edited = {c["id"] for c in change.changed}

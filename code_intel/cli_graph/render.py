@@ -212,8 +212,6 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
                f"{c['affected']} dependents ([bold red]{c['will_break']} will break[/], "
                f"[yellow]{c['likely_affected']} likely[/], [cyan]{c['may_need_testing']} may need testing[/]); "
                f"{c['outside_callers']} callers outside the diff")
-    if r["capped"]:
-        out.line(f"Traversed the {r['traversed']} most-called changed symbols of {c['changed']}.", style="yellow")
     for note in r.get("notes", []):
         out.line(f"Note: {note}", style="yellow")
     out.line()

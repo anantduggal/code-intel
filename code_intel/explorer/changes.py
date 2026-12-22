@@ -17,7 +17,7 @@ from code_intel.mcp.tools.detect_changes import (
     _get_changed_files,
     _is_graph_file,
 )
-from code_intel.mcp.tools.diff_impact import _cap_changed, tiers_of
+from code_intel.mcp.tools.diff_impact import tiers_of
 from code_intel.mcp.tools.impact import _TIER_ORDER
 from code_intel.pr.change_impact import dependents, read_change
 
@@ -41,8 +41,7 @@ def changes_payload(adapter: KuzuAdapter, repo_path: str, ref: str | None, max_d
         return {"status": "bad_ref", "error": bad_ref_message(exc).strip().replace("**", "")}
     change = read_change(adapter, repo_path, ref)
     changed = change.changed
-    roots, capped = _cap_changed(adapter, change.code)  # the tool's most-called few when there are more
-    found = dependents(adapter, roots, change.removed, depth).merged
+    found = dependents(adapter, change.code, change.removed, depth).merged
     merged = tiers_of(found)
     affected = _affected_rows(merged, {sid: e["roots"] for sid, e in found.items()}, {s["id"] for s in changed})
     return {
@@ -53,7 +52,7 @@ def changes_payload(adapter: KuzuAdapter, repo_path: str, ref: str | None, max_d
         "other_files": other_files,
         "changed": changed[:CHANGES_MAX_SYMBOLS],
         "changed_total": len(changed),
-        "analysed": len(roots) if capped else len(changed),
+        "analysed": len(changed),
         "counts": {t: len(merged[t]) for t in _TIER_ORDER},
         "total": len(affected),
         "truncated": len(affected) > CHANGES_MAX_SYMBOLS,
