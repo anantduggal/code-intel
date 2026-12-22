@@ -64,11 +64,38 @@ def _crate(held: bool) -> Step:
     return step
 
 
+def _stub(held: bool) -> Step:
+    """A stub beside a module that lacks the name: whether the import binds is the stub's to say."""
+
+    def step(repo: Repo) -> None:
+        repo.write("shop/rows.py", "x = 1\n")
+        repo.write("shop/rows.pyi", "def made() -> int: ...\n")
+        repo.write("shop/asks.py", "from shop.rows import made\n\n\ndef ask():\n    return made()\n")
+        repo.write(".gitignore", "*.pyi\n")
+        if held:
+            repo.git("add", "-f", "shop/rows.pyi")
+
+    return step
+
+
 def _asks_for_a_module(repo: Repo) -> None:
     """``from shop import rows`` binds the module once git holds it, and before that only the name. No file mentions what
     the module defines: only its own name leads to the import."""
     repo.write("shop/__init__.py", "")
     repo.write("shop/asks.py", "from shop import rows\n\n\ndef ask():\n    return rows\n")
+
+
+def _table_without_its_rows(repo: Repo) -> None:
+    repo.write("native/twice.c", "int twice(int x) { return 2 * x; }\n")
+    repo.write(
+        "native/table.c", 'int twice(int x);\nint (*table[])(int) = {\n#include "rows.def"\n};\nint first(void) { return table[0](1); }\n'
+    )
+    repo.write(".gitignore", "*.def\n")
+
+
+def _rows_in_git(repo: Repo) -> None:
+    repo.write("native/rows.def", "twice,\n")
+    repo.git("add", "-f", "native/rows.def")
 
 
 def _joins_and_leaves(path: str) -> tuple[Step, list[Step]]:
@@ -161,12 +188,23 @@ NOT_IN_GIT = {
     "what a link leads to is no longer ignored": (_registry_is_a_link, [_target_becomes_ignored, _ignores("")]),
     "a module appears, joins git, leaves it and goes": _joins_and_leaves("shop/rows.py"),
     "a package does": _joins_and_leaves("shop/rows/__init__.py"),
+    "a stub joins git unchanged": (_stub(held=False), [_git("add", "-f", "shop/rows.pyi")]),
+    "a stub leaves git and stays on disk": (_stub(held=True), [_git("rm", "-q", "--cached", "shop/rows.pyi")]),
+    "a text that C code includes joins git": (
+        _table_without_its_rows,
+        [_named("native/rows.def", "twice,\n"), _git("add", "-f", "native/rows.def")],
+    ),
+    "it leaves git and stays on disk": (
+        _table_without_its_rows,
+        [_named("native/rows.def", "twice,\n"), _git("add", "-f", "native/rows.def"), _git("rm", "-q", "--cached", "native/rows.def")],
+    ),
+    "a text that C code includes appears in git": (_table_without_its_rows, [_rows_in_git]),
     "Cargo.toml joins git unchanged": (_crate(held=False), [_git("add", "-f", "Cargo.toml")]),
     "Cargo.toml leaves git and stays on disk": (_crate(held=True), [_git("rm", "-q", "--cached", "Cargo.toml")]),
 }
 
 
-#: a link that leads out of the repository: a source file behind it is not read, a project file is
+#: a link that leads out of the repository: no file behind it is read
 LINKS_OUT = {
     "a source file becomes one": (_named("shop.py", STORES), [_links_out("shop.py", FORGETS)]),
     "it was one": (_links_out("shop.py", STORES), [lambda repo: (repo.path / "shop.py").unlink(), _named("shop.py", STORES)]),
@@ -191,6 +229,8 @@ def test_an_update_sees_a_link_out_of_the_repository_come_and_go(tmp_path: Path,
         assert step.diff.empty, (step.name, step.diff.summary())
         assert step.db_diff == "", (step.name, step.db_diff)
         assert step.strict == [], (step.name, [str(v) for v in step.strict])
+    if name == "a project file behind one is edited":
+        assert results[-2].incremental_path_taken  # what is not read is no reason to build in full
 
 
 @pytest.mark.parametrize("name", NOT_IN_GIT)
@@ -213,6 +253,46 @@ def _build(repo: Repo, db: Path, *options: str) -> str:
     done = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *options])
     assert done.exit_code == 0, done.output
     return done.output
+
+
+@pytest.mark.parametrize("folder", ["", "frontend/"], ids=["alone", "in its own frontend/ beside --frontend"])
+@pytest.mark.parametrize("rules", [".gitignore", ".git/info/exclude", "the user's own"])
+def test_a_rule_that_comes_or_goes_is_seen_when_nothing_else_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rules: str, folder: str
+) -> None:
+    """git holds a link and not what it leads to: once that is ignored the update takes its text out, and back in later."""
+    repo, db = Repo(tmp_path / "repo"), tmp_path / "out" / "graph.db"
+    for name in ("a", "b", "c", "d"):
+        repo.write(f"{name}.py", f"def {name}():\n    return 1\n")
+    repo.write("late.py", "def key():\n    return 1\n")
+    (repo.path / folder).mkdir(exist_ok=True)
+    _link(repo, f"{folder}n.py", "../late.py" if folder else "late.py")
+    repo.git("add", "a.py", "b.py", "c.py", "d.py", f"{folder}n.py")
+    repo.git("commit", "-qm", "base")
+    options = []
+    if folder:
+        beside = Repo(tmp_path / "beside")
+        beside.write("src/a.ts", "export const a = 1\n")
+        beside.commit("base")
+        options = ["--frontend", str(beside.path)]
+    if rules == "the user's own":
+        ignored = tmp_path / "ignored"
+        (tmp_path / "gitconfig").write_text(f"[core]\n\texcludesFile = {ignored}\n")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    else:
+        ignored = repo.path / rules
+        ignored.parent.mkdir(exist_ok=True)
+
+    def holds_key(*mode: str) -> bool:
+        _build(repo, db, *options, *mode)
+        graph = load_graph(graph_dir(db))
+        return any(node.name == "key" for node in graph.iter_nodes())
+
+    assert holds_key()
+    ignored.write_text("late.py\n")
+    assert not holds_key("--incremental")
+    ignored.write_text("")
+    assert holds_key("--incremental")
 
 
 @pytest.mark.parametrize("held", [True, False], ids=["in git", "not in git"])

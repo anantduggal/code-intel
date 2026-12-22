@@ -320,7 +320,8 @@ def test_strip_jsonc_and_extends(tmp_path: Path) -> None:
         "base.json": '{"compilerOptions": {"baseUrl": ".", "strict": true}}',
         "pkg/tsconfig.json": '{\n  "$schema": "https://x/y",\n  "extends": "../base.json",\n  "compilerOptions": {"strict": false},\n}',
     })
-    assert _read_tsconfig(tmp_path / "pkg/tsconfig.json")["compilerOptions"] == {"baseUrl": ".", "strict": False}
+    read = _read_tsconfig(tmp_path, tmp_path / "pkg/tsconfig.json")
+    assert read is not None and read["compilerOptions"] == {"baseUrl": ".", "strict": False}
 
 
 def test_truth_scorer(tmp_path: Path, built) -> None:

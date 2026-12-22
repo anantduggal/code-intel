@@ -30,9 +30,9 @@ def declared_import_names(repo_path: Path, py_paths: Iterable[str]) -> frozenset
     files."""
     names: set[str] = set()
     for project in _project_dirs(repo_path, list(py_paths)):
-        names.update(_setup_py(read_small(project / "setup.py")))
-        names.update(_setup_cfg(read_small(project / "setup.cfg")))
-        names.update(_pyproject_names(pyproject(project)))
+        names.update(_setup_py(read_small(repo_path, project / "setup.py")))
+        names.update(_setup_cfg(read_small(repo_path, project / "setup.cfg")))
+        names.update(_pyproject_names(pyproject(repo_path, project)))
     return frozenset(top for name in names for top in _tops(name))
 
 
@@ -41,9 +41,10 @@ def _project_dirs(repo_path: Path, paths: list[str]) -> list[Path]:
     return [repo_path / d if d else repo_path for d in sorted(dirs)]
 
 
-def read_small(path: Path) -> str:
+def read_small(root: Path, path: Path) -> str:
     """The text of a regular file of at most _MAX_BYTES; "" for anything else (missing, a FIFO, a link, a huge file)."""
-    repo_files.is_file(path)  # noted, also when it is missing
+    if not repo_files.is_file(root, path):  # noted, also when it is missing
+        return ""
     try:
         st = path.lstat()
         if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_BYTES:
@@ -53,12 +54,12 @@ def read_small(path: Path) -> str:
         return ""
 
 
-def pyproject(project_dir: Path) -> dict[str, Any]:
+def pyproject(root: Path, project_dir: Path) -> dict[str, Any]:
     """The parsed ``pyproject.toml`` of *project_dir*; {} when it is missing, unreadable or not valid TOML. Read its
     values with ``table``: a broken file may hold any type anywhere."""
     import tomllib
 
-    text = read_small(project_dir / "pyproject.toml")
+    text = read_small(root, project_dir / "pyproject.toml")
     try:
         return tomllib.loads(text) if text else {}
     except (ValueError, RecursionError):

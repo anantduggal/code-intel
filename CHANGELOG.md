@@ -29,9 +29,9 @@
   out of the repository or to a file git ignores. When git gives no answer about a file behind a link, it is not read.
   The build and the review name what they left out.
 
-  **What to do:** if a password or key was behind such a link, change it. The next build makes the graph anew (format
-  12), but the revision before it stays on disk until later builds replace it. To remove it at once, delete
-  `.code-intel/graphs` and build again.
+  **What to do:** if a password or key was behind such a link, change it. The next build makes the graph anew, but the
+  revision before it stays on disk until later builds replace it. To remove it at once, delete `.code-intel/graphs` and
+  build again.
 
 ### Added
 - **`code-intel review`: a change reviewed with the code graph.** It builds the graphs of both sides of a diff in
@@ -221,6 +221,8 @@
 - **An incremental build notices project files.** A change to `pyproject.toml`, `setup.py`, `AGENTS.md`, a `Dockerfile` or
   script, `tsconfig.json`, `package.json`, `go.mod` or `Cargo.toml` alone used to leave the old entry points, communities or
   links. Those that decide links now lead to a full build; the others run the whole-graph stages again. Decision 0153.
+- **A project file behind a link that leads out of the repository is not read**, as a source file there is not, and the build
+  names it. That holds for `.code-intel.toml` too: name one that is kept elsewhere with `--config`.
 - **An edit behind a re-exporting package re-traces only the files it can affect.** An incremental build used to re-trace
   every file that reads the package's imports, even when they still bound the same things (decision 0150).
 - **An incremental build follows a name through a package to a module that is new.** With `from .box import *` in

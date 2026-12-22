@@ -62,7 +62,7 @@ def _refs(repo_path: Path) -> Iterator[tuple[str, str]]:
     """(launcher directory relative to the repository, script path) for every script a launcher starts."""
     for rel in _launchers(repo_path):
         where = rel.rsplit("/", 1)[0] if "/" in rel else ""
-        for command in _commands(_read(repo_path / rel)):
+        for command in _commands(_read(repo_path, repo_path / rel)):
             script = _script(_TOKEN.findall(command))
             if script:
                 yield where, script
@@ -130,12 +130,12 @@ def _launchers(repo_path: Path) -> list[str]:
     return [f for f in names if f.rsplit("/", 1)[-1] in _NAMES or f.endswith(_SUFFIXES)][:_MAX_FILES]
 
 
-def _read(path: Path) -> str:
+def _read(root: Path, path: Path) -> str:
     """The text of a regular file of at most _MAX_BYTES (not a link, a FIFO or a device), else ""."""
     try:
         st = path.lstat()
         if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_BYTES:
             return ""
-        return repo_files.read_text(path, errors="replace")
+        return repo_files.read_text(root, path, errors="replace")
     except OSError:
         return ""

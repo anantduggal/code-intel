@@ -95,7 +95,9 @@ def _module_paths(root: Path) -> dict[str, str]:
         rel = gomod.parent.relative_to(root).as_posix()
         if any(part in ("vendor", "testdata") or part.startswith((".", "_")) for part in PurePosixPath(rel).parts):
             continue
-        m = re.search(r"^module\s+(\S+)", repo_files.read_text(gomod, errors="replace"), re.M)
+        if not repo_files.is_file(root, gomod):
+            continue
+        m = re.search(r"^module\s+(\S+)", repo_files.read_text(root, gomod, errors="replace"), re.M)
         if m:
             mods["" if rel == "." else rel] = m.group(1).strip('"')
     return mods

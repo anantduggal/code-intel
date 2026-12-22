@@ -98,12 +98,15 @@ class _Sources:
         outside the repository."""
         if rel.startswith(("../", "/")) or rel == "..":
             return b""
-        repo_files.is_file(self.root / rel)  # noted, also when it is missing
+        repo_files.is_file(self.root, self.root / rel)  # noted, also when it is missing
         return self.read(self.mount + rel)
 
     def read_source(self, rel: str) -> bytes:
         """As :meth:`read_rel`, for source text: empty too for a file that git does not hold."""
-        return self.read_rel(rel) if self._held is None or rel in self._held else b""
+        if self._held is None or rel in self._held:
+            return self.read_rel(rel)
+        repo_files.look_for_held(self.root / rel, there=False)  # an update sees it join git
+        return b""
 
     def names_in(self, rel_dir: str) -> list[str]:
         """The names in a directory of the repository, as the disk spells them; none if it cannot be listed."""

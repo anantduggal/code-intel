@@ -902,7 +902,7 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
     repo_files.look_for("AGENTS.md")
     for agents_file in files_named("AGENTS.md", repo_path):
         try:
-            text = repo_files.read_text(agents_file)
+            text = repo_files.read_text(repo_path, agents_file)
         except OSError:
             continue
 
@@ -1099,11 +1099,11 @@ def _declared_entry_points(repo_path: Path) -> dict[str, str]:
             targets[ref] = name
 
     pyproject = repo_path / "pyproject.toml"
-    if repo_files.is_file(pyproject):
+    if repo_files.is_file(repo_path, pyproject):
         try:
             import tomllib
 
-            data = tomllib.loads(repo_files.read_text(pyproject))
+            data = tomllib.loads(repo_files.read_text(repo_path, pyproject))
         except (OSError, ValueError) as exc:
             logger.warning("Could not read %s: %s", pyproject, exc)
             data = {}
@@ -1118,7 +1118,7 @@ def _declared_entry_points(repo_path: Path) -> dict[str, str]:
             _add(name, value)
 
     setup_cfg = repo_path / "setup.cfg"
-    if repo_files.is_file(setup_cfg):
+    if repo_files.is_file(repo_path, setup_cfg):
         import configparser
 
         cfg = configparser.ConfigParser()
@@ -1185,11 +1185,11 @@ def _dead_code_config(repo_path: Path) -> tuple[list[str], list[str]]:
     """
     names, decorators = _pyproject_dead_code_config(repo_path)
     toml_file = repo_path / ".code-intel.toml"
-    if repo_files.is_file(toml_file):
+    if repo_files.is_file(repo_path, toml_file):
         try:
             import tomllib
 
-            section = tomllib.loads(repo_files.read_text(toml_file)).get("dead_code", {})
+            section = tomllib.loads(repo_files.read_text(repo_path, toml_file)).get("dead_code", {})
         except (OSError, ValueError) as exc:
             logger.warning("Could not read %s: %s", toml_file, exc)
             section = {}
@@ -1209,12 +1209,12 @@ def _as_str_list(value: object) -> list[str]:
 def _pyproject_dead_code_config(repo_path: Path) -> tuple[list[str], list[str]]:
     """(ignore_names, ignore_decorators) globs from ``[tool.code-intel.dead-code]``, else ``[tool.vulture]``."""
     pyproject = repo_path / "pyproject.toml"
-    if not repo_files.is_file(pyproject):
+    if not repo_files.is_file(repo_path, pyproject):
         return [], []
     try:
         import tomllib
 
-        tool = tomllib.loads(repo_files.read_text(pyproject)).get("tool", {})
+        tool = tomllib.loads(repo_files.read_text(repo_path, pyproject)).get("tool", {})
     except (OSError, ValueError) as exc:
         logger.warning("Could not read %s: %s", pyproject, exc)
         return [], []
@@ -1230,12 +1230,12 @@ def _pyproject_dead_code_config(repo_path: Path) -> tuple[list[str], list[str]]:
 def _asv_benchmark_dir(repo_path: Path) -> str | None:
     """The asv benchmark directory (repo-relative) when ``asv.conf.json`` exists, else None."""
     conf = repo_path / "asv.conf.json"
-    if not repo_files.is_file(conf):
+    if not repo_files.is_file(repo_path, conf):
         return None
     import json
 
     try:
-        text = "\n".join(line for line in repo_files.read_text(conf).splitlines()
+        text = "\n".join(line for line in repo_files.read_text(repo_path, conf).splitlines()
                          if not line.lstrip().startswith("//"))
         data = json.loads(text)
     except (OSError, ValueError):
@@ -1517,30 +1517,31 @@ def _library_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
     setting = _public_api_setting(repo_path)
     if isinstance(setting, bool):
         return [""] if setting else []
-    own = [""] if _is_library(repo_path) else []
-    return own + [d for d in _subproject_dirs(graph, repo_path) if _is_library(repo_path / d)]
+    own = [""] if _is_library(repo_path, repo_path) else []
+    return own + [d for d in _subproject_dirs(graph, repo_path) if _is_library(repo_path, repo_path / d)]
 
 
 def _public_api_setting(repo_path: Path) -> bool | str:
-    setting = table(pyproject(repo_path), "tool", "code-intel", "dead-code").get("public-api", "auto")
+    setting = table(pyproject(repo_path, repo_path), "tool", "code-intel", "dead-code").get("public-api", "auto")
     return setting if isinstance(setting, bool) else "auto"
 
 
-def _is_library(project_dir: Path) -> bool:
+def _is_library(repo_path: Path, project_dir: Path) -> bool:
     """A library has packaging metadata ([project], [tool.poetry], setup.py or setup.cfg) and declares no console or
     GUI scripts in any of them."""
-    data = pyproject(project_dir)
+    data = pyproject(repo_path, project_dir)
     project, poetry = table(data, "project"), table(data, "tool", "poetry")
-    packaged = bool(project or poetry) or any(repo_files.is_file(project_dir / name) for name in ("setup.py", "setup.cfg"))
+    packaged = bool(project or poetry) or any(
+        repo_files.is_file(repo_path, project_dir / name) for name in ("setup.py", "setup.cfg"))
     if not packaged or project.get("scripts") or project.get("gui-scripts") or poetry.get("scripts"):
         return False
-    return not _setup_declares_scripts(project_dir)
+    return not _setup_declares_scripts(repo_path, project_dir)
 
 
-def _setup_declares_scripts(project_dir: Path) -> bool:
+def _setup_declares_scripts(repo_path: Path, project_dir: Path) -> bool:
     # setup.py too: Django declared django-admin there until 2019, then in setup.cfg; checking only setup.cfg
     # made the same project a library at some commits and an app at others (git-history oracle, 3 Django parents)
-    texts = (read_small(project_dir / name) for name in ("setup.cfg", "setup.py"))
+    texts = (read_small(repo_path, project_dir / name) for name in ("setup.cfg", "setup.py"))
     return any("console_scripts" in text or "gui_scripts" in text for text in texts)
 
 
@@ -1560,7 +1561,7 @@ def _subproject_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
         d
         for d in dirs
         if not _NON_PACKAGE_DIRS.intersection(Path(d).parts) and not _private_or_vendored(Path(d).parts)
-        and any(repo_files.is_file(repo_path / d / name) for name in _PACKAGING_FILES)
+        and any(repo_files.is_file(repo_path, repo_path / d / name) for name in _PACKAGING_FILES)
     )
 
 

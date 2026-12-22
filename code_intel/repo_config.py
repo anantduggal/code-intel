@@ -31,6 +31,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from pipeline.scan import leads_out
+
 logger = logging.getLogger(__name__)
 
 CONFIG_FILENAME = ".code-intel.toml"
@@ -201,9 +203,10 @@ def _default_name(path: Path) -> str:
 
 
 def find_config(start: Path) -> Path | None:
-    """``.code-intel.toml`` in *start*, if present."""
+    """``.code-intel.toml`` in *start*, if present. One that is a link out of the repository is not read; ``--config``
+    names a file anywhere."""
     candidate = start / CONFIG_FILENAME
-    return candidate if candidate.is_file() else None
+    return candidate if candidate.is_file() and not leads_out(start, [CONFIG_FILENAME]) else None
 
 
 def load_repo_config(

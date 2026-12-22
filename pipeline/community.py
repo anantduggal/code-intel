@@ -381,7 +381,7 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
     repo_files.look_for("AGENTS.md")
     for agents_file in files_named("AGENTS.md", repo_path):
         try:
-            text = repo_files.read_text(agents_file)
+            text = repo_files.read_text(repo_path, agents_file)
         except OSError:
             continue
 

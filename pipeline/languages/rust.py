@@ -310,7 +310,7 @@ class RustPlugin(BaseLanguagePlugin):
                 continue
             try:
                 manifests[str(PurePosixPath(rel).parent) if "/" in rel else ""] = tomllib.loads(
-                    repo_files.read_text(ctx.root / rel, errors="replace"))
+                    repo_files.read_text(ctx.root, ctx.root / rel, errors="replace"))
             except (OSError, tomllib.TOMLDecodeError) as exc:
                 ctx.log(f"Skipping unreadable manifest {rel}: {exc}")
         crates = discover_crates(manifests, {p[len(mount):] for p in rs})

@@ -582,7 +582,7 @@ class TestResolutionCore:
             '  }\n'
             '}\n'
         )
-        result = _load_tsconfig(tsconfig_file)
+        result = _load_tsconfig(tmp_path, tsconfig_file)
         assert result is not None
         assert result.paths == {"@/*": ["src/*"]}
 

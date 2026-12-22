@@ -97,11 +97,11 @@ def _discover_packages(frontend_root: Path) -> list[str]:
     ``["packages/app/src", "packages/core/lib", ...]``).
     """
     workspace_file = frontend_root / "pnpm-workspace.yaml"
-    if not repo_files.is_file(workspace_file):
+    if not repo_files.is_file(frontend_root, workspace_file):
         logger.info("pnpm-workspace.yaml not found at %s -- walking the whole repository", frontend_root)
         return []
 
-    ws = yaml.safe_load(repo_files.read_text(workspace_file))
+    ws = yaml.safe_load(repo_files.read_text(frontend_root, workspace_file))
 
     globs = ws.get("packages", [])
 
@@ -111,7 +111,7 @@ def _discover_packages(frontend_root: Path) -> list[str]:
         matches = sorted(globmod.glob(str(frontend_root / pattern)))
         for m in matches:
             p = Path(m)
-            if p.is_dir() and repo_files.is_file(p / "package.json"):
+            if p.is_dir() and repo_files.is_file(frontend_root, p / "package.json"):
                 pkg_dirs.append(p)
 
     # Determine source roots for each package
@@ -120,26 +120,26 @@ def _discover_packages(frontend_root: Path) -> list[str]:
         pkg_rel = str(pkg_dir.relative_to(frontend_root))
         tsconfig_file = pkg_dir / "tsconfig.json"
 
-        source_roots = _determine_source_roots(pkg_rel, pkg_dir, tsconfig_file)
+        source_roots = _determine_source_roots(frontend_root, pkg_rel, pkg_dir, tsconfig_file)
         subdirs.extend(source_roots)
 
     logger.info("Discovered %d source directories from %d packages", len(subdirs), len(pkg_dirs))
     return subdirs
 
 
-def _determine_source_roots(pkg_rel: str, pkg_dir: Path, tsconfig_file: Path) -> list[str]:
+def _determine_source_roots(frontend_root: Path, pkg_rel: str, pkg_dir: Path, tsconfig_file: Path) -> list[str]:
     """Determine the source root directories for a single package.
 
     Uses tsconfig.json ``include`` patterns, ``compilerOptions.paths``, and
     ``compilerOptions.rootDir`` to infer which directories contain source files.
     Falls back to walking the entire package root (excluding node_modules/dist/build).
     """
-    if not repo_files.is_file(tsconfig_file):
+    if not repo_files.is_file(frontend_root, tsconfig_file):
         # No tsconfig -- walk entire package root
         return [pkg_rel]
 
     try:
-        raw = repo_files.read_text(tsconfig_file)
+        raw = repo_files.read_text(frontend_root, tsconfig_file)
         # Strip // line comments (tsconfig.json is JSONC)
         stripped = re.sub(r"//.*$", "", raw, flags=re.MULTILINE)
         # Strip trailing commas before } or ]

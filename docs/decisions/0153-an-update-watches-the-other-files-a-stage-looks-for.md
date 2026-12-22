@@ -18,8 +18,11 @@ import means. An update looked only at source files. When one of these changed a
   `Cargo.toml` names a crate only while git holds it. Git lists an ignored folder as one entry, so `node_modules`
   costs nothing. What was looked for in vain in a folder without tracked files is recorded as missing: `extends` of
   `.svelte-kit/tsconfig.json`, which a tool writes later.
-- **A file behind a link that leads out of the repository keeps no digest**, only its stamp: some stages read such a project
-  file, but nothing of its text should stay with the graph.
+- **A file that a link or a `..` takes out of the repository is as good as absent**, for a project file as for source code:
+  the module does not open it, and the build names it. An update sees such a link come and go. What the file behind it holds
+  decides nothing, so no trace of it is kept, not even a digest.
+- **Where links lead is found out once per build**: for all files git holds with one question, for another file when a
+  stage comes to it.
 - **What it does depends on who asked.** A name asked for only by stages that run over the whole graph (communities,
   processes, dead code) runs those again. A name that decides links leads to a full build, because an update resolves only the
   changed files.

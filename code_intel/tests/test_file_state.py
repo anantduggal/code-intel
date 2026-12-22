@@ -117,25 +117,30 @@ def test_the_manifest_says_whether_a_file_changed_since_the_build(tmp_path: Path
 
 @pytest.mark.parametrize("name", ["setup.py", "Cargo.toml"])
 def test_a_file_that_git_starts_or_stops_to_hold_changed(tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A stage reads only the ones that git holds, or walks them as sources. The file itself is old and stays as it is."""
+    """A stage reads only the ones that git holds, or walks them as sources. The file itself is old and stays as it is. One
+    that git does not hold is opened only when a stage read it."""
 
     def git(*args: str) -> None:
         subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
 
-    def states(stored: dict[str, FileState]) -> dict[str, FileState]:
-        return source_states(ScanContext(), tmp_path, None, False, RepoReads(links=LookedFor(names={name})), stored)
+    def states(stored: dict[str, FileState], read: bool = False) -> dict[str, FileState]:
+        reads = RepoReads(LookedFor(names={name.casefold()}), states={tmp_path / name: file_state(tmp_path / name)} if read else {})
+        return source_states(ScanContext(), tmp_path, None, False, reads, stored)
 
     git("init", "-q")
     (tmp_path / name).write_text("")
     _later(monkeypatch)
-    ignored = states({})
+    ignored, unread = states({}, read=True), states({})
     git("add", name)
     held = states(ignored)
     git("rm", "-q", "--cached", name)
     assert list(ignored) == list(held) == [name]
     assert ignored[name][:4] != (0, 0, 0, 0)  # its stamp is trusted
     assert changed_sources(ignored, held).added == [name]
-    assert changed_sources(held, states(ignored) | states(held)).removed == [name]
+    assert changed_sources(held, states(ignored)).removed == changed_sources(held, states(held)).removed == [name]
+    assert states(ignored) == ignored and unread == states(unread) == states(held)
+    assert unread[name][:4] == (0, 0, 0, 0) and ignored[name].sha256 not in unread[name].sha256
     assert changed_beside(ignored, held).is_empty and changed_beside(held, states(held)).is_empty
     assert changed_beside({"ui/tsconfig.json": MISSING}, {}).added == ["ui/tsconfig.json"]  # ui/ holds a file of git's now
-    assert changed_sources(ignored, states(held)).is_empty and changed_beside(ignored, states(held)).is_empty
+    assert changed_beside(unread, ignored).modified == [name]
+    assert changed_sources(ignored, states(held)).is_empty and changed_beside(ignored, states(held, read=True)).is_empty

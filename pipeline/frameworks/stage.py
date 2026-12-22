@@ -78,7 +78,7 @@ def repo_sections(repo_path: Path | None) -> Mapping[str, Mapping[str, Any]]:
         return {}
     from code_intel.repo_config import CONFIG_FILENAME, ConfigError, find_config, load_repo_config
 
-    repo_files.is_file(repo_path / CONFIG_FILENAME)  # noted: it decides which routes there are
+    repo_files.is_file(repo_path, repo_path / CONFIG_FILENAME)  # noted: it decides which routes there are
     if find_config(repo_path) is None:
         return {}
     try:

@@ -297,6 +297,7 @@ def refresh(
     output_dir = db_path.parent
     stage("read_cache")
     scan = scan or ScanContext()
+    noted().scanner = scan.scanner
     manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan)
     if isinstance(manifest, Fallback):
         return manifest

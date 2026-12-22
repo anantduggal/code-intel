@@ -19,4 +19,5 @@
 # subclasses' ``m`` and the class an attribute ``m`` holds (2026-12-21). 10: a file behind a link that leads out of
 # the repository is not read (2026-12-22). 11: nor is one behind a link to a file that git ignores (2026-12-22).
 # 12: rebuild databases whose compressed columns could have been damaged by an update (2026-12-22).
-GRAPH_FORMAT = 12
+# 13: a project file behind a link that leads out of the repository is not read either (2026-12-22).
+GRAPH_FORMAT = 13

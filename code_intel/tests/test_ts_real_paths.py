@@ -16,7 +16,7 @@ from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
-from pipeline.scan import tracked_files
+from pipeline.scan import _tracked as tracked
 
 _G = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
 
@@ -220,11 +220,11 @@ def test_an_incremental_build_with_nothing_to_do_lists_the_files_once(tmp_path: 
     _build(repo, db)
     listed: list[Path] = []
 
-    def counted(root: Path) -> list[str]:
+    def counted(root: Path) -> dict[str, bool]:
         listed.append(root)
-        return tracked_files(root)
+        return tracked(root)
 
-    monkeypatch.setattr("pipeline.scan.tracked_files", counted)
+    monkeypatch.setattr("pipeline.scan._tracked", counted)
     _, out = _build(repo, db, "--incremental", "--verbose")
     assert "Nothing changed since the last build" in out
     assert len(listed) == 1

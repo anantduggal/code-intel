@@ -120,7 +120,7 @@ class PathFilter:
 
 
 #: why a path that :func:`leads_out` names was not read
-LINKED = "a link leads out of the repository or to a file git ignores (or gives no answer about)"
+LINKED = "a path leads out of the repository or to a file git ignores (or gives no answer about)"
 
 
 def leads_out(root: Path, names: Iterable[str]) -> list[str]:
@@ -261,17 +261,16 @@ _SKIP_DIRS = frozenset({".venv", "node_modules", ".git", "__pycache__", ".mypy_c
 
 
 def files_named(name: str, root: Path) -> list[Path]:
-    """The files called *name* anywhere under *root*, committed or not, without those that git ignores or a link takes
-    out of it."""
+    """The files called *name* anywhere under *root*, committed or not, without those that git ignores. One may be a
+    link: ``pipeline.repo_files`` says whether it is to be read."""
     found: list[str] = []
     for folder, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
         if name in files:
             found.append(os.path.relpath(os.path.join(folder, name), root))
-    left = set(leads_out(root, found))
     base = os.path.realpath(root)
-    at = {os.path.join(base, f): f for f in found if f not in left}
-    left.update(at[path] for path in _ignored(base, list(at)))
+    at = {os.path.join(base, f): f for f in found}
+    left = {at[path] for path in _ignored(base, list(at))}
     return [root / f for f in found if f not in left]
 
 
@@ -292,9 +291,14 @@ def _ls_files(root: Path, *options: str) -> list[str]:
 
 def tracked_files(root: Path) -> list[str]:
     """All files tracked by git under *root* (one ``git ls-files -z``), without those :func:`leads_out` names."""
+    return [f for f, out in _tracked(root).items() if not out]
+
+
+def _tracked(root: Path) -> dict[str, bool]:
+    """All of them, each with whether :func:`leads_out` names it."""
     names = _ls_files(root)
     out = set(leads_out(root, names))
-    return [f for f in names if f not in out]
+    return {f: f in out for f in names}
 
 
 def held(root: Path, names: Iterable[str]) -> list[str]:
@@ -310,17 +314,21 @@ def held(root: Path, names: Iterable[str]) -> list[str]:
     return [n for n in names if n not in left]
 
 
-def left_out(roots: Iterable[Path | None], verbose: bool = False) -> str:
-    """The line that names what a build of *roots* did not read because of a link, all of it when *verbose*; ""
-    when there is nothing."""
+def left_out(roots: Iterable[Path | None], verbose: bool = False, refused: Iterable[Path] = ()) -> str:
+    """The line that names what a build of *roots* did not read for the reason in ``LINKED``, all of it when
+    *verbose*; "" when there is nothing. *refused*: what its stages asked for besides the files git holds."""
     names: list[str] = []
     present = [r for r in roots if r is not None and r.is_dir()]
+    rest = list(refused)
     for root in present:
         try:
             out = leads_out(root, _ls_files(root))
-            names += [f"{root.name}/{n}" for n in out] if len(present) > 1 else out
         except (OSError, subprocess.CalledProcessError):
-            continue  # not a git repository: the walk of it says so
+            out = []  # not a git repository: the walk of it says so
+        out += sorted({p.relative_to(root).as_posix() for p in rest if p.is_relative_to(root)}.difference(out))
+        rest = [p for p in rest if not p.is_relative_to(root)]
+        names += [f"{root.name}/{n}" for n in out] if len(present) > 1 else out
+    names += sorted({os.path.relpath(p, present[0]) for p in rest}) if present else []  # "extends": "../../base.json"
     shown = ", ".join(names) if verbose else some(names, "--verbose")
     return f"Not read, {LINKED}: {shown}" if names else ""
 
@@ -335,16 +343,31 @@ class Scanner:
 
     def __init__(self) -> None:
         self._cache: dict[Path, list[str]] = {}
+        self._out: dict[Path, dict[str, bool]] = {}
         self._untracked: dict[Path, list[str]] = {}
         self._ignored: dict[Path, set[str]] = {}
         self._states: dict[Path, FileState | None] = {}
 
     def files(self, root: Path) -> list[str]:
-        """Tracked files under *root*; git runs once per root, later calls reuse the list."""
+        """Tracked files under *root* that no link takes out; git runs once per root, later calls reuse the list."""
         key = root.resolve()
         if key not in self._cache:
-            self._cache[key] = tracked_files(key)
+            tracked = self._out[root] = _tracked(key)
+            self._cache[key] = [f for f, out in tracked.items() if not out]
         return self._cache[key]
+
+    def leads_out(self, root: Path, name: str) -> bool:
+        """Whether :func:`leads_out` names *name*: known for the tracked files, asked once for any other."""
+        if root not in self._out:
+            try:
+                files = self.files(root)
+            except (subprocess.CalledProcessError, OSError):  # no repository
+                files = []
+            self._out.setdefault(root, dict.fromkeys(files, False))
+        known = self._out[root]
+        if name not in known:
+            known[name] = bool(leads_out(root, [name]))
+        return known[name]
 
     def untracked(self, root: Path) -> list[str]:
         """Files under *root* that git does not track: no source file, but a stage may read one (a new

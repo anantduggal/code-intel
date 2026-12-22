@@ -12,7 +12,9 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph_diff import diff_graphs, load_graph
-from pipeline.scan import PathFilter, Scanner, build_scan_context, compile_pattern, read_pattern_file
+from pipeline.file_walker import walk_repo
+from pipeline.scan import PathFilter, Scanner, build_scan_context, compile_pattern, read_pattern_file, tracked_files
+from pipeline.ts_file_walker import walk_ts_repo
 
 
 @pytest.mark.parametrize(
@@ -189,13 +191,24 @@ def test_multi_repo_config_builds_every_repo(tmp_path: Path) -> None:
     assert "Repositories: 2" in res.output
 
 
+def test_a_walk_without_a_scan_leaves_out_what_a_link_takes_out(tmp_path: Path) -> None:
+    repo = _shop(tmp_path)
+    for name in ("away.py", "away.ts"):
+        (tmp_path / name).write_text("")
+        (repo / name).symlink_to(tmp_path / name)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    for graph in (walk_repo(repo), walk_ts_repo(repo, subdirs=None)):
+        assert [n.id for n in graph.iter_nodes() if "away" in n.id] == []
+    assert Scanner().files(repo) == tracked_files(repo)
+
+
 def test_scanner_lists_each_root_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = _shop(tmp_path)
     calls = []
     import pipeline.scan as scan_mod
 
-    real = scan_mod.tracked_files
-    monkeypatch.setattr(scan_mod, "tracked_files", lambda root: calls.append(root) or real(root))
+    real = scan_mod._tracked
+    monkeypatch.setattr(scan_mod, "_tracked", lambda root: calls.append(root) or real(root))
     s = Scanner()
     assert s.files(repo) == s.files(repo / ".") and len(calls) == 1
     ctx = build_scan_context(repo, ["vendor/"])

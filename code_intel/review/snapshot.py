@@ -37,6 +37,7 @@ from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
 from pipeline.build_memory import build_collection_interval
 from pipeline.parse_cache import release_build_trees, with_parse_session
+from pipeline.repo_files import noted, noting_reads
 from pipeline.scan import leads_out
 
 if TYPE_CHECKING:
@@ -128,6 +129,7 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
 
 
 @build_collection_interval()
+@noting_reads
 @with_parse_session
 def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] = lambda _m: None) -> KnowledgeGraph:
     """The review stages over the files under *root* (``files`` = tracked list; None lists them with git), with its
@@ -166,6 +168,7 @@ def _plans(
     scan = build_scan_context(root)
     if files is not None:
         scan.scanner._cache[root.resolve()] = list(files)
+    noted().scanner = scan.scanner
     plugins = load_plugins()
     disabled = disabled_languages(scan, {p.id for p in plugins})
     ts, scan = ts_source(root, None, plugins, disabled, scan)

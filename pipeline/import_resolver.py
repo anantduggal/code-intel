@@ -1033,9 +1033,9 @@ def _stub_binds(name: str, module_file: str, repo_path: Path, held: frozenset[st
     """A ``.pyi`` stub next to the module may declare what the module makes at run time (generated gRPC stubs:
     ``AgentRpcAsyncStub`` only in ``agent_worker_pb2_grpc.pyi``), and type checkers read the stub."""
     stub_file = Path(module_file).with_suffix(".pyi")
-    there = repo_files.is_file(repo_path / stub_file)  # noted, also when it is not read
-    may = stub_file.as_posix() in held if held is not None else not leads_out(repo_path, [str(stub_file)])
-    stub = read_module_scope(repo_path / stub_file) if there and may else None
+    there = stub_file.as_posix() in held if held is not None else not leads_out(repo_path, [str(stub_file)])
+    repo_files.look_for_held(repo_path / stub_file, there)
+    stub = read_module_scope(repo_path / stub_file) if there else None
     return stub is not None and (name in stub.names or name in stub.imports or bool(stub.stars) or stub.dynamic)
 
 

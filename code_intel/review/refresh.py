@@ -21,6 +21,7 @@ from pipeline.languages import load_plugins
 from pipeline.module_roots import ANY_NAME, repo_tops
 from pipeline.parse_cache import with_parse_session
 from pipeline.references import _python_sources, _registered_names, collect_name_reads
+from pipeline.repo_files import noting_reads
 from pipeline.scan import disabled_languages
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_real_paths import TsSource
@@ -136,6 +137,7 @@ def _naming(graph: KnowledgeGraph, root: Path, names: frozenset[str]) -> set[str
 
 
 @build_collection_interval()
+@noting_reads
 @with_parse_session
 def update(
     repo: Path, before: str, after: str, base: KnowledgeGraph, root: Path, files: list[str], log: Callable[[str], None]

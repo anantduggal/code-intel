@@ -7,7 +7,7 @@ import os
 import stat
 import time
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, overload
 
 # A file written again within its clock's tick keeps its stamp. Two seconds covers the coarsest clock in use (FAT, some
 # network shares), so a stamp this fresh is not kept, and the next build compares the digest instead.
@@ -26,40 +26,35 @@ class FileState(NamedTuple):
 
 MISSING = FileState(0, 0, 0, 0, "missing")  # looked for where git would not show it coming
 FOLDER = FileState(0, 0, 0, 0, "folder")  # one that git ignores, at a path looked for
+UNREAD = FileState(0, 0, 0, 0, "unread")  # there, and never opened: behind a link not to follow, or asked for only whether it is there
 _ASIDE = "aside: "
 _IGNORED = "ignored: "
-_OUTSIDE = "outside: "
 
 
 def aside(state: FileState, ignored: bool) -> FileState:
     """The state of a file that a stage looked for, and that git does not hold or the walk leaves out: not equal to that
     of the same bytes once git holds the file, the walk takes it, or git starts or stops to ignore it."""
-    return state._replace(sha256=(_IGNORED if ignored else _ASIDE) + state.sha256)
+    return state._replace(sha256=(_IGNORED if ignored else _ASIDE) + as_read(state).sha256)
 
 
+@overload
+def as_read(state: FileState) -> FileState: ...
+@overload
+def as_read(state: None) -> None: ...
 def as_read(state: FileState | None) -> FileState | None:
-    """The file's own state, whether it was put aside or not; None for one that keeps no digest (:func:`outside`)."""
-    if state is None or state.sha256.startswith(_OUTSIDE):
-        return None
-    return state._replace(sha256=state.sha256.removeprefix(_ASIDE).removeprefix(_IGNORED))
+    """The file's own state, whether it was put aside or not."""
+    return state and state._replace(sha256=state.sha256.removeprefix(_ASIDE).removeprefix(_IGNORED))
+
+
+def was_read(state: FileState | None, ignored: bool) -> bool:
+    """Whether a stage read the file while git did not hold it, and it was ignored or not, as it is now."""
+    read = as_read(state)
+    return read not in (None, MISSING, FOLDER, UNREAD) and state == aside(read, ignored)
 
 
 def is_source(state: FileState) -> bool:
     """Whether git held the file and the build read it, as a source file or as one that no language owns."""
-    return state not in (MISSING, FOLDER) and not state.sha256.startswith((_ASIDE, _IGNORED, _OUTSIDE))
-
-
-def outside(path: Path, read: FileState | None) -> FileState | None:
-    """The state of a file that a link takes out of the repository: told by its stamp, since a digest would keep something
-    of a text that is not the repository's. ``read``: its state when a stage asked for it, if one did. One too fresh for
-    its stamp to be trusted equals no other."""
-    now = time.time_ns()
-    stamp = _stamp(path) if read is None else read[:4]
-    if stamp is None:
-        return None
-    if not any(stamp) or max(stamp[2:]) > now - _CLOCK_TICK_NS:
-        stamp = (0, 0, 0, now)
-    return FileState(0, 0, 0, 0, _OUTSIDE + " ".join(map(str, stamp)))
+    return state not in (MISSING, FOLDER, UNREAD) and not state.sha256.startswith((_ASIDE, _IGNORED))
 
 
 def _stamp(path: Path) -> tuple[int, int, int, int] | None:

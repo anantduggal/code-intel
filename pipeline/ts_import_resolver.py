@@ -9,6 +9,7 @@ from __future__ import annotations
 import glob as globmod
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -183,11 +184,11 @@ def _build_workspace_index(frontend_root: Path) -> dict[str, str]:
         E.g., ``{"@frontend/app": "packages/app", "@frontend/core": "packages/core"}``.
     """
     workspace_file = frontend_root / "pnpm-workspace.yaml"
-    if not repo_files.is_file(workspace_file):
+    if not repo_files.is_file(frontend_root, workspace_file):
         logger.info("pnpm-workspace.yaml not found at %s -- no workspace packages", frontend_root)  # most repositories
         return {}
 
-    ws = yaml.safe_load(repo_files.read_text(workspace_file))
+    ws = yaml.safe_load(repo_files.read_text(frontend_root, workspace_file))
 
     globs = ws.get("packages", [])
     index: dict[str, str] = {}
@@ -199,10 +200,10 @@ def _build_workspace_index(frontend_root: Path) -> dict[str, str]:
             if not pkg_dir.is_dir():
                 continue
             pkg_json = pkg_dir / "package.json"
-            if not repo_files.is_file(pkg_json):
+            if not repo_files.is_file(frontend_root, pkg_json):
                 continue
             try:
-                pkg_data = json.loads(repo_files.read_text(pkg_json))
+                pkg_data = json.loads(repo_files.read_text(frontend_root, pkg_json))
                 pkg_name = pkg_data.get("name", "")
             except (json.JSONDecodeError, OSError):
                 continue
@@ -249,11 +250,11 @@ def _scan_jsonc(raw: str, comments: bool) -> str:
     return "".join(out)
 
 
-def _read_tsconfig(tsconfig_file: Path, depth: int = 0) -> dict | None:
+def _read_tsconfig(root: Path, tsconfig_file: Path, depth: int = 0) -> dict | None:
     """A tsconfig as a dict, with ``extends`` (relative paths, one or a list) merged under it: compilerOptions
     keys of the file win over its bases'."""
     try:
-        raw = repo_files.read_text(tsconfig_file)
+        raw = repo_files.read_text(root, tsconfig_file)
     except OSError:
         return None
     try:
@@ -269,12 +270,12 @@ def _read_tsconfig(tsconfig_file: Path, depth: int = 0) -> dict | None:
         for base in [bases] if isinstance(bases, str) else list(bases):
             if not isinstance(base, str) or not base.startswith("."):
                 continue  # a package (e.g. "@tsconfig/node18") is not read from node_modules
-            path = (tsconfig_file.parent / base).resolve()
+            path = Path(os.path.normpath(tsconfig_file.parent / base))  # links kept: one may lead out
             if path.is_dir():
                 path = path / "tsconfig.json"
             elif not path.suffix:
                 path = path.with_suffix(".json")
-            parent = _read_tsconfig(path, depth + 1)
+            parent = _read_tsconfig(root, path, depth + 1)
             if parent:
                 merged.update(parent.get("compilerOptions", {}))
         merged.update(data.get("compilerOptions", {}))
@@ -282,15 +283,15 @@ def _read_tsconfig(tsconfig_file: Path, depth: int = 0) -> dict | None:
     return data
 
 
-def _load_tsconfig(tsconfig_file: Path) -> TsconfigPaths | None:
+def _load_tsconfig(root: Path, tsconfig_file: Path) -> TsconfigPaths | None:
     """Load and parse a single tsconfig.json file with JSONC comment stripping.
 
     Handles ``//`` line comments and trailing commas before ``}`` or ``]``.
     """
-    if not repo_files.is_file(tsconfig_file):
+    if not repo_files.is_file(root, tsconfig_file):
         return None
 
-    tsconfig = _read_tsconfig(tsconfig_file)
+    tsconfig = _read_tsconfig(root, tsconfig_file)
     if tsconfig is None:
         return None
 
@@ -330,7 +331,7 @@ def _load_tsconfigs(frontend_root: Path, workspace: dict[str, str]) -> dict[str,
     for pkg_scope_name, pkg_rel_dir in workspace.items():
         pkg_short = pkg_scope_name.split("/")[-1]
         tsconfig_file = frontend_root / pkg_rel_dir / "tsconfig.json"
-        result = _load_tsconfig(tsconfig_file)
+        result = _load_tsconfig(frontend_root, tsconfig_file)
         if result:
             # Fix package_dir to use the actual relative path from workspace
             result.package_dir = pkg_rel_dir

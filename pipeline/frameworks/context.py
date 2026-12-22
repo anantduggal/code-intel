@@ -83,11 +83,26 @@ class FrameworkCtx:
 
     # -- files ---------------------------------------------------------------------------------------------
 
-    def abs_path(self, graph_path: str) -> Path | None:
+    def _located(self, graph_path: str) -> tuple[Path, Path] | None:
+        """The repository of a graph path and the file in it."""
         for mount, root in self.roots:
             if graph_path.startswith(mount):
-                return root / graph_path[len(mount) :]
+                return root, root / graph_path[len(mount) :]
         return None
+
+    def abs_path(self, graph_path: str) -> Path | None:
+        found = self._located(graph_path)
+        return found[1] if found is not None else None
+
+    def has_project_file(self, graph_path: str) -> bool:
+        """Whether the repository has this file, one that is no source code (``package.json``)."""
+        found = self._located(graph_path)
+        return found is not None and repo_files.is_file(*found)
+
+    def project_file(self, graph_path: str) -> str | None:
+        """Its text; None when the repository has none."""
+        found = self._located(graph_path)
+        return repo_files.read_text(*found) if found is not None and repo_files.is_file(*found) else None
 
     def source(self, graph_path: str) -> bytes | None:
         if graph_path not in self._sources:
@@ -371,7 +386,7 @@ class FrameworkCtx:
         while True:
             key = str(d)
             if key not in cache:
-                cache[key] = _package_name(self.abs_path(f"{key}/package.json" if key != "." else "package.json"))
+                cache[key] = _package_name(self, f"{key}/package.json" if key != "." else "package.json")
             if cache[key] is not None:
                 return key, cache[key]
             if key in (".", "") or d.parent == d:
@@ -428,13 +443,11 @@ class FrameworkCtx:
         return ".".join([*pkg, *([module] if module else [])])
 
 
-def _package_name(path: Path | None) -> str | None:
+def _package_name(ctx: FrameworkCtx, graph_path: str) -> str | None:
     import json
 
     try:
-        if path is None or not repo_files.is_file(path):
-            return None
-        name = json.loads(repo_files.read_text(path)).get("name")
+        name = json.loads(ctx.project_file(graph_path) or "{}").get("name")
     except (OSError, ValueError, AttributeError):
         return None
     return name if isinstance(name, str) else None

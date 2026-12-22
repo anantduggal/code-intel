@@ -63,7 +63,7 @@ from pipeline.git_head import damaged_branch, no_commit_yet
 from pipeline.heritage import analyze_heritage
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.process_detector import detect_processes
-from pipeline.repo_files import noted, noting_reads
+from pipeline.repo_files import noted, noting_reads, refused
 from pipeline.scan import ScanContext, build_scan_context, disabled_languages, left_out, tracked_files
 from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats, validate_call_depth
@@ -408,6 +408,7 @@ def _build_into(
         scan = build_scan_context(repo_path, exclude, exclude_file, config)
     except ConfigError as exc:
         _fail(str(exc))
+    noted().scanner = scan.scanner
     plugins = load_plugins()
     disabled = _disabled_languages(plugins, no_language, scan)
     if len(scan.config.repos) > 1:  # [[repos]]: --repo names the folder that holds the config, not a repository
@@ -428,8 +429,10 @@ def _build_into(
     if frontend_root and frontend_root.exists():
         _require_readable_branch(frontend_root)
         require_files(frontend_root)
-    if not_read := left_out([repo_path, frontend_root], verbose):
-        click.echo(f"  {not_read}")
+
+    def _say_what_was_left_out() -> None:  # at the end: only the stages know which project files they asked for
+        if not_read := left_out([repo_path, frontend_root], verbose, refused()):
+            click.echo(f"  {not_read}")
 
     # ── Incremental build (Phase 46) ──
     digest: str | None = inputs_digest(scan, frontend_root, no_language)
@@ -457,6 +460,7 @@ def _build_into(
             click.echo(f"  Incremental build failed ({exc}), falling back to full build")
 
     if incremental_succeeded:
+        _say_what_was_left_out()
         return True
 
     if incremental:
@@ -724,6 +728,7 @@ def _build_into(
     manifest_out.excluded = scan.excluded()
     manifest_out.save(output_dir)
     _log(f"Manifest saved: {output_dir / 'manifest.json'}")
+    _say_what_was_left_out()
     return False
 
 

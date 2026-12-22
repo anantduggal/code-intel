@@ -16,6 +16,7 @@ Phase 44 (v1.3 Self-Healing Graph): Foundation for incremental builds.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
@@ -23,7 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pipeline
-from pipeline.file_state import FOLDER, MISSING, FileState, as_read, aside, file_state, is_source, outside
+from pipeline.file_state import FOLDER, MISSING, UNREAD, FileState, as_read, aside, file_state, is_source, was_read
 from pipeline.file_walker import DEFAULT_EXTENSIONS  # noqa: F401 — available for future use
 from pipeline.git_head import damaged_branch
 from pipeline.languages import load_plugins
@@ -227,7 +228,7 @@ def source_states(
     The other files are those of a name looked for, tracked by git or not, with one list for the whole tree. That list
     does not open a folder that git ignores, so a file looked for in vain in a folder without tracked files counts as
     ``MISSING`` (``extends`` of a generated ``.svelte-kit/tsconfig.json``). One behind a link that leads out of the
-    repository keeps no digest.
+    repository, or one that git does not hold and no stage read, is ``UNREAD``, whatever it holds: it is not opened.
     """
     stored = stored or {}
     plugins = [p for p in load_plugins() if ts_at_real_paths or p.id != "typescript"]
@@ -247,19 +248,24 @@ def source_states(
         linked = set(leads_out(root, [rel for rel in untracked - tracked if looked_for.includes(rel)]))
         for rel in tracked | untracked:
             indexed = rel in tracked and source(rel)
-            if not indexed and not looked_for.includes(rel):
+            if not indexed and not looked_for.includes(rel, rel in tracked):
                 continue
-            path = root / rel
+            path, stored_state = root / rel, stored.get(mount + rel)
+            is_ignored = rel not in tracked and any(part in ignored for part in (rel, *_folders_above(rel)))
             if rel.endswith("/"):
                 state = FOLDER
-            elif rel in linked:
-                state = outside(path, looked_for.states.get(path))
-            else:
-                state = looked_for.states.get(path) or scan.scanner.state(path, as_read(stored.get(mount + rel)))
+            elif rel in linked or (rel not in tracked and not looked_for.reads(rel, in_git=False)):
+                state = UNREAD if os.path.lexists(path) else None
+            elif path in looked_for.states:  # None: not there when a stage asked, whatever came since
+                state = looked_for.states[path]
+            elif rel in tracked or was_read(stored_state, is_ignored):
+                state = scan.scanner.state(path, as_read(stored_state))
+            else:  # set aside, so that a stage is asked again once the file is no longer ignored
+                state = aside(UNREAD, is_ignored) if path.is_file() else None
             if state is None and not indexed and rel.rpartition("/")[0] not in folders:
                 state = MISSING
-            elif state is not None and rel not in linked and not indexed and (owned(rel) or rel not in tracked):
-                state = aside(state, any(part in ignored for part in (rel, *_folders_above(rel))))
+            elif state is not None and state != UNREAD and not indexed and (owned(rel) or rel not in tracked):
+                state = aside(state, is_ignored)
             if state is not None:
                 states[mount + rel.removesuffix("/")] = state
     return states

@@ -16,6 +16,7 @@ from code_intel.cli import cli
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, run_replay
+from pipeline.fingerprint import create_manifest
 from pipeline.heritage import analyze_heritage
 
 STORES = "HOOKS = {}\n\n\ndef on(fn):\n    HOOKS[fn.__name__] = fn\n    return fn\n"
@@ -184,6 +185,33 @@ def test_an_edit_committed_while_a_build_runs_is_read_by_the_next_update(tmp_pat
     assert "Incremental build complete" in output and "falling back" not in output, output
     graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
     assert "late" in {node.name for node in graph.iter_nodes()}
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["in git", "not in git"])
+def test_a_project_file_written_after_a_build_asked_for_it_is_read_by_the_next_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: bool
+) -> None:
+    repo, db = Repo(tmp_path / "repo"), tmp_path / ".code-intel" / "graph.db"
+    _base(repo)
+    repo.write("hooks/idle.py", "def main():\n    return 1\n")
+    repo.commit("base")
+
+    def launch_first(**facts):  # the last step: every stage has looked for the file in vain
+        _launch(repo)
+        if held:
+            repo.commit("during the build")
+        return create_manifest(**facts)
+
+    def dead_status(db: Path, *options: str) -> str:
+        result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *options])
+        assert result.exit_code == 0, result.output
+        graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+        return next((node.metadata or {})["dead_status"] for node in graph.iter_nodes() if node.id.startswith("hooks/idle.py:main"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr("code_intel.cli.create_manifest", launch_first)
+        before = dead_status(db)
+    assert dead_status(db, "--incremental") == dead_status(tmp_path / "fresh" / "graph.db") != before
 
 
 WORKSPACE = {"pnpm-workspace.yaml": "packages:\n  - packages/*\n"}  # without it a build reads neither file below

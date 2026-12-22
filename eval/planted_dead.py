@@ -43,7 +43,7 @@ SYMBOL_KINDS = ("Function", "Method", "Class", "Constant")
 def _public_api_mode(repo: Path) -> bool:
     """Apply the root project's public API policy to the package chosen for planting."""
     setting = _public_api_setting(repo)
-    return setting if isinstance(setting, bool) else _is_library(repo)
+    return setting if isinstance(setting, bool) else _is_library(repo, repo)
 
 
 def _run(cmd: list[str], cwd: Path) -> None:

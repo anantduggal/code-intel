@@ -29,6 +29,7 @@ from code_intel.cli import _fail, require_files  # the CLI's one error style; cl
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.workspace import RepoMount, Workspace
+from pipeline.repo_files import refused
 from pipeline.scan import left_out
 from pipeline.ts_real_paths import build_languages_at_real_paths, map_api_clients_at_real_paths
 from pipeline.workspace_graph import RepoGraph, WorkspaceGraph, stamp_derived
@@ -71,10 +72,10 @@ def build_workspace(
     _require_git(workspace)
     merged, scans = _build_repositories(workspace, scan, plugins, disabled, log)
     _report_excluded(scans)
-    if not_read := left_out((repo.root for repo in workspace.repos), verbose):
-        click.echo(f"  {not_read}")
     graph = _whole_graph_stages(merged.graph, workspace, log)
     _write_outputs(graph, merged.symtab, workspace, scans, config_dir, db_path, log)
+    if not_read := left_out((repo.root for repo in workspace.repos), verbose, refused()):
+        click.echo(f"  {not_read}")
     _print_summary(graph, workspace, db_path, start)
 
 
@@ -102,10 +103,9 @@ def _build_repositories(
     workspace: Workspace, scan: ScanContext, plugins: list[LanguagePlugin], disabled: set[str], log: Log
 ) -> tuple[WorkspaceGraph, dict[str, ScanContext]]:
     """Every repository built alone and merged under its mount; also each one's scan (its exclude counts)."""
-    from pipeline.scan import Scanner, repo_scan_context
+    from pipeline.scan import repo_scan_context
 
-    scanner = Scanner()
-    scans = {repo.name: repo_scan_context(scan.config, repo.spec, scanner) for repo in workspace.repos}
+    scans = {repo.name: repo_scan_context(scan.config, repo.spec, scan.scanner) for repo in workspace.repos}
     builds = [_RepoBuild.start(repo, plugins, disabled, scans[repo.name], log) for repo in workspace.repos]
     if any(build.has_ts for build in builds):
         click.echo("  Feature flags are not detected across several [[repos]] yet; skipped")
