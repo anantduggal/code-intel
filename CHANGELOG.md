@@ -135,6 +135,8 @@
   `slow.run`, though Python takes `fast.run` when that module is there. It now has a link to both, at 0.6. The same holds
   for `if` / `else`, for a base class or an annotation, and for a file that takes the name from such a module (decision
   0149).
+- **In a repository with a C or C++ file, an incremental build stores the same metadata as a full one.** The C step gave
+  every node without metadata an empty one, in full builds only.
 - **A class extends the parent Python gives it when a file defines that name more than once.** `class Child(Parent)` in
   one test method was linked to another test's `Parent`, `item: Item` in a method of a class with its own `Item` typed
   the object by another `Item`, and an incremental build picked a different wrong one from a

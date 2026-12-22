@@ -487,5 +487,6 @@ def write(graph, collector: Collector, judged: Callable[[Node], bool], root: Cal
                 meta["dead_code_root"] = reason
                 stats[reason.split(":", 1)[0]] += 1
             stats["judged"] += 1
-        n.metadata = meta
+        if meta:  # every language's nodes pass here: one that had no metadata keeps none
+            n.metadata = meta
     return dict(stats)
