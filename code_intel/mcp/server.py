@@ -22,6 +22,7 @@ import click
 
 from code_intel.explorer.app import create_mcp_server
 from code_intel.freshness.revisions import resolve_graph
+from code_intel.git_settings import for_reading
 
 _DEFAULT_DB_PATH = ".code-intel/graph.db"
 
@@ -56,8 +57,9 @@ def cli(db: str, repo: str | None, verbose: bool) -> None:
         )
         sys.exit(1)
 
-    mcp = create_mcp_server(Path(db), verbose=verbose, repo_path=repo)  # follows the published revision (hot reload)
-    mcp.run(transport="stdio")
+    with for_reading():
+        mcp = create_mcp_server(Path(db), verbose=verbose, repo_path=repo)  # follows the published revision (hot reload)
+        mcp.run(transport="stdio")
 
 
 if __name__ == "__main__":

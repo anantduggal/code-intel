@@ -38,6 +38,7 @@ from code_intel.extras import has_extra
 from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh, worktrees_clean
 from code_intel.freshness.revisions import BuildLocked, Revision, RevisionStore, resolve_graph
 from code_intel.freshness.status import record_update
+from code_intel.git_settings import for_reading
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
 from code_intel.repo_config import find_config
@@ -213,8 +214,10 @@ def _ts_source(
 
 
 @click.group()
-def cli() -> None:
+@click.pass_context
+def cli(ctx: click.Context) -> None:
     """Code Intelligence CLI."""
+    ctx.with_resource(for_reading())
 
 
 def _register_advanced_commands() -> None:
