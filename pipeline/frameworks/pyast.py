@@ -7,6 +7,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from pipeline.call_tracer import _scope_nodes
+
 
 def txt(node: Any) -> str:
     return node.text.decode("utf-8", errors="replace") if node is not None else ""
@@ -196,13 +198,10 @@ def innermost(defs: list[Definition], at: Any) -> Definition | None:
 
 
 def walk(node: Any, types: frozenset[str] | set[str]) -> Iterator[Any]:
-    """Every descendant of one of *types* (pre-order, iterative)."""
-    stack = [node]
-    while stack:
-        cur = stack.pop()
-        if cur.type in types:
-            yield cur
-        stack.extend(reversed(cur.children))
+    """*node* and its descendants of one of *types*, a node before those it holds."""
+    if node.type in types:
+        yield node
+    yield from _scope_nodes(node, tuple(sorted(types)))
 
 
 @dataclass(frozen=True)
