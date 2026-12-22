@@ -17,6 +17,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph_diff import load_graph
+from code_intel.review.snapshot import commit_side
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.test_update_sees_every_change import (
     FORGETS,
@@ -419,3 +420,11 @@ def test_a_build_works_where_git_refuses_to_list_what_it_does_not_hold(
     repo.write("hooks/other.py", "def later():\n    return 3\n")
     after = rows("kept", "--incremental")
     assert after == rows("fresh") and after != before
+
+
+def test_a_review_says_nothing_of_the_files_beside_a_commit(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """It reads a commit from a folder of its own, which is no repository: there are no other files to know of."""
+    repo = Repo(tmp_path / "repo")
+    _base(repo)
+    _graph, files, _seconds = commit_side(repo.path, repo.commit("base"), tmp_path / "side", None, "")
+    assert files and not [m for m in caplog.messages if "not known" in m]
