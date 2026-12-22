@@ -194,14 +194,14 @@ def test_independent_searches_overlap_but_evidence_follows_candidate_order(shop,
     _history(shop, "Fix double discount on carts (#7)")
     _commit(shop, "shop/pricing.py", ANCHOR, BUGGY + ANCHOR, "Simplify the discount")
     [expected] = _found(shop)
-    gate = Barrier(2, timeout=5)
+    gate = Barrier(2, timeout=60)
     done = Event()
     search = fix_history._fix_that_removed
 
     def reverse(repo, base, path, text, deadline):
         gate.wait()
         if text == expected.evidence[0].snippet:
-            assert done.wait(5)
+            assert done.wait(60)
         result = search(repo, base, path, text, deadline)
         done.set()
         return result

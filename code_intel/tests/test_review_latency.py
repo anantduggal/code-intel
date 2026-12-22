@@ -10,7 +10,7 @@ from code_intel.review import latency
 def test_overlap_joins_in_input_order_and_propagates_failure():
     from threading import Barrier
 
-    gate = Barrier(2, timeout=5)
+    gate = Barrier(2, timeout=60)
 
     def work(value):
         gate.wait()

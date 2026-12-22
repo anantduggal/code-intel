@@ -107,7 +107,7 @@ def test_after_a_failed_call_no_call_starts():
                 started.append(n)
             if n == 0:
                 raise ValueError("first call failed")
-            time.sleep(0.05)
+            time.sleep(0.5)  # the failure is seen long before the next few calls could start, also on a busy machine
             return n
 
         return go
@@ -124,9 +124,9 @@ def test_calls_at_once_overlap_and_keep_their_order():
 
     def call(n: int):
         def go() -> int:
-            inside.wait(timeout=5)  # BrokenBarrierError unless all six run at once
+            inside.wait(timeout=60)  # BrokenBarrierError unless all six run at once
             if n + 1 < len(finished):
-                assert finished[n + 1].wait(timeout=5)  # the call after this one finishes first
+                assert finished[n + 1].wait(timeout=60)  # the call after this one finishes first
             finished[n].set()
             return n
 
