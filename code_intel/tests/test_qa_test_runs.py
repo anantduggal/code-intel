@@ -72,4 +72,8 @@ def test_review_run_tests_flag(git_repo):
     ran = CliRunner().invoke(review_command, [*args, "--run-tests"])
     assert plain.exit_code == 0 and ran.exit_code == 0, plain.output + ran.output
     assert [f["rule"] for f in json.loads(plain.output)["findings"] if f["rule"] == RULE] == []
-    assert [f["rule"] for f in json.loads(ran.output)["findings"] if f["rule"] == RULE] == [RULE]
+    assert [f["rule"] for f in json.loads(ran.stdout)["findings"] if f["rule"] == RULE] == [RULE]
+    said = (
+        "Note: --run-tests runs the change's own code on this machine, with your network and your tokens: use it only on changes you trust"
+    )
+    assert ran.stderr.splitlines()[0] == said and said not in plain.stderr
