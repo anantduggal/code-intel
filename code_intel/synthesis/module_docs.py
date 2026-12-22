@@ -1117,7 +1117,7 @@ def _shown(touching: list[Commit], complete: bool, top: int) -> tuple[Commit | N
     changes that are not mechanical. One function, so the PR lookup and the page show the same commits."""
     from code_intel.advanced.why import is_mechanical
 
-    first = touching[-1] if complete else None
+    first = touching[-1] if complete and touching else None  # none touches a folder that is not committed yet
     return first, list(itertools.islice((c for c in touching if not is_mechanical(c.subject)), top))
 
 
@@ -1151,6 +1151,8 @@ def _owners_line(touching: list[Commit], head_date: datetime | None) -> str:
         count[c.author] += 1
         last.setdefault(c.author, c.date[:10])
     owners = sorted(weight, key=lambda a: (-weight[a], a))[:3]
+    if not owners:
+        return "None of the commits read touches this module."
     named = ", ".join(f"{_md(a)} ({count[a]} commits, last {last[a]})" for a in owners)
     return f"Most active authors (commits, weighted toward the last six months): {named}."
 

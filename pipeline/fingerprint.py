@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pipeline
 from pipeline.file_walker import DEFAULT_EXTENSIONS  # noqa: F401 — available for future use
+from pipeline.git_head import damaged_branch
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS, _should_exclude
 
@@ -127,14 +128,12 @@ class ChangedFileSet:
 
 
 def _git_rev_parse(repo_path: Path) -> str:
-    """Get HEAD commit SHA for a repository."""
-    result = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=repo_path,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    """Get HEAD commit SHA for a repository; "" before its first commit."""
+    result = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=repo_path, capture_output=True, text=True)
+    if result.returncode != 1:  # 1: git answered that HEAD names no commit
+        result.check_returncode()
+    elif damage := damaged_branch(repo_path):
+        raise RuntimeError(f"git cannot read the current branch of {repo_path}: {damage}")
     return result.stdout.strip()
 
 

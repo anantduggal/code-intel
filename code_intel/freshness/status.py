@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from code_intel.freshness.revisions import BuildLocked, RevisionStore
+from code_intel.gitref import NO_COMMIT
+from pipeline.git_head import no_commit_yet
 
 UPDATES_FILE = "freshness.jsonl"
 KEEP_UPDATES = 500
@@ -123,10 +125,11 @@ def freshness_status(repo: Path, state_dir: Path, window: int = 20) -> dict[str,
             graph_sha = manifest.get("be_commit_sha", "")
             layer2 = manifest.get("layer2")
             status.update(revision="legacy", graph_sha=graph_sha)
-    status["built"] = bool(graph_sha)
+    status["built"] = status["revision"] is not None
 
     head = _git(repo, "rev-parse", "HEAD") or ""
     status["head"] = head
+    status["no_commit_yet"] = not head and no_commit_yet(repo)
     behind: int | None = None
     lag_s: float | None = None
     if graph_sha and head:
@@ -172,12 +175,16 @@ def format_status(s: dict[str, Any]) -> str:
         lines.append(f"graph    none in {s['state_dir']} (run `code-intel build`)")
     else:
         lines.append(
-            f"graph    revision {s['revision']} (commit {s['graph_sha'][:12]})"
+            f"graph    revision {s['revision']} ({'commit ' + s['graph_sha'][:12] if s['graph_sha'] else 'built before the first commit'})"
             + (f", published {s['published_at']}" if s.get("published_at") else "")
         )
     head = s["head"][:12] or "unknown"
-    if s["commits_behind"] == 0:
+    if s["no_commit_yet"]:
+        lines.append(f"repo     {NO_COMMIT}, so nothing says how far the graph is behind (`code-intel build --incremental` updates it)")
+    elif s["commits_behind"] == 0:
         lines.append(f"repo     HEAD {head}: up to date")
+    elif s["built"] and not s["graph_sha"]:
+        lines.append(f"repo     HEAD {head}: the graph is from before the first commit (rebuild)")
     elif s["commits_behind"] is None:
         lines.append(f"repo     HEAD {head}: the graph's commit is not an ancestor of HEAD (rebuild)")
     else:

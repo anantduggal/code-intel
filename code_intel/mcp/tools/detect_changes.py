@@ -80,7 +80,8 @@ def _get_changed_files(repo_path: str, ref: str | None) -> list[str]:
         return []
 
     if result.returncode != 0:
-        check_repository(repo_path)  # no repository is no answer, never "no changes"
+        check_repository(repo_path)  # no repository is no answer, never "no changes", and neither is a branch without a commit
+        check_ref(repo_path, ref or "HEAD")
         return []
     return [f for f in result.stdout.strip().splitlines() if f]
 

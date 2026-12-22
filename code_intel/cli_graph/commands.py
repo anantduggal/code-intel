@@ -38,13 +38,18 @@ def staleness_note(db: str, repo: str) -> str:
         from code_intel.freshness.revisions import graph_dir
 
         manifest = json.loads((graph_dir(db) / "manifest.json").read_text())
-        built = manifest.get("be_commit_sha") or ""
-        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, timeout=10,
-                              check=False).stdout.strip()
+        built = manifest.get("be_commit_sha")
+        answer = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=repo, capture_output=True, text=True, timeout=10,
+                                check=False)
+        head, head_names_none = answer.stdout.strip(), answer.returncode == 1
     except (OSError, ValueError, subprocess.SubprocessError):
         return ""
-    if not built or not head or built == head:
+    if built and head_names_none:
+        return f"Note: the graph is built at {built[:8]}, and HEAD names no commit; run `code-intel build --incremental` for current answers."
+    if built is None or not head or built == head:
         return ""
+    if not built:
+        return "Note: the graph was built before the first commit; run `code-intel build --incremental` for current answers."
     try:
         n = subprocess.run(["git", "rev-list", "--count", f"{built}..{head}"], cwd=repo, capture_output=True,
                            text=True, timeout=10, check=False).stdout.strip()

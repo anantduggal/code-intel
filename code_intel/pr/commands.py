@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any
 import click
 
 from code_intel.cli_graph.commands import _DEFAULT_DB, open_graph, staleness_note
+from code_intel.gitref import NO_COMMIT
+from pipeline.git_head import no_commit_yet
 
 if TYPE_CHECKING:
     from code_intel.pr.github import GitHub, PullRequestEvent
@@ -50,16 +52,17 @@ def default_base(repo: str) -> str:
     for ref in candidates:
         if ref and _git(repo, "rev-parse", "--verify", "-q", ref + "^{commit}"):
             return ref
-    raise click.UsageError("no base branch found (tried origin/HEAD, main, master): pass --base")
+    raise click.UsageError(NO_COMMIT if no_commit_yet(repo) else "no base branch found (tried origin/HEAD, main, master): pass --base")
 
 
-def _graph_sha(db: str) -> str:
+def _graph_sha(db: str) -> str | None:
+    """The commit the graph was built at: "" before the first commit, None when nothing says."""
     try:
         from code_intel.freshness.revisions import graph_dir
 
-        return json.loads((graph_dir(db) / "manifest.json").read_text()).get("be_commit_sha", "")
+        return json.loads((graph_dir(db) / "manifest.json").read_text()).get("be_commit_sha")
     except (OSError, ValueError):
-        return ""
+        return None
 
 
 def failures(report: dict[str, Any], fail_on: tuple[str, ...]) -> list[str]:
@@ -268,8 +271,9 @@ def _comment(
 
     since = since_line(read_state(_last_comment(client, target.number, previous)), report, target.head_sha)
     built = _graph_sha(db)
-    if built and target.head_sha and built != target.head_sha and not quiet:
-        click.echo(f"Warning: the graph was built at {built[:8]}, not the head {target.head_sha[:8]}.", err=True)
+    if built is not None and target.head_sha and built != target.head_sha and not quiet:
+        when = f"at {built[:8]}" if built else "before the first commit"
+        click.echo(f"Warning: the graph was built {when}, not at the head {target.head_sha[:8]}.", err=True)
     return render_markdown(
         report,
         repo=target.gh_repo,
@@ -281,10 +285,10 @@ def _comment(
     )
 
 
-def _footer(report: dict[str, Any], report_ms: int, built: str, note: str) -> str:
+def _footer(report: dict[str, Any], report_ms: int, built: str | None, note: str) -> str:
     parts = (
         f"code-intel · {report['counts']['changed']} changed symbols · {report_ms} ms",
-        f"graph at `{built[:8]}`" if built else "",
+        f"graph at `{built[:8]}`" if built else "graph from before the first commit" if built == "" else "",
         note,
         "updated in place on every push",
     )
@@ -435,7 +439,7 @@ def prepush(
     base = base or default_base(repo)
     merge_base = _git(repo, "merge-base", base, "HEAD")
     if not merge_base:
-        click.echo(f"Error: no merge base between {base} and HEAD.", err=True)
+        click.echo(f"Error: no merge base between {base} and HEAD{f' ({NO_COMMIT})' if no_commit_yet(repo) else ''}.", err=True)
         sys.exit(1)
     spec = merge_base if uncommitted else f"{merge_base}..HEAD"
     adapter = open_graph(db)

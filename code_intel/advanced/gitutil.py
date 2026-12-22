@@ -13,6 +13,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from code_intel.gitref import why_git_failed
+
 DEFAULT_TIMEOUT_S = 30.0
 
 
@@ -44,7 +46,7 @@ def run_git(cwd: str | Path, *args: str, timeout: float = DEFAULT_TIMEOUT_S, git
     except (OSError, subprocess.SubprocessError) as exc:
         raise GitError(f"git {args[0] if args else ''} failed: {exc}") from exc
     if proc.returncode != 0:
-        raise GitError(f"git {args[0] if args else ''} failed: {proc.stderr.strip()[:300]}")
+        raise GitError(f"git {args[0] if args else ''} failed: {why_git_failed(cwd, proc.stderr, git_env(git_dir))[:300]}")
     return proc.stdout
 
 
