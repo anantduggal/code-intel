@@ -119,8 +119,8 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "keep the ones it supports, drop the rest, each with a reason")
 @click.option("--run-tests", "run_tests", is_flag=True, default=False,
               help="Also run the tests code-intel selects for the change, at the base and at the head, with pytest: "
-                   "a test that passed before and fails after (or a new test that fails) is a finding. Executes the "
-                   "repository's tests")
+                   "a test that passed before and fails after (or a new test that fails) is a finding. It runs the change's "
+                   "own code on this machine, with your network and your tokens: use it only on changes you trust")
 @click.option("--test-python", default=None, metavar="PYTHON",
               help="Interpreter that runs the repository's tests for --run-tests (default: the one running code-intel)")
 @click.option("--description", default=None, metavar="FILE",
@@ -209,8 +209,12 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         raise click.BadParameter("unit review has its own prompt and arms (--no-graph-context for no graph)", param_hint="--units")
     repo_path = Path(repo).resolve()
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
+    graphs = not plain and not no_graph_context
+    if run_tests and graphs and not (dump_units or verify_path):  # said now, while there is time to stop it
+        click.echo("Note: --run-tests runs the change's own code on this machine, with your network and your tokens: use it "
+                   "only on changes you trust", err=True)
     # a changed file the graphs will lack is said before they build (reviewed anyway, from its diff and text)
-    report = _review(repo_path, range_spec, cache=cache, graphs=not plain and not no_graph_context, log=log,
+    report = _review(repo_path, range_spec, cache=cache, graphs=graphs, log=log,
                      note=lambda m: click.echo(f"Note: {m}", err=True))
     _exit_if_nothing_to_review(report, fmt, out_path)  # before any model call: never after minutes of drafts
     report.findings = [f for f in report.findings if f.rule not in rules_off]

@@ -117,7 +117,7 @@ def test_review_json_carries_the_facts_and_run_tests_adds_its_own(git_repo):
     repo.commit("off by one")
     args = ["HEAD~1..HEAD", "--repo", str(repo.path), "--format", "json", "--no-cache", "--no-model"]
     plain = json.loads(CliRunner().invoke(review_command, args).output)
-    ran = json.loads(CliRunner().invoke(review_command, [*args, "--run-tests"]).output)
+    ran = json.loads(CliRunner().invoke(review_command, [*args, "--run-tests"]).stdout)
     ids = {f["id"]: f for f in plain["facts"]}
     assert set(ids) >= {"caller:shop/api.py:5", "caller:shop/web.py:5", "test:tests/test_cart.py::test_total"}
     assert set(ids["caller:shop/api.py:5"]) == {"id", "kind", "symbol", "path", "line", "text", "fact", "proof"}
