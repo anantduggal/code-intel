@@ -136,3 +136,33 @@ def test_an_import_through_a_package_follows_a_module_that_is_new(tmp_path: Path
     steps = _replay(tmp_path, base, {"stock/box/__init__.py": "from .core import Cart\n"})
     total = "stock/box/core.py:Cart.total:Method"
     assert [total in _calls(steps[-1].incremental, caller) for caller in ("use.py:run:Function", "again.py:more:Function")] == [True, True]
+
+
+#: a file with an import of two choices and a call on ``self`` that nothing answers: each is an entry stored with the file
+DECODER = """from errors import Broken
+
+try:
+    import fast as codec
+except ImportError:
+    import slow as codec
+
+
+class Decoder:
+    def decode(self, data):
+        return self.unpack(data)
+"""
+
+
+@pytest.mark.parametrize(
+    "errors",
+    ["class Broken(Exception):\n    code = 2\n", "from slow import Broken\n", "Other = 1\n"],
+    ids=["its imports bind what they bound", "an import now leads elsewhere", "an import binds nothing"],
+)
+def test_what_is_stored_with_a_file_keeps_its_order(tmp_path: Path, errors: str) -> None:
+    base = {
+        "errors.py": "class Broken(Exception):\n    code = 1\n",
+        "fast.py": "def go():\n    return 1\n",
+        "slow.py": "class Broken(Exception):\n    pass\n\n\ndef go():\n    return 2\n",
+        "decoder.py": DECODER,
+    }
+    _replay(tmp_path, base, {"errors.py": errors}, {"errors.py": base["errors.py"]})

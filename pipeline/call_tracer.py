@@ -154,10 +154,11 @@ def trace_calls(
                 made.append([call.call_name, call.call_line, call.arg_count])
         # Even a file that lost its last call must forget its old dependencies.
         graph.set_type_sources(path, reads)
-        if open_calls:
-            file_node.metadata = {**(file_node.metadata or {}), _OPEN_SELF_CALLS: [[*who, made] for who, made in open_calls.items()]}
+        kept = {k: v for k, v in (file_node.metadata or {}).items() if k != _OPEN_SELF_CALLS}
+        if open_calls:  # last, as in a full build: the entries are stored in their order
+            file_node.metadata = {**kept, _OPEN_SELF_CALLS: [[*who, made] for who, made in open_calls.items()]}
         elif file_node.metadata:
-            file_node.metadata.pop(_OPEN_SELF_CALLS, None)
+            file_node.metadata = kept
     classes.reads = None
     if too_deep:
         logger.warning("Call tracing: %d file(s) nested too deeply to walk were left without calls", too_deep)
