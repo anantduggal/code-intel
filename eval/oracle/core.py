@@ -30,6 +30,7 @@ SENTINEL_PREFIX = "oracle_req_"
 SENTINEL_RE = re.compile(rf"\b{SENTINEL_PREFIX}(\d+)\b")
 TARGET_KINDS = ("Function", "Method")
 SCOPE_KINDS = ("Function", "Method", "Class")
+_TS_TEST = re.compile(r"\.(test|spec)(-d)?\.[cm]?[jt]sx?$")
 # Decorators whose targets are not called with call syntax, so a mutation cannot observe their callers.
 _UNOBSERVABLE_DECORATORS = re.compile(r"(^|\.)(property|cached_property|setter|getter|deleter|overload)\b")
 
@@ -96,6 +97,10 @@ class GraphView:
         for e in graph.iter_edges():
             if str(getattr(e.type, "value", e.type)) == "CALLS":
                 callers[e.target_id][e.source_id] = str((e.metadata or {}).get("resolution_tier", "?"))
+        for sources in callers.values():  # whoever constructs a class calls the constructor it runs
+            for owner in [s for s, tier in sources.items() if tier == "constructor_init"]:
+                del sources[owner]
+                sources.update({s: tier for s, tier in callers.get(owner, {}).items() if tier != "constructor_init"})
         return cls(symbols, file_nodes, dict(callers))
 
     def enclosing(self, file_path: str, line: int) -> str:
@@ -128,7 +133,7 @@ class GraphView:
 def is_test_path(path: str) -> bool:
     parts = path.split("/")
     name = parts[-1]
-    return any(p in ("tests", "test", "testing") for p in parts[:-1]) or name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+    return any(p in ("tests", "test", "testing") for p in parts[:-1]) or name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py" or bool(_TS_TEST.search(name))
 
 
 def candidate_targets(view: GraphView, include_tests: bool = False) -> list[Symbol]:

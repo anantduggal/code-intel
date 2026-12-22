@@ -1,6 +1,6 @@
 """Score a graph's Go CALLS against golang.org/x/tools callgraph output (the Go CALLS oracle).
 
-Truth files, made with the Go toolchain (callgraph -algo=static|vta -format='{{.Caller}}\\t{{.Callee}}\\t{{.Pos}}\\t...'):
+Truth files, made with the Go toolchain (callgraph -algo=static|vta -format='{{.Caller}}\\t{{.Callee}}\\t{{.Filename}}:{{.Line}}:{{.Column}}\\t{{.Dynamic}}'):
     static.tsv   static calls only (sound for direct function and concrete-method calls)
     vta.tsv      adds interface and function-value dispatch (marked dynamic)
 
@@ -31,9 +31,17 @@ def module_path(fixture: Path) -> str:
     return m.group(1)
 
 
+def strip_type_args(name: str) -> str:
+    """``pkg.F[[]int]`` -> ``pkg.F``: drop bracketed type arguments, innermost first, until none are left."""
+    prev = None
+    while prev != name:
+        prev, name = name, re.sub(r"\[[^\[\]]*\]", "", name)
+    return name
+
+
 def normalise(name: str) -> str:
     """Callgraph function name -> scoring key."""
-    name = re.sub(r"\[[^\[\]]*\]", "", name)  # generic instantiation
+    name = strip_type_args(name)
     name = re.sub(r"(\$\d+)+$", "", name)  # closures
     name = re.sub(r"\$bound$|\$thunk$", "", name)
     m = _METHOD.match(name)
