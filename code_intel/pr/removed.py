@@ -18,7 +18,8 @@ _PROVEN, _BY_NAME, _REBOUND = 1.0, 0.7, 0.5
 @dataclass
 class RemovedImpact:
     listed: list[dict[str, Any]]  # the report's ``removed`` section
-    users: dict[str, dict[str, Any]]  # symbol id -> its row, with ``path_confidence`` and the names it uses
+    users: dict[str, dict[str, Any]]  # symbol id -> its row, with ``path_confidence`` and the ids it ``uses``
+    names: dict[str, str]  # id -> name of each removed definition
 
 
 def removed_impact(adapter: Any, repo: str, diff: Diff, removed: list[Node]) -> RemovedImpact:
@@ -26,7 +27,7 @@ def removed_impact(adapter: Any, repo: str, diff: Diff, removed: list[Node]) -> 
     ``referenced_by`` is where the code breaks, ``unclear`` where it names it on an object of a class it does not tell.
     """
     if not removed:
-        return RemovedImpact([], {})
+        return RemovedImpact([], {}, {})
     uses = removed_uses(adapter, Path(repo), diff, removed)
     gone = _defined_nowhere(adapter, sorted({n.name for n in removed}))
     listed = []
@@ -45,7 +46,7 @@ def removed_impact(adapter: Any, repo: str, diff: Diff, removed: list[Node]) -> 
         if entry["referenced_by"] or entry["unclear"] or (n.name in gone and not is_dunder(n.name)):
             listed.append(entry)
     listed.sort(key=lambda g: (-len(g["referenced_by"]), -len(g["unclear"]), g["file_path"], g["old_line"] or 0))
-    return RemovedImpact(listed, _users(adapter, {n.id: n.name for n in removed}, uses))
+    return RemovedImpact(listed, _users(adapter, uses), {n.id: n.name for n in removed})
 
 
 def _defined_nowhere(adapter: Any, names: list[str]) -> set[str]:
@@ -63,7 +64,7 @@ def _by_file(uses: Any) -> list[dict[str, Any]]:
     return [{"file_path": path, "lines": sorted(at)} for path, at in sorted(lines.items())]
 
 
-def _users(adapter: Any, names: dict[str, str], uses: dict[str, list[Use]]) -> dict[str, dict[str, Any]]:
+def _users(adapter: Any, uses: dict[str, list[Use]]) -> dict[str, dict[str, Any]]:
     """The symbols whose code holds the uses that break or change; a use at module level is in no symbol."""
     settled = [(nid, u) for nid, found in uses.items() for u in found if u.verdict is not Verdict.UNCLEAR]
     symbols: dict[str, list[dict[str, Any]]] = {}
@@ -77,7 +78,7 @@ def _users(adapter: Any, names: dict[str, str], uses: dict[str, list[Use]]) -> d
         confidence = _REBOUND if use.verdict is Verdict.REBOUND else _PROVEN if use.certain else _BY_NAME
         row = out.setdefault(at["id"], {**at, "depth": 1, "via": "REMOVED", "path_confidence": confidence, "uses": set()})
         row["path_confidence"] = max(row["path_confidence"], confidence)
-        row["uses"].add(names[nid])
+        row["uses"].add(nid)
     return out
 
 

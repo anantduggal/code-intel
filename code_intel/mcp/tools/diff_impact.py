@@ -1,8 +1,7 @@
 """Diff impact tool implementation for the code-intelligence MCP server.
 
-Composes existing detect_changes and impact primitives into a single-call
-blast radius analysis for all changed symbols in a git diff.  One call:
-git ref in, full blast radius out.
+A single-call blast radius analysis for all changed symbols in a git diff, on the same reading of the diff as
+``code-intel diff-impact`` (:mod:`code_intel.pr.change_impact`).  One call: git ref in, full blast radius out.
 
 Eliminates the multi-step "detect_changes -> impact x N" workflow that
 LLM agents currently must orchestrate.
@@ -20,78 +19,21 @@ from code_intel.gitref import BadRef, bad_ref_message
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import diff_impact_hints
 from code_intel.mcp.scope import ScopeType
-from code_intel.mcp.tools.detect_changes import _get_changed_files, _is_graph_file, _map_files_to_nodes
+from code_intel.mcp.tools.detect_changes import _get_changed_files
 from code_intel.mcp.tools.impact import (
-    _TIER_LIKELY_AFFECTED,
-    _TIER_MAY_NEED_TESTING,
     _TIER_ORDER,
-    _TIER_WILL_BREAK,
-    _batch_bfs,
     _batch_process_lookup,
     _filter_tiers_by_scope,
 )
+from code_intel.pr.change_impact import Change, dependents, read_change
 
 logger = logging.getLogger(__name__)
 
-# Tier severity ordering for dedup (higher = more severe).
-_TIER_SEVERITY: dict[str, int] = {
-    _TIER_MAY_NEED_TESTING: 0,
-    _TIER_LIKELY_AFFECTED: 1,
-    _TIER_WILL_BREAK: 2,
-}
-
 # Maximum changed symbols to analyse before capping.
 _MAX_CHANGED_SYMBOLS = 25
-
-
-# ---------------------------------------------------------------------------
-# Merge / dedup helpers
-# ---------------------------------------------------------------------------
-
-
-def _merge_bfs_results(
-    per_symbol_tiers: dict[str, dict[str, list[dict[str, Any]]]],
-) -> tuple[dict[str, list[dict[str, Any]]], dict[str, set[str]]]:
-    """Merge multiple BFS tier dicts into one, keeping highest severity per symbol.
-
-    Args:
-        per_symbol_tiers: Mapping of root_symbol_id -> tier dict from ``_batch_bfs``.
-
-    Returns:
-        Tuple of (merged_tiers, root_map).
-        - merged_tiers: dict mapping tier names to lists of symbol dicts.
-        - root_map: dict mapping affected symbol_id to set of root symbol_ids
-          that caused it to appear.
-    """
-    # Track: symbol_id -> {sym dict, tier name, root set}
-    merged: dict[str, dict[str, Any]] = {}
-
-    for root_id, tiers in per_symbol_tiers.items():
-        for tier_name, symbols in tiers.items():
-            for sym in symbols:
-                sym_id = sym["id"]
-                existing = merged.get(sym_id)
-                if existing is None:
-                    merged[sym_id] = {
-                        "sym": sym,
-                        "tier": tier_name,
-                        "roots": {root_id},
-                    }
-                else:
-                    existing["roots"].add(root_id)
-                    if _TIER_SEVERITY[tier_name] > _TIER_SEVERITY[existing["tier"]]:
-                        existing["tier"] = tier_name
-                        existing["sym"] = sym  # keep the higher-severity entry data
-
-    # Reconstruct tier dict and root map
-    result: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
-    root_map: dict[str, set[str]] = {}
-
-    for entry in merged.values():
-        result[entry["tier"]].append(entry["sym"])
-        root_map[entry["sym"]["id"]] = entry["roots"]
-
-    return result, root_map
+# Removed names listed, and places listed for each.
+_MAX_REMOVED = 10
+_MAX_PLACES = 5
 
 
 def _rank_symbols_by_callers(
@@ -156,24 +98,24 @@ def format_diff_impact(
     """
     start = time.perf_counter()
     try:
-        all_changed = _get_changed_files(repo_path, ref)
+        _get_changed_files(repo_path, ref)  # refuses a ref that is no commit before any other git command sees it
     except BadRef as exc:
         return staleness_header + bad_ref_message(exc)
-    graph_files = [f for f in all_changed if _is_graph_file(f)]
-    symbols = _map_files_to_nodes(adapter, graph_files) if graph_files else []
+    change = read_change(adapter, repo_path, ref)
 
     parts: list[str] = [staleness_header] if staleness_header else []
-    if not symbols:
+    if not change.changed and not change.removed.listed:
         parts += ["# Diff Impact\n", "No changes detected.\n"]
         if include_hints:
             parts.append(diff_impact_hints(0, 0, False))
         return "\n".join(parts)
 
-    radius = _blast_radius(adapter, symbols, max_depth, scope)
+    radius = _blast_radius(adapter, change, max_depth, scope)
     logger.info(f"diff_impact completed in {time.perf_counter() - start:.3f}s")
     parts += _report_lines(radius, include)
     if include_hints:
-        parts.append(diff_impact_hints(_tier_total(radius.merged), len(radius.symbols), radius.capped))
+        found = _tier_total(radius.merged) + sum(len(_places(x)) for x in change.removed.listed)
+        parts.append(diff_impact_hints(found, len(radius.symbols), radius.capped))
     return "\n".join(parts)
 
 
@@ -182,6 +124,7 @@ class _BlastRadius:
     """What the traversal found: the changed symbols analysed (``_cap_changed``), each one's own tiers, and the tiers
     merged across them, with the processes those reach. Only the merged tiers are filtered by the scope."""
 
+    change: Change
     symbols: list[dict[str, Any]]
     capped: bool
     per_symbol: dict[str, dict[str, list[dict[str, Any]]]]
@@ -189,15 +132,23 @@ class _BlastRadius:
     processes: dict[str, list[str]]
 
 
-def _blast_radius(adapter: KuzuAdapter, symbols: list[dict[str, Any]], max_depth: int, scope: ScopeType) -> _BlastRadius:
+def _blast_radius(adapter: KuzuAdapter, change: Change, max_depth: int, scope: ScopeType) -> _BlastRadius:
     """Traverse from every changed symbol across all repositories. The scope then filters the merged tiers, and so the
     summary and the tier lists; each changed symbol's own tiers, in the per-symbol section, stay unfiltered."""
-    symbols, capped = _cap_changed(adapter, symbols)
-    per_symbol = {sym["id"]: _batch_bfs(adapter, sym["id"], max_depth) for sym in symbols}
-    merged, _root_map = _merge_bfs_results(per_symbol)
+    symbols, capped = _cap_changed(adapter, change.code)
+    found = dependents(adapter, symbols, change.removed, max_depth)
+    merged = tiers_of(found.merged)
     if scope is not None:
         merged = _filter_tiers_by_scope(merged, scope)
-    return _BlastRadius(symbols, capped, per_symbol, merged, _batch_process_lookup(adapter, merged))
+    return _BlastRadius(change, symbols, capped, found.per_seed, merged, _batch_process_lookup(adapter, merged))
+
+
+def tiers_of(merged: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """The rows of merged dependents by tier."""
+    out: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
+    for entry in merged.values():
+        out[entry["tier"]].append(entry["sym"])
+    return out
 
 
 def _cap_changed(adapter: KuzuAdapter, symbols: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
@@ -215,7 +166,7 @@ def _report_lines(radius: _BlastRadius, include: list[str] | None) -> list[str]:
     """The title, the one-line summary, then the sections ``include`` expands, in a fixed order."""
     sections, list_affected = _expanded(include)
     process_names = _process_names(radius.processes)
-    lines = [*_header_lines(len(radius.symbols), radius.capped), _summary_line(radius.merged, process_names), ""]
+    lines = [*_header_lines(radius), _summary_line(radius.merged, process_names), "", *_removed_lines(radius.change.removed.listed)]
     if "summary" in sections:
         lines += _tier_lists(radius.merged)
     if "processes" in sections:
@@ -235,17 +186,44 @@ def _expanded(include: list[str] | None) -> tuple[frozenset[str], bool]:
     return tags, False
 
 
-def _header_lines(changed_count: int, capped: bool) -> list[str]:
-    """The title, and the cap warning when the changed symbols were capped."""
-    if not capped:
-        return [f"# Diff Impact ({changed_count} changed symbols)\n"]
-    # Known wording bug, kept as it is: both counts are taken after the cap, so they repeat it ("25 of 25"), and the
-    # number of symbols the diff changed is lost.
-    return [
-        f"# Diff Impact ({changed_count} of {changed_count} symbols, capped at {_MAX_CHANGED_SYMBOLS})\n",
-        f"*{changed_count} changed symbols (showing top {_MAX_CHANGED_SYMBOLS} by caller count). "
-        "Use detect_changes for full list, then impact on specific symbols.*\n",
-    ]
+def _header_lines(radius: _BlastRadius) -> list[str]:
+    """The title, the cap warning when the changed symbols were capped, and how many changed in text alone."""
+    changed, code = len(radius.change.changed), len(radius.change.code)
+    if radius.capped:
+        lines = [
+            f"# Diff Impact ({_MAX_CHANGED_SYMBOLS} of {changed} symbols, capped at {_MAX_CHANGED_SYMBOLS})\n",
+            f"*{code} symbols changed in code (showing top {_MAX_CHANGED_SYMBOLS} by caller count). "
+            "Use detect_changes for full list, then impact on specific symbols.*\n",
+        ]
+    else:
+        lines = [f"# Diff Impact ({changed} changed symbols)\n"]
+    if changed > code:
+        lines.append(f"*{changed - code} changed in a way no caller can see (docstring, comment, layout, unused attribute): not traversed.*\n")
+    return lines
+
+
+def _places(removed: dict[str, Any]) -> list[str]:
+    """Every ``file:line`` that still uses a removed definition, those that break first."""
+    return [f"{ref['file_path']}:{line}" for key in ("referenced_by", "unclear") for ref in removed[key] for line in ref["lines"]]
+
+
+def _removed_lines(removed: list[dict[str, Any]]) -> list[str]:
+    """What the diff removed and code still uses. It is always shown: a use at module level is in no tier, and one on an
+    object of unknown class is in none either."""
+    lines: list[str] = []
+    for key, title in (("referenced_by", "Removed, but still used"), ("unclear", "Removed names used on objects of unknown class")):
+        used = [x for x in removed if x[key]]
+        if not used:
+            continue
+        lines.append(f"## {title} ({len(used)})\n")
+        for x in used[:_MAX_REMOVED]:
+            at = _places({"referenced_by": x[key], "unclear": []})
+            more = f" (+{len(at) - _MAX_PLACES} more)" if len(at) > _MAX_PLACES else ""
+            lines.append(f"- {x['name']} (was {x['file_path']}:{x['old_line']}): {', '.join(at[:_MAX_PLACES])}{more}")
+        if len(used) > _MAX_REMOVED:
+            lines.append(f"- … and {len(used) - _MAX_REMOVED} more names")
+        lines.append("")
+    return lines
 
 
 def _tier_total(tiers: dict[str, list[dict[str, Any]]]) -> int:

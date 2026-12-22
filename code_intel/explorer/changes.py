@@ -2,9 +2,8 @@
 
 Why a module and not cypher from the page: the answer starts with ``git diff``, which cypher cannot run, and it has
 to be the ``diff_impact`` tool's answer, not a look-alike. So it composes that tool's own pieces: changed files
-(``_get_changed_files``, which refuses a ref that is not a commit-ish before git sees it), the symbols defined in
-them, one ``_batch_bfs`` per changed symbol (the 25 most-called when there are more, as the tool does), merged
-keeping each symbol's most severe tier. The tool prints counts and names; the page needs the lists, plus which
+(``_get_changed_files``, which refuses a ref that is not a commit-ish before git sees it), the symbols the diff touches
+(``read_change``) and what depends on them (``dependents``, from the 25 most-called when there are more). The tool prints counts and names; the page needs the lists, plus which
 changed symbols reach each affected one, to draw and to explain them.
 """
 
@@ -17,10 +16,10 @@ from code_intel.gitref import BadRef, bad_ref_message
 from code_intel.mcp.tools.detect_changes import (
     _get_changed_files,
     _is_graph_file,
-    _map_files_to_nodes,
 )
-from code_intel.mcp.tools.diff_impact import _cap_changed, _merge_bfs_results
-from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs
+from code_intel.mcp.tools.diff_impact import _cap_changed, tiers_of
+from code_intel.mcp.tools.impact import _TIER_ORDER
+from code_intel.pr.change_impact import dependents, read_change
 
 # The page draws at most this many of each list; counts stay complete. Same cap as the impact overlay.
 CHANGES_MAX_SYMBOLS = 2000
@@ -40,10 +39,12 @@ def changes_payload(adapter: KuzuAdapter, repo_path: str, ref: str | None, max_d
         graph_files, other_files = _changed_graph_files(repo_path, ref)
     except BadRef as exc:
         return {"status": "bad_ref", "error": bad_ref_message(exc).strip().replace("**", "")}
-    changed = _map_files_to_nodes(adapter, graph_files) if graph_files else []
-    roots, _capped = _cap_changed(adapter, changed)  # the tool's most-called few when there are more
-    merged, root_map = _merge_bfs_results({s["id"]: _batch_bfs(adapter, s["id"], depth) for s in roots})
-    affected = _affected_rows(merged, root_map, {s["id"] for s in changed})
+    change = read_change(adapter, repo_path, ref)
+    changed = change.changed
+    roots, _capped = _cap_changed(adapter, change.code)  # the tool's most-called few when there are more
+    found = dependents(adapter, roots, change.removed, depth).merged
+    merged = tiers_of(found)
+    affected = _affected_rows(merged, {sid: e["roots"] for sid, e in found.items()}, {s["id"] for s in changed})
     return {
         "status": "ok",
         "ref": ref,

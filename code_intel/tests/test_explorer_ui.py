@@ -262,19 +262,21 @@ def test_dead_code_overlay_selects_what_the_dead_code_tool_reports(db):
 
 
 def _git_repo_with_a_change(root: Path) -> dict[str, str]:
-    """Commit the fixture's three files, then edit shop/orders.py in the working tree (a neutral, isolated git)."""
+    """Commit the fixture's three files, then edit every function of shop/orders.py in the working tree (a neutral,
+    isolated git)."""
     import os
     import subprocess
 
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "shop",
            "GIT_AUTHOR_EMAIL": "shop@example.invalid", "GIT_COMMITTER_NAME": "shop",
            "GIT_COMMITTER_EMAIL": "shop@example.invalid"}
+    orders = "".join(f"def {name}():\n    return 1\n\n\n" for name in ("place_order", "cancel_order", "order_total"))
     for rel in ("shop/cart.py", "shop/orders.py", "shop/odd.py"):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        (root / rel).write_text("# v1\n")
+        (root / rel).write_text(orders if rel == "shop/orders.py" else "# v1\n")
     for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "v1"]):
         subprocess.run(["git", *cmd], cwd=root, check=True, env=env)
-    (root / "shop/orders.py").write_text("# v2\n")
+    (root / "shop/orders.py").write_text(orders.replace("return 1", "return 2"))
     return env
 
 

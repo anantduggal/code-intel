@@ -31,21 +31,16 @@ from code_intel.advanced.tests_for import SelectedTest, Selector
 from code_intel.cli_graph.queries import (
     TIER_KEYS,
     _slim,
-    hub_scores,
-    merge_tiers,
     sort_affected,
 )
 from code_intel.graph_diff import load_graph
-from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _classify_tier, _is_test_path
+from code_intel.mcp.tools.impact import _TIER_ORDER, _is_test_path
+from code_intel.pr.change_impact import Change, dependents, read_change
 from code_intel.pr.diff import (
     FileDiff,
     line_in_diff,
     read_diff,
-    touched_in_graph,
 )
-from code_intel.pr.removed import RemovedImpact, removed_impact
-from code_intel.review.removed_uses import unnoticed
-from code_intel.review.touched import Touched, range_diff, touched_symbols
 
 #: A changed symbol with at least this many direct callers is a hub.
 HUB_MIN_CALLERS = 8
@@ -131,14 +126,10 @@ def build_report(
     """Build the report for the diff ``spec`` names in ``repo``."""
     t0 = time.perf_counter()
     diffs = read_diff(repo, spec)
-    two_sided = range_diff(Path(repo), spec)
-    touched = touched_symbols(Path(repo), two_sided)
-    changed = _changed(adapter, touched)
-    unseen = unnoticed(adapter, Path(repo), two_sided, {t.node.id: t.dropped for t in touched.symbols})
-    code = [c for c in changed if c["change"] != "text" and c["id"] not in unseen]  # a docstring breaks no caller
-    seeds = _seeds(code, max_seeds)
-    removed = removed_impact(adapter, repo, two_sided, touched.removed)
-    tiers, outside, importers = _affected(adapter, code, seeds, removed, diffs, depth)
+    change = read_change(adapter, repo, spec)
+    changed, removed = change.changed, change.removed
+    seeds = _seeds(change.code, max_seeds)
+    tiers, outside, importers = _affected(adapter, change, seeds, diffs, depth)
     infos = node_infos(adapter, [c["id"] for c in changed])
     # One selection for the tests to run and every hub: each source file and test fact is read once, not per hub.
     selector = Selector(_selection_graph(adapter), roots={"": Path(repo)})  # graph paths are relative to the repo
@@ -159,7 +150,7 @@ def build_report(
         "tests": tests,
         "removed": removed.listed,
         "traversed": len(seeds),
-        "capped": len(code) > len(seeds),
+        "capped": len(change.code) > len(seeds),
         "depth": depth,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000),
     }
@@ -178,63 +169,29 @@ def _files(diffs: list[FileDiff]) -> list[dict[str, Any]]:
     return [{"path": d.path or d.old_path, "status": d.status, "added": d.added_lines, "removed": d.removed_lines} for d in diffs]
 
 
-def _changed(adapter: Any, touched: Touched) -> list[dict[str, Any]]:
-    """The symbols the diff touches, each with how many callers it has."""
-    changed = touched_in_graph(adapter, touched.symbols)
-    callers_n = hub_scores(adapter, [c["id"] for c in changed])
-    for c in changed:
-        c["callers"] = callers_n.get(c["id"], 0)
-    return changed
-
-
 def _affected(
-    adapter: Any, changed: list[dict[str, Any]], seeds: list[dict[str, Any]], removed: RemovedImpact, diffs: list[FileDiff], depth: int
+    adapter: Any, change: Change, seeds: list[dict[str, Any]], diffs: list[FileDiff], depth: int
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], list[dict[str, Any]]]:
     """What depends on the seeds or still uses what was removed, by tier; the direct callers outside the diff; the files
     that import changed code (module-level dependents, kept apart). A changed symbol is a dependent only when it breaks."""
-    merged = merge_tiers({s["id"]: _batch_bfs(adapter, s["id"], depth) for s in seeds})
-    for sid in _constructing(adapter, [s["id"] for s in seeds if s["name"] == "__init__"]) & merged.keys():
-        merged[sid]["sym"] = {**merged[sid]["sym"], "depth": 1, "via": "CALLS"}
-    name_of = {c["id"]: c["name"] for c in changed}
+    merged = dependents(adapter, seeds, change.removed, depth).merged
+    code = {c["id"]: c["name"] for c in change.code}
+    name_of = code | change.removed.names
     tiers: dict[str, list[dict[str, Any]]] = {TIER_KEYS[t]: [] for t in _TIER_ORDER}
     outside: list[dict[str, Any]] = []
     importers: list[dict[str, Any]] = []
-    _add_users(merged, removed.users)
     for sid, entry in merged.items():
-        if sid in name_of and entry["sym"]["via"] != "REMOVED":
+        if sid in code and entry["sym"]["via"] != "REMOVED":
             continue
         row = _row(entry, name_of, diffs)
         if entry["sym"].get("kind") == "File":
             importers.append(row)
             continue
         tiers[row["tier"]].append(row)
-        if entry["sym"]["depth"] == 1 and not row["in_diff"] and sid not in name_of:
+        if entry["sym"]["depth"] == 1 and not row["in_diff"] and sid not in code:
             outside.append(row)
     outside.sort(key=_outside_order)
     return {key: sort_affected(rows) for key, rows in tiers.items()}, outside, importers
-
-
-def _add_users(merged: dict[str, dict[str, Any]], users: dict[str, dict[str, Any]]) -> None:
-    """Put the code that uses removed definitions among the dependents; one already there keeps what it reaches."""
-    for sid, row in users.items():
-        tier = _classify_tier(row["path_confidence"])
-        have = merged.setdefault(sid, {"sym": row, "tier": tier, "roots": set()})
-        have["roots"] |= row["uses"]
-        if row["path_confidence"] >= have["sym"]["path_confidence"]:
-            have["sym"], have["tier"] = row, tier
-
-
-def _constructing(adapter: Any, inits: list[str]) -> set[str]:
-    """The code that builds an object with one of these ``__init__``: the graph has it call the class, and the class
-    call the ``__init__``, but it is the ``__init__``'s direct caller."""
-    if not inits:
-        return set()
-    rows = adapter.query(
-        "MATCH (s:CodeNode)-[r:CodeRelation]->(c:CodeNode)-[q:CodeRelation]->(i:CodeNode) "
-        "WHERE i.id IN $inits AND c.kind = 'Class' AND r.type = 'CALLS' AND q.type = 'CALLS' RETURN DISTINCT s.id",
-        {"inits": inits},
-    )
-    return {r[0] for r in rows}
 
 
 def _row(entry: dict[str, Any], name_of: dict[str, Any], diffs: list[FileDiff]) -> dict[str, Any]:

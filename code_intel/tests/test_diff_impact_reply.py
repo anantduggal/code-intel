@@ -17,6 +17,7 @@ from code_intel.mcp.scope import ScopeType
 from code_intel.mcp.tools import diff_impact
 from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.models import Edge, Node
+from code_intel.tests.graph_fixture import whole_files
 
 
 def _function(graph: KnowledgeGraph, path: str, name: str, line: int) -> str:
@@ -52,6 +53,7 @@ def reply(
     scope: ScopeType = None,
 ) -> str:
     monkeypatch.setattr(diff_impact, "_get_changed_files", lambda repo, ref: list(changed))
+    monkeypatch.setattr(diff_impact, "read_change", lambda graph, repo, ref: whole_files(graph, changed))
     return format_diff_impact(adapter, "/repo", "HEAD~1", 3, "", include_hints=False, include=include, scope=scope)
 
 
@@ -88,10 +90,9 @@ def test_more_than_25_changes_are_capped_and_the_title_says_so(tmp_path, monkeyp
     graph = KnowledgeGraph()
     for i in range(26):
         _function(graph, "many.py", f"f{i:02d}", i + 1)
-    # The counts are taken after the cap, so they repeat it ("25 of 25"): a known wording bug, pinned as it is.
     assert reply(_load(graph, tmp_path), monkeypatch, ["many.py"]) == (
-        "# Diff Impact (25 of 25 symbols, capped at 25)\n\n"
-        "*25 changed symbols (showing top 25 by caller count). "
+        "# Diff Impact (25 of 26 symbols, capped at 25)\n\n"
+        "*26 symbols changed in code (showing top 25 by caller count). "
         "Use detect_changes for full list, then impact on specific symbols.*\n\n"
         "**0 symbols affected** -- 0 processes impacted\n"
     )

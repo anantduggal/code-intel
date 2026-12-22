@@ -12,9 +12,19 @@ import subprocess
 from pathlib import Path
 
 from code_intel.constants import EdgeType
+from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
+from code_intel.pr.change_impact import Change
+from code_intel.pr.diff import symbols_in_files
+from code_intel.pr.removed import RemovedImpact
 
 _GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def whole_files(adapter: KuzuAdapter, paths: list[str]) -> Change:
+    """The change that touched the code of every symbol of *paths*, for a graph with no repository behind it."""
+    rows = [{**s, "change": "modified", "lines_changed": 1, "callers": 0} for s in symbols_in_files(adapter, paths)]
+    return Change(rows, rows, RemovedImpact([], {}, {}))
 
 
 def write_repo(root: Path, files: dict[str, str]) -> Path:

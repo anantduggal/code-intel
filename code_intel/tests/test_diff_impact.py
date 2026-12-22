@@ -1,7 +1,7 @@
 """Tests for the diff_impact tool: merge/dedup, symbol cap, include parameter, hints.
 
 Tests cover:
-  - _merge_bfs_results: deduplication keeping highest severity per symbol, root tracking
+  - merge_tiers: deduplication keeping highest severity per symbol, root tracking
   - _rank_symbols_by_callers: ordering by inbound CALLS edge count
   - format_diff_impact: integration tests with mocked git, real KuzuDB
   - diff_impact_hints: hint suppression via include_hints parameter
@@ -12,13 +12,17 @@ from __future__ import annotations
 from typing import Any, cast
 from unittest.mock import patch
 
+import pytest
+
+from code_intel.cli_graph.queries import merge_tiers
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
+from code_intel.mcp.tools import diff_impact
 from code_intel.mcp.tools.diff_impact import (
-    _merge_bfs_results,
     _rank_symbols_by_callers,
     format_diff_impact,
+    tiers_of,
 )
 from code_intel.mcp.tools.impact import (
     _TIER_LIKELY_AFFECTED,
@@ -27,14 +31,27 @@ from code_intel.mcp.tools.impact import (
     _TIER_WILL_BREAK,
 )
 from code_intel.models import Edge, Node
+from code_intel.tests.graph_fixture import whole_files
 
 # ---------------------------------------------------------------------------
-# Unit tests: _merge_bfs_results
+# Unit tests: the merged tiers
 # ---------------------------------------------------------------------------
 
 
-class TestMergeBfsResults:
-    """Unit tests for _merge_bfs_results dedup logic (no KuzuDB needed)."""
+def _merged(per_symbol):
+    """The merged tiers, and the changed symbols that reach each one."""
+    found = merge_tiers(per_symbol)
+    return tiers_of(found), {sid: e["roots"] for sid, e in found.items()}
+
+
+@pytest.fixture(autouse=True)
+def _every_symbol_of_the_changed_files(monkeypatch):
+    """No repository is behind these graphs: the diff is read as touching all of each changed file."""
+    monkeypatch.setattr(diff_impact, "read_change", lambda graph, repo, ref: whole_files(graph, diff_impact._get_changed_files(repo, ref)))
+
+
+class TestMergedTiers:
+    """Unit tests for the merge's dedup logic (no KuzuDB needed)."""
 
     def _make_sym(self, sym_id: str, name: str, **kwargs: Any) -> dict[str, Any]:
         """Create a minimal BFS symbol dict."""
@@ -64,7 +81,7 @@ class TestMergeBfsResults:
                 _TIER_MAY_NEED_TESTING: [],
             },
         }
-        merged, _ = _merge_bfs_results(per_symbol_tiers)
+        merged, _ = _merged(per_symbol_tiers)
 
         # X should be in WILL BREAK (higher severity)
         will_break_ids = {s["id"] for s in merged[_TIER_WILL_BREAK]}
@@ -89,14 +106,14 @@ class TestMergeBfsResults:
                 _TIER_MAY_NEED_TESTING: [],
             },
         }
-        merged, root_map = _merge_bfs_results(per_symbol_tiers)
+        merged, root_map = _merged(per_symbol_tiers)
 
         assert "x.py:x:Function" in root_map
         assert root_map["x.py:x:Function"] == {"root_a", "root_b"}
 
     def test_empty_input(self):
         """Empty per_symbol_tiers returns empty tier dict."""
-        merged, root_map = _merge_bfs_results({})
+        merged, root_map = _merged({})
 
         for tier in _TIER_ORDER:
             assert merged[tier] == []
@@ -118,7 +135,7 @@ class TestMergeBfsResults:
                 _TIER_MAY_NEED_TESTING: [],
             },
         }
-        merged, _ = _merge_bfs_results(per_symbol_tiers)
+        merged, _ = _merged(per_symbol_tiers)
 
         assert len(merged[_TIER_WILL_BREAK]) == 1
         assert merged[_TIER_WILL_BREAK][0]["id"] == "a.py:a:Function"
@@ -140,7 +157,7 @@ class TestMergeBfsResults:
                 _TIER_MAY_NEED_TESTING: [],
             },
         }
-        merged, _ = _merge_bfs_results(per_symbol_tiers)
+        merged, _ = _merged(per_symbol_tiers)
 
         likely_ids = {s["id"] for s in merged[_TIER_LIKELY_AFFECTED]}
         assert "x.py:x:Function" in likely_ids
