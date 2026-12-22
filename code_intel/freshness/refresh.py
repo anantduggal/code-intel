@@ -643,8 +643,7 @@ def _reparse(
         stage("parse")
         python = (changes.be_paths | {f for f in cascade if f.endswith(".py")}) - changes.be_gone
         work.graph, symbols = parse_repo(work.graph, repo_path, changed_files=python)
-        for _qname, node in symbols.items():
-            work.symbols.add(node)
+        work.symbols.merge(symbols)
     if not changes.fe.is_empty and frontend_root:
         _reparse_frontend(work, changes, cascade, frontend_root, scan, log)
 
@@ -715,8 +714,7 @@ def _reparse_frontend(
             graph.add_edge(edge)
     stage("parse")
     work.graph, symbols = parse_ts_repo(graph, frontend_root, changed_files=_frontend_reprocess(changes, cascade))
-    for _qname, node in symbols.items():
-        work.symbols.add(node)
+    work.symbols.merge(symbols)
 
 
 def _resolve_python_imports(work: SourceState, files: set[str], repo_path: Path, held: Iterable[str], log: Log) -> set[str]:

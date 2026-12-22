@@ -24,4 +24,5 @@
 # path written as text names a definition (2026-12-22).
 # 15: a name that comes through ``__all__`` from star
 # imports in branches may be each of them (2026-12-22).
-GRAPH_FORMAT = 15
+# 16: a module has its name back when the package beside it goes, which an update had lost (2026-12-22).
+GRAPH_FORMAT = 16

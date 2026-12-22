@@ -60,8 +60,8 @@ class WorkspaceGraph:
         self._add_edges(repo.graph, move)
         self._add_mount_folders(repo)
         self._hang_top_level_under_mount(repo.mount, added)
-        # SymbolTable has no values(); a symbol follows its node to the mount, or is dropped with it.
-        for _qname, node in repo.symtab.items():
+        # a symbol follows its node to the mount, or is dropped with it
+        for node in repo.symtab.definitions():
             kept = self.graph.get_node(move.ids.get(node.id, ""))
             if kept is not None:
                 self.symtab.add(kept)
