@@ -160,6 +160,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- A review prints only what is meant for you. Each one printed two lines, "Files that git does not hold in ... are not
+  known", about the folders in which it reads the two commits. Its findings were not touched. A build with `--frontend` no
+  longer reports two feature-flag files as missing in a project that has none.
+- A build no longer says that a right graph "may be too shallow for impact analysis", nor prints how deep calls go from
+  entry points. Both looked at web routes only, so a project without routes read four zeros.
 
 - `code-intel review` in a shallow clone, as many CI jobs make one, could report that a change undoes a recent fix when
   it does not. git names the commit where the clone's history starts for every older line, and when that commit was a
@@ -262,6 +267,7 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Each pull request now adds a separate release note. The release process combines the notes into the changelog.
 - **Finding routes and the tests that request them takes less work** (on Django, 23% fewer instructions for that stage
   of a one-file update). The framework plug-ins find syntax nodes with a tree-sitter query, and a request is compared
   only with routes of its length.
