@@ -6,9 +6,11 @@ from collections.abc import Callable
 
 import pytest
 
+from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph, call_pairs
+from pipeline.call_tracer import MAY_RUN
 
 CORE = "class Client:\n    def get(self):\n        return 1\n\n\ndef fetch():\n    return Client()\n"
 USE = "import pkg\n\n\ndef use():\n    client = pkg.Client()\n    client.get()\n    pkg.fetch()\n"
@@ -142,3 +144,71 @@ def test_the_last_star_import_wins_at_every_depth(tmp_path):
 def test_a_long_chain_of_star_imports(tmp_path):
     chain = {f"m{i}.py": f"from m{i + 1} import *\n" for i in range(400)}
     assert _users(tmp_path, {**chain, "m400.py": TOOL}, "m0") == {"m0": {"m400.py"}}
+
+
+OPTIONAL = "try:\n    from ._fast import *\nexcept ImportError:\n    from ._core import *\n"
+SETTINGS = "from ._core import *\n\ntry:\n    from ._fast import *\nexcept ImportError:\n    pass\n"
+ASKS = {
+    "dotted": PLAIN,
+    "by name": "from pkg import fetch\n\n\ndef use():\n    fetch()\n",
+    "by a star": "from pkg import *\n\n\ndef use():\n    fetch()\n",
+}
+SURE_CORE, SURE_FAST = {("_core.py:fetch", 1.0)}, {("_fast.py:fetch", 1.0)}
+EITHER = {("_core.py:fetch", MAY_RUN), ("_fast.py:fetch", MAY_RUN)}
+CHOICES = {
+    "in try and except": ({"__init__": OPTIONAL, "_fast": OTHER}, EITHER),
+    "an override that may be missing": ({"__init__": SETTINGS, "_fast": OTHER}, EITHER),
+    "in if and else": ({"__init__": "import os\n\nif os.name == 'nt':\n    from ._fast import *\nelse:\n    from ._core import *\n", "_fast": OTHER}, EITHER),
+    "behind another star": ({"__init__": "from ._api import *\n", "_api": OPTIONAL, "_fast": OTHER}, EITHER),
+    "only one has the name": ({"__init__": OPTIONAL, "_fast": "x = 1\n"}, SURE_CORE),
+    "one that is not in the repository": ({"__init__": OPTIONAL}, {("_core.py:fetch", MAY_RUN)}),
+    "a later one that is not in the repository": ({"__init__": "from ._core import *\nfrom os.path import *\n"}, {("_core.py:fetch", MAY_RUN)}),
+    "an earlier one that is not in the repository": ({"__init__": "from os.path import *\nfrom ._core import *\n"}, SURE_CORE),
+    "a branch, then one for sure": ({"__init__": OPTIONAL + "\nfrom ._fast import *\n", "_fast": OTHER}, SURE_FAST),
+}  # fmt: skip
+
+
+def _links(graph: KnowledgeGraph) -> set[tuple[str, float]]:
+    calls = [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.source_id == "app.py:use:Function"]
+    return {(e.target_id.removeprefix("pkg/").rsplit(":", 1)[0], e.confidence) for e in calls}
+
+
+@pytest.mark.parametrize("app", ASKS.values(), ids=ASKS)
+@pytest.mark.parametrize(("package", "links"), CHOICES.values(), ids=CHOICES)
+def test_star_imports_of_which_one_runs(tmp_path, package, links, app):
+    files = {"app.py": app, **{f"pkg/{name}.py": text for name, text in {"_core": CORE, **package}.items()}}
+    assert _links(build_python_graph(tmp_path, files, dead_code=False)) == links
+
+
+LISTS = {
+    "an empty list": ("__all__ = []\n", SURE_CORE),
+    "a list set again": ('__all__ = ["fetch"]\n__all__ = ["x"]\n', SURE_CORE),
+    "a list set again, with it": ('__all__ = ["x"]\n__all__ = ["fetch"]\n', SURE_FAST),
+    "a list added to": ('__all__ = ["x"]\n__all__ += ["fetch"]\n', SURE_FAST),
+}
+
+
+@pytest.mark.parametrize("app", ASKS.values(), ids=ASKS)
+@pytest.mark.parametrize(("listed", "links"), LISTS.values(), ids=LISTS)
+def test_a_star_import_takes_what_the_last_list_holds(tmp_path, listed, links, app):
+    init = "from ._core import *\nfrom ._fast import *\n"
+    files = {"pkg/__init__.py": init, "pkg/_core.py": CORE, "pkg/_fast.py": listed + "x = 1\n" + OTHER, "app.py": app}
+    assert _links(build_python_graph(tmp_path, files, dead_code=False)) == links
+
+
+@pytest.mark.parametrize("app", ASKS.values(), ids=ASKS)
+def test_an_update_follows_an_optional_star_import(tmp_path, app):
+    steps = run_replay(
+        tmp_path,
+        [
+            ("both", _writer({"pkg/__init__.py": OPTIONAL, "pkg/_core.py": CORE, "pkg/_fast.py": OTHER, "app.py": app})),
+            ("the first drops the name", _writer({"pkg/_fast.py": "x = 1\n"})),
+            ("the first has it again", _writer({"pkg/_fast.py": OTHER})),
+            ("a list hides it", _writer({"pkg/_fast.py": "__all__ = []\n" + OTHER})),
+            ("no branch any more", _writer({"pkg/__init__.py": STAR, "pkg/_fast.py": OTHER})),
+        ],
+    )
+    assert [_links(s.full) for s in steps] == [EITHER, SURE_CORE, EITHER, SURE_CORE, SURE_CORE]
+    for step in steps[1:]:
+        assert step.incremental_path_taken, step.name
+        assert _links(step.incremental) == _links(step.full), step.name

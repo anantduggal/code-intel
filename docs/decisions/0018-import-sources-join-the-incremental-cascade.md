@@ -95,4 +95,5 @@ All numbers are from one Mac (UNAUDITED).
   (`from . import errors`). Every file typed through those modules is then re-traced when the package's
   `__init__.py` changes: 128 files, about as long as a full build. That is one commit in 45 of rich's history and one
   in 40 of click's. The third alternative above removes this cost.
-- **Star imports** (`from pkg import *`) are not followed by the resolver, so they record nothing.
+- **Star imports** (`from pkg import *`) make each module read for the names they bring an import source: `pkg` and
+  the modules its own star imports name.

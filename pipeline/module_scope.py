@@ -32,10 +32,16 @@ class ModuleScope:
     stars: tuple[tuple[int, str], ...]  # (dots, module) of each ``from module import *``
     dynamic: bool  # a module ``__getattr__`` or ``globals()``/``exec``: any name may be bound
     listed: frozenset[str] | None = None  # the names in ``__all__``; None without one, or when it can't be read in full
+    branched: bool = False  # an import stands in an ``if``, a ``try``, ...: it may not run, or not last
 
     def gives(self, name: str) -> bool:
         """Whether ``from module import *`` takes *name*, if the module binds it."""
         return name in self.listed if self.listed is not None else not name.startswith("_")
+
+    @property
+    def given(self) -> frozenset[str]:
+        """The names ``from module import *`` takes, without those that only the module's own star imports bring."""
+        return self.listed if self.listed is not None else frozenset(n for n in self.names | self.imports.keys() if self.gives(n))
 
 
 _cache: dict[tuple[str, int, int], ModuleScope | None] = {}
@@ -70,30 +76,37 @@ def module_scope(tree: ast.Module) -> ModuleScope:
     source order, so a later import of a name replaces an earlier one, as running the module would."""
     found = _Bindings()
     stack: list[ast.AST] = list(reversed(tree.body))
+    top = set(tree.body)
+    branched = False
     while stack:
-        stack.extend(reversed(found.add(stack.pop())))
+        node = stack.pop()
+        branched = branched or (isinstance(node, ast.ImportFrom) and node not in top)
+        stack.extend(reversed(found.add(node)))
     found.names.update(n for g in ast.walk(tree) if isinstance(g, ast.Global) for n in g.names)
     names = frozenset(found.names - found.imports.keys())
-    return ModuleScope(names, found.imports, tuple(found.stars), _is_dynamic(tree), _listed(tree))
+    return ModuleScope(names, found.imports, tuple(found.stars), _is_dynamic(tree), _listed(tree), branched)
 
 
 def _listed(tree: ast.Module) -> frozenset[str] | None:
-    """The names ``__all__`` holds, when every statement that names it is a plain list or tuple of strings, set once
-    and added to with ``+=``."""
-    listed: set[str] = set()
+    """The names ``__all__`` holds, when every statement that names it is a plain list or tuple of strings that sets it
+    or is added to it with ``+=``."""
+    listed: set[str] | None = None
     uses = sum(isinstance(n, ast.Name) and n.id == "__all__" for n in ast.walk(tree))
     for node in tree.body:
-        targets = (
-            node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, (ast.AugAssign, ast.AnnAssign)) else []
-        )
+        if not isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         if not any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
             continue
         items = node.value.elts if isinstance(node.value, (ast.List, ast.Tuple)) else None
-        if items is None or not all(isinstance(i, ast.Constant) and isinstance(i.value, str) for i in items):
+        if items is None:
             return None
-        listed.update(i.value for i in items)
+        names = [i.value for i in items if isinstance(i, ast.Constant) and isinstance(i.value, str)]
+        if len(names) < len(items):
+            return None
+        listed = {*names, *((listed or ()) if isinstance(node, ast.AugAssign) else ())}
         uses -= 1
-    return frozenset(listed) if listed and not uses else None
+    return frozenset(listed) if listed is not None and not uses else None
 
 
 @dataclass

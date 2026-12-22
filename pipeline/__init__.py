@@ -20,4 +20,6 @@
 # the repository is not read (2026-12-22). 11: nor is one behind a link to a file that git ignores (2026-12-22).
 # 12: rebuild databases whose compressed columns could have been damaged by an update (2026-12-22).
 # 13: a project file behind a link that leads out of the repository is not read either (2026-12-22).
-GRAPH_FORMAT = 13
+# 14: a name is followed through star imports and through packages in ``src/``, ``lib/`` and beside a script, and a dotted
+# path written as text names a definition (2026-12-22).
+GRAPH_FORMAT = 14

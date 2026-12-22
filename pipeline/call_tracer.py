@@ -454,6 +454,9 @@ class _Imports(Mapping[tuple[str, str], str]):
         self._several = several
         self._ways = ways
 
+    def is_choice(self, key: tuple[str, str]) -> bool:
+        return key in self._several
+
     def choice(self, key: tuple[str, str]) -> ImportChoice | None:
         """What a name bound by several imports is, else None."""
         found = self._several.get(key)
@@ -2593,7 +2596,7 @@ class _ClassResolver:
             if here in seen or scope is None:
                 continue
             seen.add(here)
-            if name in scope.names or name in scope.imports:
+            if name in scope.names or name in scope.imports or self.imports.is_choice((here, name)):
                 return here if here != file_path else None
             for dots, module in scope.stars:  # the last one is looked at first
                 source = self._module_files.find(here, dots, module)

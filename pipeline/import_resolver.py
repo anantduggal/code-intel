@@ -10,8 +10,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import sys
-from collections.abc import Generator, Iterable
-from dataclasses import dataclass, field
+from collections.abc import Generator, Iterable, Iterator
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +22,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
-from pipeline.module_scope import read_module_scope
+from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
 from pipeline.py_imports import ImportChoice, import_bindings
 from pipeline.scan import leads_out
@@ -149,12 +149,13 @@ def resolve_imports(
     module_scope_pairs: set[tuple[str, str, str | None]] = set()
     choices = _ImportChoices(graph)
     bound: dict[str, list[str]] = {path: [] for path in sources}  # file -> all that a reader of its imports can see
-    for imp in sorted(all_imports, key=lambda i: i.deferred):
+    for imp in _with_star_names(sorted(all_imports, key=lambda i: i.deferred), modules, repo_path, sources):
+        module_file = modules.find(imp.source_file, imp.dot_count, imp.module_path)
         if imp.is_star:
-            found = modules.find(imp.source_file, imp.dot_count, imp.module_path)
-            bound[imp.source_file].append(repr(("*", imp.dot_count, imp.module_path, found)))  # what a reader's lookup follows
+            bound[imp.source_file].append(repr(("*", imp.dot_count, imp.module_path, module_file)))  # what a reader's lookup follows
+        if imp.is_star and not imp.imported_names:
             continue
-        edges = _resolve_import(
+        edges = [] if imp.is_star and module_file is None else _resolve_import(
             imp,
             modules,
             suffix_index,
@@ -165,7 +166,9 @@ def resolve_imports(
             reexports,
         )
         sources[imp.source_file] |= reexports.take() | modules.deciding(imp.source_file, imp.dot_count, imp.module_path)
-        choices.add(imp, edges, modules.find(imp.source_file, imp.dot_count, imp.module_path))
+        choices.add(imp, edges, module_file)
+        if imp.is_star:  # the names it binds are looked up when one is used (``_ClassResolver.star_member``)
+            continue
         for edge in edges:
             if edge.metadata.pop("unbound", False):
                 _record_unbound(graph, edge, imp)
@@ -187,6 +190,85 @@ def resolve_imports(
         graph.set_import_digest(path, hashlib.sha256("\n".join(sorted(seen)).encode()).hexdigest()[:16])
 
     return graph
+
+
+def _with_star_names(imports: list[RawImport], modules: ModuleFiles, repo_path: Path, sources: dict[str, set[str]]) -> Iterator[RawImport]:
+    """The imports, a star import at module scope with the names it binds, so that it is a choice for each like a named
+    import. One whose module cannot be read may bind any name that another star import of the file does. Where every
+    import on the way runs there is no choice: the names are looked up when one is used."""
+    star_names = _StarNames(modules, repo_path)
+    stars: dict[str, list[tuple[RawImport, _Given]]] = {}
+    for imp in imports:
+        if imp.is_star and not imp.deferred:
+            given = star_names.of(modules.find(imp.source_file, imp.dot_count, imp.module_path))
+            sources[imp.source_file] |= given.read
+            stars.setdefault(imp.source_file, []).append((imp, given))
+    named: dict[int, list[RawImport]] = {}
+    for path, found in stars.items():
+        if not any(imp.branch or given.branched or not given.all_known for imp, given in found):
+            continue
+        scope = read_module_scope(repo_path / path)
+        every = {name for _, given in found for name in given.names} - (scope.names if scope is not None else set())
+        for imp, given in found:
+            known = [(name, None) for name in sorted(every & given.names)]
+            maybe = [] if given.all_known else [(name, None) for name in sorted(every - given.names)]
+            named[id(imp)] = [replace(imp, imported_names=known), replace(imp, imported_names=maybe, branch=True)]
+    for imp in imports:
+        yield from named.get(id(imp), [imp])
+
+
+@dataclass(frozen=True)
+class _Given:
+    """What ``from module import *`` binds: the names, whether these are all, the modules read to know it, and whether an
+    import in one of them may not run."""
+
+    names: frozenset[str] = frozenset()
+    all_known: bool = False
+    read: frozenset[str] = frozenset()
+    branched: bool = False
+
+
+class _StarNames:
+    """The names each module gives to a star import, its own star imports followed. Worked out once per module."""
+
+    def __init__(self, modules: ModuleFiles, repo_path: Path) -> None:
+        self._modules = modules
+        self._repo_path = repo_path
+        self._given: dict[str, _Given] = {}
+
+    def of(self, module_file: str | None) -> _Given:
+        if module_file is None:
+            return _Given()
+        scopes: dict[str, ModuleScope | None] = {}
+        stars: dict[str, list[str | None]] = {}
+        todo = [module_file]
+        while todo:
+            here = todo.pop()
+            if here in scopes or here in self._given:
+                continue
+            scope = scopes[here] = read_module_scope(self._repo_path / here)
+            follow = scope.stars if scope is not None and scope.listed is None else ()
+            stars[here] = [self._modules.find(here, dots, module) for dots, module in follow]
+            todo.extend(m for m in stars[here] if m is not None)
+        # Modules may take names from each other in a circle: until nothing is added. The last found goes first, so a
+        # chain takes one round.
+        moved = bool(scopes)
+        while moved:
+            moved = False
+            for here in reversed(scopes):
+                given = self._one(here, scopes[here], stars[here])
+                moved = moved or given != self._given.get(here)
+                self._given[here] = given
+        return self._given[module_file]
+
+    def _one(self, here: str, scope: ModuleScope | None, stars: list[str | None]) -> _Given:
+        if scope is None:
+            return _Given(read=frozenset({here}))
+        taken = [self._given.get(m, _Given(all_known=True)) if m is not None else _Given() for m in stars]
+        names = scope.given.union(*(t.names for t in taken))
+        read = frozenset({here}).union(*(t.read for t in taken))
+        branched = scope.branched or any(t.branched for t in taken)
+        return _Given(frozenset(n for n in names if scope.gives(n)), all(t.all_known for t in taken), read, branched)
 
 
 class _ImportChoices:
@@ -1076,8 +1158,13 @@ def _binding(
         return True
     maybe = scope.dynamic
     for dots, module in reversed(scope.stars):  # the last star import that binds the name wins
+        source = modules.find(module_file, dots, module)
+        there = read_module_scope(repo_path / source) if source is not None else None
+        if source is not None and there is not None and not there.gives(name):
+            reexports.read.add(source)
+            continue
         found = yield from _imported_binding(module_file, dots, module, name, modules, symbol_table, reexports)
-        if isinstance(found, Node):
+        if isinstance(found, Node) or (there is not None and (name in there.names or name in there.imports)):
             return found
         maybe = maybe or found
     return maybe or _stub_binds(name, module_file, repo_path, reexports.held)
