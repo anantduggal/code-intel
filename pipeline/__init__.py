@@ -30,4 +30,5 @@
 # 18: in TypeScript and JavaScript, functions inside functions, class fields that hold functions and the methods of interfaces
 # are nodes, as are the functions in an object that a function returns; an import is no longer a call; a value links to what
 # built it and its readers to the value; and every tracked source file is read, whatever its folder is called (2026-12-22).
+# 18: a Python function that imports its own name calls the imported one (2026-12-22).
 GRAPH_FORMAT = 18
