@@ -64,7 +64,7 @@ from pipeline.heritage import analyze_heritage
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.process_detector import detect_processes
 from pipeline.repo_files import noted, noting_reads, refused
-from pipeline.scan import ScanContext, build_scan_context, disabled_languages, left_out, tracked_files
+from pipeline.scan import ScanContext, build_scan_context, disabled_languages, left_out, printable, tracked_files
 from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats, validate_call_depth
 from search.bm25 import build_bm25_index
@@ -449,7 +449,7 @@ def _build_into(
         def _log_inc(msg: str) -> None:
             if verbose:
                 elapsed = time.time() - start_inc
-                click.echo(f"  [{elapsed:5.1f}s] {msg}")
+                click.echo(printable(f"  [{elapsed:5.1f}s] {msg}"))
 
         try:
             fallback = refresh(repo_path, db_path, frontend_root, _log_inc, scan, digest, disabled, ts=ts)
@@ -457,7 +457,7 @@ def _build_into(
                 _log_inc(f"{fallback.reason} -- falling back to full build")
             incremental_succeeded = fallback is None
         except Exception as exc:
-            click.echo(f"  Incremental build failed ({exc}), falling back to full build")
+            click.echo(printable(f"  Incremental build failed ({exc}), falling back to full build"))
 
     if incremental_succeeded:
         _say_what_was_left_out()
@@ -475,7 +475,7 @@ def _build_into(
     def _log(msg: str) -> None:
         if verbose:
             elapsed = time.time() - start
-            click.echo(f"  [{elapsed:5.1f}s] {msg}")
+            click.echo(printable(f"  [{elapsed:5.1f}s] {msg}"))
 
     # Initialize KuzuDB (clean build)
     from code_intel.db import KuzuAdapter

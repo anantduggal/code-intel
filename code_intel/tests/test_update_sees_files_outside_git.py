@@ -31,6 +31,8 @@ from code_intel.tests.test_update_sees_every_change import (
     _named,
     _registry_is_a_link,
 )
+from pipeline import scan
+from pipeline.file_state import FileState
 
 
 def _aliases(repo: Repo, folder: str) -> None:
@@ -310,17 +312,24 @@ def test_no_digest_of_a_file_outside_the_repository_is_kept(tmp_path: Path, held
     assert hashlib.sha256(text.encode()).hexdigest() not in kept
 
 
-def test_a_name_that_is_no_utf8_stops_no_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Linux allows any bytes in a name. A Mac's disk does not, so git's answer is given them here."""
+def _git_that_also_lists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listing: str, names: str) -> None:
+    """Linux allows any bytes in a name. A Mac's disk does not, so git's answer to ``listing`` is given them here."""
     real = shutil.which("git")
     fake = tmp_path / "bin" / "git"
     fake.parent.mkdir()
     fake.write_text(f"""#!/bin/sh
 "{real}" "$@" || exit $?
-case "$*" in *--ignored*) ;; *ls-files*--others*) printf 'caf\\351/AGENTS.md\\0caf\\351.py\\0' ;; esac
+case "$*" in *--ignored*) ;; {listing}) printf '{names}' ;; esac
 """)
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+
+
+NOT_HELD = "*ls-files*--others*"
+
+
+def test_a_name_that_is_no_utf8_stops_no_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _git_that_also_lists(tmp_path, monkeypatch, NOT_HELD, r"caf\351/AGENTS.md\0caf\351.py\0")
     repo = Repo(tmp_path / "repo")
     _base(repo)
     repo.commit("base")
@@ -328,6 +337,30 @@ case "$*" in *--ignored*) ;; *ls-files*--others*) printf 'caf\\351/AGENTS.md\\0c
     _build(repo, db)
     repo.write("hooks/other.py", "x = 3\n")
     assert "Incremental build complete" in _build(repo, db, "--incremental", "--verbose")
+
+
+def test_an_update_gives_its_reason_for_a_name_that_is_no_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = Repo(tmp_path / "repo")
+    _base(repo)
+    repo.commit("base")
+    db = tmp_path / "out" / "graph.db"
+    _build(repo, db)
+    _git_that_also_lists(tmp_path, monkeypatch, NOT_HELD, r"caf\351/setup.py\0")
+    real = scan.file_state
+    there = FileState(1, 1, 1, 1, "text")
+    monkeypatch.setattr(scan, "file_state", lambda path, stored=None: there if path.name == "setup.py" else real(path, stored))
+    said = _build(repo, db, "--incremental", "--verbose")
+    assert r"caf\udce9/setup.py changed, which decides links" in said and "Incremental build failed" not in said
+
+
+def test_a_build_names_what_it_left_out_also_when_the_name_is_no_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = Repo(tmp_path / "repo")
+    _base(repo)
+    (tmp_path / "outside").mkdir()
+    (repo.path / "vendor").symlink_to(tmp_path / "outside")
+    repo.commit("base")
+    _git_that_also_lists(tmp_path, monkeypatch, '"ls-files -z"', r"vendor/caf\351.py\0")
+    assert r"vendor/caf\udce9.py" in _build(repo, tmp_path / "out" / "graph.db")
 
 
 def test_an_update_links_a_package_whose_first_file_joins_git(tmp_path: Path) -> None:

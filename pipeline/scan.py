@@ -329,13 +329,18 @@ def left_out(roots: Iterable[Path | None], verbose: bool = False, refused: Itera
         rest = [p for p in rest if not p.is_relative_to(root)]
         names += [f"{root.name}/{n}" for n in out] if len(present) > 1 else out
     names += sorted({os.path.relpath(p, present[0]) for p in rest}) if present else []  # "extends": "../../base.json"
-    shown = ", ".join(names) if verbose else some(names, "--verbose")
+    shown = printable(", ".join(names)) if verbose else some(names, "--verbose")
     return f"Not read, {LINKED}: {shown}" if names else ""
+
+
+def printable(text: str) -> str:
+    """*text* for a terminal, which refuses the bytes of a file name that are no UTF-8: they are written out."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def some(names: list[str], option: str, most: int = 10) -> str:
     """The first names of a list for people; *option* is the one that gives them all."""
-    return ", ".join(names[:most]) + (f" and {len(names) - most} more ({option} names all)" if len(names) > most else "")
+    return printable(", ".join(names[:most])) + (f" and {len(names) - most} more ({option} names all)" if len(names) > most else "")
 
 
 class Scanner:

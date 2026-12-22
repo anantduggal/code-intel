@@ -30,7 +30,7 @@ from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.workspace import RepoMount, Workspace
 from pipeline.repo_files import refused
-from pipeline.scan import left_out
+from pipeline.scan import left_out, printable
 from pipeline.ts_real_paths import build_languages_at_real_paths, map_api_clients_at_real_paths
 from pipeline.workspace_graph import RepoGraph, WorkspaceGraph, stamp_derived
 
@@ -84,7 +84,7 @@ def _progress_log(verbose: bool, start: float) -> Log:
     if not verbose:
         return lambda _msg: None
     logging.basicConfig(level=logging.INFO, format="  [%(name)s] %(message)s")
-    return lambda msg: click.echo(f"  [{time.time() - start:5.1f}s] {msg}")
+    return lambda msg: click.echo(printable(f"  [{time.time() - start:5.1f}s] {msg}"))
 
 
 def _require_git(workspace: Workspace) -> None:
