@@ -59,7 +59,8 @@ def test_no_file_that_python_may_not_take(tmp_path: Path, user: str, module: str
 
 def test_an_update_gives_the_links_a_full_build_does(tmp_path: Path) -> None:
     def first(repo: Repo) -> None:
-        repo.write("scripts/run.py", "from helper import tool\n\n\ndef use():\n    tool()\n")
+        for user, module in (("scripts/run.py", "helper"), ("scripts/also.py", "run"), ("top.py", "scripts.run")):
+            repo.write(user, f"from {module} import tool\n\n\ndef use():\n    tool()\n")
 
     steps = run_replay(
         tmp_path,
@@ -70,7 +71,8 @@ def test_an_update_gives_the_links_a_full_build_does(tmp_path: Path) -> None:
             ("it is none again", lambda repo: (repo.path / "scripts/__init__.py").unlink()),
         ],
     )
-    link = ("scripts/run.py:use:Function", "scripts/helper.py:tool:Function")
-    assert [link in call_pairs(step.full) for step in steps] == [False, True, False, True]
+    for user in ("scripts/run.py", "scripts/also.py", "top.py"):  # the last two take the name through the first
+        link = (f"{user}:use:Function", "scripts/helper.py:tool:Function")
+        assert [link in call_pairs(step.full) for step in steps] == [False, True, False, True], user
     for step in steps[1:]:
         assert call_pairs(step.incremental) == call_pairs(step.full), step.name

@@ -22,7 +22,7 @@ import pytest
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_python_graph, write_repo
 from pipeline.file_walker import walk_repo
-from pipeline.import_resolver import _build_file_index, _build_reexport_map
+from pipeline.import_resolver import ModuleFiles, _build_reexport_map
 from pipeline.parser import parse_repo
 
 CHAIN = 6  # packages; the old visit order got the whole chain in 1 of 720 orders, and never past three hops
@@ -33,7 +33,7 @@ def _reexports(root: Path, files: dict[str, str], monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     write_repo(root, files)
     graph, symbols = parse_repo(walk_repo(root), root)
-    return _build_reexport_map(graph, _build_file_index(graph), symbols, root)
+    return _build_reexport_map(ModuleFiles(graph), symbols, root)
 
 
 def _chain() -> dict[str, str]:
@@ -121,3 +121,21 @@ def test_a_build_does_not_depend_on_the_hash_seed(tmp_path: Path) -> None:
         builds[seed] = json.loads(run.stdout.strip().splitlines()[-1])
     assert builds[0] == builds[1] == builds[2]
     assert not any(t == "p2/mod.py:x2:Function" and s == "use.py:use.py:File" for s, t, _, _ in builds[0])
+
+
+@pytest.mark.parametrize("root", ["", "src/", "lib/", "services/shop/"])
+@pytest.mark.parametrize("through", ["shop", "shop.api", "shop.all"])
+def test_a_name_is_followed_as_each_module_imports_it(tmp_path: Path, root: str, through: str) -> None:
+    """``from shop.tax import tool`` in a file of ``src/shop`` is ``src/shop/tax.py`` also for who takes ``tool`` from it."""
+    files = {
+        f"{root}shop/__init__.py": "from shop.tax import tool\n",
+        f"{root}shop/api.py": "from shop.tax import tool\n",
+        f"{root}shop/all.py": "from shop.api import *\n",
+        f"{root}shop/tax.py": "def tool(): ...\n",
+        f"{root}shop/cart.py": f"from {through} import tool\n\n\ndef use():\n    tool()\n",
+    }
+    if root == "services/shop/":
+        files["shop/__init__.py"], files["shop/tax.py"] = "", "def tool(): ...\n"  # another service's package of that name
+    graph = build_python_graph(tmp_path, files, dead_code=False)
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id=f"{root}shop/cart.py:use:Function")
+    assert {(e.target_id, e.confidence) for e in calls} == {(f"{root}shop/tax.py:tool:Function", 1.0)}
