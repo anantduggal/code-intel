@@ -424,16 +424,10 @@ def map_api_clients(
     Extracts FE API calls, creates APICall nodes, and builds CALLS_ENDPOINT
     edges to matching BE Endpoint nodes.
     """
-    # Step 1: Build normalized endpoint index from existing BE Endpoint nodes
-    endpoint_index = _build_endpoint_index(graph)
-
-    # Step 2: Scan FE files for request.* and fetchEventSource calls
-    api_calls = _extract_api_calls(frontend_root)
-
-    # Step 3: Create APICall nodes and CALLS_ENDPOINT edges
-    node_count, edge_count = _create_nodes_and_edges(graph, api_calls, endpoint_index)
-
-    logger.info("Created %d APICall nodes, %d CALLS_ENDPOINT edges", node_count, edge_count)
+    api_calls = _extract_api_calls(frontend_root)  # request.* and fetchEventSource calls
+    _add_api_calls(graph, api_calls)
+    links = match_api_calls(graph)
+    logger.info("Created %d APICall nodes, %d CALLS_ENDPOINT edges", len(api_calls), links)
     return graph
 
 
@@ -454,57 +448,42 @@ def _build_endpoint_index(graph: KnowledgeGraph) -> dict[str, list[str]]:
     return index
 
 
-def _create_nodes_and_edges(
-    graph: KnowledgeGraph,
-    api_calls: list[dict[str, Any]],
-    endpoint_index: dict[str, list[str]],
-) -> tuple[int, int]:
-    """Create APICall nodes and CALLS_ENDPOINT edges for each extracted call."""
-    node_count = 0
-    edge_count = 0
-
+def _add_api_calls(graph: KnowledgeGraph, api_calls: list[dict[str, Any]]) -> None:
+    """Create an APICall node for each extracted call."""
     for call in api_calls:
-        method = call["method"]
-        url_path = call["url_path"]
-        rel_path = call["file_path"]
-        source_line = call["source_line"]
-
-        node_id = f"apicall:{method}:{url_path}:{rel_path}:{source_line}"
-        node = Node(
-            id=node_id,
-            name=f"{method} {url_path}",
-            kind=NodeKind.API_CALL,
-            file_path=f"frontend/{rel_path}",
-            start_line=source_line,
-            metadata={
-                "http_method": method,
-                "url_path": url_path,
-                "url_type": call["url_type"],
-                "target": call["target"],
-                "func_name": call["func_name"],
-            },
+        method, url_path, rel_path, line = call["method"], call["url_path"], call["file_path"], call["source_line"]
+        graph.add_node(
+            Node(
+                id=f"apicall:{method}:{url_path}:{rel_path}:{line}",
+                name=f"{method} {url_path}",
+                kind=NodeKind.API_CALL,
+                file_path=f"frontend/{rel_path}",
+                start_line=line,
+                metadata={
+                    "http_method": method,
+                    "url_path": url_path,
+                    "url_type": call["url_type"],
+                    "target": call["target"],
+                    "func_name": call["func_name"],
+                },
+            )
         )
-        graph.add_node(node)
-        node_count += 1
 
-        # Only create CALLS_ENDPOINT edges for internal calls
-        if call["target"] == "internal":
-            key = f"{method}:{url_path}"
-            matched_ids = endpoint_index.get(key, [])
-            if matched_ids:
-                node.metadata["matched"] = True  # type: ignore[index]
-                # Confidence: 0.95 for static URLs, 0.85 for template URLs
-                confidence = 0.85 if call.get("url_type") == "template" else 0.95
-                for ep_id in matched_ids:
-                    edge = Edge(
-                        source_id=node_id,
-                        target_id=ep_id,
-                        type=EdgeType.CALLS_ENDPOINT,
-                        confidence=confidence,
-                    )
-                    graph.add_edge(edge)
-                    edge_count += 1
-            else:
-                node.metadata["matched"] = False  # type: ignore[index]
 
-    return node_count, edge_count
+def match_api_calls(graph: KnowledgeGraph) -> int:
+    """Link every internal API call of *graph* to the routes it calls, and mark it ``matched`` or not; returns the number of
+    links. No file is read, so an update does this for all calls: a route can come, move or go while its callers stay."""
+    graph.remove_edges(graph.get_edges(EdgeType.CALLS_ENDPOINT))
+    endpoints = _build_endpoint_index(graph)
+    links: list[Edge] = []
+    for node in graph.iter_nodes():
+        call = node.metadata or {}
+        if node.kind != NodeKind.API_CALL or call.get("target") != "internal":
+            continue
+        routes = endpoints.get(f"{call['http_method']}:{call['url_path']}", [])
+        node.metadata = {**call, "matched": bool(routes)}
+        confidence = 0.85 if call.get("url_type") == "template" else 0.95
+        links += [Edge(source_id=node.id, target_id=route, type=EdgeType.CALLS_ENDPOINT, confidence=confidence) for route in routes]
+    for link in links:
+        graph.add_edge(link)
+    return len(links)
