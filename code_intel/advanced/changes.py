@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
 from code_intel.advanced.gitutil import GitError, run_git
 from code_intel.advanced.graphview import as_view
+from code_intel.advanced.losses import losses
 from code_intel.advanced.resolve import SYMBOL_KINDS, NodeInfo, not_found_text, resolution_note, resolve
 from code_intel.advanced.tests_for import is_test_file
 from code_intel.advanced.why import LOG_FORMAT, CommitWhy, parse_log
@@ -157,7 +158,7 @@ def _fill(adapter: KuzuAdapter, root: Path, result: ChangesResult, max_commits: 
     window, area = result.window, result.area
     neighbours = _neighbours(adapter, area.node) if area.node else {}
     diff, moved_from = _diff(root, window.sha, _paths(adapter, area, neighbours))
-    touched = _touched(adapter, diff)
+    touched = _touched(adapter, root, diff)
     result.changed, result.around, result.tests_around = _sort_out(touched, area, neighbours)
     result.other_files = [] if area.node else _other_files(diff, touched, area)
     result.commits, result.total_commits = _commits(root, window, area, max_commits, moved_from)
@@ -339,8 +340,8 @@ def _renames(repo: Path, base: str, paths: set[str | None]) -> list[tuple[str, s
     return [(old, new) for old, new in zip(fields[1::3], fields[2::3], strict=False) if old in paths or new in paths]
 
 
-def _touched(adapter: KuzuAdapter, diff: Diff) -> list[Changed]:
-    """Each symbol the diff touches: the added lines in it, and the removed lines where they were."""
+def _touched(adapter: KuzuAdapter, root: Path, diff: Diff) -> list[Changed]:
+    """Each symbol the diff touches: the added lines in it, and the lines it lost."""
     files = [f for f in diff.files if f.new_path]
     by_file, infos = _symbols_by_file(adapter, [f.new_path or "" for f in files])
     counts: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0])
@@ -349,6 +350,8 @@ def _touched(adapter: KuzuAdapter, diff: Diff) -> list[Changed]:
         path = f.new_path or ""
         _count(f, LineIndex([(*_span(n), n.id) for n in by_file[path]]), counts)
         added[path] = f.added_lines
+    for sid, n in losses(root, diff, by_file).items():
+        counts[sid][1] = n
     return [Changed(infos[i], a, r, _is_new(infos[i], added)) for i, (a, r) in counts.items()]
 
 
@@ -369,19 +372,10 @@ def _span(n: NodeInfo) -> tuple[int, int]:
 
 
 def _count(f: FileDiff, index: LineIndex, counts: defaultdict[str, list[int]]) -> None:
-    """Add each hunk's lines to the innermost symbol around them. With no context (-U0) a pure deletion's new_start
-    is the line before it, so it counts there, as ``tests_for`` reads a diff."""
-    for h in f.hunks:
-        for line in h.added:
-            _add(index, line, counts, 0, 1)
-        if h.removed:
-            _add(index, max(1, h.new_start), counts, 1, len(h.removed))
-
-
-def _add(index: LineIndex, line: int, counts: defaultdict[str, list[int]], slot: int, n: int) -> None:
-    owners = index.owners(line)
-    if owners:
-        counts[owners[-1]][slot] += n  # the last span that contains the line is the innermost
+    """Count each added line in the innermost symbol around it."""
+    for line in f.added_lines:
+        if owners := index.owners(line):
+            counts[owners[-1]][0] += 1  # the last span that contains the line is the innermost
 
 
 def _is_new(node: NodeInfo, added_by_file: dict[str, set[int]]) -> bool:

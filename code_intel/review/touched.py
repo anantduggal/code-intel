@@ -18,7 +18,7 @@ from code_intel.models import Node
 from code_intel.review.checks import Index, class_id_of, lines_outside, own_span, qual_of
 from code_intel.review.coverage import coverage
 from code_intel.review.engine import parse_range
-from code_intel.review.linemap import Diff, git_diff
+from code_intel.review.linemap import Diff, LineIndex, git_diff
 from code_intel.review.own_code import Definition, dropped_attributes, python_code, quiet_lines
 from code_intel.review.removed_uses import is_dunder
 from code_intel.review.scratch import ScratchDir
@@ -73,6 +73,33 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
         return out
     finally:
         scratch.remove()
+
+
+@dataclass(frozen=True)
+class OldFile:
+    """A changed file as it was. ``places``: what names each symbol within it (see ``_place``). ``around``: each line it
+    lost, and the places of the symbols that were around it, outermost first."""
+
+    places: frozenset[str]
+    around: dict[int, list[str]]
+
+
+def old_files(repo: Path, diff: Diff) -> dict[str, OldFile]:
+    """The files that lost lines and are still there, by their new path."""
+    files = {f.old_path: f for f in diff.files if f.old_path and f.new_path and f.removed_lines}
+    if not files:
+        return {}
+    scratch = ScratchDir.create()
+    try:
+        base = _side(repo, diff.base, list(files), scratch.path / "base")
+    finally:
+        scratch.remove()
+    out = {}
+    for path, f in files.items():
+        nodes = [n for n in base.by_file.get(path, []) if n.start_line]
+        index = LineIndex([(n.start_line or 0, n.end_line or n.start_line or 0, _place(n)) for n in nodes])
+        out[f.new_path or ""] = OldFile(frozenset(map(_place, nodes)), {line: index.owners(line) for line in f.removed_lines})
+    return out
 
 
 def _compare(was: _File, now: _File, was_unread: bool, out: Touched) -> None:
