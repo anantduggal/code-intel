@@ -170,13 +170,13 @@ class ServingGraph:
         return self._row(index) if index is not None else None
 
     def named(self, name: str):
-        """The ids of the nodes named exactly ``name``, Files left out, sorted, at most 50. Name resolution uses this
+        """The ids of the nodes named exactly ``name``, Files left out, sorted. Name resolution uses this
         only when it has no symbol index: no search index was loaded, or neither symbols.json nor graph.pickle could be
         read."""
         import pyarrow.compute as pc
 
         matches = pc.indices_nonzero(pc.equal(self.columns[_NAME], name)).to_pylist()
-        return sorted(self.ids[i] for i in matches if self._row(i)[_KIND] != "File")[:50]
+        return sorted(self.ids[i] for i in matches if self._row(i)[_KIND] != "File")
 
     def processes(self, ids):
         """For each of ``ids`` that is a step of a process, the names of its processes: from the stored process-name map

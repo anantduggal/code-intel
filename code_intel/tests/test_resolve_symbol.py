@@ -267,7 +267,7 @@ def test_without_an_index_the_database_is_asked_for_the_name_as_typed() -> None:
     assert resolve_symbol("Total", adapter, None) == Resolution("a.py:Total:Function")
     assert adapter.asked[1] == (
         "query",
-        "MATCH (n:CodeNode) WHERE n.name = $q AND n.kind <> 'File' RETURN n.id ORDER BY n.id LIMIT 50",
+        "MATCH (n:CodeNode) WHERE n.name = $q AND n.kind <> 'File' RETURN n.id ORDER BY n.id",
         {"q": "Total"},
     )
 

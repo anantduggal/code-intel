@@ -157,9 +157,8 @@ def render_where(out: Out, d: dict[str, Any]) -> None:
         out.line(f"No definition named {d['query']!r} in the graph.", style="yellow")
         return
     how = {"name": "", "qualified": " (qualified name)", "name-ci": " (case-insensitive)", "substring": " (name contains it)"}
-    total = f"{d['total']}+" if d.get("capped") else str(d["total"])
     out.table(
-        f"{total} definition(s) of {d['query']!r}{how.get(d['match'], '')}",
+        f"{d['total']} definition(s) of {d['query']!r}{how.get(d['match'], '')}",
         ["kind", "name", "where", "callers", "status", "id"],
         [[r["kind"], label(r), loc(r), r["callers"], ("test" if r["is_test"] else r["dead_status"]), r["id"]] for r in rows],
         styles=["red" if r["dead_status"] == "dead" else ("dim" if r["is_test"] else None) for r in rows],

@@ -116,14 +116,20 @@ def where_data(adapter: Any, name: str, limit: int = 25) -> dict[str, Any]:
     from code_intel.cli_graph.resolve import find_by_name, rank_candidates
 
     cands, how = find_by_name(adapter, name)
-    cap = max(limit * 4, 100)
+    callers = None
     if not cands:
+        holds, params = "n.kind IN $kinds AND contains(lower(n.name), $q)", {"q": name.lower(), "kinds": sorted(DEFINITION_KINDS)}
         rows = adapter.query(
-            "MATCH (n:CodeNode) WHERE n.kind IN $kinds "
-            "AND contains(lower(n.name), $q) "
-            "RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.is_test, n.qualified_name "
-            f"LIMIT {cap}",
-            {"q": name.lower(), "kinds": sorted(DEFINITION_KINDS)},
+            f"MATCH (n:CodeNode) WHERE {holds} "
+            "RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.is_test, n.qualified_name",
+            params,
+        )
+        # A part of a name can match thousands: for them a list of ids takes the database a second, the condition 20 ms.
+        callers = dict(
+            adapter.query(
+                f"MATCH (c:CodeNode)-[r:CodeRelation]->(n:CodeNode) WHERE {holds} AND r.type IN $types RETURN n.id, count(c)",
+                {**params, "types": list(RUNS)},
+            )
         )
         cands = [
             {"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4], "end_line": r[5],
@@ -131,14 +137,13 @@ def where_data(adapter: Any, name: str, limit: int = 25) -> dict[str, Any]:
             for r in rows
         ]
         how = "substring"
-    ranked = rank_candidates(adapter, cands)
+    ranked = rank_candidates(adapter, cands, callers)
     dead = _dead_status(adapter, [c["id"] for c in ranked[:limit]])
     out = []
     for c in ranked[:limit]:
         out.append({**{k: c.get(k) for k in ("id", "name", "kind", "file_path", "start_line", "end_line", "is_test")},
                     "callers": c.get("callers", 0), "dead_status": dead.get(c["id"], "alive")})
-    capped = len(ranked) >= (cap if how == "substring" else 50)
-    return {"query": name, "match": how, "total": len(ranked), "capped": capped, "definitions": out}
+    return {"query": name, "match": how, "total": len(ranked), "definitions": out}
 
 
 def _dead_status(adapter: Any, ids: list[str]) -> dict[str, str]:

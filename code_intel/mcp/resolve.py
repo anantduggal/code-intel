@@ -83,12 +83,12 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
 
 def _named(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
     """The ids of the non-File definitions named ``q``: best first from the symbol index when there is one, else sorted
-    by id from the serving graph or the database (at most 50)."""
+    by id from the serving graph or the database."""
     if symbols is not None:
         return [i for i in symbols.exact(q) if symbols.entries[i].kind != "File"]
     if isinstance(adapter, ServingGraph):
         return adapter.named(q)
-    rows = adapter.query("MATCH (n:CodeNode) WHERE n.name = $q AND n.kind <> 'File' RETURN n.id ORDER BY n.id LIMIT 50", {"q": q})
+    rows = adapter.query("MATCH (n:CodeNode) WHERE n.name = $q AND n.kind <> 'File' RETURN n.id ORDER BY n.id", {"q": q})
     return [r[0] for r in rows]
 
 
