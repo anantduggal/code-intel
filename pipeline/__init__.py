@@ -14,4 +14,6 @@
 # resolves names (pipeline.type_names): ``click.Group`` is the class, not an ExternalModule ``click`` (2026-12-17).
 # 7: ``from m import n`` binds only what m binds: m's own import of n is followed, never a same-named definition
 # elsewhere, and a name m doesn't bind is recorded on the importing File as an unbound import (2026-12-17).
-GRAPH_FORMAT = 7
+# 8: a bare name means the class Python's scoping gives it there (pipeline.class_scope): ``class Child(Parent)`` in one
+# test method no longer extends another test's ``Parent`` (2026-12-21).
+GRAPH_FORMAT = 8

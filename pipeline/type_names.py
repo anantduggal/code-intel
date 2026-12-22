@@ -6,8 +6,9 @@ class ``click/core.py:Group`` through the package's re-export, the class call tr
 heritage and type analysis used to keep a copy of an older import index that binds no name for ``import click``, and
 named an ExternalModule ``click`` instead, inside click's own repository.
 
-- ``Name``: a class defined in the file, else what the file's imports bind to it (a class, function, constant or
-  external module), else an ExternalModule placeholder of that name (a builtin, or a name defined nowhere).
+- ``Name``: the class of the file that Python sees from there (``pipeline.class_scope``), else what the file's imports
+  bind to it (a class, function, constant or external module), else an ExternalModule placeholder of that name (a
+  builtin, or a name defined nowhere).
 - ``mod.Name`` (or deeper): the class call tracing resolves it to; else, ``mod`` being an external module, that module;
   else, ``mod`` unbound, a placeholder named after it.
 - None when the name is first-party but no class (``pkg.missing``, a module named as a type): unknown, not a wrong
@@ -24,7 +25,8 @@ from pathlib import Path
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
-from pipeline.call_tracer import class_resolver
+from pipeline.call_tracer import class_resolver, names_imported_by_file
+from pipeline.class_scope import class_in_scope
 
 
 class TypeNames:
@@ -34,8 +36,7 @@ class TypeNames:
     def __init__(self, graph: KnowledgeGraph, repo_path: Path) -> None:
         self._graph = graph
         self._classes = class_resolver(graph, repo_path)
-        # Every class by its simple name in its file, nested ones too (a method's ``Inner`` annotation).
-        self._same_file = {(n.file_path, n.name): n.id for n in graph.iter_nodes() if n.kind == NodeKind.CLASS}
+        self._import_names = names_imported_by_file(graph)
         self._externals = {n.id.split(":", 2)[1]: n for n in graph.iter_nodes() if n.kind == NodeKind.EXTERNAL_MODULE}
         self._read: dict[str, set[str]] = {}
 
@@ -44,11 +45,14 @@ class TypeNames:
         """(file, local name) -> node id: what each file's imports bind, as call tracing reads them."""
         return self._classes.imports
 
-    def resolve(self, text: str, file_path: str) -> str | None:
-        """The node ``text`` names in ``file_path``, or None (first-party, but no class)."""
+    def resolve(self, text: str, user: Node, *, runs_in_order: bool = False) -> str | None:
+        """The node ``text`` names where ``user`` is defined, or None (first-party, but no class). ``runs_in_order``
+        for a base class, which is read as the ``class`` statement runs."""
         if "." in text:
-            return self._dotted(text, file_path)
-        target = self._same_file.get((file_path, text)) or self.imports.get((file_path, text))
+            return self._dotted(text, user.file_path)
+        imported = self.imports.get((user.file_path, text))
+        binds = imported is not None or text in self._import_names.get(user.file_path, ())
+        target = class_in_scope(self._graph, user, text, imported, import_binds=binds, runs_in_order=runs_in_order)
         if target is None:
             return self._external(text)
         return None if target.endswith(f":{NodeKind.FILE}") else target

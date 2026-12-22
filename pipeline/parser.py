@@ -398,7 +398,7 @@ def _build_class_node(
 
     # Build metadata (always includes base_classes, enriched for Pydantic/dataclass)
     metadata = _extract_class_metadata(cls_node, decorators, bases)
-    attr_types = class_attr_types(cls_node)  # declared receiver types for the call tracer
+    attr_types = class_attr_types(cls_node, full_cls_name)  # declared receiver types for the call tracer
     if attr_types:
         metadata["attr_types"] = attr_types
 

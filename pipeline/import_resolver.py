@@ -156,6 +156,8 @@ def resolve_imports(
         for edge in edges:
             if edge.metadata.pop("unbound", False):
                 _record_unbound(graph, edge, imp)
+            if imp.dot_count > 1:
+                edge.metadata["dots"] = imp.dot_count  # ``from ..m import x`` is another module than ``from .m import x``
             pair = (edge.source_id, edge.target_id, edge.metadata.get("alias"))
             if imp.deferred:
                 if pair in module_scope_pairs:

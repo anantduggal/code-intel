@@ -14,6 +14,8 @@ Edit classes, each a known way an incremental build can drift:
   comment_only    comments shift line numbers in a file
   co_change_N     two files change together three times (git co-change coupling)
   coupled_cascade a file both coupled files import changes: they become cascade files
+  same_name_classes, same_name_classes_resolved_again
+                  a file whose tests each define a class of one name comes in; unchanged, it is resolved again
   external_type_* an annotation names a type defined nowhere in the repo, then it goes away
 """
 
@@ -156,6 +158,20 @@ def _step_coupled_cascade(repo: Repo) -> None:
 _COUPON = "\n\ndef apply_coupon(code: CouponCode) -> None:\n    return None\n"
 
 
+def _step_same_name_classes(repo: Repo) -> None:
+    """Two tests of one file each define ``Parent``: whichever node comes first, each ``Child`` extends its own."""
+    body = "".join(
+        f"    def test_{n}(self):\n        class Parent({base}):\n            pass\n\n        class Child(Parent):\n            pass\n\n"
+        for n, base in (("zulu", "BaseModel"), ("alpha", "Repository"))
+    )
+    repo.write("shop/orders/shapes.py", f"from shop.core.base import BaseModel, Repository\n\n\nclass TestShapes:\n{body}")
+
+
+def _step_same_name_classes_resolved_again(repo: Repo) -> None:
+    path = "shop/core/base.py"
+    repo.write(path, (repo.path / path).read_text() + "\n\nclass Extra(BaseModel):\n    pass\n")
+
+
 def _step_external_type_added(repo: Repo) -> None:
     text = (repo.path / "shop/notify/text.py").read_text()
     repo.write("shop/notify/text.py", text + _COUPON)
@@ -223,6 +239,8 @@ STEPS: list[tuple[str, Callable[[Repo], None]]] = [
     ("co_change_2", _co_change(2)),
     ("co_change_3", _co_change(3)),
     ("coupled_cascade", _step_coupled_cascade),
+    ("same_name_classes", _step_same_name_classes),
+    ("same_name_classes_resolved_again", _step_same_name_classes_resolved_again),
     ("external_type_added", _step_external_type_added),
     ("external_type_removed", _step_external_type_removed),
     ("non_source_added", _step_non_source_added),

@@ -94,7 +94,7 @@ def analyze_types(
         # Parameter types
         param_types = _extract_param_types(func_ast)
         for type_name in param_types:
-            target_id = names.resolve(type_name, node.file_path)
+            target_id = names.resolve(type_name, node)
             if target_id is None or target_id == node.id:
                 continue
             edge_key = (target_id, "param")
@@ -115,7 +115,7 @@ def analyze_types(
         # Return type
         return_types = _extract_return_types(func_ast)
         for type_name in return_types:
-            target_id = names.resolve(type_name, node.file_path)
+            target_id = names.resolve(type_name, node)
             if target_id is None or target_id == node.id:
                 continue
             edge_key = (target_id, "return")

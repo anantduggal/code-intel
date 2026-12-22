@@ -7,7 +7,8 @@ The call tracer types a method call's receiver from facts the source declares:
     ``self.x: T = ...``, ``self.x = T(...)``, ``self.x = a.b(...)``, ``self.x = param`` with an annotated
     parameter, and either side of ``self.x = a or b``.
 
-A fact is a hint ``[how, text]`` that the tracer resolves in the declaring file's scope:
+A fact is a hint ``[how, text]`` that the tracer resolves in the declaring file's scope; a class nested in the class is
+written in full where only the class body sees it (``item: Item`` in ``Cart`` is ``Cart.Item``):
   * ``annotation``: type text;
   * ``constructor``: ``T(...)``, which may also call a function and use its return type;
   * ``call_attr``: ``a.b(...)``, a module function, a classmethod factory or a method with a return type.
@@ -18,13 +19,26 @@ unknown means no edge).
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from typing import Any
 
+_BARE_NAME = re.compile(r"(?<![\w.])[^\W\d]\w*")
 _SCOPES = frozenset({"function_definition", "class_definition", "lambda"})
 
 
 def _text(node: Any) -> str:
     return node.text.decode("utf-8", errors="replace")
+
+
+def holds_class(ann: str) -> bool:
+    """``type[T]`` / ``Type[T]`` / ``t.Type[T]``: the attribute holds a class, so calling it constructs T."""
+    return re.match(r"^(?:[\w.]*\.)?(?:type|Type)\[", ann.strip().strip("'\"")) is not None
+
+
+def with_names(text: str, full: Callable[[str], str]) -> str:
+    """``text`` (a type, a callee) with ``full(name)`` for each bare name in it; ``b`` of ``a.b`` is none."""
+    return _BARE_NAME.sub(lambda m: full(m[0]), text)
 
 
 def return_annotation(func_node: Any) -> str | None:
@@ -100,8 +114,22 @@ def _value_hints(value: Any | None, params: dict[str, str], self_name: str | Non
     return [hint] if hint is not None else []
 
 
-def class_attr_types(cls_node: Any) -> dict[str, list[str]]:
-    """Attribute name -> hint for one class (its own body and methods; bases are the tracer's job)."""
+def _nested_classes(body: Any | None) -> dict[str, int]:
+    """The classes defined in a class body -> their lines."""
+    found: dict[str, int] = {}
+    stack = [body] if body is not None else []
+    while stack:
+        for child in stack.pop().named_children:
+            if child.type == "class_definition":
+                found[_text(child.child_by_field_name("name"))] = child.start_point[0]
+            elif child.type not in _SCOPES:
+                stack.append(child)
+    return found
+
+
+def class_attr_types(cls_node: Any, qualified: str) -> dict[str, list[str]]:
+    """Attribute name -> hint for one class (its own body and methods; bases are the tracer's job). ``qualified`` is
+    the class's name in full."""
     found: dict[str, list[list[str]]] = {}
     own: dict[str, list[list[str]]] = {}  # the attribute's own annotations: ``x: T`` in the body, ``self.x: T = ...``
 
@@ -112,6 +140,16 @@ def class_attr_types(cls_node: Any) -> dict[str, list[str]]:
                 own.setdefault(name, []).extend(hints)
 
     body = cls_node.child_by_field_name("body")
+    nested = _nested_classes(body)
+    set_at: dict[str, int] = {}  # the line that last gave an attribute of the class body a value
+
+    def seen(hints: list[list[str]], before: int | None = None) -> list[list[str]]:
+        """The hints as the class body reads them; a value only sees a class defined ``before`` its line."""
+        if not nested:
+            return hints
+        names = {name for name, line in nested.items() if before is None or line < before}
+        return [[how, with_names(text, lambda n: f"{qualified}.{n}" if n in names else n)] for how, text in hints]
+
     for stmt in body.named_children if body is not None else ():
         inner = stmt.child_by_field_name("definition") if stmt.type == "decorated_definition" else stmt
         if inner is None:
@@ -121,14 +159,19 @@ def class_attr_types(cls_node: Any) -> dict[str, list[str]]:
             if assign.type == "assignment":
                 left, ann = assign.child_by_field_name("left"), assign.child_by_field_name("type")
                 if left is not None and left.type == "identifier":
-                    if ann is not None:
-                        add(_text(left), [["annotation", _text(ann)]], declared=True)
+                    right, line = assign.child_by_field_name("right"), assign.start_point[0]
+                    if right is not None:
+                        set_at[_text(left)] = line
+                    if ann is not None:  # ``x: type[C]`` alone declares what an earlier ``x = C`` holds
+                        holds = holds_class(_text(ann))
+                        add(
+                            _text(left), seen([["annotation", _text(ann)]], set_at.get(_text(left), line) if holds else None), declared=True
+                        )
                     else:
-                        right = assign.child_by_field_name("right")
                         if right is not None and right.type in ("identifier", "attribute"):
-                            add(_text(left), [["annotation", f"type[{_text(right)}]"]])  # ``x = Cls``: holds the class
+                            add(_text(left), seen([["annotation", f"type[{_text(right)}]"]], line))  # ``x = Cls``: holds the class
                         else:
-                            add(_text(left), _value_hints(right, {}, None))
+                            add(_text(left), seen(_value_hints(right, {}, None), line))
         elif inner.type == "function_definition":
             decorators = [_text(c) for c in stmt.children if c.type == "decorator"] if stmt.type == "decorated_definition" else []
             if any(d.startswith(("@staticmethod", "@classmethod")) for d in decorators):
@@ -136,6 +179,7 @@ def class_attr_types(cls_node: Any) -> dict[str, list[str]]:
             self_name, params = _param_annotations(inner)
             if not self_name:
                 continue
+            params = {name: seen([["annotation", ann]])[0][1] for name, ann in params.items()}
             stack = [inner.child_by_field_name("body")]
             while stack:
                 node = stack.pop()

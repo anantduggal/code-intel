@@ -27,10 +27,11 @@ from tree_sitter import Language, Parser
 
 from code_intel.constants import BUILTIN_BLOCKLIST, PYTHON_EXTENSIONS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Edge, Node
+from code_intel.models import Edge, Node, is_nested_def
+from pipeline.class_scope import class_in_scope, names_in_full
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
-from pipeline.py_declared_types import module_type_aliases
+from pipeline.py_declared_types import holds_class, module_type_aliases
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
 from pipeline.symbol_table import SymbolTable
 
@@ -96,7 +97,7 @@ def trace_calls(
     classes = class_resolver(graph, repo_path)
     same_file_index, import_name_index, class_method_index = classes.same_file, classes.imports, classes.methods
     name_to_nodes = _build_name_to_nodes_index(graph)
-    module_import_names = _build_module_import_names(graph)
+    module_import_names = names_imported_by_file(graph)
 
     # Resolution reads the indexes above and only appends edges. Resolve each
     # file in the original order so its calls and scope hints can die before
@@ -336,12 +337,24 @@ def _build_same_file_index(
     Only module-scope names are indexed: a bare call ``foo()`` can bind to a
     module-level function or class, never to a method (``Cls.foo`` is only
     reachable through an attribute, e.g. ``self.foo()``).
+
+    A class in a class body (``Cart.Item``) is named bare only from that body, for an annotation say. It stands for its
+    name when the file has no other: never over a module-level definition, and not at all when two classes of the
+    file each hold one (``Meta``), where any choice would be a guess that depends on the graph's order.
     """
     index: dict[tuple[str, str], str] = {}
+    inner: dict[tuple[str, str], str | None] = {}
     for node in graph.iter_nodes():
-        if node.kind in (NodeKind.FUNCTION, NodeKind.CLASS) and "." not in node.name and not (
-                node.metadata or {}).get("nested_in"):
-            index[(node.file_path, node.name)] = node.id
+        if node.kind not in (NodeKind.FUNCTION, NodeKind.CLASS) or "." in node.name or (node.metadata or {}).get("nested_in"):
+            continue
+        key = (node.file_path, node.name)
+        if is_nested_def(node.id, node.kind):
+            inner[key] = None if key in inner else node.id
+        else:
+            index[key] = node.id
+    for key, node_id in inner.items():
+        if node_id is not None:
+            index.setdefault(key, node_id)
     return index
 
 
@@ -360,7 +373,12 @@ def _build_import_name_index(
     """
     index: dict[tuple[str, str], str] = {}
     deferred: dict[tuple[str, str], str | None] = {}
-    files = {n.file_path: n.id for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
+    bound_at: dict[tuple[str, str], tuple[int, str]] = {}
+    file_nodes = [n for n in graph.iter_nodes() if n.kind == NodeKind.FILE]
+    files = {n.file_path: n.id for n in file_nodes}
+    lines = {(n.file_path, rec.get("dot_count") or 0, rec.get("module_path") or "", name): rec.get("line", 0)
+             for n in file_nodes for rec in (n.metadata or {}).get("py_imports") or () if not rec.get("deferred")
+             for name in _bound_by_record(rec)}
     for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
         # source_id format: "{file_path}:{filename}:File"
         source_parts = edge.source_id.rsplit(":", 2)
@@ -369,12 +387,22 @@ def _build_import_name_index(
             if edge.metadata.get("deferred"):
                 prev = deferred.get(key, target)
                 deferred[key] = target if prev == target else None
-            else:
-                index[key] = target
+            else:  # the later statement binds the name (``try: import a as x`` / ``except ImportError: import b as x``)
+                at = (_import_line(lines, key, edge), target)
+                if at >= bound_at.get(key, at):
+                    index[key], bound_at[key] = target, at
     for key, target in deferred.items():
         if target is not None:
             index.setdefault(key, target)
     return index
+
+
+def _import_line(lines: dict[tuple[str, int, str, str], int], key: tuple[str, str], edge: Edge) -> int:
+    """The line of the statement whose IMPORTS edge binds ``key`` (file, name); ``from . import x`` is recorded without
+    a module path."""
+    path, name = key
+    dots = edge.metadata.get("dots", 1) if edge.metadata.get("import_style") == "relative" else 0
+    return lines.get((path, dots, edge.metadata.get("import_path") or "", name), lines.get((path, dots, "", name), 0))
 
 
 def _import_bindings(edge: Edge, files: dict[str, str]) -> list[tuple[str, str]]:
@@ -451,7 +479,7 @@ def _bound_by_record(rec: dict[str, Any]) -> list[str]:
     return [pair[1] if len(pair) > 1 and pair[1] else pair[0] for pair in pairs]
 
 
-def _build_module_import_names(graph: KnowledgeGraph) -> dict[str, frozenset[str]]:
+def names_imported_by_file(graph: KnowledgeGraph) -> dict[str, frozenset[str]]:
     """file_path -> names bound at module scope by an import statement (internal or external)."""
     out: dict[str, frozenset[str]] = {}
     for node in graph.iter_nodes():
@@ -812,7 +840,8 @@ def _trace_def_scope(
             _walk_for_calls(defn.child_by_field_name("body"), out, caller_id, file_path, enclosing_class_id, aliases)
     inner_ids = {nid.rsplit(":", 2)[1].rsplit(".", 1)[1]: nid for _, nid in placed if nid is not None}
     scope = {k: v for k, v in outer.hints.items() if k not in local_names}
-    scope.update(_collect_receiver_hints(func_ts, outer=outer.hints, found=found))
+    place = Node(id=f"{file_path}:{caller_qual}:{NodeKind.FUNCTION}", name="", kind=NodeKind.FUNCTION, file_path=file_path)
+    scope.update(_collect_receiver_hints(func_ts, outer=outer.hints, found=found, scope=(graph, place) if caller_qual else None))
     scope.update({name: ("local_class", nid) for name, nid in inner_ids.items() if nid.endswith(f":{NodeKind.CLASS}")})
     closure = _Closure(
         scope, outer.names | local_names, (outer.imports - local_names) | local_imports, aliases,
@@ -1453,6 +1482,7 @@ _HINT_FENCES = _SCOPE_NODES | _COMPREHENSIONS
 
 def _collect_receiver_hints(
     scope_node: Any, outer: dict[str, tuple[str, str]] | None = None, found: list[Any] | None = None,
+    scope: tuple[KnowledgeGraph, Node] | None = None,
 ) -> dict[str, tuple[str, str]]:
     """Known types of local names in a function (or module) scope, as unresolved text.
 
@@ -1464,13 +1494,17 @@ def _collect_receiver_hints(
     one hint, or several packed as ``one_of`` that must resolve to the same class.
     ``x = y`` takes y's hint (``outer``'s for a name this scope doesn't bind); a y
     bound nowhere is a class alias (``_Cart = Cart``). ``for x in it`` takes the
-    element type of ``it`` (``elem``).
+    element type of ``it`` (``elem``). ``scope`` is the graph and the function's node: an annotation's classes are
+    then named as that place sees them (pipeline.class_scope).
     """
     declared: dict[str, tuple[str, str]] = {}
     seen: dict[str, set[tuple[str, str] | None]] = {}
 
     def text(n: Any) -> str:
         return n.text.decode("utf-8", errors="replace")
+
+    def annotated(n: Any, *, inside: bool = True) -> tuple[str, str]:
+        return "annotation", text(n) if scope is None else names_in_full(scope[0], text(n), scope[1], inside=inside)
 
     def call_hint(value: Any | None) -> tuple[str, str] | None:
         hint = _declared_call_hint(value)
@@ -1517,7 +1551,7 @@ def _collect_receiver_hints(
                     name = next((c for c in p.named_children if c.type == "identifier"), None)
                 ann = p.child_by_field_name("type")
                 if name is not None and name.type == "identifier" and ann is not None:
-                    declared[text(name)] = ("annotation", text(ann))
+                    declared[text(name)] = annotated(ann, inside=False)
 
     body = scope_node.child_by_field_name("body") if scope_node.type == "function_definition" else scope_node
     for child in _own_nodes(body, _HINT_TYPES, _HINT_FENCES, found) if body is not None else ():
@@ -1528,7 +1562,7 @@ def _collect_receiver_hints(
             right = _unparenthesized(child.child_by_field_name("right"))  # ``x = (a if c else b)``
             if left is not None and left.type == "identifier":
                 if ann is not None:
-                    declared[text(left)] = ("annotation", text(ann))
+                    declared[text(left)] = annotated(ann)
                 else:  # every value it may take (``a if c else b``, ``a or b``) must agree on a class
                     for value in _value_alternatives(right):
                         note(left, value_hint(value))
@@ -1552,7 +1586,7 @@ def _collect_receiver_hints(
                 note(target, call_hint(value))
             elif (child.parent is not None and child.parent.type == "except_clause" and value is not None
                     and value.type in ("identifier", "attribute")):
-                note(target, ("annotation", text(value)))  # ``except E as e``
+                note(target, annotated(value))  # ``except E as e``
             else:
                 unknown_targets(alias)
     hints = dict(declared)
@@ -1769,7 +1803,7 @@ def _slices_to_itself(ann: str) -> bool:
 
 def _is_type_of(ann: str) -> bool:
     """``type[T]`` / ``Type[T]`` / ``t.Type[T]``: the attribute holds a class, so calling it constructs T."""
-    return re.match(r"^(?:[\w.]*\.)?(?:type|Type)\[", ann.strip().strip("'\"")) is not None
+    return holds_class(ann)
 
 
 def _callable_return(ann: str) -> str | None:
@@ -1791,12 +1825,6 @@ def _tuple_item(ann: str, index: int) -> str | None:
     if "..." in items or index >= len(items):
         return None
     return items[index]
-
-
-def _return_text(fn: Node | None, file_path: str) -> tuple[str | None, str]:
-    """(``fn``'s return annotation text, the file to read it in), or (None, ``file_path``)."""
-    ret = (fn.metadata or {}).get("return_type") if fn is not None else None
-    return (ret, fn.file_path) if fn is not None and ret else (None, file_path)
 
 
 _ATTR_NESTING = 8  # attribute types typed through other attributes' types, at most this deep
@@ -1825,12 +1853,14 @@ class _ClassResolver:
         self._method_cache: dict[tuple[str, str], tuple[str | None, frozenset[str]]] = {}
         self._attr_cache: dict[tuple[str, str], tuple[str | None, frozenset[str]]] = {}
         self._attr_nesting = 0  # attr_type calls in progress (see _ATTR_NESTING)
+        self._bases_cache: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {}
         self._type_cache: dict[tuple[str, str], tuple[frozenset[str], frozenset[str]]] = {}
         self._alias_cache: dict[str, dict[str, str]] = {}
         self._hints_cache: dict[str, dict[str, tuple[str, str]]] = {}
         self._defs_cache: dict[str, dict[int, Any]] = {}
         self._returned_cache: dict[tuple[str, str | None], tuple[str | None, frozenset[str]]] = {}
         self._imports_by_file: dict[str, list[Edge]] | None = None
+        self._return_types: dict[str, str | None] = {}
 
     def _note(self, path: str) -> None:
         """The declarations in ``path`` are being read: a type source of the call being resolved."""
@@ -1991,6 +2021,9 @@ class _ClassResolver:
         if name is None:
             return None
         if "." in name:
+            own = f"{file_path}:{name}:{NodeKind.CLASS}"  # ``Cart.Item``, a class nested in one of the file's
+            if (file_path, name.split(".", 1)[0]) not in self.imports and self.graph.get_node(own) is not None:
+                return own
             head, _, tail = name.rpartition(".")
             if "." in head:
                 return None
@@ -2095,7 +2128,7 @@ class _ClassResolver:
         ``tuple[T, ...]``, or of the ``Iterator[T]`` a project class's ``__iter__`` is declared to return."""
         item, where = _element_type(ann), file_path
         if item is None and (cls := self.class_ref(ann, file_path)) is not None:
-            ret, where = _return_text(self._method(cls, "__iter__"), file_path)
+            ret, where = self._return_text(self._method(cls, "__iter__"), file_path)
             item = _element_type(ret) if ret else None
         return (item, where) if item else (None, file_path)
 
@@ -2116,7 +2149,7 @@ class _ClassResolver:
         """``a, b = f()``: item ``index`` of f's ``tuple[...]`` return type (``Self``: its class)."""
         index, inner_how, inner_text = hint[1].split("|", 2)
         _, fn, owner = self._callee(inner_how, inner_text, file_path, ctx_class, scope, depth)
-        item = _tuple_item((fn.metadata or {}).get("return_type") or "", int(index)) if fn is not None else None
+        item = _tuple_item(self._return_type(fn) or "", int(index)) if fn is not None else None
         if item is None or fn is None:
             return None
         if owner is not None and item.strip("'\"") in _SELF_TYPES:
@@ -2196,7 +2229,7 @@ class _ClassResolver:
         """The type text of ``x[k]``, read as ``_item_class`` reads its class: the return annotation of
         ``__getitem__`` on x's class, else the item type of x's declared container."""
         getitem = self._method(owner, "__getitem__") if owner is not None else None
-        return _return_text(getitem, file_path) if getitem else self._declared_item(base, file_path, ctx_class, scope, depth)
+        return self._return_text(getitem, file_path) if getitem else self._declared_item(base, file_path, ctx_class, scope, depth)
 
     def _declared_item(
         self, base: tuple[str, str], file_path: str, ctx_class: str | None,
@@ -2241,7 +2274,7 @@ class _ClassResolver:
             return self._chain_declared_text(how, text, file_path, ctx_class, scope, depth)
         if how in ("constructor", "call_attr"):
             _, fn, _ = self._callee(how, text, file_path, ctx_class, scope, depth)
-            return _return_text(fn, file_path)
+            return self._return_text(fn, file_path)
         return None, file_path
 
     def _chain_declared_text(
@@ -2262,7 +2295,7 @@ class _ClassResolver:
         if how == "attr_of":
             raw, where = self.attr_hint(owner, step)
             return (raw[1], where) if raw is not None and raw[0] == "annotation" else (None, file_path)
-        return _return_text(self._method(owner, step), file_path)
+        return self._return_text(self._method(owner, step), file_path)
 
     def _subscripted_text(
         self, how: str, base: tuple[str, str], file_path: str, ctx_class: str | None,
@@ -2320,7 +2353,7 @@ class _ClassResolver:
         owner = None
         if head in ("self", "cls"):
             owner = ctx_class
-        elif "." not in head:
+        else:
             owner = self.class_ref(head, file_path)
             if owner is None and scope and head in scope:
                 owner = self.from_hint(scope[head], file_path, ctx_class, scope, depth + 1)
@@ -2336,12 +2369,24 @@ class _ClassResolver:
         node = self.graph.get_node(member) if member is not None and member.endswith(f":{NodeKind.FUNCTION}") else None
         return None, node, None
 
+    def _return_type(self, fn: Node) -> str | None:
+        """``fn``'s return annotation, its classes named as the scope of the ``def`` sees them."""
+        if fn.id not in self._return_types:
+            ret = (fn.metadata or {}).get("return_type")
+            self._return_types[fn.id] = names_in_full(self.graph, ret, fn) if ret else None
+        return self._return_types[fn.id]
+
+    def _return_text(self, fn: Node | None, file_path: str) -> tuple[str | None, str]:
+        """(``fn``'s return annotation text, the file to read it in), or (None, ``file_path``)."""
+        ret = self._return_type(fn) if fn is not None else None
+        return (ret, fn.file_path) if fn is not None and ret else (None, file_path)
+
     def _returns(self, fn: Node | None, owner: str | None) -> str | None:
         """The class ``fn(...)`` returns: its return annotation; ``Self``/the owner; an unannotated classmethod."""
         if fn is None:
             return None
         self._note(fn.file_path)
-        ret = (fn.metadata or {}).get("return_type")
+        ret = self._return_type(fn)
         if ret:
             name = _normalize_annotation(ret)
             if owner is not None and name is not None:
@@ -2363,7 +2408,7 @@ class _ClassResolver:
         values = _returned_values(func) if func is not None else None
         if not values:
             return None
-        scope = _collect_receiver_hints(func, outer=self._module_hints(fn.file_path))
+        scope = _collect_receiver_hints(func, outer=self._module_hints(fn.file_path), scope=(self.graph, fn))
         hints = [_returned_hint(value, scope) for value in values]
         found = {self.from_hint(h, fn.file_path, ctx_class=owner, scope=scope, depth=1) if h else None for h in hints}
         return found.pop() if len(found) == 1 else None
@@ -2382,17 +2427,34 @@ class _ClassResolver:
             self._defs_cache[file_path] = found
         return self._defs_cache[file_path]
 
-    def _bases(self, class_id: str) -> list[str]:
+    def _bases(self, class_id: str) -> tuple[str, ...]:
+        """The project classes ``class_id`` declares as bases, in order."""
+        return self._memo(self._bases_cache, class_id, (), self._declared_bases, class_id)
+
+    def _declared_bases(self, class_id: str) -> tuple[str, ...]:
         self._note(class_id.rsplit(":", 2)[0])
         node = self.graph.get_node(class_id)
         out = []
         for base in ((node.metadata or {}).get("base_classes") if node is not None else None) or ():
             if "=" in base:  # metaclass=..., keyword arguments
                 continue
-            bid = self.class_ref(base, class_id.rsplit(":", 2)[0])
+            bid = self._base(node, base) if node is not None else None
             if bid is not None:
                 out.append(bid)
-        return out
+        return tuple(out)
+
+    def _base(self, cls: Node, base: str) -> str | None:
+        """The class a base written on ``cls`` names: the one its scope sees (pipeline.class_scope), as heritage reads
+        it, else what its text names in the file (``mod.C``, a type alias)."""
+        name = base.split("[", 1)[0].strip()
+        if name.isidentifier():
+            imported = self.imports.get((cls.file_path, name))
+            file_node = self.graph.get_node(f"{cls.file_path}:{PurePosixPath(cls.file_path).name}:File")
+            binds = imported is not None or (file_node is not None and name in import_bound_names(file_node))
+            seen = class_in_scope(self.graph, cls, name, imported, import_binds=binds, runs_in_order=True)
+            if seen is not None and seen.endswith(f":{NodeKind.CLASS}"):
+                return seen if seen != cls.id else None
+        return self.class_ref(base, cls.file_path)
 
     def lookup_bases(self, class_id: str, method_name: str) -> str | None:
         """``super().m()``: ``m`` on the bases of ``class_id``, in order."""
@@ -2411,15 +2473,16 @@ class _ClassResolver:
             self._note(cid.rsplit(":", 2)[0])
             node = self.graph.get_node(cid)
             hint = ((node.metadata or {}).get("attr_types") or {}).get(attr) if node is not None else None
-            if hint:
-                return hint, cid.rsplit(":", 2)[0]
+            if hint and node is not None:
+                in_def = "." in cid.rsplit(":", 2)[1]  # the functions around the class may define the one it names
+                return [hint[0], names_in_full(self.graph, hint[1], node, inside=True)] if in_def else hint, node.file_path
             for bid in self._bases(cid):
                 if bid not in seen:
                     seen.add(bid)
                     order.append(bid)
         # ``self.options`` where ``options`` is a ``@property`` (or cached_property) with a return type
         prop = self.graph.get_node(self.lookup(class_id, attr) or "")
-        ret = (prop.metadata or {}).get("return_type") if prop is not None else None
+        ret = self._return_type(prop) if prop is not None else None
         if prop is not None and ret and any(
                 d.lstrip("@").split("(")[0].rsplit(".", 1)[-1] in ("property", "cached_property") for d in prop.decorators or ()):
             return ["annotation", ret], prop.file_path
@@ -3076,7 +3139,7 @@ def _resolve_call(
         return None
 
     # Tier 1: Same-file (confidence 1.0) -- simple calls only
-    edge = None if local_import else _resolve_tier1(call, same_file_index)
+    edge = None if local_import else _resolve_tier1(call, same_file_index, graph)
     if edge is not None:
         stats.resolved += 1
         stats.same_file += 1
@@ -3130,11 +3193,15 @@ def _resolve_call(
 def _resolve_tier1(
     call: RawCall,
     same_file_index: dict[tuple[str, str], str],
+    graph: KnowledgeGraph,
 ) -> Edge | None:
-    """Tier 1: Same-file resolution (confidence 1.0). Simple calls only."""
+    """Tier 1: Same-file resolution (confidence 1.0). Simple calls only. A class body's own statements see the classes
+    it holds first (``class Manager: ...`` then ``objects = Manager()``)."""
     if call.call_type != "simple":
         return None
-    target_id = same_file_index.get((call.caller_file, call.call_name))
+    body, _, kind = call.caller_node_id.rpartition(":")
+    held = f"{body}.{call.call_name}:{kind}" if kind == NodeKind.CLASS else None
+    target_id = _existing(graph, held) or same_file_index.get((call.caller_file, call.call_name))
     if target_id is None:
         return None
     # Don't create self-referential edges

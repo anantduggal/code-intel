@@ -130,6 +130,11 @@
 
 ### Fixed
 
+- **A class extends the parent Python gives it when a file defines that name more than once.** `class Child(Parent)` in
+  one test method was linked to another test's `Parent`, `item: Item` in a method of a class with its own `Item` typed
+  the object by another `Item`, and an incremental build picked a different wrong one from a
+  full build. Bare class names now resolve by Python's scoping rules (decision 0149). Existing graphs are rebuilt once.
+
 - A Python file that CPython parses is no longer dropped from the graph because of a grammar gap. The tree-sitter
   grammar lags the language: it rejects `return 1, *[x for x in y]`, for example. Its error recovery then swallowed
   the statements after the error, and the build kept only error-free trees, so the whole file left the graph: its

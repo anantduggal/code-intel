@@ -67,7 +67,7 @@ def analyze_heritage(
                 continue
             base_name = base_name.split("[", 1)[0].strip()  # ``Base[int]``: a subscripted generic is still Base
 
-            target_id = names.resolve(base_name, node.file_path)
+            target_id = names.resolve(base_name, node, runs_in_order=True)
             if target_id is None:
                 continue
 
