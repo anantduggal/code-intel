@@ -58,12 +58,34 @@ def test_test_workflow_matrix_within_requires_python() -> None:
     assert minors == set(range(lower, upper))
 
 
-def test_test_workflow_is_read_only_and_uses_lock() -> None:
-    wf = _load("test.yml")
+def test_hosted_macos_runs_the_same_suite_separately() -> None:
+    checks = _load("test.yml")
+    linux = checks["jobs"]["pytest"]
+    matrix = linux["strategy"]["matrix"]
+    assert set(matrix) == {"os", "python"}
+    assert matrix["os"] == ["ubuntu-latest"]
+    assert linux["runs-on"] == "${{ matrix.os }}"
+    assert all(job["runs-on"] in matrix["os"] for name, job in checks["jobs"].items() if name != "pytest")
+    assert {"push", "pull_request", "workflow_dispatch"} <= set(_triggers(checks))
+
+    mac = _load("test-macos.yml")
+    triggers = _triggers(mac)
+    assert set(triggers) == {"schedule", "workflow_dispatch"}
+    [nightly] = triggers["schedule"]
+    assert re.fullmatch(r"\d+ \d+ \* \* \*", nightly["cron"])
+    python = (ROOT / ".python-version").read_text().strip()
+    assert python in matrix["python"]
+    mac_matrix = {"include": [{"os": "macos-latest", "python": python}]}
+    assert mac["jobs"]["pytest"] == {**linux, "strategy": {**linux["strategy"], "matrix": mac_matrix}}
+
+
+@pytest.mark.parametrize("name", ["test.yml", "test-macos.yml"])
+def test_test_workflow_is_read_only_and_uses_lock(name: str) -> None:
+    wf = _load(name)
     assert wf["permissions"] == {"contents": "read"}
     runs = " ".join(s.get("run", "") for s in _steps(wf))
     assert "uv sync --locked" in runs
-    assert "secrets." not in (WORKFLOWS / "test.yml").read_text()
+    assert "secrets." not in (WORKFLOWS / name).read_text()
 
 
 @pytest.mark.parametrize("name", sorted(p.name for p in WORKFLOWS.glob("*.yml")))

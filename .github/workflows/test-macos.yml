@@ -1,0 +1,37 @@
+name: macOS tests
+
+# Hosted Macs can stay queued until GitHub cancels the job. Releases run this
+# suite on a local Mac while the Tests workflow runs on Linux.
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install (locked)
+        run: uv sync --locked --extra dev --python ${{ matrix.python }}
+
+      - name: Run tests
+        env:
+          UV_NO_SYNC: "1"
+        run: uv run --python ${{ matrix.python }} python -m pytest -q -n auto code_intel/tests
