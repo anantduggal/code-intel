@@ -209,6 +209,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **An edit behind a re-exporting package re-traces only the files it can affect.** An incremental build used to re-trace
+  every file that reads the package's imports, even when they still bound the same things (decision 0150).
 - **A folder's README gives its module page a purpose.** When a folder has no docstring to quote, its page quotes the
   first prose paragraph of its README (`README.md`, `.rst`, `.txt` or plain `README`), labelled as such, after
   skipping titles, badges, directives, code and shell lines. Examples and tool folders often explain themselves this

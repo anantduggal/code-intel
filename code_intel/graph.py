@@ -73,12 +73,15 @@ class KnowledgeGraph:
     # - whose declarations or imports typed its calls (an attribute's or a return's annotation, a base class).
     _import_sources: dict[str, frozenset[str]] = field(default_factory=dict)
     _type_sources: dict[str, frozenset[str]] = field(default_factory=dict)
+    # File -> a digest of what its imports resolved to. Its edges cannot tell: storage keeps one per (file, target).
+    _import_digests: dict[str, str] = field(default_factory=dict)
     _sources_kept: bool = True  # False: unpickled from a build made before both were kept
 
     def __setstate__(self, state: dict[str, object]) -> None:
         if "_import_sources" not in state:  # a pickle written before both were kept
             state.pop("_type_sources_kept", None)
             state.update(_import_sources={}, _type_sources={}, _sources_kept=False)
+        state.setdefault("_import_digests", {})  # none kept: every import counts as moved
         self.__dict__.update(state)
 
     def add_node(self, node: Node) -> None:
@@ -140,6 +143,14 @@ class KnowledgeGraph:
         """Record the files ``file_path``'s imports were looked up in (replacing what was recorded)."""
         _record(self._import_sources, file_path, sources)
 
+    def set_import_digest(self, file_path: str, digest: str) -> None:
+        """Record what ``file_path``'s imports resolved to."""
+        self._import_digests[file_path] = digest
+
+    def import_digests(self, file_paths: Iterable[str]) -> dict[str, str | None]:
+        """What the imports of each file resolved to; None: not known."""
+        return {f: self._import_digests.get(f) for f in file_paths}
+
     def set_type_sources(self, file_path: str, sources: Iterable[str]) -> None:
         """Record the other files whose declarations or imports typed ``file_path``'s calls (replacing what was
         recorded)."""
@@ -161,8 +172,16 @@ class KnowledgeGraph:
     def files_reading(self, file_paths: set[str]) -> set[str]:
         """Files to redo when ``file_paths`` change: those whose imports were looked up there, and those whose calls
         were typed there or through the imports of a file redone."""
-        imports = _readers(self._import_sources, file_paths)
-        return imports | _readers(self._type_sources, file_paths | imports)
+        imports = self.files_importing_through(file_paths)
+        return imports | self.files_typed_by(file_paths | imports)
+
+    def files_importing_through(self, file_paths: set[str]) -> set[str]:
+        """The files whose imports were looked up in ``file_paths``."""
+        return _readers(self._import_sources, file_paths)
+
+    def files_typed_by(self, file_paths: set[str]) -> set[str]:
+        """The files whose calls were typed with the declarations or the imports of ``file_paths``."""
+        return _readers(self._type_sources, file_paths)
 
     def remove_nodes_for_files(self, file_paths: set[str]) -> list[str]:
         """Remove all nodes whose file_path is in file_paths, and what was recorded for those files. Returns removed
@@ -170,6 +189,7 @@ class KnowledgeGraph:
         for path in file_paths:
             self._import_sources.pop(path, None)
             self._type_sources.pop(path, None)
+            self._import_digests.pop(path, None)
         removed_ids: list[str] = []
         for nid in list(self._nodes.keys()):
             if self._nodes[nid].file_path in file_paths:
