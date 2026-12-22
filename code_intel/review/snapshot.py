@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
 
+from code_intel.gitref import unknown
 from code_intel.graph import KnowledgeGraph
 from code_intel.review.cache_versions import GraphReader, compatible_versions
 from code_intel.review.scratch import ScratchDir
@@ -68,7 +69,7 @@ def resolve_ref(repo: Path, ref: str) -> str:
     out = git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}", check=False)
     sha = str(out).strip()
     if not sha:
-        raise ValueError(f"unknown git ref: {ref!r}")
+        raise ValueError(f"unknown git ref: {unknown(repo, ref)}")
     return sha
 
 

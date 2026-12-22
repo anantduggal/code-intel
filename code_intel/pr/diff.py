@@ -13,6 +13,8 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Any
 
+from code_intel.gitref import why_git_failed
+
 _GIT_LINE = re.compile(r"^diff --git a/(.*) b/(.*)$")
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _IDENT = re.compile(r"[A-Za-z_$][\w$]*")
@@ -65,7 +67,7 @@ def run_git_diff(repo: str, spec: str | None) -> str:
     except (OSError, subprocess.SubprocessError) as exc:
         raise DiffError(f"git diff failed: {exc}") from exc
     if proc.returncode != 0:
-        raise DiffError(proc.stderr.strip() or f"git diff exited {proc.returncode}")
+        raise DiffError(why_git_failed(repo, proc.stderr) or f"git diff exited {proc.returncode}")
     return proc.stdout
 
 

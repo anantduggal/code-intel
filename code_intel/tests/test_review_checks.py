@@ -702,12 +702,10 @@ def test_prepush_reports_graph_checks(cart_pr):
     assert "findings" not in off and "check_errors" not in off["counts"]
 
 
-def test_pr_comment_carries_the_graph_checks(cart_pr, monkeypatch):
+def test_pr_comment_carries_the_graph_checks(cart_pr):
     from code_intel.cli import cli
 
     root, db = cart_pr
-    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
-    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     res = CliRunner().invoke(cli, ["pr", "--base", "main", "--head", "feature", "--db", str(db), "--repo", str(root)],
                              catch_exceptions=False)
     assert res.exit_code == 0, res.output

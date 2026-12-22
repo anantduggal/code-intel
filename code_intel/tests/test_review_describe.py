@@ -239,7 +239,6 @@ def test_prepush_checks_the_commit_messages_and_pr_checks_the_event(cart_pr, tmp
         "number": 3, "title": "Totals per currency", "body": "Pure refactor, nothing breaks.",
         "base": {"sha": _sha(root, "main"), "ref": "main"}, "head": {"sha": _sha(root, "feature"), "ref": "feature"}},
         "repository": {"full_name": "octo/shop"}}))
-    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     res = CliRunner().invoke(cli, ["pr", "--event", str(event), "--db", str(db), "--repo", str(root), "--json"],
                              catch_exceptions=False)
     data = json.loads(res.output)

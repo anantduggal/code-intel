@@ -177,7 +177,7 @@ def test_the_real_checks_findings_are_posted_with_their_ids(shop, tmp_path, monk
     root, db = shop
     report = json.loads(CliRunner().invoke(
         cli, ["pr", "--base", "main", "--head", "HEAD", "--db", str(db), "--repo", str(root), "--json"],
-        env={"GITHUB_EVENT_PATH": ""}, catch_exceptions=False).output)
+        catch_exceptions=False).output)
     findings = report["findings"]
     assert findings, "the fixture's new, uncalled function should give the checks at least one finding"
     diffs = read_diff(str(root), "main...HEAD")

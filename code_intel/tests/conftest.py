@@ -5,6 +5,9 @@ global or system git config (signing, hooks, includes, an unreadable
 ``~/.gitconfig``). Every test runs with an empty global config, no system
 config and a fixed neutral identity.
 
+No runner's settings: on GitHub, ``GITHUB_*`` describes the run of these tests, and
+``code-intel pr`` reads it. A test sees only those it sets itself.
+
 An untouched environment: a test that changes the Python environment the tests
 run in (a sync, an install, a rebuild) fails by name.
 """
@@ -99,6 +102,14 @@ def _hermetic_git_env() -> Iterator[None]:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_settings_of_the_runner() -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as patch:
+        for name in [n for n in os.environ if n.startswith("GITHUB_")]:
+            patch.delenv(name)
+        yield
 
 
 class GitRepo:

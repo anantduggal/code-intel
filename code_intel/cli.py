@@ -58,10 +58,11 @@ from pipeline.fingerprint import (
     BuildManifest,
     create_manifest,
 )
+from pipeline.git_head import damaged_branch, no_commit_yet
 from pipeline.heritage import analyze_heritage
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.process_detector import detect_processes
-from pipeline.scan import ScanContext, build_scan_context, disabled_languages, left_out
+from pipeline.scan import ScanContext, build_scan_context, disabled_languages, left_out, tracked_files
 from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats, validate_call_depth
 from search.bm25 import build_bm25_index
@@ -264,11 +265,15 @@ def build(
     (<db dir>/CURRENT), so servers that have the graph open keep serving the previous
     revision instead of blocking the build. One build runs at a time per state directory.
     """
+    from pipeline.languages import load_plugins
+
     repo_path = Path(repo).resolve()
     # Fail before any state is created when --repo can be nothing we build. A folder with a config may list [[repos]]
     # and need not be a repository itself; _build_into decides once the config is read.
     if not (config or find_config(repo_path)):
         _require_git_repo(repo_path)
+        _disabled_languages(load_plugins(), no_language, ScanContext())  # a wrong name is an error with or without files
+        require_files(repo_path)
     store = RevisionStore(Path(db).parent)
     started = time.perf_counter()
     # With --json, stdout carries only the summary: every progress line the build prints goes to stderr.
@@ -284,6 +289,18 @@ def _require_git_repo(repo_path: Path) -> None:
     if not (repo_path / ".git").exists():
         _fail(f"{repo_path} is not a git repository (code-intel indexes the files git tracks).",
               "pass --repo <path to a git checkout>, or run `git init && git add -A` there first")
+    _require_readable_branch(repo_path)
+
+
+def _require_readable_branch(repo_path: Path) -> None:
+    if damage := damaged_branch(repo_path):
+        _fail(f"git cannot read the current branch of {repo_path}: {damage}", "repair the branch, or check out another one")
+
+
+def require_files(repo_path: Path) -> None:
+    """Stop when git holds nothing to index yet in a repository without a commit."""
+    if no_commit_yet(repo_path) and not tracked_files(repo_path):
+        _fail(f"git tracks no file in {repo_path} yet (code-intel indexes the files git tracks).", "run `git add -A` there first")
 
 
 def _publish_build(
@@ -397,6 +414,7 @@ def _build_into(
                         incremental=incremental, enrich=enrich, verbose=verbose)
         return False  # several repositories always build in full
     _require_git_repo(repo_path)
+    require_files(repo_path)
 
     db_path = Path(db)
     output_dir = db_path.parent
@@ -404,6 +422,9 @@ def _build_into(
 
     ts, scan = _ts_source(repo_path, frontend, plugins, disabled, scan)
     frontend_root = ts.frontend  # the deprecated --frontend tree: its TS/JS stays under frontend/
+    if frontend_root and frontend_root.exists():
+        _require_readable_branch(frontend_root)
+        require_files(frontend_root)
     if not_read := left_out([repo_path, frontend_root], verbose):
         click.echo(f"  {not_read}")
 

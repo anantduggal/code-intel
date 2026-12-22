@@ -138,7 +138,7 @@ def test_fail_on_gates_the_job(shop, tmp_path, monkeypatch):
 def test_pr_json_and_local_base_head_without_an_event(shop, monkeypatch):
     root, db = shop
     res = CliRunner().invoke(cli, ["pr", "--base", "main", "--head", "feature", "--db", str(db), "--repo", str(root),
-                                   "--json"], env={"GITHUB_EVENT_PATH": ""}, catch_exceptions=False)
+                                   "--json"], catch_exceptions=False)
     assert res.exit_code == 0, res.output
     report = json.loads(res.output[res.output.index("{"):])
     assert {c["name"] for c in report["changed"]} == {"price_of", "legacy_discount"}

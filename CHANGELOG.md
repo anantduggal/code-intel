@@ -163,6 +163,12 @@
 
 - `code-intel build` and `code-intel review` stopped with `StopIteration` on Python code with a method whose only
   parameter is a typed `*args` or `**kwargs`, such as `def join(*parts: str)` in a class.
+- `code-intel build` stopped with a Python traceback in a project without a first commit, even after the
+  `git init && git add -A` that its own message asks for. It now builds, and `--incremental` updates the graph before
+  and after the first commit. Where nothing is added yet, it says that git tracks no file there, also for a
+  `--frontend` and for an entry of `[[repos]]`. Commands that compare with a commit, such as `review`, `changes` and
+  `diff-impact`, say that there is none.
+- `code-intel docs` stopped with `IndexError` when a folder with its own page was added to git but not committed yet.
 - An incremental update, for example after removing a file, could make `code-intel dead` fail or give a symbol
   another symbol's metadata. The next build, including `build --incremental`, rebuilds the database automatically.
   To keep values intact, `graph.db` now uses more space. In three local Mac builds per project, its size rose from

@@ -7,7 +7,14 @@ an option and every side of it resolves to a commit.
 
 from __future__ import annotations
 
+import re
 import subprocess
+from collections.abc import Mapping
+from pathlib import Path
+
+from pipeline.git_head import no_commit_yet
+
+NO_COMMIT = "the current branch has no commit yet"
 
 
 class BadRef(ValueError):
@@ -27,6 +34,22 @@ def check_repository(repo_path: str) -> None:
     if res.returncode != 0:
         where = repo_path or "the current folder"
         raise NotARepository(f"{where} is not in a git repository")
+
+
+def unknown(repo: str | Path | None, ref: str) -> str:
+    """*ref* in quotes, with the reason when it starts from HEAD (gitrevisions: ``HEAD~3``, ``@{1}``) and that has no commit."""
+    return f"{ref!r} ({NO_COMMIT})" if re.match(r"(HEAD|@)([~^:@{]|$)", ref) and no_commit_yet(repo) else repr(ref)
+
+
+def why_git_failed(repo: str | Path | None, stderr: str, env: Mapping[str, str] | None = None) -> str:
+    """git's words, or that there is no commit where they name HEAD itself as what could not be resolved. Where they name
+    a range or a revision with HEAD in it, both: the other side may be wrong too."""
+    words = stderr.strip()
+    named = re.search(r"(?<![^\s'.])(?<![^.]\.)HEAD(?=[\s'~^:@]|\.\.|$)[^\s':]*", words)
+    if named is None or not no_commit_yet(repo, env):
+        return words
+    alone = named[0] == "HEAD" and words[: named.start()][-1:] != "."
+    return NO_COMMIT if alone else f"{words} ({NO_COMMIT})"
 
 
 def check_ref(repo_path: str, ref: str) -> None:
@@ -53,7 +76,7 @@ def check_ref(repo_path: str, ref: str) -> None:
             raise BadRef(f"cannot run git: {exc}") from exc
         if res.returncode != 0:
             check_repository(repo_path)  # a folder with no repository resolves no ref: say that, not "unknown ref"
-            raise BadRef(f"unknown ref: {side!r}")
+            raise BadRef(f"unknown ref: {unknown(repo_path, side)}")
 
 
 def bad_ref_message(exc: BadRef) -> str:

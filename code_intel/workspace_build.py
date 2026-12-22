@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 
 import click
 
-from code_intel.cli import _fail  # the CLI's one error style; cli imports this module only inside build
+from code_intel.cli import _fail, require_files  # the CLI's one error style; cli imports this module only inside build
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.workspace import RepoMount, Workspace
@@ -95,6 +95,7 @@ def _require_git(workspace: Workspace) -> None:
                 f"[[repos]] {repo.name}: {repo.root} is not inside a git repository (code-intel indexes the files git tracks)",
                 f"point the entry's root at a git checkout, or run `git init && git add -A` in {repo.root}",
             )
+        require_files(repo.root)
 
 
 def _build_repositories(

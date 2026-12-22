@@ -44,9 +44,12 @@ def past_fixes(repo: Path, index: Path, paths: list[str], terms: set[str], *, fr
     try:
         manifest = index / "manifest.json"
         revision = "fe_commit_sha" if frontend else "be_commit_sha"
-        built = json.loads(manifest.read_text()).get(revision) if manifest.exists() else None
+        record = json.loads(manifest.read_text()) if manifest.exists() else {}
+        built = record.get(revision)
+        # Empty: built before the first commit, or a [[repos]] entry mounted at frontend/, whose commit is not recorded.
+        recorded = built or (built == "" and (not frontend or record.get("frontend_root")))
         head = run_git(repo, "rev-parse", "HEAD").strip()
-        if built and built != head:
+        if recorded and built != head:
             return [], "Graph revision differs from HEAD. Rebuild before consulting history."
         # Limit the walk even for a file without any fixes. NUL separators preserve spaces and tabs in paths.
         log = run_git(

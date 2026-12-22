@@ -372,8 +372,8 @@ def _usable_manifest(
         return Fallback(f"Graph format {manifest.graph_format} stored, {GRAPH_FORMAT} built now")
     if not _git_sha_exists(repo_path, manifest.be_commit_sha):
         return Fallback(f"BE SHA {manifest.be_commit_sha} not found")
-    if frontend_root and frontend_root.exists() and manifest.fe_commit_sha:
-        if not _git_sha_exists(frontend_root, manifest.fe_commit_sha):
+    if frontend_root and frontend_root.exists():
+        if not _git_sha_exists(frontend_root, manifest.fe_commit_sha):  # empty: a tree without a commit, or none was read
             return Fallback(f"FE SHA {manifest.fe_commit_sha} not found")
     return manifest
 
