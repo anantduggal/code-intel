@@ -1,0 +1,76 @@
+"""``from helper import tool`` in ``scripts/run.py`` is ``scripts/helper.py``: Python looks for a file's imports in the
+folder of the script, or in the one that holds the outermost package the file is in."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from code_intel.constants import EdgeType
+from code_intel.tests.differential import Repo, run_replay
+from code_intel.tests.graph_fixture import build_python_graph, call_pairs
+
+TOOL = "def tool(): ...\n"
+
+
+def _tools(root: Path, files: dict[str, str], user: str) -> dict[str, float]:
+    graph = build_python_graph(root, files, dead_code=False)
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id=f"{user}:use:Function")
+    return {e.target_id.split(":")[0]: e.confidence for e in calls if e.target_id.endswith(":tool:Function")}
+
+
+@pytest.mark.parametrize(
+    ("user", "imported", "beside"),
+    [
+        ("scripts/run.py", "from helper import tool", {"scripts/helper.py": TOOL}),
+        ("scripts/run.py", "from helper import *", {"scripts/helper.py": TOOL}),
+        ("scripts/run.py", "import helper\nfrom helper import tool", {"scripts/helper.py": TOOL, "helper.py": TOOL}),
+        ("tests/unit/test_a.py", "from kit.deep import tool", {"tests/unit/kit/__init__.py": "", "tests/unit/kit/deep.py": TOOL}),
+        (
+            "services/shop/app/main.py",
+            "from app.tax import tool",
+            {"services/shop/app/__init__.py": "", "services/shop/app/tax.py": TOOL, "app/__init__.py": "", "app/tax.py": TOOL},
+        ),
+        (
+            "libs/shop/python/shop/a/b.py",
+            "from shop.tax import tool",
+            {"libs/shop/python/shop/__init__.py": "", "libs/shop/python/shop/a/__init__.py": "", "libs/shop/python/shop/tax.py": TOOL},
+        ),
+    ],
+)
+def test_the_file_beside_is_the_one_imported(tmp_path: Path, user: str, imported: str, beside: dict[str, str]) -> None:
+    files = {**beside, user: f"{imported}\n\n\ndef use():\n    tool()\n"}
+    nearest = max((path for path, text in beside.items() if text), key=len)
+    assert _tools(tmp_path, files, user) == {nearest: 1.0}
+
+
+@pytest.mark.parametrize(
+    ("user", "module", "files"),
+    [
+        ("shop/cache.py", "redis", {"shop/__init__.py": "", "shop/redis.py": TOOL}),  # a package's own redis is ``shop.redis``
+        ("scripts/run.py", "logging", {"scripts/logging.py": TOOL}),  # which one it is depends on how the script is started
+        ("scripts/run.py", "helper", {"other/helper.py": TOOL}),
+    ],
+)
+def test_no_file_that_python_may_not_take(tmp_path: Path, user: str, module: str, files: dict[str, str]) -> None:
+    assert _tools(tmp_path, {**files, user: f"from {module} import tool\n\n\ndef use():\n    tool()\n"}, user) == {}
+
+
+def test_an_update_gives_the_links_a_full_build_does(tmp_path: Path) -> None:
+    def first(repo: Repo) -> None:
+        repo.write("scripts/run.py", "from helper import tool\n\n\ndef use():\n    tool()\n")
+
+    steps = run_replay(
+        tmp_path,
+        [
+            ("first", first),
+            ("the file beside is new", lambda repo: repo.write("scripts/helper.py", TOOL)),
+            ("the folder becomes a package", lambda repo: repo.write("scripts/__init__.py", "")),
+            ("it is none again", lambda repo: (repo.path / "scripts/__init__.py").unlink()),
+        ],
+    )
+    link = ("scripts/run.py:use:Function", "scripts/helper.py:tool:Function")
+    assert [link in call_pairs(step.full) for step in steps] == [False, True, False, True]
+    for step in steps[1:]:
+        assert call_pairs(step.incremental) == call_pairs(step.full), step.name

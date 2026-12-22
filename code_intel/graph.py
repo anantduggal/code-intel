@@ -140,7 +140,8 @@ class KnowledgeGraph:
     # ------------------------------------------------------------------
 
     def set_import_sources(self, file_path: str, sources: Iterable[str]) -> None:
-        """Record the files ``file_path``'s imports were looked up in (replacing what was recorded)."""
+        """Record the files ``file_path``'s imports were looked up in, and each folder that they depend on being a package or
+        none (replacing what was recorded)."""
         _record(self._import_sources, file_path, sources)
 
     def set_import_digest(self, file_path: str, digest: str) -> None:

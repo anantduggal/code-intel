@@ -131,6 +131,13 @@ class _Changes:
         return set(self.be.removed)
 
     @cached_property
+    def packages(self) -> set[str]:
+        """The folders that became a Python package, or are one no more."""
+        return {
+            folder for path in {*self.be.added, *self.be.removed} for folder, _, name in [path.rpartition("/")] if name == "__init__.py"
+        }
+
+    @cached_property
     def be_paths(self) -> set[str]:
         return {*self.be.added, *self.be.modified, *self.be.removed}
 
@@ -531,12 +538,13 @@ def _invalidate(work: SourceState, changes: _Changes, repo_path: Path, log: Log)
     # Source cascade: unchanged files that read a changed file they need no edge into. Their imports were looked up
     # in a changed package (``from pkg import Cart`` follows pkg's re-export), or their calls were typed there
     # (``make().cart.total()`` reads ``cart: Cart`` in box.py) or through the imports of a file redone.
-    readers = graph.files_reading(changes.paths)
+    changed = changes.paths | changes.packages
+    readers = graph.files_reading(changed)
     # Reuse only when every dependent has a known Python parse. Mixed-language edits keep the old budget.
     reuse = changes.fe.is_empty and cascade | readers <= tracked_py and all(p.endswith(".py") for p in changes.paths)
     # With reuse, readers of a redone file's imports wait until those are resolved: most still bind what they bound.
     if reuse:
-        readers = graph.files_importing_through(changes.paths) | graph.files_typed_by(changes.paths)
+        readers = graph.files_importing_through(changed) | graph.files_typed_by(changes.paths)
     cascade |= readers
     reparse = set() if reuse else cascade
     if len(reparse) + len(changes.paths) > MAX_CASCADE_FILES:

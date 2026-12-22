@@ -7,8 +7,10 @@ ExternalModule placeholder nodes for third-party/stdlib imports.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -118,7 +120,8 @@ def resolve_imports(
     # Pass 1b: extract raw imports from all files
     # Prefer pre-cached metadata from parser (no file re-read); fall back to disk
     all_imports: list[RawImport] = []
-    sources: dict[str, set[str]] = {}  # file -> the __init__.py files its imports were looked up in
+    # file -> the __init__.py files its imports were looked up in, and the folders of which it matters whether they are packages
+    sources: dict[str, set[str]] = {}
     cache_hits = 0
     for node in graph.iter_nodes():
         if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
@@ -148,6 +151,7 @@ def resolve_imports(
     external_modules: dict[str, Node] = {}
     module_scope_pairs: set[tuple[str, str, str | None]] = set()
     choices = _ImportChoices(graph)
+    elsewhere = functools.partial(_under_source_root, root_packages=root_packages, source_root_packages=source_root_packages)
     bound: dict[str, list[str]] = {path: [] for path in sources}  # file -> all that a reader of its imports can see
     for imp in sorted(all_imports, key=lambda i: i.deferred):
         if imp.is_star:
@@ -167,7 +171,9 @@ def resolve_imports(
             source_root_packages,
         )
         sources[imp.source_file] |= reexports.take()
-        choices.add(imp, edges, file_index.get(_absolute_module(imp, root_packages, source_root_packages)))
+        if not imp.is_relative:
+            sources[imp.source_file] |= _packages_that_decide(imp.module_path, imp.source_file, file_index, elsewhere(imp.module_path))
+        choices.add(imp, edges, file_index.get(_absolute_module(imp, file_index, root_packages, source_root_packages)))
         for edge in edges:
             if edge.metadata.pop("unbound", False):
                 _record_unbound(graph, edge, imp)
@@ -370,6 +376,30 @@ def _under_source_root(module: str, root_packages: set[str], source_root_package
     return f"{source_root_packages[root]}.{module}" if root not in root_packages and root in source_root_packages else module
 
 
+def _on_own_path(module: str, importing_file: str, file_index: dict[str, str]) -> str | None:
+    """The module as the index names it, when it stands in the folder that Python looks in for ``importing_file``'s own
+    imports: the folder of a script, or the one that holds the outermost package the file is in. None when it does not, or
+    when Python's own library has the name too: which of the two it is depends on how the program is started."""
+    folder = importing_file.rpartition("/")[0].replace("/", ".")
+    while folder and file_index.get(folder, "").endswith("/__init__.py"):
+        folder = folder.rpartition(".")[0]
+    root = module.split(".")[0]
+    found = folder and f"{folder}.{root}" in file_index and root not in sys.stdlib_module_names
+    return f"{folder}.{module}" if found else None
+
+
+def _packages_that_decide(module: str, importing_file: str, file_index: dict[str, str], elsewhere: str) -> set[str]:
+    """The folders around ``importing_file`` whose being a package or not decides whether it imports a module that stands
+    in one of them (``_on_own_path``) or the one ``elsewhere``."""
+    root = module.split(".")[0]
+    folders = importing_file.split("/")[:-1]
+    around = [".".join(folders[:n]) for n in range(len(folders), 0, -1)]
+    holding = [n for n, folder in enumerate(around) if f"{folder}.{root}" in file_index and f"{folder}.{module}" != elsewhere]
+    if not holding or root in sys.stdlib_module_names:
+        return set()
+    return {folder.replace(".", "/") for folder in around[: holding[-1] + 1]}
+
+
 class ModuleFiles:
     """Which repository file ``from <dots><module> import ...`` reads."""
 
@@ -381,7 +411,8 @@ class ModuleFiles:
     def find(self, importing_file: str, dots: int, module: str) -> str | None:
         if dots:
             return self._files.get(_resolve_relative_import(importing_file, dots, module or None))
-        return self._files.get(_under_source_root(module, self._roots, self._source_roots))
+        own = _on_own_path(module, importing_file, self._files)
+        return self._files.get(own or _under_source_root(module, self._roots, self._source_roots))
 
     def places(self, module: str) -> tuple[str, str]:
         """Where the file of ``module`` stands or would stand: a package before a module of the same name."""
@@ -751,16 +782,14 @@ def _extract_from_try_block(try_node: Any, file_path: str) -> list[RawImport]:
 # ---------------------------------------------------------------------------
 
 
-def _absolute_module(imp: RawImport, root_packages: set[str], source_root_packages: dict[str, str]) -> str:
+def _absolute_module(
+    imp: RawImport, file_index: dict[str, str], root_packages: set[str], source_root_packages: dict[str, str],
+) -> str:
     """The dotted path, as the file index has it, of the module an import names."""
-    module = imp.module_path
     if imp.is_relative:
-        module = _resolve_relative_import(imp.source_file, imp.dot_count, imp.module_path or None)
-    root = module.split(".")[0] if module else ""
-    if root not in root_packages and root in source_root_packages:
-        # src layout: ``shop.tax`` lives at src/shop/tax.py, indexed as ``src.shop.tax``
-        return f"{source_root_packages[root]}.{module}"
-    return module
+        return _resolve_relative_import(imp.source_file, imp.dot_count, imp.module_path or None)
+    own = _on_own_path(imp.module_path, imp.source_file, file_index)
+    return own or _under_source_root(imp.module_path, root_packages, source_root_packages)
 
 
 def _resolve_import(
@@ -779,12 +808,10 @@ def _resolve_import(
     edges: list[Edge] = []
     source_node_id = f"{imp.source_file}:{Path(imp.source_file).name}:File"
 
-    # Resolve relative imports to absolute module path
-    resolved_module = _absolute_module(imp, root_packages, source_root_packages or {})
+    resolved_module = _absolute_module(imp, file_index, root_packages, source_root_packages or {})
     import_style = "relative" if imp.is_relative else imp.import_style
 
     # Determine if this is an internal or external import
-    resolved_module = _under_source_root(resolved_module, root_packages, source_root_packages or {})
     root_pkg = resolved_module.split(".")[0] if resolved_module else ""
     is_internal = root_pkg in root_packages
 

@@ -180,6 +180,9 @@
   To keep values intact, `graph.db` now uses more space. In three local Mac builds per project, its size rose from
   6.36 to 10.91 MiB for HTTPX, 10.33 to 21.38 MiB for TanStack Query and 19.02 to 47.61 MiB for GitHub CLI.
 
+- **An import finds the file beside a script.** `from helper import tool` in `scripts/run.py` is `scripts/helper.py`, as
+  Python looks in the script's own folder; it had no link, or one to another `helper.py` at the top. The same holds for
+  the folder around the outermost package a file is in. Existing graphs are rebuilt once.
 - **A function named by its path in a string is linked, as possible.** `monkeypatch.setattr("shop.cart.total", ...)` had no
   link to `total`, so `tests-for total` left that test out. Existing graphs are rebuilt once.
 - **Calls through a star re-export are linked.** With `from ._client import *` in a package's `__init__.py`,
