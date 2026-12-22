@@ -10,7 +10,7 @@ import json
 from typing import Any
 
 from code_intel.cli_graph.resolve import caller_counts
-from code_intel.constants import DEFINITION_KINDS
+from code_intel.constants import DEFINITION_KINDS, RUNS
 from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
     _batch_bfs,
@@ -87,7 +87,8 @@ def impact_data(adapter: Any, node_id: str, depth: int = 3) -> dict[str, Any]:
 
 
 def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
-    """Direct dependents: who calls, extends, imports or type-references it (for a class, also its methods)."""
+    """Its direct dependents (for a class, also those of its methods): ``callers``, what runs it, and ``references``, what
+    only refers to it (passes it on, extends, imports or type-references it)."""
     seed = node_info(adapter, node_id)
     targets = [node_id, *_seed_members(adapter, node_id)]
     rows = _batch_query_callers(adapter, targets)
@@ -103,8 +104,11 @@ def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
         cur = best.get(key)
         if cur is None or r["confidence"] > cur["confidence"]:
             best[key] = {**_slim(r), "target": target_names.get(r["target_id"], r["target_id"])}
-    callers = sorted(best.values(), key=lambda c: (c["is_test"], c["via"] != "CALLS", c["file_path"] or "", c["start_line"] or 0))
-    return {"symbol": seed, "callers": callers, "count": len({c["id"] for c in callers})}
+    rows = sorted(best.values(), key=lambda c: (c["is_test"], c["via"] != "CALLS", c["file_path"] or "", c["start_line"] or 0))
+    callers = [r for r in rows if r["via"] in RUNS]
+    calling = {c["id"] for c in callers}
+    references = [r for r in rows if r["id"] not in calling]
+    return {"symbol": seed, "callers": callers, "count": len(calling), "references": references}
 
 
 def where_data(adapter: Any, name: str, limit: int = 25) -> dict[str, Any]:

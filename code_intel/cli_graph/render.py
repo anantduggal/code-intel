@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Sequence
 from typing import Any
 
 from code_intel.mcp.tools.impact import tier_limits
@@ -61,7 +62,7 @@ class Out:
 
             print(re.sub(r"\[/?[a-z ]*\]", "", text))
 
-    def table(self, title: str, headers: list[str], rows: list[list[Any]], styles: list[str | None] | None = None,
+    def table(self, title: str, headers: list[str], rows: list[list[Any]], styles: Sequence[str | None] | None = None,
               more: int = 0) -> None:
         if not rows:
             return
@@ -130,15 +131,20 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
 def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
     s = d["symbol"]
     out.markup(f"[bold]Callers of {s.get('kind', '')} {s.get('qualified_name') or s.get('name')}[/]  [dim]{loc(s)}[/]")
-    rows = d["callers"]
-    if not rows:
+    if not d["callers"]:
         out.line("No callers in the graph (dynamic dispatch and callers outside this repo are not tracked).", style="dim")
-        return
+    _dependents(out, s, f"{d['count']} callers", ("caller", "calls"), d["callers"], limit)
+    referring = len({r["id"] for r in d["references"]})
+    _dependents(out, s, f"{referring} refer to it without calling it", ("symbol", "refers to"), d["references"], limit)
+
+
+def _dependents(out: Out, s: dict[str, Any], title: str, ends: tuple[str, str], rows: list[dict[str, Any]], limit: int) -> None:
+    """*ends*: the headers of who depends and, for a class, of what in it that one depends on."""
     shown = rows[:limit]
     show_target = any(r["target"] != s.get("name") for r in shown)
-    headers = ["caller", "kind", "where", "via", "conf"] + (["calls"] if show_target else [])
+    headers = [ends[0], "kind", "where", "via", "conf"] + ([ends[1]] if show_target else [])
     out.table(
-        f"{d['count']} direct dependents", headers,
+        title, headers,
         [[label(r), r["kind"], loc(r), r["via"], f"{r['confidence']:.2f}"] + ([r["target"]] if show_target else [])
          for r in shown],
         styles=["dim" if r.get("is_test") else None for r in shown], more=len(rows) - len(shown),

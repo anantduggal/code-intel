@@ -16,7 +16,7 @@ import logging
 import time
 from typing import Any
 
-from code_intel.constants import CONSTRUCTOR_INIT, USED_WITHOUT_A_CALL
+from code_intel.constants import CONSTRUCTOR_INIT, RUNS
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref, stable_key
 from code_intel.mcp.hints import impact_hints
@@ -42,8 +42,8 @@ _MAX_PER_TIER = 20
 # A subclass breaks with its base, code that passes a function on (``items.map(parse)``) with the function, and a React
 # component with one it renders and a hook it uses; an importer breaks on a rename; a type use rarely breaks at runtime.
 DEPENDENT_EDGE_WEIGHTS: dict[str, float] = {
-    "CALLS": 1.0,
-    **dict.fromkeys(USED_WITHOUT_A_CALL, 1.0),
+    **dict.fromkeys(RUNS, 1.0),
+    "REFERENCES": 1.0,
     "EXTENDS": 1.0,
     "IMPLEMENTS": 1.0,
     "IMPORTS": 0.9,

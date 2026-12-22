@@ -123,7 +123,7 @@ def impact(symbol: str, depth: int, limit: int, pick: int | None, db: str, repo:
 @click.option("--pick", type=int, default=None, help="Choose candidate N when the name is ambiguous")
 @_common
 def callers(symbol: str, limit: int, pick: int | None, db: str, repo: str, as_json: bool) -> None:
-    """Direct callers of SYMBOL (and who extends, imports or type-references it)."""
+    """Direct callers of SYMBOL, then who only refers to it (passes it on, extends, imports or type-references it)."""
     from code_intel.cli_graph.queries import callers_data
     from code_intel.cli_graph.render import Out, render_callers
 

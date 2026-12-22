@@ -8,8 +8,11 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge, Node
 from code_intel.pr.diff import parse_unified_diff
-from code_intel.tests.review_fixture import build_head_db, make_shop_pr_repo
+from code_intel.tests.review_fixture import build_head_db, load_graph_db, make_shop_pr_repo
 
 
 @pytest.fixture(scope="module")
@@ -114,6 +117,45 @@ def test_impact_lists_dependents_tests_and_tables(shop):
     assert "tests/test_cart.py" in data["tests"]
     text = run(shop, "impact", "price_of").output
     assert "Impact of Function" in text and "cart_total" in text and "WILL BREAK" in text
+
+
+def test_callers_are_who_calls_it_and_the_rest_only_refer_to_it(tmp_path):
+    make, api, file = "shop/api.py:make:Function", "shop/api.py:api:Constant", "shop/api.py:api.py:File"
+    call, store, both, sub = (f"shop/use.py:{n}:Function" for n in ("call", "store", "both", "sub"))
+    graph = KnowledgeGraph()
+    for nid in (make, api, file, call, store, both, sub):
+        path, name, kind = nid.split(":")
+        graph.add_node(Node(id=nid, name=name, kind=NodeKind(kind), file_path=path, start_line=1, end_line=2))
+    for source, how, metadata in (
+        (file, EdgeType.CALLS, {}), (call, EdgeType.CALLS, {}), (both, EdgeType.CALLS, {}),
+        (both, EdgeType.REFERENCES, {}), (store, EdgeType.REFERENCES, {}), (api, EdgeType.REFERENCES, {"built_by": True}),
+        (sub, EdgeType.USES_TYPE, {}),
+    ):  # fmt: skip
+        graph.add_edge(Edge(source_id=source, target_id=make, type=how, confidence=1.0, metadata=metadata))
+    db = str(load_graph_db(graph, tmp_path / "graph.db"))
+    data = json.loads(CliRunner().invoke(cli, ["callers", "make", "--db", db, "--json"]).stdout)
+    assert ({c["id"] for c in data["callers"]}, data["count"]) == ({file, call, both}, 3)
+    assert {c["id"] for c in data["references"]} == {store, api, sub}
+    text = CliRunner().invoke(cli, ["callers", "make", "--db", db]).stdout
+    calling, referring = text.split("3 refer to it without calling it")
+    assert "3 callers" in calling and "store" not in calling
+    assert "store" in referring and "both" not in referring
+
+
+def test_each_table_of_a_class_s_dependents_says_what_its_last_column_is(tmp_path):
+    cart, check, run_it, saver = "a.py:Cart:Class", "a.py:Cart.check:Method", "b.py:run_it:Function", "b.py:saver:Function"
+    graph = KnowledgeGraph()
+    for nid in (cart, check, run_it, saver):
+        path, name, kind = nid.split(":")
+        graph.add_node(Node(id=nid, name=name.rpartition(".")[2], kind=NodeKind(kind), file_path=path, start_line=1, end_line=2))
+    for source, target, how in (
+        (cart, check, EdgeType.DEFINES), (run_it, check, EdgeType.CALLS), (saver, check, EdgeType.REFERENCES),
+    ):  # fmt: skip
+        graph.add_edge(Edge(source_id=source, target_id=target, type=how, confidence=1.0))
+    db = str(load_graph_db(graph, tmp_path / "graph.db"))
+    calling, referring = CliRunner().invoke(cli, ["callers", "Cart", "--db", db]).stdout.split("1 refer to it without calling it")
+    assert "calls" in calling and "refers to" not in calling
+    assert "refers to" in referring and "calls" not in referring
 
 
 def test_callers_and_where(shop):

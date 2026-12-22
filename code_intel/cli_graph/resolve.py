@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from code_intel.constants import DEFINITION_KINDS, SCOPE_KINDS, USED_WITHOUT_A_CALL, EdgeType
+from code_intel.constants import DEFINITION_KINDS, RUNS, SCOPE_KINDS
 from code_intel.models import is_nested_def
 
 _KIND_RANK = {"Method": 1, "Constant": 2, "File": 3}  # any other definition: 0
@@ -73,13 +73,13 @@ def _innermost_at(adapter: Any, file_path: str, line: int) -> dict[str, Any] | N
 
 
 def caller_counts(adapter: Any, ids: list[str]) -> dict[str, int]:
-    """Inbound count per id of its uses: calls, and uses that are no call (``USED_WITHOUT_A_CALL``)."""
+    """Inbound count per id of what runs it (``RUNS``)."""
     if not ids:
         return {}
     rows = adapter.query(
         "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type IN $types "
         "RETURN t.id, count(c)",
-        {"ids": ids, "types": [EdgeType.CALLS, *USED_WITHOUT_A_CALL]},
+        {"ids": ids, "types": list(RUNS)},
     )
     return {r[0]: r[1] for r in rows}
 

@@ -215,6 +215,8 @@
   classes only, and said nothing of a change to the others.
 - The command line finds a React component, a hook, an interface, a trait, an enum and a type alias by its name. `impact`,
   `callers` and `where` said that no symbol had the name.
+- `code-intel callers` lists who calls a symbol, and in a group of their own those that only refer to it: pass it on,
+  extend it, import it or name it as a type. Only the first are in the count, in the text and in the JSON (`references`).
 - A Python file that CPython parses is no longer dropped from the graph because of a grammar gap. The tree-sitter
   grammar lags the language: it rejects `return 1, *[x for x in y]`, for example. Its error recovery then swallowed
   the statements after the error, and the build kept only error-free trees, so the whole file left the graph: its

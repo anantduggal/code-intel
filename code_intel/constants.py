@@ -70,8 +70,9 @@ class EdgeType(StrEnum):
     CALLS_ENDPOINT = "CALLS_ENDPOINT"
 
 
-#: Uses of a definition itself that no CALLS edge shows: passed on or stored, rendered, used as a hook.
-USED_WITHOUT_A_CALL = (EdgeType.REFERENCES, EdgeType.RENDERS, EdgeType.USES_HOOK)
+#: The edges whose source runs its target: a call, a component it renders, a hook it uses. What has any other edge only refers
+#: to the target (passes it on, extends it, imports it).
+RUNS = (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK)
 
 
 # A bare Python call binds only to a definition in one of these files: call tracing's global fuzzy tier looks the
