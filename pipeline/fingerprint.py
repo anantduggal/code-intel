@@ -1,13 +1,12 @@
-"""Build manifest persistence and git-based change detection for incremental builds.
+"""Build manifest persistence and change detection for incremental builds.
 
 Provides:
 - ``BuildManifest``: Dataclass capturing build state (commit SHAs, node/edge counts,
   symbol names) with JSON save/load to ``.code-intel/manifest.json``.
-- ``ChangedFileSet``: Dataclass classifying files as added/modified/removed/renamed
-  from ``git diff --name-status`` output.
-- Git helper functions for SHA validation and diff parsing.
+- ``ChangedFileSet``: Dataclass classifying files as added/modified/removed.
+- Git helper functions for SHA validation.
 - Source file filter functions reusing existing walker patterns.
-- ``compute_changed_files``: High-level API combining diff + filtering.
+- ``source_states`` and ``changed_sources``: what a build reads of each source file, and what differs from the last one.
 - ``extract_symbol_names``: Extract sorted qualified names from a SymbolTable.
 - ``create_manifest``: Convenience factory from live build state.
 
@@ -18,14 +17,17 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pipeline
+from pipeline.file_state import FileState, file_state
 from pipeline.file_walker import DEFAULT_EXTENSIONS  # noqa: F401 — available for future use
 from pipeline.git_head import damaged_branch
+from pipeline.languages import load_plugins
+from pipeline.scan import ScanContext
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS, _should_exclude
 
@@ -60,9 +62,9 @@ class BuildManifest:
     # Absolute roots of the repositories the graph was built from; the MCP tools run git there.
     repo_root: str | None = None
     frontend_root: str | None = None
-    # Graph paths (frontend ones under "frontend/") whose working-tree text differed from HEAD when this graph was
-    # built: the graph holds their uncommitted edits, so the next incremental build must read them again.
-    dirty_files: list[str] = field(default_factory=list)
+    # What the build read of each source file, by graph path (:func:`source_states`): the next incremental build
+    # compares the files on disk with it. None when the build did not record it (an older one, several repositories).
+    read_files: dict[str, FileState] | None = None
     # The graph holds the root repository's own TS/JS at its real paths (pipeline.ts_real_paths); an incremental
     # build that would not falls back to a full one, and one that would re-walks that TS/JS too.
     ts_at_real_paths: bool = False
@@ -91,10 +93,23 @@ class BuildManifest:
             with open(path) as f:
                 data = json.load(f)
             data.setdefault("graph_format", None)  # saved before formats were recorded: the graph may be any older shape
+            if data.get("read_files") is not None:
+                data["read_files"] = {path: FileState(*state) for path, state in data["read_files"].items()}
             # Filter to known fields for forward compatibility
             return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
         except (json.JSONDecodeError, TypeError, KeyError):
             return None
+
+    def changed_since_build(self, graph_path: str) -> bool | None:
+        """Whether a source file was edited or deleted after this build read it; None when the build did not record it."""
+        stored = (self.read_files or {}).get(graph_path)
+        if stored is None or self.repo_root is None:
+            return None
+        path = Path(self.repo_root, graph_path)
+        if self.frontend_root and graph_path.startswith("frontend/") and _is_ts_source(graph_path):
+            path = Path(self.frontend_root, graph_path.removeprefix("frontend/"))
+        now = file_state(path, stored)
+        return now is None or now.sha256 != stored.sha256
 
 
 # ---------------------------------------------------------------------------
@@ -104,22 +119,21 @@ class BuildManifest:
 
 @dataclass
 class ChangedFileSet:
-    """Files changed between two git commits, classified by change type."""
+    """Files changed since a build, classified by change type."""
 
     added: list[str] = field(default_factory=list)
     modified: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
-    renamed: list[tuple[str, str]] = field(default_factory=list)  # (old_path, new_path)
 
     @property
     def is_empty(self) -> bool:
         """True when no files changed."""
-        return not (self.added or self.modified or self.removed or self.renamed)
+        return not (self.added or self.modified or self.removed)
 
     @property
     def total_count(self) -> int:
         """Total number of changed files across all categories."""
-        return len(self.added) + len(self.modified) + len(self.removed) + len(self.renamed)
+        return len(self.added) + len(self.modified) + len(self.removed)
 
 
 # ---------------------------------------------------------------------------
@@ -164,40 +178,6 @@ def _git_commit_count_between(repo_path: Path, old_sha: str, new_sha: str) -> in
 
 
 # ---------------------------------------------------------------------------
-# Diff parsing
-# ---------------------------------------------------------------------------
-
-
-def _parse_git_diff_output(raw_output: str) -> ChangedFileSet:
-    """Parse raw ``git diff --name-status`` output into a ChangedFileSet.
-
-    Handles status codes: A (added), M (modified), D (deleted),
-    R{score} (renamed), C{score} (copied, treated as added).
-    """
-    cfs = ChangedFileSet()
-    for line in raw_output.strip().splitlines():
-        if not line:
-            continue
-        parts = line.split("\t")
-        status = parts[0]
-
-        if status == "A":
-            cfs.added.append(parts[1])
-        elif status == "M":
-            cfs.modified.append(parts[1])
-        elif status == "D":
-            cfs.removed.append(parts[1])
-        elif status.startswith("R"):
-            # R{score}\told_path\tnew_path
-            cfs.renamed.append((parts[1], parts[2]))
-        elif status.startswith("C"):
-            # Copy — treat destination as added
-            cfs.added.append(parts[2])
-
-    return cfs
-
-
-# ---------------------------------------------------------------------------
 # Source file filter functions
 # ---------------------------------------------------------------------------
 
@@ -225,83 +205,41 @@ def _is_ts_source(path: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def compute_changed_files(
+def source_states(
+    scan: ScanContext,
     repo_path: Path,
-    old_sha: str,
-    new_sha: str,
-    filter_fn: Callable[[str], bool] | None = None,
-) -> ChangedFileSet:
-    """Compute changed files between two commits, optionally filtering by source type.
+    frontend_root: Path | None,
+    ts_at_real_paths: bool,
+    stored: Mapping[str, FileState] | None = None,
+) -> dict[str, FileState]:
+    """The state of every source file a build of these repositories reads, by graph path.
 
-    Args:
-        repo_path: Path to the git repository.
-        old_sha: Starting commit SHA (from manifest).
-        new_sha: Ending commit SHA (current HEAD).
-        filter_fn: Optional predicate to filter file paths (e.g. _is_python_source).
-
-    Returns:
-        A ChangedFileSet with files classified by change type.
+    The files are listed as the walkers list them: tracked by git, kept by the patterns, on disk, and of a language
+    some plug-in reads. The root's own TS/JS counts when the graph holds it at its real paths. A file whose stamp is
+    still the one in ``stored`` is not read. Raises when git cannot list the files.
     """
-    if old_sha == new_sha:
-        return ChangedFileSet()
+    plugins = [p for p in load_plugins() if ts_at_real_paths or p.id != "typescript"]
+    sides: list[tuple[str, Path, str, Callable[[str], bool]]] = [
+        ("be", repo_path, "", lambda rel: any(p.owns(rel) for p in plugins))
+    ]
+    if frontend_root is not None and frontend_root.exists():
+        sides.append(("fe", frontend_root, "frontend/", _is_ts_source))
+    states: dict[str, FileState] = {}
+    for side, root, mount, owned in sides:
+        for rel in filter(scan.source_predicate(side, owned), scan.scanner.files(root)):
+            state = scan.scanner.state(root / rel, (stored or {}).get(mount + rel))
+            if state is not None:
+                states[mount + rel] = state
+    return states
 
-    result = subprocess.run(
-        ["git", "diff", "--name-status", "-M", f"{old_sha}..{new_sha}"],
-        cwd=repo_path,
-        capture_output=True,
-        text=True,
-        check=True,
+
+def changed_sources(stored: Mapping[str, FileState], now: Mapping[str, FileState]) -> ChangedFileSet:
+    """What differs between two builds' files. A renamed file is one removed and one added."""
+    return ChangedFileSet(
+        added=sorted(now.keys() - stored.keys()),
+        modified=sorted(p for p, state in now.items() if p in stored and state.sha256 != stored[p].sha256),
+        removed=sorted(stored.keys() - now.keys()),
     )
-
-    cfs = _parse_git_diff_output(result.stdout)
-
-    if filter_fn is not None:
-        cfs = ChangedFileSet(
-            added=[f for f in cfs.added if filter_fn(f)],
-            modified=[f for f in cfs.modified if filter_fn(f)],
-            removed=[f for f in cfs.removed if filter_fn(f)],
-            renamed=[(old, new) for old, new in cfs.renamed if filter_fn(new)],
-        )
-
-    return cfs
-
-
-def worktree_changed_paths(repo_path: Path | None) -> list[str]:
-    """Tracked paths whose working-tree text differs from HEAD, staged or not (untracked files are not scanned)."""
-    if repo_path is None or not Path(repo_path).exists():
-        return []
-    try:
-        out = subprocess.run(
-            ["git", "diff", "--name-only", "--no-renames", "HEAD"],
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    except (OSError, subprocess.CalledProcessError):
-        return []
-    return sorted({line for line in out.splitlines() if line})
-
-
-def merge_worktree_changes(changes: ChangedFileSet, dirty: set[str], keep: Callable[[str], bool], root: Path, in_graph: set[str]) -> int:
-    """Add ``dirty`` paths not already in ``changes``: modified, added or removed by what is on disk and in the graph.
-
-    Returns how many paths were added.
-    """
-    known = {*changes.added, *changes.modified, *changes.removed, *(p for pair in changes.renamed for p in pair)}
-    n = 0
-    for path in sorted(dirty - known):
-        if not keep(path):
-            continue
-        on_disk = (root / path).is_file()
-        if on_disk:
-            (changes.modified if path in in_graph else changes.added).append(path)
-        elif path in in_graph:
-            changes.removed.append(path)
-        else:
-            continue
-        n += 1
-    return n
 
 
 def extract_symbol_names(symbol_table: SymbolTable) -> list[str]:
@@ -338,8 +276,6 @@ def create_manifest(
         pickle_checksum=None,  # Phase 45 will populate this
         repo_root=str(be_repo.resolve()),
         frontend_root=str(fe_repo.resolve()) if fe_repo and fe_repo.exists() else None,
-        dirty_files=worktree_changed_paths(be_repo)
-        + [f"frontend/{p}" for p in (worktree_changed_paths(fe_repo) if fe_repo and fe_repo.exists() else [])],
     )
 
 

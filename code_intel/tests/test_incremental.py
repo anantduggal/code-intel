@@ -19,6 +19,12 @@ from pipeline.fingerprint import ChangedFileSet
 from pipeline.symbol_table import SymbolTable
 
 
+@pytest.fixture(autouse=True)
+def _no_files_to_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These refreshes run in a folder without git; each test says what changed by replacing ``changed_sources``."""
+    monkeypatch.setattr("code_intel.freshness.refresh.source_states", lambda *args: {})
+
+
 def _get(graph: KnowledgeGraph, node_id: str) -> Node:
     """``graph.get_node`` for a node the test knows exists."""
     node = graph.get_node(node_id)
@@ -349,6 +355,7 @@ class TestIncrementalFallbacks:
             "node_count": 10,
             "edge_count": 5,
             "symbol_names": [],
+            "read_files": {},
             "pickle_checksum": "abc123",
         }
         import json
@@ -395,6 +402,7 @@ class TestIncrementalFallbacks:
             "node_count": 10,
             "edge_count": 0,
             "symbol_names": [],
+            "read_files": {},
             "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
@@ -408,7 +416,7 @@ class TestIncrementalFallbacks:
         from pipeline.fingerprint import ChangedFileSet
 
         monkeypatch.setattr(
-            "code_intel.freshness.refresh.compute_changed_files",
+            "code_intel.freshness.refresh.changed_sources",
             lambda *args, **kwargs: ChangedFileSet(
                 modified=["file0.py", "file1.py", "file2.py", "file3.py", "file4.py"],
             ),
@@ -442,6 +450,7 @@ class TestIncrementalFallbacks:
             "node_count": 10,
             "edge_count": 0,
             "symbol_names": [],
+            "read_files": {},
             "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
@@ -453,7 +462,7 @@ class TestIncrementalFallbacks:
         from pipeline.fingerprint import ChangedFileSet
 
         monkeypatch.setattr(
-            "code_intel.freshness.refresh.compute_changed_files",
+            "code_intel.freshness.refresh.changed_sources",
             lambda *args, **kwargs: ChangedFileSet(modified=["file0.py"]),
         )
 
@@ -485,6 +494,7 @@ class TestIncrementalFallbacks:
             "node_count": 10,
             "edge_count": 0,
             "symbol_names": [],
+            "read_files": {},
             "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
@@ -496,7 +506,7 @@ class TestIncrementalFallbacks:
         from pipeline.fingerprint import ChangedFileSet
 
         monkeypatch.setattr(
-            "code_intel.freshness.refresh.compute_changed_files",
+            "code_intel.freshness.refresh.changed_sources",
             lambda *args, **kwargs: ChangedFileSet(modified=["file0.py"]),
         )
 
@@ -595,6 +605,7 @@ class TestManifestWrite:
             "node_count": 2,
             "edge_count": 0,
             "symbol_names": ["a:func"],
+            "read_files": {},
             "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
@@ -609,7 +620,7 @@ class TestManifestWrite:
         from pipeline.fingerprint import ChangedFileSet
 
         monkeypatch.setattr(
-            "code_intel.freshness.refresh.compute_changed_files",
+            "code_intel.freshness.refresh.changed_sources",
             lambda *args, **kwargs: ChangedFileSet(),  # No changes
         )
 
@@ -702,6 +713,7 @@ class TestCouplingStage:
             "node_count": 1,
             "edge_count": 0,
             "symbol_names": [],
+            "read_files": {},
             "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
@@ -714,7 +726,7 @@ class TestCouplingStage:
         from pipeline.fingerprint import ChangedFileSet
 
         monkeypatch.setattr(
-            "code_intel.freshness.refresh.compute_changed_files",
+            "code_intel.freshness.refresh.changed_sources",
             lambda *args, **kwargs: ChangedFileSet(),
         )
 
@@ -815,6 +827,7 @@ def _setup_incremental_env(
         "node_count": graph.node_count,
         "edge_count": graph.edge_count,
         "symbol_names": [],
+        "read_files": {},
         "pickle_checksum": checksum,
     }
     (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
@@ -824,17 +837,12 @@ def _setup_incremental_env(
     monkeypatch.setattr("code_intel.freshness.refresh._git_rev_parse", lambda *args: "bbb222")
     monkeypatch.setattr("code_intel.freshness.refresh._git_commit_count_between", lambda *args: 1)
 
-    # Track which changes return which file set
-    change_call_count = {"count": 0}
-
-    def mock_compute_changed_files(*args, **kwargs):
-        change_call_count["count"] += 1
-        # First call = BE, second call = FE
-        if change_call_count["count"] == 1:
-            return be_changes
-        return fe_changes
-
-    monkeypatch.setattr("code_intel.freshness.refresh.compute_changed_files", mock_compute_changed_files)
+    changed = ChangedFileSet(
+        added=be_changes.added + fe_changes.added,
+        modified=be_changes.modified + fe_changes.modified,
+        removed=be_changes.removed + fe_changes.removed,
+    )
+    monkeypatch.setattr("code_intel.freshness.refresh.changed_sources", lambda *args: changed)
 
     # Track which stages are called
     tracker: dict[str, dict[str, bool]] = {}
@@ -953,7 +961,7 @@ class TestCrossRepoStageSkip:
         tracker = _setup_incremental_env(
             tmp_path, monkeypatch,
             be_changes=ChangedFileSet(),  # No BE changes
-            fe_changes=ChangedFileSet(modified=["packages/app/src/f0.tsx"]),
+            fe_changes=ChangedFileSet(modified=["frontend/packages/app/src/f0.tsx"]),
             graph=g,
         )
 
@@ -1088,6 +1096,7 @@ class TestIncrementalCorrectness:
             "node_count": original.node_count,
             "edge_count": original.edge_count,
             "symbol_names": [],
+            "read_files": {},
             "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
@@ -1101,7 +1110,7 @@ class TestIncrementalCorrectness:
 
         # Modify f1.py (1 of 10 files = 10% < 30% threshold)
         monkeypatch.setattr(
-            "code_intel.freshness.refresh.compute_changed_files",
+            "code_intel.freshness.refresh.changed_sources",
             lambda *args, **kwargs: ChangedFileSet(modified=["f1.py"]),
         )
 
@@ -1218,6 +1227,7 @@ class TestIncrementalTextRepresentations:
             "node_count": g.node_count,
             "edge_count": 0,
             "symbol_names": [],
+            "read_files": {},
             "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
@@ -1239,7 +1249,7 @@ class TestIncrementalTextRepresentations:
 
         # Simulate b.py being removed
         monkeypatch.setattr(
-            "code_intel.freshness.refresh.compute_changed_files",
+            "code_intel.freshness.refresh.changed_sources",
             lambda *args, **kwargs: ChangedFileSet(removed=["b.py"]),
         )
 
@@ -1324,6 +1334,7 @@ class TestIncrementalTextRepresentations:
             "node_count": g.node_count,
             "edge_count": 0,
             "symbol_names": [],
+            "read_files": {},
             "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
@@ -1339,7 +1350,7 @@ class TestIncrementalTextRepresentations:
 
         # Simulate d.py being added
         monkeypatch.setattr(
-            "code_intel.freshness.refresh.compute_changed_files",
+            "code_intel.freshness.refresh.changed_sources",
             lambda *args, **kwargs: ChangedFileSet(added=["d.py"]),
         )
 
@@ -1440,6 +1451,7 @@ class TestIncrementalTextRepresentations:
             "node_count": g.node_count,
             "edge_count": 0,
             "symbol_names": [],
+            "read_files": {},
             "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
@@ -1459,7 +1471,7 @@ class TestIncrementalTextRepresentations:
 
         # Only b.py changed
         monkeypatch.setattr(
-            "code_intel.freshness.refresh.compute_changed_files",
+            "code_intel.freshness.refresh.changed_sources",
             lambda *args, **kwargs: ChangedFileSet(modified=["b.py"]),
         )
 

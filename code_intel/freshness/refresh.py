@@ -43,10 +43,9 @@ from pipeline.fingerprint import (
     _git_sha_exists,
     _is_python_source,
     _is_ts_source,
-    compute_changed_files,
+    changed_sources,
     create_manifest,
-    merge_worktree_changes,
-    worktree_changed_paths,
+    source_states,
 )
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
@@ -61,7 +60,7 @@ from pipeline.parse_cache import release_build_trees
 from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
 from pipeline.references import collect_name_reads
-from pipeline.scan import LINKED, ScanContext, build_scan_context, leads_out
+from pipeline.scan import ScanContext, build_scan_context
 from pipeline.structure_sync import sync_file_structure
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import walk_ts_repo
@@ -120,21 +119,19 @@ class _Changes:
     be: ChangedFileSet
     fe: ChangedFileSet
     be_head: str
-    be_dirty: frozenset[str]
 
     @cached_property
     def be_gone(self) -> set[str]:
-        """Backend paths whose nodes must go: removed files and the old side of renames."""
-        return set(self.be.removed) | {old for old, _ in self.be.renamed}
+        """Backend paths whose nodes must go."""
+        return set(self.be.removed)
 
     @cached_property
     def be_paths(self) -> set[str]:
-        return set(self.be.added + self.be.modified) | self.be_gone | {new for _, new in self.be.renamed}
+        return {*self.be.added, *self.be.modified, *self.be.removed}
 
     @cached_property
     def fe_paths(self) -> set[str]:
-        changed = self.fe.added + self.fe.modified + self.fe.removed + [p for pair in self.fe.renamed for p in pair]
-        return {_frontend(p) for p in changed}
+        return {*self.fe.added, *self.fe.modified, *self.fe.removed}
 
     @cached_property
     def paths(self) -> set[str]:
@@ -143,10 +140,6 @@ class _Changes:
     @property
     def count(self) -> int:
         return self.be.total_count + self.fe.total_count
-
-
-def _frontend(path: str) -> str:
-    return path if path.startswith("frontend/") else f"frontend/{path}"
 
 
 def in_backend_tree(path: str) -> bool:
@@ -214,11 +207,13 @@ def graph_is_current(
     frontend_root: Path | None,
     manifest: BuildManifest,
     digest: str | None,
+    scan: ScanContext,
 ) -> bool:
     """True when the stored graph already is what a build would produce: same commit(s), same inputs, clean tree.
 
     ``digest`` is None when the worktree is dirty now, and the manifest's is None when it was dirty at the last
-    build, so both builds must have read clean trees.
+    build, so both builds must have read clean trees. Git does not report every edit (a file it was told to skip, the
+    target of a link), so the source files are compared with what the stored build read too.
     """
     if not digest or manifest.inputs_digest != digest:
         return False
@@ -227,8 +222,14 @@ def graph_is_current(
     if _git_rev_parse(repo_path) != manifest.be_commit_sha:
         return False
     if frontend_root and frontend_root.exists():
-        return bool(manifest.fe_commit_sha) and _git_rev_parse(frontend_root) == manifest.fe_commit_sha
-    return not manifest.fe_commit_sha
+        if not manifest.fe_commit_sha or _git_rev_parse(frontend_root) != manifest.fe_commit_sha:
+            return False
+    elif manifest.fe_commit_sha:
+        return False
+    if manifest.read_files is None:
+        return False
+    now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.read_files)
+    return changed_sources(manifest.read_files, now).is_empty
 
 
 def matching_revision(
@@ -262,7 +263,7 @@ def matching_revision(
         manifest = BuildManifest.load(path)
         if manifest is None or manifest.path_filter != scan.fingerprint():
             continue
-        if graph_is_current(repo_path, path / "graph.db", frontend_root, manifest, digest):
+        if graph_is_current(repo_path, path / "graph.db", frontend_root, manifest, digest, scan):
             return path
     return None
 
@@ -293,7 +294,7 @@ def refresh(
     manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan)
     if isinstance(manifest, Fallback):
         return manifest
-    if graph_is_current(repo_path, db_path, frontend_root, manifest, digest):
+    if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan):
         log("Nothing changed since the last build (same commit, inputs and clean worktree) -- graph kept")
         no_op()  # --profile reports mode "noop": no stage after read_cache ran
         log("Incremental build complete")
@@ -308,8 +309,7 @@ def refresh(
     changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths)
     if isinstance(changes, Fallback):
         return changes
-    sync_tree = changes.be_head != manifest.be_commit_sha or bool(changes.be_dirty)
-    refused = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths, sync_tree)
+    refused = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
     if refused:
         return refused
     _recompute_global(work, changes, repo_path, log)
@@ -328,8 +328,8 @@ def refresh_sources(
     The exported tree is authoritative even for a non-Python edit, which can
     affect File nodes without invalidating a single definition.
     """
-    changes = _Changes(changed, ChangedFileSet(), "", frozenset())
-    return _update_sources(work, changes, root, None, ts.scan, log, disabled, ts.real_paths, sync_tree=True)
+    changes = _Changes(changed, ChangedFileSet(), be_head="")
+    return _update_sources(work, changes, root, None, ts.scan, log, disabled, ts.real_paths)
 
 
 def _update_sources(
@@ -341,13 +341,12 @@ def _update_sources(
     log: Log,
     disabled: AbstractSet[str],
     ts_real_paths: bool,
-    sync_tree: bool,
 ) -> Fallback | None:
     """Both callers must invalidate exactly the same dependents, including shared routes."""
     cascade = _invalidate(work, changes, repo_path, log)
     if isinstance(cascade, Fallback):
         return cascade
-    _reparse(work, changes, cascade.reparse, repo_path, frontend_root, scan, log, disabled, ts_real_paths, sync_tree)
+    _reparse(work, changes, cascade.reparse, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
     resolved = _reresolve(work, changes, cascade, repo_path, frontend_root, scan, log)
     _reanalyze_changed(work, changes, resolved, repo_path, frontend_root, log)
     release_build_trees()
@@ -408,77 +407,41 @@ def _find_changes(
     log: Log,
     ts_real_paths: bool = False,
 ) -> _Changes | Fallback:
-    """Files changed since the stored build: committed, uncommitted now, or uncommitted when it was built."""
-    stage("git_diff")
+    """Source files that differ from what the stored build read, committed or not."""
+    stage("find_changes")
     manifest = work.manifest
-    graph_files = {n.file_path for n in work.graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path}
-    be, be_head, be_dirty = _backend_changes(repo_path, manifest, graph_files, scan, log)
-    other = changed_by_full_build_languages(repo_path, manifest.be_commit_sha, be_head, scan, be_dirty, ts_real_paths)
+    if manifest.read_files is None:
+        return Fallback("The stored build did not record what it read of each file")
+    now = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.read_files)
+    be, fe, other = _by_language(changed_sources(manifest.read_files, now), ts_real_paths)
     if other:
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
-    fe, fe_head = _frontend_changes(frontend_root, manifest, graph_files, scan)
+    be_head = _git_rev_parse(repo_path)
+    fe_head = _git_rev_parse(frontend_root) if frontend_root and frontend_root.exists() and manifest.fe_commit_sha else ""
     too_far = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head)
     if too_far is not None:
         return too_far
-    changes = _Changes(be, fe, be_head, be_dirty)
+    changes = _Changes(be, fe, be_head)
     too_broad = _too_broad(changes, work.graph)
     if too_broad is not None:
         return too_broad
-    unread = _unread(repo_path, frontend_root, graph_files - changes.paths)
-    if unread:
-        return Fallback(f"{len(unread)} file(s) of the graph are not read any more: {LINKED} (e.g. {unread[0]})")
     log(f"Incremental: {changes.count} files changed (BE={changes.be.total_count}, FE={changes.fe.total_count})")
     return changes
 
 
-def _unread(repo_path: Path, frontend_root: Path | None, graph_files: set[str]) -> list[str]:
-    """Files of the graph that a build would leave out now, though none of them changed: git ignores more than then."""
-    beside = {p for p in graph_files if frontend_root and p.startswith("frontend/")}
-    out = leads_out(repo_path, sorted(graph_files - beside))
-    return out + leads_out(frontend_root, sorted(p.removeprefix("frontend/") for p in beside)) if frontend_root else out
+def _by_language(changed: ChangedFileSet, ts_real_paths: bool) -> tuple[ChangedFileSet, ChangedFileSet, list[str]]:
+    """The changed Python files, the changed TS/JS of a ``--frontend`` tree, and the files of every language with no
+    incremental path here: all others, and TS/JS too when the graph holds the root's own at its real paths (the
+    incremental TS/JS steps read ``frontend/``)."""
 
+    def frontend(path: str) -> bool:
+        return not ts_real_paths and _is_ts_source(path)
 
-def _backend_changes(
-    repo_path: Path,
-    manifest: BuildManifest,
-    graph_files: set[str],
-    scan: ScanContext,
-    log: Log,
-) -> tuple[ChangedFileSet, str, frozenset[str]]:
-    """The main repo's changed source files with its HEAD, and the paths dirty now or at the stored build."""
-    head = _git_rev_parse(repo_path)
-    changed = compute_changed_files(repo_path, manifest.be_commit_sha, head, scan.source_predicate("be", _is_python_source))
-    # A full build reads the working tree, so re-read every file that is dirty now or was dirty when the stored
-    # graph was built (the graph holds those edits).
-    dirty = frozenset(worktree_changed_paths(repo_path)) | (set(manifest.dirty_files) - _stored_frontend_dirty(manifest))
-    if dirty:
-        n_dirty = merge_worktree_changes(changed, set(dirty), scan.source_predicate("be", _is_python_source), repo_path, graph_files)
-        log(f"{n_dirty} uncommitted (or previously uncommitted) source file(s) to re-read")
-    return changed, head, dirty
+    def only(keep: Callable[[str], bool]) -> ChangedFileSet:
+        return ChangedFileSet(*(list(filter(keep, paths)) for paths in (changed.added, changed.modified, changed.removed)))
 
-
-def _frontend_changes(
-    frontend_root: Path | None,
-    manifest: BuildManifest,
-    graph_files: set[str],
-    scan: ScanContext,
-) -> tuple[ChangedFileSet, str]:
-    """The sibling frontend repo's changed source files and its HEAD; none and "" without a frontend."""
-    if not (frontend_root and frontend_root.exists() and manifest.fe_commit_sha):
-        return ChangedFileSet(), ""
-    fe_head = _git_rev_parse(frontend_root)
-    changed = compute_changed_files(frontend_root, manifest.fe_commit_sha, fe_head, scan.source_predicate("fe", _is_ts_source))
-    fe_dirty = set(worktree_changed_paths(frontend_root)) | {p.removeprefix("frontend/") for p in _stored_frontend_dirty(manifest)}
-    if fe_dirty:
-        fe_files = {p.removeprefix("frontend/") for p in graph_files if p.startswith("frontend/")}
-        merge_worktree_changes(changed, fe_dirty, scan.source_predicate("fe", _is_ts_source), frontend_root, fe_files)
-    return changed, fe_head
-
-
-def _stored_frontend_dirty(manifest: BuildManifest) -> set[str]:
-    """Stored dirty paths of the --frontend repository: those under "frontend/" when the graph had one; else, like
-    any path of a repository's own frontend/ folder, they are the root's."""
-    return {p for p in manifest.dirty_files if manifest.frontend_root and p.startswith("frontend/")}
+    other = only(lambda path: not (_is_python_source(path) or frontend(path)))
+    return only(_is_python_source), only(frontend), sorted(other.added + other.modified + other.removed)
 
 
 def _too_broad(changes: _Changes, graph: KnowledgeGraph) -> Fallback | None:
@@ -505,29 +468,6 @@ def _too_far_behind(
         if count > MAX_COMMITS:
             return Fallback(f"FE {count} commits behind (>{MAX_COMMITS})")
     return None
-
-
-def changed_by_full_build_languages(
-    repo_path: Path,
-    old_sha: str,
-    new_sha: str,
-    scan: ScanContext,
-    dirty: AbstractSet[str] = frozenset(),
-    ts_at_real_paths: bool = False,
-) -> list[str]:
-    """Changed root-repo files (committed or ``dirty``) owned by a language plug-in with no incremental path here (full
-    builds only): all but python, and typescript too when the root's own TS/JS is at its real paths (its incremental
-    steps read frontend/)."""
-    from pipeline.languages import load_plugins
-
-    incremental = ("python",) if ts_at_real_paths else ("python", "typescript")
-    plugins = [p for p in load_plugins() if p.id not in incremental]
-    if not plugins:
-        return []
-    owned = scan.source_predicate("be", lambda rel: any(p.owns(rel) for p in plugins))
-    changed = compute_changed_files(repo_path, old_sha, new_sha, owned)
-    paths = {*changed.added, *changed.modified, *changed.removed, *(p for pair in changed.renamed for p in pair)}
-    return sorted(p for p in paths | set(dirty) if owned(p))
 
 
 @dataclass(frozen=True)
@@ -633,7 +573,7 @@ def _name_cascade(
     because they had no edge into the changed files. The graph (its changed files' nodes already removed) says which
     imports can reach a changed module and which names each file binds itself (:class:`GraphBindings`).
     """
-    added_or_gone = set(changes.be.added) | {p for pair in changes.be.renamed for p in pair} | changes.be_gone
+    added_or_gone = set(changes.be.added) | changes.be_gone
     present = changes.be_paths - changes.be_gone
     changed_names = changed_definition_names(old_defs, repo_path, present, added_or_gone, old_files)
     if not changed_names:
@@ -655,12 +595,10 @@ def _reparse(
     log: Log,
     disabled: AbstractSet[str],
     ts_real_paths: bool,
-    sync_tree: bool,
 ) -> None:
     """Update the file skeleton and parse only files whose definitions were invalidated."""
-    if not changes.be.is_empty or sync_tree:
-        # sizes of non-source files change too
-        _resync_structure(work, changes, repo_path, scan, log, disabled, ts_real_paths)
+    # Also without a changed source file: the sizes of the other files change too.
+    _resync_structure(work, changes, repo_path, scan, log, disabled, ts_real_paths)
     if not changes.be.is_empty:
         stage("parse")
         python = (changes.be_paths | {f for f in cascade if f.endswith(".py")}) - changes.be_gone
@@ -715,8 +653,7 @@ def _root_walk(repo_path: Path, scan: ScanContext, disabled: AbstractSet[str]) -
 
 
 def _frontend_reprocess(changes: _Changes, cascade: set[str]) -> set[str]:
-    gone = {_frontend(f) for f in changes.fe.removed + [old for old, _ in changes.fe.renamed]}
-    return (changes.fe_paths | {f for f in cascade if f.startswith("frontend/")}) - gone
+    return (changes.fe_paths | {f for f in cascade if f.startswith("frontend/")}) - set(changes.fe.removed)
 
 
 def _reparse_frontend(
@@ -941,6 +878,7 @@ def _write_search_and_manifest(
     manifest.pickle_checksum = checksum
     manifest.path_filter = scan.fingerprint()
     manifest.inputs_digest = digest
+    manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, work.manifest.read_files)
     manifest.ts_at_real_paths = ts_real_paths
     manifest.excluded = work.manifest.excluded
     manifest.save(output_dir)
