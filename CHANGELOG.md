@@ -224,7 +224,8 @@
 - **A project file behind a link that leads out of the repository is not read**, as a source file there is not, and the build
   names it. That holds for `.code-intel.toml` too: name one that is kept elsewhere with `--config`.
 - **A build does not read what git ignores, except project settings** such as a generated `tsconfig.json`, for import paths. A
-  test fails when a build opens any source file that git does not hold.
+  test fails when a build opens any source file that git does not hold. One case is open: with `core.bare` set, git names the
+  files of the top folder to a build of a folder below, and an ignored file of the same name there is opened.
 - **An edit behind a re-exporting package re-traces only the files it can affect.** An incremental build used to re-trace
   every file that reads the package's imports, even when they still bound the same things (decision 0150).
 - **A file that changes while a build runs is no longer taken for known.** The build kept the state from before it read the

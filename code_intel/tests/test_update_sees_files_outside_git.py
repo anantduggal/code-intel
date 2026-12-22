@@ -389,3 +389,33 @@ def test_an_update_links_a_package_whose_first_file_joins_git(tmp_path: Path) ->
     fresh = links(tmp_path / "fresh" / "graph.db")
     assert any("app/src/z.ts" in source and "ui/src/index.ts" in target for source, target, _ in fresh - before)
     assert links(updated, "--incremental") == fresh
+
+
+@pytest.mark.parametrize("beside", [True, False], ids=["core.bare beside the files", "a folder of work trees"])
+def test_a_build_works_where_git_refuses_to_list_what_it_does_not_hold(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, beside: bool
+) -> None:
+    """None of those files is known then, and it says so: no guide is read, since nothing says whether git ignores it."""
+    repo = Repo(tmp_path / "repo")
+    _ignored_guide(repo)
+    _base(repo)
+    repo.commit("base")
+    if beside:
+        repo.git("config", "core.bare", "true")
+    else:  # .git names a bare repository
+        (repo.path / ".git").rename(repo.path / ".bare")
+        repo.write(".git", "gitdir: ./.bare\n")
+        repo.git("config", "core.bare", "true")
+
+    def rows(name: str, *options: str) -> list[str]:
+        _build(repo, tmp_path / name / "graph.db", *options)
+        assert "AGENTS.md" not in _manifest(tmp_path / name / "graph.db")
+        graph = load_graph(graph_dir(tmp_path / name / "graph.db"))
+        return sorted(map(repr, [*graph.iter_nodes(), *graph.iter_edges()]))
+
+    assert scan.files_named("AGENTS.md", repo.path) == []
+    before = rows("kept")
+    assert sum("are not known: fatal: this operation must be run in a work tree" in m for m in caplog.messages) == 1
+    repo.write("hooks/other.py", "def later():\n    return 3\n")
+    after = rows("kept", "--incremental")
+    assert after == rows("fresh") and after != before

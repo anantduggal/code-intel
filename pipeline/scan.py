@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import logging
 import os
 import re
 import subprocess
@@ -29,6 +30,8 @@ from pipeline.file_state import FileState, file_state, stamp
 
 if TYPE_CHECKING:
     from code_intel.repo_config import RepoConfig, RepoSpec
+
+logger = logging.getLogger(__name__)
 
 
 def _glob_to_regex(glob: str) -> str:
@@ -294,6 +297,18 @@ def _ls_files(root: Path, *options: str) -> list[str]:
     return [os.fsdecode(f) for f in result.stdout.split(b"\0") if f]
 
 
+def _not_held(root: Path) -> tuple[list[str], set[str]]:
+    """The files that git does not hold, and those that it ignores; none is known where git refuses to look for them, as it
+    does with ``core.bare``."""
+    try:
+        return _ls_files(root, "--others", "--exclude-standard"), set(
+            _ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory")
+        )
+    except subprocess.CalledProcessError as exc:
+        logger.warning("Files that git does not hold in %s are not known: %s", root, os.fsdecode(exc.stderr).strip())
+        return [], set()
+
+
 def tracked_files(root: Path) -> list[str]:
     """All files tracked by git under *root* (one ``git ls-files -z``), without those :func:`leads_out` names."""
     names, led = _tracked(root)
@@ -354,8 +369,7 @@ class Scanner:
     def __init__(self) -> None:
         self._cache: dict[Path, list[str]] = {}
         self._led: dict[Path, dict[str, tuple[str, bool]]] = {}
-        self._untracked: dict[Path, list[str]] = {}
-        self._ignored: dict[Path, set[str]] = {}
+        self._not_held: dict[Path, tuple[list[str], set[str]]] = {}
         self._states: dict[Path, FileState | None] = {}
         self._stamps: dict[Path, tuple[int, int, int, int] | None] = {}  # of the files in _states, taken just before
 
@@ -385,15 +399,14 @@ class Scanner:
     def untracked(self, root: Path) -> list[str]:
         """Files under *root* that git does not track: no source file, but a stage may read one (a new
         ``pyproject.toml``). A folder that git ignores as a whole is one entry, ending in ``/``."""
-        if root not in self._untracked:
-            self._untracked[root] = _ls_files(root, "--others", "--exclude-standard") + sorted(self.ignored(root))
-        return self._untracked[root]
+        ignored = self.ignored(root)
+        return self._not_held[root][0] + sorted(ignored)
 
     def ignored(self, root: Path) -> set[str]:
         """Those that git ignores."""
-        if root not in self._ignored:
-            self._ignored[root] = set(_ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory"))
-        return self._ignored[root]
+        if root not in self._not_held:
+            self._not_held[root] = _not_held(root)
+        return self._not_held[root][1]
 
     def state(self, path: Path, stored: FileState | None = None) -> FileState | None:
         """``path``'s state (:func:`pipeline.file_state.file_state`) when the build first asked, before it parsed the
