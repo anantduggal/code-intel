@@ -10,6 +10,7 @@ import json
 from typing import Any
 
 from code_intel.cli_graph.resolve import caller_counts
+from code_intel.constants import DEFINITION_KINDS
 from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
     _batch_bfs,
@@ -110,15 +111,15 @@ def where_data(adapter: Any, name: str, limit: int = 25) -> dict[str, Any]:
     """Every definition of a name, with its caller count and dead-code status. Falls back to a substring match."""
     from code_intel.cli_graph.resolve import find_by_name, rank_candidates
 
-    cands, how = find_by_name(adapter, name, kinds=["Function", "Method", "Class", "Constant"])
+    cands, how = find_by_name(adapter, name)
     cap = max(limit * 4, 100)
     if not cands:
         rows = adapter.query(
-            "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class', 'Constant'] "
+            "MATCH (n:CodeNode) WHERE n.kind IN $kinds "
             "AND contains(lower(n.name), $q) "
             "RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.is_test, n.qualified_name "
             f"LIMIT {cap}",
-            {"q": name.lower()},
+            {"q": name.lower(), "kinds": sorted(DEFINITION_KINDS)},
         )
         cands = [
             {"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4], "end_line": r[5],

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from code_intel.constants import NodeKind
+from code_intel.constants import SCOPE_KINDS, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from code_intel.review.checks import Index, class_id_of, lines_outside, own_span, qual_of
@@ -27,20 +27,6 @@ from code_intel.review.sources import WORKTREE, Snapshot, read_blob
 from pipeline.languages import all_extensions
 from pipeline.languages.base import LanguagePlugin
 from pipeline.parse_cache import with_parse_session
-
-#: The kinds a touched symbol can have. A line inside any other kind belongs to the symbol of these kinds around it.
-KINDS = frozenset(
-    {
-        NodeKind.FUNCTION,
-        NodeKind.METHOD,
-        NodeKind.CLASS,
-        NodeKind.COMPONENT,
-        NodeKind.HOOK,
-        NodeKind.INTERFACE,
-        NodeKind.ENUM,
-        NodeKind.TYPE_ALIAS,
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -158,7 +144,7 @@ class _File:
 
     def __init__(self, side: Index, path: str | None, changed: set[int]) -> None:
         nodes = side.by_file.get(path, []) if path else []
-        self.symbols = sorted((n for n in nodes if n.kind in KINDS and n.start_line), key=lambda n: (n.start_line or 0, n.id))
+        self.symbols = sorted((n for n in nodes if n.kind in SCOPE_KINDS and n.start_line), key=lambda n: (n.start_line or 0, n.id))
         self.snap = side.snap
         self.changed = changed
         self.path = path or ""

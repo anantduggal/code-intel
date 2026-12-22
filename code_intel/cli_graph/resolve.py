@@ -21,10 +21,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from code_intel.constants import DEFINITION_KINDS, SCOPE_KINDS, USED_WITHOUT_A_CALL, EdgeType
 from code_intel.models import is_nested_def
 
-_SYMBOL_KINDS = ["Function", "Method", "Class", "Constant"]
-_KIND_RANK = {"Class": 0, "Function": 0, "Method": 1, "Constant": 2, "File": 3}
+_KIND_RANK = {"Method": 1, "Constant": 2, "File": 3}  # any other definition: 0
 _FILE_LINE = re.compile(r"^(?P<file>.+?):(?P<line>\d+)$")
 _CANDIDATE_LIMIT = 50
 
@@ -62,9 +62,9 @@ def _file_paths_matching(adapter: Any, path: str) -> list[str]:
 
 def _innermost_at(adapter: Any, file_path: str, line: int) -> dict[str, Any] | None:
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.file_path = $f AND n.kind IN ['Function', 'Method', 'Class'] "
+        "MATCH (n:CodeNode) WHERE n.file_path = $f AND n.kind IN $kinds "
         "AND n.start_line <= $l AND n.end_line >= $l " + _RETURN,
-        {"f": file_path, "l": line},
+        {"f": file_path, "l": line, "kinds": sorted(SCOPE_KINDS)},
     )
     syms = _rows_to_dicts(rows)
     if not syms:
@@ -73,20 +73,20 @@ def _innermost_at(adapter: Any, file_path: str, line: int) -> dict[str, Any] | N
 
 
 def caller_counts(adapter: Any, ids: list[str]) -> dict[str, int]:
-    """Inbound CALLS count per id."""
+    """Inbound count per id of its uses: calls, and uses that are no call (``USED_WITHOUT_A_CALL``)."""
     if not ids:
         return {}
     rows = adapter.query(
-        "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type = 'CALLS' "
+        "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type IN $types "
         "RETURN t.id, count(c)",
-        {"ids": ids},
+        {"ids": ids, "types": [EdgeType.CALLS, *USED_WITHOUT_A_CALL]},
     )
     return {r[0]: r[1] for r in rows}
 
 
-def find_by_name(adapter: Any, name: str, kinds: list[str] | None = None) -> tuple[list[dict[str, Any]], str]:
+def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
     """Definitions named ``name`` (exact, then dotted-qualified, then case-insensitive). Returns (matches, how)."""
-    kinds = kinds or _SYMBOL_KINDS
+    kinds = sorted(DEFINITION_KINDS)
     if "::" in name and not name.endswith(":"):
         # Rust qualified names are paths (`mini_redis::db::Db::get`); people type the tail (`Db::get`, `db::Db::get`).
         rows = adapter.query(
@@ -136,10 +136,10 @@ def find_by_name(adapter: Any, name: str, kinds: list[str] | None = None) -> tup
 
 
 def _kind_rank(c: dict[str, Any]) -> float:
-    """Class/function, method, nested def (``outer.inner``), constant, file."""
+    """Class/function (or another kind of type or function), method, nested def (``outer.inner``), constant, file."""
     if is_nested_def(c.get("id") or "", c["kind"]):
         return _KIND_RANK["Method"] + 0.5
-    return _KIND_RANK.get(c["kind"], 9)
+    return _KIND_RANK.get(c["kind"], 0)
 
 
 def rank_candidates(adapter: Any, cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -170,7 +170,7 @@ def resolve(adapter: Any, arg: str, pick: int | None = None) -> Resolution:
         if len(paths) == 1:
             sym = _innermost_at(adapter, paths[0], int(m.group("line")))
             if sym is None:
-                return Resolution(None, message=f"No function, method or class contains {paths[0]}:{m.group('line')}.")
+                return Resolution(None, message=f"No definition contains {paths[0]}:{m.group('line')}.")
             return Resolution(sym["id"], [sym], how="file:line")
         if len(paths) > 1:
             return Resolution(

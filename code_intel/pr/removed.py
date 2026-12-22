@@ -6,11 +6,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from code_intel.constants import SCOPE_KINDS
 from code_intel.models import Node
 from code_intel.pr.diff import symbols_in_files
 from code_intel.review.linemap import Diff
 from code_intel.review.removed_uses import Use, Verdict, is_dunder, removed_uses
-from code_intel.review.touched import KINDS
 
 #: Confidence of a row: the name is gone from there, or another definition of it answers now.
 _PROVEN, _REBOUND = 1.0, 0.5
@@ -55,7 +55,7 @@ def removed_impact(adapter: Any, repo: str, diff: Diff, removed: list[Node]) -> 
 def _defined_nowhere(adapter: Any, names: list[str]) -> set[str]:
     rows = adapter.query(
         "MATCH (n:CodeNode) WHERE n.name IN $names AND n.kind IN $kinds RETURN DISTINCT n.name",
-        {"names": names, "kinds": sorted(KINDS)},
+        {"names": names, "kinds": sorted(SCOPE_KINDS)},
     )
     return set(names) - {r[0] for r in rows}
 

@@ -213,6 +213,8 @@
   an enum the users of its methods, as they do for a class.
 - `diff-impact` names a changed React component, hook, interface, enum and type alias. It knew functions, methods and
   classes only, and said nothing of a change to the others.
+- The command line finds a React component, a hook, an interface, a trait, an enum and a type alias by its name. `impact`,
+  `callers` and `where` said that no symbol had the name.
 - A Python file that CPython parses is no longer dropped from the graph because of a grammar gap. The tree-sitter
   grammar lags the language: it rejects `return 1, *[x for x in y]`, for example. Its error recovery then swallowed
   the statements after the error, and the build kept only error-free trees, so the whole file left the graph: its

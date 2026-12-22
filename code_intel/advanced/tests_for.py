@@ -45,6 +45,7 @@ from code_intel.advanced.resolve import (
     resolve,
 )
 from code_intel.advanced.trace import EdgeInfo
+from code_intel.constants import DEFINITION_KINDS, SCOPE_KINDS
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
 from search.text_repr import resolve_source_path
@@ -463,7 +464,7 @@ class _Mentions:
 
     def _symbols(self, path: str) -> list[NodeInfo]:
         if path not in self.symbols:
-            ids = self.view.in_files([path], ("Function", "Method", "Class"))
+            ids = self.view.in_files([path], sorted(SCOPE_KINDS))
             self.symbols[path] = sorted(
                 (n for n in self.view.infos(ids).values() if n.start_line is not None),
                 key=lambda n: (n.start_line or 0, -(n.end_line or 0)),
@@ -939,7 +940,7 @@ def _diff_targets(view: GraphView, repo: Path, spec: str | None) -> tuple[list[N
     changes = [(f.new_path, f.hunks) for f in diff.files if f.new_path]
     if not changes:
         return [], []
-    ids = view.in_files([path for path, _ in changes], ("Function", "Method", "Class", "Component", "Hook", "Constant", "Endpoint"))
+    ids = view.in_files([path for path, _ in changes], [*sorted(DEFINITION_KINDS), "Endpoint"])
     infos = view.infos(ids)
     by_file: dict[str, list[NodeInfo]] = {}
     for n in infos.values():

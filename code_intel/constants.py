@@ -26,6 +26,24 @@ class NodeKind(StrEnum):
     API_CALL = "APICall"
 
 
+#: What source code defines and a person asks for by name. Every other kind is a file, a folder or made by an analysis.
+DEFINITION_KINDS = frozenset(
+    {
+        NodeKind.FUNCTION,
+        NodeKind.METHOD,
+        NodeKind.CLASS,
+        NodeKind.CONSTANT,
+        NodeKind.INTERFACE,
+        NodeKind.ENUM,
+        NodeKind.TYPE_ALIAS,
+        NodeKind.COMPONENT,
+        NodeKind.HOOK,
+    }
+)
+#: Definitions that hold code or members, so that a line can lie in one.
+SCOPE_KINDS = DEFINITION_KINDS - {NodeKind.CONSTANT}
+
+
 #: ``resolution_tier`` of the CALLS edge from a class to the constructor that building it runs.
 CONSTRUCTOR_INIT = "constructor_init"
 
@@ -50,6 +68,10 @@ class EdgeType(StrEnum):
     GATES = "GATES"
     SAME_FLAG = "SAME_FLAG"
     CALLS_ENDPOINT = "CALLS_ENDPOINT"
+
+
+#: Uses of a definition itself that no CALLS edge shows: passed on or stored, rendered, used as a hook.
+USED_WITHOUT_A_CALL = (EdgeType.REFERENCES, EdgeType.RENDERS, EdgeType.USES_HOOK)
 
 
 # A bare Python call binds only to a definition in one of these files: call tracing's global fuzzy tier looks the

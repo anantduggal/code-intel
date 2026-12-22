@@ -28,7 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import DEFINITION_KINDS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from search.text_repr import resolve_source_path
@@ -36,19 +36,6 @@ from search.text_repr import resolve_source_path
 MANIFEST_NAME = "docs.json"
 MANIFEST_VERSION = 1
 
-SYMBOL_KINDS = frozenset(
-    {
-        NodeKind.FUNCTION,
-        NodeKind.CLASS,
-        NodeKind.METHOD,
-        NodeKind.CONSTANT,
-        NodeKind.INTERFACE,
-        NodeKind.TYPE_ALIAS,
-        NodeKind.ENUM,
-        NodeKind.COMPONENT,
-        NodeKind.HOOK,
-    }
-)
 CALLABLE_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.COMPONENT, NodeKind.HOOK})
 TYPE_KINDS = frozenset({NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.ENUM, NodeKind.TYPE_ALIAS})
 SOURCE_EXTENSIONS = frozenset({".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go"})
@@ -469,7 +456,7 @@ class _Index:
         symbols_by_module: dict[str, list[Node]] = defaultdict(list)
         self.symbols: dict[str, Node] = {}
         for n in graph.iter_nodes():
-            if n.kind in SYMBOL_KINDS and n.file_path in self.source_files:
+            if n.kind in DEFINITION_KINDS and n.file_path in self.source_files:
                 self.symbols[n.id] = n
                 symbols_by_module[module_of_path(n.file_path)].append(n)
         self.modules: dict[str, Module] = {}
