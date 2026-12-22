@@ -34,6 +34,7 @@ from code_intel.review.snapshot import git
 from code_intel.review.sources import WORKTREE, read_blob
 from code_intel.review.ts_names import TsFiles
 from pipeline.languages import load_plugins
+from pipeline.scan import read_file
 
 #: At most this many Python files are read per name; the uses in the rest are counted as unclear, from their text.
 MAX_FILES = 200
@@ -280,8 +281,7 @@ class _Head:
 
     def text(self, path: str) -> str:
         if self.diff.head == WORKTREE:
-            full = self.repo / path
-            return full.read_text(encoding="utf-8", errors="replace") if full.is_file() else ""
+            return (read_file(self.repo, path) or b"").decode("utf-8", "replace")
         return (read_blob(self.repo, self.diff.head, path) or b"").decode("utf-8", "replace")
 
     def module(self, path: str) -> Module | None:

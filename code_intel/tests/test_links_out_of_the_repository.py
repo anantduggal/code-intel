@@ -15,7 +15,9 @@ from code_intel.cli import cli
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.review.engine import review
+from code_intel.review.removed_uses import named_in_code
 from code_intel.review.snapshot import WORKTREE, Snapshot, SnapshotBuilder, tracked_worktree
+from code_intel.review.touched import range_diff, touched_symbols
 from code_intel.tests.conftest import GitRepo
 from pipeline.scan import leads_out, left_out, read_file, tracked_files
 
@@ -246,6 +248,28 @@ def test_a_changed_file_that_became_a_link_shows_nothing_of_its_target(linked):
     assert _blob(linked.path, WORKTREE, "app/real.py", tracked_worktree(linked.path)) is None
     diff = git_diff(linked.path, linked.git("rev-parse", "HEAD"), WORKTREE)
     assert "outside_py" not in repr(diff.files) and "app/new.py" in diff.changed_paths()
+
+
+class AllFiles:
+    """A graph that holds each of the files."""
+
+    def query(self, cypher, params=None):
+        return [["app/lib.py"], ["app/real.py"], ["app/use.py"], ["ext_py/in.py"]]
+
+
+def test_diff_impact_reads_nothing_of_a_file_that_became_a_link(linked):
+    linked.write("app/use.py", "from app.real import real\n\nreal(1)\n")
+    linked.write("app/lib.py", "def kept(a):\n    return a\n")
+    linked.commit("use")
+    (linked.path.parent / "outside/py/use.py").write_text("from app.lib import kept\n\nkept(1)\n")
+    for name, target in (("app/real.py", "in.py"), ("app/use.py", "use.py")):
+        (linked.path / name).unlink()
+        (linked.path / name).symlink_to(linked.path.parent / "outside/py" / target)
+    linked.write("app/lib.py", "OTHER = 1\n")
+    diff = range_diff(linked.path, None)
+    found = touched_symbols(linked.path, diff)
+    assert not [s for s in found.symbols if "outside" in s.node.name] and {n.name for n in found.removed} >= {"real", "kept"}
+    assert named_in_code(AllFiles(), linked.path, WORKTREE, {"kept", "outside_py"}) == set()
 
 
 def test_the_checker_is_shown_nothing_of_a_file_that_became_a_link(linked):

@@ -27,6 +27,7 @@ from code_intel.review.sources import WORKTREE, Snapshot, read_blob
 from pipeline.languages import all_extensions
 from pipeline.languages.base import LanguagePlugin
 from pipeline.parse_cache import with_parse_session
+from pipeline.scan import leads_out, read_file
 
 
 @dataclass(frozen=True)
@@ -171,8 +172,7 @@ class _File:
 
     def source(self) -> bytes | None:
         """None for no file, or one in no language that a plug-in reads."""
-        read = PurePosixPath(self.path).suffix in all_extensions() and (self.snap.root / self.path).is_file()
-        return (self.snap.root / self.path).read_bytes() if read else None
+        return read_file(self.snap.root, self.path) if PurePosixPath(self.path).suffix in all_extensions() else None
 
     def defined(self, n: Node) -> list[Definition]:
         return self.definitions.get(qual_of(n.id), [])
@@ -203,7 +203,8 @@ def _place(n: Node) -> str:
 def _side(repo: Path, sha: str, paths: list[str], root: Path) -> Index:
     """One side of the changed files, parsed: the working tree where it is, a commit's files copied under *root*."""
     if sha == WORKTREE:
-        files = [p for p in paths if (repo / p).is_file()]
+        gone = leads_out(repo, paths)
+        files = [p for p in paths if (repo / p).is_file() and p not in gone]
         return Index.of(Snapshot(sha, sha, repo, _parsed(repo, files), files))
     files = []
     root.mkdir()
