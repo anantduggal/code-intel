@@ -395,6 +395,23 @@ def test_the_review_model_runs_isolated_with_no_tools_no_mcp_and_no_instructions
     assert "--restricted" in argv and "--setting-sources" not in argv
 
 
+def test_only_a_model_that_answers_in_many_turns_writes_a_prompt_cache_and_for_minutes(monkeypatch, tmp_path):
+    """A one-turn answer never reads its own cache. Turns follow each other in seconds, and a cache for an hour is
+    written at twice the price of the prompt."""
+    envs = []
+
+    def fake_run(argv, **kw):
+        envs.append(kw["env"])
+        return type("Proc", (), {"stdout": json.dumps({"result": "ok"}), "stderr": "", "returncode": 0})()
+
+    for name in ("DISABLE_PROMPT_CACHING", "FORCE_PROMPT_CACHING_5M"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    backend.claude_complete("prompt", "m")
+    backend.agent_complete(tmp_path)("prompt", "m")
+    assert [(e.get("DISABLE_PROMPT_CACHING"), e.get("FORCE_PROMPT_CACHING_5M")) for e in envs] == [("1", None), (None, "1")]
+
+
 def test_a_finding_that_cites_only_the_projects_docs_stays_minor_and_says_so(shop, model, monkeypatch):
     from code_intel.review import engine
     from code_intel.review.facts import Fact
