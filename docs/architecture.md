@@ -59,4 +59,5 @@ The manifest records each file's hash and the commit built. An incremental build
 3. re-parses those files plus the files that import or call what changed;
 4. re-runs the whole-graph stages only when the change is large enough to move them.
 
-It falls back to a full build when the change is too large or the manifest does not match.
+It falls back to a full build when the change is too large, when a file that decides links changed (`pyproject.toml`,
+`tsconfig.json`, `go.mod`, ...), or when the manifest does not match.

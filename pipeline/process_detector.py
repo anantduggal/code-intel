@@ -22,6 +22,7 @@ from pathlib import Path
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline import repo_files
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ _ENTRY_POINT_KINDS: frozenset[NodeKind] = frozenset(
 # ---------------------------------------------------------------------------
 
 
+@repo_files.whole_graph_stage
 def detect_processes(
     graph: KnowledgeGraph,
     repo_path: Path,

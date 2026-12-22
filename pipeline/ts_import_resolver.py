@@ -19,6 +19,7 @@ import yaml
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline import repo_files
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_files import frontend_files
@@ -182,12 +183,11 @@ def _build_workspace_index(frontend_root: Path) -> dict[str, str]:
         E.g., ``{"@frontend/app": "packages/app", "@frontend/core": "packages/core"}``.
     """
     workspace_file = frontend_root / "pnpm-workspace.yaml"
-    if not workspace_file.exists():
+    if not repo_files.is_file(workspace_file):
         logger.info("pnpm-workspace.yaml not found at %s -- no workspace packages", frontend_root)  # most repositories
         return {}
 
-    with open(workspace_file) as f:
-        ws = yaml.safe_load(f)
+    ws = yaml.safe_load(repo_files.read_text(workspace_file))
 
     globs = ws.get("packages", [])
     index: dict[str, str] = {}
@@ -199,10 +199,10 @@ def _build_workspace_index(frontend_root: Path) -> dict[str, str]:
             if not pkg_dir.is_dir():
                 continue
             pkg_json = pkg_dir / "package.json"
-            if not pkg_json.exists():
+            if not repo_files.is_file(pkg_json):
                 continue
             try:
-                pkg_data = json.loads(pkg_json.read_text())
+                pkg_data = json.loads(repo_files.read_text(pkg_json))
                 pkg_name = pkg_data.get("name", "")
             except (json.JSONDecodeError, OSError):
                 continue
@@ -253,7 +253,7 @@ def _read_tsconfig(tsconfig_file: Path, depth: int = 0) -> dict | None:
     """A tsconfig as a dict, with ``extends`` (relative paths, one or a list) merged under it: compilerOptions
     keys of the file win over its bases'."""
     try:
-        raw = tsconfig_file.read_text()
+        raw = repo_files.read_text(tsconfig_file)
     except OSError:
         return None
     try:
@@ -287,7 +287,7 @@ def _load_tsconfig(tsconfig_file: Path) -> TsconfigPaths | None:
 
     Handles ``//`` line comments and trailing commas before ``}`` or ``]``.
     """
-    if not tsconfig_file.exists():
+    if not repo_files.is_file(tsconfig_file):
         return None
 
     tsconfig = _read_tsconfig(tsconfig_file)

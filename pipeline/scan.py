@@ -284,14 +284,15 @@ def read_file(root: Path, rel_path: str) -> bytes | None:
         return None
 
 
-def _listed(root: Path) -> list[str]:
-    result = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, text=True, check=True)
-    return [f for f in result.stdout.split("\x00") if f]
+def _ls_files(root: Path, *options: str) -> list[str]:
+    # a name can be any bytes on Linux: decoded as the file system functions do, not as text
+    result = subprocess.run(["git", "ls-files", "-z", *options], cwd=root, capture_output=True, check=True)
+    return [os.fsdecode(f) for f in result.stdout.split(b"\0") if f]
 
 
 def tracked_files(root: Path) -> list[str]:
     """All files tracked by git under *root* (one ``git ls-files -z``), without those :func:`leads_out` names."""
-    names = _listed(root)
+    names = _ls_files(root)
     out = set(leads_out(root, names))
     return [f for f in names if f not in out]
 
@@ -301,7 +302,7 @@ def held(root: Path, names: Iterable[str]) -> list[str]:
     those. In a folder without a repository nobody can say, and all count that no link takes out of it."""
     names = list(names)
     try:
-        listed = set(_listed(root))
+        listed = set(_ls_files(root))
     except (OSError, subprocess.CalledProcessError):
         listed = set() if _repository(os.path.realpath(root)) else set(names)
     names = [n for n in names if n in listed]
@@ -316,7 +317,7 @@ def left_out(roots: Iterable[Path | None], verbose: bool = False) -> str:
     present = [r for r in roots if r is not None and r.is_dir()]
     for root in present:
         try:
-            out = leads_out(root, _listed(root))
+            out = leads_out(root, _ls_files(root))
             names += [f"{root.name}/{n}" for n in out] if len(present) > 1 else out
         except (OSError, subprocess.CalledProcessError):
             continue  # not a git repository: the walk of it says so
@@ -334,6 +335,7 @@ class Scanner:
 
     def __init__(self) -> None:
         self._cache: dict[Path, list[str]] = {}
+        self._untracked: dict[Path, list[str]] = {}
         self._states: dict[Path, FileState | None] = {}
 
     def files(self, root: Path) -> list[str]:
@@ -342,6 +344,13 @@ class Scanner:
         if key not in self._cache:
             self._cache[key] = tracked_files(key)
         return self._cache[key]
+
+    def untracked(self, root: Path) -> list[str]:
+        """Files under *root* that git neither tracks nor ignores: no source file, but a stage may read one
+        (a new ``pyproject.toml``)."""
+        if root not in self._untracked:
+            self._untracked[root] = _ls_files(root, "--others", "--exclude-standard")
+        return self._untracked[root]
 
     def state(self, path: Path, stored: FileState | None = None) -> FileState | None:
         """``path``'s state (:func:`pipeline.file_state.file_state`) when the build first asked, before it parsed the

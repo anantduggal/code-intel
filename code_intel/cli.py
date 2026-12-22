@@ -63,6 +63,7 @@ from pipeline.git_head import damaged_branch, no_commit_yet
 from pipeline.heritage import analyze_heritage
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.process_detector import detect_processes
+from pipeline.repo_files import noted, noting_reads
 from pipeline.scan import ScanContext, build_scan_context, disabled_languages, left_out, tracked_files
 from pipeline.type_analyzer import analyze_types
 from pipeline.validation import compute_build_stats, validate_call_depth
@@ -383,6 +384,7 @@ def _stored_graph_serves(
 
 
 @build_collection_interval()
+@noting_reads
 @with_parse_session  # each file is tree-sitter-parsed once per build, shared by all stages
 def _build_into(
     repo: str,
@@ -459,7 +461,7 @@ def _build_into(
 
     if incremental:
         full_fallback()
-    read_files = source_states(scan, repo_path, frontend_root, ts.real_paths)  # before anything is parsed
+    source_states(scan, repo_path, frontend_root, ts.real_paths, noted())  # taken now, before anything is parsed
     stage("initialize_db")
     start = time.time()
 
@@ -716,7 +718,8 @@ def _build_into(
     manifest_out.pickle_checksum = pickle_checksum
     manifest_out.path_filter = scan.fingerprint()
     manifest_out.inputs_digest = digest
-    manifest_out.read_files = read_files
+    manifest_out.looked_for = noted()
+    manifest_out.read_files = source_states(scan, repo_path, frontend_root, ts.real_paths, noted())
     manifest_out.ts_at_real_paths = ts.real_paths
     manifest_out.excluded = scan.excluded()
     manifest_out.save(output_dir)

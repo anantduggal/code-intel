@@ -20,6 +20,7 @@ from tree_sitter import Language, Parser
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline import repo_files
 from pipeline.call_tracer import import_bindings
 from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
@@ -1032,8 +1033,9 @@ def _stub_binds(name: str, module_file: str, repo_path: Path, held: frozenset[st
     """A ``.pyi`` stub next to the module may declare what the module makes at run time (generated gRPC stubs:
     ``AgentRpcAsyncStub`` only in ``agent_worker_pb2_grpc.pyi``), and type checkers read the stub."""
     stub_file = Path(module_file).with_suffix(".pyi")
-    there = stub_file.as_posix() in held if held is not None else not leads_out(repo_path, [str(stub_file)])
-    stub = read_module_scope(repo_path / stub_file) if there else None
+    there = repo_files.is_file(repo_path / stub_file)  # noted, also when it is not read
+    may = stub_file.as_posix() in held if held is not None else not leads_out(repo_path, [str(stub_file)])
+    stub = read_module_scope(repo_path / stub_file) if there and may else None
     return stub is not None and (name in stub.names or name in stub.imports or bool(stub.stars) or stub.dynamic)
 
 
@@ -1042,6 +1044,7 @@ def _maybe_submodule(name: str, module_file: str, repo_path: Path) -> bool:
     ``.pyx``/``.c`` source), a folder without ``__init__.py``."""
     if not module_file.endswith("__init__.py"):
         return False
+    repo_files.look_for_module(f"{module_file.removesuffix('__init__.py')}{name}")
     try:
         return any(p.name == name or p.name.startswith(name + ".") for p in (repo_path / module_file).parent.iterdir())
     except OSError:

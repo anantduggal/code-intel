@@ -26,6 +26,7 @@ import graspologic_native
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline import repo_files
 from pipeline.scan import files_named
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,7 @@ _SYMBOL_KINDS: frozenset[NodeKind] = frozenset({NodeKind.FUNCTION, NodeKind.CLAS
 # ---------------------------------------------------------------------------
 
 
+@repo_files.whole_graph_stage
 def detect_communities(
     graph: KnowledgeGraph,
     repo_path: Path,
@@ -376,9 +378,10 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
         Mapping of directory (relative to repo_path) to intent paragraph text.
     """
     intents: dict[str, str] = {}
+    repo_files.look_for("AGENTS.md")
     for agents_file in files_named("AGENTS.md", repo_path):
         try:
-            text = agents_file.read_text(encoding="utf-8")
+            text = repo_files.read_text(agents_file)
         except OSError:
             continue
 

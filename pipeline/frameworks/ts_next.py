@@ -23,6 +23,7 @@ import json
 from collections.abc import Iterable
 from pathlib import PurePosixPath
 
+from pipeline import repo_files
 from pipeline.frameworks import routes, tsast
 from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit
 from pipeline.frameworks.context import FrameworkCtx
@@ -107,11 +108,11 @@ class NextPlugin(BaseFrameworkPlugin):
     def _is_next_app(ctx: FrameworkCtx, base: str) -> bool:
         for name in _CONFIGS:
             p = ctx.abs_path(_join(base, name))
-            if p is not None and p.is_file():
+            if p is not None and repo_files.is_file(p):
                 return True
         p = ctx.abs_path(_join(base, "package.json"))
         try:
-            data = json.loads(p.read_text(encoding="utf-8")) if p is not None and p.is_file() else {}
+            data = json.loads(repo_files.read_text(p)) if p is not None and repo_files.is_file(p) else {}
         except (OSError, ValueError):
             return False
         return any("next" in (data.get(k) or {}) for k in ("dependencies", "devDependencies", "peerDependencies"))

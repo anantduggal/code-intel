@@ -33,6 +33,7 @@ from pathlib import Path, PurePosixPath
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Edge, Node
+from pipeline import repo_files
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 
@@ -303,12 +304,13 @@ class RustPlugin(BaseLanguagePlugin):
         ctx.log(f"Parsing {len(rs)} Rust files...")
         rel_files = {p[len(mount):] for p in file_nodes}
         manifests: dict[str, dict] = {}
+        repo_files.look_for("Cargo.toml")
         for rel in sorted(r for r in rel_files if r == "Cargo.toml" or r.endswith("/Cargo.toml")):
             if rel.split("/")[0] in ("target", "vendor") and "/" in rel:
                 continue
             try:
                 manifests[str(PurePosixPath(rel).parent) if "/" in rel else ""] = tomllib.loads(
-                    (ctx.root / rel).read_text(errors="replace"))
+                    repo_files.read_text(ctx.root / rel, errors="replace"))
             except (OSError, tomllib.TOMLDecodeError) as exc:
                 ctx.log(f"Skipping unreadable manifest {rel}: {exc}")
         crates = discover_crates(manifests, {p[len(mount):] for p in rs})

@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -27,6 +27,7 @@ from pipeline.file_state import FileState, file_state
 from pipeline.file_walker import DEFAULT_EXTENSIONS  # noqa: F401 — available for future use
 from pipeline.git_head import damaged_branch
 from pipeline.languages import load_plugins
+from pipeline.repo_files import RepoReads
 from pipeline.scan import ScanContext
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS, _should_exclude
@@ -65,6 +66,8 @@ class BuildManifest:
     # What the build read of each source file, by graph path (:func:`source_states`): the next incremental build
     # compares the files on disk with it. None when the build did not record it (an older one, several repositories).
     read_files: dict[str, FileState] | None = None
+    # The other files its stages looked for (:class:`pipeline.repo_files.RepoReads`); those found are in read_files too.
+    looked_for: RepoReads = field(default_factory=RepoReads)
     # The graph holds the root repository's own TS/JS at its real paths (pipeline.ts_real_paths); an incremental
     # build that would not falls back to a full one, and one that would re-walks that TS/JS too.
     ts_at_real_paths: bool = False
@@ -76,7 +79,7 @@ class BuildManifest:
         """Write manifest to ``output_dir/manifest.json``. Returns the path."""
         path = output_dir / "manifest.json"
         with open(path, "w") as f:
-            json.dump(asdict(self), f)
+            json.dump({**asdict(replace(self, looked_for=RepoReads())), "looked_for": self.looked_for.to_json()}, f)
         return path
 
     @classmethod
@@ -95,6 +98,7 @@ class BuildManifest:
             data.setdefault("graph_format", None)  # saved before formats were recorded: the graph may be any older shape
             if data.get("read_files") is not None:
                 data["read_files"] = {path: FileState(*state) for path, state in data["read_files"].items()}
+            data["looked_for"] = RepoReads.from_json(data.get("looked_for", {}))
             # Filter to known fields for forward compatibility
             return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
         except (json.JSONDecodeError, TypeError, KeyError):
@@ -210,14 +214,19 @@ def source_states(
     repo_path: Path,
     frontend_root: Path | None,
     ts_at_real_paths: bool,
+    looked_for: RepoReads,
     stored: Mapping[str, FileState] | None = None,
 ) -> dict[str, FileState]:
-    """The state of every source file a build of these repositories reads, by graph path.
+    """The state of every source file a build of these repositories reads, and of every other file its stages looked
+    for, by graph path.
 
     The files are listed as the walkers list them: tracked by git, kept by the patterns, on disk, and of a language
     some plug-in reads. The root's own TS/JS counts when the graph holds it at its real paths. A file whose stamp is
     still the one in ``stored`` is not read. Raises when git cannot list the files.
+
+    The other files are those of a name looked for, wherever git tracks one, and those a stage read untracked.
     """
+    stored = stored or {}
     plugins = [p for p in load_plugins() if ts_at_real_paths or p.id != "typescript"]
     sides: list[tuple[str, Path, str, Callable[[str], bool]]] = [
         ("be", repo_path, "", lambda rel: any(p.owns(rel) for p in plugins))
@@ -226,8 +235,16 @@ def source_states(
         sides.append(("fe", frontend_root, "frontend/", _is_ts_source))
     states: dict[str, FileState] = {}
     for side, root, mount, owned in sides:
-        for rel in filter(scan.source_predicate(side, owned), scan.scanner.files(root)):
-            state = scan.scanner.state(root / rel, (stored or {}).get(mount + rel))
+        source = scan.source_predicate(side, owned)
+        tracked = set(scan.scanner.files(root))
+        untracked = set(scan.scanner.untracked(root))
+        untracked |= {p.relative_to(root).as_posix() for p in looked_for.states if p.is_relative_to(root)}
+        untracked |= {p.removeprefix(mount) for p in stored if p.startswith(mount) and not owned(p.removeprefix(mount))}
+        for rel in tracked | untracked:
+            if not (rel in tracked and source(rel)) and not looked_for.includes(rel):
+                continue
+            path = root / rel
+            state = looked_for.states.get(path) or scan.scanner.state(path, stored.get(mount + rel))
             if state is not None:
                 states[mount + rel] = state
     return states

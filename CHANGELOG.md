@@ -218,6 +218,9 @@
   asking git what changed. Edits it used to miss, leaving old facts in the graph: names that are not ASCII, a file moved out
   of scope or swapped with a link, a link's edited target, a file git is told to skip, changed line endings, and a commit
   made while a build ran. The first build after this upgrade is a full one. Decision 0154.
+- **An incremental build notices project files.** A change to `pyproject.toml`, `setup.py`, `AGENTS.md`, a `Dockerfile` or
+  script, `tsconfig.json`, `package.json`, `go.mod` or `Cargo.toml` alone used to leave the old entry points, communities or
+  links. Those that decide links now lead to a full build; the others run the whole-graph stages again. Decision 0153.
 - **An edit behind a re-exporting package re-traces only the files it can affect.** An incremental build used to re-trace
   every file that reads the package's imports, even when they still bound the same things (decision 0150).
 - **An incremental build follows a name through a package to a module that is new.** With `from .box import *` in

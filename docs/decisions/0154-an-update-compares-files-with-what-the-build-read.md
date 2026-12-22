@@ -43,4 +43,5 @@ failed before. `test_file_state.py` holds the clock, link and unreadable-file ca
 
 - The manifest grows by one entry per source file.
 - `BuildManifest.changed_since_build(path)` answers whether one file was edited after the build.
-- Files that are not source code but decide links or roots (`pyproject.toml`, `go.mod`, `AGENTS.md`) are not covered yet.
+- Files that are not source code but decide links or roots (`pyproject.toml`, `go.mod`, `AGENTS.md`) are covered by
+  [0153](0153-an-update-watches-the-other-files-a-stage-looks-for.md).
