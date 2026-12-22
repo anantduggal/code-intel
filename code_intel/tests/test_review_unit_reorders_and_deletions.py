@@ -116,3 +116,9 @@ def test_a_deleted_files_module_code_is_shown_as_base_lines(git_repo):
     assert unit.body.startswith("[base] pkg/gone.py")  # not empty: there is no head to read
     assert "   b1 | import json" in unit.body and "   b3 | TABLE = {}" in unit.body
     assert {part for *_, part in unit.spans()} <= {"base-diff", "base-body"}
+
+
+def test_a_new_and_a_deleted_file_of_functions_alone_are_units(git_repo):
+    largest = "def largest(values):\n    return max(values, default=None)\n"
+    units = _cut(git_repo, {"pkg/gone.py": SMALLEST}, {"pkg/gone.py": None, "pkg/new.py": largest})
+    assert _shapes(units) == {("removed", "smallest", "pkg/gone.py"), ("function", "largest", "pkg/new.py")}
