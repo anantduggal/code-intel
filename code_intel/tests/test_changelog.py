@@ -14,8 +14,8 @@ SCRIPT = Path(__file__).resolve().parents[2] / "tools/changelog.py"
 BASE = "# Changelog\n\n## Unreleased\n\n### Added\n- Old.\n\n### Fixed\n- Previous.\n\n## v1\n\n### Added\n- Original.\n"
 
 
-def run(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], cwd=root, text=True, capture_output=True, timeout=10)
+def run(root: Path, *args: str, heads: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], cwd=root, input=heads, text=True, capture_output=True, timeout=10)
 
 
 def test_preview_and_apply_combine_every_entry_once(tmp_path: Path) -> None:
@@ -71,3 +71,40 @@ def test_a_pr_adds_one_entry_and_leaves_the_base_alone(tmp_path: Path) -> None:
     repo.write("CHANGELOG.md", BASE + "\n")
     repo.commit("edited base")
     assert run(repo.path, "--base", base).returncode == 1
+
+
+def test_stacked_pr_owns_one_entry_above_the_nearest_open_parent(tmp_path: Path) -> None:
+    repo = GitRepo(tmp_path / "repo")
+    repo.write("CHANGELOG.md", BASE)
+    repo.commit("base")
+    repo.git("switch", "-c", "stack")
+    repo.write("changes/a.md", "Added\n- First.")
+    first = repo.commit("first PR")
+    repo.write("changes/b.md", "Fixed\n- Second.")
+    parent = repo.commit("second PR")
+    repo.write("changes/c.md", "Fixed\n- Third.")
+    repo.commit("third PR note")
+    repo.write("code.py", "x = 1")
+    child = repo.commit("third PR code")
+    repo.git("switch", "main")
+    repo.write("CHANGELOG.md", BASE + "\n")
+    base = repo.commit("main moved")
+    repo.git("merge", "--no-ff", "-m", "PR merge", child)
+    assert run(repo.path, "--pull-request", heads=f"{first}\n{base}\n{child}\n{parent}\n").returncode == 0
+    assert run(repo.path, "--pull-request", heads=f"{child}\n{first}\n").returncode == 1
+    assert run(repo.path, "--pull-request", heads=f"{child}\n").returncode == 1
+
+
+def test_inheriting_a_note_does_not_count_as_adding_one(tmp_path: Path) -> None:
+    repo = GitRepo(tmp_path / "repo")
+    repo.write("CHANGELOG.md", BASE)
+    repo.commit("base")
+    repo.git("switch", "-c", "child")
+    repo.write("changes/parent.md", "Fixed\n- Parent.")
+    parent = repo.commit("parent PR")
+    repo.write("code.py", "x = 1")
+    child = repo.commit("child PR")
+    repo.git("switch", "main")
+    repo.git("merge", "--no-ff", "-m", "PR merge", child)
+    assert run(repo.path, "--pull-request", heads=f"{child}\n").returncode == 0
+    assert run(repo.path, "--pull-request", heads=f"{parent}\n{child}\n").returncode == 1

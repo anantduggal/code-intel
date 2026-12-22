@@ -88,6 +88,9 @@ jobs:
     name: dogfood (code-intel on itself)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -95,7 +98,12 @@ jobs:
 
       - name: Check the pull request's changelog entry
         if: github.event_name == 'pull_request'
-        run: python3 tools/changelog.py --base HEAD^1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --jq '.[].head.sha' |
+            python3 tools/changelog.py --pull-request
 
       - uses: astral-sh/setup-uv@v6
         with:
