@@ -138,15 +138,17 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
     near = head.near(now) if len(hits) > MAX_FILES else set()
     order = sorted(hits, key=lambda p: (p not in near, p))
     out: set[Use] = set()
-    read = []
+    read: list[tuple[Module, list[Ref]]] = []
     for i, path in enumerate(order):
         module = head.module(path) if i < MAX_FILES else None
         if module is None:
             out |= _by_text(head, path, now, hits[path])
         else:
-            read.append(module)
-            out |= {Use(path, ref.line, v, ref.at.owners) for ref in module.references(now.name) if (v := _verdict(head, module, ref, now))}
-    if any(v.verdict is Verdict.BROKEN for v in out) and any(head.may_set(m, now) for m in read):
+            read.append((module, list(module.references(now.name))))
+    head.find_setters(sorted({n for module, refs in read for ref in refs for n in module.variables_in(ref.on, ref.at)}))
+    for module, refs in read:
+        out |= {Use(module.path, ref.line, v, ref.at.owners) for ref in refs if (v := _verdict(head, module, ref, now))}
+    if any(v.verdict is Verdict.BROKEN for v in out) and any(head.may_set(m, now) for m, _ in read):
         out = {replace(u, verdict=Verdict.UNCLEAR) if u.verdict is Verdict.BROKEN else u for u in out}
     return sorted(out, key=lambda u: (u.path, u.line))
 
@@ -244,7 +246,8 @@ class _Head:
     gone: set[str]  # the ids of everything the diff removed
     _modules: dict[str, Module | None] = field(default_factory=dict)
     _old: dict[str, dict[str, Bindings]] = field(default_factory=dict)
-    _open: set[tuple[str, str]] = field(default_factory=set)  # the module names being worked out: an import cycle ends
+    _set: dict[str, set[str]] = field(default_factory=dict)  # a variable -> the files that another file sets it in
+    _open: set[tuple[str, str]] = field(default_factory=set)  # the names being worked out: a circle of them ends
 
     @cached_property
     def files(self) -> set[str]:
@@ -494,6 +497,15 @@ class _Head:
         made = self.type_of(module, node.func, at)
         return _Thing("instance", made.id) if made is not None and made.what == "class" else None
 
+    def _stays(self, module: Module, name: str, at: Place, cid: str) -> bool:
+        """The code around does not ask whether the variable is of a class that is neither above nor below *cid*: where it is
+        one, the object is of a class that the code does not name."""
+        for asked, place in module.tested(name, at):
+            thing = self.type_of(module, asked, place)
+            if thing is None or thing.what != "class" or not (thing.id in self._line(cid) or cid in self._line(thing.id)):
+                return False
+        return True
+
     def _attribute(self, on: _Thing, name: str) -> _Thing | None:
         if on.what == "external":
             return on
@@ -544,7 +556,8 @@ class _Head:
             return None
         self._open.add((module.path, name))
         try:
-            return self._meaning(module, name, at)
+            thing = self._meaning(module, name, at)
+            return thing if thing is None or thing.what != "instance" or self._stays(module, name, at, thing.id) else None
         finally:
             self._open.discard((module.path, name))
 
@@ -565,7 +578,24 @@ class _Head:
             return self._parameter(module, param, inside) if len(bound) == 1 else None
         if len(bound) == 1 and qualified(inside, name) in module.classes:
             return _Thing("class", f"{module.path}:{qualified(inside, name)}:{NodeKind.CLASS}")
-        return self._assigned(module, getattr(scope, "body", []), name, inside)
+        thing = self._assigned(module, getattr(scope, "body", []), name, inside, len(bound))
+        return None if thing is not None and isinstance(scope, ast.Module) and self._set_elsewhere(module.path, name) else thing
+
+    def _set_elsewhere(self, path: str, name: str) -> bool:
+        """Another file sets the variable *name* of the module at *path* (``settings.client = Fake()``)."""
+        self.find_setters([name])
+        return path in self._set[name]
+
+    def find_setters(self, names: list[str]) -> None:
+        """Look for what sets each variable from another file, in one search of the repository."""
+        new = [name for name in names if name not in self._set]
+        self._set.update({name: set() for name in new})  # what one is set on is looked up in names that may be read from here
+        for name, hits in _grep(self.repo, self.diff.head, new).items():
+            told = re.compile(rf"""[.'"]{re.escape(name)}\b""")
+            there = [p for p, lines in hits.items() if p.endswith(".py") and any(map(told.search, lines.values()))]
+            for module in filter(None, map(self.module, there)):
+                things = [self.type_of(module, on, at) for on, at in module.set_from_outside(name)]
+                self._set[name] |= {t.id for t in things if t is not None and t.what == "module" and t.id != module.path}
 
     def _parameter(self, module: Module, param: ast.arg, inside: Place) -> _Thing | None:
         """``self`` or ``cls``, or an annotated parameter."""
@@ -575,16 +605,16 @@ class _Head:
         is_class = fn.name in _IMPLICIT_CLASS_METHODS or module.decorated(fn, "builtins.classmethod", inside)
         return _Thing("class" if is_class else "instance", self._class_id(module, outside))
 
-    def _assigned(self, module: Module, body: Any, name: str, at: Place) -> _Thing | None:
-        """The class of a variable whose every binding in *body* makes an object of it, or is annotated with it."""
+    def _assigned(self, module: Module, body: Any, name: str, at: Place, bindings: int) -> _Thing | None:
+        """The class of a variable, each of whose *bindings* is in *body* and makes an object of it or is annotated with it.
+        One that is not there is made by something else, or by a function that declares the name ``global`` or ``nonlocal``."""
         found: set[_Thing | None] = set()
-        bindings = 0
         for node in _own_nodes(body if isinstance(body, list) else []):
-            if isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load):
-                bindings += 1
-            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
-                found.add(self.type_of(module, node.value, at))
-                bindings -= 1
+            if isinstance(node, ast.Assign):
+                made = sum(isinstance(t, ast.Name) and t.id == name for t in node.targets)
+                if made:
+                    found.add(self.type_of(module, node.value, at))
+                    bindings -= made
             elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
                 found.add(self._annotated(module, node.annotation, at))
                 bindings -= 1

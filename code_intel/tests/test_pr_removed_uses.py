@@ -15,9 +15,10 @@ import pytest
 from code_intel.cli_graph.render import Out, render_report
 from code_intel.pr.markdown import render_markdown
 from code_intel.pr.removed import removed_impact
+from code_intel.review import removed_uses as removed_uses_module
 from code_intel.review.findings import _mark_covered
 from code_intel.review.linemap import Diff
-from code_intel.review.removed_uses import Verdict, named_in_code, removed_uses
+from code_intel.review.removed_uses import Verdict, _grep, named_in_code, removed_uses
 from code_intel.review.touched import range_diff, touched_symbols
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.review_fixture import git
@@ -258,6 +259,22 @@ def test_a_use_in_a_file_past_the_limit_is_unclear(tmp_path, monkeypatch, name, 
     assert "app/b.py" not in {ref["file_path"] for ref in gone["referenced_by"]}
 
 
+def test_the_repository_is_searched_once_for_all_variables_that_may_be_set(tmp_path, monkeypatch):
+    """One search for each file's variable made the report slower with each file."""
+    searches: dict[int, int] = {}
+    for n in (2, 6):
+        base = {
+            f"app/m{i}.py": f"from lib.core import Rule\n\nrule{i} = Rule()\n\n\ndef use{i}():\n    return rule{i}.apply_rule(1)\n"
+            for i in range(n)
+        }
+        asked: list[list[str]] = []
+        with monkeypatch.context() as patch:
+            patch.setattr(removed_uses_module, "_grep", lambda *a, asked=asked: asked.extend([a[2]] if a[2] else []) or _grep(*a))
+            assert len(_broken(_impact(tmp_path / str(n), base, {}))) == n
+        searches[n] = len(asked)
+    assert searches[2] == searches[6]
+
+
 def test_a_search_that_git_cannot_run_is_an_error_and_not_no_use(tmp_path):
     with pytest.raises(RuntimeError, match="git grep"):
         named_in_code(NoFiles(), tmp_path, "no-such-commit", {"fetch_rate"})
@@ -357,6 +374,8 @@ SETTLED = {
         "a receiver that is not called self": ({}, "from lib.core import Rule\n\n\nclass Mine(Rule):\n    def pay(this):\n        return this.apply_rule(1)\n\n\ndef bill():\n    return Mine().pay()\n"),
         "an abstract class": ({}, "import abc\n\nfrom lib.core import Rule\n\n\nclass Mine(Rule, metaclass=abc.ABCMeta):\n    def pay(self):\n        return self.apply_rule(1)\n\n\ndef bill():\n    return Mine().pay()\n"),
         "patch.object": ({}, "from unittest.mock import patch\n\nfrom lib.core import Rule\n\n\ndef bill():\n    with patch.object(Rule, 'apply_rule'):\n        return 1\n"),
+        "a variable set twice to the same class": ({}, "from lib.core import Rule\n\nrule = Rule()\nrule = Rule()\n\n\ndef bill():\n    return rule.apply_rule(1)\n"),
+        "an object asked for its own class": ({}, "from lib.core import Rule\n\n\ndef pay(rule: Rule):\n    return rule.apply_rule(1) if isinstance(rule, Rule) else 0\n\n\ndef bill():\n    return pay(Rule())\n"),
         "a class body": ({"lib/core.py": GONE.replace("    def other(self):", "    total = property(apply_rule)\n\n    def other(self):")}, "from lib.core import Rule\n\n\ndef bill():\n    return Rule().total\n"),
     },
     "unclear": {
@@ -373,6 +392,13 @@ SETTLED = {
         "set on the object": ({}, "from lib.core import Rule\n\n\ndef bill():\n    rule = Rule()\n    rule.apply_rule = int\n    return rule.apply_rule(1)\n"),
         "attributes set by a computed name": ({}, "from lib.core import Rule\n\n\nclass Mine(Rule):\n    def __init__(self, **kw):\n        for k in kw:\n            setattr(self, k, kw[k])\n\n\ndef bill():\n    return Mine(apply_rule=int).apply_rule(1)\n"),
         "the project's own Optional": ({}, "from lib.core import Rule\n\n\nclass Optional:\n    def __class_getitem__(cls, item):\n        return cls\n\n    def apply_rule(self, x):\n        return x\n\n\ndef pay(rule: Optional[Rule]):\n    return rule.apply_rule(1)\n\n\ndef bill():\n    return pay(Optional())\n"),
+        "a variable that another function sets": ({}, "from lib.core import Rule\n\n\nclass Other:\n    def apply_rule(self, x):\n        return x\n\n\nrule = Rule()\n\n\ndef setup():\n    global rule\n    rule = Other()\n\n\ndef bill():\n    setup()\n    return rule.apply_rule(1)\n"),
+        "a variable that an inner function sets": ({}, "from lib.core import Rule\n\n\nclass Other:\n    def apply_rule(self, x):\n        return x\n\n\ndef bill():\n    def deep():\n        def set_it():\n            nonlocal rule\n            rule = Other()\n\n        set_it()\n\n    rule = Rule()\n    deep()\n    return rule.apply_rule(1)\n"),
+        "a variable that another file sets": ({"app/setup.py": "from app import bill\n\n\nclass Other:\n    def apply_rule(self, x):\n        return x\n\n\ndef setup():\n    bill.rule = Other()\n"}, "from lib.core import Rule\n\nrule = Rule()\n\n\ndef bill():\n    return rule.apply_rule(1)\n"),
+        "an object asked for another class": ({}, "from lib.core import Rule\n\n\nclass Other:\n    def apply_rule(self, x):\n        return x\n\n\nclass Both(Rule, Other):\n    pass\n\n\ndef pay(rule: Rule):\n    if isinstance(rule, Other):\n        return rule.apply_rule(1)\n    return 0\n\n\ndef bill():\n    return pay(Both())\n"),
+        "an object asked for its own type": ({}, "from lib.core import Rule\n\n\ndef pay(rule: Rule):\n    if isinstance(rule, type(rule)):\n        return rule.apply_rule(1)\n    return 0\n\n\ndef bill():\n    return pay(Rule())\n"),
+        "two objects asked for each other's type": ({}, "from lib.core import Rule\n\n\ndef pay(a: Rule, b: Rule):\n    if isinstance(a, type(b)) and isinstance(b, type(a)):\n        return a.apply_rule(1)\n    return 0\n\n\ndef bill():\n    return pay(Rule(), Rule())\n"),
+        "a match on another class": ({}, "from lib.core import Rule\n\n\nclass Other:\n    def apply_rule(self, x):\n        return x\n\n\nclass Both(Rule, Other):\n    pass\n\n\ndef pay(rule: Rule):\n    match rule:\n        case Other():\n            return rule.apply_rule(1)\n    return 0\n\n\ndef bill():\n    return pay(Both())\n"),
         "a file this Python cannot parse": ({"app/new.py": "from lib.core import fetch_rate\n\nfetch_rate(1) = 2\n"}, "def bill():\n    return 1\n"),
     },
     "none": {

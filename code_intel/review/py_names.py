@@ -85,7 +85,8 @@ class Module:
         self.place: dict[int, Place] = {}  # of each class statement
         self._nodes: list[tuple[ast.AST, Place]] = []
         self._bound: defaultdict[int, defaultdict[str, Bindings]] = defaultdict(lambda: defaultdict(list))
-        self._elsewhere: defaultdict[int, dict[str, ast.AST]] = defaultdict(dict)  # ``global`` and ``nonlocal`` names
+        self._elsewhere: defaultdict[int, dict[str, tuple[ast.AST, ...]]] = defaultdict(dict)  # ``global``, ``nonlocal``: whose
+        self._later: list[tuple[tuple[ast.AST, ...], str, Import | None]] = []  # what a ``nonlocal`` name is bound to
         self._calls: dict[int, ast.Call] = {}  # a string -> the call it is an argument of
         self._read()
 
@@ -98,6 +99,9 @@ class Module:
             self._note(node, at)
             self._nodes.append((node, at))
             todo.extend(reversed(list(_children(node, at))))
+        for scopes, name, by in self._later:  # the nearest function around that binds it, which can come further down
+            to = next((s for s in reversed(scopes) if name in self.bound_in(s)), scopes[-1])
+            self._bound[id(to)][name].append(by)
 
     def _note(self, node: ast.AST, at: Place) -> None:
         scope = at.scopes[-1]
@@ -110,9 +114,8 @@ class Module:
             for p in params(node):
                 self._bind(node, p.arg)
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            outer = [s for s in at.scopes[:-1] if isinstance(s, FUNCTIONS)]
-            to = outer[-1] if isinstance(node, ast.Nonlocal) and outer else self.tree
-            self._elsewhere[id(scope)].update(dict.fromkeys(node.names, to))
+            outer = tuple(s for s in at.scopes[:-1] if isinstance(s, FUNCTIONS)) if isinstance(node, ast.Nonlocal) else ()
+            self._elsewhere[id(scope)].update(dict.fromkeys(node.names, outer or (self.tree,)))
         elif isinstance(node, ast.Import):
             for a in node.names:
                 first = a.name.partition(".")[0]
@@ -134,8 +137,11 @@ class Module:
             self._calls.update({id(a): node for a in node.args if isinstance(a, ast.Constant)})
 
     def _bind(self, scope: ast.AST, name: str, by: Import | None = None) -> None:
-        to = self._elsewhere[id(scope)].get(name, scope)
-        self._bound[id(to)][name].append(by)
+        to = self._elsewhere[id(scope)].get(name, (scope,))
+        if isinstance(to[-1], FUNCTIONS) and to != (scope,):
+            self._later.append((to, name, by))
+        else:
+            self._bound[id(to[-1])][name].append(by)
 
     # -- names
 
@@ -152,6 +158,12 @@ class Module:
             if found:
                 return found, Place(at.scopes[: i + 1])
         return None
+
+    def variables_in(self, node: ast.AST | None, at: Place) -> set[str]:
+        """The names in an expression that the file's top level sets, other than by an import."""
+        names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} if node is not None else set()
+        found = {name: self.binding(name, at) for name in names}
+        return {n for n, by in found.items() if by is not None and by[1].scopes == (self.tree,) and None in by[0]}
 
     def origin(self, node: ast.AST | None, at: Place) -> str | None:
         """The full name of a library's or a builtin thing (``typing.Optional``, ``builtins.getattr``); None when the file
@@ -235,6 +247,24 @@ class Module:
                 on = node.args[0]
             if on is not None and not (isinstance(on, ast.Name) and self.owner_of(on.id, at) is not None):
                 yield on, at
+
+    @cached_property
+    def _tested(self) -> dict[tuple[int, str], list[tuple[ast.expr, Place]]]:
+        """(scope, variable) -> the classes that the scope asks whether the variable is of: ``isinstance``, ``case C()``."""
+        out: defaultdict[tuple[int, str], list[tuple[ast.expr, Place]]] = defaultdict(list)
+        for node, at in self._nodes:
+            on, classes = None, []
+            if isinstance(node, ast.Call) and len(node.args) == 2 and self.origin(node.func, at) == "builtins.isinstance":
+                on, classes = node.args[0], node.args[1].elts if isinstance(node.args[1], ast.Tuple) else [node.args[1]]
+            elif isinstance(node, ast.Match):
+                on = node.subject
+                classes = [p.cls for case in node.cases for p in ast.walk(case.pattern) if isinstance(p, ast.MatchClass)]
+            if isinstance(on, ast.Name):
+                out[id(at.scopes[-1]), on.id] += [(c, at) for c in classes]
+        return dict(out)
+
+    def tested(self, name: str, at: Place) -> list[tuple[ast.expr, Place]]:
+        return [found for scope in at.scopes for found in self._tested.get((id(scope), name), ())]
 
     # -- uses
 
