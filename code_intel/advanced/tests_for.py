@@ -29,8 +29,8 @@ import os
 import re
 import subprocess
 import time
-from collections import Counter
-from collections.abc import Callable, Iterator
+from collections import Counter, defaultdict
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -49,6 +49,7 @@ from code_intel.advanced.trace import EdgeInfo
 from code_intel.constants import DEFINITION_KINDS, SCOPE_KINDS
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
+from pipeline.py_imports import bound_by
 from search.text_repr import resolve_source_path
 
 #: Reads a repository file's text by its graph path (None, or "", when it is absent).
@@ -155,11 +156,12 @@ _GO_TEST = re.compile(r"^Test(?![a-z])")
 def rust_tests(graph: GraphView | KuzuAdapter, ids: list[str] | None = None) -> set[str]:
     """Ids of Rust functions with a test attribute (``#[test]``, ``#[tokio::test]``, ``#[rstest]``, ...)."""
     wanted = set(ids) if ids is not None else None
-    return {
-        nid
-        for nid, attrs in as_view(graph).rust_attrs().items()
-        if (wanted is None or nid in wanted) and any(_RUST_TEST_ATTR.match(a.strip().lstrip("#[").strip()) for a in _attr_list(attrs))
-    }
+    return {nid for nid, attrs in as_view(graph).rust_attrs().items() if (wanted is None or nid in wanted) and is_rust_test(attrs)}
+
+
+def is_rust_test(attrs: Any) -> bool:
+    """Whether one of a Rust function's attributes (a list, or its JSON text) makes it a test."""
+    return any(_RUST_TEST_ATTR.match(a.strip().lstrip("#[").strip()) for a in _attr_list(attrs))
 
 
 def _attr_list(attrs: Any) -> list[str]:
@@ -174,10 +176,59 @@ def _attr_list(attrs: Any) -> list[str]:
     return []
 
 
-def is_test_case(node: NodeInfo, rust: set[str] | None = None) -> bool:
+_DECORATOR = re.compile(r"@?\s*([\w.]+)")
+# https://docs.pytest.org/en/stable/reference/reference.html#pytest-fixture, and the older name of the same thing
+_PYTEST_FIXTURES = frozenset({"pytest.fixture", "pytest.yield_fixture"})
+
+
+def is_fixture(decorators: Any, file_metadata: Callable[[], Any]) -> bool:
+    """Whether one of a Python function's decorators surely is pytest's own ``fixture``, under whatever name an import at the top
+    level of the file gives it: pytest never collects such a function as a test, however it is called. An import in a function
+    binds nothing for the file, and one under a condition may not run. Any other decorator may leave the function a test, and a
+    test left out is one that is not run. Who uses a fixture is asked more widely, too (``_may_be_fixture``)."""
+    names = [m[1] for d in _attr_list(decorators) if (m := _DECORATOR.match(d))]
+    if not names:
+        return False
+    held = file_metadata() or {}
+    origins: defaultdict[str, set[str]] = defaultdict(set)
+    always: set[str] = set()  # the names that an import binds under no condition
+    for rec in (json.loads(held) if isinstance(held, str) else held).get("py_imports") or ():
+        for name, origin in ({} if rec.get("is_star") or rec.get("deferred") else bound_by(rec)).items():
+            origins[name].add(origin)
+            if not rec.get("branch"):
+                always.add(name)
+    for name in names:
+        first, dot, rest = name.partition(".")
+        meant = {f"{origin}{dot}{rest}" for origin in origins.get(first, ())}
+        if first in always and meant <= _PYTEST_FIXTURES:
+            return True
+    return False
+
+
+def _may_be_fixture(info: NodeInfo, decorators: Any) -> bool:
+    """Any decorator with the word in it: ``@trio_fixture``, ``@module_fixture`` after ``module_fixture = pytest.fixture(...)``."""
+    return info.kind in ("Function", "Method") and "fixture" in str(decorators or "")
+
+
+def _fixtures(view: GraphView, decorators: dict[str, Any]) -> set[str]:
+    """Those of the nodes, given with their *decorators*, that are fixtures."""
+    of_file = {nid: file_id(nid.split(":", 1)[0]) for nid in decorators}
+
+    @functools.cache
+    def metadata(file: str) -> Any:
+        return view.field([file], "metadata").get(file)
+
+    return {nid for nid, decos in decorators.items() if is_fixture(decos, functools.partial(metadata, of_file[nid]))}
+
+
+def file_id(path: str) -> str:
+    return f"{path}:{os.path.basename(path)}:File"
+
+
+def is_test_case(node: NodeInfo, rust: set[str] | None = None, fixtures: Collection[str] = ()) -> bool:
     """A test the language's runner can select by name, or a JS/TS test file.
 
-    - Python: a ``test*`` function or method in test code (pytest's default collection).
+    - Python: a ``test*`` function or method in test code (pytest's default collection) that is none of ``fixtures``.
     - Go: ``TestXxx`` in a ``_test.go`` file.
     - Rust: a function with a test attribute (``rust``: the ids from :func:`rust_tests`); without that set, a
       ``test*`` function in test code.
@@ -196,7 +247,7 @@ def is_test_case(node: NodeInfo, rust: set[str] | None = None) -> bool:
         return False
     if not (node.is_test or is_test_file(path)):
         return False
-    return node.name.startswith(("test", "Test"))
+    return node.name.startswith(("test", "Test")) and node.id not in fixtures
 
 
 def runner_id(node: NodeInfo) -> str:
@@ -345,8 +396,8 @@ def _module_stem(path: str) -> str:
     return stem[5:] if stem.startswith("test_") else stem.removesuffix("_test")
 
 
-def _all_tests(view: GraphView, rust: set[str]) -> list[NodeInfo]:
-    return [n for n in view.infos(view.test_candidates()).values() if is_test_case(n, rust)]
+def _all_tests(view: GraphView, rust: set[str], fixtures: set[str]) -> list[NodeInfo]:
+    return [n for n in view.infos(view.test_candidates()).values() if is_test_case(n, rust, fixtures)]
 
 
 def _fixture_users(
@@ -789,7 +840,12 @@ class Selector:
 
     @cached_property
     def _tests(self) -> list[NodeInfo]:
-        return _all_tests(self.view, self._rust)
+        return _all_tests(self.view, self._rust, self._named_like_tests)
+
+    @cached_property
+    def _named_like_tests(self) -> set[str]:
+        """The fixtures whose name is a test's."""
+        return _fixtures(self.view, self.view.field([i for i in self.view.test_candidates() if ".py:" in i], "decorators"))
 
     @cached_property
     def _typed(self) -> dict[str, list[tuple[NodeInfo, set[str]]]]:
@@ -815,7 +871,7 @@ class Selector:
         for t in targets:
             for member in _members(self.view, t):
                 seeds.setdefault(member, t.id)
-            if is_test_case(t, self._rust):
+            if is_test_case(t, self._rust, self._named_like_tests):
                 hits.offer(SelectedTest(t, 1.0, "is the test", 0, t.qualified, target=t.id))
         return seeds
 
@@ -826,15 +882,16 @@ class Selector:
         reached from; ``names``: what the targets are called."""
         infos = self.view.infos(deps)
         decos = self._test_side_decorators(infos)
+        fixed = _fixtures(self.view, {nid: d for nid, d in decos.items() if ".py:" in nid})
         fixtures: dict[str, tuple[NodeInfo, float, int, bool]] = {}
         for nid, (depth, conf, via, may) in deps.items():
             info = infos.get(nid)
             if info is None:
                 continue
             score = conf * _HOP_DECAY ** max(0, depth - 1)
-            if is_test_case(info, self._rust):
+            if is_test_case(info, self._rust, fixed):
                 hits.offer(SelectedTest(info, score, _reached_by(info, via), depth, names[starts[nid]], may, target=starts[nid]))
-            elif _is_fixture(info, decos.get(nid)) and (nid not in fixtures or score > fixtures[nid][1]):
+            elif (nid in fixed or _may_be_fixture(info, decos.get(nid))) and (nid not in fixtures or score > fixtures[nid][1]):
                 fixtures[nid] = (info, score, depth, may)
         for test, fixture, score, depth, may in _fixture_users(self.view, fixtures, self._side_params):
             hits.offer(SelectedTest(test, score * _FIXTURE_FACTOR, "fixture", depth + 1, fixture.name, may, target=starts[fixture.id]))
@@ -958,10 +1015,6 @@ class _Hits:
 def _reached_by(info: NodeInfo, via: str) -> str:
     """ "calls", or "imports" for a JS/TS test file reached through its import of the code (the runner takes files)."""
     return "imports" if info.kind == "File" and via == "IMPORTS" else "calls"
-
-
-def _is_fixture(info: NodeInfo, decorators: Any) -> bool:
-    return info.kind in ("Function", "Method") and "fixture" in str(decorators or "")
 
 
 def _diff_targets(view: GraphView, repo: Path, spec: str | None) -> tuple[list[NodeInfo], list[str]]:

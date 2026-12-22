@@ -2,22 +2,29 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from code_intel.advanced.tests_for import tests_for as select_for  # not collected as a test
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
+from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.callers import format_callers
 from code_intel.mcp.tools.context import format_context
 from code_intel.mcp.tools.impact_answer import format_impact_answer
 from code_intel.models import Edge, Node
+from code_intel.tests.graph_fixture import build_python_graph
 
 
 def _node(path: str, name: str, line: int, kind: NodeKind = NodeKind.FUNCTION, **kw) -> Node:
-    return Node(id=f"{path}:{name}:{kind.value}", name=name.split(".")[-1], kind=kind, file_path=path,
-                start_line=line, end_line=line + 3, **kw)
+    return Node(
+        id=f"{path}:{name}:{kind.value}", name=name.split(".")[-1], kind=kind, file_path=path, start_line=line, end_line=line + 3, **kw
+    )
 
 
 @pytest.fixture()
@@ -58,6 +65,164 @@ def test_impact_lists_production_code_first_and_tests_as_files(adapter):
     assert "`Cart.cart_total`:20 -- will break (direct caller)" in out
     assert "Tests to run (1 file): tests/test_pricing.py" in out
     assert "test_price" not in out.split("Tests to run")[0]
+
+
+def test_each_cut_list_names_the_call_that_gives_all_of_it(tmp_path):
+    graph = KnowledgeGraph()
+    price = _node("shop/pricing.py", "price", 5)
+    users = [_node(f"shop/m{i:03d}.py", f"step_{i}", 10) for i in range(250)]
+    tests = [_node(f"tests/test_{i:03d}.py", f"test_price_{i}", i + 1, is_test=True) for i in range(30)]
+    for node in [price, *users, *tests]:
+        graph.add_node(node)
+    for node in [*users, *tests]:
+        graph.add_edge(Edge(node.id, price.id, EdgeType.CALLS, 1.0))
+    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter.init_db()
+    adapter.bulk_load(graph)
+    short, whole = (format_impact_answer(PRICE, adapter, include=include) for include in (None, ["all"]))
+    call = f'`impact(symbol="{PRICE}", include=["all"])`'
+    assert f"… 235 more production symbols: {call}" in short
+    assert f"… 20 more test files, and 30 tests by file and line: {call}" in short
+    assert "…" not in whole
+    assert all(f"{n.file_path}\n- `{n.name}`:{n.start_line} -- will break (direct caller)" in whole for n in [*users, *tests])
+
+
+TESTS = {
+    "python": ("tests/test_orders.py", "test_total", [], "tests/helpers.py", "make_order"),
+    "go": ("shop/orders_test.go", "TestTotal", [], "shop/helpers_test.go", "makeOrder"),
+    "rust": ("shop/tests/orders.rs", "adds_up", ["#[tokio::test]"], "shop/tests/common.rs", "make_order"),
+}
+
+
+@pytest.mark.parametrize(("path", "case", "attributes", "helpers", "helper"), TESTS.values(), ids=TESTS)
+def test_only_a_test_is_counted_as_one(tmp_path, path, case, attributes, helpers, helper):
+    """A test calls ``price``, a helper does, and the test's file imports it: one test, in two files to run."""
+    graph = KnowledgeGraph()
+    price = _node("shop/pricing.py", "price", 5)
+    test = _node(path, case, 7, is_test=True, decorators=attributes or None)
+    maker = _node(helpers, helper, 3, is_test=True)
+    file = Node(id=f"{path}:{Path(path).name}:File", name=Path(path).name, kind=NodeKind.FILE, file_path=path, is_test=True)
+    for node in (price, test, maker, file):
+        graph.add_node(node)
+    graph.add_edge(Edge(test.id, price.id, EdgeType.CALLS, 1.0))
+    graph.add_edge(Edge(maker.id, price.id, EdgeType.CALLS, 1.0))
+    graph.add_edge(Edge(file.id, price.id, EdgeType.IMPORTS, 1.0))
+    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter.init_db()
+    adapter.bulk_load(graph)
+    for served in (adapter, ServingGraph(adapter)):
+        short, whole = (format_impact_answer(PRICE, served, include=include) for include in (None, ["all"]))
+        assert "affects 0 symbols in 0 files, and 1 test in 1 file\n" in short
+        assert "Tests to run (2 files)" in short and "… 1 test by file and line: " in short
+        assert f"{path}\n- `{case}`:7 -- will break (direct caller)\n" in whole + "\n"
+        assert f"{helpers}\n- `{helper}`:3 -- will break (direct caller, no test itself)" in whole
+        assert Path(path).name + "`" not in whole
+
+
+FIXTURES = {
+    "its own name": ("import pytest\n", "@pytest.fixture"),
+    "with arguments": ("import pytest\n", "@pytest.fixture(scope='module')"),
+    "imported": ("from pytest import fixture\n", "@fixture"),
+    "imported under another name": ("from pytest import fixture as given\n", "@given()"),
+    "pytest's older name": ("import pytest\n", "@pytest.yield_fixture"),
+}
+
+
+@pytest.mark.parametrize(("head", "decorator"), FIXTURES.values(), ids=FIXTURES)
+def test_a_fixture_named_like_a_test_is_none(tmp_path, head, decorator):
+    """pytest never collects a fixture; a test that only uses one, or that has another decorator, stays a test."""
+    files = {
+        "basket.py": "def tax():\n    return 2\n",
+        "tests/test_basket.py": (
+            f"import pytest\n{head}from basket import tax\n\n\n{decorator}\ndef test_rate():\n    return tax()\n\n\n"
+            "def test_total(test_rate):\n    assert test_rate == tax()\n\n\n"
+            "@pytest.mark.usefixtures('test_rate')\ndef test_marked():\n    assert tax()\n"
+        ),
+    }
+    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter.init_db()
+    adapter.bulk_load(build_python_graph(tmp_path / "repo", files))
+    for served in (adapter, ServingGraph(adapter)):
+        out = format_impact_answer("basket.py:tax:Function", served, include=["all"])
+        assert "2 tests in 1 file" in out
+        assert [line for line in out.splitlines() if "no test itself" in line and "test_rate" in line]
+    chosen = {h.node.name: h.reason for h in select_for(adapter, "tax", roots={"": tmp_path / "repo"}).hits}
+    assert set(chosen) == {"test_total", "test_marked"}
+
+
+def test_pytest_and_the_answer_agree_on_what_a_test_is(tmp_path):
+    """Only pytest's own ``fixture`` takes a function out of the tests: a decorator of the project may have that name too."""
+    decorated = {
+        "own": "@pytest.fixture",
+        "renamed": "@given()",
+        "of_a_project": "@local.fixture",
+        "of_a_project_renamed": "@mark",
+        "of_a_project_old_name": "@yield_fixture",
+        "marked": "@pytest.mark.usefixtures('tmp_path')",
+        "own_name_of_a_helpers_import": "@same",
+        "own_name_of_an_import_for_types": "@typed",
+    }
+    files = {
+        "basket.py": "def tax():\n    return 2\n",
+        "local.py": "def fixture(test):\n    return test\n\n\nyield_fixture = fixture\n",
+        "tests/test_basket.py": "import local\nimport pytest\nfrom basket import tax\nfrom local import fixture as mark, yield_fixture\n"
+        "from pytest import fixture as given\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from pytest import fixture as typed\n"
+        "else:\n\n    def typed(test):\n        return test\n\n\ndef same(test):\n    return test\n\n\n"
+        "def helper():\n    from pytest import fixture as same\n\n    return same\n"
+        + "".join(f"\n\n{decorator}\ndef test_{name}():\n    tax()\n" for name, decorator in decorated.items()),
+    }
+    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter.init_db()
+    adapter.bulk_load(build_python_graph(tmp_path / "repo", files))
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-c", os.devnull, "--rootdir", ".", "tests"],
+        cwd=tmp_path / "repo",
+        env=os.environ | {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": "", "PYTHONPATH": ""},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    collected = {line.rpartition("::")[2] for line in run.stdout.splitlines() if "::" in line}
+    assert collected == {f"test_{name}" for name in decorated} - {"test_own", "test_renamed"}, run.stdout + run.stderr
+    assert {h.node.name for h in select_for(adapter, "tax", roots={"": tmp_path / "repo"}).hits} == collected
+    assert f"{len(collected)} tests in 1 file" in format_impact_answer("basket.py:tax:Function", adapter, include=["all"])
+
+
+USED = {
+    "pytest's": ("import pytest\n", "@pytest.fixture"),
+    "pytest's older name": ("import pytest\n", "@pytest.yield_fixture"),
+    "a plug-in's": ("from pytest_trio import trio_fixture\n", "@trio_fixture"),
+    "kept in the module": ("import pytest\n\nmodule_fixture = pytest.fixture(scope='module')\n", "@module_fixture"),
+    "imported under another name": ("from pytest import fixture as given\n", "@given"),
+}
+
+
+@pytest.mark.parametrize(("head", "decorator"), USED.values(), ids=USED)
+def test_a_test_is_found_through_the_fixture_it_uses(tmp_path, head, decorator):
+    files = {
+        "basket.py": "def tax():\n    return 2\n",
+        "tests/conftest.py": f"{head}\nfrom basket import tax\n\n\n{decorator}\ndef rate():\n    return tax()\n",
+        "tests/test_basket.py": "def test_total(rate):\n    assert rate == 2\n",
+    }
+    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter.init_db()
+    adapter.bulk_load(build_python_graph(tmp_path / "repo", files))
+    assert {h.node.name: h.reason for h in select_for(adapter, "tax", roots={"": tmp_path / "repo"}).hits} == {"test_total": "fixture"}
+
+
+def test_only_a_call_is_named_a_caller(tmp_path):
+    graph = KnowledgeGraph()
+    price, pay, table = _node("shop/pricing.py", "price", 5), _node("shop/pay.py", "pay", 2), _node("shop/table.py", "table", 3)
+    for node in (price, pay, table):
+        graph.add_node(node)
+    graph.add_edge(Edge(pay.id, price.id, EdgeType.CALLS, 1.0))
+    graph.add_edge(Edge(table.id, price.id, EdgeType.REFERENCES, 1.0))
+    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter.init_db()
+    adapter.bulk_load(graph)
+    out = format_impact_answer(PRICE, adapter)
+    assert "- `pay`:2 -- will break (direct caller)" in out
+    assert "- `table`:3 -- will break (uses it directly)" in out
 
 
 def test_no_callers_is_reported_as_unknown_risk(adapter):
