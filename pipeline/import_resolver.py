@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import sys
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,7 +22,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
-from pipeline.module_scope import ModuleScope, read_module_scope
+from pipeline.module_scope import read_module_scope
 from pipeline.parse_cache import cached_parse
 from pipeline.py_imports import ImportChoice, import_bindings
 from pipeline.scan import leads_out
@@ -151,8 +151,8 @@ def resolve_imports(
     bound: dict[str, list[str]] = {path: [] for path in sources}  # file -> all that a reader of its imports can see
     for imp in sorted(all_imports, key=lambda i: i.deferred):
         if imp.is_star:
-            source = _resolve_relative_import(imp.source_file, imp.dot_count, imp.module_path or None) if imp.dot_count else imp.module_path
-            bound[imp.source_file].append(repr(("*", source, file_index.get(source))))  # what a reader's lookup follows
+            found = modules.find(imp.source_file, imp.dot_count, imp.module_path)
+            bound[imp.source_file].append(repr(("*", imp.dot_count, imp.module_path, found)))  # what a reader's lookup follows
             continue
         edges = _resolve_import(
             imp,
@@ -977,7 +977,7 @@ def _resolve_imported_name(
     # Tier 3: how the module binds the name (pipeline.module_scope): its own import of it leads to the definition.
     # Never a definition elsewhere found by name only: astropy's ``from .core import any``, core.py no longer binding
     # ``any``, went to a vendored configobj's ``any``, so the ImportError looked like a resolved import.
-    bound = _module_binding(name, target_file, modules, symbol_table, repo_path, 0, reexports) if target_file else True
+    bound = _module_binding(name, target_file, modules, symbol_table, repo_path, reexports) if target_file else True
     if isinstance(bound, Node):
         return Edge(
             source_id=source_node_id,
@@ -1021,7 +1021,6 @@ def _resolve_imported_name(
 # ---------------------------------------------------------------------------
 
 
-_MAX_BINDING_HOPS = 5
 # Names every module has without binding them.
 _MODULE_ATTRIBUTES = frozenset({
     "__doc__", "__name__", "__file__", "__package__", "__spec__", "__loader__", "__path__", "__builtins__", "__dict__",
@@ -1030,39 +1029,58 @@ _MODULE_ATTRIBUTES = frozenset({
 
 
 def _module_binding(
-    name: str, module_file: str, modules: ModuleFiles, symbol_table: SymbolTable, repo_path: Path, hops: int,
-    reexports: _ReExports,
+    name: str, module_file: str, modules: ModuleFiles, symbol_table: SymbolTable, repo_path: Path, reexports: _ReExports
 ) -> Node | bool:
     """What ``from <module_file> import name`` binds, the name having no node there: the definition the module's own
     imports lead to (a Node); True when the module binds it otherwise (an assignment, ``import x``) or that can't be
     told (unparsable, a star import from outside the index, a module that binds names dynamically: ``__getattr__``,
-    ``globals()``); False when the module does not bind it. Every module it reads joins ``reexports.read``: the importer's import
-    sources, so a refresh resolves the importer again when one of them changes where the name comes from."""
+    ``globals()``); False when the module does not bind it. Every module it reads joins *read*: the importer's import
+    sources, so a refresh resolves the importer again when one of them changes where the name comes from.
+
+    Modules may import a name from each other in a circle: one that is asked again while its answer is open can't tell."""
+    first = (module_file, name)
+    answers: dict[tuple[str, str], Node | bool] = {first: True}
+    open_questions = [(first, _binding(*first, modules, symbol_table, repo_path, reexports))]
+    answer: Node | bool | None = None
+    while open_questions:
+        question, work = open_questions[-1]
+        try:
+            asked = next(work) if answer is None else work.send(answer)
+        except StopIteration as done:
+            answer = answers[question] = done.value
+            open_questions.pop()
+            continue
+        answer = answers.get(asked)
+        if answer is None:
+            answers[asked] = True
+            open_questions.append((asked, _binding(*asked, modules, symbol_table, repo_path, reexports)))
+    return answers[first]
+
+
+#: Asks what another (module file, name) binds, is sent the answer, and returns its own.
+_Binding = Generator[tuple[str, str], Node | bool, Node | bool]
+
+
+def _binding(
+    module_file: str, name: str, modules: ModuleFiles, symbol_table: SymbolTable, repo_path: Path, reexports: _ReExports
+) -> _Binding:
+    """One module's part of ``_module_binding``."""
     reexports.read.add(module_file)
     scope = read_module_scope(repo_path / module_file)
-    if scope is None or hops >= _MAX_BINDING_HOPS:
+    if scope is None:
         return True
     if name in scope.imports:
         dots, module, original = scope.imports[name]
-        return _imported_binding(module_file, dots, module, original, modules, symbol_table, repo_path, hops, reexports)
+        return (yield from _imported_binding(module_file, dots, module, original, modules, symbol_table, reexports))
     if name in scope.names or name in _MODULE_ATTRIBUTES or _maybe_submodule(name, module_file, repo_path):
         return True
-    found = _star_binding(name, module_file, scope, modules, symbol_table, repo_path, hops, reexports)
-    return found if found is not False else _stub_binds(name, module_file, repo_path, reexports.held)
-
-
-def _star_binding(
-    name: str, module_file: str, scope: ModuleScope, modules: ModuleFiles, symbol_table: SymbolTable,
-    repo_path: Path, hops: int, reexports: _ReExports,
-) -> Node | bool:
-    """The last star import that binds the name wins; one that may bind it, or a dynamic module, leaves it bound."""
     maybe = scope.dynamic
-    for dots, module in reversed(scope.stars):
-        found = _imported_binding(module_file, dots, module, name, modules, symbol_table, repo_path, hops, reexports)
+    for dots, module in reversed(scope.stars):  # the last star import that binds the name wins
+        found = yield from _imported_binding(module_file, dots, module, name, modules, symbol_table, reexports)
         if isinstance(found, Node):
             return found
         maybe = maybe or found
-    return maybe
+    return maybe or _stub_binds(name, module_file, repo_path, reexports.held)
 
 
 def _stub_binds(name: str, module_file: str, repo_path: Path, held: frozenset[str] | None) -> bool:
@@ -1088,9 +1106,8 @@ def _maybe_submodule(name: str, module_file: str, repo_path: Path) -> bool:
 
 
 def _imported_binding(
-    module_file: str, dots: int, module: str, name: str, modules: ModuleFiles, symbol_table: SymbolTable,
-    repo_path: Path, hops: int, reexports: _ReExports,
-) -> Node | bool:
+    module_file: str, dots: int, module: str, name: str, modules: ModuleFiles, symbol_table: SymbolTable, reexports: _ReExports
+) -> _Binding:
     """What ``from <dots><module> import name`` in module_file binds."""
     reexports.read |= modules.deciding(module_file, dots, module)
     source = modules.name(module_file, dots, module)
@@ -1102,7 +1119,7 @@ def _imported_binding(
         return node
     if f"{source}.{name}" in modules.files:
         return True  # a submodule
-    return _module_binding(name, source_file, modules, symbol_table, repo_path, hops + 1, reexports)
+    return (yield source_file, name)
 
 
 def _resolve_relative_import(

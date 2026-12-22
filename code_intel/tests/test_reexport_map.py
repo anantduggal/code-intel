@@ -139,3 +139,22 @@ def test_a_name_is_followed_as_each_module_imports_it(tmp_path: Path, root: str,
     graph = build_python_graph(tmp_path, files, dead_code=False)
     calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id=f"{root}shop/cart.py:use:Function")
     assert {(e.target_id, e.confidence) for e in calls} == {(f"{root}shop/tax.py:tool:Function", 1.0)}
+
+
+@pytest.mark.parametrize("imported", ["tool", "*"])
+@pytest.mark.parametrize("modules", [1, 9, 1500])
+def test_a_name_is_followed_through_any_number_of_modules(tmp_path: Path, imported: str, modules: int) -> None:
+    files = {f"m{i}.py": f"from m{i + 1} import {imported}\n" for i in range(modules)}
+    files |= {f"m{modules}.py": "def tool(): ...\n", "app.py": "from m0 import tool\n\n\ndef use():\n    tool()\n"}
+    graph = build_python_graph(tmp_path, files, dead_code=False)
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="app.py:use:Function")
+    assert [e.target_id for e in calls] == [f"m{modules}.py:tool:Function"]
+
+
+@pytest.mark.parametrize("defined", [True, False])
+def test_modules_that_import_each_other_come_to_an_end(tmp_path: Path, defined: bool) -> None:
+    ring = {f"r{i}.py": "".join(f"from r{j} import *\n" for j in range(12) if j != i) for i in range(12)}
+    ring["r7.py"] += "def tool(): ...\n" if defined else ""
+    graph = build_python_graph(tmp_path, {**ring, "app.py": "from r0 import tool\n\n\ndef use():\n    tool()\n"}, dead_code=False)
+    calls = graph.get_edges(edge_type=EdgeType.CALLS, source_id="app.py:use:Function")
+    assert [e.target_id for e in calls] == (["r7.py:tool:Function"] if defined else [])
