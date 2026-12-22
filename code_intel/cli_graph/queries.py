@@ -163,7 +163,8 @@ def dead_data(adapter: Any, path: str | None = None, include_tests: bool = False
 
 
 def merge_tiers(per_seed: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[str, dict[str, Any]]:
-    """Merge per-seed BFS tiers: each affected symbol once, at its most severe tier, with the seeds that reach it."""
+    """Merge per-seed BFS tiers: each affected symbol once, with the seeds that reach it. Its tier and confidence are
+    the best of all its paths; its depth and edge are the shortest path's, which can be another one."""
     severity = {t: i for i, t in enumerate(reversed(_TIER_ORDER))}
     merged: dict[str, dict[str, Any]] = {}
     for root, tiers in per_seed.items():
@@ -174,10 +175,10 @@ def merge_tiers(per_seed: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[st
                     merged[s["id"]] = {"sym": s, "tier": tier, "roots": {root}}
                     continue
                 cur["roots"].add(root)
-                if severity[tier] > severity[cur["tier"]] or (
-                    tier == cur["tier"] and s["path_confidence"] > cur["sym"]["path_confidence"]
-                ):
-                    cur["sym"], cur["tier"] = s, tier
+                near = min(cur["sym"], s, key=lambda r: r["depth"])
+                cur["sym"] = {**near, "path_confidence": max(cur["sym"]["path_confidence"], s["path_confidence"])}
+                if severity[tier] > severity[cur["tier"]]:
+                    cur["tier"] = tier
     return merged
 
 

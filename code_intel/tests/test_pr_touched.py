@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from code_intel.cli_graph.queries import merge_tiers
 from code_intel.review.touched import range_diff, touched_symbols
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.review_fixture import git
@@ -319,3 +320,46 @@ TS_TEXT = "export class Cart {\n  #count = 0;\n  // How many.\n  size() {\n    /
 def test_comments_and_code_in_typescript(tmp_path, old, new, touched):
     assert TS_TEXT.count(old) == 1
     assert _touched(tmp_path / "repo", {"src/cart.ts": TS_TEXT}, {"src/cart.ts": TS_TEXT.replace(old, new)}) == touched
+
+
+# -- direct callers ------------------------------------------------------------------------------------------------
+
+
+def _reached(depth: int, confidence: float) -> dict[str, list[dict]]:
+    """One seed's traversal, which reaches ``caller`` once."""
+    row = {"id": "caller", "depth": depth, "path_confidence": confidence, "via": "CALLS" if depth == 1 else "USES_TYPE"}
+    return {"WILL BREAK": [row], "LIKELY AFFECTED": [], "MAY NEED TESTING": []}
+
+
+@pytest.mark.parametrize("deeper", [0.8, 0.95], ids=["equal confidence", "the longer path is more confident"])
+@pytest.mark.parametrize("order", [("near", "far"), ("far", "near")], ids=["near first", "far first"])
+def test_a_caller_two_seeds_reach_keeps_its_shortest_path_and_its_best_confidence(order, deeper):
+    paths = {"near": _reached(1, 0.8), "far": _reached(2, deeper)}
+    merged = merge_tiers({seed: paths[seed] for seed in order})["caller"]
+    assert (merged["sym"]["depth"], merged["sym"]["via"], merged["sym"]["path_confidence"]) == (1, "CALLS", deeper)
+    assert merged["roots"] == {"near", "far"}
+
+
+def test_a_caller_of_two_changed_functions_that_call_each_other_is_outside_the_diff_once(tmp_path):
+    base = {
+        "shop/__init__.py": "",
+        "shop/a.py": "def inner(x):\n    return x\n\n\ndef outer(x):\n    return inner(x)\n",
+        "shop/b.py": "from shop.a import inner, outer\n\n\ndef both(x):\n    return inner(x) + outer(x)\n",
+    }
+    report = _report(
+        tmp_path, base, {**base, "shop/a.py": base["shop/a.py"].replace("return x", "return x + 1").replace("inner(x)\n", "inner(x) + 1\n")}
+    )
+    assert [(r["name"], r["depth"], r["reaches"]) for r in report["outside_callers"]] == [("both", 1, ["inner", "outer"])]
+
+
+def test_code_that_builds_an_object_is_a_direct_caller_of_a_changed_constructor(tmp_path):
+    base = {
+        "shop/__init__.py": "",
+        "shop/cart.py": "class Cart:\n    def __init__(self, items):\n        self.items = items\n\n    def size(self):\n        return 0\n\n\nclass Basket(Cart):\n    pass\n",
+        "shop/desk.py": "from shop.cart import Basket, Cart\n\n\ndef build():\n    return Cart([])\n\n\ndef build_basket():\n    return Basket([])\n\n\n"
+        "def show(cart: Cart):\n    return cart.size()\n",
+    }
+    report = _report(tmp_path, base, {**base, "shop/cart.py": base["shop/cart.py"].replace("= items", "= list(items)")})
+    assert _changed(report) == {"Cart.__init__:Method": "modified"}
+    assert {"build", "build_basket"} <= {r["name"] for r in report["outside_callers"]}
+    assert "show" not in {r["name"] for r in report["outside_callers"]}

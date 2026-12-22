@@ -187,6 +187,8 @@ def _affected(
     """What depends on the seeds, by tier; the direct callers outside the diff; the files that import changed code
     (module-level dependents, kept apart)."""
     merged = merge_tiers({s["id"]: _batch_bfs(adapter, s["id"], depth) for s in seeds})
+    for sid in _constructing(adapter, [s["id"] for s in seeds if s["name"] == "__init__"]) & merged.keys():
+        merged[sid]["sym"] = {**merged[sid]["sym"], "depth": 1, "via": "CALLS"}
     name_of = {c["id"]: c["name"] for c in changed}
     tiers: dict[str, list[dict[str, Any]]] = {TIER_KEYS[t]: [] for t in _TIER_ORDER}
     outside: list[dict[str, Any]] = []
@@ -203,6 +205,19 @@ def _affected(
             outside.append(row)
     outside.sort(key=_outside_order)
     return {key: sort_affected(rows) for key, rows in tiers.items()}, outside, importers
+
+
+def _constructing(adapter: Any, inits: list[str]) -> set[str]:
+    """The code that builds an object with one of these ``__init__``: the graph has it call the class, and the class
+    call the ``__init__``, but it is the ``__init__``'s direct caller."""
+    if not inits:
+        return set()
+    rows = adapter.query(
+        "MATCH (s:CodeNode)-[r:CodeRelation]->(c:CodeNode)-[q:CodeRelation]->(i:CodeNode) "
+        "WHERE i.id IN $inits AND c.kind = 'Class' AND r.type = 'CALLS' AND q.type = 'CALLS' RETURN DISTINCT s.id",
+        {"inits": inits},
+    )
+    return {r[0] for r in rows}
 
 
 def _row(entry: dict[str, Any], name_of: dict[str, Any], diffs: list[FileDiff]) -> dict[str, Any]:
