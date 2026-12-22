@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Collection
 from typing import Any
 
 from code_intel.constants import CONSTRUCTOR_INIT, RUNS
@@ -525,11 +526,20 @@ def _batch_bfs(
     if max_depth == 3 and isinstance(hubs, dict) and symbol_id in hubs:
         return hubs[symbol_id]
     seeds = {symbol_id, *_seed_members(adapter, symbol_id)}
-    return _traverse(seeds, max_depth, lambda ids: _batch_query_callers(adapter, ids))
+    declared = {s for s in seeds if _interface_of(s) in seeds}
+    return _traverse(seeds, max_depth, lambda ids: _batch_query_callers(adapter, ids), declared)
 
 
-def _traverse(seeds, max_depth, callers_for):
-    """Share path confidence, depth and tier rules between hot and cold searches."""
+def _interface_of(symbol_id: str) -> str:
+    """The id of the interface that declares ``symbol_id``, if an interface does."""
+    file_path, name, _ = symbol_id.rsplit(":", 2)
+    return f"{file_path}:{name.rpartition('.')[0]}:Interface"
+
+
+def _traverse(seeds, max_depth, callers_for, declared: Collection[str] = ()):
+    """Share path confidence, depth and tier rules between hot and cold searches. ``declared``: the seeds that an interface
+    only declares. Who calls one never names the interface, and breaks only when that method changes: a direct use, not one
+    that will break."""
     uses: dict[str, dict[str, Any]] = {}  # id -> its surest direct use of a seed: the edge, with its confidence
     built: set[str] = set()  # the classes that run a seed as their constructor: who calls one uses the seed directly
     tiers: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
@@ -551,7 +561,7 @@ def _traverse(seeds, max_depth, callers_for):
             parent_id = caller["target_id"]
             parent_cumulative = cumulative_conf.get(parent_id, 1.0)
             child_cumulative = parent_cumulative * caller["confidence"]
-            if depth == 1 or (parent_id in built and caller["via"] == "CALLS"):
+            if (depth == 1 and parent_id not in declared) or (parent_id in built and caller["via"] == "CALLS"):
                 if caller_id not in uses or child_cumulative > uses[caller_id]["confidence"]:
                     uses[caller_id] = {"confidence": child_cumulative, "via": caller["via"]}
                 if depth == 1 and caller["constructs"]:

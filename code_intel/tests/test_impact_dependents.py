@@ -8,6 +8,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.impact import (
+    _TIER_LIKELY_AFFECTED,
     _TIER_WILL_BREAK,
     _batch_bfs,
     _batch_callees,
@@ -130,5 +131,31 @@ def test_every_kind_of_use_and_the_methods_of_every_kind_of_type_count(tmp_path)
     adapter = KuzuAdapter(tmp_path / "impact.db")
     adapter.init_db()
     adapter.bulk_load(g)
-    for changed, user in ((parse, load), (sink, run), (level, show), (badge, page), (use_row, page)):
+    for changed, user in ((parse, load), (write, run), (level, show), (badge, page), (use_row, page)):
         assert [s["id"] for s in _batch_bfs(adapter, changed, max_depth=1)[_TIER_WILL_BREAK]] == [user]
+
+
+def test_who_only_calls_an_interface_s_method_breaks_with_the_method_not_with_the_interface(tmp_path) -> None:
+    """The caller never names the interface: it breaks when this method changes, not when the interface gains another."""
+    sink, write, sink_file = "sink.go:Sink:Interface", "sink.go:Sink.Write:Method", "sink.go:sink.go:File"
+    run, take, both, far = (f"main.go:{n}:Function" for n in ("run", "take", "both", "far"))
+    g = KnowledgeGraph()
+    for nid in (sink_file, sink, write, run, take, both, far):
+        g.add_node(_node(nid, NodeKind(nid.rsplit(":", 1)[1])))
+    for src, dst, etype in [
+        (sink_file, sink, EdgeType.DEFINES), (sink, write, EdgeType.DEFINES), (run, write, EdgeType.CALLS),
+        (take, sink, EdgeType.USES_TYPE), (both, sink, EdgeType.USES_TYPE), (both, write, EdgeType.CALLS),
+        (far, run, EdgeType.CALLS),
+    ]:
+        g.add_edge(Edge(source_id=src, target_id=dst, type=etype, confidence=1.0))
+    adapter = KuzuAdapter(tmp_path / "impact.db")
+    adapter.init_db()
+    adapter.bulk_load(g)
+
+    def rows(changed: str, tier: str) -> dict[str, int]:
+        return {s["name"]: s["depth"] for s in _batch_bfs(adapter, changed, max_depth=3)[tier]}
+
+    for changed in (sink, sink_file):
+        assert rows(changed, _TIER_WILL_BREAK) == {"take": 1, "both": 1}
+        assert rows(changed, _TIER_LIKELY_AFFECTED) == {"run": 1, "far": 2}
+    assert rows(write, _TIER_WILL_BREAK) == {"run": 1, "both": 1}
