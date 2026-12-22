@@ -7,6 +7,7 @@ a full build of the same tree on every stored column.
 from __future__ import annotations
 
 from collections.abc import Callable
+from itertools import chain
 from pathlib import Path
 
 import pytest
@@ -274,3 +275,23 @@ def test_a_changed_project_file_moves_the_links_it_decides(tmp_path: Path, files
     assert after.diff.empty, after.diff.summary()
     assert after.db_diff == "", after.db_diff
     assert after.strict == [], [str(v) for v in after.strict]
+
+
+def test_a_frontend_that_is_no_longer_given_leaves_the_graph(tmp_path: Path) -> None:
+    repo, frontend = Repo(tmp_path / "repo"), Repo(tmp_path / "web")
+    for number in range(9):
+        repo.write(f"pad/m{number}.py", f"def f{number}():\n    return {number}\n")
+    frontend.write("src/a.ts", "export function far(): number {\n  return 1\n}\n")
+    repo.commit("base")
+    frontend.commit("base")
+
+    def build(name: str, *options: str) -> list[str]:
+        db = tmp_path / name / "graph.db"
+        result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *options])
+        assert result.exit_code == 0, result.output
+        graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+        return sorted(map(repr, chain(graph.iter_nodes(), graph.iter_edges())))
+
+    assert any("src/a.ts:far" in row for row in build("kept", "--frontend", str(frontend.path)))
+    assert build("kept", "--incremental") == build("fresh")
+    assert build("kept", "--incremental") == build("fresh")

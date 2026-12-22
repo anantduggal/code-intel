@@ -230,6 +230,8 @@
 - **A file that changes while a build runs is no longer taken for known.** The build kept the state from before it read the
   file, or one stage read the old text and another the new one, so the next incremental build saw nothing new once the
   file was back to what it was. It now looks at such a file again, a source file or one that decides links.
+- **An incremental build without the `--frontend` of the last one takes the frontend out.** Its nodes used to stay, and the
+  build after that called the graph current. It is now built in full.
 - **An incremental build follows a name through a package to a module that is new.** With `from .box import *` in
   `stock/__init__.py`, a file that takes `Cart` from `stock` kept a doubtful link after `stock/box/__init__.py` was added.
 - **A folder's README gives its module page a purpose.** When a folder has no docstring to quote, its page quotes the

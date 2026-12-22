@@ -381,6 +381,8 @@ def _usable_manifest(
     if frontend_root and frontend_root.exists():
         if not _git_sha_exists(frontend_root, manifest.fe_commit_sha):  # empty: a tree without a commit, or none was read
             return Fallback(f"FE SHA {manifest.fe_commit_sha} not found")
+    elif manifest.frontend_root:
+        return Fallback("The stored graph holds a frontend, and none is given now")
     return manifest
 
 
