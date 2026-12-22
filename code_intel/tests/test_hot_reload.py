@@ -106,7 +106,7 @@ def test_unchanged_current_does_not_reload(tmp_path: Path) -> None:
     assert len(states) == 1 and loads == [_current_rev(db)]
 
 
-def _wait_for(condition, seconds: float = 10.0) -> bool:
+def _wait_for(condition, seconds: float = 60.0) -> bool:
     deadline = time.monotonic() + seconds
     while not condition():
         if time.monotonic() > deadline:

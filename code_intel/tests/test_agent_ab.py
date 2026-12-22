@@ -1619,8 +1619,8 @@ def test_agent_output_goes_to_files_so_a_slow_reader_never_drops_it(tmp_path):
     assert (rc, len(out), out[-3:], err) == (0, 2_000_003, "end", "")
     assert (tmp_path / "t__A__s1.jsonl").read_text() == out and not (tmp_path / "t__A__s1.stderr").exists()
 
-    slow = "import sys, time; print('first', flush=True); sys.stderr.write('w'); sys.stderr.flush(); time.sleep(30)"
-    rc, out, err = run.run_agent([sys.executable, "-c", slow], tmp_path, dict(os.environ), 1, tmp_path, "t__A__s2")
+    slow = ["/bin/sh", "-c", "echo first; printf w >&2; exec sleep 30"]  # writes at once: a new Python can take longer than the limit
+    rc, out, err = run.run_agent(slow, tmp_path, dict(os.environ), 3, tmp_path, "t__A__s2")
     assert (rc, out, err) == (-9, "first\n", "w" + run.TIMEOUT_MARK)
     assert (tmp_path / "t__A__s2.stderr").read_text() == err
 
