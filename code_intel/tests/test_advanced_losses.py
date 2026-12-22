@@ -1,10 +1,11 @@
-"""``changes`` puts a removed line in the symbol that lost it, not in the one before the gap."""
+"""``changes`` and ``tests_for`` put a removed line in the symbol that lost it, not in the one before the gap."""
 
 from __future__ import annotations
 
 import pytest
 
 from code_intel.advanced.changes import changes
+from code_intel.advanced.tests_for import tests_for as select_for  # not collected as a test
 from code_intel.constants import NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.models import Node
@@ -69,6 +70,13 @@ def test_a_removed_line_counts_where_it_was(edited, before, after, counted, sele
     assert [(c.node.qualified, c.added, c.removed) for c in changes(adapter, "", "HEAD~1", repo=repo).changed] == counted
 
 
+@pytest.mark.parametrize(("before", "after", "counted", "selected"), CASES.values(), ids=CASES)
+def test_tests_are_selected_for_the_symbol_that_lost_a_line(edited, before, after, counted, selected):
+    adapter, repo = edited(before, after)
+    assert [t.name for t in select_for(adapter, diff="HEAD~1..HEAD", repo=repo).targets] == selected
+
+
 def test_a_method_lost_in_a_moved_file_counts_in_its_class(edited):
     adapter, repo = edited(CART, CART.replace(TOTAL, ""), was="old/cart.py")
     assert [(c.node.qualified, c.added, c.removed) for c in changes(adapter, "", "HEAD~1", repo=repo).changed] == [("Cart", 0, 3)]
+    assert [t.name for t in select_for(adapter, diff="HEAD~1..HEAD", repo=repo).targets] == ["Cart"]

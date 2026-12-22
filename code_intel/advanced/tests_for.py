@@ -927,57 +927,39 @@ def _is_fixture(info: NodeInfo, decorators: Any) -> bool:
     return info.kind in ("Function", "Method") and "fixture" in str(decorators or "")
 
 
-def changed_ranges(repo: Path, spec: str | None) -> list[tuple[str, tuple[tuple[int, int], ...]]]:
-    """(path, head-side line ranges) for each file a diff touches, read the way ``code-intel review`` reads a range.
-
-    ``spec`` as in ``review``: None or "HEAD" = uncommitted changes, ``A`` = A against the working tree, ``A..B``,
-    ``A...B`` (from the merge base, as a PR shows it). A pure deletion keeps the line it happened at, so the symbol
-    around it is still selected. A deleted file has no head side and is left out.
-    """
-    from code_intel.review.engine import parse_range
-    from code_intel.review.linemap import git_diff
-    from code_intel.review.snapshot import WORKTREE, resolve_ref
-
-    base, head = parse_range(repo, None if spec in (None, "", "HEAD") else spec)
-    diff = git_diff(repo, resolve_ref(repo, base), head if head == WORKTREE else resolve_ref(repo, head))
-    out = []
-    for f in diff.files:
-        if not f.new_path:
-            continue
-        spans = tuple((max(1, h.new_start), max(1, h.new_start) + max(h.new_len, 1) - 1) for h in f.hunks)
-        out.append((f.new_path, spans))
-    return out
-
-
 def _diff_targets(view: GraphView, repo: Path, spec: str | None) -> tuple[list[NodeInfo], list[str]]:
-    """The innermost symbols whose lines a diff touches, and changed files with no symbol in the graph."""
-    changes = changed_ranges(repo, spec)
-    files = [path for path, _ in changes]
-    if not files:
+    """The innermost symbols a diff adds lines to or removes lines from, and changed files with no symbol in the graph.
+
+    ``spec`` as in ``code-intel review``: None or "HEAD" = uncommitted changes, ``A`` = A against the working tree,
+    ``A..B``, ``A...B`` (from the merge base, as a PR shows it). A deleted file has no head side and is left out.
+    """
+    from code_intel.advanced.losses import losses  # review imports this module
+    from code_intel.review.touched import range_diff  # review imports this module
+
+    diff = range_diff(repo, None if spec in (None, "", "HEAD") else spec)
+    changes = [(f.new_path, f.hunks) for f in diff.files if f.new_path]
+    if not changes:
         return [], []
-    ids = view.in_files(files, ("Function", "Method", "Class", "Component", "Hook", "Constant", "Endpoint"))
-    infos = list(view.infos(ids).values())
+    ids = view.in_files([path for path, _ in changes], ("Function", "Method", "Class", "Component", "Hook", "Constant", "Endpoint"))
+    infos = view.infos(ids)
     by_file: dict[str, list[NodeInfo]] = {}
-    for n in infos:
+    for n in infos.values():
         by_file.setdefault(n.file_path, []).append(n)
+    lost = losses(repo, diff, by_file)
     targets: dict[str, NodeInfo] = {}
     unmapped: list[str] = []
-    for path, spans in changes:
+    for path, hunks in changes:
         nodes = by_file.get(path, [])
-        hit = False
-        for lo, hi in spans:
+        hit = {n.id: n for n in nodes if n.id in lost}
+        for lo, hi in ((h.new_start, h.new_start + h.new_len - 1) for h in hunks if h.new_len):
             around = [n for n in nodes if n.start_line and (n.end_line or n.start_line) >= lo and n.start_line <= hi]
             # innermost: drop a class when one of its methods is in the hunk too
-            inner = [
-                n
-                for n in around
+            for n in around:
                 if not any(
                     o is not n and (o.start_line or 0) >= (n.start_line or 0) and (o.end_line or 0) <= (n.end_line or 0) for o in around
-                )
-            ]
-            for n in inner:
-                targets[n.id] = n
-                hit = True
+                ):
+                    hit[n.id] = n
+        targets.update(hit)
         if not hit:
             file_rows = view.infos([f"{path}:{os.path.basename(path)}:File"])
             if file_rows and not is_test_file(path):

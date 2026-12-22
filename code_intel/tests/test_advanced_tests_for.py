@@ -21,7 +21,6 @@ from code_intel.advanced.tests_for import (
     Selector,
     Source,
     _Mentions,
-    changed_ranges,
     dependents,
     format_tests_for,
     is_test_case,
@@ -180,7 +179,7 @@ def test_refs_that_look_like_options_or_do_not_exist_are_refused(shop) -> None:
     assert "refusing" in select_for(adapter, diff="--output=/tmp/x", repo=repo).error
     for bad in ("main; rm -rf /", "a b", "no-such-branch"):
         assert "unknown git ref" in select_for(adapter, diff=bad, repo=repo).error
-    assert changed_ranges(repo, None) == []  # a clean tree changes nothing
+    assert select_for(adapter, diff="HEAD", repo=repo).targets == []  # a clean tree changes nothing
 
 
 def test_runner_commands_for_go_and_js() -> None:
