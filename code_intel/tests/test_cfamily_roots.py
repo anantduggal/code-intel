@@ -128,6 +128,11 @@ FILES = {
 }
 
 
+def _commit(repo) -> None:
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=repo, check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull})
+
+
 @pytest.fixture(scope="module")
 def built(tmp_path_factory):
     """The fixture repository and its graph database."""
@@ -135,8 +140,7 @@ def built(tmp_path_factory):
 
     root = tmp_path_factory.mktemp("roots")
     repo = write_repo(root / "repo", {rel: textwrap.dedent(text).lstrip() for rel, text in FILES.items()})
-    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
-    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=repo, check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull})
+    _commit(repo)
     db = root / "out" / "graph.db"
     result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
     assert result.exit_code == 0, result.output
@@ -247,3 +251,25 @@ def test_code_intel_dead_lists_c_functions_and_filters_by_language(built) -> Non
     assert "unused" in shown.output and "lib_internal" not in shown.output  # lib/ is outside app/
     other = CliRunner().invoke(cli, ["dead", "--language", "python", "--repo", str(repo), "--db", str(db)])
     assert other.exit_code == 0 and "unused" not in other.output
+
+
+def test_what_other_files_offer_under_a_name_is_not_judged_for_each_user(tmp_path, monkeypatch) -> None:
+    """Which definitions of a name the linker can supply does not depend on the file that uses it. Each file asked
+    about all of them again, and generated headers define some names very often (cpython's ``KWTUPLE``)."""
+    from pipeline.languages.cfamily_calls import Functions
+
+    judged: list[str] = []
+    real = Functions._linkable
+    monkeypatch.setattr(Functions, "_linkable", staticmethod(lambda n: judged.append(n.id) or real(n)))
+
+    def judgements(users: int) -> int:
+        files = {f"src/define{i}.c": f"int shared(void) {{ return {i}; }}\n" for i in range(5)}
+        files |= {f"src/use{i}.c": f"int shared(void);\nint use{i}(void) {{ return shared(); }}\n" for i in range(users)}
+        repo = write_repo(tmp_path / str(users), files | {"Makefile": "all:\n\tcc -shared src/*.c\n"})
+        _commit(repo)
+        judged.clear()
+        result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(tmp_path / f"out{users}" / "graph.db")])
+        assert result.exit_code == 0, result.output
+        return sum("define" in node for node in judged)
+
+    assert judgements(users=1) == judgements(users=6) > 0

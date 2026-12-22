@@ -147,6 +147,9 @@ class Functions:
 
     def __init__(self, graph, files: list[ParsedFile], language: str) -> None:
         self.by_name: dict[str, list[Node]] = defaultdict(list)
+        # name -> file -> its definitions: generated headers define one macro name a thousand times
+        self._by_file: dict[str, dict[str, list[Node]]] = defaultdict(dict)
+        self._offered: dict[str, list[Node]] = {}
         self.by_start: dict[tuple[str, int], str] = {}
         self._starts: dict[str, list[tuple[int, str]]] = defaultdict(list)  # each file's functions by first line
         self._end: dict[str, int] = {}
@@ -155,6 +158,7 @@ class Functions:
                 continue
             if n.kind == NodeKind.FUNCTION or (n.kind == NodeKind.CONSTANT and _is_macro(n)):
                 self.by_name[n.name].append(n)
+                self._by_file[n.name].setdefault(n.file_path, []).append(n)
             if n.kind == NodeKind.FUNCTION:
                 self.by_start[(n.file_path, n.start_line or 0)] = n.id
                 self._span(n)
@@ -241,20 +245,23 @@ class Functions:
 
     def resolve(self, name: str, path: str) -> tuple[Node, str] | tuple[None, str]:
         """The function a call of ``name`` in ``path`` reaches, and the rule that found it (or why none did)."""
-        candidates = self.by_name.get(name)
-        if not candidates:
+        if name not in self.by_name:
             return None, "not_a_repository_function"
-        seen = self._seen(candidates, path)
-        if seen:
-            return self._one_seen(seen, path)
-        return self._from_another_file(name, path, [n for n in candidates if self._linkable(n)])
+        seen = self.seen(name, path)
+        if seen:  # only the macros, if it sees one: the name is replaced before the compiler, and so the linker, sees it
+            return self._one_seen([n for n in seen if _is_macro(n)] or seen, path)
+        return self.from_another_file(name, path)
 
-    def _seen(self, candidates: list[Node], path: str) -> list[Node]:
-        """The definitions under one name that a file sees; only the macros, if it sees one: the name is replaced
-        before the compiler, and so the linker, sees it."""
+    def seen(self, name: str, path: str) -> list[Node]:
+        """The definitions under one name that a file sees."""
         sees = self.includes.closure(path)
-        seen = [n for n in candidates if n.file_path in sees]
-        return [n for n in seen if _is_macro(n)] or seen
+        return [n for file, nodes in self._by_file.get(name, {}).items() if file in sees for n in nodes]
+
+    def offered(self, name: str) -> list[Node]:
+        """The functions under one name that a file can reach without seeing them."""
+        if name not in self._offered:
+            self._offered[name] = [n for n in self.by_name.get(name, ()) if self._linkable(n)]
+        return self._offered[name]
 
     def _one_seen(self, found: list[Node], path: str) -> tuple[Node, str] | tuple[None, str]:
         """Of the definitions under one name that a file sees: its own, else the one in a header it includes; of
@@ -289,9 +296,10 @@ class Functions:
             )
         return self._conditions[key]
 
-    def _from_another_file(self, name: str, path: str, offered: list[Node]) -> tuple[Node, str] | tuple[None, str]:
+    def from_another_file(self, name: str, path: str) -> tuple[Node, str] | tuple[None, str]:
         """Of the functions other files offer under one name: the only one, else the only one implementing a prototype
         the caller sees, else the only one beside the caller."""
+        offered = self.offered(name)
         if len(offered) == 1:
             return offered[0], "unique"
         implementing = self._implementing(name, path, offered)
