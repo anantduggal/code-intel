@@ -266,8 +266,6 @@ def _workspace_fingerprint(workspace: Workspace, scans: dict[str, ScanContext]) 
 
 
 def _print_summary(graph: KnowledgeGraph, workspace: Workspace, db_path: Path, start: float) -> None:
-    from pipeline.validation import validate_call_depth
-
     nodes = Counter((n.metadata or {}).get("repo") for n in graph.iter_nodes())
     per_repo = ", ".join(f"{r.name} {nodes.get(r.name, 0)}" for r in workspace.repos)
     click.echo(
@@ -275,6 +273,5 @@ def _print_summary(graph: KnowledgeGraph, workspace: Workspace, db_path: Path, s
         f"  Repositories: {len(workspace.repos)} (nodes: {per_repo})\n"
         f"  Nodes: {graph.node_count}\n"
         f"  Edges: {graph.edge_count}\n"
-        f"  Database: {db_path}\n"
-        f"  Entry points: {validate_call_depth(graph)['entry_point_count']}"
+        f"  Database: {db_path}"
     )
