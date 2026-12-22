@@ -34,9 +34,9 @@ only contract it can rely on.
   normalised, canonically ordered Layer-1 graph. Coupling is recomputed over the whole history window whenever HEAD
   moved. Deferring this work off the query path (`--layer2=defer`, with a pending mark in CURRENT) is allowed. Serving
   a patched Layer 2 as current is not.
-- **The working tree is an input.** Files that differ from HEAD now, and files that differed when the stored graph
-  was built (recorded as `dirty_files` in the manifest), are re-read. The File/Folder skeleton is re-synced from a
-  walk whenever HEAD moved or the tree is dirty.
+- **The working tree is an input.** A source file is re-read when it differs from what the stored build read of it,
+  committed or not ([0154](0154-an-update-compares-files-with-what-the-build-read.md)). The File/Folder skeleton is
+  re-synced from a walk in every incremental build.
 
 ## Alternatives
 

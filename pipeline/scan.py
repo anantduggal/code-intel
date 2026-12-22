@@ -23,6 +23,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from pipeline.file_state import FileState, file_state
+
 if TYPE_CHECKING:
     from code_intel.repo_config import RepoConfig, RepoSpec
 
@@ -209,10 +211,11 @@ def some(names: list[str], option: str, most: int = 10) -> str:
 
 
 class Scanner:
-    """Caches one tracked-file scan per repository root for the whole build."""
+    """Caches one tracked-file scan per repository root, and one state per file, for the whole build."""
 
     def __init__(self) -> None:
         self._cache: dict[Path, list[str]] = {}
+        self._states: dict[Path, FileState | None] = {}
 
     def files(self, root: Path) -> list[str]:
         """Tracked files under *root*; git runs once per root, later calls reuse the list."""
@@ -220,6 +223,13 @@ class Scanner:
         if key not in self._cache:
             self._cache[key] = tracked_files(key)
         return self._cache[key]
+
+    def state(self, path: Path, stored: FileState | None = None) -> FileState | None:
+        """``path``'s state (:func:`pipeline.file_state.file_state`) when the build first asked, before it parsed the
+        file: an edit made during the build then differs from it, and the next update reads the file again."""
+        if path not in self._states:
+            self._states[path] = file_state(path, stored)
+        return self._states[path]
 
 
 def read_pattern_file(path: Path) -> list[str]:

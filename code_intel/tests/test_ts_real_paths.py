@@ -16,6 +16,7 @@ from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
+from pipeline.scan import tracked_files
 
 _G = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
 
@@ -211,19 +212,22 @@ def test_ts_at_real_paths_is_the_repositorys_own_side(widgets: KnowledgeGraph) -
     assert ts and not [n.id for n in ts if (n.metadata or {}).get("repo") == "fe"]
 
 
-def test_an_incremental_build_with_nothing_to_do_never_lists_the_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Whether a repository tracks TS/JS is found only when a build happens. The no-op path stays as fast as before:
-    finding it costs a ``git ls-files``, 18 ms of that path's 110 ms (test_noop_fastpath's budget is 1 s)."""
+def test_an_incremental_build_with_nothing_to_do_lists_the_files_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The no-op path lists the files to compare them with what the last build read (decision 0154), and does not list
+    them again to find whether the repository tracks TS/JS: each ``git ls-files`` is a good part of that path's time."""
     repo = _git_repo(tmp_path / "widgets", _WIDGETS)
     db = tmp_path / "out" / "graph.db"
     _build(repo, db)
+    listed: list[Path] = []
 
-    def listed(_root: Path) -> list[str]:
-        raise AssertionError("the no-op path listed the repository's files")
+    def counted(root: Path) -> list[str]:
+        listed.append(root)
+        return tracked_files(root)
 
-    monkeypatch.setattr("pipeline.scan.tracked_files", listed)
+    monkeypatch.setattr("pipeline.scan.tracked_files", counted)
     _, out = _build(repo, db, "--incremental", "--verbose")
     assert "Nothing changed since the last build" in out
+    assert len(listed) == 1
 
 
 def test_an_edit_left_in_a_real_frontend_folder_is_read_again_once_reverted(tmp_path: Path) -> None:

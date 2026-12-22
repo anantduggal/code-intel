@@ -57,6 +57,7 @@ from pipeline.feature_flag_detector import detect_feature_flags
 from pipeline.fingerprint import (
     BuildManifest,
     create_manifest,
+    source_states,
 )
 from pipeline.heritage import analyze_heritage
 from pipeline.parse_cache import release_build_trees, with_parse_session
@@ -437,6 +438,7 @@ def _build_into(
 
     if incremental:
         full_fallback()
+    read_files = source_states(scan, repo_path, frontend_root, ts.real_paths)  # before anything is parsed
     stage("initialize_db")
     start = time.time()
 
@@ -693,6 +695,7 @@ def _build_into(
     manifest_out.pickle_checksum = pickle_checksum
     manifest_out.path_filter = scan.fingerprint()
     manifest_out.inputs_digest = digest
+    manifest_out.read_files = read_files
     manifest_out.ts_at_real_paths = ts.real_paths
     manifest_out.excluded = scan.excluded()
     manifest_out.save(output_dir)
