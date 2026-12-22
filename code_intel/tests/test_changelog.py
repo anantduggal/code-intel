@@ -1,0 +1,73 @@
+"""Exercise the release script in an isolated checkout, including its exit status."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from code_intel.tests.conftest import GitRepo
+
+SCRIPT = Path(__file__).resolve().parents[2] / "tools/changelog.py"
+BASE = "# Changelog\n\n## Unreleased\n\n### Added\n- Old.\n\n### Fixed\n- Previous.\n\n## v1\n\n### Added\n- Original.\n"
+
+
+def run(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], cwd=root, text=True, capture_output=True, timeout=10)
+
+
+def test_preview_and_apply_combine_every_entry_once(tmp_path: Path) -> None:
+    log = tmp_path / "CHANGELOG.md"
+    log.write_text(BASE)
+    changes = tmp_path / "changes"
+    changes.mkdir()
+    (changes / "z.md").write_text("Added\n\n- Last.\n  More detail.\n")
+    (changes / "a.md").write_text("Added\n- First.")
+    (changes / "b.md").write_text("Fixed\n- Repair.\n")
+    expected = BASE.replace("- Old.", "- First.\n- Last.\n  More detail.\n- Old.").replace("- Previous.", "- Repair.\n- Previous.")
+    preview = run(tmp_path)
+    assert preview.returncode == 0, preview.stderr
+    assert preview.stdout == expected and log.read_text() == BASE
+    assert len(list(changes.iterdir())) == 3
+    for _ in range(2):
+        result = run(tmp_path, "--apply")
+        assert result.returncode == 0, result.stderr
+        assert log.read_text() == expected and not list(changes.iterdir())
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["", "Unknown\n- Text", "Fixed\n-", "Fixed\n-  \n  Detail", "Added\nA paragraph", "Fixed\n- First\n- Second", "Added\n- A\n## v1"],
+)
+def test_malformed_entry_stops_before_any_write(tmp_path: Path, bad: str) -> None:
+    (tmp_path / "CHANGELOG.md").write_text(BASE)
+    (tmp_path / "changes").mkdir()
+    (tmp_path / "changes/a.md").write_text("Added\n- Fine.")
+    (tmp_path / "changes/b.md").write_text(bad)
+    result = run(tmp_path, "--apply")
+    assert result.returncode == 1 and "b.md" in result.stderr
+    assert (tmp_path / "CHANGELOG.md").read_text() == BASE
+    assert (tmp_path / "changes/a.md").read_text() == "Added\n- Fine."
+    assert (tmp_path / "changes/b.md").read_text() == bad
+
+
+def test_a_pr_adds_one_entry_and_leaves_the_base_alone(tmp_path: Path) -> None:
+    repo = GitRepo(tmp_path / "repo")
+    repo.write("CHANGELOG.md", BASE)
+    base = repo.commit("base")
+    repo.write("a.py", "x = 1")
+    repo.commit("code")
+    assert run(repo.path, "--base", base).returncode == 1
+    repo.write("changes/a.md", "Fixed\n- One.")
+    repo.commit("entry")
+    checked = run(repo.path, "--base", base)
+    assert checked.returncode == 0 and not checked.stdout
+    repo.write("changes/b.md", "Fixed\n- Two.")
+    repo.commit("second")
+    assert run(repo.path, "--base", base).returncode == 1
+    repo.remove("changes/b.md")
+    repo.write("CHANGELOG.md", BASE + "\n")
+    repo.commit("edited base")
+    assert run(repo.path, "--base", base).returncode == 1

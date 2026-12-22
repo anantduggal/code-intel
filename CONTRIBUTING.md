@@ -197,7 +197,18 @@ pip install -r docs/requirements.txt && mkdocs serve
 ## Pull requests
 
 1. Fork the repo, create a feature branch from `main`.
-2. Make your changes with clear commit messages — one conceptual change per commit.
+2. Keep each PR to one change, with its tests and documentation. Add a changelog entry in
+   `changes/<short-description>.md`. Use a new filename. Put the section name from the Unreleased part of
+   `CHANGELOG.md` on the first line, then one bullet. Indent continuation lines by two spaces.
+
+   ```markdown
+   Fixed
+
+   - Search now finds symbols in a renamed module.
+   ```
+
+   Preview with `python3 tools/changelog.py`. Leave `CHANGELOG.md` unchanged. The release script runs
+   `python3 tools/changelog.py --apply` in the combined checkout to insert the entries and remove their files.
 3. Run `ruff check .`, `ruff format --check .` and `pytest -n 4 code_intel/tests/` before pushing.
 4. Open a PR describing what changed and why. Link any issues / design docs.
 
