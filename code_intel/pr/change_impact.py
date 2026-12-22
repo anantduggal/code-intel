@@ -10,7 +10,7 @@ from typing import Any
 from code_intel.advanced.graphview import as_view
 from code_intel.advanced.trace import OVERRIDE_CONFIDENCE
 from code_intel.cli_graph.queries import hub_scores, merge_tiers
-from code_intel.mcp.tools.impact import _affected_symbol, _batch_bfs, _batch_query_callers, _classify_tier
+from code_intel.mcp.tools.impact import _TIER_ORDER, _affected_symbol, _batch_bfs, _batch_query_callers, _classify_tier
 from code_intel.pr.diff import touched_in_graph
 from code_intel.pr.removed import RemovedImpact, removed_impact
 from code_intel.review.removed_uses import is_dunder, unnoticed
@@ -54,8 +54,6 @@ def dependents(adapter: Any, seeds: list[dict[str, Any]], removed: RemovedImpact
     """Everything that depends on the changed symbols ``seeds`` or still uses what was removed."""
     per_seed = {s["id"]: _batch_bfs(adapter, s["id"], depth) for s in seeds}
     merged = merge_tiers(per_seed)
-    for sid in _constructing(adapter, [s["id"] for s in seeds if s["name"] == "__init__"]) & merged.keys():
-        merged[sid]["sym"] = {**merged[sid]["sym"], "depth": 1, "via": "CALLS"}
     for row, seed in _through_base(adapter, seeds):
         _add_direct(merged, row, {seed})
     for user in removed.users.values():
@@ -66,13 +64,14 @@ def dependents(adapter: Any, seeds: list[dict[str, Any]], removed: RemovedImpact
 def _add_direct(merged: dict[str, dict[str, Any]], row: dict[str, Any], roots: set[str]) -> None:
     """Add a direct dependent. One already there keeps its best tier and confidence and becomes direct; a use of a
     removed name says more than any other edge."""
-    tier = _classify_tier(row["path_confidence"])
+    tier = _classify_tier(row["path_confidence"], row["path_confidence"])
     have = merged.setdefault(row["id"], {"sym": row, "tier": tier, "roots": set()})
     have["roots"] |= roots
     best = max(row["path_confidence"], have["sym"]["path_confidence"])
     if have["sym"]["depth"] > 1 or row["via"] == "REMOVED":
         have["sym"] = row
-    have["sym"], have["tier"] = {**have["sym"], "path_confidence": best}, _classify_tier(best)
+    have["sym"] = {**have["sym"], "path_confidence": best}
+    have["tier"] = min(have["tier"], tier, key=_TIER_ORDER.index)
 
 
 def _through_base(adapter: Any, seeds: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str]]:
@@ -92,16 +91,3 @@ def _through_base(adapter: Any, seeds: list[dict[str, Any]]) -> list[tuple[dict[
                 row = _affected_symbol({**caller, "via": "OVERRIDE"}, 1, caller["confidence"] * OVERRIDE_CONFIDENCE)
                 found.append((row, method))
     return found
-
-
-def _constructing(adapter: Any, inits: list[str]) -> set[str]:
-    """The code that builds an object with one of these ``__init__``: the graph has it call the class, and the class
-    call the ``__init__``, but it is the ``__init__``'s direct caller."""
-    if not inits:
-        return set()
-    rows = adapter.query(
-        "MATCH (s:CodeNode)-[r:CodeRelation]->(c:CodeNode)-[q:CodeRelation]->(i:CodeNode) "
-        "WHERE i.id IN $inits AND c.kind = 'Class' AND r.type = 'CALLS' AND q.type = 'CALLS' RETURN DISTINCT s.id",
-        {"inits": inits},
-    )
-    return {r[0] for r in rows}

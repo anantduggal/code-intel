@@ -16,6 +16,7 @@ import logging
 import time
 from typing import Any
 
+from code_intel.constants import CONSTRUCTOR_INIT
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref, stable_key
 from code_intel.mcp.hints import impact_hints
@@ -199,6 +200,7 @@ def format_impact(
     parts.append("")
 
     # Tier sections (only expanded when requested)
+    limits = dict(zip(_TIER_ORDER, tier_limits(_MAX_PER_TIER, tier_counts[_TIER_WILL_BREAK]), strict=True))
     for tier_name in _TIER_ORDER:
         # Find matching tag for this tier
         tier_tag = next((tag for tag, tn in _TAG_TO_TIER.items() if tn == tier_name), None)
@@ -207,16 +209,16 @@ def format_impact(
         if not should_expand_tier:
             continue
 
-        symbols = sorted(tiers[tier_name], key=stable_key)
+        symbols = sorted(tiers[tier_name], key=surest_first)
         parts.append(f"## {tier_name} ({len(symbols)})\n")
         if symbols:
-            displayed = symbols[:_MAX_PER_TIER]
+            displayed = symbols[:limits[tier_name]]
             for sym in displayed:
                 ref = format_symbol_ref(sym["name"], sym["file_path"], sym["start_line"])
                 via = f", via {sym['via']}" if sym.get("via", "CALLS") != "CALLS" else ""
                 parts.append(f"- {ref} (depth: {sym['depth']}, path_confidence: {sym['path_confidence']:.2f}{via})")
-            if len(symbols) > _MAX_PER_TIER:
-                parts.append(f"- ...and {len(symbols) - _MAX_PER_TIER} more")
+            if len(symbols) > len(displayed):
+                parts.append(f"- ...and {len(symbols) - len(displayed)} more")
         else:
             parts.append("(none)")
 
@@ -275,7 +277,7 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
     Returns:
         List of dependent dicts with keys: id, name, kind, file_path, start_line,
         confidence (weighted, edge-level), target_id (which target it depends on),
-        via (edge type) and is_test.
+        via (edge type), is_test and constructs (from a class to the constructor that building it runs).
     """
     if not target_ids:
         return []
@@ -294,7 +296,7 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
         "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
         "WHERE target.id IN $target_ids AND r.type IN $types "
         "RETURN caller.id, caller.name, caller.kind, caller.file_path, caller.start_line, "
-        "r.confidence, target.id, r.type, caller.is_test",
+        f"r.confidence, target.id, r.type, caller.is_test, caller.kind = 'Class' AND r.metadata CONTAINS '{CONSTRUCTOR_INIT}'",
         {"target_ids": target_ids, "types": [*_DEPENDENT_EDGE_WEIGHTS, "DEFINES"]},
     )
     rows = [r for r in rows if r[7] != "DEFINES" or is_dependent_edge(r[7], r[2], r[6].rsplit(":", 1)[-1])]
@@ -309,6 +311,7 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
             "target_id": r[6],
             "via": r[7],
             "is_test": bool(r[8]),
+            "constructs": bool(r[9]),
         }
         for r in rows
     ]
@@ -406,15 +409,14 @@ def rank_impact_files(
 ) -> list[str]:
     """Files ranked by how likely they change with the seed: callers first, then downstream callees.
 
-    Callers are ordered by tier, then path confidence (high first), then depth; callees follow in
+    Callers are ordered by path confidence (high first), then depth; callees follow in
     their own rank. Each file appears once, at its best position; cut at ``k`` (grade at a fixed k).
     Measured against the files that reference a symbol (eval/impact_refs.py), this order beats
     scoring a file by its summed path confidence on click, rich and code-intel.
     """
-    order = {t: i for i, t in enumerate(_TIER_ORDER)}
     callers = sorted(
         (s for t in _TIER_ORDER for s in tiers.get(t, [])),
-        key=lambda s: (order[_classify_tier(s["path_confidence"])], -s["path_confidence"], *stable_key(s)),
+        key=lambda s: (-s["path_confidence"], *stable_key(s)),
     )
     files: list[str] = []
     seen = set(exclude_files or ())
@@ -524,6 +526,8 @@ def _batch_bfs(
 
 def _traverse(seeds, max_depth, callers_for):
     """Share path confidence, depth and tier rules between hot and cold searches."""
+    uses: dict[str, dict[str, Any]] = {}  # id -> its surest direct use of a seed: the edge, with its confidence
+    built: set[str] = set()  # the classes that run a seed as their constructor: who calls one uses the seed directly
     tiers: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
     visited: set[str] = set(seeds)
     current_level: set[str] = set(seeds)
@@ -543,6 +547,11 @@ def _traverse(seeds, max_depth, callers_for):
             parent_id = caller["target_id"]
             parent_cumulative = cumulative_conf.get(parent_id, 1.0)
             child_cumulative = parent_cumulative * caller["confidence"]
+            if depth == 1 or (parent_id in built and caller["via"] == "CALLS"):
+                if caller_id not in uses or child_cumulative > uses[caller_id]["confidence"]:
+                    uses[caller_id] = {"confidence": child_cumulative, "via": caller["via"]}
+                if depth == 1 and caller["constructs"]:
+                    built.add(caller_id)
 
             if caller_id not in best_cumulative or child_cumulative > best_cumulative[caller_id]:
                 best_cumulative[caller_id] = child_cumulative
@@ -554,7 +563,7 @@ def _traverse(seeds, max_depth, callers_for):
                 # Multi-path upgrade: check if new path has higher cumulative
                 if child_cumulative > cumulative_conf.get(caller_id, 0.0):
                     cumulative_conf[caller_id] = child_cumulative
-                    new_tier = _classify_tier(child_cumulative)
+                    new_tier = _certainty(child_cumulative)
                     if caller_id in tier_placement:
                         old_tier, old_idx = tier_placement[caller_id]
                         if old_tier != new_tier:
@@ -569,7 +578,7 @@ def _traverse(seeds, max_depth, callers_for):
             visited.add(caller_id)
             cumulative_conf[caller_id] = child_cumulative
 
-            tier = _classify_tier(child_cumulative)
+            tier = _certainty(child_cumulative)
             caller = caller_data[caller_id]
             sym_dict = _affected_symbol(caller, depth, child_cumulative)
             tier_placement[caller_id] = (tier, len(tiers[tier]))
@@ -585,7 +594,19 @@ def _traverse(seeds, max_depth, callers_for):
     for tier_name in _TIER_ORDER:
         tiers[tier_name] = [s for s in tiers[tier_name] if s is not None]
 
-    return tiers
+    return _label(tiers, uses)
+
+
+def _label(tiers: dict[str, list[dict[str, Any]]], uses: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """The rows grouped by certainty, each under its tier instead: a direct use of a seed is at depth 1 whatever
+    longer path is surer, and only a sure one stays in WILL BREAK. The surest rows come first in every tier."""
+    out: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
+    for sym in (s for t in _TIER_ORDER for s in tiers[t]):
+        use = uses.get(sym["id"])
+        if use and sym["depth"] > 1:
+            sym = {**sym, "depth": 1, "via": use["via"]}
+        out[_classify_tier(sym["path_confidence"], use["confidence"] if use else 0.0)].append(sym)
+    return out
 
 
 def _affected_symbol(caller: dict[str, Any], depth: int, path_confidence: float) -> dict[str, Any]:
@@ -641,13 +662,31 @@ def _batch_process_lookup(
 # ---------------------------------------------------------------------------
 
 
-def _classify_tier(cumulative_confidence: float) -> str:
-    """Classify a symbol into an impact tier based on cumulative path confidence."""
-    if cumulative_confidence >= _CUMULATIVE_WILL_BREAK_THRESHOLD:
+def _classify_tier(path_confidence: float, use_confidence: float) -> str:
+    """The one rule for a dependent's tier. ``path_confidence``: the surest path to the change, of any length.
+    ``use_confidence``: its surest direct use of what changed, 0 without one. Only a direct use can break: code
+    further away still finds the names and signatures it uses."""
+    if use_confidence >= _CUMULATIVE_WILL_BREAK_THRESHOLD:
         return _TIER_WILL_BREAK
-    if cumulative_confidence >= _CUMULATIVE_LIKELY_AFFECTED_THRESHOLD:
+    if path_confidence >= _CUMULATIVE_LIKELY_AFFECTED_THRESHOLD:
         return _TIER_LIKELY_AFFECTED
     return _TIER_MAY_NEED_TESTING
+
+
+def _certainty(path_confidence: float) -> str:
+    """The tier this confidence would give a direct use: how sure a row is, however far away."""
+    return _classify_tier(path_confidence, path_confidence)
+
+
+def surest_first(sym: dict[str, Any]) -> tuple:
+    """Sort key for dependents: by certainty, then nearest first."""
+    return (_TIER_ORDER.index(_certainty(sym["path_confidence"])), *stable_key(sym))
+
+
+def tier_limits(limit: int, will_break: int) -> tuple[int, int, int]:
+    """How many rows to print of each tier, in tier order. LIKELY AFFECTED gets the room WILL BREAK leaves: the sure
+    but indirect rows are listed there."""
+    return limit, limit + max(0, limit - will_break), limit
 
 
 def _filter_tiers_by_scope(

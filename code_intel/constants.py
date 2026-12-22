@@ -26,6 +26,10 @@ class NodeKind(StrEnum):
     API_CALL = "APICall"
 
 
+#: ``resolution_tier`` of the CALLS edge from a class to the constructor that building it runs.
+CONSTRUCTOR_INIT = "constructor_init"
+
+
 class EdgeType(StrEnum):
     """The type of a graph edge, as stored in its ``type`` field."""
 

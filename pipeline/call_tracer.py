@@ -26,7 +26,7 @@ from typing import Any, ClassVar, TypeVar
 import tree_sitter_python
 from tree_sitter import Language, Parser
 
-from code_intel.constants import BUILTIN_BLOCKLIST, PYTHON_EXTENSIONS, EdgeType, NodeKind
+from code_intel.constants import BUILTIN_BLOCKLIST, CONSTRUCTOR_INIT, PYTHON_EXTENSIONS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.class_scope import class_in_scope, names_in_full
@@ -186,7 +186,7 @@ def trace_calls(
 
 MAY_RUN = 0.6  # the confidence of a link that only may be what runs: an override, one of several imports
 _DISPATCH_TIER = "override_dispatch"
-_INIT_TIER = "constructor_init"
+_INIT_TIER = CONSTRUCTOR_INIT
 _FUZZY_TIER = "global_fuzzy"
 #: File node metadata: its ``self.x(...)`` calls that no method of the class or its bases answers, for each caller
 #: [caller, class, [[x, line, argument count], ...]]. Override dispatch reads them on every build, for a subclass that

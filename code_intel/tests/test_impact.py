@@ -1,9 +1,8 @@
 """Tests for the impact tool: tier classification boundaries and batch BFS/process integration.
 
-Tier classification uses cumulative path confidence (product of edge confidences
-along BFS path) with two thresholds:
-  - WILL BREAK: cumulative >= 0.7
-  - LIKELY AFFECTED: 0.3 <= cumulative < 0.7
+Tier classification uses path confidence (product of edge confidences along a BFS path) with two thresholds:
+  - WILL BREAK: a direct use >= 0.7 (see test_tier_rule.py)
+  - LIKELY AFFECTED: any other path >= 0.3
   - MAY NEED TESTING: cumulative < 0.3
 
 The batch integration tests verify that _batch_bfs and _batch_process_lookup
@@ -53,8 +52,10 @@ from code_intel.models import Edge, Node
     ],
 )
 def test_classify_tier(cumulative_confidence: float, expected: str) -> None:
-    """Verify _classify_tier returns the correct tier for boundary cases."""
-    assert _classify_tier(cumulative_confidence) == expected
+    """Verify _classify_tier returns the correct tier for boundary cases, for a direct use and for a longer path."""
+    assert _classify_tier(cumulative_confidence, cumulative_confidence) == expected
+    further = _TIER_LIKELY_AFFECTED if expected == _TIER_WILL_BREAK else expected
+    assert _classify_tier(cumulative_confidence, 0.0) == further
 
 
 # ---------------------------------------------------------------------------

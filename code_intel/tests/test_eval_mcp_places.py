@@ -64,7 +64,7 @@ def test_each_server_tools_places_carry_the_facts_its_reply_states_in_neutral_wo
             "dependents",
             "shop/checkout.py",
             20,
-            "quick_checkout (shop/checkout.py:20) depends on `apply_discount` (2 hops); a change to `apply_discount` will break it.",
+            "quick_checkout (shop/checkout.py:20) depends on `apply_discount` (2 hops); a change to `apply_discount` likely affects it.",
         ),
         ("tests", "tests/test_checkout.py", None, "tests/test_checkout.py holds tests that exercise `apply_discount`."),
     ]

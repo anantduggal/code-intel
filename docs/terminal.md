@@ -102,20 +102,24 @@ test_receipt │ Function │ tests/test_cart.py:4 │ CALLS │ 0.80
 ```
 
 `impact` follows dependents further, up to `--depth` (default 3). The package's `__init__.py` imports `quick_buy`, so
-it is two hops away, at 0.80 × 0.9 for the import. All three dependents are at 0.7 or more, so all three **will
-break**:
+it is two hops away, at 0.80 × 0.9 for the import. The two direct callers **will break**; the import is only **likely
+affected**:
 
 ```console
 $ code-intel impact Cart.add_item
 Impact of Method shop.cart:Cart.add_item  shop/cart.py:8
-3 dependents (depth 3): 3 will break
+3 dependents (depth 3): 2 will break  1 likely affected
 
-WILL BREAK (3)
-symbol       ┃ kind     ┃ where                ┃ depth ┃ via     ┃ conf
-━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━━╇━━━━━
-quick_buy    │ Function │ shop/checkout.py:4   │ 1     │ CALLS   │ 0.80
-__init__.py  │ File     │ shop/__init__.py     │ 2     │ IMPORTS │ 0.72
-test_receipt │ Function │ tests/test_cart.py:4 │ 1     │ CALLS   │ 0.80
+WILL BREAK (2)
+symbol       ┃ kind     ┃ where                ┃ depth ┃ via   ┃ conf
+━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━╇━━━━━
+quick_buy    │ Function │ shop/checkout.py:4   │ 1     │ CALLS │ 0.80
+test_receipt │ Function │ tests/test_cart.py:4 │ 1     │ CALLS │ 0.80
+
+LIKELY AFFECTED (1)
+symbol      ┃ kind ┃ where            ┃ depth ┃ via     ┃ conf
+━━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━━╇━━━━━
+__init__.py │ File │ shop/__init__.py │ 2     │ IMPORTS │ 0.72
 
 Tests that reach it: tests/test_cart.py
 Files most likely to change with it: shop/checkout.py, tests/test_cart.py, shop/__init__.py
@@ -155,18 +159,21 @@ name such as `run` or `get` answers a different question with full confidence.
 
 ## Tiers
 
-`impact` and `diff-impact` group dependents by how sure the graph is that a change reaches them. Each edge has a
+`impact` and `diff-impact` group dependents by whether they use the changed code directly, and by how sure the graph is
+that a change reaches them. Each edge has a
 confidence: how surely the build resolved its target (1.0 when certain, lower when the target was inferred), times a
 weight for its type (calls, subclassing and implementations 1.0, imports 0.9, type uses 0.8, and 0.9 from a nested
 def to the def that holds it, which returns or registers it). A dependent's
 confidence is the product along its best path from what changed:
 
-- **will break**: 0.7 or more, for example a direct, resolved call;
-- **likely affected**: 0.3 to 0.7;
+- **will break**: a direct use at 0.7 or more: a resolved call, a subclass, an implementation, an import, code that
+  builds the object when its `__init__` changed, or code that still uses a removed name;
+- **likely affected**: any other path at 0.3 or more: a caller of a caller, or an unsure direct call;
 - **may need testing**: below 0.3, usually several weak hops away.
 
-So a chain of certain calls stays **will break** at any depth the traversal reaches (`--depth`, default 3), while a
-single uncertain hop can move even a direct caller down a tier.
+A caller of a caller does not break when a signature changes: the code it calls still has the same one. So a chain of
+certain calls is **likely affected** from the second hop on, however certain it is. Within a tier, production
+code comes before tests, and the surest first.
 [Concepts](concepts.md) explains the edges and resolution tiers behind these.
 
 ## `diff-impact`: what a diff can break
@@ -214,7 +221,7 @@ $ code-intel build --incremental
 
 ```console
 $ code-intel diff-impact
-Diff impact HEAD (working tree): 1 changed symbols in 1 files; 3 dependents (3 will break, 0 likely, 0 may need
+Diff impact HEAD (working tree): 1 changed symbols in 1 files; 3 dependents (1 will break, 2 likely, 0 may need
 testing); 1 callers outside the diff
 
 Changed symbols (1)
@@ -227,7 +234,7 @@ caller       ┃ where           ┃ tier       ┃ calls        ┃ via
 ━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━
 Cart.receipt │ shop/cart.py:14 │ WILL BREAK │ format_price │ CALLS
 
-WILL BREAK, indirect (2)
+LIKELY AFFECTED, indirect (2)
 symbol       ┃ where                ┃ depth ┃ reaches
 ━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━━━━━━
 quick_buy    │ shop/checkout.py:4   │ 2     │ format_price

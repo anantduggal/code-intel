@@ -11,6 +11,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from code_intel.mcp.tools.impact import tier_limits
+
 MARKER = "<!-- code-intel:pr-report -->"
 GITHUB_LIMIT = 65_000
 TIER_LABEL = {"will_break": "will break", "likely_affected": "likely affected", "may_need_testing": "may need testing"}
@@ -240,9 +242,10 @@ _SECTIONS: tuple[Callable[[dict[str, Any], _Links, int], list[str]], ...] = (
 
 
 def _every_dependent(r: dict[str, Any], links: _Links) -> list[str]:
-    """Every dependent by tier, 50 a tier: the details block, the first thing dropped when the comment is too long."""
+    """Every dependent by tier, 50 a tier or more (``tier_limits``): the details block, the first thing dropped when the comment is too long."""
     lines = ["<details><summary>Every dependent, by tier</summary>", ""]
-    for key, tier_label in TIER_LABEL.items():
+    limits = tier_limits(50, len(r["tiers"]["will_break"]))
+    for (key, tier_label), most in zip(TIER_LABEL.items(), limits, strict=True):
         tier = r["tiers"][key]
         if tier:
             rows = [
@@ -253,12 +256,12 @@ def _every_dependent(r: dict[str, Any], links: _Links) -> list[str]:
                     f"{x['confidence']:.2f}",
                     ", ".join(f"`{n}`" for n in x["reaches"][:2]),
                 ]
-                for x in tier[:50]
+                for x in tier[:most]
             ]
             lines += _list(
                 [f"**{TIER_ICON[key]} {tier_label} ({len(tier)})**", ""],
                 ["symbol", "where", "depth", "confidence", "via changed"],
                 rows,
-                len(tier) - 50,
+                len(tier) - most,
             )
     return [*lines, "</details>", ""]

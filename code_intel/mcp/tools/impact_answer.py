@@ -17,7 +17,7 @@ from typing import Any
 
 from code_intel.mcp.formatting import qualified_name_of, stable_key
 from code_intel.mcp.serving import ServingGraph
-from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, callees_by_depth
+from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _seed_members, callees_by_depth, surest_first
 from search.symbols import looks_like_test_path
 from search.text_repr import resolve_source_path
 
@@ -73,7 +73,7 @@ def format_impact_answer(
     affected = [dict(s, tier=t) for t in _TIER_ORDER for s in tiers[t]]
     prod = [s for s in affected if not _is_test(s, symbols)]
     tests = [s for s in affected if _is_test(s, symbols)]
-    prod.sort(key=lambda s: (_TIER_ORDER.index(s["tier"]), *stable_key(s)))
+    prod.sort(key=surest_first)
     nearest: dict[str, tuple] = {}  # test file -> its closest test's key: the files to run, nearest first
     for s in tests:
         key = stable_key(s)
@@ -116,8 +116,11 @@ def format_impact_answer(
         more = f" (+{len(test_files) - _MAX_TEST_FILES} more)" if len(test_files) > _MAX_TEST_FILES else ""
         parts.append(f"\nTests to run ({_n(len(test_files), 'file')}): {listed}{more}")
 
-    deepest = [s["id"] for s in affected if s["depth"] == max_depth]
-    if _more_callers_beyond(adapter, deepest, {s["id"] for s in affected} | {node_id}):
+    # Code that builds the object is "direct" but was found one hop further, so at 2 hops its callers were not searched.
+    last = (1, 2) if max_depth == 2 else (max_depth,)
+    deepest = [s["id"] for s in affected if s["depth"] in last]
+    searched = {node_id, *_seed_members(adapter, node_id), *(s["id"] for s in affected)}
+    if _more_callers_beyond(adapter, deepest, searched):
         parts.append(f"\nLower bound: the search stopped at {max_depth} hops and there are callers beyond; "
                      f"max_depth={max_depth + 2} goes further.")
     return "\n".join(parts)

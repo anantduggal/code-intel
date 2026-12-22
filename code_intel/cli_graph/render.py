@@ -6,6 +6,8 @@ import os
 import sys
 from typing import Any
 
+from code_intel.mcp.tools.impact import tier_limits
+
 try:  # rich comes with mcp[cli] (via typer); keep a plain fallback so the CLI never depends on it.
     from rich.console import Console
     from rich.table import Table
@@ -102,10 +104,10 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
             note += " It is public API: outside callers are likely."
         out.line(note, style="dim")
     out.line()
-    for key, rows in d["tiers"].items():
+    for (key, rows), most in zip(d["tiers"].items(), tier_limits(limit, c["will_break"]), strict=True):
         if not rows:
             continue
-        shown = rows[:limit]
+        shown = rows[:most]
         out.table(
             f"{TIER_LABEL[key]} ({len(rows)})", ["symbol", "kind", "where", "depth", "via", "conf"],
             [[label(r), r["kind"], loc(r), r["depth"], r["via"], f"{r['confidence']:.2f}"] for r in shown],
@@ -236,13 +238,13 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
         out.table(f"Callers outside the diff ({len(oc)}): check these", ["caller", "where", "tier", "calls", "via"],
                   [[label(x), loc(x), TIER_LABEL[x["tier"]], ", ".join(x["reaches"][:3]), x["via"]] for x in shown],
                   styles=[TIER_STYLE[x["tier"]] for x in shown], more=len(oc) - len(shown))
-    for key in ("will_break", "likely_affected", "may_need_testing"):
-        # Indirect dependents (direct ones outside the diff are listed above).
-        rows = [x for x in r["tiers"][key] if x["depth"] > 1 or x["in_diff"]]
+    # The direct ones outside the diff are listed above. What is left of "will break" is direct, inside the diff.
+    rest = {key: [x for x in rows if x["depth"] > 1 or x["in_diff"]] for key, rows in r["tiers"].items()}
+    for (key, rows), most in zip(rest.items(), tier_limits(limit, len(rest["will_break"])), strict=True):
         if not rows:
             continue
-        shown = rows[:limit]
-        out.table(f"{TIER_LABEL[key]}, indirect ({len(rows)})", ["symbol", "where", "depth", "reaches"],
+        shown = rows[:most]
+        out.table(f"{TIER_LABEL[key]}, {'in the diff' if key == 'will_break' else 'indirect'} ({len(rows)})", ["symbol", "where", "depth", "reaches"],
                   [[label(x), loc(x), x["depth"], ", ".join(x["reaches"][:3])] for x in shown],
                   styles=[TIER_STYLE[key]] * len(shown), more=len(rows) - len(shown))
     if r["dead_code"]:

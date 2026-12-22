@@ -13,6 +13,7 @@ import math
 from collections.abc import Callable, Container, Iterator
 from typing import Any, NamedTuple, TypeVar
 
+from code_intel.constants import CONSTRUCTOR_INIT
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.scope import SCOPE_VALUES, ScopeType
 
@@ -109,6 +110,11 @@ class ServingGraph:
         confidence = _numbers(_contiguous(edges.column(3)))
         self.outgoing = _Adjacency(starts, ends, kinds, confidence, len(self.ids))
         self.incoming = _Adjacency(ends, starts, kinds, confidence, len(self.ids))
+        built = db.query(
+            "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE a.kind = 'Class' AND r.type = 'CALLS' "
+            f"AND r.metadata CONTAINS '{CONSTRUCTOR_INIT}' RETURN a.id, b.id"
+        )
+        self.constructs = {(a, b) for a, b in built}
 
     def _row(self, index: int) -> Row:
         # The starting symbol of a query may have been reached as a neighbour
@@ -268,6 +274,7 @@ class ServingGraph:
                 "via": kind,
                 "is_test": bool(n.is_test),
                 "confidence": (1.0 if conf is None else conf) * weights[kind],
+                "constructs": (n.id, sid) in self.constructs,
             }
             for sid in targets
             for n, kind, conf in self._edges(sid, self.incoming, weights, project=self._impact_symbol)

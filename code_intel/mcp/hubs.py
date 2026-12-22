@@ -5,11 +5,12 @@ import logging
 from collections import defaultdict
 from pathlib import Path
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import CONSTRUCTOR_INIT, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.impact import _traverse, dependent_weight, is_dependent_edge
 
 _FILE = "hot_graph.json"
+_VERSION = 3  # 2: only a direct use is in WILL BREAK (the tiers are stored); 3: a constructor is known by its edge
 _LIMIT = 8
 _MAX_ROWS = 8192
 
@@ -18,6 +19,7 @@ def save_hubs(graph: KnowledgeGraph, directory: Path):
     """Precompute the default depth for the highest fan-in functions and methods."""
     reverse = defaultdict(dict)
     processes = defaultdict(dict)
+    constructs = set()
     for e in graph.iter_edges():
         if e.type == EdgeType.STEP_IN_PROCESS:
             proc = graph.get_node(e.target_id)
@@ -30,6 +32,8 @@ def save_hubs(graph: KnowledgeGraph, directory: Path):
             key = e.source_id, e.type.value
             if key not in incoming or incoming[key] < e.confidence:
                 incoming[key] = e.confidence
+            if (e.metadata or {}).get("resolution_tier") == CONSTRUCTOR_INIT:
+                constructs.add((e.source_id, e.target_id))
 
     def callers_for(ids):
         for target in ids:
@@ -40,6 +44,7 @@ def save_hubs(graph: KnowledgeGraph, directory: Path):
                     "file_path": node.file_path, "start_line": node.start_line,
                     "confidence": confidence * dependent_weight(kind),
                     "target_id": target, "via": kind, "is_test": bool(node.is_test),
+                    "constructs": (source, target) in constructs,
                 }
 
     candidates = [key for key, incoming in reverse.items() if len(incoming) >= 2
@@ -52,7 +57,7 @@ def save_hubs(graph: KnowledgeGraph, directory: Path):
         if size <= remaining:
             hubs[key] = tiers
             remaining -= size
-    data = {"version": 1, "hubs": hubs, "processes": {k: list(v.values()) for k, v in processes.items()}}
+    data = {"version": _VERSION, "hubs": hubs, "processes": {k: list(v.values()) for k, v in processes.items()}}
     (directory / _FILE).write_text(json.dumps(data, separators=(",", ":")))
 
 
@@ -62,7 +67,7 @@ def load_hubs(directory: Path):
     if file.is_file():
         try:
             data = json.loads(file.read_text())
-            if data["version"] == 1:
+            if data["version"] == _VERSION:
                 return data["hubs"], data["processes"]
         except (KeyError, ValueError, OSError, TypeError):
             logging.getLogger(__name__).warning("Ignoring invalid graph shortcuts at %s", file)

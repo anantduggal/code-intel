@@ -134,6 +134,7 @@ def test_impact_visits_skip_large_fields_until_explicit_lookup(tmp_path):
                     "via": "CALLS",
                     "is_test": True,
                     "confidence": 0.375,
+                    "constructs": False,
                 }
             ]
             assert snap.callees(["test"]) == [("seed", "seed", "Function", "a.py", None, 0.75)]
