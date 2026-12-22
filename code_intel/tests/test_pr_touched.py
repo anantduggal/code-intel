@@ -37,7 +37,7 @@ class Cart:
         self.items.insert(0, item)
 
     def size(self):
-        return len(self.items)
+        return len(self.items), self.currency
 
 
 def log(value):

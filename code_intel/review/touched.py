@@ -15,11 +15,12 @@ from typing import Any
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
-from code_intel.review.checks import Index, lines_outside, own_span, qual_of
+from code_intel.review.checks import Index, class_id_of, lines_outside, own_span, qual_of
 from code_intel.review.coverage import coverage
 from code_intel.review.engine import parse_range
 from code_intel.review.linemap import Diff, git_diff
-from code_intel.review.own_code import Definition, python_code, quiet_lines
+from code_intel.review.own_code import Definition, dropped_attributes, python_code, quiet_lines
+from code_intel.review.removed_uses import is_dunder
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.snapshot import _plans, resolve_ref
 from code_intel.review.sources import WORKTREE, Snapshot, read_blob
@@ -39,6 +40,7 @@ class TouchedSymbol:
     node: Node
     change: str
     lines: int
+    dropped: frozenset[str] = frozenset()  # a class: all that changed is that these attributes are gone
 
 
 @dataclass(frozen=True)
@@ -55,7 +57,8 @@ def range_diff(repo: Path, spec: str | None) -> Diff:
 
 def touched_symbols(repo: Path, diff: Diff) -> Touched:
     """The symbols *diff* adds, modifies and removes. A class counts only for a line outside its members: a method that
-    changes, comes or goes is listed itself. A file the parser could not read before has its touched symbols modified,
+    changes, comes or goes is listed itself. A dunder method that goes changes its class too, because code uses it without
+    naming it (``with``, ``==``). A file the parser could not read before has its touched symbols modified,
     never added: nothing says they are new."""
     scratch = ScratchDir.create()
     try:
@@ -74,6 +77,8 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
 
 def _compare(was: _File, now: _File, was_unread: bool, out: Touched) -> None:
     old = {_place(n): n for n in was.symbols}
+    here = {_place(n) for n in now.symbols}
+    lost_dunders = {(class_id_of(m) or "").removeprefix(m.file_path) for p, m in old.items() if p not in here and is_dunder(m.name)}
     for n in now.symbols:
         before = old.pop(_place(n), None)
         if before is None and not was_unread:
@@ -85,8 +90,11 @@ def _compare(was: _File, now: _File, was_unread: bool, out: Touched) -> None:
             modified = code != code_before
         else:
             modified = any(ln not in now.quiet for ln in added) or any(ln not in was.quiet for ln in removed)
-        if modified or added or removed:
-            out.symbols.append(TouchedSymbol(n, "modified" if modified else "text", len(added) or len(removed)))
+        implicit = _place(n) in lost_dunders
+        if modified or added or removed or implicit:
+            dropped = dropped_attributes(was.defined(before), now.defined(n)) if modified and before is not None else frozenset()
+            change = "modified" if modified or implicit else "text"
+            out.symbols.append(TouchedSymbol(n, change, len(added) or len(removed), dropped if not implicit else frozenset()))
     out.removed.extend(old.values())
 
 
@@ -107,15 +115,16 @@ class _File:
             else:
                 self.quiet = quiet_lines(path, source)
 
+    def defined(self, n: Node) -> list[Definition]:
+        return self.definitions.get(qual_of(n.id), [])
+
     def code(self, n: Node) -> list[str] | None:
         """The symbol's code; None when it was not read apart from its text."""
-        found = self.definitions.get(qual_of(n.id))
-        return [d.code for d in found] if found else None
+        return [d.code for d in self.defined(n)] or None
 
     def spans(self, n: Node) -> list[tuple[int, int]]:
         """The symbol's lines: a property's setter is not in its node's span."""
-        found = self.definitions.get(qual_of(n.id))
-        return [(d.first, d.last) for d in found] if found else [own_span(n, self.snap)]
+        return [(d.first, d.last) for d in self.defined(n)] or [own_span(n, self.snap)]
 
     def changed_in(self, n: Node) -> list[int]:
         """The changed lines of the symbol outside its members; a blank line between members is nobody's."""

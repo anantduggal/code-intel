@@ -11,7 +11,7 @@ import ast
 import difflib
 import re
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
@@ -613,7 +613,12 @@ def import_source(ctx: Context, path: str, name: str) -> str | None:
 
 
 def _module_file(ctx: Context, path: str, module: str) -> str | None:
-    """The head file of *module* as imported from *path* (``.core``, ``..pkg.mod``, ``pkg.mod``), or None."""
+    """:func:`module_file` in the head tree."""
+    return module_file(lambda candidate: bool(ctx.head.lines(candidate)), path, module)
+
+
+def module_file(exists: Callable[[str], bool], path: str, module: str) -> str | None:
+    """The file of *module* as imported from *path* (``.core``, ``..pkg.mod``, ``pkg.mod``), or None."""
     dots = len(module) - len(module.lstrip("."))
     parts = [p for p in module.lstrip(".").split(".") if p]
     if dots:
@@ -625,7 +630,7 @@ def _module_file(ctx: Context, path: str, module: str) -> str | None:
         stems = ["/".join(parts), *(f"{root}/{'/'.join(parts)}" for root in ("src", "lib"))]
     for stem in stems:
         for candidate in (f"{stem}.py", f"{stem}/__init__.py"):
-            if ctx.head.lines(candidate.removeprefix("./")):
+            if exists(candidate.removeprefix("./")):
                 return candidate.removeprefix("./")
     return None
 

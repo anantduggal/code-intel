@@ -218,6 +218,14 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
                     ", ".join(f"{ref['file_path']}:{ref['lines'][0]}" if ref["lines"] else ref["file_path"]
                               for ref in x["referenced_by"][:3])] for x in removed[:limit]],
                   styles=["bold red"] * min(limit, len(removed)), more=max(0, len(removed) - limit))
+    unclear = [x for x in r.get("removed", []) if x.get("unclear")]
+    if unclear:
+        out.table(f"Removed names used on objects of unknown class ({c['unclear_uses']} uses): check these",
+                  ["name", "was defined", "used at"],
+                  [[x["name"], f"{x['file_path']}:{x['old_line']} (old)",
+                    ", ".join(f"{ref['file_path']}:{line}" for ref in x["unclear"] for line in ref["lines"][:3])]
+                   for x in unclear[:limit]],
+                  styles=["yellow"] * min(limit, len(unclear)), more=max(0, len(unclear) - limit))
     shown = sorted(r["changed"], key=lambda s: (-(s["callers"] or 0), s["file_path"], s["start_line"] or 0))[:limit]
     out.table(f"Changed symbols ({c['changed']})", ["symbol", "kind", "where", "change", "lines", "callers"],
               [[label(s), s["kind"], loc(s), s["change"], s["lines_changed"], s["callers"]] for s in shown],

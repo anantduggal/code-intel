@@ -142,6 +142,16 @@ def _removed(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     return _list(["#### ⚠️ Removed, but still referenced", ""], ["symbol", "was defined", "still named in"], rows, len(removed) - limit)
 
 
+def _unclear(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
+    unclear = [x for x in r.get("removed", []) if x.get("unclear") and not x.get("covered_by_checks")]
+    if not unclear:
+        return []
+    uses = sum(len(ref["lines"]) for x in unclear for ref in x["unclear"])
+    rows = [[f"`{x['name']}`", f"`{x['file_path']}:{x['old_line']}` (old)", _still_named_in(x["unclear"], links)] for x in unclear[:limit]]
+    intro = [f"#### Removed names used on objects of unknown class ({uses})", "", "The code does not say whether these are the removed ones:", ""]
+    return _list(intro, ["name", "was defined", "used in"], rows, len(unclear) - limit)
+
+
 def _still_named_in(refs: list[dict[str, Any]], links: _Links) -> str:
     """The first three places that still name a removed symbol, then how many more."""
     shown = ", ".join(links.loc(ref["file_path"], ref["lines"][0] if ref["lines"] else None) for ref in refs[:3])
@@ -220,6 +230,7 @@ _SECTIONS: tuple[Callable[[dict[str, Any], _Links, int], list[str]], ...] = (
     _headline,
     _checks,
     _removed,
+    _unclear,
     _outside_callers,
     _changed_symbols,
     _dead_code,

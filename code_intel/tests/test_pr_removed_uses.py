@@ -1,0 +1,324 @@
+"""Code that still uses what a diff removed (``code-intel diff-impact`` end to end).
+
+Each case is a two-commit repository. ``broken`` is what the report puts in "will break" because a removed name is
+gone from under it; ``unclear`` is what it lists without a verdict.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from code_intel.cli_graph.render import Out, render_report
+from code_intel.pr.markdown import render_markdown
+from code_intel.pr.removed import removed_impact
+from code_intel.review.linemap import Diff
+from code_intel.tests.test_pr_report import _report
+
+LIB = """def keep(x):
+    return x
+
+
+def fetch_rate(x):
+    return x
+
+
+class Rule:
+    def apply_rule(self, x):
+        return x
+
+    def other(self):
+        return 1
+
+
+class Special(Rule):
+    def twice(self, x):
+        return x
+"""
+#: LIB without fetch_rate and without Rule.apply_rule
+GONE = LIB.replace("def fetch_rate(x):\n    return x\n\n\n", "").replace("    def apply_rule(self, x):\n        return x\n\n", "")
+
+
+def _impact(tmp_path, base: dict[str, str], head: dict[str, str | None]) -> dict:
+    files = {"lib/__init__.py": "", "app/__init__.py": "", "lib/core.py": LIB, **base}
+    return _report(tmp_path, files, {**files, "lib/core.py": GONE, **head})
+
+
+def _broken(report: dict) -> dict[str, list[str]]:
+    return {r["name"]: r["reaches"] for r in report["tiers"]["will_break"] if r["via"] == "REMOVED"}
+
+
+def _unclear(report: dict) -> list[tuple[str, str, int]]:
+    return [(x["name"], ref["file_path"], line) for x in report["removed"] for ref in x["unclear"] for line in ref["lines"]]
+
+
+FUNCTION_USERS = {
+    "from import": "from lib.core import fetch_rate\n\n\ndef bill(x):\n    return fetch_rate(x)\n",
+    "import as": "from lib.core import fetch_rate as fr\n\n\ndef bill(x):\n    return fr(x)\n",
+    "module attribute": "from lib import core\n\n\ndef bill(x):\n    return core.fetch_rate(x)\n",
+    "dotted module": "import lib.core\n\n\ndef bill(x):\n    return lib.core.fetch_rate(x)\n",
+    "relative import": "from ..lib.core import fetch_rate\n\n\ndef bill(x):\n    return fetch_rate(x)\n",
+    "import inside the function": "def bill(x):\n    from lib.core import fetch_rate\n\n    return fetch_rate(x)\n",
+    "passed as a value": "from lib.core import fetch_rate\n\n\ndef bill(x):\n    return map(fetch_rate, x)\n",
+    "getattr": "from lib import core\n\n\ndef bill(x):\n    return getattr(core, 'fetch_rate')(x)\n",
+    "a patched path": "from unittest import mock\n\n\ndef bill(x):\n    with mock.patch('lib.core.fetch_rate'):\n        return x\n",
+    "a decorator": "from lib.core import fetch_rate\n\n\n@fetch_rate\ndef bill(x):\n    return x\n",
+}
+
+
+@pytest.mark.parametrize("user", FUNCTION_USERS.values(), ids=FUNCTION_USERS)
+def test_code_that_still_uses_a_removed_function_will_break(tmp_path, user):
+    report = _impact(tmp_path, {"app/bill.py": user}, {})
+    assert _broken(report) == {"bill": ["fetch_rate"]}
+    assert [r["name"] for r in report["outside_callers"]] == ["bill"]
+    (gone,) = (x for x in report["removed"] if x["name"] == "fetch_rate")
+    assert [ref["file_path"] for ref in gone["referenced_by"]] == ["app/bill.py"]
+
+
+@pytest.mark.parametrize("user", ["from import", "module attribute", "relative import"])
+def test_a_user_of_a_module_that_was_deleted_will_break(tmp_path, user):
+    base = {"lib/keep.py": "def keep(x):\n    return x\n", "app/bill.py": FUNCTION_USERS[user]}
+    assert _broken(_impact(tmp_path, base, {"lib/core.py": None})) == {"bill": ["fetch_rate"]}
+
+
+def test_a_user_in_the_file_the_function_was_removed_from_will_break(tmp_path):
+    extra = "\n\ndef local(x):\n    return fetch_rate(x)\n"
+    assert _broken(_impact(tmp_path, {"lib/core.py": LIB + extra}, {"lib/core.py": GONE + extra})) == {"local": ["fetch_rate"]}
+
+
+def test_a_changed_function_that_still_uses_the_removed_one_will_break(tmp_path):
+    user = FUNCTION_USERS["from import"]
+    report = _impact(
+        tmp_path, {"app/bill.py": user}, {"app/bill.py": user.replace("(x)\n", "(x) + 1\n").replace("def bill(x) + 1", "def bill(x)")}
+    )
+    assert _broken(report) == {"bill": ["fetch_rate"]}
+
+
+def test_a_user_reached_through_a_package_that_dropped_the_name_will_break(tmp_path):
+    base = {
+        "lib/__init__.py": "from lib.core import fetch_rate, keep\n",
+        "app/bill.py": "import lib\n\n\ndef bill(x):\n    return lib.fetch_rate(x)\n",
+    }
+    assert _broken(_impact(tmp_path, base, {"lib/__init__.py": "from lib.core import keep\n"})) == {"bill": ["fetch_rate"]}
+
+
+STILL_FINE = {
+    "the old module imports it from the new one": (
+        {"app/bill.py": FUNCTION_USERS["from import"]},
+        {"lib/rates.py": "def fetch_rate(x):\n    return x\n", "lib/core.py": "from lib.rates import fetch_rate\n\n\n" + GONE},
+    ),
+    "an alias keeps the name": ({"app/bill.py": FUNCTION_USERS["from import"]}, {"lib/core.py": GONE + "\n\nfetch_rate = keep\n"}),
+    "a module __getattr__": (
+        {"app/bill.py": FUNCTION_USERS["from import"]},
+        {"lib/core.py": GONE + "\n\ndef __getattr__(name):\n    return keep\n"},
+    ),
+    "a local variable of that name": ({"app/bill.py": "def bill(x):\n    fetch_rate = x\n    return fetch_rate\n"}, {}),
+    "a parameter of that name": ({"app/bill.py": "def bill(fetch_rate):\n    return fetch_rate(1)\n"}, {}),
+    "another library's function": ({"app/bill.py": "from vendor import fetch_rate\n\n\ndef bill(x):\n    return fetch_rate(x)\n"}, {}),
+    "a comment and a docstring": ({"app/bill.py": "def bill(x):\n    'like fetch_rate'\n    return x  # fetch_rate\n"}, {}),
+}
+
+
+@pytest.mark.parametrize(("base", "head"), STILL_FINE.values(), ids=STILL_FINE)
+def test_code_that_does_not_use_the_removed_function_is_not_listed(tmp_path, base, head):
+    report = _impact(tmp_path, base, head)
+    assert _broken(report) == {} and _unclear(report) == []
+
+
+METHOD_USERS = {
+    "self": "from lib.core import Rule\n\n\nclass Mine(Rule):\n    def bill(self, x):\n        return self.apply_rule(x)\n",
+    "self, two classes down": "from lib.core import Special\n\n\nclass Mine(Special):\n    def bill(self, x):\n        return self.apply_rule(x)\n",
+    "super": "from lib.core import Rule\n\n\nclass Mine(Rule):\n    def bill(self, x):\n        return super().apply_rule(x)\n",
+    "cls": "from lib.core import Rule\n\n\nclass Mine(Rule):\n    @classmethod\n    def bill(cls, x):\n        return cls.apply_rule(x)\n",
+    "an override that calls super": "from lib.core import Rule\n\n\nclass Mine(Rule):\n    def apply_rule(self, x):\n        return super().apply_rule(x)\n",
+    "a new object": "from lib.core import Rule\n\n\ndef bill(x):\n    return Rule().apply_rule(x)\n",
+    "a variable": "from lib.core import Rule\n\n\ndef bill(x):\n    rule = Rule()\n    return rule.apply_rule(x)\n",
+    "an annotated parameter": "from lib.core import Rule\n\n\ndef bill(rule: Rule | None, x):\n    return rule.apply_rule(x)\n",
+    "the class": "from lib.core import Rule\n\n\ndef bill(x):\n    return Rule.apply_rule(None, x)\n",
+    "a mixin beside the class": "from lib.core import Rule\n\n\nclass Mix:\n    def bill(self, x):\n        return self.apply_rule(x)\n\n\nclass Mine(Mix, Rule):\n    pass\n",
+}
+#: Another class with a method of that name, so the name alone proves nothing.
+TWIN = {"app/twin.py": "class Twin:\n    def apply_rule(self, x):\n        return x\n"}
+
+
+@pytest.mark.parametrize("user", METHOD_USERS.values(), ids=METHOD_USERS)
+def test_a_receiver_whose_class_lost_the_method_will_break(tmp_path, user):
+    report = _impact(tmp_path, {**TWIN, "app/bill.py": user}, {})
+    assert list(_broken(report).values()) == [["apply_rule"]]
+    assert _unclear(report) == []
+
+
+METHOD_FINE = {
+    "a class that defines it": "from lib.core import Rule\n\n\nclass Mine(Rule):\n    def apply_rule(self, x):\n        return x\n\n    def bill(self, x):\n        return self.apply_rule(x)\n",
+    "an attribute set on the object": "from lib.core import Rule\n\n\nclass Mine(Rule):\n    def __init__(self, f):\n        self.apply_rule = f\n\n    def bill(self, x):\n        return self.apply_rule(x)\n",
+    "an unrelated class": "class Mine:\n    def bill(self, x):\n        return self.apply_rule(x)\n",
+    "an unrelated object": "from app.twin import Twin\n\n\ndef bill(x):\n    return Twin().apply_rule(x)\n",
+    "another library's module": "import vendor\n\n\ndef bill(x):\n    return vendor.apply_rule(x)\n",
+}
+
+
+@pytest.mark.parametrize("user", METHOD_FINE.values(), ids=METHOD_FINE)
+def test_a_receiver_that_still_has_the_method_is_not_listed(tmp_path, user):
+    report = _impact(tmp_path, {**TWIN, "app/bill.py": user}, {})
+    assert _broken(report) == {} and _unclear(report) == []
+
+
+def test_a_receiver_that_now_gets_the_inherited_method_is_likely_affected(tmp_path):
+    lib = "class Base:\n    def rate(self):\n        return 1\n\n\nclass Rule(Base):\n    def rate(self):\n        return 2\n\n    def other(self):\n        return 1\n"
+    base = {"lib/core.py": lib, "app/bill.py": "from lib.core import Rule\n\n\ndef bill():\n    return Rule().rate()\n"}
+    report = _impact(tmp_path, base, {"lib/core.py": lib.replace("    def rate(self):\n        return 2\n\n", "")})
+    assert _broken(report) == {}
+    assert [(r["name"], r["via"]) for r in report["tiers"]["likely_affected"]] == [("bill", "REMOVED")]
+
+
+UNSETTLED = {
+    "an object of unknown class": (TWIN, "def bill(rules, x):\n    for rule in rules:\n        rule.apply_rule(x)\n", 3),
+    "a base outside the repository": (
+        {},
+        "from lib.core import Rule\nfrom vendor import Thing\n\n\nclass Mine(Rule, Thing):\n    def bill(self, x):\n        return self.apply_rule(x)\n",
+        7,
+    ),
+    "a hook that subclasses define": (
+        {"app/sub.py": "from app.bill import Mine\n\n\nclass Sub(Mine):\n    def apply_rule(self, x):\n        return x\n"},
+        METHOD_USERS["self"],
+        6,
+    ),
+}
+
+
+@pytest.mark.parametrize(("extra", "user", "line"), UNSETTLED.values(), ids=UNSETTLED)
+def test_a_use_the_code_cannot_settle_is_listed_and_counted_not_called_broken(tmp_path, extra, user, line):
+    report = _impact(tmp_path, {**extra, "app/bill.py": user}, {})
+    assert _broken(report) == {}
+    assert _unclear(report) == [("apply_rule", "app/bill.py", line)]
+    assert (report["counts"]["unclear_uses"], report["counts"]["removed_referenced"]) == (1, 0)
+
+
+def test_a_use_is_counted_once_when_two_classes_lost_a_method_of_its_name(tmp_path):
+    lib = LIB.replace("    def twice(self, x):", "    def apply_rule(self, x):\n        return x + 1\n\n    def twice(self, x):")
+    user = UNSETTLED["an object of unknown class"][1]
+    report = _impact(tmp_path, {**TWIN, "lib/core.py": lib, "app/bill.py": user}, {})
+    assert _unclear(report) == [("apply_rule", "app/bill.py", 3)] and report["counts"]["unclear_uses"] == 1
+
+
+def test_a_common_method_name_says_nothing_once_its_class_is_gone(tmp_path):
+    lib = LIB + "\n\nclass Pager:\n    def write(self, x):\n        return x\n"
+    report = _impact(tmp_path, {"lib/core.py": lib, "app/bill.py": "def bill(f, x):\n    f.write(x)\n"}, {"lib/core.py": LIB})
+    assert _unclear(report) == [] and _broken(report) == {}
+
+
+def test_a_name_defined_nowhere_else_breaks_an_object_of_unknown_class(tmp_path):
+    assert _broken(_impact(tmp_path, {"app/bill.py": UNSETTLED["an object of unknown class"][1]}, {})) == {"bill": ["apply_rule"]}
+
+
+def test_a_removal_whose_users_were_all_updated_lists_nobody(tmp_path):
+    report = _impact(
+        tmp_path,
+        {"app/bill.py": FUNCTION_USERS["from import"]},
+        {"app/bill.py": "from lib.core import keep\n\n\ndef bill(x):\n    return keep(x)\n"},
+    )
+    assert _broken(report) == {} and report["counts"]["removed_referenced"] == 0
+
+
+def test_a_module_level_use_is_named_by_file_and_line(tmp_path):
+    report = _impact(tmp_path, {"app/bill.py": "from lib.core import fetch_rate\n\nRATE = fetch_rate(1)\n"}, {})
+    (gone,) = (x for x in report["removed"] if x["name"] == "fetch_rate")
+    assert gone["referenced_by"] == [{"file_path": "app/bill.py", "lines": [1, 3]}]
+    assert report["counts"]["removed_referenced"] == 1
+
+
+def test_the_removed_section_lists_what_is_gone_everywhere_or_still_used_most_used_first(tmp_path):
+    lib = (
+        LIB
+        + "\n\ndef unused(x):\n    return x\n\n\ndef moved(x):\n    return x\n\n\nclass Box:\n    def __len__(self):\n        return 1\n"
+    )
+    head = {"lib/core.py": GONE + "\n\nclass Box:\n    size = 1\n", "lib/new.py": "def moved(x):\n    return x\n"}
+    report = _impact(tmp_path, {"lib/core.py": lib, "app/bill.py": FUNCTION_USERS["from import"]}, head)
+    # not listed: moved, which is defined elsewhere and used nowhere, and __len__, which code uses without naming it
+    assert [(x["name"], x["old_line"]) for x in report["removed"]] == [("fetch_rate", 5), ("apply_rule", 10), ("unused", 22)]
+
+
+def test_nothing_removed_queries_nothing():
+    class NoQueries:
+        def query(self, *_):
+            raise AssertionError("no query expected")
+
+    assert removed_impact(NoQueries(), ".", Diff("a", "b"), []).listed == []
+
+
+def test_the_terminal_and_the_comment_say_where_an_unclear_use_is(tmp_path, capsys):
+    report = _impact(tmp_path, {**TWIN, "app/bill.py": UNSETTLED["an object of unknown class"][1]}, {})
+    render_report(Out(color=False), report, 15)
+    for text in (capsys.readouterr().out, render_markdown(report)):
+        assert "objects of unknown class" in text and "apply_rule" in text and "app/bill.py:3" in text
+
+
+# -- what a class loses ------------------------------------------------------------------------------------------
+
+STORE = """class Store:
+    FLAGS = 1
+    limit: int = 5
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+    def save(self):
+        return 1
+"""
+STORE_USER = {"app/use.py": "from lib.store import Store\n\n\ndef use():\n    return Store().save()\n"}
+
+
+@pytest.mark.parametrize(
+    ("old", "extra", "affected"),
+    [
+        ("    FLAGS = 1\n", {}, False),
+        ("    FLAGS = 1\n", {"app/flags.py": "def flags(s):\n    return s.FLAGS\n"}, True),
+        ("    limit: int = 5\n", {}, True),
+        ("    def __enter__(self):\n        return self\n\n", {}, True),
+    ],
+    ids=["an attribute nobody reads", "an attribute somebody reads", "an annotated field", "a dunder method"],
+)
+def test_what_a_class_loses_reaches_its_users_unless_nobody_can_notice(tmp_path, old, extra, affected):
+    base = {"lib/store.py": STORE, **STORE_USER, **extra}
+    assert STORE.count(old) == 1
+    report = _impact(tmp_path, base, {"lib/store.py": STORE.replace(old, "")})
+    assert ("use" in {r["name"] for rows in report["tiers"].values() for r in rows}) is affected
+    assert "Store" in {c["name"] for c in report["changed"]}
+
+
+def test_an_attribute_a_base_outside_the_repository_may_read_still_counts(tmp_path):
+    store = STORE.replace("class Store:", "class Store(View):").replace("class", "from vendor import View\n\n\nclass", 1)
+    report = _impact(tmp_path, {"lib/store.py": store, **STORE_USER}, {"lib/store.py": store.replace("    FLAGS = 1\n", "")})
+    assert "use" in {r["name"] for rows in report["tiers"].values() for r in rows}
+
+
+# -- TypeScript ----------------------------------------------------------------------------------------------------
+
+
+def test_a_removed_typescript_function_is_named_where_it_is_still_used(tmp_path):
+    from code_intel.review.removed_uses import Verdict, removed_uses
+    from code_intel.review.touched import range_diff, touched_symbols
+    from code_intel.tests.graph_fixture import write_repo
+    from code_intel.tests.review_fixture import git
+
+    class NoGraph:
+        def query(self, text, _params=None):
+            return [["src/a.ts"], ["src/b.ts"]] if "'File'" in text else []
+
+    root = tmp_path / "repo"
+    write_repo(
+        root,
+        {
+            "src/a.ts": "export function keep() { return 1; }\nexport function legacyRate() { return 1; }\n",
+            "src/b.ts": "import {legacyRate} from './a';\n// legacyRate is old\nexport function bill() { return legacyRate(); }\n",
+        },
+    )
+    git(root, "commit", "-q", "-m", "base")
+    write_repo(root, {"src/a.ts": "export function keep() { return 1; }\n"})
+    git(root, "commit", "-q", "-am", "head")
+    diff = range_diff(root, "HEAD~1..HEAD")
+    (gone,) = touched_symbols(root, diff).removed
+    uses = removed_uses(NoGraph(), root, diff, [gone])[gone.id]
+    assert [(u.path, u.line, u.verdict) for u in uses] == [("src/b.ts", 1, Verdict.BROKEN), ("src/b.ts", 3, Verdict.BROKEN)]

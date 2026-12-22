@@ -1,4 +1,4 @@
-"""Read a git diff at hunk level, and find in the graph what it touches and what it deletes.
+"""Read a git diff at hunk level, and find in the graph what it touches.
 
 ``detect_changes`` maps a changed *file* to every symbol in it. A review wants the symbols whose lines changed:
 a one-line fix in a 40-function module touches one function, not 40. This module parses ``git diff -U0`` into
@@ -7,7 +7,6 @@ per-file line ranges; :mod:`code_intel.review.touched` says which symbols those 
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -18,10 +17,6 @@ from code_intel.review.touched import TouchedSymbol
 
 _GIT_LINE = re.compile(r"^diff --git a/(.*) b/(.*)$")
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
-# A definition on a removed line: Python def/class, JS/TS function/class, Go func (with or without a receiver).
-_DEF = re.compile(
-    r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:def|class|function\*?|func)\s+(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)"
-)
 _SYMBOL_KINDS = ("Function", "Method", "Class")
 
 
@@ -39,8 +34,6 @@ class FileDiff:
     old_ranges: list[tuple[int, int]] = field(default_factory=list)  # removed line spans on the old side
     added_lines: int = 0
     removed_lines: int = 0
-    removed_defs: list[tuple[str, int]] = field(default_factory=list)  # (name, old line) of definitions on removed lines
-    added_defs: set[str] = field(default_factory=set)  # names defined on added lines
 
 
 def git_diff_args(spec: str | None) -> list[str]:
@@ -88,17 +81,16 @@ def parse_unified_diff(text: str) -> list[FileDiff]:
     Lines are split with ``str.splitlines``, which also splits on characters such as U+2028 inside a line of code.
     """
     files: list[FileDiff] = []
-    old_line: int | None = None  # the old-side number of the next removed line; None until the file's first hunk
+    in_hunk = False  # past the file's first hunk header
     for line in text.splitlines():
         if line.startswith("diff --git "):
             files.append(_file_from(line))
-            old_line = None
-        elif not files:
+            in_hunk = False
+        elif not files or (in_hunk and line.startswith(("-", "+"))):
             continue
-        elif old_line is not None and line.startswith(("-", "+")):
-            old_line = _read_hunk_line(files[-1], line, old_line)
         elif line.startswith("@@") and (hunk := _HUNK.match(line)):
-            old_line = _start_hunk(files[-1], hunk)
+            _start_hunk(files[-1], hunk)
+            in_hunk = True
         else:
             _read_header(files[-1], line)
     for f in files:
@@ -118,28 +110,11 @@ def _file_from(git_line: str) -> FileDiff:
     return FileDiff(path=paths.group(2), old_path=paths.group(1), status="modified")
 
 
-def _read_hunk_line(cur: FileDiff, line: str, old_line: int) -> int:
-    """Note the definition on a removed or added line.
-
-    Returns the old-side number of the next removed line.
-    """
-    code = line[1:]
-    defined = _DEF.match(code)
-    if line[0] == "+":
-        if defined:
-            cur.added_defs.add(defined.group(1))
-        return old_line
-    if defined:
-        cur.removed_defs.append((defined.group(1), old_line))
-    return old_line + 1
-
-
-def _start_hunk(cur: FileDiff, hunk: re.Match[str]) -> int:
+def _start_hunk(cur: FileDiff, hunk: re.Match[str]) -> None:
     """Count and record a hunk's line spans from its ``@@ -a,b +c,d @@`` header.
 
     A missing length is 1. A pure deletion (``+c,0``) has no new lines: line ``c``, which it follows, is recorded in
-    ``deletions``, unless the deletion is at the top of the file (``c`` is 0). Returns ``a``: the old-side
-    number of the hunk's first removed line (for a pure insertion, the line before it; nothing is counted from it).
+    ``deletions``, unless the deletion is at the top of the file (``c`` is 0).
     """
     old_from, old_count, new_from, new_count = hunk.groups()
     old_start, new_start = int(old_from), int(new_from)
@@ -153,7 +128,6 @@ def _start_hunk(cur: FileDiff, hunk: re.Match[str]) -> int:
         cur.ranges.append((new_start, new_start + new_len - 1))
     elif new_start > 0:
         cur.deletions.append(new_start)
-    return old_start
 
 
 def _read_header(cur: FileDiff, line: str) -> None:
@@ -226,61 +200,3 @@ def line_in_diff(diffs: list[FileDiff], file_path: str, line: int | None) -> boo
             return False
         return any(lo <= line <= hi for lo, hi in d.ranges)
     return False
-
-
-def removed_definitions(adapter: Any, diffs: list[FileDiff]) -> list[dict[str, Any]]:
-    """Definitions the diff deletes that the new graph no longer has anywhere, with the files that still name them.
-
-    The new-side graph has no node for a deleted function, so its callers have no edge to follow. Instead: a name
-    defined on a removed line, not defined again on an added line of the same file and defined nowhere in the graph,
-    is removed; a file whose
-    code still reads that name (the parser's ``name_reads``) probably breaks. A rename shows as removed + added.
-    """
-    cands = _removed_names(diffs)
-    if not cands:
-        return []
-    names = sorted(cands)
-    rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.name IN $names AND n.kind IN ['Function', 'Method', 'Class'] RETURN DISTINCT n.name",
-        {"names": names},
-    )
-    still_defined = {r[0] for r in rows}
-    gone = [cands[n] for n in names if n not in still_defined]
-    if not gone:
-        return []
-    refs = name_references(adapter, [g["name"] for g in gone])
-    for g in gone:
-        g["referenced_by"] = [r for r in refs.get(g["name"], []) if r["file_path"] != g["file_path"]]
-    return sorted(gone, key=lambda g: (-len(g["referenced_by"]), g["file_path"], g["old_line"]))
-
-
-def _removed_names(diffs: list[FileDiff]) -> dict[str, dict[str, Any]]:
-    """Each name defined on a removed line and not defined again by the same file's added lines, where it first was.
-
-    Dunder names (``__init__``, ``__eq__``) are left out: the check goes by name, and many classes share a dunder
-    name, so it cannot tell which one went.
-    """
-    cands: dict[str, dict[str, Any]] = {}
-    for d in diffs:
-        for name, old_line in d.removed_defs:
-            if name not in d.added_defs and not (name.startswith("__") and name.endswith("__")):
-                cands.setdefault(name, {"name": name, "file_path": d.old_path or d.path, "old_line": old_line})
-    return cands
-
-
-def name_references(adapter: Any, names: list[str]) -> dict[str, list[dict[str, Any]]]:
-    """Files whose code reads each name, with the lines (from File-node ``name_reads`` metadata)."""
-    out: dict[str, list[dict[str, Any]]] = {n: [] for n in names}
-    for name in names:
-        rows = adapter.query(
-            "MATCH (f:CodeNode) WHERE f.kind = 'File' AND f.metadata CONTAINS $needle RETURN f.file_path, f.metadata",
-            {"needle": f'"{name}": ['},
-        )
-        for fp, meta in rows:
-            try:
-                lines = (json.loads(meta) if meta else {}).get("name_reads", {}).get(name)
-            except (TypeError, ValueError):
-                lines = None
-            if lines:
-                out[name].append({"file_path": fp, "lines": sorted(lines)[:5]})
-    return out

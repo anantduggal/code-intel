@@ -1,0 +1,92 @@
+"""What a diff removed and who still uses it, as the report shows it: the ``removed`` section and rows for the tiers."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from code_intel.models import Node
+from code_intel.pr.diff import symbols_in_files
+from code_intel.review.linemap import Diff
+from code_intel.review.removed_uses import Use, Verdict, is_dunder, removed_uses
+
+#: Confidence of a row, by what is known: the name is gone from there; only the name says so; a base's method answers now.
+_PROVEN, _BY_NAME, _REBOUND = 1.0, 0.7, 0.5
+
+
+@dataclass
+class RemovedImpact:
+    listed: list[dict[str, Any]]  # the report's ``removed`` section
+    users: dict[str, dict[str, Any]]  # symbol id -> its row, with ``path_confidence`` and the names it uses
+
+
+def removed_impact(adapter: Any, repo: str, diff: Diff, removed: list[Node]) -> RemovedImpact:
+    """The *removed* definitions that the graph no longer has anywhere or that something still uses, most used first:
+    ``referenced_by`` is where the code breaks, ``unclear`` where it names it on an object of a class it does not tell.
+    """
+    if not removed:
+        return RemovedImpact([], {})
+    uses = removed_uses(adapter, Path(repo), diff, removed)
+    gone = _defined_nowhere(adapter, sorted({n.name for n in removed}))
+    listed = []
+    told: set[tuple[str, str, int]] = set()  # one unclear use, though several classes lost a method of its name
+    for n in removed:
+        found = uses.get(n.id, [])
+        unclear = {(n.name, u.path, u.line): u for u in found if u.verdict is Verdict.UNCLEAR}
+        entry = {
+            "name": n.name,
+            "file_path": n.file_path,
+            "old_line": n.start_line,
+            "referenced_by": _by_file(u for u in found if u.verdict is Verdict.BROKEN),
+            "unclear": _by_file(u for key, u in unclear.items() if key not in told),
+        }
+        told |= unclear.keys()
+        if entry["referenced_by"] or entry["unclear"] or (n.name in gone and not is_dunder(n.name)):
+            listed.append(entry)
+    listed.sort(key=lambda g: (-len(g["referenced_by"]), -len(g["unclear"]), g["file_path"], g["old_line"] or 0))
+    return RemovedImpact(listed, _users(adapter, {n.id: n.name for n in removed}, uses))
+
+
+def _defined_nowhere(adapter: Any, names: list[str]) -> set[str]:
+    rows = adapter.query(
+        "MATCH (n:CodeNode) WHERE n.name IN $names AND n.kind IN ['Function', 'Method', 'Class'] RETURN DISTINCT n.name",
+        {"names": names},
+    )
+    return set(names) - {r[0] for r in rows}
+
+
+def _by_file(uses: Any) -> list[dict[str, Any]]:
+    lines: dict[str, set[int]] = {}
+    for u in uses:
+        lines.setdefault(u.path, set()).add(u.line)
+    return [{"file_path": path, "lines": sorted(at)} for path, at in sorted(lines.items())]
+
+
+def _users(adapter: Any, names: dict[str, str], uses: dict[str, list[Use]]) -> dict[str, dict[str, Any]]:
+    """The symbols whose code holds the uses that break or change; a use at module level is in no symbol."""
+    settled = [(nid, u) for nid, found in uses.items() for u in found if u.verdict is not Verdict.UNCLEAR]
+    symbols: dict[str, list[dict[str, Any]]] = {}
+    for s in symbols_in_files(adapter, sorted({u.path for _, u in settled})):
+        symbols.setdefault(s["file_path"], []).append(s)
+    out: dict[str, dict[str, Any]] = {}
+    for nid, use in settled:
+        at = _around(symbols.get(use.path, []), use)
+        if at is None or at["id"] == nid:
+            continue
+        confidence = _REBOUND if use.verdict is Verdict.REBOUND else _PROVEN if use.certain else _BY_NAME
+        row = out.setdefault(at["id"], {**at, "depth": 1, "via": "REMOVED", "path_confidence": confidence, "uses": set()})
+        row["path_confidence"] = max(row["path_confidence"], confidence)
+        row["uses"].add(names[nid])
+    return out
+
+
+def _around(symbols: list[dict[str, Any]], use: Use) -> dict[str, Any] | None:
+    """The innermost symbol of the file that holds the use."""
+    if use.owners:
+        by_line = {s["start_line"]: s for s in symbols}
+        return next((by_line[line] for line in reversed(use.owners) if line in by_line), None)
+    if use.path.endswith((".py", ".pyi")):
+        return None
+    inside = [s for s in symbols if (s["start_line"] or 0) <= use.line <= (s["end_line"] or 0)]
+    return max(inside, key=lambda s: s["start_line"], default=None)

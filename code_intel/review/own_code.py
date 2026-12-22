@@ -36,6 +36,20 @@ class Definition:
     code: str
     first: int
     last: int
+    header: str = ""  # a class's code without its body
+    body: tuple[tuple[str, str], ...] = ()  # a class's own statements: (code, the attribute a plain ``x = …`` sets or "")
+
+
+def dropped_attributes(before: list[Definition], after: list[Definition]) -> frozenset[str]:
+    """The plain attributes a class lost, when losing them is all that changed in it; else empty. An annotated one is
+    left out: it can be a field, which shapes the constructor."""
+    if len(before) != 1 or len(after) != 1 or not after[0].header or before[0].header != after[0].header:
+        return frozenset()
+    kept = set(after[0].body)
+    gone = [s for s in before[0].body if s not in kept]
+    if tuple(s for s in before[0].body if s in kept) != after[0].body or not all(name for _, name in gone):
+        return frozenset()
+    return frozenset(name for _, name in gone)
 
 
 def python_code(source: bytes, symbols: set[str]) -> dict[str, list[Definition]] | None:
@@ -68,8 +82,20 @@ class _Definitions(ast.NodeTransformer):
         if name not in self.symbols:
             return node
         first = min([node.lineno, *(d.lineno for d in node.decorator_list)])
-        self.out[name].append(Definition(ast.dump(node), first, node.end_lineno or node.lineno))
+        last = node.end_lineno or node.lineno
+        if isinstance(node, ast.ClassDef):
+            body = tuple((ast.dump(s), _plain_attribute(s)) for s in node.body if not isinstance(s, ast.Pass))
+            header = ast.dump(ast.ClassDef(node.name, node.bases, node.keywords, [], node.decorator_list))
+            self.out[name].append(Definition(ast.dump(node), first, last, header, body))
+        else:
+            self.out[name].append(Definition(ast.dump(node), first, last))
         return None  # its own entry, so no part of the one around it
+
+
+def _plain_attribute(node: ast.stmt) -> str:
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        return node.targets[0].id
+    return ""
 
 
 def quiet_lines(path: str, source: bytes) -> set[int]:
