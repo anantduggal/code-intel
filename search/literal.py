@@ -18,7 +18,7 @@ from pathlib import Path
 
 from code_intel.constants import NodeKind
 from search.symbols import SymbolIndex
-from search.text_repr import resolve_source_path
+from search.text_repr import resolve_source_paths
 
 logger = logging.getLogger(__name__)
 
@@ -73,10 +73,7 @@ class LiteralIndex:
                 self._spans.setdefault(e.file_path, []).append((e.start_line, e.end_line, e.id))
                 files.add(e.file_path)
         texts: dict[str, str] = {}
-        for fp in files:
-            path = resolve_source_path(fp, self._roots)
-            if path is None:
-                continue
+        for fp, path in resolve_source_paths(files, self._roots).items():
             try:
                 texts[fp] = path.read_text(errors="replace")
             except (OSError, ValueError):

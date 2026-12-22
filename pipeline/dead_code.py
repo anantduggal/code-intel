@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import ast
 import logging
-import os
 import re
 import time
 from collections import defaultdict, deque
@@ -33,7 +32,7 @@ from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
-from pipeline.scan import leads_out
+from pipeline.scan import files_named
 from pipeline.unused_imports import mark_dead_imports
 
 logger = logging.getLogger(__name__)
@@ -72,9 +71,6 @@ _DEPRECATED_RE: re.Pattern[str] = re.compile(r"@deprecated")
 
 # Regex to extract function names from Depends() calls
 _DEPENDS_RE: re.Pattern[str] = re.compile(r"Depends\((\w+)")
-
-# Directories to skip when traversing for AGENTS.md files
-_SKIP_DIRS: frozenset[str] = frozenset({".venv", "node_modules", ".git", "__pycache__", ".mypy_cache"})
 
 
 # ---------------------------------------------------------------------------
@@ -902,14 +898,7 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
         Mapping of directory (relative to repo_path) to intent paragraph text.
     """
     intents: dict[str, str] = {}
-    for root, dirs, files in os.walk(repo_path):
-        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
-        if "AGENTS.md" not in files:
-            continue
-
-        agents_file = Path(root) / "AGENTS.md"
-        if leads_out(repo_path, [str(agents_file.relative_to(repo_path))]):
-            continue
+    for agents_file in files_named("AGENTS.md", repo_path):
         try:
             text = agents_file.read_text(encoding="utf-8")
         except OSError:

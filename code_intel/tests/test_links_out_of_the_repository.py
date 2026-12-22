@@ -201,6 +201,7 @@ def test_the_api_and_flag_files_of_a_frontend_are_not_read_through_a_link(tmp_pa
     read = (_extract_api_calls, _extract_fe_flags, _extract_be_flags)
     for path, text in texts.items():
         repo.write(path, text)
+    repo.commit("base")
     assert all(extract(repo.path) for extract in read)  # each reads its file when it is one
     for i, path in enumerate(texts):
         (repo.path / path).rename(tmp_path / f"out{i}")
@@ -362,3 +363,309 @@ def test_a_search_of_a_folder_without_git_follows_no_link_out(tmp_path):
     (tmp_path / "b.py").write_text(INSIDE)
     (tmp_path / "folder/b.py").symlink_to(tmp_path / "b.py")
     assert source_files(tmp_path / "folder") == ["a.py"]
+
+
+HIDDEN = "def key():\n    x = 1\n    return 'hidden-value'\n"
+
+
+@pytest.fixture
+def ignoring(tmp_path) -> GitRepo:
+    """A repository with code in files that git ignores."""
+    repo = GitRepo(tmp_path / "repo")
+    repo.write(".gitignore", "private/\n*.local.py\n.env\n")
+    repo.write("a.py", "from kept.b import key\n\n\ndef one():\n    return key()\n")
+    repo.write("kept/b.py", "def key():\n    return 'ours'\n")
+    repo.commit("base")
+    repo.write("private/b.py", HIDDEN)
+    repo.write("own.local.py", HIDDEN)
+    repo.write(".env", "A = 1\ndef (:\nTOKEN = 'hidden-value'\n")  # as code it does not parse: such a file is shown whole
+    return repo
+
+
+def _link(repo: GitRepo, name: str, target: str) -> None:
+    path = repo.path / name
+    if path.is_dir():
+        shutil.rmtree(path)
+    path.unlink(missing_ok=True)
+    path.symlink_to(target)
+
+
+WAYS = {"folder": ("kept", "private"), "file": ("kept/b.py", "../own.local.py"), "new": ("n.py", "own.local.py"), "whole": ("n.py", ".env")}
+
+
+@pytest.mark.parametrize("name, target", WAYS.values(), ids=WAYS)
+def test_a_model_is_shown_nothing_that_git_ignores(ignoring, name, target):
+    """Git holds the link, never what stands behind it: a key in an ignored file is no part of the change."""
+    from code_intel.review.llm import issues_pass
+
+    _link(ignoring, name, target)
+    ignoring.write("a.py", "from kept.b import key\n\n\ndef one():\n    return key() + '!'\n")
+    report, prompts = review(ignoring.path), []
+    issues_pass(ignoring.path, report, lambda prompt, _model: prompts.append(prompt) or '{"issues": []}')
+    assert len(prompts) == 1 and "return key() + '!'" in prompts[0]
+    assert "hidden-value" not in prompts[0] + repr(report.to_dict())
+    assert any("a file git ignores" in n and name in n for n in report.notes)
+
+
+@pytest.mark.parametrize("name, target", list(WAYS.values())[:3], ids=list(WAYS)[:3])
+def test_a_build_reads_nothing_that_git_ignores_and_names_what_it_left_out(ignoring, name, target):
+    _link(ignoring, name, target)
+    if name == "n.py":
+        ignoring.git("add", name)
+    said, graph = _build(ignoring)
+    assert "hidden-value" not in repr(list(graph.iter_nodes())) and "a file git ignores" in said
+    behind = name if name == "n.py" else "kept/b.py"
+    assert behind not in {n.file_path for n in graph.iter_nodes()} and read_file(ignoring.path, behind) is None
+
+
+def test_only_what_git_ignores_is_left_out_of_the_links_inside(ignoring):
+    ignoring.write("held.local.py", INSIDE)
+    ignoring.git("add", "-f", "held.local.py")  # its name is ignored, the file is not: git holds it
+    ignoring.write("new.txt", INSIDE)  # not committed yet
+    inner = GitRepo(ignoring.path / "inner")  # a repository inside, which says itself what it ignores
+    inner.write(".gitignore", "off.py\n")
+    inner.write("off.py", HIDDEN)
+    inner.write("on.py", INSIDE)
+    links = {
+        "l1.py": "held.local.py", "l2.py": "new.txt", "l3.py": "inner/on.py", "l4.py": "a.py", "l5.py": "absent.py",
+        "x1.py": "own.local.py", "x2.py": "inner/off.py", "x3.py": ".git/config", "x4.py": "x1.py", "x5.py": "private/b.py",
+    }  # fmt: skip
+    for name, target in links.items():
+        (ignoring.path / name).symlink_to(target)
+    assert leads_out(ignoring.path, [*links, "a.py"]) == ["x1.py", "x2.py", "x3.py", "x4.py", "x5.py"]
+    below = ignoring.path / "web"  # a root below the top of the repository
+    below.mkdir()
+    (below / "l.py").symlink_to("../a.py")
+    (below / "x.py").symlink_to("../own.local.py")
+    assert leads_out(below, ["l.py", "x.py"]) == ["x.py"]
+
+
+def test_a_root_that_is_itself_ignored_keeps_its_links_inside(ignoring):
+    """A copy of a project in a folder git ignores: git calls every file in it ignored."""
+    ignoring.write("private/copy/real.py", INSIDE)
+    (ignoring.path / "private/copy/near.py").symlink_to("real.py")
+    (ignoring.path / "private/copy/far.py").symlink_to("../b.py")
+    assert leads_out(ignoring.path / "private/copy", ["near.py", "real.py"]) == []
+
+
+def test_many_links_inside_cost_one_git_call(ignoring, monkeypatch):
+    from pipeline import scan
+
+    ignoring.write("real/deep/c.py", INSIDE)
+    names = [f"l{n}.py" for n in range(20)]
+    for n, name in enumerate(names):
+        (ignoring.path / name).symlink_to("real/deep/c.py" if n % 2 else "a.py")
+    ran, real = [], scan.subprocess.run
+    monkeypatch.setattr(scan.subprocess, "run", lambda *a, **k: ran.append(a) or real(*a, **k))
+    assert leads_out(ignoring.path, ["a.py", *names]) == [] and len(ran) <= 2
+    ran.clear()
+    assert leads_out(ignoring.path, ["a.py", "kept/b.py"]) == [] and not ran  # without a link: none
+
+
+def test_a_plan_quotes_nothing_that_git_ignores(ignoring):
+    from code_intel.contextpack.plan import Target, _code_step
+
+    for path in ("kept/b.py", "private/b.py"):
+        ignoring.write(path, f"def key(strict):\n    if strict == {len(path)}:\n        return 1\n")
+    target = Target("kept/b.py:key:Function", "kept/b.py", "key", 1, 3, (), ("strict",), 0, [])
+    assert "strict == 9" in _code_step(target, ignoring.path)
+    _link(ignoring, "kept", "private")
+    assert "strict ==" not in _code_step(target, ignoring.path)
+
+
+def test_the_notes_for_agents_that_git_ignores_are_not_read(ignoring):
+    """They name communities and explain dead code. Found by a walk of the disk, not in a list of git's."""
+    from pipeline import community, dead_code
+
+    ignoring.write(".gitignore", "private/\nlocal/AGENTS.md\n")
+    for folder, word in (("kept", "ours"), ("local", "hidden-value"), ("private", "hidden-value"), ("new", "ours too")):
+        ignoring.write(f"{folder}/AGENTS.md", f"# Notes\n\nLegacy: {word}.\n")
+    (ignoring.path / "AGENTS.md").symlink_to("private/AGENTS.md")
+    for module in (community, dead_code):
+        assert module._load_agents_intents(ignoring.path) == {"kept": "Legacy: ours.", "new": "Legacy: ours too."}
+
+
+def _repo(path, ignore: str, files: list[str], links: dict[str, str], force: tuple[str, ...] = ()) -> GitRepo:
+    repo = GitRepo(path)
+    repo.write(".gitignore", ignore)
+    for name in files:
+        repo.write(name, "x = 1\n")
+    for name in force:
+        repo.git("add", "-f", name)
+    repo.commit("base")
+    for name, target in links.items():
+        (repo.path / name).symlink_to(target)
+    return repo
+
+
+# What git ignores, the files, the links, those of the links that lead to an ignored file, and the root below the top
+ODD = {
+    "a name that is a pattern to git": (".env\n", [".env", ":(top)b.py", ":x.py"], {"l.py": ".env", "m.py": ":(top)b.py"}, ["l.py"], ""),
+    "a name git takes for a mistake": (".env\n", [".env", ":(foo)b.py"], {"l.py": ".env", "m.py": ":(foo)b.py"}, ["l.py"], ""),
+    "a name that takes files out to git": (".env\n", [".env"], {"l.py": ".env", "m.py": ":!x"}, ["l.py"], ""),
+    "all but some": ("*\n!*.py\n!.gitignore\n", ["a.py", "secret.txt"], {"l.py": "secret.txt"}, ["l.py"], ""),
+    "all but some, below": ("*\n!*.py\n!.gitignore\n", ["web/a.py", "web/s.txt"], {"web/l.py": "s.txt"}, ["l.py"], "web"),
+    "all but a folder": ("/*\n!/web\n!.gitignore\nweb/.env\n", ["web/a.py", "web/.env"], {"web/l.py": ".env"}, ["l.py"], "web"),
+    "dot names": (".*\n!.gitignore\n", [".env", "a.py"], {"l.py": ".env"}, ["l.py"], ""),
+    "a broken link beside": (".env\n", [".env"], {"l.py": ".env", "gone.py": "no/such/file.py"}, ["l.py"], ""),
+}
+
+
+@pytest.mark.parametrize("ignore, files, links, left, below", ODD.values(), ids=ODD)
+def test_a_link_to_an_ignored_file_is_left_out_whatever_stands_beside_it(tmp_path, ignore, files, links, left, below):
+    repo = _repo(tmp_path / "repo", ignore, files, links, tuple(f for f in files if below and f.endswith("/a.py")))
+    names = [n.removeprefix(f"{below}/") for n in links]
+    assert leads_out(repo.path / below, names) == left
+
+
+def test_a_loop_beside_does_not_hide_a_link_to_an_ignored_file(tmp_path):
+    repo = _repo(tmp_path / "repo", ".env\n", [".env"], {"l.py": ".env", "loop.py": "loop.py"})
+    assert "l.py" in leads_out(repo.path, ["l.py", "loop.py"])
+
+
+@pytest.mark.parametrize("folder, spelled", [("private", "PRIVATE"), ("priv\u00e9", "prive\u0301")], ids=["case", "unicode"])
+def test_another_spelling_of_an_ignored_folder_is_the_same_folder(tmp_path, folder, spelled):
+    repo = _repo(tmp_path / "repo", f"{folder}/\n", [f"{folder}/k.py"], {"l.py": f"{spelled}/k.py"})
+    if not (repo.path / spelled).is_dir():
+        pytest.skip("this disk tells the two spellings apart")
+    assert leads_out(repo.path, ["l.py"]) == ["l.py"]
+    repo.git("config", "core.ignorecase", "false")  # a repository that came from a disk that tells letter case apart
+    assert leads_out(repo.path, ["l.py"]) == ["l.py"]
+
+
+def test_each_repository_inside_says_itself_what_it_ignores(tmp_path, monkeypatch):
+    from pipeline import scan
+
+    inner = _repo(tmp_path / "inner", "off.py\nprivate/\n", ["off.py", "on.py"], {})
+    links = {
+        "l.py": ".env",
+        "s1.py": "sub/off.py",
+        "s2.py": "sub/on.py",
+        "kept": "sub/private",
+        "c1.py": "clone/a.py",
+        "c2.py": "copy/a.py",
+    }
+    repo = _repo(tmp_path / "repo", ".env\ncopy/\n", [".env"], links)
+    repo.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(inner.path), "sub")
+    repo.write("sub/off.py", "x = 1\n")
+    repo.write("sub/private/b.py", "x = 1\n")
+    clone, copy = GitRepo(repo.path / "clone"), GitRepo(repo.path / "copy")  # the outer one ignores the second as a whole
+    for folder in (clone, copy):
+        folder.write("a.py", INSIDE)
+    (clone.path / ".git/info/exclude").write_text("a.py\n")
+    ran, real = [], scan.subprocess.run
+    monkeypatch.setattr(scan.subprocess, "run", lambda *a, **k: ran.append(a) or real(*a, **k))
+    assert leads_out(repo.path, [*links, "kept/b.py"]) == ["l.py", "s1.py", "kept", "c1.py", "c2.py", "kept/b.py"]
+    assert len(ran) == 5  # each repository once for its files, whatever their number, and the outer one for the three inside
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [("GIT_DIR", ".git"), ("GIT_DIR", "{repo}/.git"), ("GIT_INDEX_FILE", ".git/index"), ("GIT_LITERAL_PATHSPECS", "1")],
+    ids=["dir", "dir-absolute", "index", "literal"],
+)
+def test_what_git_sets_for_a_hook_changes_no_answer(tmp_path, monkeypatch, name, value):
+    repo = _repo(tmp_path / "repo", ".env\n", [".env", "web/a.py", "web/.env"], {"l.py": ".env", "web/l.py": ".env", "web/on.py": "a.py"})
+    monkeypatch.chdir(repo.path)
+    monkeypatch.setenv(name, value.format(repo=repo.path))
+    assert leads_out(repo.path, ["l.py", "web/on.py"]) == ["l.py"] and leads_out(repo.path / "web", ["l.py", "on.py"]) == ["l.py"]
+
+
+def test_a_linked_worktree_ignores_as_its_repository_does(tmp_path):
+    repo = _repo(tmp_path / "repo", ".env\n", ["a.py"], {})
+    repo.git("worktree", "add", "-q", str(tmp_path / "tree"), "-b", "tree")
+    (tmp_path / "tree/.env").write_text("x = 1\n")
+    (tmp_path / "tree/l.py").symlink_to(".env")
+    (tmp_path / "tree/on.py").symlink_to("a.py")
+    assert leads_out(tmp_path / "tree", ["l.py", "on.py"]) == ["l.py"]
+
+
+@pytest.mark.parametrize("refusal", ["exit", "missing"])
+def test_a_file_is_read_only_when_git_said_that_it_is_not_ignored(tmp_path, monkeypatch, refusal):
+    """No answer is no permission: a repository of another owner, a git that is not there."""
+    from pipeline import scan
+
+    repo = _repo(tmp_path / "repo", ".env\n", [".env", "a.py", "AGENTS.md"], {"l.py": ".env", "on.py": "a.py"})
+    bare = tmp_path / "folder"  # in no repository: nobody to ask
+    bare.mkdir()
+    (bare / "a.py").write_text(INSIDE)
+    (bare / "AGENTS.md").write_text("# Notes\n")
+    (bare / "on.py").symlink_to("a.py")
+
+    def refuses(argv, **_kw):
+        if refusal == "missing":
+            raise FileNotFoundError("git")
+        return scan.subprocess.CompletedProcess(argv, 128, b"", b"fatal")
+
+    assert scan.files_named("AGENTS.md", repo.path) == [repo.path / "AGENTS.md"]
+    monkeypatch.setattr(scan.subprocess, "run", refuses)
+    scan._top.cache_clear()
+    assert leads_out(repo.path, ["l.py", "on.py", "a.py"]) == ["l.py", "on.py"] and scan.files_named("AGENTS.md", repo.path) == []
+    assert leads_out(bare, ["on.py"]) == [] and scan.files_named("AGENTS.md", bare) == [bare / "AGENTS.md"]
+
+
+def test_a_build_takes_source_only_from_files_that_git_holds(tmp_path):
+    """The API modules, the flag files, a text that C code includes and a stub are found by a look at the disk."""
+    from pipeline.feature_flag_detector import _BE_SCHEMA_FILE, _FE_FLAG_FILE
+
+    front, back = GitRepo(tmp_path / "front"), GitRepo(tmp_path / "back")
+    found = {
+        front: {
+            "packages/app/src/api/x.ts": 'export const getHidden = () => request.get("/v1/hidden")\n',
+            _FE_FLAG_FILE: "export const FeatureFlagSchemas = { hidden_flag: z.boolean() }\n",
+        },
+        back: {
+            _BE_SCHEMA_FILE: 'class FlagExperiment(str, Enum):\n    HIDDEN = "hidden_flag"\n',
+            "c/cmds.def": "CMD(first)\n",
+            "p/m.pyi": "declared: int\n",
+        },
+    }
+    front.write("packages/app/src/a.ts", "export const a = 1\n")
+    back.write("p/m.py", INSIDE)
+    back.write("p/use.py", "from p.m import declared\n")
+    back.write("c/a.c", '#define CMD(f) f,\nstatic int first(void) { return 1; }\nint (*t[])(void) = {\n#include "cmds.def"\n};\n')
+    for repo, files in found.items():
+        repo.write(".gitignore", "".join(f"/{name}\n" for name in files))
+        repo.commit("base")
+        for name, text in files.items():
+            repo.write(name, text)
+
+    def seen() -> tuple[bool, bool, bool]:
+        _, graph = _build(back, "--frontend", str(front.path))
+        nodes = list(graph.iter_nodes())
+        [use] = [n for n in nodes if n.kind == NodeKind.FILE and n.file_path == "p/use.py"]
+        [first] = [n for n in nodes if n.name == "first"]
+        unbound = repr((use.metadata or {}).get("unbound_imports"))
+        return "hidden" in repr(nodes).lower(), "cmds.def" in repr(first), "declared" not in unbound
+
+    assert seen() == (False, False, False)
+    for repo, files in found.items():
+        repo.git("add", "-f", *files)
+        repo.git("commit", "-qm", "held")
+    assert seen() == (True, True, True)
+
+
+def test_what_reads_many_files_asks_git_once(ignoring, monkeypatch):
+    """An answer looked its files up one by one: a second and more in a repository with many links inside."""
+    from pipeline import scan
+    from search.text_repr import resolve_source_paths
+
+    names = [f"l{n}.py" for n in range(20)]
+    for name in names:
+        (ignoring.path / name).symlink_to("a.py")
+    (ignoring.path / "x.py").symlink_to("own.local.py")
+    ran, real = [], scan.subprocess.run
+    monkeypatch.setattr(scan.subprocess, "run", lambda *a, **k: ran.append(a) or real(*a, **k))
+    assert set(resolve_source_paths([*names, "a.py", "x.py"], {"": ignoring.path})) == {*names, "a.py"} and len(ran) == 1
+
+
+def test_an_update_drops_a_file_that_git_ignores_since_the_build(ignoring):
+    """No source file changed, only what git ignores: the update kept the text and said that it had not read it."""
+    ignoring.write("late.py", HIDDEN)
+    _link(ignoring, "n.py", "late.py")
+    ignoring.git("add", "n.py")
+    ignoring.git("commit", "-qm", "link")
+    assert "hidden-value" in repr(list(_build(ignoring)[1].iter_nodes()))
+    ignoring.write(".gitignore", "private/\n*.local.py\n.env\nlate.py\n")
+    said, graph = _build(ignoring, "--incremental")
+    assert "n.py" in said and "hidden-value" not in repr(list(graph.iter_nodes()))

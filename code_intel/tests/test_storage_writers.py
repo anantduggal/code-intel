@@ -1,4 +1,7 @@
+import builtins
+import io
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -69,18 +72,19 @@ def test_body_only_delta_uses_live_idf_and_untouched_sources(tmp_path, monkeypat
     write_search_indexes(graph, tmp_path, meta, source_roots=roots)
     (tmp_path / "cart.py").write_text("basket = cart + cart + cart")
     full = build_bm25_index(generate_body_representations(graph, roots))
-    import search.text_repr as text
+    opened = []
 
-    original = text.resolve_source_path
-    paths = []
-    def track(file_path, roots):
-        paths.append(file_path)
-        return original(file_path, roots)
+    def track(file, *args, **kwargs):
+        if str(file).endswith(".py"):
+            opened.append(Path(file).name)
+        return real(file, *args, **kwargs)
 
-    monkeypatch.setattr(text, "resolve_source_path", track)
+    real = open
+    for module in (builtins, io):  # what is opened, by whatever helper; pathlib uses io's
+        monkeypatch.setattr(module, "open", track)
     delta: Any = SimpleNamespace(full=False, search_dirty=frozenset({"cart"}))
     write_search_indexes(graph, tmp_path, meta, source_roots=roots, delta=delta)
-    assert paths == ["cart.py"]
+    assert opened == ["cart.py"]
     patched = BM25Index.load(tmp_path / "bm25_body.json")
     for query in ("discount", "cart", "basket"):
         assert patched.search(query) == full.search(query)

@@ -460,7 +460,7 @@ def add_roots(graph, files: list[ParsedFile], language: str, repo: Repo) -> dict
     functions into dead code; returns counts by kind."""
     functions = Functions(graph, files, language)
     declarations = _Declarations(files, builds_of(files, repo), functions)
-    collector = Collector(functions.by_start, _Uses(functions), repo.read_rel)
+    collector = Collector(functions.by_start, _Uses(functions), repo.read_source)
     for f in files:
         collector.file(f)
     return write(graph, collector, lambda n: _judged(n, language, functions), declarations.root)

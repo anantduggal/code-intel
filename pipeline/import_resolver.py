@@ -8,6 +8,7 @@ ExternalModule placeholder nodes for third-party/stdlib imports.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,10 +40,11 @@ class _ReExports:
     """The names packages re-export, and per package the ``__init__.py`` files a lookup in it reads: its own and those
     of the packages it imports from, transitively (a hop that resolves nothing was still read). ``read`` gathers what
     the lookups since the last ``take`` read, and the modules ``_module_binding`` followed: the import sources of the
-    file being resolved."""
+    file being resolved. ``held``: the files git holds, None without such a list."""
 
     names: ReExportMap
     reads: dict[str, frozenset[str]]
+    held: frozenset[str] | None = None
     read: set[str] = field(default_factory=set)
 
     def lookup(self, module: str, name: str) -> str | None:
@@ -80,6 +82,7 @@ def resolve_imports(
     symbol_table: SymbolTable,
     repo_path: Path,
     changed_files: set[str] | None = None,
+    files: Iterable[str] | None = None,
 ) -> KnowledgeGraph:
     """Resolve imports across all Python files and add IMPORTS edges.
 
@@ -91,6 +94,7 @@ def resolve_imports(
         graph: KnowledgeGraph with File/Folder + symbol nodes from Phases 2-3.
         symbol_table: SymbolTable mapping qualified_name -> Node from Phase 3.
         repo_path: Absolute path to the repository root.
+        files: What git holds of the repository, the build's list: a stub is read only when it is on it. None: no list.
 
     Returns:
         The same KnowledgeGraph enriched with IMPORTS edges and ExternalModule nodes.
@@ -108,7 +112,7 @@ def resolve_imports(
         len(reexport_map),
         sum(len(v) for v in reexport_map.values()),
     )
-    reexports = _ReExports(reexport_map, _package_reads(file_index, repo_path))
+    reexports = _ReExports(reexport_map, _package_reads(file_index, repo_path), None if files is None else frozenset(files))
 
     # Pass 1b: extract raw imports from all files
     # Prefer pre-cached metadata from parser (no file re-read); fall back to disk
@@ -928,7 +932,7 @@ def _resolve_imported_name(
     # Tier 3: how the module binds the name (pipeline.module_scope): its own import of it leads to the definition.
     # Never a definition elsewhere found by name only: astropy's ``from .core import any``, core.py no longer binding
     # ``any``, went to a vendored configobj's ``any``, so the ImportError looked like a resolved import.
-    bound = _module_binding(name, target_file, file_index, symbol_table, repo_path, 0, reexports.read) if target_file else True
+    bound = _module_binding(name, target_file, file_index, symbol_table, repo_path, 0, reexports) if target_file else True
     if isinstance(bound, Node):
         return Edge(
             source_id=source_node_id,
@@ -982,45 +986,46 @@ _MODULE_ATTRIBUTES = frozenset({
 
 def _module_binding(
     name: str, module_file: str, file_index: dict[str, str], symbol_table: SymbolTable, repo_path: Path, hops: int,
-    read: set[str],
+    reexports: _ReExports,
 ) -> Node | bool:
     """What ``from <module_file> import name`` binds, the name having no node there: the definition the module's own
     imports lead to (a Node); True when the module binds it otherwise (an assignment, ``import x``) or that can't be
     told (unparsable, a star import from outside the index, a module that binds names dynamically: ``__getattr__``,
-    ``globals()``); False when the module does not bind it. Every module it reads joins *read*: the importer's import
+    ``globals()``); False when the module does not bind it. Every module it reads joins ``reexports.read``: the importer's import
     sources, so a refresh resolves the importer again when one of them changes where the name comes from."""
-    read.add(module_file)
+    reexports.read.add(module_file)
     scope = read_module_scope(repo_path / module_file)
     if scope is None or hops >= _MAX_BINDING_HOPS:
         return True
     if name in scope.imports:
         dots, module, original = scope.imports[name]
-        return _imported_binding(module_file, dots, module, original, file_index, symbol_table, repo_path, hops, read)
+        return _imported_binding(module_file, dots, module, original, file_index, symbol_table, repo_path, hops, reexports)
     if name in scope.names or name in _MODULE_ATTRIBUTES or _maybe_submodule(name, module_file, repo_path):
         return True
-    found = _star_binding(name, module_file, scope, file_index, symbol_table, repo_path, hops, read)
-    return found if found is not False else _stub_binds(name, module_file, repo_path)
+    found = _star_binding(name, module_file, scope, file_index, symbol_table, repo_path, hops, reexports)
+    return found if found is not False else _stub_binds(name, module_file, repo_path, reexports.held)
 
 
 def _star_binding(
     name: str, module_file: str, scope: ModuleScope, file_index: dict[str, str], symbol_table: SymbolTable,
-    repo_path: Path, hops: int, read: set[str],
+    repo_path: Path, hops: int, reexports: _ReExports,
 ) -> Node | bool:
     """The last star import that binds the name wins; one that may bind it, or a dynamic module, leaves it bound."""
     maybe = scope.dynamic
     for dots, module in reversed(scope.stars):
-        found = _imported_binding(module_file, dots, module, name, file_index, symbol_table, repo_path, hops, read)
+        found = _imported_binding(module_file, dots, module, name, file_index, symbol_table, repo_path, hops, reexports)
         if isinstance(found, Node):
             return found
         maybe = maybe or found
     return maybe
 
 
-def _stub_binds(name: str, module_file: str, repo_path: Path) -> bool:
+def _stub_binds(name: str, module_file: str, repo_path: Path, held: frozenset[str] | None) -> bool:
     """A ``.pyi`` stub next to the module may declare what the module makes at run time (generated gRPC stubs:
     ``AgentRpcAsyncStub`` only in ``agent_worker_pb2_grpc.pyi``), and type checkers read the stub."""
     stub_file = Path(module_file).with_suffix(".pyi")
-    stub = None if leads_out(repo_path, [str(stub_file)]) else read_module_scope(repo_path / stub_file)
+    there = stub_file.as_posix() in held if held is not None else not leads_out(repo_path, [str(stub_file)])
+    stub = read_module_scope(repo_path / stub_file) if there else None
     return stub is not None and (name in stub.names or name in stub.imports or bool(stub.stars) or stub.dynamic)
 
 
@@ -1037,7 +1042,7 @@ def _maybe_submodule(name: str, module_file: str, repo_path: Path) -> bool:
 
 def _imported_binding(
     module_file: str, dots: int, module: str, name: str, file_index: dict[str, str], symbol_table: SymbolTable,
-    repo_path: Path, hops: int, read: set[str],
+    repo_path: Path, hops: int, reexports: _ReExports,
 ) -> Node | bool:
     """What ``from <dots><module> import name`` in module_file binds."""
     source = _resolve_relative_import(module_file, dots, module or None) if dots else module
@@ -1049,7 +1054,7 @@ def _imported_binding(
         return node
     if f"{source}.{name}" in file_index:
         return True  # a submodule
-    return _module_binding(name, source_file, file_index, symbol_table, repo_path, hops + 1, read)
+    return _module_binding(name, source_file, file_index, symbol_table, repo_path, hops + 1, reexports)
 
 
 def _resolve_relative_import(

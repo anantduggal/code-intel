@@ -24,6 +24,9 @@ disabled = ["go"]      # or: enabled = ["python"]
 
 - `[exclude]` / `[include]` patterns: gitignore-style. `dir/` matches a folder, `**` matches any depth, and a
   bare glob matches file names. A repository's own `exclude` / `include` in `[[repos]]` add to the global ones.
+- Files that git ignores are not read, also when a symbolic link leads to one, and neither is anything outside the
+  repository. The exception is project settings that a tool may generate, such as a `tsconfig.json` or a `Makefile`:
+  they are read for import paths and build targets.
 - `[languages]`: `enabled` keeps only the listed plug-ins; `disabled` drops some. Ids come from
   `code-intel languages`.
 - Unknown keys are warnings, not errors, so a file written for a newer version still loads.

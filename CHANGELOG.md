@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Security
+- **Text of files that git ignores could reach a model, a graph and the generated docs.** It happened when a symbolic
+  link led to such a file: a tracked file or folder replaced by the link, or a new link beside the code. The text behind
+  the link was read as if it were the project's own.
+  - `code-intel review` of uncommitted work could send it to the model you use: a function from the file, or the whole
+    file when it did not parse as code, such as a `.env`. A review of committed changes was not affected.
+  - `code-intel build` stored it in the graph, so answers, `code-intel docs` and `code-intel plan` could show it.
+
+  A link that leads out of the repository did the same. Three kinds of ignored files were read without any link:
+  `AGENTS.md` files (their first paragraph), TypeScript API and feature-flag modules at fixed places, and `.def` and
+  `.pyi` files beside the code. Now a build reads source only from files git holds, and nothing behind a link that leads
+  out of the repository or to a file git ignores. When git gives no answer about a file behind a link, it is not read.
+  The build and the review name what they left out.
+
+  **What to do:** if a password or key was behind such a link, change it. The next build makes the graph anew (format
+  11), but the revision before it stays on disk until later builds replace it. To remove it at once, delete
+  `.code-intel/graphs` and build again.
+
 ### Added
 - **`code-intel review`: a change reviewed with the code graph.** It builds the graphs of both sides of a diff in
   memory (cached by git tree) and compares them, so every finding is a fact about the code with `path:line`

@@ -16,6 +16,7 @@ import hashlib
 import os
 import re
 import subprocess
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
@@ -116,10 +117,15 @@ class PathFilter:
         return dict(sorted(self.counts.items()))
 
 
+#: why a path that :func:`leads_out` names was not read
+LINKED = "a link leads out of the repository or to a file git ignores (or gives no answer about)"
+
+
 def leads_out(root: Path, names: Iterable[str]) -> list[str]:
     """Those of *names* (paths under *root*) that a symbolic link, the file's own or a folder's, takes out of the
-    repository. They are not read: a repository may link to anything on the machine, a key or another project, and
-    what is read here is stored in a graph and shown to a model."""
+    repository, or to a file in it that git ignores or gives no answer about. They are not read: a repository may link
+    to anything on the machine, a key or another project, and what is read here is stored in a graph and shown to a
+    model."""
     base = os.path.realpath(root)
     linked = {"": False}  # path -> where it leads has to be looked up: it goes through a link or a "..", or is absolute
 
@@ -140,8 +146,89 @@ def leads_out(root: Path, names: Iterable[str]) -> list[str]:
     def beyond(folder: str, names: list[str]) -> list[str]:
         return [n for n in names if not _is_under(os.path.realpath(os.path.join(base, n)), folder)]
 
-    out = beyond(base, [n for n in names if under_link(n)])
-    return beyond(_top(base), out) if out else []
+    through = [n for n in names if under_link(n)]
+    out = beyond(base, through)
+    out = beyond(_top(base), out) if out else []
+    target = {n: os.path.realpath(os.path.join(base, n)) for n in set(through).difference(out)}
+    ignored = _ignored(base, sorted(set(target.values()))) if target else set()
+    left = {*out, *(n for n, path in target.items() if path in ignored)}
+    return [n for n in through if n in left]
+
+
+def _ignored(base: str, paths: Iterable[str]) -> set[str]:
+    """Those of *paths* that are not to be read: git ignores them, they are its own (``.git/config`` can hold a
+    password), or it gives no answer. Each repository is asked about its own files, all in one call; one that lies in
+    *base*'s, such as a submodule, is a file of the repository around it, which is asked about it next."""
+    home = _repository(base)
+    ignored: set[str] = set()
+    about = {p: p for p in paths}  # what is asked about for a path: itself, then the repository that holds it
+    while about:
+        repositories: dict[str | None, set[str]] = {}
+        holds = {folder: _repository(folder) for folder in {os.path.dirname(name) for name in about.values()}}
+        for name in about.values():
+            repositories.setdefault(holds[os.path.dirname(name)], set()).add(name)
+        said = {top: _said_ignored(top, base, names) for top, names in repositories.items()}
+        around = {}
+        for path, name in about.items():
+            top = holds[os.path.dirname(name)]
+            if name in said[top]:
+                ignored.add(path)
+            elif top is not None and not (home and _same_file(top, home)):
+                around[path] = top
+        about = around
+    return ignored
+
+
+def _said_ignored(top: str | None, base: str, paths: set[str]) -> set[str]:
+    """Those of *paths*, files of the repository at *top*, that git does not say it holds or would take: all of them
+    when it gives no answer. None where there is no repository (*top* None). In a *base* that is itself ignored git
+    calls every file so, and those in it do not count: whoever names that folder wants it read."""
+    env = _git_env()
+    if top is None:
+        if "GIT_DIR" not in os.environ:
+            return set()
+        env.update({name: os.path.abspath(os.environ[name]) for name in ("GIT_DIR", "GIT_WORK_TREE") if name in os.environ})
+    folder = top or base
+    own = {p for p in paths if ".git" in os.path.relpath(p, folder).lower().split(os.sep)}
+    asked: dict[str, str] = {}
+    for path in {*paths.difference(own), base}:
+        name = os.path.relpath(path, folder)
+        if path == base and (name == os.curdir or name.startswith(os.pardir)):
+            continue
+        for spelled in {name, unicodedata.normalize("NFC", name)}:  # the form in which git on a Mac knows a name
+            if spelled == name or _same_file(os.path.join(folder, spelled), path):
+                asked[f"./{spelled}"] = path  # with "./" no name can be a pattern to git
+    # a disk that takes two spellings for one file, whatever the repository was told about it
+    either_case = ["-c", "core.ignorecase=true"] if _same_file(folder, folder.swapcase()) else []
+    command = ["git", *either_case, "check-ignore", "-z", "--stdin"]
+    try:
+        res = subprocess.run(command, cwd=folder, env=env, input=os.fsencode("\0".join(asked)), capture_output=True, check=False)
+    except OSError:  # no git
+        return paths
+    if res.returncode not in (0, 1):
+        return paths
+    said = {asked[name] for name in os.fsdecode(res.stdout).split("\0") if name}
+    if base in said:
+        said = {p for p in said if not _is_under(p, base)}
+    return own | (said & paths)
+
+
+def _repository(folder: str) -> str | None:
+    """The top of the repository that *folder* lies in."""
+    return next((at for at in (folder, *map(str, Path(folder).parents)) if os.path.lexists(os.path.join(at, ".git"))), None)
+
+
+def _git_env() -> dict[str, str]:
+    """The environment without what git sets for a hook: which repository it runs for, and how to read names."""
+    place = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX")
+    return {k: v for k, v in os.environ.items() if k not in place and not k.endswith("_PATHSPECS")}
+
+
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def _is_under(path: str, folder: str) -> bool:
@@ -161,15 +248,34 @@ def _is_under(path: str, folder: str) -> bool:
 def _top(root: str) -> str:
     """The repository's own root: *root* may be a folder of it, which may link to the folders beside it."""
     try:
-        res = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, capture_output=True, text=True, check=False)
+        res = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, env=_git_env(), capture_output=True, text=True, check=False)
     except OSError:
         return root  # no git: the folder is all there is
     return res.stdout.removesuffix("\n") if res.returncode == 0 and res.stdout.strip() else root
 
 
+#: folders a walk of the disk does not enter
+_SKIP_DIRS = frozenset({".venv", "node_modules", ".git", "__pycache__", ".mypy_cache"})
+
+
+def files_named(name: str, root: Path) -> list[Path]:
+    """The files called *name* anywhere under *root*, committed or not, without those that git ignores or a link takes
+    out of it."""
+    found: list[str] = []
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+        if name in files:
+            found.append(os.path.relpath(os.path.join(folder, name), root))
+    left = set(leads_out(root, found))
+    base = os.path.realpath(root)
+    at = {os.path.join(base, f): f for f in found if f not in left}
+    left.update(at[path] for path in _ignored(base, list(at)))
+    return [root / f for f in found if f not in left]
+
+
 def read_file(root: Path, rel_path: str) -> bytes | None:
-    """*rel_path*'s bytes on disk; None when it is absent or unreadable, or a link takes it out of the repository. For
-    a path that does not come from a list :func:`leads_out` has been through, such as one a model wrote."""
+    """*rel_path*'s bytes on disk; None when it is absent or unreadable, or a link leads where :func:`leads_out` says.
+    For a path that does not come from a list that function has been through, such as one a model wrote."""
     try:
         return None if leads_out(root, [rel_path]) else (root / rel_path).read_bytes()
     except (OSError, ValueError):  # ValueError: a null character
@@ -182,14 +288,27 @@ def _listed(root: Path) -> list[str]:
 
 
 def tracked_files(root: Path) -> list[str]:
-    """All files tracked by git under *root* (one ``git ls-files -z``), without those a link takes out of it."""
+    """All files tracked by git under *root* (one ``git ls-files -z``), without those :func:`leads_out` names."""
     names = _listed(root)
     out = set(leads_out(root, names))
     return [f for f in names if f not in out]
 
 
+def held(root: Path, names: Iterable[str]) -> list[str]:
+    """Those of *names*, paths under *root* found by a look at the disk, that git holds: a build takes source only from
+    those. In a folder without a repository nobody can say, and all count that no link takes out of it."""
+    names = list(names)
+    try:
+        listed = set(_listed(root))
+    except (OSError, subprocess.CalledProcessError):
+        listed = set() if _repository(os.path.realpath(root)) else set(names)
+    names = [n for n in names if n in listed]
+    left = set(leads_out(root, names))
+    return [n for n in names if n not in left]
+
+
 def left_out(roots: Iterable[Path | None], verbose: bool = False) -> str:
-    """The line that names what a build of *roots* did not read because a link leads out, all of it when *verbose*; ""
+    """The line that names what a build of *roots* did not read because of a link, all of it when *verbose*; ""
     when there is nothing."""
     names: list[str] = []
     present = [r for r in roots if r is not None and r.is_dir()]
@@ -200,7 +319,7 @@ def left_out(roots: Iterable[Path | None], verbose: bool = False) -> str:
         except (OSError, subprocess.CalledProcessError):
             continue  # not a git repository: the walk of it says so
     shown = ", ".join(names) if verbose else some(names, "--verbose")
-    return f"Not read, a link leads out of the repository: {shown}" if names else ""
+    return f"Not read, {LINKED}: {shown}" if names else ""
 
 
 def some(names: list[str], option: str, most: int = 10) -> str:

@@ -61,7 +61,7 @@ from pipeline.parse_cache import release_build_trees
 from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
 from pipeline.references import collect_name_reads
-from pipeline.scan import ScanContext, build_scan_context
+from pipeline.scan import LINKED, ScanContext, build_scan_context, leads_out
 from pipeline.structure_sync import sync_file_structure
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import walk_ts_repo
@@ -348,7 +348,7 @@ def _update_sources(
     if isinstance(cascade, Fallback):
         return cascade
     _reparse(work, changes, cascade.reparse, repo_path, frontend_root, scan, log, disabled, ts_real_paths, sync_tree)
-    _reresolve(work, changes, cascade.resolve, repo_path, frontend_root, log)
+    _reresolve(work, changes, cascade.resolve, repo_path, frontend_root, scan, log)
     _reanalyze_changed(work, changes, cascade.resolve, repo_path, frontend_root, log)
     release_build_trees()
     return None
@@ -424,8 +424,18 @@ def _find_changes(
     too_broad = _too_broad(changes, work.graph)
     if too_broad is not None:
         return too_broad
+    unread = _unread(repo_path, frontend_root, graph_files - changes.paths)
+    if unread:
+        return Fallback(f"{len(unread)} file(s) of the graph are not read any more: {LINKED} (e.g. {unread[0]})")
     log(f"Incremental: {changes.count} files changed (BE={changes.be.total_count}, FE={changes.fe.total_count})")
     return changes
+
+
+def _unread(repo_path: Path, frontend_root: Path | None, graph_files: set[str]) -> list[str]:
+    """Files of the graph that a build would leave out now, though none of them changed: git ignores more than then."""
+    beside = {p for p in graph_files if frontend_root and p.startswith("frontend/")}
+    out = leads_out(repo_path, sorted(graph_files - beside))
+    return out + leads_out(frontend_root, sorted(p.removeprefix("frontend/") for p in beside)) if frontend_root else out
 
 
 def _backend_changes(
@@ -734,6 +744,7 @@ def _reresolve(
     cascade: set[str],
     repo_path: Path,
     frontend_root: Path | None,
+    scan: ScanContext,
     log: Log,
 ) -> None:
     """Re-resolve imports and calls of the changed and cascade files."""
@@ -741,7 +752,8 @@ def _reresolve(
         log("Re-resolving Python imports and calls...")
         python = (changes.be_paths | {f for f in cascade if f.endswith(".py")}) - changes.be_gone
         stage("resolve_imports")
-        work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=python)
+        files = scan.walk_kwargs("be", repo_path)["files"]
+        work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=python, files=files)
         stage("trace_calls")
         work.graph = trace_calls(work.graph, work.symbols, repo_path, changed_files=python)
         work.graph = collect_name_reads(work.graph, repo_path, changed_files=python)

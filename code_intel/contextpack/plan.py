@@ -182,8 +182,8 @@ def _quote(text: str) -> str:
 def _code_step(target: Target, repo: Path) -> str:
     # Quote the decision in the top function, preserving the search ranking. Only inspect this checkout.
     try:
-        path = (repo / target.file).resolve()
-        if path.is_relative_to(repo.resolve()) and path.is_file():
+        path = resolve_source_path(target.file, {"": repo})
+        if path is not None and path.is_file():
             with path.open(errors="replace") as source:
                 body = islice(source, target.start - 1, min(target.end, target.start + 199))
                 if step := _decision(target, body):

@@ -79,6 +79,8 @@ class _Sources:
         suffixes = {PurePosixPath(p).suffix for p in self.paths}
         self.has_c, self.has_cpp = bool(suffixes & C_SOURCES), bool(suffixes & CPP_SOURCES)
         self._cache: dict[str, bytes] = {}
+        files = ctx.walk_kwargs().get("files")
+        self._held = None if files is None else frozenset(files)  # None: the build has no list of what git holds
 
     def rel(self, path: str) -> str:
         """A graph path relative to the repository root."""
@@ -94,6 +96,10 @@ class _Sources:
         """A file by its path from the repository root, read or not by a plug-in (`commands.def`); empty if none or
         outside the repository."""
         return b"" if rel.startswith(("../", "/")) or rel == ".." else self.read(self.mount + rel)
+
+    def read_source(self, rel: str) -> bytes:
+        """As :meth:`read_rel`, for source text: empty too for a file that git does not hold."""
+        return self.read_rel(rel) if self._held is None or rel in self._held else b""
 
     def names_in(self, rel_dir: str) -> list[str]:
         """The names in a directory of the repository, as the disk spells them; none if it cannot be listed."""

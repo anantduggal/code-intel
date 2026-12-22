@@ -25,7 +25,7 @@ class PythonPlugin(BaseLanguagePlugin):
         from pipeline.import_resolver import resolve_imports
 
         ctx.log("Resolving imports...")
-        return resolve_imports(graph, symtab, ctx.root)
+        return resolve_imports(graph, symtab, ctx.root, files=ctx.walk_kwargs().get("files"))
 
     def trace_calls(self, graph, symtab, ctx):
         from pipeline.call_tracer import trace_calls

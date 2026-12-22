@@ -20,7 +20,7 @@ from tree_sitter_typescript import language_tsx, language_typescript
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from pipeline.scan import read_file
+from pipeline.scan import held, read_file
 
 logger = logging.getLogger(__name__)
 
@@ -324,11 +324,9 @@ def _extract_api_calls(frontend_root: Path) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
 
     # Collect target files
-    files: list[Path] = []
-    for pattern in _API_MODULE_GLOBS:
-        files.extend(frontend_root.glob(pattern))
+    found = (str(f.relative_to(frontend_root)) for pattern in _API_MODULE_GLOBS for f in frontend_root.glob(pattern))
 
-    for filepath in sorted(files):
+    for filepath in sorted(frontend_root / name for name in held(frontend_root, found)):
         source_bytes = read_file(frontend_root, str(filepath.relative_to(frontend_root))) or b""
 
         # Pre-filter: skip files without request. or fetchEventSource

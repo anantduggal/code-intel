@@ -195,7 +195,7 @@ def add_roots(graph, files: list[ParsedFile], language: str, repo: Repo) -> dict
     builds = builds_of(files, repo)
     roots = _CppRoots(files, members, _Declarations(files, builds, functions), builds, repo, graph)
     by_start = {key: n.id for key, n in members.by_start.items()}
-    collector = Collector(by_start, _NameUses(graph, functions), repo.read_rel, _QUERY)
+    collector = Collector(by_start, _NameUses(graph, functions), repo.read_source, _QUERY)
     for f in files:
         collector.file(f)
     return write(graph, collector, lambda n: _judged(n, functions), roots.root)

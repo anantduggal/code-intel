@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from code_intel.constants import NodeKind
@@ -261,12 +261,23 @@ _HEADER_NEIGHBOURS = 3
 
 def resolve_source_path(file_path: str, source_roots: dict[str, Path]) -> Path | None:
     """Map a graph ``file_path`` to a file on disk using the longest matching prefix in ``source_roots``; None for one
-    that a link, made after the graph was built, takes out of its repository."""
-    for prefix in sorted(source_roots, key=len, reverse=True):
-        if file_path.startswith(prefix):
-            root, rel = source_roots[prefix], file_path[len(prefix) :]
-            return None if leads_out(root, [rel]) else root / rel
-    return None
+    that a link, made after the graph was built, takes out of its repository or to a file git ignores."""
+    return resolve_source_paths([file_path], source_roots).get(file_path)
+
+
+def resolve_source_paths(file_paths: Iterable[str], source_roots: dict[str, Path]) -> dict[str, Path]:
+    """:func:`resolve_source_path` of many files, without those it has no path for: git is asked once, not per file."""
+    under: dict[str, list[str]] = {}
+    prefixes = sorted(source_roots, key=len, reverse=True)
+    for file_path in file_paths:
+        prefix = next((p for p in prefixes if file_path.startswith(p)), None)
+        if prefix is not None:
+            under.setdefault(prefix, []).append(file_path[len(prefix) :])
+    out: dict[str, Path] = {}
+    for prefix, names in under.items():
+        root, left = source_roots[prefix], set(leads_out(source_roots[prefix], names))
+        out.update({prefix + name: root / name for name in names if name not in left})
+    return out
 
 
 def generate_body_representations(
@@ -313,12 +324,13 @@ def generate_body_representations(
                 method_spans.setdefault(owner, []).append((n.start_line, n.end_line))
 
     lines_cache: dict[str, list[str]] = {}
+    paths = resolve_source_paths({n.file_path for n in graph.iter_nodes() if n.kind in BODY_KINDS and (only is None or n.id in only)}, source_roots)
 
     def body_of(node: Node) -> str:
         if node.start_line is None or node.end_line is None:
             return ""
         if node.file_path not in lines_cache:
-            path = resolve_source_path(node.file_path, source_roots)
+            path = paths.get(node.file_path)
             try:
                 lines_cache[node.file_path] = path.read_text(errors="replace").splitlines() if path else []
             except OSError:

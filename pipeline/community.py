@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -27,15 +26,12 @@ import graspologic_native
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from pipeline.scan import leads_out
+from pipeline.scan import files_named
 
 logger = logging.getLogger(__name__)
 
 # Symbol kinds that participate in community detection
 _SYMBOL_KINDS: frozenset[NodeKind] = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.METHOD})
-
-# Directories to skip when traversing for AGENTS.md files
-_SKIP_DIRS: frozenset[str] = frozenset({".venv", "node_modules", ".git", "__pycache__", ".mypy_cache"})
 
 
 # ---------------------------------------------------------------------------
@@ -380,14 +376,7 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
         Mapping of directory (relative to repo_path) to intent paragraph text.
     """
     intents: dict[str, str] = {}
-    for root, dirs, files in os.walk(repo_path):
-        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
-        if "AGENTS.md" not in files:
-            continue
-
-        agents_file = Path(root) / "AGENTS.md"
-        if leads_out(repo_path, [str(agents_file.relative_to(repo_path))]):
-            continue
+    for agents_file in files_named("AGENTS.md", repo_path):
         try:
             text = agents_file.read_text(encoding="utf-8")
         except OSError:
