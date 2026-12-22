@@ -105,9 +105,10 @@ def format_diff_impact(
 
     parts: list[str] = [staleness_header] if staleness_header else []
     if not change.changed and not change.removed.listed:
-        parts += ["# Diff Impact\n", "No changes detected.\n"]
+        parts += ["# Diff Impact\n", *_note_lines(change)]
+        parts.append("No changed functions, methods or classes in the graph.\n" if change.files else "No changes detected.\n")
         if include_hints:
-            parts.append(diff_impact_hints(0, 0, False))
+            parts.append(diff_impact_hints(0, 0, False, bool(change.notes)))
         return "\n".join(parts)
 
     radius = _blast_radius(adapter, change, max_depth, scope)
@@ -115,7 +116,7 @@ def format_diff_impact(
     parts += _report_lines(radius, include)
     if include_hints:
         found = _tier_total(radius.merged) + sum(len(_places(x)) for x in change.removed.listed)
-        parts.append(diff_impact_hints(found, len(radius.merged["WILL BREAK"]), radius.capped))
+        parts.append(diff_impact_hints(found, len(radius.merged["WILL BREAK"]), radius.capped, bool(change.notes)))
     return "\n".join(parts)
 
 
@@ -166,7 +167,7 @@ def _report_lines(radius: _BlastRadius, include: list[str] | None) -> list[str]:
     """The title, the one-line summary, then the sections ``include`` expands, in a fixed order."""
     sections, list_affected = _expanded(include)
     process_names = _process_names(radius.processes)
-    lines = [*_header_lines(radius), _summary_line(radius.merged, process_names), "", *_removed_lines(radius.change.removed.listed)]
+    lines = [*_header_lines(radius), *_note_lines(radius.change), _summary_line(radius.merged, process_names), "", *_removed_lines(radius.change.removed.listed)]
     if "summary" in sections:
         lines += _tier_lists(radius.merged)
     if "processes" in sections:
@@ -186,6 +187,11 @@ def _expanded(include: list[str] | None) -> tuple[frozenset[str], bool]:
     return tags, False
 
 
+def _note_lines(change: Change) -> list[str]:
+    """What of the diff the rest of the answer does not cover."""
+    return [*(f"*Note: {note}.*" for note in change.notes), ""] if change.notes else []
+
+
 def _header_lines(radius: _BlastRadius) -> list[str]:
     """The title, the cap warning when the changed symbols were capped, and how many changed in text alone."""
     changed, code = len(radius.change.changed), len(radius.change.code)
@@ -198,26 +204,30 @@ def _header_lines(radius: _BlastRadius) -> list[str]:
     else:
         lines = [f"# Diff Impact ({changed} changed symbols)\n"]
     if changed > code:
-        lines.append(f"*{changed - code} changed in a way no caller can see (docstring, comment, layout, unused attribute): not traversed.*\n")
+        lines.append(f"*{changed - code} changed only in a docstring, a comment, layout or an attribute that nothing names: not traversed.*\n")
     return lines
 
 
 def _places(removed: dict[str, Any]) -> list[str]:
     """Every ``file:line`` that still uses a removed definition, those that break first."""
-    return [f"{ref['file_path']}:{line}" for key in ("referenced_by", "unclear") for ref in removed[key] for line in ref["lines"]]
+    return [f"{ref['file_path']}:{line}" for key in ("referenced_by", "rebound", "unclear") for ref in removed[key] for line in ref["lines"]]
 
 
 def _removed_lines(removed: list[dict[str, Any]]) -> list[str]:
-    """What the diff removed and code still uses. It is always shown: a use at module level is in no tier, and one on an
-    object of unknown class is in none either."""
+    """What the diff removed and code still uses. It is always shown: a use at module level is in no tier, and an unclear
+    one is in none either."""
     lines: list[str] = []
-    for key, title in (("referenced_by", "Removed, but still used"), ("unclear", "Unclear uses of removed names")):
+    for key, title in (
+        ("referenced_by", "Removed, but still used"),
+        ("rebound", "Removed, and another definition answers now"),
+        ("unclear", "Unclear uses of removed names"),
+    ):
         used = [x for x in removed if x[key]]
         if not used:
             continue
         lines.append(f"## {title} ({len(used)})\n")
         for x in used[:_MAX_REMOVED]:
-            at = _places({"referenced_by": x[key], "unclear": []})
+            at = [f"{ref['file_path']}:{line}" for ref in x[key] for line in ref["lines"]]
             more = f" (+{len(at) - _MAX_PLACES} more)" if len(at) > _MAX_PLACES else ""
             lines.append(f"- {x['name']} (was {x['file_path']}:{x['old_line']}): {', '.join(at[:_MAX_PLACES])}{more}")
         if len(used) > _MAX_REMOVED:

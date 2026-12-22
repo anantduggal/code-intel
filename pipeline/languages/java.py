@@ -247,6 +247,7 @@ class JavaPlugin(BaseLanguagePlugin):
     id = "java"
     display_name = "Java"
     extensions = SPEC.extensions
+    shares_code_with = frozenset({"kotlin"})
     maturity = "L3"
     grammar_module = SPEC.grammar_module
 

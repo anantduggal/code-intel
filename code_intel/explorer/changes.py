@@ -58,7 +58,8 @@ def changes_payload(adapter: KuzuAdapter, repo_path: str, ref: str | None, max_d
         "total": len(affected),
         "truncated": len(affected) > CHANGES_MAX_SYMBOLS,
         "affected": affected[:CHANGES_MAX_SYMBOLS],
-        "removed": [x for x in change.removed.listed if x["referenced_by"] or x["unclear"]],
+        "removed": [x for x in change.removed.listed if x["referenced_by"] or x["rebound"] or x["unclear"]],
+        "notes": change.notes,
     }
 
 

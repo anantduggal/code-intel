@@ -6,6 +6,9 @@ gone from under it; ``unclear`` is what it lists without a verdict.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import pytest
 
 from code_intel.cli_graph.render import Out, render_report
@@ -109,10 +112,6 @@ STILL_FINE = {
         {"lib/rates.py": "def fetch_rate(x):\n    return x\n", "lib/core.py": "from lib.rates import fetch_rate\n\n\n" + GONE},
     ),
     "an alias keeps the name": ({"app/bill.py": FUNCTION_USERS["from import"]}, {"lib/core.py": GONE + "\n\nfetch_rate = keep\n"}),
-    "a module __getattr__": (
-        {"app/bill.py": FUNCTION_USERS["from import"]},
-        {"lib/core.py": GONE + "\n\ndef __getattr__(name):\n    return keep\n"},
-    ),
     "a local variable of that name": ({"app/bill.py": "def bill(x):\n    fetch_rate = x\n    return fetch_rate\n"}, {}),
     "a parameter of that name": ({"app/bill.py": "def bill(fetch_rate):\n    return fetch_rate(1)\n"}, {}),
     "another library's function": ({"app/bill.py": "from vendor import fetch_rate\n\n\ndef bill(x):\n    return fetch_rate(x)\n"}, {}),
@@ -209,8 +208,10 @@ def test_a_common_method_name_says_nothing_once_its_class_is_gone(tmp_path):
     assert _unclear(report) == [] and _broken(report) == {}
 
 
-def test_a_name_defined_nowhere_else_breaks_an_object_of_unknown_class(tmp_path):
-    assert _broken(_impact(tmp_path, {"app/bill.py": UNSETTLED["an object of unknown class"][1]}, {})) == {"bill": ["apply_rule"]}
+def test_a_name_defined_nowhere_else_proves_nothing_about_an_object_of_unknown_class(tmp_path):
+    """A library's object can have a method of that name."""
+    report = _impact(tmp_path, {"app/bill.py": UNSETTLED["an object of unknown class"][1]}, {})
+    assert _broken(report) == {} and _unclear(report) == [("apply_rule", "app/bill.py", 3)]
 
 
 def test_a_removal_whose_users_were_all_updated_lists_nobody(tmp_path):
@@ -329,6 +330,117 @@ def test_an_attribute_a_base_outside_the_repository_may_read_still_counts(tmp_pa
     assert "use" in {r["name"] for rows in report["tiers"].values() for r in rows}
 
 
+# -- against Python ------------------------------------------------------------------------------------------------
+
+USE = "\n\ndef bill():\n    return fetch_rate(1)\n"
+CORE_USE = "from lib import core\n\n\n"
+#: What the change leaves (over GONE and an unchanged rest) and the code that uses it, by the answer it must get. Each is
+#: also run: what is "broken" fails in Python, and what is "none" does not.
+SETTLED = {
+    "broken": {
+        "the user has a star import": ({}, "from lib.core import *" + USE),
+        "a re-export that did not change": ({"lib/__init__.py": "from lib.core import fetch_rate\n"}, "from lib import fetch_rate" + USE),
+        "a re-export of a re-export": (
+            {"lib/__init__.py": "from .api import fetch_rate\n", "lib/api.py": "from .core import *\n"}, "import lib\n\n\ndef bill():\n    return lib.fetch_rate(1)\n"),
+        "an except clause for another error": ({}, "from lib import core\n\n\ndef bill():\n    try:\n        return core.fetch_rate(1)\n    except ValueError:\n        return 0\n"),
+        "an except clause for the project's own error": (
+            {"lib/errors.py": "class ImportError(Exception):\n    pass\n"},
+            "from lib.errors import ImportError\n\n\ndef bill():\n    try:\n        from lib.core import fetch_rate\n    except ImportError:\n        return 0\n    return fetch_rate(1)\n"),
+        "a default value of the same name": ({}, "from lib.core import fetch_rate\n\n\ndef bill(x=1, fetch_rate=fetch_rate):\n    return fetch_rate(x)\n"),
+        "a class with a constant of that name": ({}, "from lib.core import fetch_rate\n\n\nclass Bill:\n    fetch_rate = 5\n\n    def total(self):\n        return fetch_rate(1)\n\n\nbill = Bill().total\n"),
+        "a namespace package": ({"nsp/core.py": GONE}, "import nsp.core\n\n\ndef bill():\n    return nsp.core.fetch_rate(1)\n"),
+        "typing's Optional by another name": ({}, "import typing as t\n\nfrom lib.core import Rule\n\n\ndef pay(rule: t.Optional[Rule]):\n    return rule.apply_rule(1)\n\n\ndef bill():\n    return pay(Rule())\n"),
+        "a receiver that is not called self": ({}, "from lib.core import Rule\n\n\nclass Mine(Rule):\n    def pay(this):\n        return this.apply_rule(1)\n\n\ndef bill():\n    return Mine().pay()\n"),
+        "an abstract class": ({}, "import abc\n\nfrom lib.core import Rule\n\n\nclass Mine(Rule, metaclass=abc.ABCMeta):\n    def pay(self):\n        return self.apply_rule(1)\n\n\ndef bill():\n    return Mine().pay()\n"),
+        "patch.object": ({}, "from unittest.mock import patch\n\nfrom lib.core import Rule\n\n\ndef bill():\n    with patch.object(Rule, 'apply_rule'):\n        return 1\n"),
+        "a class body": ({"lib/core.py": GONE.replace("    def other(self):", "    total = property(apply_rule)\n\n    def other(self):")}, "from lib.core import Rule\n\n\ndef bill():\n    return Rule().total\n"),
+    },
+    "unclear": {
+        "a star import of a library in the module that lost it": ({"lib/core.py": "from os.path import *\n\n\n" + GONE}, "from lib.core import fetch_rate" + USE),
+        "a module __getattr__": ({"lib/core.py": GONE + "\n\ndef __getattr__(name):\n    return keep\n"}, "from lib.core import fetch_rate" + USE),
+        "a module that writes its globals": ({"lib/core.py": GONE + "\n\nglobals()['fetch' + '_rate'] = keep\n"}, "from lib.core import fetch_rate" + USE),
+        "an except clause for ImportError": ({}, "try:\n    from lib.core import fetch_rate\nexcept ImportError:\n    fetch_rate = int" + USE),
+        "suppressed": ({}, "import contextlib\n\nfrom lib import core\n\n\ndef bill():\n    with contextlib.suppress(AttributeError):\n        return core.fetch_rate(1)\n"),
+        "asked for first": ({}, "from lib import core\n\n\ndef bill():\n    return core.fetch_rate(1) if hasattr(core, 'fetch_rate') else 0\n"),
+        "an import for a type checker": ({}, "from __future__ import annotations\n\nimport typing\n\nif typing.TYPE_CHECKING:\n    from lib.core import fetch_rate\n\n\ndef bill():\n    return 1\n"),
+        "a string of that shape": ({}, "SEEN = []\n\n\ndef bill():\n    SEEN.append('core.fetch_rate')\n"),
+        "an object a library returns": ({}, "import sqlite3\n\n\ndef bill():\n    return sqlite3.connect(':memory:').apply_rule\n"),
+        "a class decorator": ({}, "from lib.core import Rule\n\n\ndef with_rule(cls):\n    cls.apply_rule = lambda self, x: x\n    return cls\n\n\n@with_rule\nclass Mine(Rule):\n    pass\n\n\ndef bill():\n    return Mine().apply_rule(1)\n"),
+        "set on the object": ({}, "from lib.core import Rule\n\n\ndef bill():\n    rule = Rule()\n    rule.apply_rule = int\n    return rule.apply_rule(1)\n"),
+        "attributes set by a computed name": ({}, "from lib.core import Rule\n\n\nclass Mine(Rule):\n    def __init__(self, **kw):\n        for k in kw:\n            setattr(self, k, kw[k])\n\n\ndef bill():\n    return Mine(apply_rule=int).apply_rule(1)\n"),
+        "the project's own Optional": ({}, "from lib.core import Rule\n\n\nclass Optional:\n    def __class_getitem__(cls, item):\n        return cls\n\n    def apply_rule(self, x):\n        return x\n\n\ndef pay(rule: Optional[Rule]):\n    return rule.apply_rule(1)\n\n\ndef bill():\n    return pay(Optional())\n"),
+        "a file this Python cannot parse": ({"app/new.py": "from lib.core import fetch_rate\n\nfetch_rate(1) = 2\n"}, "def bill():\n    return 1\n"),
+    },
+    "none": {
+        "a local class attribute": ({}, "class Bill:\n    fetch_rate = 5\n    twice = fetch_rate * 2\n\n\ndef bill():\n    return Bill.twice\n"),
+        "a match capture": ({}, "def bill(x=(1,)):\n    match x:\n        case [fetch_rate]:\n            return fetch_rate\n"),
+        "a comprehension's variable": ({}, "def bill():\n    return [fetch_rate for fetch_rate in (1, 2)]\n"),
+        "a builtin object": ({}, "def bill():\n    text = 'a'\n    return hasattr(text, 'x') or text.upper()\n"),
+        "set by a receiver that is not called self": ({}, "from lib.core import Rule\n\n\nclass Mine(Rule):\n    def __init__(this):\n        this.apply_rule = int\n\n    def pay(this):\n        return this.apply_rule(1)\n\n\ndef bill():\n    return Mine().pay()\n"),
+    },
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("answer", "extra", "user"),
+    [(answer, *case) for answer, cases in SETTLED.items() for case in cases.values()],
+    ids=[f"{answer}: {name}" for answer, cases in SETTLED.items() for name in cases],
+)
+def test_each_use_gets_the_answer_that_running_the_code_gives(tmp_path, answer, extra, user):
+    before = {path: text.replace(GONE, LIB) for path, text in extra.items()}
+    if "lib/core.py" in extra:
+        before["lib/core.py"] = LIB
+    report = _impact(tmp_path, {"app/bill.py": user, **before}, extra)
+    used = {key: [r["file_path"] for x in report["removed"] for r in x[key]] for key in ("referenced_by", "unclear")}
+    assert bool(used["referenced_by"]) is (answer == "broken"), report["removed"]
+    assert bool(used["unclear"]) is (answer == "unclear"), report["removed"]
+
+    here = tmp_path / "run"
+    for path, text in {"lib/__init__.py": "", "app/__init__.py": "", "lib/core.py": GONE, "app/bill.py": user, **extra}.items():
+        (here / path).parent.mkdir(parents=True, exist_ok=True)
+        (here / path).write_text(text)
+    code = subprocess.run(
+        [sys.executable, "-B", "-c", "from app.bill import bill; bill()"], cwd=here, capture_output=True, check=False
+    ).returncode
+    if answer != "unclear":
+        assert bool(code) is (answer == "broken")
+
+
+def test_a_function_removed_from_a_file_that_is_renamed_breaks_its_neighbour(tmp_path):
+    rest = "\n\ndef local(x):\n    return fetch_rate(x)\n\n\nclass Mine(Rule):\n    def bill(self, x):\n        return self.apply_rule(x)\n"
+    report = _impact(tmp_path, {"lib/core.py": LIB + rest}, {"lib/core.py": None, "lib/kernel.py": GONE + rest})
+    assert _broken(report) == {"local": ["fetch_rate"], "bill": ["apply_rule"]}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"), [("color.ui", "always"), ("color.grep", "always"), ("grep.column", "true"), ("diff.noprefix", "true")]
+)
+def test_the_users_git_settings_change_no_answer(tmp_path, monkeypatch, key, value):
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", key)
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", value)
+    report = _impact(tmp_path, {"app/bill.py": FUNCTION_USERS["from import"]}, {})
+    assert _broken(report) == {"bill": ["fetch_rate"]} and [f["path"] for f in report["files"]] == ["lib/core.py"]
+
+
+@pytest.mark.parametrize(
+    ("core", "note"),
+    [
+        (GONE + "\n\ndef broken(:\n", "could not read it"),
+        (LIB + "\n\nRATE = 2\n", "code outside every function and class changed in lib/core.py"),
+        (LIB + "\n\n# RATE = 2\n", ""),
+        ("import os\n\n\n" + LIB, ""),
+    ],
+    ids=["a syntax error", "a constant", "a comment", "an import"],
+)
+def test_what_the_symbols_do_not_show_is_said(tmp_path, capsys, core, note):
+    report = _impact(tmp_path, {}, {"lib/core.py": core})
+    text = "".join(report["notes"])
+    assert (note in text) if note else not text
+    render_report(Out(color=False), report, 5)
+    assert ("Note:" in capsys.readouterr().out) is bool(note) and note in render_markdown(report)
+
+
 # -- TypeScript ----------------------------------------------------------------------------------------------------
 
 
@@ -360,7 +472,7 @@ def test_a_removed_typescript_function_is_named_where_it_is_still_used(tmp_path)
 
 
 def test_a_use_of_a_removed_name_is_direct_whatever_surer_path_also_reaches_it(tmp_path):
-    bill = "from lib.core import keep\n\n\ndef mid(x):\n    return keep(x)\n\n\ndef bill(rule):\n    return rule.apply_rule(mid(1))\n"
+    bill = "from lib.core import Rule, keep\n\n\ndef mid(x):\n    return keep(x)\n\n\ndef bill(rule: Rule):\n    return rule.apply_rule(mid(1))\n"
     report = _impact(tmp_path, {"app/bill.py": bill}, {"lib/core.py": GONE.replace("return x", "return x + 1", 1)})
     (row,) = (r for r in report["outside_callers"] if r["name"] == "bill")
     assert (row["depth"], row["via"], row["confidence"]) == (1, "REMOVED", 1.0)

@@ -57,6 +57,7 @@ class LanguagePlugin(Protocol):
     display_name: str
     extensions: frozenset[str]
     maturity: Maturity
+    shares_code_with: frozenset[str]  # the ids of the languages that its code can use without a binding, and that can use it
 
     def available(self) -> bool:
         """True when the grammar and anything else the plug-in needs can be imported."""
@@ -87,6 +88,7 @@ class BaseLanguagePlugin:
     display_name = ""
     extensions: frozenset[str] = frozenset()
     maturity: Maturity = "L0"
+    shares_code_with: frozenset[str] = frozenset()
     grammar_module: str | None = None
 
     def available(self) -> bool:

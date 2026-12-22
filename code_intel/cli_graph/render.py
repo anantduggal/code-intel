@@ -208,6 +208,8 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
                f"{c['outside_callers']} callers outside the diff")
     if r["capped"]:
         out.line(f"Traversed the {r['traversed']} most-called changed symbols of {c['changed']}.", style="yellow")
+    for note in r.get("notes", []):
+        out.line(f"Note: {note}", style="yellow")
     out.line()
     if not r["changed"] and not r.get("removed"):
         out.line("No changed functions, methods or classes in the graph (is the graph built at this commit?).", style="dim")
@@ -220,6 +222,12 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
                     ", ".join(f"{ref['file_path']}:{ref['lines'][0]}" if ref["lines"] else ref["file_path"]
                               for ref in x["referenced_by"][:3])] for x in removed[:limit]],
                   styles=["bold red"] * min(limit, len(removed)), more=max(0, len(removed) - limit))
+    rebound = [x for x in r.get("removed", []) if x.get("rebound")]
+    if rebound:
+        out.table(f"Removed, and another definition answers now ({len(rebound)})", ["name", "was defined", "used at"],
+                  [[x["name"], f"{x['file_path']}:{x['old_line']} (old)",
+                    ", ".join(f"{ref['file_path']}:{ref['lines'][0]}" for ref in x["rebound"][:3])] for x in rebound[:limit]],
+                  styles=["yellow"] * min(limit, len(rebound)), more=max(0, len(rebound) - limit))
     unclear = [x for x in r.get("removed", []) if x.get("unclear")]
     if unclear:
         out.table(f"Unclear uses of removed names ({c['unclear_uses']}): check these",

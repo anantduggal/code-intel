@@ -25,6 +25,8 @@ class Change:
     changed: list[dict[str, Any]]
     code: list[dict[str, Any]]
     removed: RemovedImpact
+    files: int  # how many the diff touches
+    notes: list[str]  # what of the diff the symbols do not show
 
 
 @dataclass
@@ -51,7 +53,7 @@ def read_change(adapter: Any, repo: str, spec: str | None) -> Change:
         c["callers"] = callers.get(c["id"], 0)
     unseen = unnoticed(adapter, root, diff, {t.node.id: t.dropped for t in touched.symbols})
     code = [c for c in changed if c["change"] != "text" and c["id"] not in unseen]
-    return Change(changed, code, removed_impact(adapter, repo, diff, touched.removed))
+    return Change(changed, code, removed_impact(adapter, repo, diff, touched.removed), len(diff.files), touched.notes)
 
 
 def dependents(adapter: Any, seeds: list[dict[str, Any]], removed: RemovedImpact, depth: int) -> Dependents:

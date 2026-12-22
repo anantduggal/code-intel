@@ -53,7 +53,7 @@ def test_the_three_answers_name_the_same_symbols(tmp_path, base, head, breaks):
 def test_a_change_in_text_alone_is_said_and_not_traversed(tmp_path):
     base, head, _ = CASES["a docstring"]
     reply = _surfaces(tmp_path, base, head)[1]
-    assert reply.startswith("# Diff Impact (1 changed symbols)\n\n*1 changed in a way no caller can see")
+    assert reply.startswith("# Diff Impact (1 changed symbols)\n\n*1 changed only in a docstring")
 
 
 def test_a_use_in_no_tier_is_in_the_short_reply_too(tmp_path):

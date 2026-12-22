@@ -74,7 +74,8 @@ nothing to build time or to the MCP tools.
   whether or not that opt-in MCP tool is enabled (it only reads).
 - The changes overlay uses the bridge's `changes` branch. It runs `diff_impact`'s own pieces (the symbols the
   diff touches, one `impact` traversal per symbol whose code changed, the 25 most-called when there are more, and the
-  code that still uses what the diff removed) and returns the lists, not only the counts.
+  code that still uses what the diff removed) and returns the lists, not only the counts. The panel shows them, and the
+  notes on what of the diff they do not cover.
 - No graph data leaves the machine, and the fonts are bundled: the page fetches nothing from third parties.
 - On django 5.1 (50k nodes, 135k edges; two runs of the page's own data layer against the real app, which
   `npm run replay -- <graph.db>` in `code_intel/explorer/frontend` reproduces) the galaxy loads in 0.5-0.8 s. A community's first page takes 0.7-1.2 s, each further page

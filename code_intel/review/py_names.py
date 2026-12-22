@@ -1,0 +1,332 @@
+"""What the names in one Python file mean: which scope binds each, by which import, and what stands around a use.
+
+Names follow Python's own scoping: a class body is seen only by code directly in it, a comprehension has its own scope,
+a decorator and a default are read outside the function they belong to. A library's name (``typing.Optional``) is found
+through the imports, so an alias of it is it, and a class of the project with that name is not.
+"""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import re
+from collections import defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
+from functools import cached_property
+
+from code_intel.review.listed import DEFS
+
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_DOTTED = re.compile(r"\w+(\.\w+)+")
+
+
+@dataclass(frozen=True)
+class Place:
+    """Where a node stands. ``scopes``: the file and what is open around the node, outermost first. ``owners``: the first
+    lines of the definitions around it. ``guards``: the ``try``, ``except``, ``with`` and ``if`` it is under, up to the
+    function that runs it."""
+
+    scopes: tuple[ast.AST, ...]
+    owners: tuple[int, ...] = ()
+    guards: tuple[ast.AST, ...] = ()
+
+    @property
+    def function(self) -> ast.AST:
+        """The innermost function, or the file."""
+        return next((s for s in reversed(self.scopes) if isinstance(s, FUNCTIONS)), self.scopes[0])
+
+
+@dataclass(frozen=True)
+class Import:
+    """``from module import name``, or ``import module`` (``name`` is None); ``module`` as written, with its dots."""
+
+    module: str
+    name: str | None
+    at: Place = field(compare=False, default=Place(()))
+
+
+#: What binds a name: an import, or None for anything else.
+Bindings = list[Import | None]
+
+
+@dataclass(frozen=True)
+class Ref:
+    """One place that names a definition. One of ``on`` (what the name is read from), ``imported``, ``bare`` (the name as
+    written there) and ``path`` (the dotted text before it in a string) is set. ``optional``: it need not fail when the
+    definition is gone."""
+
+    line: int
+    at: Place
+    on: ast.expr | None = None
+    imported: Import | None = None
+    bare: str = ""
+    path: str = ""
+    optional: bool = False
+
+
+@dataclass
+class OwnAttributes:
+    """What a class's methods do with their first parameter: the attributes they set, and whether they set or read some
+    by a name the text does not show."""
+
+    set: set[str] = field(default_factory=set)
+    sets_any: bool = False
+    reads_any: bool = False
+
+
+class Module:
+    def __init__(self, path: str, tree: ast.Module) -> None:
+        self.path = path
+        self.tree = tree
+        self.classes: dict[str, ast.ClassDef] = {}  # by qualified name
+        self.stars: list[Import] = []  # ``from module import *`` at the top level
+        self.place: dict[int, Place] = {}  # of each class statement
+        self._nodes: list[tuple[ast.AST, Place]] = []
+        self._bound: defaultdict[int, defaultdict[str, Bindings]] = defaultdict(lambda: defaultdict(list))
+        self._elsewhere: defaultdict[int, dict[str, ast.AST]] = defaultdict(dict)  # ``global`` and ``nonlocal`` names
+        self._calls: dict[int, ast.Call] = {}  # a string -> the call it is an argument of
+        self._read()
+
+    # -- reading the file once
+
+    def _read(self) -> None:
+        todo: list[tuple[ast.AST, Place]] = [(self.tree, Place((self.tree,)))]
+        while todo:
+            node, at = todo.pop()
+            self._note(node, at)
+            self._nodes.append((node, at))
+            todo.extend(reversed(list(_children(node, at))))
+
+    def _note(self, node: ast.AST, at: Place) -> None:
+        scope = at.scopes[-1]
+        if isinstance(node, DEFS):
+            self._bind(scope, node.name)
+            if isinstance(node, ast.ClassDef):
+                self.classes.setdefault(qualified(at, node.name), node)
+                self.place[id(node)] = at
+        if isinstance(node, FUNCTIONS):
+            for p in params(node):
+                self._bind(node, p.arg)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            outer = [s for s in at.scopes[:-1] if isinstance(s, FUNCTIONS)]
+            to = outer[-1] if isinstance(node, ast.Nonlocal) and outer else self.tree
+            self._elsewhere[id(scope)].update(dict.fromkeys(node.names, to))
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                first = a.name.partition(".")[0]
+                self._bind(scope, a.asname or first, Import(a.name if a.asname else first, None, at))
+        elif isinstance(node, ast.ImportFrom):
+            module = "." * node.level + (node.module or "")
+            for a in node.names:
+                if a.name == "*":
+                    self.stars.append(Import(module, "*", at))
+                else:
+                    self._bind(scope, a.asname or a.name, Import(module, a.name, at))
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            self._bind(scope, node.id)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            self._bind(scope, node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            self._bind(scope, node.rest)
+        elif isinstance(node, ast.Call):
+            self._calls.update({id(a): node for a in node.args if isinstance(a, ast.Constant)})
+
+    def _bind(self, scope: ast.AST, name: str, by: Import | None = None) -> None:
+        to = self._elsewhere[id(scope)].get(name, scope)
+        self._bound[id(to)][name].append(by)
+
+    # -- names
+
+    def bound_in(self, scope: ast.AST) -> dict[str, Bindings]:
+        """The names a scope binds itself."""
+        return self._bound.get(id(scope), {})
+
+    def binding(self, name: str, at: Place) -> tuple[Bindings, Place] | None:
+        """What binds *name* where it is read, and the scope that does; None when nothing in the file's text does."""
+        for i in range(len(at.scopes) - 1, -1, -1):
+            if isinstance(at.scopes[i], ast.ClassDef) and i < len(at.scopes) - 1:
+                continue
+            found = self.bound_in(at.scopes[i]).get(name)
+            if found:
+                return found, Place(at.scopes[: i + 1])
+        return None
+
+    def origin(self, node: ast.AST | None, at: Place) -> str | None:
+        """The full name of a library's or a builtin thing (``typing.Optional``, ``builtins.getattr``); None when the file
+        does not say, or when it is reached by a relative import."""
+        if isinstance(node, ast.Attribute):
+            on = self.origin(node.value, at)
+            return f"{on}.{node.attr}" if on else None
+        if not isinstance(node, ast.Name):
+            return None
+        found = self.binding(node.id, at)
+        if found is None:
+            return f"builtins.{node.id}" if hasattr(builtins, node.id) and not self.stars else None
+        by = found[0][0]
+        if by is None or any(b != by for b in found[0]) or by.module.startswith("."):
+            return None
+        return by.module if by.name is None else f"{by.module}.{by.name}"
+
+    @cached_property
+    def dynamic(self) -> bool:
+        """It can have names its text does not show: a ``__getattr__`` of its own, or code that writes its namespace."""
+        if "__getattr__" in self.bound_in(self.tree):
+            return True
+        for node, at in self._nodes:
+            if isinstance(node, ast.Call):
+                called = self.origin(node.func, at)
+                if called in ("builtins.globals", "builtins.exec"):
+                    return True
+                if called in ("builtins.locals", "builtins.vars") and not node.args and len(at.scopes) == 1:
+                    return True
+        return False
+
+    # -- the attributes of its classes
+
+    def owner_of(self, name: str, at: Place) -> ast.ClassDef | None:
+        """The class whose method has *name* as its first parameter there (``self``, whatever it is called)."""
+        found = self.binding(name, at)
+        if found is None or len(found[0]) != 1:
+            return None
+        *_, around, fn = (None, None, *found[1].scopes)
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or not isinstance(around, ast.ClassDef):
+            return None
+        first = params(fn)[0]
+        if first.arg != name or first in (fn.args.vararg, fn.args.kwarg) or self.decorated(fn, "builtins.staticmethod", found[1]):
+            return None
+        return around
+
+    def decorated(self, fn: ast.FunctionDef | ast.AsyncFunctionDef, by: str, inside: Place) -> bool:
+        outside = Place(inside.scopes[:-1])
+        return any(self.origin(d, outside) == by for d in fn.decorator_list)
+
+    @cached_property
+    def own(self) -> dict[int, OwnAttributes]:
+        out: defaultdict[int, OwnAttributes] = defaultdict(OwnAttributes)
+        for node, at in self._nodes:
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                cls = self.owner_of(node.value.id, at) if isinstance(node.ctx, ast.Store) or node.attr == "__dict__" else None
+                if cls is not None:
+                    out[id(cls)].set.add(node.attr)
+                    out[id(cls)].sets_any |= node.attr == "__dict__"
+            elif isinstance(node, ast.Call) and len(node.args) > 1 and isinstance(node.args[0], ast.Name):
+                called = self.origin(node.func, at)
+                cls = self.owner_of(node.args[0].id, at) if called in ("builtins.setattr", "builtins.getattr") else None
+                if cls is None:
+                    continue
+                if isinstance(node.args[1], ast.Constant):
+                    if called == "builtins.setattr":
+                        out[id(cls)].set.add(str(node.args[1].value))
+                elif called == "builtins.setattr":
+                    out[id(cls)].sets_any = True
+                else:
+                    out[id(cls)].reads_any = True
+        return dict(out)
+
+    def set_from_outside(self, name: str) -> Iterator[tuple[ast.expr, Place]]:
+        """What the file sets *name* on (``rule.name = f``), other than a method's own object."""
+        for node, at in self._nodes:
+            on = None
+            if isinstance(node, ast.Attribute) and node.attr == name and isinstance(node.ctx, ast.Store):
+                on = node.value
+            elif isinstance(node, ast.Call) and _names(node, 1, name) and self.origin(node.func, at) == "builtins.setattr":
+                on = node.args[0]
+            if on is not None and not (isinstance(on, ast.Name) and self.owner_of(on.id, at) is not None):
+                yield on, at
+
+    # -- uses
+
+    @cached_property
+    def _asked(self) -> set[tuple[int, str]]:
+        """(function, name) for each ``hasattr(x, "name")``."""
+        return {
+            (id(at.function), str(node.args[1].value))
+            for node, at in self._nodes
+            if isinstance(node, ast.Call)
+            and len(node.args) > 1
+            and isinstance(node.args[1], ast.Constant)
+            and self.origin(node.func, at) == "builtins.hasattr"
+        }
+
+    def references(self, name: str) -> Iterator[Ref]:
+        for node, at in self._nodes:
+            ref = self._reference(node, at, name)
+            if ref is not None:
+                yield replace(ref, optional=True) if (id(at.function), name) in self._asked else ref
+
+    def _reference(self, node: ast.AST, at: Place, name: str) -> Ref | None:
+        if isinstance(node, ast.ImportFrom):
+            hit = next((a for a in node.names if a.name == name), None)
+            return Ref(hit.lineno, at, imported=Import("." * node.level + (node.module or ""), name, at)) if hit else None
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            found = self.binding(node.id, at) if node.id != name else None
+            if node.id == name or (found is not None and any(b is not None and b.name == name for b in found[0])):
+                return Ref(node.lineno, at, bare=node.id)
+        elif isinstance(node, ast.Attribute) and node.attr == name and not isinstance(node.ctx, ast.Store):
+            return Ref(node.end_lineno or node.lineno, at, on=node.value)
+        elif isinstance(node, ast.Call) and _names(node, 1, name):
+            called = self.origin(node.func, at)
+            if called not in ("builtins.setattr", "builtins.hasattr"):
+                sure = (called == "builtins.getattr" and len(node.args) == 2) or (
+                    called == "unittest.mock.patch.object" and not _creates(node)
+                )
+                return Ref(node.lineno, at, on=node.args[0], optional=not sure)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and _DOTTED.fullmatch(node.value):
+            parts = node.value.split(".")
+            if name in parts[1:]:
+                call = self._calls.get(id(node))
+                sure = (
+                    call is not None and node is call.args[0] and self.origin(call.func, at) == "unittest.mock.patch" and not _creates(call)
+                )
+                return Ref(node.lineno, at, path=".".join(parts[: parts.index(name, 1)]), optional=not sure)
+        return None
+
+
+def qualified(at: Place, name: str) -> str:
+    return ".".join([*(s.name for s in at.scopes if isinstance(s, DEFS)), name])
+
+
+def params(fn: ast.AST) -> list[ast.arg]:
+    if not isinstance(fn, FUNCTIONS):
+        return []
+    a = fn.args
+    return [*a.posonlyargs, *a.args, *a.kwonlyargs, *(x for x in (a.vararg, a.kwarg) if x)]
+
+
+def _names(call: ast.Call, i: int, name: str) -> bool:
+    """The call's argument *i* is the string *name*."""
+    return len(call.args) > i and isinstance(call.args[i], ast.Constant) and call.args[i].value == name
+
+
+def _creates(call: ast.Call) -> bool:
+    """``patch(..., create=True)`` accepts a name that is not there."""
+    return any(k.arg in ("create", None) for k in call.keywords)
+
+
+def _children(node: ast.AST, at: Place) -> Iterator[tuple[ast.AST, Place]]:
+    for name, value in ast.iter_fields(node):
+        for child in value if isinstance(value, list) else [value]:
+            if isinstance(child, ast.AST):
+                yield child, _placed(node, name, child, at)
+
+
+def _placed(node: ast.AST, part: str, child: ast.AST, at: Place) -> Place:
+    """The place of a *child* that is the *part* of *node*."""
+    if isinstance(node, (*DEFS, ast.Lambda)):
+        owners = (*at.owners, node.lineno) if isinstance(node, DEFS) else at.owners
+        if part != "body":
+            return replace(at, owners=owners)
+        return Place((*at.scopes, node), owners, at.guards if isinstance(node, ast.ClassDef) else ())
+    if isinstance(node, _COMPREHENSIONS):
+        return replace(at, scopes=(*at.scopes, node))
+    if isinstance(node, ast.comprehension) and part == "iter" and node is at.scopes[-1].generators[0]:  # type: ignore[attr-defined]
+        return replace(at, scopes=at.scopes[:-1])
+    if isinstance(node, ast.NamedExpr) and part == "target":
+        outer = len(at.scopes)
+        while isinstance(at.scopes[outer - 1], _COMPREHENSIONS):
+            outer -= 1
+        return replace(at, scopes=at.scopes[:outer])
+    guards = isinstance(node, (ast.Try, ast.TryStar, ast.With, ast.AsyncWith, ast.If, ast.ExceptHandler))
+    return replace(at, guards=(*at.guards, node)) if guards and part == "body" else at

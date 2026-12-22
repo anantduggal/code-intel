@@ -144,6 +144,25 @@ export interface ChangesSymbol extends ImpactSymbol {
   root_count: number;
 }
 
+/** Where one file uses a removed definition. */
+export interface RemovedUse {
+  file_path: string;
+  lines: number[];
+}
+
+/** A definition the diff deletes and code still names. */
+export interface RemovedSymbol {
+  name: string;
+  file_path: string;
+  old_line: number;
+  /** It breaks there. */
+  referenced_by: RemovedUse[];
+  /** Another definition of the name answers there now. */
+  rebound: RemovedUse[];
+  /** The code does not settle it. */
+  unclear: RemovedUse[];
+}
+
 /** The bridge's `changes` answer: the diff_impact tool's merged tiers, as lists. */
 export interface ChangesResult {
   status: "ok";
@@ -158,6 +177,9 @@ export interface ChangesResult {
   total: number;
   truncated: boolean;
   affected: ChangesSymbol[];
+  removed: RemovedSymbol[];
+  /** What of the diff the lists do not cover. */
+  notes: string[];
 }
 
 /** A symbol the trace tool resolved (a source or target match, or a step of a path). */

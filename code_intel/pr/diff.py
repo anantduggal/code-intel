@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.gitref import why_git_failed
+from code_intel.review.snapshot import PLAIN_GIT
 from code_intel.review.touched import TouchedSymbol
 
 _GIT_LINE = re.compile(r"^diff --git a/(.*) b/(.*)$")
@@ -52,7 +53,7 @@ def run_git_diff(repo: str, spec: str | None) -> str:
     quote or a control character still is, and is read as written. :class:`DiffError` when git cannot run or fails.
     """
     cmd = [
-        "git", "-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "-M",
+        "git", "-c", "core.quotePath=false", "diff", *PLAIN_GIT["diff"], "-U0", "-M",
         *git_diff_args(spec), "--",
     ]
     try:

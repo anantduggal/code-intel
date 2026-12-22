@@ -277,6 +277,7 @@ class KotlinPlugin(BaseLanguagePlugin):
     id = "kotlin"
     display_name = "Kotlin"
     extensions = SPEC.extensions
+    shares_code_with = frozenset({"java"})
     maturity = "L1"
     grammar_module = SPEC.grammar_module
 

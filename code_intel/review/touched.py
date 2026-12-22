@@ -8,8 +8,8 @@ is all this needs: no import is resolved and no call traced, so a usual change t
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from pathlib import Path
+from dataclasses import dataclass, field, replace
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from code_intel.constants import NodeKind
@@ -19,11 +19,12 @@ from code_intel.review.checks import Index, class_id_of, lines_outside, own_span
 from code_intel.review.coverage import coverage
 from code_intel.review.engine import parse_range
 from code_intel.review.linemap import Diff, LineIndex, git_diff
-from code_intel.review.own_code import Definition, dropped_attributes, python_code, quiet_lines
+from code_intel.review.own_code import Definition, dropped_attributes, module_level_lines, python_code, quiet_lines
 from code_intel.review.removed_uses import is_dunder
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.snapshot import _plans, git, resolve_ref
 from code_intel.review.sources import WORKTREE, Snapshot, read_blob
+from pipeline.languages import all_extensions
 from pipeline.languages.base import LanguagePlugin
 from pipeline.parse_cache import with_parse_session
 
@@ -47,6 +48,7 @@ class TouchedSymbol:
 class Touched:
     symbols: list[TouchedSymbol]
     removed: list[Node]  # symbols of the old side that their file no longer has
+    notes: list[str] = field(default_factory=list)  # what of the diff the symbols do not show
 
 
 def range_diff(repo: Path, spec: str | None) -> Diff:
@@ -74,11 +76,17 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
         base = _side(repo, diff.base, [f.old_path for f in diff.files if f.old_path], scratch.path / "base")
         head = _side(repo, diff.head, [f.new_path for f in diff.files if f.new_path], scratch.path / "head")
         unread = coverage(diff, base, head)
-        out = Touched([], [])
+        out = Touched([], [], [*unread.not_in_graph, *unread.notes])
+        loose = []
         for f in diff.files:
             if f.new_path not in unread.unread_head and f.hunks:
                 was, now = _File(base, f.old_path, f.removed_lines), _File(head, f.new_path, f.added_lines)
                 _compare(was, now, f.old_path in unread.unread_base, out)
+                if was.outside_symbols() or now.outside_symbols():
+                    loose.append(f.new_path or f.old_path or "")
+        if loose:
+            shown = ", ".join(loose[:3]) + (f" and {len(loose) - 3} more files" if len(loose) > 3 else "")
+            out.notes.append(f"code outside every function and class changed in {shown}; what reads it is not followed")
         return out
     finally:
         scratch.remove()
@@ -142,6 +150,7 @@ class _File:
         self.symbols = sorted((n for n in nodes if n.kind in KINDS and n.start_line), key=lambda n: (n.start_line or 0, n.id))
         self.snap = side.snap
         self.changed = changed
+        self.path = path or ""
         self.quiet: set[int] = set()
         self.definitions: dict[str, list[Definition]] = {}
         if path and self.symbols:
@@ -150,6 +159,23 @@ class _File:
                 self.definitions = python_code(source, {qual_of(n.id) for n in self.symbols}) or {}
             else:
                 self.quiet = quiet_lines(path, source)
+
+    def outside_symbols(self) -> set[int]:
+        """The changed lines that are code and in no symbol (Python: an import is not counted)."""
+        source = self.source()
+        if source is None or not self.changed:
+            return set()
+        if self.path.endswith(".py"):
+            return self.changed & module_level_lines(source)
+        own = {ln for n in self.symbols for a, b in self.spans(n) for ln in range(a, b + 1)}
+        lines = source.decode("utf-8", "replace").splitlines()
+        quiet = quiet_lines(self.path, source)
+        return {ln for ln in self.changed - own - quiet if ln <= len(lines) and lines[ln - 1].strip()}
+
+    def source(self) -> bytes | None:
+        """None for no file, or one in no language that a plug-in reads."""
+        read = PurePosixPath(self.path).suffix in all_extensions() and (self.snap.root / self.path).is_file()
+        return (self.snap.root / self.path).read_bytes() if read else None
 
     def defined(self, n: Node) -> list[Definition]:
         return self.definitions.get(qual_of(n.id), [])

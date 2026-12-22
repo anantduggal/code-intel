@@ -83,6 +83,8 @@ def render_markdown(
 
 def _render(r: dict[str, Any], links: _Links, top: list[str], footer: str, limit: int, details: bool) -> str:
     lines = list(top)
+    if r.get("notes"):
+        lines += [*(f"> {note}" for note in r["notes"]), ""]
     if r["changed"] or r.get("removed"):
         for section in _SECTIONS:
             lines += section(r, links, limit)
@@ -152,6 +154,15 @@ def _unclear(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     rows = [[f"`{x['name']}`", f"`{x['file_path']}:{x['old_line']}` (old)", _still_named_in(x["unclear"], links)] for x in unclear[:limit]]
     intro = [f"#### Unclear uses of removed names ({uses})", "", "The code does not say whether these are the removed ones:", ""]
     return _list(intro, ["name", "was defined", "used in"], rows, len(unclear) - limit)
+
+
+def _rebound(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
+    rebound = [x for x in r.get("removed", []) if x.get("rebound")]
+    if not rebound:
+        return []
+    rows = [[f"`{x['name']}`", f"`{x['file_path']}:{x['old_line']}` (old)", _still_named_in(x["rebound"], links)] for x in rebound[:limit]]
+    intro = ["#### Removed, and another definition answers now", ""]
+    return _list(intro, ["name", "was defined", "used in"], rows, len(rebound) - limit)
 
 
 def _still_named_in(refs: list[dict[str, Any]], links: _Links) -> str:
@@ -232,6 +243,7 @@ _SECTIONS: tuple[Callable[[dict[str, Any], _Links, int], list[str]], ...] = (
     _headline,
     _checks,
     _removed,
+    _rebound,
     _unclear,
     _outside_callers,
     _changed_symbols,

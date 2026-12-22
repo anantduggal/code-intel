@@ -223,6 +223,7 @@ class CPlugin(_CFamilyPlugin):
     roots_module = "pipeline.languages.cfamily_roots"
     spec = SPEC_C
     extensions = SPEC_C.extensions
+    shares_code_with = frozenset({"cpp"})
     grammar_module = SPEC_C.grammar_module
 
 
@@ -237,4 +238,5 @@ class CppPlugin(_CFamilyPlugin):
     roots_module = "pipeline.languages.cfamily_cpp_roots"
     spec = SPEC_CPP
     extensions = SPEC_CPP.extensions
+    shares_code_with = frozenset({"c"})
     grammar_module = SPEC_CPP.grammar_module

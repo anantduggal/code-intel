@@ -83,8 +83,9 @@ class _Definitions(ast.NodeTransformer):
             return node
         first = min([node.lineno, *(d.lineno for d in node.decorator_list)])
         last = node.end_lineno or node.lineno
+        node.body = [s for s in node.body if not isinstance(s, ast.Pass)]
         if isinstance(node, ast.ClassDef):
-            body = tuple((ast.dump(s), _plain_attribute(s)) for s in node.body if not isinstance(s, ast.Pass))
+            body = tuple((ast.dump(s), _plain_attribute(s)) for s in node.body)
             header = ast.dump(ast.ClassDef(node.name, node.bases, node.keywords, [], node.decorator_list))
             self.out[name].append(Definition(ast.dump(node), first, last, header, body))
         else:
@@ -96,6 +97,24 @@ def _plain_attribute(node: ast.stmt) -> str:
     if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
         return node.targets[0].id
     return ""
+
+
+def module_level_lines(source: bytes) -> set[int]:
+    """The lines of a Python file that are code outside every function, class and import."""
+    try:
+        body = ast.parse(source).body
+    except (SyntaxError, ValueError, RecursionError):
+        return set()
+    out: set[int] = set()
+    while body:
+        node = body.pop()
+        text = isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+        if text or isinstance(node, (*_DEFS, ast.Import, ast.ImportFrom)):
+            continue
+        inner = [c for c in ast.walk(node) if isinstance(c, (*_DEFS, ast.Import, ast.ImportFrom))]
+        out |= set(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+        out -= {ln for c in inner for ln in range(c.lineno, (c.end_lineno or c.lineno) + 1)}
+    return out
 
 
 def quiet_lines(path: str, source: bytes) -> set[int]:

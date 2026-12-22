@@ -181,9 +181,9 @@ code comes before tests, and the surest first.
 `diff-impact` reads the diff line by line, from both sides: an added line counts in the symbol around it now, a removed
 line in the symbol that was around it. The change is attributed to the innermost symbol: a method, not its class. A
 one-line fix in a module with 40 functions reports one changed function, not 40, and deleting a function does not mark
-the one above it. A symbol whose docstring, comments or layout alone changed is listed as `text`: it still selects
-tests, but nothing that calls it is reported as breaking. On click 8.3.2...8.3.3 (32 files changed), counting every symbol in a touched
-file gives 468 changed symbols; hunks give 41.
+the one above it. A Python, TypeScript or JavaScript symbol whose docstring, comments or layout alone changed is listed as
+`text`: it still selects tests, but nothing that calls it is reported as breaking. On click 8.3.2...8.3.3 (32 files
+changed), the touched files hold 659 symbols; the report lists 54 as changed, 4 of them as `text`.
 
 It reports:
 
@@ -191,8 +191,10 @@ It reports:
 - every dependent by tier;
 - **callers outside the diff**: code that depends on the change but that the diff does not touch, which is the part
   a reviewer has not seen;
-- **what still uses a definition the diff deletes**: that code will break, so it is in the tiers too (via `REMOVED`).
-  A use the code cannot settle, `x.name` on an object of unknown class, is listed and counted apart;
+- **what still uses a definition the diff deletes**: that code will break. The function around the use is in the tiers too
+  (via `REMOVED`); a use at module level has none and is in this list alone. A use that another definition answers now, and
+  one the code does not settle (`x.name` on an object of unknown class, a guarded import), are listed apart;
+- **notes** on what of the diff the lists do not cover: a file that does not parse, code changed at module level;
 - dead code the diff adds;
 - hubs it touches (8+ callers), and whether any test reaches them;
 - the tests to run.

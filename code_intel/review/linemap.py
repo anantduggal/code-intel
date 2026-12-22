@@ -160,7 +160,7 @@ def parse_unified(text: str, base: str = "", head: str = "") -> Diff:
 
 def git_diff(repo: Path, base_sha: str, head: str) -> Diff:
     """The diff base → head (a commit sha, or WORKTREE for the files on disk, untracked ones included)."""
-    args = ["diff", "--no-color", "--no-ext-diff", "-U0", "-M", "--end-of-options", base_sha]
+    args = ["diff", "-U0", "-M", "--end-of-options", base_sha]
     if head != WORKTREE:
         args.append(head)
     diff = parse_unified(str(git(repo, *args)), base_sha, head)

@@ -9,8 +9,8 @@ The comment shows:
 - the changed symbols (hunk-level, most-called first) and every dependent by tier (will break / likely / may need
   testing);
 - **callers outside the diff**: code that depends on the change but that the pull request does not touch;
-- **removed but still referenced**: a deleted definition that code still uses, and, listed apart, uses of its name on
-  an object whose class the code does not tell;
+- **removed but still referenced**: a deleted definition that code still uses, and, listed apart, uses that another
+  definition answers now and uses that the code does not settle;
 - dead code the diff adds, and hubs (8+ callers) it touches, with the tests that reach them;
 - the tests to run, as a `pytest` command. Every location links to the head commit.
 
@@ -167,7 +167,9 @@ the changed code (per-test coverage), plus 3 that do not. The 3-hop search it re
 
 ## How "removed but still referenced" works
 
-The head commit's graph has no node for a deleted function, so its callers cannot be followed. The report matches the
-diff's removed `def` and `class` lines against the names each file reads in the head graph; a name still read
-somewhere is still referenced. This is approximate: a different definition with the same name can hide a hit, and
-dynamic use (`getattr`, registries, configuration) is invisible.
+The head commit's graph has no node for a deleted function, so its callers cannot be followed. The report parses the
+changed files as they were to know what is gone, and reads each file that still has the name. In Python the scopes, the
+imports and the class of the object say whether the name means the deleted definition; in TypeScript and JavaScript the
+imports do. The answer is one of three: it breaks, another definition answers now, or the code does not settle it (an
+object of unknown class, a guarded import, a string, `getattr` with the name). In other languages a use is found by name
+alone and is always the third. A name put together at run time is not found.

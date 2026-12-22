@@ -200,9 +200,11 @@
   that unchanged code will break. A deletion was pinned to the line before it, so the function above a deleted one
   counted as changed, and so did its class; a docstring or comment counted as code; and the MCP tool and the overlay
   took every symbol of a changed file as changed. All four now read the diff from both sides through one function. On
-  click #3929, which deletes unused code, "will break" goes from 289 to 0 in the report and from 1,169 to 1 in the MCP
-  tool. Code that still uses what a diff removes, which no tier showed, is now "will break". `changes` and
-  `tests-for --diff` had the same deletion error and are fixed too. See decision 0151.
+  click #3929, which deletes unused code, "will break" goes from 289 symbols to 0 in the report and from 1,169 to 1 in the
+  MCP tool. Code that still uses what a diff removes is now listed on all four, as "will break" where that is proven and
+  as "unclear" where the code does not settle it. They also say what they do not follow: a file that does not parse, code
+  changed at module level. `changes` and `tests-for --diff` had the same deletion error and are fixed too. See decision
+  0151.
 - **"Will break" is said of direct uses only.** `impact`, `diff-impact`, the pull-request comment, the MCP tools and the
   explorer gave it to a caller of a caller too, when every call on the way was certain. Those rows are now "likely
   affected"; none is dropped. Code that builds an object counts as a direct use of its `__init__`. See decision 0152.

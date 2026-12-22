@@ -50,12 +50,21 @@ OWN_DIR = ".code-intel/"  # code-intel's own output folder: never part of a revi
 _CACHE_VERSION = "review-snapshot-1"
 
 
+#: Options that keep a user's git settings (colours, path prefixes, columns, hunk context, external tools) out of
+#: output that is parsed.
+PLAIN_GIT = {
+    "diff": ("--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
+             "--inter-hunk-context=0", "--submodule=short", "--diff-algorithm=default"),
+    "grep": ("--no-color", "--no-column", "--no-heading", "--no-break", "--full-name"),
+}
+
+
 def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin: str | None = None,
         timeout: float = 120, ok: tuple[int, ...] = (0,)) -> str | bytes:
     """Run git in *repo*; ``--`` guards are the caller's job for paths, refs are validated by rev-parse first. Text
     output replaces the bytes it cannot decode, as worktree reads do: a file in another encoding must not stop a
     review. *ok*: the exit codes that are no failure."""
-    res = subprocess.run(["git", *args], cwd=repo, capture_output=True, check=False, text=not binary,
+    res = subprocess.run(["git", args[0], *PLAIN_GIT.get(args[0], ()), *args[1:]], cwd=repo, capture_output=True, check=False, text=not binary,
                          errors=None if binary else "replace", input=stdin, timeout=timeout)
     if check and res.returncode not in ok:
         err = res.stderr if isinstance(res.stderr, str) else res.stderr.decode(errors="replace")

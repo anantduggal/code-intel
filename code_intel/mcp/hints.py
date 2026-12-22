@@ -153,13 +153,14 @@ def coupling_hints(pair_count: int, top_score: float | None) -> str:
     return "\n".join(lines)
 
 
-def diff_impact_hints(total_affected: int, will_break: int, capped: bool) -> str:
+def diff_impact_hints(total_affected: int, will_break: int, capped: bool, notes: bool = False) -> str:
     """Generate next-step hints for the diff_impact tool.
 
     Args:
         total_affected: Affected symbols across all tiers, and places that still use what the diff removed.
         will_break: Number of symbols in the WILL BREAK tier.
         capped: Whether the changed symbol list was capped at the limit.
+        notes: Whether part of the diff is not covered, as the notes above the hints say.
     """
     lines = ["\n## Next Steps\n"]
 
@@ -168,6 +169,8 @@ def diff_impact_hints(total_affected: int, will_break: int, capped: bool) -> str
             lines.append("- Review WILL BREAK symbols first -- these are direct dependents of changed code")
         lines.append("- Run context on any affected symbol to see its full relationship map")
         lines.append("- Run impact on a specific changed symbol for detailed per-symbol analysis")
+    elif notes:
+        lines.append("- No dependents found for the changed functions and classes -- check what the notes say was not followed")
     else:
         lines.append("- No downstream dependents found -- changes appear safe to ship")
 

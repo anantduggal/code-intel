@@ -24,7 +24,7 @@ _GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM"
 def whole_files(adapter: KuzuAdapter, paths: list[str]) -> Change:
     """The change that touched the code of every symbol of *paths*, for a graph with no repository behind it."""
     rows = [{**s, "change": "modified", "lines_changed": 1, "callers": 0} for s in symbols_in_files(adapter, paths)]
-    return Change(rows, rows, RemovedImpact([], {}, {}))
+    return Change(rows, rows, RemovedImpact([], {}, {}), len(paths), [])
 
 
 def write_repo(root: Path, files: dict[str, str]) -> Path:

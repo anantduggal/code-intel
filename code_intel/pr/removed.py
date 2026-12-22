@@ -11,8 +11,8 @@ from code_intel.pr.diff import symbols_in_files
 from code_intel.review.linemap import Diff
 from code_intel.review.removed_uses import Use, Verdict, is_dunder, removed_uses
 
-#: Confidence of a row, by what is known: the name is gone from there; only the name says so; a base's method answers now.
-_PROVEN, _BY_NAME, _REBOUND = 1.0, 0.7, 0.5
+#: Confidence of a row: the name is gone from there, or another definition of it answers now.
+_PROVEN, _REBOUND = 1.0, 0.5
 
 
 @dataclass
@@ -24,7 +24,8 @@ class RemovedImpact:
 
 def removed_impact(adapter: Any, repo: str, diff: Diff, removed: list[Node]) -> RemovedImpact:
     """The *removed* definitions that the graph no longer has anywhere or that something still uses, most used first:
-    ``referenced_by`` is where the code breaks, ``unclear`` where it names it on an object of a class it does not tell.
+    ``referenced_by`` is where the code breaks, ``unclear`` where the code does not settle it, ``rebound`` where another
+    definition of the name (a base class's, a builtin) answers now.
     """
     if not removed:
         return RemovedImpact([], {}, {})
@@ -41,9 +42,10 @@ def removed_impact(adapter: Any, repo: str, diff: Diff, removed: list[Node]) -> 
             "old_line": n.start_line,
             "referenced_by": _by_file(u for u in found if u.verdict is Verdict.BROKEN),
             "unclear": _by_file(u for key, u in unclear.items() if key not in told),
+            "rebound": _by_file(u for u in found if u.verdict is Verdict.REBOUND),
         }
         told |= unclear.keys()
-        if entry["referenced_by"] or entry["unclear"] or (n.name in gone and not is_dunder(n.name)):
+        if entry["referenced_by"] or entry["unclear"] or entry["rebound"] or (n.name in gone and not is_dunder(n.name)):
             listed.append(entry)
     listed.sort(key=lambda g: (-len(g["referenced_by"]), -len(g["unclear"]), g["file_path"], g["old_line"] or 0))
     return RemovedImpact(listed, _users(adapter, uses), {n.id: n.name for n in removed})
@@ -75,7 +77,7 @@ def _users(adapter: Any, uses: dict[str, list[Use]]) -> dict[str, dict[str, Any]
         at = _around(symbols.get(use.path, []), use)
         if at is None or at["id"] == nid:
             continue
-        confidence = _REBOUND if use.verdict is Verdict.REBOUND else _PROVEN if use.certain else _BY_NAME
+        confidence = _REBOUND if use.verdict is Verdict.REBOUND else _PROVEN
         row = out.setdefault(at["id"], {**at, "depth": 1, "via": "REMOVED", "path_confidence": confidence, "uses": set()})
         row["path_confidence"] = max(row["path_confidence"], confidence)
         row["uses"].add(nid)

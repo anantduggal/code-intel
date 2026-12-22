@@ -13,8 +13,9 @@ Sections:
 - ``hubs``: changed symbols with many callers, and the tests that reach them (``tests_for``, any signal)
 - ``tests``: test files to run: tests with a direct path to the change (``tests_for``), then test files the diff edits
 - ``removed``: definitions the diff deletes that the graph no longer has or that code still uses: where that code breaks
-  (``referenced_by``; the symbols around it are in the tiers too, ``via`` REMOVED), and where the class of the object is
-  not known, so nothing can be said (``unclear``)
+  (``referenced_by``), where another definition of the name answers now (``rebound``; the symbols around both are in the
+  tiers too, ``via`` REMOVED), and where the code does not settle it (``unclear``)
+- ``notes``: what of the diff the sections above do not cover: a file that could not be read, code at module level
 """
 
 from __future__ import annotations
@@ -149,6 +150,7 @@ def build_report(
         "hubs": hubs,
         "tests": tests,
         "removed": removed.listed,
+        "notes": change.notes,
         "traversed": len(seeds),
         "capped": len(change.code) > len(seeds),
         "depth": depth,
