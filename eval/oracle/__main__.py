@@ -66,6 +66,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--via", choices=("graph", "impact"), default="graph")
     ap.add_argument("--checker", default="pyright")
     ap.add_argument("--python", help="interpreter with the repo's dependencies, for the checker (default: this one)")
+    ap.add_argument("--typescript", help="typescript package directory, for the tsc checker (default: $TS_ORACLE_TYPESCRIPT)")
+    ap.add_argument("--tsconfig", action="append", help="tsconfig inside the repo, for the tsc checker; repeatable (default: tsconfig.json)")
     ap.add_argument("--threads", type=int, help="checker threads, if supported")
     ap.add_argument("--targets", type=int, default=120, help="number of targets to sample (default 120)")
     ap.add_argument("--seed", type=int, default=0)
@@ -87,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     repo = args.repo.resolve()
     graph_dir = args.graph if args.graph.is_dir() else args.graph.parent
     view = GraphView.from_graph(load_graph(args.graph))
-    checker = get_checker(args.checker, python=args.python, threads=args.threads)
+    checker = get_checker(args.checker, python=args.python, threads=args.threads, typescript=args.typescript, tsconfigs=args.tsconfig)
     if not checker.available():
         print(f"checker {checker.name} is not available (needs npx / its toolchain)", file=sys.stderr)
         return 2

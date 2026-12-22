@@ -272,6 +272,8 @@ def test_truth_scorer(tmp_path: Path, built) -> None:
     assert normalise("(*example.com/shop/cart.Cart).Add") == "example.com/shop/cart.Cart.Add"
     assert normalise("example.com/shop/orders.Place$1$2") == "example.com/shop/orders.Place"
     assert normalise("example.com/shop/cart.Map[string]") == "example.com/shop/cart.Map"
+    assert normalise("example.com/shop/cart.Map[[]string]") == "example.com/shop/cart.Map"
+    assert normalise("(*example.com/shop/cart.Set[map[string][]int]).Add") == "example.com/shop/cart.Set.Add"
     fx = tmp_path / "fx"
     fx.mkdir()
     (fx / "go.mod").write_text("module example.com/shop\n")

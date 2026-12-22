@@ -53,6 +53,7 @@ from eval.agent_ab.callgraph_format import (
     provenance_parser,
     run_cli,
 )
+from eval.oracle.go_truth import strip_type_args
 
 # -- go/ast helper ----------------------------------------------------------------------------------------------------
 
@@ -255,14 +256,6 @@ _CALLEE_DROPS = (
     (re.compile(r"\$\d+$"), "closure_callee"),
     (re.compile(r"^[^()]*\.init(?:#\d+)?$"), "package_initializer_callee"),
 )
-
-
-def strip_type_args(name: str) -> str:
-    """``pkg.F[[]int]`` -> ``pkg.F``: drop bracketed type arguments, innermost first, until none are left."""
-    prev = None
-    while prev != name:
-        prev, name = name, re.sub(r"\[[^\[\]]*\]", "", name)
-    return name
 
 
 def caller_key(raw: str) -> str:

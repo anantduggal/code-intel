@@ -3,7 +3,7 @@
 //
 // usage:
 //   node ts_calls_oracle.mjs <repo_dir> [--tsconfig path]... --out edges.tsv
-//        [--typescript <path to typescript pkg dir>] [--no-workspace] [--caller-mode nearest|top]
+//        [--typescript <path to typescript pkg dir>] [--no-workspace] [--caller-mode nearest|top] [--sites sites.jsonl]
 //
 // Needs the JS compiler API: typescript 5.x or 6.x (NOT typescript@7, the Go port, which ships no typescript.js).
 // Lookup order: --typescript, $TS_ORACLE_TYPESCRIPT, $TMPDIR/tsgo-node/node_modules/typescript, `typescript`.
@@ -50,6 +50,11 @@
 // Paths relative to repo_dir ('/' separators). Lines 1-based (line of the declaration's name node).
 // Names: methods "Class.method", object-literal members "obj.member", default exports the declared name or "default".
 // Runtime and counts by kind go to stderr.
+//
+// --sites writes EVERY call place too (call / new / jsx / decorator / tagged), resolved or not, one JSON row each, as
+// eval/oracle/call_places.py reads them: file, line, col, name, shape, targets [[file, line, name]] in the repo, and
+// why there is no target: outside (a dependency, the standard library, an ambient declaration), parameter (a value
+// passed in), function value: local (a variable inside a function whose value is computed, `const f = vi.fn()`), anonymous (a function without a name), unresolved (the checker names no declaration).
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -66,12 +71,13 @@ function die(msg) {
 
 // ---------- args ----------
 const argv = process.argv.slice(2);
-let repoArg, outArg, tsArg, workspace = true, callerMode = 'nearest';
+let repoArg, outArg, sitesArg, tsArg, workspace = true, callerMode = 'nearest';
 const tsconfigArgs = [];
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === '--tsconfig') tsconfigArgs.push(argv[++i]);
   else if (a === '--out') outArg = argv[++i];
+  else if (a === '--sites') sitesArg = argv[++i];
   else if (a === '--typescript') tsArg = argv[++i];
   else if (a === '--no-workspace') workspace = false;
   else if (a === '--caller-mode') callerMode = argv[++i];
@@ -193,6 +199,7 @@ const wsPaths = workspace ? workspacePaths() : {};
 const edges = new Set();
 const rows = [];
 const kindCounts = {};
+const places = []; // --sites
 const stats = { sites: 0, resolved_sites: 0, no_symbol: 0, external_or_dts: 0, non_function_target: 0,
   param_or_binding: 0, anonymous_target: 0, var_alias_followed: 0, impl_lookups: 0, structural_impls: 0 };
 const walkedFiles = new Set();
@@ -574,6 +581,51 @@ for (const cfg of configs) {
     kindCounts[kind] = (kindCounts[kind] || 0) + 1;
   }
 
+  // ----- every call place (--sites) -----
+  // How the callee is written: `f()`, `ns.f()` (namespace import), `mod.m()` (an object made at module level),
+  // `this.m()`, `f().m()` (a call on a returned object), `x.m()`, or the kind for new / jsx / decorator / tagged.
+  function shapeOf(site, kind) {
+    if (kind !== 'call') return kind;
+    const callee = skipOuter(site.expression);
+    if (callee.kind === SK.SuperKeyword) return 'super()';
+    if (ts.isIdentifier(callee)) return 'f()';
+    if (!ts.isPropertyAccessExpression(callee) && !ts.isElementAccessExpression(callee)) return 'computed()';
+    const on = skipOuter(callee.expression);
+    if (on.kind === SK.ThisKeyword) return 'this.m()';
+    if (on.kind === SK.SuperKeyword) return 'super.m()';
+    if (ts.isCallExpression(on)) return 'f().m()';
+    if (!ts.isIdentifier(on)) return 'a.b.m()';
+    const sym = checker.getSymbolAtLocation(on);
+    if (sym?.declarations?.some(ts.isNamespaceImport)) return 'ns.f()';
+    const d = skipAlias(sym)?.declarations?.[0];
+    const top = d && ts.isVariableDeclaration(d) && ts.isSourceFile(d.parent.parent.parent);
+    return top && isOwnFile(d.getSourceFile().fileName) ? 'mod.m()' : 'x.m()';
+  }
+  // `const f = make()` inside a function: which function f holds is decided when the code runs
+  function isComputedLocal(d) {
+    if (!ts.isVariableDeclaration(d) || isFunctionish(d) || !ts.findAncestor(d.parent, ts.isFunctionLike)) return false;
+    return !d.initializer || !ts.isIdentifier(skipOuter(d.initializer));
+  }
+  function place(nameNode, site, kind, decls) {
+    // super() is written in the constructor; the name of the base class stands in the extends clause
+    const inSite = nameNode && nameNode.pos >= site.pos && nameNode.end <= site.end;
+    const at = inSite ? nameNode : site, sf = at.getSourceFile();
+    const pos = sf.getLineAndCharacterOfPosition(at.getStart(sf));
+    const row = { file: relOf(sf.fileName), line: pos.line + 1, col: pos.character, name: nameNode?.text ?? '', shape: shapeOf(site, kind), targets: [] };
+    const why = new Set();
+    for (const d of decls) {
+      const e = entity(d);
+      if (e && typeof e === 'object' && isComputedLocal(e.decl)) why.add('function value: local');
+      else if (e && typeof e === 'object') {
+        row.targets.push([e.file, e.line, e.name.split('.').pop()]);
+        if (e.iface) row.note = 'interface member';
+      }
+      else why.add(e === 'external' ? 'outside' : e === 'param' ? 'parameter' : 'anonymous');
+    }
+    if (!row.targets.length) row.why = ['anonymous', 'function value: local', 'parameter', 'outside'].find((w) => why.has(w)) ?? 'unresolved';
+    places.push(row);
+  }
+
   // resolve a site; returns number of emitted targets
   function record(nameNode, site, kind, { signatureFallback = true, refOnly = false } = {}) {
     stats.sites++;
@@ -592,6 +644,7 @@ for (const cfg of configs) {
         if (d && !ts.isJSDocSignature(d)) decls = [d];
       } catch { /* ignore */ }
     }
+    if (sitesArg && !refOnly && kind !== 'extends') place(nameNode, site, kind, decls);
     if (!decls.length) { if (!refOnly) stats.no_symbol++; return 0; }
     let n = 0;
     for (const d of decls) {
@@ -667,7 +720,10 @@ for (const cfg of configs) {
             if (!n) {
               const cls = ts.findAncestor(node, ts.isClassLike);
               const ext = cls?.heritageClauses?.find((h) => h.token === SK.ExtendsKeyword)?.types[0];
-              if (ext) record(calleeNameNode(ext.expression), node, 'call', { signatureFallback: false });
+              if (ext) {
+                if (sitesArg) places.pop();
+                record(calleeNameNode(ext.expression), node, 'call', { signatureFallback: false });
+              }
             }
             break;
           }
@@ -677,6 +733,7 @@ for (const cfg of configs) {
               const n = record(inner, node, 'call', { signatureFallback: false });
               if (n) { markCallee(inner); markCallee(callee.name); break; }
               stats.sites--; // retry as a normal call below
+              if (sitesArg) places.pop();
             }
           }
           const nn = calleeNameNode(callee);
@@ -779,6 +836,7 @@ const header = 'caller_file\tcaller_name\tcaller_line\tcallee_file\tcallee_name\
 rows.sort();
 fs.mkdirSync(path.dirname(path.resolve(outArg)), { recursive: true });
 fs.writeFileSync(outArg, header + '\n' + rows.join('\n') + (rows.length ? '\n' : ''));
+if (sitesArg) fs.writeFileSync(sitesArg, places.map((p) => JSON.stringify(p) + '\n').join(''));
 const total = ((performance.now() - T0) / 1000).toFixed(2);
 process.stderr.write(`files_walked=${walkedFiles.size} edges=${rows.length} by_kind=${JSON.stringify(kindCounts)}\n` +
   `stats=${JSON.stringify(stats)}\nruntime_total=${total}s rss=${(process.memoryUsage().rss / 1e6).toFixed(0)}MB out=${outArg}\n`);
