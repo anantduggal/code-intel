@@ -66,7 +66,7 @@ from pipeline.process_detector import detect_processes
 from pipeline.repo_files import noted, noting_reads, refused
 from pipeline.scan import ScanContext, build_scan_context, disabled_languages, left_out, printable, tracked_files
 from pipeline.type_analyzer import analyze_types
-from pipeline.validation import compute_build_stats, validate_call_depth
+from pipeline.validation import compute_build_stats
 from search.bm25 import build_bm25_index
 from search.build import default_source_roots, write_embedding_index, write_search_indexes
 from search.local_embed import DEFAULT_MODEL as DEFAULT_EMBED_MODEL
@@ -551,10 +551,6 @@ def _build_into(
     dangling, duplicates, externals = graph.normalize_for_storage()
     _log(f"Not stored: {dangling} dangling and {duplicates} duplicate edges, {externals} unreferenced externals")
 
-    # ── Graph quality validation ──
-    _log("Validating graph quality...")
-    stage("validation")
-    depth_stats = validate_call_depth(graph)
     build_stats = compute_build_stats(graph)
 
     # ── Persist graph to KuzuDB ──
@@ -701,12 +697,7 @@ def _build_into(
         f"  Nodes by kind:\n"
         + nodes_breakdown
         + "  Edges by type:\n"
-        + edges_breakdown
-        + f"  Call depth from entry points:\n"
-        f"    Max: {depth_stats['max_depth']}\n"
-        f"    Avg: {depth_stats['avg_depth']:.1f}\n"
-        f"    Entry points: {depth_stats['entry_point_count']}\n"
-        f"    Deep paths (2+ hops): {'yes' if depth_stats['has_deep_paths'] else 'no'}"
+        + edges_breakdown.rstrip("\n")
     )
 
     # ── Write build manifest (Phase 44) ──
