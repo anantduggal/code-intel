@@ -78,12 +78,12 @@ def _truth(src: Path, symbols: list[tuple[str, str, str, int]]) -> dict[str, set
 
 def _predict(adapter: KuzuAdapter, nid: str, file_path: str, depth: int, arm: str) -> list[str]:
     if arm == "calls_only":
-        weights, members = impact._DEPENDENT_EDGE_WEIGHTS, impact._seed_members
-        impact._DEPENDENT_EDGE_WEIGHTS, impact._seed_members = {"CALLS": 1.0}, (lambda *_a: [])
+        weights, members = impact.DEPENDENT_EDGE_WEIGHTS, impact._seed_members
+        impact.DEPENDENT_EDGE_WEIGHTS, impact._seed_members = {"CALLS": 1.0}, (lambda *_a: [])
         try:
             tiers = impact._batch_bfs(adapter, nid, depth)
         finally:
-            impact._DEPENDENT_EDGE_WEIGHTS, impact._seed_members = weights, members
+            impact.DEPENDENT_EDGE_WEIGHTS, impact._seed_members = weights, members
         return impact.rank_impact_files(tiers, [], exclude_files={file_path})
     tiers = impact._batch_bfs(adapter, nid, depth)
     callees = impact._batch_callees(adapter, nid) if arm == "with_callees" else []

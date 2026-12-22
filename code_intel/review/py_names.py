@@ -297,7 +297,8 @@ def params(fn: ast.AST) -> list[ast.arg]:
 
 def _names(call: ast.Call, i: int, name: str) -> bool:
     """The call's argument *i* is the string *name*."""
-    return len(call.args) > i and isinstance(call.args[i], ast.Constant) and call.args[i].value == name
+    arg = call.args[i] if len(call.args) > i else None
+    return isinstance(arg, ast.Constant) and arg.value == name
 
 
 def _creates(call: ast.Call) -> bool:

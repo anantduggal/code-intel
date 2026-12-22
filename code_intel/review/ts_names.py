@@ -175,7 +175,7 @@ def _read_file(path: str, source: bytes) -> _File:
         elif kind in _NAMES:
             out.used[_text(node)].append((node.start_point[0] + 1, None))
         for i, child in enumerate(node.children):
-            if (child == name and name.type in _NAMES) or (kind == "export_statement" and child.type == "export_clause"):
+            if (child == name and child.type in _NAMES) or (kind == "export_statement" and child.type == "export_clause"):
                 continue
             part = node.field_name_for_child(i)
             holds = kind in _PATTERNS or (pattern and kind in ("pair_pattern", "assignment_pattern"))

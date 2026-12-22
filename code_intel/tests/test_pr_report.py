@@ -7,6 +7,7 @@ test covers event parsing -> merge-base diff -> report -> markdown -> create, th
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 
 import httpx
 import pytest
@@ -160,7 +161,7 @@ def test_prepush_compares_the_branch_with_main(shop):
     assert gate.exit_code == 1
 
 
-def _report(tmp_path, base: dict[str, str], head: dict[str, str | None], *, pickled: bytes | bool = False) -> dict:
+def _report(tmp_path, base: dict[str, str], head: Mapping[str, str | None], *, pickled: bytes | bool = False) -> dict:
     """The report for one commit that turns *base* into *head* (None: the file is deleted), from a graph built at the
     head. ``pickled``: also write the graph's ``graph.pickle`` beside the database (True), or these bytes there."""
     from code_intel.db import KuzuAdapter

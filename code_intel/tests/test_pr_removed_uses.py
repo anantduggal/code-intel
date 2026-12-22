@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from collections.abc import Mapping
 
 import pytest
 
@@ -43,7 +44,7 @@ class Special(Rule):
 GONE = LIB.replace("def fetch_rate(x):\n    return x\n\n\n", "").replace("    def apply_rule(self, x):\n        return x\n\n", "")
 
 
-def _impact(tmp_path, base: dict[str, str], head: dict[str, str | None]) -> dict:
+def _impact(tmp_path, base: dict[str, str], head: Mapping[str, str | None]) -> dict:
     files = {"lib/__init__.py": "", "app/__init__.py": "", "lib/core.py": LIB, **base}
     return _report(tmp_path, files, {**files, "lib/core.py": GONE, **head})
 
@@ -260,7 +261,7 @@ def test_a_search_that_git_cannot_run_is_an_error_and_not_no_use(tmp_path):
 
 
 class NoFiles:
-    def query(self, *_):
+    def query(self, cypher, params=None):
         return []
 
 
@@ -451,8 +452,8 @@ def test_a_removed_typescript_function_is_named_where_it_is_still_used(tmp_path)
     from code_intel.tests.review_fixture import git
 
     class NoGraph:
-        def query(self, text, _params=None):
-            return [["src/a.ts"], ["src/b.ts"]] if "'File'" in text else []
+        def query(self, cypher, params=None):
+            return [["src/a.ts"], ["src/b.ts"]] if "'File'" in cypher else []
 
     root = tmp_path / "repo"
     write_repo(
