@@ -15,10 +15,11 @@ from typing import Any
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
-from code_intel.review.checks import Index, own_lines_changed, own_span
+from code_intel.review.checks import Index, lines_outside, own_span, qual_of
 from code_intel.review.coverage import coverage
 from code_intel.review.engine import parse_range
-from code_intel.review.linemap import Diff, FileDiff, git_diff
+from code_intel.review.linemap import Diff, git_diff
+from code_intel.review.own_code import Definition, python_code, quiet_lines
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.snapshot import _plans, resolve_ref
 from code_intel.review.sources import WORKTREE, Snapshot, read_blob
@@ -31,8 +32,9 @@ KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS})
 
 @dataclass(frozen=True)
 class TouchedSymbol:
-    """A symbol of the new side. ``change``: ``added`` or ``modified``. ``lines``: its lines the diff added, or how many
-    it lost when the diff only removed some."""
+    """A symbol of the new side. ``change``: ``added``, ``modified``, or ``text`` when its code is what it was and only a
+    docstring, a comment, its layout or its place in the file changed (known for Python and TS/JS). ``lines``: its lines
+    the diff added, or how many it lost when the diff only removed some."""
 
     node: Node
     change: str
@@ -62,50 +64,70 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
         unread = coverage(diff, base, head)
         out = Touched([], [])
         for f in diff.files:
-            if f.new_path not in unread.unread_head:
-                _file(f, base, head, f.old_path in unread.unread_base, out)
+            if f.new_path not in unread.unread_head and f.hunks:
+                was, now = _File(base, f.old_path, f.removed_lines), _File(head, f.new_path, f.added_lines)
+                _compare(was, now, f.old_path in unread.unread_base, out)
         return out
     finally:
         scratch.remove()
 
 
-def _file(f: FileDiff, base: Index, head: Index, base_unread: bool, out: Touched) -> None:
-    was = _symbols(base, f.old_path)
-    now = _symbols(head, f.new_path)
-    old = {_place(n): n for n in was}
-    for n in now:
+def _compare(was: _File, now: _File, was_unread: bool, out: Touched) -> None:
+    old = {_place(n): n for n in was.symbols}
+    for n in now.symbols:
         before = old.pop(_place(n), None)
-        if before is None and not base_unread:
-            a, b = own_span(n, head.snap)
-            out.symbols.append(TouchedSymbol(n, "added", b - a + 1))
-        elif _modified(n, now, f.added_lines, head.snap) or (before is not None and _modified(before, was, f.removed_lines, base.snap)):
-            lost = _lines_in(before, f.removed_lines, base.snap) if before is not None else 0
-            out.symbols.append(TouchedSymbol(n, "modified", _lines_in(n, f.added_lines, head.snap) or lost))
+        if before is None and not was_unread:
+            out.symbols.append(TouchedSymbol(n, "added", sum(b - a + 1 for a, b in now.spans(n))))
+            continue
+        added, removed = now.changed_in(n), was.changed_in(before) if before is not None else []
+        code, code_before = now.code(n), was.code(before) if before is not None else None
+        if code is not None and code_before is not None:
+            modified = code != code_before
+        else:
+            modified = any(ln not in now.quiet for ln in added) or any(ln not in was.quiet for ln in removed)
+        if modified or added or removed:
+            out.symbols.append(TouchedSymbol(n, "modified" if modified else "text", len(added) or len(removed)))
     out.removed.extend(old.values())
 
 
-def _symbols(side: Index, path: str | None) -> list[Node]:
-    nodes = side.by_file.get(path, []) if path else []
-    return sorted((n for n in nodes if n.kind in KINDS and n.start_line), key=lambda n: (n.start_line or 0, n.id))
+class _File:
+    """One side of a changed file: its symbols, the lines the diff changed on this side, and what is code in it."""
+
+    def __init__(self, side: Index, path: str | None, changed: set[int]) -> None:
+        nodes = side.by_file.get(path, []) if path else []
+        self.symbols = sorted((n for n in nodes if n.kind in KINDS and n.start_line), key=lambda n: (n.start_line or 0, n.id))
+        self.snap = side.snap
+        self.changed = changed
+        self.quiet: set[int] = set()
+        self.definitions: dict[str, list[Definition]] = {}
+        if path and self.symbols:
+            source = (self.snap.root / path).read_bytes()
+            if path.endswith(".py"):
+                self.definitions = python_code(source, {qual_of(n.id) for n in self.symbols}) or {}
+            else:
+                self.quiet = quiet_lines(path, source)
+
+    def code(self, n: Node) -> list[str] | None:
+        """The symbol's code; None when it was not read apart from its text."""
+        found = self.definitions.get(qual_of(n.id))
+        return [d.code for d in found] if found else None
+
+    def spans(self, n: Node) -> list[tuple[int, int]]:
+        """The symbol's lines: a property's setter is not in its node's span."""
+        found = self.definitions.get(qual_of(n.id))
+        return [(d.first, d.last) for d in found] if found else [own_span(n, self.snap)]
+
+    def changed_in(self, n: Node) -> list[int]:
+        """The changed lines of the symbol outside its members; a blank line between members is nobody's."""
+        spans = self.spans(n)
+        members = [s for m in self.symbols if m is not n and qual_of(m.id).startswith(qual_of(n.id) + ".") for s in self.spans(m)]
+        lines = lines_outside(self.changed, spans, members)
+        return [ln for ln in lines if self.snap.line(n.file_path, ln).strip()] if members else lines
 
 
 def _place(n: Node) -> str:
     """What names a symbol within its file (``Cart.total:Method``): the same on both sides of a rename of the file."""
     return n.id.removeprefix(n.file_path)
-
-
-def _modified(n: Node, peers: list[Node], changed: set[int], snap: Snapshot) -> bool:
-    members = [m for m in peers if m is not n and _inside(m, n)]
-    return own_lines_changed(n, members, changed, snap) if members else _lines_in(n, changed, snap) > 0
-
-
-def _inside(m: Node, n: Node) -> bool:
-    return (n.start_line or 0) < (m.start_line or 0) and (m.end_line or 0) <= (n.end_line or 0)
-
-
-def _lines_in(n: Node, changed: set[int], snap: Snapshot) -> int:
-    a, b = own_span(n, snap)
-    return sum(1 for line in changed if a <= line <= b)
 
 
 def _side(repo: Path, sha: str, paths: list[str], root: Path) -> Index:

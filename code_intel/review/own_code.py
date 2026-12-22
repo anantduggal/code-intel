@@ -1,0 +1,91 @@
+"""What is code in a source file and what is only its text: docstrings, comments and layout.
+
+Python is compared by syntax tree, one symbol at a time, without the symbols nested in it (each has its own entry). TS/JS
+is judged by line. Other languages are not read here: a caller takes every line of theirs for code.
+"""
+
+from __future__ import annotations
+
+import ast
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import Any
+
+from tree_sitter import Parser
+
+from pipeline.ts_parser import _TS_EXTENSIONS, _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
+
+_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def drop_docstring(node: ast.AST) -> None:
+    """Take the docstring off a module, class or function (any other node with a body: a string it starts with)."""
+    body = getattr(node, "body", None)
+    if not isinstance(body, list) or not body or not isinstance(body[0], ast.Expr):
+        return
+    first = body[0].value
+    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+        node.body = body[1:] or [ast.Pass()]  # type: ignore[attr-defined]
+
+
+@dataclass(frozen=True)
+class Definition:
+    """One ``def`` or ``class`` statement of a symbol: its code, and its lines with its decorators'."""
+
+    code: str
+    first: int
+    last: int
+
+
+def python_code(source: bytes, symbols: set[str]) -> dict[str, list[Definition]] | None:
+    """Each of *symbols* (``Cart.total``) with its definitions in *source*, in order: a property has its getter's, its
+    setter's and its deleter's. A definition that is not one of *symbols* is code of the one around it. None when this
+    Python cannot parse the source."""
+    try:
+        tree = ast.parse(source)
+        found = _Definitions(symbols)
+        found.visit(tree)
+    except (SyntaxError, ValueError, RecursionError):  # ValueError: a null byte
+        return None
+    return dict(found.out)
+
+
+class _Definitions(ast.NodeTransformer):
+    def __init__(self, symbols: set[str]) -> None:
+        self.symbols = symbols
+        self.out: defaultdict[str, list[Definition]] = defaultdict(list)
+        self.scope: list[str] = []
+
+    def generic_visit(self, node: ast.AST) -> ast.AST | None:  # type: ignore[override]
+        if not isinstance(node, _DEFS):
+            return super().generic_visit(node)
+        self.scope.append(node.name)
+        name = ".".join(self.scope)
+        drop_docstring(node)
+        super().generic_visit(node)
+        self.scope.pop()
+        if name not in self.symbols:
+            return node
+        first = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+        self.out[name].append(Definition(ast.dump(node), first, node.end_lineno or node.lineno))
+        return None  # its own entry, so no part of the one around it
+
+
+def quiet_lines(path: str, source: bytes) -> set[int]:
+    """The lines of a TS/JS file that hold no code: comments alone, or nothing. Empty for any other file."""
+    suffix = PurePosixPath(path).suffix
+    if suffix not in _TS_EXTENSIONS:
+        return set()
+    tree = Parser(TS_LANGUAGE if suffix in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE).parse(source)
+    code: set[int] = set()
+    stack: list[Any] = [tree.root_node]
+    while stack:
+        node = stack.pop()
+        if node.type == "comment":
+            continue
+        if node.child_count == 0 or "string" in node.type:  # a string whole: its text can look like a comment
+            code.update(range(node.start_point[0] + 1, node.end_point[0] + 2))
+        else:
+            stack.extend(node.children)
+    return set(range(1, source.count(b"\n") + 2)) - code

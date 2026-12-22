@@ -39,6 +39,7 @@ from typing import Any
 from code_intel.models import Node
 from code_intel.review.checks import Context, is_test_path, qual_of, span
 from code_intel.review.model import Evidence, Finding, Report
+from code_intel.review.own_code import drop_docstring
 from code_intel.review.snapshot import git
 
 logger = logging.getLogger(__name__)
@@ -409,11 +410,7 @@ def _ast_changed(ctx, path: str) -> bool:
             except SyntaxError:
                 return True
             for n in ast.walk(tree):
-                body = getattr(n, "body", None)
-                if (isinstance(body, list) and body and isinstance(body[0], ast.Expr)
-                        and isinstance(getattr(body[0], "value", None), ast.Constant)
-                        and isinstance(body[0].value.value, str)):
-                    n.body = body[1:] or [ast.Pass()]
+                drop_docstring(n)
             trees.append(ast.dump(tree, include_attributes=False))
         return trees[0] != trees[1]
     texts = [ctx.head.line(path, ln) for ln in ctx.added_by_file.get(path, ())]

@@ -143,6 +143,125 @@ def test_a_rewritten_function_is_modified_not_added(tmp_path):
     assert _changed(_report(tmp_path, FILES, head)) == {"log:Function": "modified"}
 
 
+# -- text and code ------------------------------------------------------------------------------------------------
+
+DOCS = {
+    "shop/__init__.py": "",
+    "shop/pay.py": '''class Card:
+    """A card."""
+
+    # The issuer's limit.
+    limit = 100
+
+    def charge(self, amount):
+        """Charge it."""
+        # Cents.
+        return amount * 100
+
+    @property
+    def owner(self):
+        return self._owner
+
+    @owner.setter
+    def owner(self, name):
+        self._owner = name
+
+
+def pay(amount):
+    """Pay."""
+    query = """
+    # not a comment
+    """
+    return Card().charge(amount), query
+''',
+    "shop/desk.py": '''from shop.pay import pay
+
+
+def desk(amount):
+    """The desk."""
+    return pay(amount)
+
+
+def till(amount):
+    return desk(amount)
+''',
+    "tests/__init__.py": "",
+    "tests/test_pay.py": "from shop.pay import pay\n\n\ndef test_pay():\n    assert pay(1)\n",
+}
+
+
+def _docs(*edits: tuple[str, str], path: str = "shop/pay.py") -> dict[str, str]:
+    text = DOCS[path]
+    for old, new in edits:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    return {**DOCS, path: text}
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "name"),
+    [
+        ('"""Pay."""', '"""Pay the amount."""', "pay:Function"),
+        ('    """Pay."""\n', "", "pay:Function"),
+        ("# Cents.", "# In cents.", "Card.charge:Method"),
+        ('"""A card."""', '"""A payment card."""', "Card:Class"),
+        (
+            "    return Card().charge(amount), query\n",
+            "    return (\n        Card().charge(amount),\n        query,\n    )\n",
+            "pay:Function",
+        ),
+    ],
+    ids=["docstring", "docstring removed", "comment", "class docstring", "layout"],
+)
+def test_text_that_is_not_code_is_listed_and_breaks_nothing(tmp_path, old, new, name):
+    report = _report(tmp_path, DOCS, _docs((old, new)))
+    assert _changed(report) == {name: "text"}
+    assert _affected(report) == set() and report["outside_callers"] == []
+
+
+def test_a_docstring_still_selects_the_tests_that_reach_it(tmp_path):
+    """A docstring can be output (click prints it as help), so its tests are worth running."""
+    assert _report(tmp_path, DOCS, _docs(('"""Pay."""', '"""Pay up."""')))["tests"] == ["tests/test_pay.py"]
+
+
+def test_code_changed_along_with_its_docstring_is_modified(tmp_path):
+    report = _report(tmp_path, DOCS, _docs(('"""Charge it."""', '"""Charge."""'), ("amount * 100", "amount * 10")))
+    assert _changed(report) == {"Card.charge:Method": "modified"}
+    assert {"pay", "desk", "till", "test_pay"} <= _affected(report)
+
+
+def test_a_line_that_looks_like_a_comment_inside_a_string_is_code(tmp_path):
+    assert _changed(_report(tmp_path, DOCS, _docs(("# not a comment", "# still not one")))) == {"pay:Function": "modified"}
+
+
+def test_a_class_docstring_beside_a_changed_method_does_not_change_the_class(tmp_path):
+    report = _report(tmp_path, DOCS, _docs(('"""A card."""', '"""A payment card."""'), ("amount * 100", "amount * 10")))
+    assert _changed(report) == {"Card:Class": "text", "Card.charge:Method": "modified"}
+
+
+def test_a_property_setter_changes_the_property_not_the_class(tmp_path):
+    report = _report(tmp_path, DOCS, _docs(("self._owner = name", "self._owner = name.strip()")))
+    assert _changed(report) == {"Card.owner:Method": "modified"}
+
+
+def test_a_caller_whose_docstring_changed_is_still_affected_by_the_code_it_calls(tmp_path):
+    head = {**_docs(("amount * 100", "amount * 10")), "shop/desk.py": DOCS["shop/desk.py"].replace("The desk.", "A desk.")}
+    report = _report(tmp_path, DOCS, head)
+    assert _changed(report) == {"Card.charge:Method": "modified", "desk:Function": "text"}
+    assert {"pay", "desk", "till"} <= _affected(report)
+
+
+def test_a_docstring_in_a_hub_no_test_reaches_is_no_untested_hub(tmp_path):
+    base = {
+        "shop/__init__.py": "",
+        "shop/price.py": 'def price(x):\n    """Price."""\n    return x\n',
+        "shop/shelf.py": "from shop.price import price\n" + "".join(f"\n\ndef shelf_{i}(x):\n    return price(x)\n" for i in range(8)),
+    }
+    text = _report(tmp_path / "text", base, {**base, "shop/price.py": base["shop/price.py"].replace("Price.", "The price.")})
+    code = _report(tmp_path / "code", base, {**base, "shop/price.py": base["shop/price.py"].replace("return x", "return x + 1")})
+    assert (text["counts"]["untested_hubs"], code["counts"]["untested_hubs"]) == (0, 1)
+
+
 def _touched(root: Path, base: dict[str, str], head: dict[str, str], *, commit: bool = True) -> dict[str, tuple[str, int]]:
     """What turning *base* into *head* touches, without a graph: {symbol: (change, lines)}."""
     write_repo(root, base)
@@ -182,3 +301,21 @@ TS_CLASS = "export class Cart {\n  add() {\n    return 1;\n  }\n  old() {\n    r
 )
 def test_a_deletion_in_typescript(tmp_path, base, gone, touched):
     assert _touched(tmp_path / "repo", {"src/cart.ts": base}, {"src/cart.ts": base.replace(gone, "")}) == touched
+
+
+TS_TEXT = "export class Cart {\n  #count = 0;\n  // How many.\n  size() {\n    /* the\n       count */\n    return `\n// ${this.#count}\n`;\n  }\n}\n"
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "touched"),
+    [
+        ("// How many.", "// The size.", {"Cart:Class": ("text", 1)}),
+        ("       count */", "       number */", {"Cart.size:Method": ("text", 1)}),
+        ("#count = 0", "#count = 1", {"Cart:Class": ("modified", 1)}),
+        ("// ${this", "// n ${this", {"Cart.size:Method": ("modified", 1)}),
+    ],
+    ids=["a line comment", "a block comment", "a private field", "a comment inside a template string"],
+)
+def test_comments_and_code_in_typescript(tmp_path, old, new, touched):
+    assert TS_TEXT.count(old) == 1
+    assert _touched(tmp_path / "repo", {"src/cart.ts": TS_TEXT}, {"src/cart.ts": TS_TEXT.replace(old, new)}) == touched

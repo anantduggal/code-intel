@@ -55,6 +55,8 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import TypeVar, cast
 
+from code_intel.review.own_code import drop_docstring
+
 KINDS = (
     "guard_removed",
     "condition_changed",
@@ -287,7 +289,7 @@ def _canonical(fn: Fn, *, rename: bool = False) -> tuple[Fn, dict[int, ast.AST]]
     same up to a consistent rename: comparing parts that way would let one new local renumber every later name."""
     clone = copy.deepcopy(fn)
     back = {id(c): o for c, o in zip(ast.walk(clone), ast.walk(fn), strict=True)}
-    _drop_docstring(clone)
+    drop_docstring(clone)
     if rename:
         _rename_locals(clone)
     for n in ast.walk(clone):
@@ -297,12 +299,6 @@ def _canonical(fn: Fn, *, rename: bool = False) -> tuple[Fn, dict[int, ast.AST]]
             n.iter = _range_normal(n.iter)
     clone.name = "f"
     return clone, back
-
-
-def _drop_docstring(fn: Fn) -> None:
-    first = fn.body[0] if fn.body else None
-    if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
-        fn.body = fn.body[1:] or [ast.Pass()]
 
 
 def _locals(fn: Fn) -> set[str]:

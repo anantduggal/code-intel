@@ -481,28 +481,25 @@ def build_context(bix: Index, hix: Index, diff: Diff, parsed: Coverage) -> Conte
 
 def _class_level_change(ctx: Context, cls: Node) -> bool:
     """A changed line of *cls* lies outside all its members (an attribute, a base, a decorator): the class itself
-    changed, not only its methods. Checked on both sides, so a removed attribute counts too; blank and comment-only
-    lines (the gap before a new method) change nothing."""
+    changed, not only its methods. Checked on both sides, so a removed attribute counts too; blank lines (the gap before
+    a new method) and Python lines that are only a comment change nothing."""
     sides = ((ctx.hix, ctx.head, ctx.added_by_file, cls), (ctx.bix, ctx.base, ctx.removed_by_file, ctx.bix.symbols.get(cls.id)))
     for ix, snap, by_file, n in sides:
         if n is None:
             continue
         a, b = own_span(n, snap)
-        members = [m for m in ix.by_file.get(n.file_path, []) if m is not n and a < span(m)[0] and span(m)[1] <= b]
-        if own_lines_changed(n, members, by_file.get(n.file_path, set()), snap):
-            return True
+        members = [own_span(m, snap) for m in ix.by_file.get(n.file_path, []) if m is not n and a < span(m)[0] and span(m)[1] <= b]
+        comment = "#" if n.file_path.endswith(".py") else None  # in JS, "#count = 0" is a field
+        for ln in lines_outside(by_file.get(n.file_path, set()), [(a, b)], members):
+            text = snap.line(n.file_path, ln).strip()
+            if text and not (comment and text.startswith(comment)):
+                return True
     return False
 
 
-def own_lines_changed(n: Node, members: list[Node], changed: set[int], snap: Snapshot) -> bool:
-    """A line of *changed* is in *n* and in none of its *members*; blank and comment-only lines do not count."""
-    a, b = own_span(n, snap)
-    inside = [own_span(m, snap) for m in members]
-    for ln in range(a, b + 1):
-        text = snap.line(n.file_path, ln).strip() if ln in changed else ""
-        if text and not text.startswith("#") and not any(ma <= ln <= mb for ma, mb in inside):
-            return True
-    return False
+def lines_outside(lines: set[int], spans: list[tuple[int, int]], members: list[tuple[int, int]]) -> list[int]:
+    """The *lines* in one of *spans* and in none of *members*."""
+    return [ln for ln in sorted(lines) if any(a <= ln <= b for a, b in spans) and not any(a <= ln <= b for a, b in members)]
 
 
 def changed_symbols(ctx: Context) -> list[ChangedSymbol]:

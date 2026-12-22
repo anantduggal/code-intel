@@ -4,7 +4,8 @@ It is the single source for ``code-intel diff-impact``, ``code-intel prepush`` a
 three always agree. Input: a graph built at the diff's new side, plus the diff itself. Output: a JSON-ready dict.
 
 Sections:
-- ``changed``: the Function / Method / Class whose lines the diff touches (see ``review.touched``)
+- ``changed``: the Function / Method / Class whose lines the diff touches (see ``review.touched``); ``text`` when only
+  its docstring, comments or layout changed: listed, and its tests are, but nothing depends on it
 - ``tiers``: everything that depends on them (impact BFS), each symbol once at its most severe tier
 - ``outside_callers``: direct dependents the diff did not touch -- the code a reviewer has not seen
 - ``importers``: files that import changed code (module-level dependents; not counted in the tiers)
@@ -128,12 +129,14 @@ def build_report(
     t0 = time.perf_counter()
     diffs = read_diff(repo, spec)
     changed = _changed(adapter, touched_symbols(Path(repo), range_diff(Path(repo), spec)))
-    seeds = _seeds(changed, max_seeds)
-    tiers, outside, importers = _affected(adapter, changed, seeds, diffs, depth)
+    code = [c for c in changed if c["change"] != "text"]  # a docstring or a comment breaks no caller
+    seeds = _seeds(code, max_seeds)
+    tiers, outside, importers = _affected(adapter, code, seeds, diffs, depth)
     infos = node_infos(adapter, [c["id"] for c in changed])
     # One selection for the tests to run and every hub: each source file and test fact is read once, not per hub.
     selector = Selector(_selection_graph(adapter), roots={"": Path(repo)})  # graph paths are relative to the repo
-    tests = tests_to_run(selector, [infos[s["id"]] for s in seeds], diffs)
+    # Tests, though, may read a docstring: click prints it as help.
+    tests = tests_to_run(selector, [infos[s["id"]] for s in _seeds(changed, max_seeds)], diffs)
     dead, hubs = _dead_and_hubs(adapter, changed, infos, selector)
     files = _files(diffs)
     removed = removed_definitions(adapter, diffs)
@@ -150,7 +153,7 @@ def build_report(
         "tests": tests,
         "removed": removed,
         "traversed": len(seeds),
-        "capped": len(changed) > len(seeds),
+        "capped": len(code) > len(seeds),
         "depth": depth,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000),
     }
@@ -234,7 +237,7 @@ def _dead_and_hubs(
         c["dead_status"] = m.get("dead_status", "alive")
         if c["dead_status"] == "dead" and not c.get("is_test") and not _is_test_path(c["file_path"]):
             dead.append({**{k: c[k] for k in _SYMBOL_KEYS}, "new": c["change"] == "added", "reason": m.get("dead_reason", "")})
-        if c["callers"] >= HUB_MIN_CALLERS and not c.get("is_test"):
+        if c["callers"] >= HUB_MIN_CALLERS and c["change"] != "text" and not c.get("is_test"):
             reached = tests_reaching(selector, infos[c["id"]])
             hubs.append({**{k: c[k] for k in _SYMBOL_KEYS}, "callers": c["callers"], "tests": reached[:5], "untested": not reached})
     hubs.sort(key=lambda h: (-h["callers"], h["file_path"]))
