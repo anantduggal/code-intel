@@ -919,7 +919,7 @@ def create_serve_app(
                 top_k = tool_args.get("top_k", 50)
                 rows = _query_as_dicts(
                     "MATCH (n:CodeNode) WHERE n.metadata CONTAINS 'dead_reason' "
-                    f"RETURN n.id, n.name, n.kind, n.file_path, n.metadata LIMIT {int(top_k)}"
+                    f"RETURN n.id, n.name, n.kind, n.file_path, n.metadata ORDER BY n.file_path, n.start_line, n.id LIMIT {int(top_k)}"
                 )
                 content = [{"type": "text", "text": json.dumps(rows, default=str)}]
             else:

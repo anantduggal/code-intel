@@ -70,6 +70,16 @@ def dependent_weight(edge_type: str) -> float:
     """The weight a path through a dependent edge carries (see ``is_dependent_edge``)."""
     return DEPENDENT_EDGE_WEIGHTS.get(edge_type, _NESTED_DEF_WEIGHT)
 
+
+_EDGE_RANK = {edge_type: rank for rank, edge_type in enumerate([*DEPENDENT_EDGE_WEIGHTS, "DEFINES"])}
+
+
+def _edge_order(dependent: dict[str, Any]) -> tuple[int, str, str]:
+    """One order for the edges into a symbol: a call before a type use, then by id. Who keeps the first of equally sure
+    edges then names the same reason and the same target, whatever order the graph was stored in."""
+    return _EDGE_RANK[dependent["via"]], dependent["id"], dependent["target_id"]
+
+
 # Downstream tier: what the symbol itself calls (depth 1), ranked after every caller.
 _TIER_CALLEES = "CALLS INTO (downstream)"
 _TIER_EXERCISED = "EXERCISED BY THIS TEST"
@@ -281,18 +291,19 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
     Returns:
         List of dependent dicts with keys: id, name, kind, file_path, start_line,
         confidence (weighted, edge-level), target_id (which target it depends on),
-        via (edge type), is_test and constructs (from a class to the constructor that building it runs).
+        via (edge type), is_test and constructs (from a class to the constructor that building it runs), in ``_edge_order``.
     """
     if not target_ids:
         return []
     if isinstance(adapter, ServingGraph):
         # The in-memory snapshot gets the same rule as the query below: DEFINES rides in with the weights, and only a
         # def's DEFINES of a nested def is kept, so served and database answers stay identical.
-        return [
+        served = [
             d for d in adapter.dependents(target_ids, {**DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT})
             # str(): a served row mixes str, bool and float values; these two are always str (ids and kinds).
             if d["via"] != "DEFINES" or is_dependent_edge("DEFINES", str(d["kind"]), str(d["target_id"]).rsplit(":", 1)[-1])
         ]
+        return sorted(served, key=_edge_order)
     # DEFINES rides in the IN list and is narrowed here to a def's nested defs. Spelling that rule as an OR in the
     # WHERE made each caller query ~1.6x slower (p50 1.54 -> 2.66 ms over 300 code-intel targets); the IN list plus
     # this filter costs ~1.07x, because a target has one or two other DEFINES (its file's, its class's) to drop.
@@ -304,7 +315,7 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
         {"target_ids": target_ids, "types": [*DEPENDENT_EDGE_WEIGHTS, "DEFINES"]},
     )
     rows = [r for r in rows if r[7] != "DEFINES" or is_dependent_edge(r[7], r[2], r[6].rsplit(":", 1)[-1])]
-    return [
+    found = [
         {
             "id": r[0],
             "name": r[1],
@@ -319,6 +330,7 @@ def _batch_query_callers(adapter: KuzuAdapter | ServingGraph, target_ids: list[s
         }
         for r in rows
     ]
+    return sorted(found, key=_edge_order)
 
 
 def _seed_members(adapter: KuzuAdapter | ServingGraph, symbol_id: str) -> list[str]:
@@ -579,7 +591,7 @@ def _traverse(seeds, max_depth, callers_for, declared: Collection[str] = ()):
     tier_placement: dict[str, tuple[str, int]] = {}
 
     for depth in range(1, max_depth + 1):
-        callers = callers_for(list(current_level))
+        callers = sorted(callers_for(list(current_level)), key=_edge_order)
         next_level: set[str] = set()
 
         # First pass: compute best cumulative per unique caller_id at this level

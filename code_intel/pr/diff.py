@@ -171,7 +171,7 @@ def symbols_in_files(adapter: Any, paths: list[str]) -> list[dict[str, Any]]:
     rows = adapter.query(
         "MATCH (n:CodeNode) WHERE n.file_path IN $files AND n.kind IN $kinds "
         "RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.is_test "
-        "ORDER BY n.file_path, n.start_line",
+        "ORDER BY n.file_path, n.start_line, n.id",
         {"files": paths, "kinds": sorted(SCOPE_KINDS)},
     )
     return [

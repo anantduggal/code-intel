@@ -276,7 +276,7 @@ def _find_enclosing_symbol(adapter: KuzuAdapter, file_path: str, line: int) -> s
             "MATCH (s:CodeNode) "
             "WHERE s.file_path = $path AND s.start_line <= $line AND s.end_line >= $line "
             "AND s.kind IN ['Function', 'Method', 'Class'] "
-            "RETURN s.id ORDER BY (s.end_line - s.start_line) ASC LIMIT 1",
+            "RETURN s.id ORDER BY (s.end_line - s.start_line) ASC, s.id LIMIT 1",
             {"path": file_path, "line": line},
         )
         return rows[0][0] if rows else None

@@ -93,7 +93,7 @@ def _map_files_to_nodes(adapter: KuzuAdapter, file_paths: list[str]) -> list[dic
         "WHERE n.file_path IN $files "
         "AND n.kind IN ['Function', 'Class', 'Method'] "
         "RETURN n.id, n.name, n.kind, n.file_path, n.start_line "
-        "ORDER BY n.file_path, n.start_line",
+        "ORDER BY n.file_path, n.start_line, n.id",
         {"files": file_paths},
     )
     return [{"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4]} for r in rows]
