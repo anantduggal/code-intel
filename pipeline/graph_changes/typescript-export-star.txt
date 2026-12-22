@@ -1,0 +1,2 @@
+In TypeScript and JavaScript, a name leads through any number of `export *`, and to nothing where two of them give
+different ones. It was given up after 48, and a clash one module further down gave a link to one of the two.

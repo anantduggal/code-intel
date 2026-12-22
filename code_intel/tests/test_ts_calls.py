@@ -1603,3 +1603,46 @@ export async function early(row: Row) { return row ?? await load<Row>()!.catch(n
     }
     assert lines == {"part": 8, "Part.next": 8}
     assert _calls(tmp_path / "early", files, "a.ts")["early"] == {"load"}
+
+
+def test_a_module_is_asked_once_for_a_name_however_many_routes_lead_to_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[tuple[str, str]] = []
+    said = TsCallTracer.target
+    monkeypatch.setattr(TsCallTracer, "target", lambda self, m, spec, *how: (asked.append((m.path, spec)), said(self, m, spec, *how))[1])
+    steps = 12  # two barrels at each, both of which export both of the next: 4,096 routes
+    files = {f"{side}{n}.ts": f'export * from "./a{n + 1}"\nexport * from "./b{n + 1}"\n' for n in range(steps) for side in "ab"}
+    files |= {f"{side}{steps}.ts": 'export * from "./make"\n' for side in "ab"}
+    files |= {"make.ts": "export function make() {}\n", "use.ts": 'import { make } from "./a0"\nexport function use() { make() }\n'}
+    assert _calls(tmp_path, files, "make.ts") == {"use": {"make"}}
+    followed = [star for star in asked if not star[0].endswith("use.ts")]  # every barrel but b0, which nothing imports
+    assert len(followed) == len(set(followed)) == 4 * steps
+
+
+def test_export_star_follows_the_rules_of_the_language(tmp_path: Path) -> None:
+    files = {
+        "one.ts": "export function make() {}\nexport function own() {}\n",
+        "two.ts": "export function make() {}\n",
+        "again.ts": 'export * from "./one"\n',
+        "same.ts": 'export * from "./one"\nexport * from "./again"\n',  # one binding by two routes
+        "clash.ts": 'export * from "./one"\nexport * from "./two"\n',
+        "below.ts": 'export * from "./clash"\nexport * from "./one"\n',  # the clash is one module further
+        "first.ts": 'export { make } from "./two"\nexport * from "./one"\n',  # its own export comes first
+        "round.ts": 'export * from "./trip"\n',
+        "trip.ts": 'export * from "./round"\nexport * from "./one"\n',
+        "use.ts": "".join(
+            f'import {{ make as {name} }} from "./{name}"\nexport function use_{name}() {{ {name}() }}\n'
+            for name in ("same", "clash", "below", "first", "round")
+        ),
+    }
+    found = {
+        (e.source_id.split(":")[1], e.target_id.split(":")[0])
+        for e in build_graph(tmp_path, files).iter_edges()
+        if e.type == EdgeType.CALLS and e.source_id.startswith("use.ts:use_")
+    }
+    assert found == {("use_same", "one.ts"), ("use_first", "two.ts"), ("use_round", "one.ts")}
+
+
+def test_a_name_is_followed_through_any_number_of_modules(tmp_path: Path) -> None:
+    files = {f"m{n}.ts": f'export * from "./m{n + 1}"\n' for n in range(150)}
+    files |= {"m150.ts": "export function make() {}\n", "use.ts": 'import { make } from "./m0"\nexport function use() { make() }\n'}
+    assert _calls(tmp_path, files, "m150.ts") == {"use": {"make"}}

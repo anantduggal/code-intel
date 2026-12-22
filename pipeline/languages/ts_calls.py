@@ -210,6 +210,7 @@ class TsCallTracer:
         self.resolver = tsr.LOADED.pop(Path(frontend_root).resolve(), None) or tsr.module_resolver(graph, frontend_root)
         self.modules: dict[str, Module | None] = {}
         self._targets: dict[tuple[str, str, str | None], Module | None] = {}
+        self._exported: dict[tuple[str, str], tuple | None] = {}
         self._field_cache: dict[tuple[int, str], Any] = {}
         self._var_cache: dict[tuple[str, str], Any] = {}
         self._assigned: dict[tuple, set[str]] = {}
@@ -550,36 +551,42 @@ class TsCallTracer:
         node = self.graph.get_node(target)
         return node is not None and self.resolver.is_guess(m.path.removeprefix("frontend/"), node.file_path.removeprefix("frontend/"))
 
-    def resolve_export(self, m: Module, name: str, seen: frozenset = frozenset()) -> tuple | None:
-        """What ``name`` exported by module ``m`` is: ("local", module, local name) or ("ns", module)."""
+    def resolve_export(self, m: Module, name: str) -> tuple | None:
+        """What ``name`` exported by module ``m`` is: ("local", module, local name) or ("ns", module); None also where two
+        ``export *`` give different ones. Each module is asked once for a name, however many routes lead to it, as in
+        ECMAScript's ResolveExport: barrels that export each other double the routes at every step."""
         key = (m.path, name)
-        if key in seen or len(seen) > _MAX_CHAIN * 4:
-            return None
-        seen = seen | {key}
-        e = m.exports.get(name)
-        if e is not None:
-            if e[0] == "local":
-                return self.bind_module_name(m, e[1], seen)
-            t = self.target(m, e[1])
-            if t is None:
-                return None
-            return ("ns", t) if e[0] == "ns" else self.resolve_export(t, e[2], seen)
-        if name == "default":
-            return None
-        found = None
-        for spec in m.stars:
-            t = self.target(m, spec)
-            r = self.resolve_export(t, name, seen) if t is not None else None
-            if r is not None:
-                if found is not None and _ident(found) != _ident(r):
-                    return None  # ambiguous: two stars export different bindings
-                found = r
-        if found is None and not m.has_esm and name in m.decls:
-            return ("local", m, name)  # CommonJS module
-        return found
+        if key not in self._exported:
+            found: dict[tuple, tuple] = {}
+            asked: set[tuple[str, str]] = set()
+            todo = [(m, name)]
+            while todo:
+                at, wanted = todo.pop()
+                if (at.path, wanted) in asked:
+                    continue
+                asked.add((at.path, wanted))
+                step = self._exported_by(at, wanted)
+                if step is None and wanted != "default" and wanted not in at.exports:
+                    todo.extend((t, wanted) for spec in at.stars if (t := self.target(at, spec)) is not None)
+                elif step is not None and step[0] == "from":
+                    todo.append(step[1:])
+                elif step is not None:
+                    found[_ident(step)] = step
+            self._exported[key] = found.popitem()[1] if len(found) == 1 else None
+        return self._exported[key]
 
-    def bind_module_name(self, m: Module, name: str, seen: frozenset = frozenset()) -> tuple | None:
-        """A module-level name of ``m``: its own declaration, or what it imports under that name."""
+    def _exported_by(self, m: Module, name: str) -> tuple | None:
+        """What a module says itself of a name it exports: the binding, or ("from", module, name) where to ask next."""
+        e = m.exports.get(name)
+        if e is None:  # CommonJS has no list of exports
+            return ("local", m, name) if not m.has_esm and name != "default" and name in m.decls else None
+        if e[0] == "local":
+            return self._bound_by(m, e[1])
+        t = self.target(m, e[1])
+        return None if t is None else ("ns", t) if e[0] == "ns" else ("from", t, e[2])
+
+    def _bound_by(self, m: Module, name: str) -> tuple | None:
+        """As ``_exported_by``, for a module-level name: its own declaration, or what it imports under that name."""
         if name in m.decls or name in m.classes or name in m.variables:
             if name not in m.imports:
                 return ("local", m, name)
@@ -587,9 +594,12 @@ class TsCallTracer:
         if imp is None:
             return ("local", m, name) if name in m.decls else None
         t = self.target(m, imp[0], "require" if name in m.required else None)
-        if t is None:
-            return None
-        return ("ns", t) if imp[1] == "*" else self.resolve_export(t, imp[1], seen)
+        return None if t is None else ("ns", t) if imp[1] == "*" else ("from", t, imp[1])
+
+    def bind_module_name(self, m: Module, name: str) -> tuple | None:
+        """A module-level name of ``m``: its own declaration, or what it imports under that name."""
+        step = self._bound_by(m, name)
+        return self.resolve_export(step[1], step[2]) if step is not None and step[0] == "from" else step
 
     # -- types -----------------------------------------------------------------------------------------------------
 
