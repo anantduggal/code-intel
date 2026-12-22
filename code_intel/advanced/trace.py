@@ -47,7 +47,8 @@ _CLASS_KINDS = ("Class", "Interface")
 _CONSTRUCTS = "constructs"
 _OVERRIDE = "override"
 _NESTED = "nested"
-#: A CALLS edge of tier override_dispatch: the call on a base-typed receiver may run this subclass override.
+#: A CALLS edge of tier override_dispatch: the call may run this subclass's method, or build the class that an attribute
+#: holds there.
 _DISPATCH = "dispatch"
 _DEF_KINDS = ("Function", "Method")
 #: Confidence of an override hop: the base call may reach this subclass's method, or another one.
@@ -437,7 +438,8 @@ def _hop_lines(path: TracePath) -> list[str]:
         elif hop.via == _NESTED:
             notes.append(f"nested def in {prev.qualified}")
         elif hop.via == _DISPATCH:
-            notes.append(f"called at {prev.file_path}:{hop.call_line}, may dispatch to this override")
+            may = "build this class" if hop.node.kind in _CLASS_KINDS else "dispatch to this override"
+            notes.append(f"called at {prev.file_path}:{hop.call_line}, may {may}")
         elif hop.call_line:
             notes.append(f"called at {prev.file_path}:{hop.call_line}")
         if hop.via and hop.via not in ("CALLS", _CONSTRUCTS, _OVERRIDE, _NESTED, _DISPATCH):

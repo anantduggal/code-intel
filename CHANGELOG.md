@@ -134,6 +134,10 @@
   one test method was linked to another test's `Parent`, `item: Item` in a method of a class with its own `Item` typed
   the object by another `Item`, and an incremental build picked a different wrong one from a
   full build. Bare class names now resolve by Python's scoping rules (decision 0149). Existing graphs are rebuilt once.
+- **A method that calls what only its subclasses define has callees, and they have it as a caller.** `Storage.save`
+  calls `self._save`, which only its subclasses define, so the graph had no edge to `FileSystemStorage._save`, and an
+  impact walk from it found no caller. The call now reaches each subclass's method, and `self.form_class()` reaches the
+  class that the attribute holds, both as `override_dispatch` (0.6). Existing graphs are rebuilt once.
 
 - A Python file that CPython parses is no longer dropped from the graph because of a grammar gap. The tree-sitter
   grammar lags the language: it rejects `return 1, *[x for x in y]`, for example. Its error recovery then swallowed

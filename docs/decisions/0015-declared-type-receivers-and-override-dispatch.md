@@ -31,7 +31,20 @@ constructed in the same function. Two blind spots followed.
   the edge carries `dispatch_of`, the method it overrides.
 - **Dispatch is a whole-graph post-pass.** It deletes and re-derives every `override_dispatch` edge on each build,
   full or incremental, so an incremental build gives the same edges as a full one.
-- **Exact receivers never dispatch,** and dunder methods are left out.
+- **A `self.m()` that no base answers dispatches too** (2026-12-21). A template method (`Storage.save` calling
+  `self._save`, which only subclasses define) reaches each subclass's `m`. When `m` is a class attribute that holds a
+  class (`storage_class = FileStorage`), it reaches that class, and any other class a subclass sets there. There is no
+  resolved edge to mark, so the File node keeps these calls (`open_self_calls`) for the post-pass.
+  The classes that `m` may hold are searched in Python's order (C3); whether a base answers `m` at all is looked up
+  breadth-first. A class that always sets `m` to something else hides its bases. One that sets it in a branch, a loop, a
+  `try` or a method, only declares it (`m: type[T]`), or has a `del m` in its body does not, since a lost caller costs
+  more here than an extra one.
+  "`self`" is the method's first parameter, whatever its name, when the method only reads it, the class body
+  does not bind the method again (`go = staticmethod(go)`), and no decorator but `property` and `classmethod` stands on
+  it, in a file that can only mean the builtins by them. Otherwise there is no such link. Code outside the class body
+  that replaces the method (a class decorator, `Parent.go = ...`) is not seen, as for any `self.m()`.
+- **Exact receivers never dispatch,** and neither does a resolved call of a dunder method. A dunder method that no class
+  or base has is reached in the subclasses where the code calls it by name (`self.__call__()`).
 
 ## Alternatives
 
@@ -75,7 +88,8 @@ code-intel (`python -m code_intel.graph_diff <measured graph> <main graph>`).
 ## Consequences
 
 - **Impact and `callers` name more real callers,** and impact on an override is no longer empty. An
-  `override_dispatch` edge is shown as "may dispatch", and `trace` says "may dispatch to this override".
+  `override_dispatch` edge is shown as "may dispatch", and `trace` says "may dispatch to this override",
+  or "may build this class" for a class that an attribute holds.
 - **Precision views must separate the dispatch tier.** Against Jedi it is graded as DISPATCH, never as
   disagreement.
 - **Over-listing on purpose.** A call site whose runtime type is always one subclass also lists the other

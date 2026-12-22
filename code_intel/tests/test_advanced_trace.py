@@ -173,6 +173,18 @@ def test_goes_through_a_constructor(adapter) -> None:
     assert "constructor" in format_trace(result)
 
 
+def test_a_class_that_an_attribute_holds_is_no_override(tmp_path) -> None:
+    source = (
+        "class Box:\n    pass\n\n\nclass Maker:\n    box_class = Box\n\n    def make(self):\n        return self.box_class()\n"
+    )
+    db = KuzuAdapter(tmp_path / "graph.db")
+    db.init_db()
+    db.bulk_load(build_python_graph(tmp_path / "repo", {"boxes.py": source}))
+    text = format_trace(trace(db, "make", "Box"))
+    assert "called at boxes.py:9, may build this class" in text
+    assert "override" not in text
+
+
 def test_a_class_target_is_reached_through_its_methods(adapter) -> None:
     result = trace(adapter, "checkout", "OrderService")
     ends = {_ids(p)[-1] for p in result.paths}

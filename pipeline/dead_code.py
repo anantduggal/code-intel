@@ -143,6 +143,11 @@ def _in_test_code(node: Node) -> bool:
     return node.is_test is True or (not node.file_path.endswith(".py") and is_test_path(node.file_path))
 
 
+def _is_test_site(node: Node) -> bool:
+    """Whether a use from *node* is a test's: test code, or a helper in a test folder."""
+    return _in_test_code(node) or "/test_" in node.file_path or "/tests/" in node.file_path
+
+
 def _classify_test(node: Node, graph: KnowledgeGraph) -> str | None:
     """DEAD-007: Test functions and fixtures are alive."""
     if _in_test_code(node):
@@ -1728,6 +1733,9 @@ def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
     uses: list[tuple[str, str, float]] = []
     for e in dispatch:
         cls = class_of.get(e.target_id)
+        caller = graph.get_node(e.source_id)
+        if e.target_id.endswith(f":{NodeKind.CLASS}") and caller is not None and _is_test_site(caller):
+            continue  # a test's attribute holds it (``box_class = Box``): no reason to skip the name-read rule
         users = _with_subclasses(cls, subclasses) if cls is not None else {e.source_id}
         uses.extend((user, e.target_id, e.confidence) for user in sorted(users))
     return uses
@@ -1941,7 +1949,7 @@ def detect_dead_code(
     # 6. Suspected detection
     test_node_ids: set[str] = set()
     for node in graph.iter_nodes():
-        if _in_test_code(node) or "/test_" in node.file_path or "/tests/" in node.file_path:
+        if _is_test_site(node):
             test_node_ids.add(node.id)
 
     suspected = _detect_suspected(symbol_ids, dead_candidates, alive_reasons, callers_of, caller_confidence, test_node_ids)

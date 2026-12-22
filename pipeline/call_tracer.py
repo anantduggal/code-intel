@@ -31,7 +31,8 @@ from code_intel.models import Edge, Node, is_nested_def
 from pipeline.class_scope import class_in_scope, names_in_full
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
-from pipeline.py_declared_types import holds_class, module_type_aliases
+from pipeline.py_declared_types import holds_class as _is_type_of
+from pipeline.py_declared_types import module_type_aliases
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
 from pipeline.symbol_table import SymbolTable
 
@@ -70,6 +71,7 @@ class RawCall:
     file_defs: frozenset[str] = frozenset()  # Non-method def/class names anywhere in the file, never imported there
     scope_hints: dict[str, tuple[str, str]] | None = None  # Known types of names in the caller's scope
     local_defs: dict[str, str] | None = None  # Nested defs and classes visible from the caller: name -> node
+    on_own: bool = False  # The receiver is proven to be the method's own object, or its class (``_own_object``)
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +123,7 @@ def trace_calls(
         except RecursionError:  # an expression nested deeper than a helper's recursion: skip the file, keep the build
             too_deep += 1
             calls = []
+        open_calls: dict[tuple[str, str | None], list[list[Any]]] = {}  # by caller and its class
         for call in calls:
             if call.as_read and call.call_name not in properties:
                 continue  # no property has that name: nothing a read of it could run
@@ -129,12 +132,19 @@ def trace_calls(
                 call, same_file_index, import_name_index, class_method_index,
                 name_to_nodes, graph, counted, module_import_names, classes,
             )
+            if edge is None and _is_open_self_call(call):
+                made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
+                made.append([call.call_name, call.call_line, call.arg_count])
             if edge is not None and (call.as_value or call.as_read):
                 edge = _as_reference(edge, graph, read_only=call.as_read, on_class=_on_class_object(call, classes))
             if edge is not None:
                 graph.add_edge(edge)
         # Even a file that lost its last call must forget its old dependencies.
         graph.set_type_sources(path, reads)
+        if open_calls:
+            file_node.metadata = {**(file_node.metadata or {}), _OPEN_SELF_CALLS: [[*who, made] for who, made in open_calls.items()]}
+        elif file_node.metadata:
+            file_node.metadata.pop(_OPEN_SELF_CALLS, None)
     classes.reads = None
     if too_deep:
         logger.warning("Call tracing: %d file(s) nested too deeply to walk were left without calls", too_deep)
@@ -164,7 +174,16 @@ def trace_calls(
 _DISPATCH_TIER = "override_dispatch"
 _INIT_TIER = "constructor_init"
 _FUZZY_TIER = "global_fuzzy"
+#: File node metadata: its ``self.x(...)`` calls that no method of the class or its bases answers, for each caller
+#: [caller, class, [[x, line, argument count], ...]]. Override dispatch reads them on every build, for a subclass that
+#: comes later answers one.
+_OPEN_SELF_CALLS = "open_self_calls"
 _PROPERTY_DECORATORS = frozenset({"property", "cached_property", "getter", "setter", "deleter"})
+
+
+def _is_open_self_call(call: RawCall) -> bool:
+    """Whether an unresolved call may run a subclass's method or build a class an attribute holds."""
+    return call.on_own and call.enclosing_class_id is not None and not call.as_value and not call.as_read
 
 
 def _as_reference(edge: Edge, graph: KnowledgeGraph, read_only: bool = False, on_class: bool = False) -> Edge | None:
@@ -247,17 +266,21 @@ def _add_override_dispatch(
 ) -> int:
     """A call bound to ``B.m`` on a receiver whose type is declared as C (``self`` in C, ``x: C``) also reaches
     every in-repo override of ``m`` in C's descendants: one ``override_dispatch`` CALLS edge each (confidence 0.6).
+    So does a ``self.m()`` that nothing in C or its bases answers (``open_self_calls``): it runs a descendant's ``m``, or
+    builds the class an attribute ``m`` holds.
 
     Whole-graph and idempotent: old dispatch edges are dropped and derived again from the marked edges
     (``dispatch_from``) and the current class hierarchy, so an override added in a file the caller's file never
-    references is picked up by an incremental build too. Dunders never dispatch.
+    references is picked up by an incremental build too. A resolved call of a dunder never dispatches.
     """
     graph.remove_edges(
         [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if (e.metadata or {}).get("resolution_tier") == _DISPATCH_TIER]
     )
     children: dict[str, set[str]] = {}
+    held: set[str] = set()  # the attribute names that hold a class somewhere
     for node in graph.iter_nodes():
         if node.kind == NodeKind.CLASS:
+            held.update(a for a, hint in ((node.metadata or {}).get("attr_types") or {}).items() if _holds_class(hint))
             for base in classes._bases(node.id):
                 children.setdefault(base, set()).add(node.id)
     descendants: dict[str, list[str]] = {}
@@ -294,9 +317,35 @@ def _add_override_dispatch(
             extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=edge.target_id)
             added.append(Edge(source_id=edge.source_id, target_id=override, type=EdgeType.CALLS,
                               confidence=0.6, metadata=extra))
+    for file_node in graph.iter_nodes():
+        open_calls = (file_node.metadata or {}).get(_OPEN_SELF_CALLS, ())
+        for caller, owner, name, line, args in ((*who, *call) for *who, made in open_calls for call in made):
+            for target in _open_targets(owner, below(owner), name, classes, name in held):
+                if (caller, target, line) in seen_edges:
+                    continue
+                seen_edges.add((caller, target, line))
+                added.append(Edge(source_id=caller, target_id=target, type=EdgeType.CALLS, confidence=0.6, metadata={
+                    "call_line": line, "resolution_tier": _DISPATCH_TIER, "call_type": "self_method", "arg_count": args,
+                    "is_method": True, "source_line": line}))
     for edge in added:
         graph.add_edge(edge)
     return len(added)
+
+
+def _open_targets(owner: str, below: list[str], name: str, classes: _ClassResolver, held: bool) -> Iterator[str]:
+    """What an unresolved ``self.<name>(...)`` in ``owner`` may run: its own or a base's method, that of each class below
+    it, and the class the attribute holds on ``owner``, a base or a class below. A private name
+    (``__m``) is ``owner``'s alone: Python stores it under the class's own name. *held*: some class's attribute ``name``
+    holds a class."""
+    private = name.startswith("__") and not name.endswith("__")
+    yield from classes.own_or_inherited(owner, name, inherited=not private)
+    if held:
+        yield from classes.held_classes(owner, name, inherited=not private)
+    for sub in () if private else below:
+        if (method := classes.methods.get((sub, name))) is not None:
+            yield method
+        if held:
+            yield from classes.held_classes(sub, name, inherited=False)
 
 
 # ---------------------------------------------------------------------------
@@ -648,6 +697,22 @@ def _depth(node: Any) -> int:
     return depth
 
 
+def _merged(cid: str, bases: list[str], orders: list[list[str]]) -> list[str]:
+    """The search order of a class from those of its ``bases``."""
+    if len(bases) == 1:
+        return [cid, *(c for c in orders[0] or bases if c != cid)]
+    waiting, out = [*orders, bases], [cid]
+    while waiting := [left for w in waiting if (left := [c for c in w if c not in out])]:
+        free = (w[0] for w in waiting if not any(w[0] in other[1:] for other in waiting))
+        out.append(next(free, waiting[0][0]))
+    return out
+
+
+def _names(node: Any, name: str) -> bool:
+    """Whether the text of *node* has *name* (``Box``, ``Outer.Box``) as a whole name, not as another one's attribute."""
+    return re.search(rf"(?<![\w.]){re.escape(name)}(?!\w)", node.text.decode("utf-8", "replace")) is not None
+
+
 def _own_nodes(root: Any, types: tuple[str, ...], fences: frozenset[str], found: list[Any] | None = None) -> list[Any]:
     """The nodes of *types* below *root* that no node of *fences* holds below *root*, in source order: what a walk of
     *root*'s children that never enters a fence meets, a fence itself included. *found*: ``_scope_nodes(root, ...)``
@@ -802,6 +867,7 @@ class _Closure:
     aliases: dict[str, Any] = field(default_factory=dict)
     defs: dict[str, str] = field(default_factory=dict)
     reads: _FileReads | None = None  # the file's, for the collectors of each def scope
+    own: str = ""  # the name of the method's own object (``_own_object``)
 
 
 def _trace_def_scope(
@@ -846,6 +912,7 @@ def _trace_def_scope(
     closure = _Closure(
         scope, outer.names | local_names, (outer.imports - local_names) | local_imports, aliases,
         {**{k: v for k, v in outer.defs.items() if k not in local_names}, **inner_ids}, outer.reads,
+        _own_object(func_ts) if _in_class_body(func_ts) else outer.own if outer.own not in local_names | local_imports else "",
     )
     _apply_closure(out[start:], closure)
     _type_comprehension_calls(comps, out)
@@ -925,6 +992,108 @@ def _apply_closure(raws: list[RawCall], closure: _Closure) -> None:
         raw.local_defs = closure.defs or None
         if raw.call_type == "attribute" and raw.receiver_hint is None and raw.receiver not in (None, "self", "cls"):
             raw.receiver_hint = closure.hints.get(raw.receiver)
+        raw.on_own = raw.call_type in ("attribute", "self_method") and raw.receiver == closure.own != ""
+
+
+def _own_object(method: Any) -> str:
+    """The name a method gives its own object, or its class: the first positional parameter, whatever it is called.
+    Empty when that is not proven: the method does more with the name than read it, its class binds the method again, or it has a
+    decorator other than the builtin ``property`` and ``classmethod``."""
+    params, body = method.child_by_field_name("parameters"), method.child_by_field_name("body")
+    first = next((p for p in params.named_children if p.type != "comment"), None) if params is not None else None
+    if first is None or first.type not in ("identifier", "typed_parameter", "default_parameter", "typed_default_parameter"):
+        return ""
+    name = next(_param_names(params))
+    if any(c.type.endswith("splat_pattern") for c in first.named_children[:1]) or not all(map(_only_read, _named_at(body, name))):
+        return ""
+    around = method.parent
+    decorators = [d for d in around.named_children if d.type == "decorator"] if around is not None and around.type == "decorated_definition" else []
+    for written in (d.named_children[0] for d in decorators):
+        if written.type != "identifier" or _node_text(written) not in ("property", "classmethod"):
+            return ""
+        if not _is_builtin(_module_of(around), _node_text(written)):
+            return ""
+    return name if _bound_once_in_class(method, _node_text(method.child_by_field_name("name"))) else ""
+
+
+def _module_of(node: Any) -> Any:
+    while node.parent is not None:
+        node = node.parent
+    return node
+
+
+#: Where a name stands as a value that is only read: the parent node, and the field the name fills (None: any).
+_READS = {
+    "attribute": "object", "call": "function", "subscript": "value", "assignment": "right", "keyword_argument": "value",
+    "argument_list": None, "return_statement": None, "yield": None, "await": None, "comparison_operator": None,
+    "boolean_operator": None, "not_operator": None, "binary_operator": None, "conditional_expression": None,
+    "interpolation": None, "if_statement": "condition", "while_statement": "condition", "assert_statement": None,
+}
+
+
+def _only_read(node: Any) -> bool:
+    parent = node.parent
+    part = _READS.get(parent.type, "")
+    return part is None or (part != "" and parent.child_by_field_name(part) == node)
+
+
+def _node_text(node: Any) -> str:
+    return node.text.decode("utf-8", errors="replace")
+
+
+def _bound_once_in_class(method: Any, name: str) -> bool:
+    body = method.parent
+    while body is not None and body.type != "class_definition":
+        body = body.parent
+    return body is not None and name not in _held_in_class(body.child_by_field_name("body"))
+
+
+@functools.lru_cache(maxsize=16)
+def _held_in_class(body: Any) -> frozenset[str]:
+    """The names a class body mentions other than to define a method, to give it a second name or to add to a property.
+    After ``go = staticmethod(go)`` another object holds the function, and may call it with anything."""
+    names: set[str] = set()
+    todo = list(body.named_children)
+    while todo:
+        node = todo.pop()
+        if node.type == "identifier":
+            names.add(_node_text(node))
+        elif node.type in ("function_definition", "lambda"):  # what it does runs in a scope of its own
+            params = node.child_by_field_name("parameters")
+            todo += [v for p in (params.named_children if params is not None else ()) if (v := p.child_by_field_name("value")) is not None]
+        elif node.type == "class_definition":
+            todo += filter(None, (node.child_by_field_name("name"), node.child_by_field_name("superclasses")))
+        elif node.type == "assignment":
+            right = node.child_by_field_name("right")
+            todo += [n for n in (node.child_by_field_name("left"), right) if n is not None and (n != right or n.type != "identifier")]
+        elif node.type == "decorator" and node.named_children[0].type == "attribute":  # ``@go.setter``
+            todo += [n for n in node.named_children[0].named_children if n.type != "identifier"]
+        elif node.type in ("attribute", "keyword_argument"):
+            todo.append(node.child_by_field_name("object") or node.child_by_field_name("value"))
+        else:
+            todo += node.named_children
+    return frozenset(names)
+
+
+@functools.lru_cache(maxsize=64)
+def _is_builtin(module: Any, name: str) -> bool:
+    """Whether ``name`` can only be the builtin in this file: no star import, and it stands nowhere but as a decorator or
+    where it is called."""
+    if any(c.type == "wildcard_import" for stmt in _scope_nodes(module, ("import_from_statement",)) for c in stmt.children):
+        return False
+    return all(
+        node.parent.type == "decorator" or (node.parent.type == "call" and node.parent.child_by_field_name("function") == node)
+        for node in _named_at(module, name)
+    )
+
+
+def _named_at(tree: Any, name: str) -> Iterator[Any]:
+    """Every place in ``tree`` that names ``name`` itself: not a comment, a string, or an attribute of another object."""
+    for found in re.finditer(rb"\b%s\b" % re.escape(name.encode()), tree.text):
+        start = tree.start_byte + found.start()
+        node = tree.descendant_for_byte_range(start, tree.start_byte + found.end())
+        if node.type == "identifier" and not (node.parent.type == "attribute" and node.parent.child_by_field_name("attribute") == node):
+            yield node
 
 
 def _walk_scope_calls(
@@ -1275,10 +1444,19 @@ def _type_comprehension_calls(comps: list[tuple[Any, int, int]], out: list[RawCa
             continue
         inner = _lambda_scope if comp.type == "lambda" else _comprehension_scope
         scope, names = inner(comp, out[start].scope_hints or {}, out[start].local_names)
+        bound = _bound_inside(comp)
         for raw in out[start:end]:
             raw.scope_hints, raw.local_names = scope, names
+            raw.on_own = raw.on_own and raw.receiver not in bound
             if raw.call_type == "attribute" and raw.receiver in names:
                 raw.receiver_hint = scope.get(raw.receiver)
+
+
+def _bound_inside(comp: Any) -> frozenset[str]:
+    """The names a comprehension's ``for`` clauses or a lambda's parameters bind."""
+    if comp.type == "lambda":
+        return frozenset(_param_names(comp.child_by_field_name("parameters")))
+    return frozenset(_node_text(n) for c in comp.named_children if c.type == "for_in_clause" for n, _ in _loop_bindings(c))
 
 
 def _comprehension_scope(
@@ -1801,9 +1979,9 @@ def _slices_to_itself(ann: str) -> bool:
         base in ("tuple", "Tuple") and len(args) == 2 and args[1] == "...")
 
 
-def _is_type_of(ann: str) -> bool:
-    """``type[T]`` / ``Type[T]`` / ``t.Type[T]``: the attribute holds a class, so calling it constructs T."""
-    return holds_class(ann)
+def _holds_class(hint: list[str]) -> bool:
+    """Whether an ``attr_types`` hint says that the attribute holds a class itself."""
+    return hint[0] == "annotation" and _is_type_of(hint[1])
 
 
 def _callable_return(ann: str) -> str | None:
@@ -1851,6 +2029,7 @@ class _ClassResolver:
         self.reads: set[str] | None = None
         # Each answer is cached with the files read to work it out (see _memo).
         self._method_cache: dict[tuple[str, str], tuple[str | None, frozenset[str]]] = {}
+        self._bound_cache: dict[str, tuple[frozenset[str], list[Any]]] = {}
         self._attr_cache: dict[tuple[str, str], tuple[str | None, frozenset[str]]] = {}
         self._attr_nesting = 0  # attr_type calls in progress (see _ATTR_NESTING)
         self._bases_cache: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {}
@@ -1860,6 +2039,7 @@ class _ClassResolver:
         self._defs_cache: dict[str, dict[int, Any]] = {}
         self._returned_cache: dict[tuple[str, str | None], tuple[str | None, frozenset[str]]] = {}
         self._imports_by_file: dict[str, list[Edge]] | None = None
+        self._import_names: dict[str, frozenset[str]] = {}
         self._return_types: dict[str, str | None] = {}
 
     def _note(self, path: str) -> None:
@@ -2414,14 +2594,14 @@ class _ClassResolver:
         return found.pop() if len(found) == 1 else None
 
     def _defs(self, file_path: str) -> dict[int, Any]:
-        """``file_path``'s ``def`` statements by line, read from the module itself (the build's view)."""
+        """``file_path``'s ``def`` and ``class`` statements by line, read from the module itself (the build's view)."""
         if file_path not in self._defs_cache:
             tree = cached_parse(Parser(PY_LANGUAGE), self._source(file_path))
             found: dict[int, Any] = {}
             stack = [] if tree.root_node.has_error else [tree.root_node]
             while stack:
                 node = stack.pop()
-                if node.type == "function_definition":
+                if node.type in ("function_definition", "class_definition"):
                     found[node.start_point[0] + 1] = node
                 stack.extend(c for c in node.named_children if _holds_statements(c.type))
             self._defs_cache[file_path] = found
@@ -2448,13 +2628,22 @@ class _ClassResolver:
         it, else what its text names in the file (``mod.C``, a type alias)."""
         name = base.split("[", 1)[0].strip()
         if name.isidentifier():
-            imported = self.imports.get((cls.file_path, name))
-            file_node = self.graph.get_node(f"{cls.file_path}:{PurePosixPath(cls.file_path).name}:File")
-            binds = imported is not None or (file_node is not None and name in import_bound_names(file_node))
-            seen = class_in_scope(self.graph, cls, name, imported, import_binds=binds, runs_in_order=True)
+            seen = self.in_scope(cls, name, runs_in_order=True)
             if seen is not None and seen.endswith(f":{NodeKind.CLASS}"):
                 return seen if seen != cls.id else None
         return self.class_ref(base, cls.file_path)
+
+    def in_scope(self, user: Node, name: str, *, runs_in_order: bool) -> str | None:
+        """The node a bare name means where ``user`` is defined (pipeline.class_scope)."""
+        imported, binds = self.imports.get((user.file_path, name)), self._import_binds(user.file_path, name)
+        return class_in_scope(self.graph, user, name, imported, import_binds=binds, runs_in_order=runs_in_order)
+
+    def _import_binds(self, file_path: str, name: str) -> bool:
+        """Whether one of the file's imports binds ``name``, in the repository or outside it."""
+        if file_path not in self._import_names:
+            file_node = self.graph.get_node(f"{file_path}:{PurePosixPath(file_path).name}:File")
+            self._import_names[file_path] = import_bound_names(file_node) if file_node is not None else frozenset()
+        return (file_path, name) in self.imports or name in self._import_names[file_path]
 
     def lookup_bases(self, class_id: str, method_name: str) -> str | None:
         """``super().m()``: ``m`` on the bases of ``class_id``, in order."""
@@ -2487,6 +2676,109 @@ class _ClassResolver:
                 d.lstrip("@").split("(")[0].rsplit(".", 1)[-1] in ("property", "cached_property") for d in prop.decorators or ()):
             return ["annotation", ret], prop.file_path
         return None, class_id.rsplit(":", 2)[0]
+
+    def own_or_inherited(self, class_id: str, name: str, inherited: bool) -> list[str]:
+        """The method that Python finds as ``name`` on ``class_id``: none where a class before it always binds the name to
+        something else."""
+        for cid in self._lineage(class_id) if inherited else [class_id]:
+            if (method := self.methods.get((cid, name))) is not None:
+                return [method]
+            node = self.graph.get_node(cid)
+            if node is not None and self._binds(node, name):
+                break
+        return []
+
+    def held_classes(self, class_id: str, attr: str, inherited: bool) -> list[str]:
+        """The classes that the class attribute ``attr`` may hold (``box_class = Box``, ``box_class: type[Box] | None``):
+        ``class_id``'s own, and with ``inherited`` each base's down to the first class that always binds ``attr``."""
+        held: list[str] = []
+        passed: list[Node] = []
+        for cid in self._lineage(class_id) if inherited else [class_id]:
+            node = self.graph.get_node(cid)
+            if node is None:
+                continue
+            hint = ((node.metadata or {}).get("attr_types") or {}).get(attr)
+            if hint and _holds_class(hint):
+                if any(self._binds(p, attr) for p in passed):
+                    break
+                names = filter(None, map(_normalize_annotation, _union_members(hint[1])))
+                found = {cls for name in names if (cls := self._class_seen(node, name, attr)) is not None}
+                held += found if len(found) == 1 else ()
+                passed = []
+            passed.append(node)
+        return held
+
+    def _lineage(self, class_id: str) -> list[str]:
+        """``class_id`` and its bases in the order Python searches them (C3): a class before its bases, bases as written.
+        Where Python would reject the bases, the first one still waiting comes next."""
+        orders: dict[str, list[str]] = {}
+        begun: set[str] = set()
+        todo = [class_id]
+        while todo:
+            cid = todo[-1]
+            bases = list(self._bases(cid))
+            if cid not in begun:
+                begun.add(cid)
+                todo += [b for b in reversed(bases) if b not in begun]
+                continue
+            todo.pop()
+            if cid not in orders:
+                orders[cid] = _merged(cid, bases, [orders.get(b, []) for b in bases])  # no order yet: an inheritance cycle
+        return orders[class_id]
+
+    def _binds(self, cls: Node, attr: str) -> bool:
+        """Whether ``cls``'s own body always binds ``attr``. A binding in a branch or a loop, a declaration without a value,
+        or any ``del`` of the name in the body means that it may not."""
+        if cls.id not in self._bound_cache:
+            self._bound_cache[cls.id] = self._always_bound(cls)
+        bound, deleted = self._bound_cache[cls.id]
+        return attr in bound and not any(_names(d, attr) for d in deleted)
+
+    def _always_bound(self, cls: Node) -> tuple[frozenset[str], list[Any]]:
+        """The names ``cls``'s own body binds outside any branch or loop, and its ``del`` statements."""
+        written = self._defs(cls.file_path).get(cls.start_line or 0)
+        body = written.child_by_field_name("body") if written is not None else None
+        if body is None:
+            return frozenset(), []
+        always = []
+        for node in _scope_nodes(body, _LOCAL_BINDING_TYPES):
+            holder = node.parent
+            while holder is not None and holder.type in ("expression_statement", "decorated_definition", "assignment"):
+                holder = holder.parent
+            declared_only = node.type == "assignment" and node.child_by_field_name("right") is None
+            if holder == body and node.type != "for_statement" and not declared_only:
+                always.append(node)
+        names, imports = _collect_local_bindings(written, always)
+        return names | imports, list(_own_nodes(body, ("delete_statement",), _LOCAL_BINDING_FENCES))
+
+    def _class_seen(self, cls: Node, name: str, attr: str) -> str | None:
+        """The class ``name`` means where ``cls``'s body sets ``attr``: one nested in ``cls`` further up, else what it
+        means around ``cls``. ``cls`` itself is not bound there yet, so its own name is an import's, or a declaration's
+        (``tree_class: type["Tree"]``)."""
+        path, qualified, _ = cls.id.rsplit(":", 2)
+        nested = self.graph.get_node(f"{path}:{qualified}.{name}:{NodeKind.CLASS}")
+        if nested is not None and (nested.start_line or 0) < self._line_set(cls, attr, name):
+            return nested.id
+        seen = self._base(cls, name)
+        if seen is None or seen == cls.id:
+            return cls.id if name == cls.name and not self._import_binds(path, name) else None
+        imported = self.imports.get((path, name))
+        if imported is not None and imported.endswith(f":{NodeKind.CLASS}") and seen.rsplit(":", 2)[:2] == [path, name]:
+            here = self.graph.get_node(seen)
+            written = self._defs(path).get(here.start_line or 0) if here is not None else None
+            if written is not None and written.start_point[1] > 0:
+                return imported  # ``else: class Box`` / ``except ImportError: class Box``: only where the import is not
+        return seen
+
+    def _line_set(self, cls: Node, attr: str, name: str) -> int:
+        """The last line of ``cls``'s own body that sets ``attr`` to ``name``, or with no such line declares it as one;
+        0 for none (a method declares ``self.attr``)."""
+        body = self._defs(cls.file_path).get(cls.start_line or 0)
+        found = _own_nodes(body.child_by_field_name("body"), ("assignment",), _LOCAL_BINDING_FENCES) if body is not None else ()
+        lines = [(n.child_by_field_name("right") is not None, n.start_point[0] + 1) for n in found
+                 if (left := n.child_by_field_name("left")) is not None and left.text == attr.encode()
+                 and any(_names(part, name) for f in ("type", "right") if (part := n.child_by_field_name(f)) is not None)]
+        return max(lines, default=(False, 0))[1]
 
     def attr_type(self, class_id: str, attr: str) -> str | None:
         """The class of ``self.<attr>`` on ``class_id``: its attribute table, a base's, or a typed property.
@@ -2563,6 +2855,13 @@ def _collect_local_bindings(func_node: Any, found: list[Any] | None = None) -> t
     targets, walrus names, nested ``def``/``class``, and imports. Nested scopes
     and comprehensions are not entered.
     """
+    names, imports, declared = _body_bindings(func_node.child_by_field_name("body"), found)
+    names.update(_param_names(func_node.child_by_field_name("parameters")))
+    return frozenset(names - declared), frozenset(imports - declared)
+
+
+def _body_bindings(body: Any | None, found: list[Any] | None) -> tuple[set[str], set[str], set[str]]:
+    """What the statements of a scope's body bind: (names, imports, the names they declare ``global`` or ``nonlocal``)."""
     names: set[str] = set()
     imports: set[str] = set()
     declared: set[str] = set()
@@ -2579,9 +2878,6 @@ def _collect_local_bindings(func_node: Any, found: list[Any] | None = None) -> t
             for c in n.named_children:
                 bind_target(c)
 
-    names.update(_param_names(func_node.child_by_field_name("parameters")))
-
-    body = func_node.child_by_field_name("body")
     for child in _own_nodes(body, _LOCAL_BINDING_TYPES, _LOCAL_BINDING_FENCES, found) if body is not None else ():
         t = child.type
         if t in ("function_definition", "class_definition"):
@@ -2606,7 +2902,7 @@ def _collect_local_bindings(func_node: Any, found: list[Any] | None = None) -> t
                     imports.add(text(n).split(".", 1)[0])
                 else:
                     imports.add(text(n))
-    return frozenset(names - declared), frozenset(imports - declared)
+    return names, imports, declared
 
 
 def _alias_calls(
