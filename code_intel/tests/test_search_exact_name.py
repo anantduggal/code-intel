@@ -8,8 +8,11 @@ import re
 import pytest
 
 from code_intel.constants import NodeKind
+from code_intel.db import _derive_repo
+from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.resolve import resolve_symbol
 from code_intel.mcp.tools.query import format_query_results
+from code_intel.models import Node
 from code_intel.tests.shop_fixture import build_shop_repo
 from pipeline.community import detect_communities
 from search.build import write_search_indexes
@@ -202,3 +205,18 @@ def test_a_group_name_from_the_repository_cannot_forge_a_row_or_a_heading():
         assert not any(line.startswith(("2. ", "### ok")) for line in lines)
     ticked = format_query_results([SearchResult("community:1:Community", 0.5, 1, None, "", name="a `b` c", kind="Community")], None, "")
     assert "``a `b` c`` (Community)" in ticked
+
+
+def test_the_index_gives_a_node_the_repo_the_database_gives_it() -> None:
+    """``repo`` follows ``db._derive_repo``, which reads the stored JSON: a repository a build recorded, wherever else
+    the word appears in the metadata."""
+    metadata = [None, {}, {"repo": "shop"}, {"repo": ""}, {"repo": None}, {"route": {"repo": "inner"}}, {"tag": "repo"}]
+    graph = KnowledgeGraph()
+    for prefix in ("", "frontend/"):
+        for i, meta in enumerate(metadata):
+            path = f"{prefix}m{i}.py"
+            graph.add_node(Node(id=f"{path}:f:Function", name="f", kind=NodeKind.FUNCTION, file_path=path, metadata=meta or {}))
+    index = SymbolIndex.from_graph(graph)
+    for node in graph.iter_nodes():
+        assert index.entries[node.id].repo == _derive_repo(node.id, node.kind.value, json.dumps(node.metadata)), node.id
+    assert {e.repo for e in index.entries.values()} == {"shop", "fe", "be"}
