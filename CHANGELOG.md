@@ -211,6 +211,8 @@
 ### Changed
 - **An edit behind a re-exporting package re-traces only the files it can affect.** An incremental build used to re-trace
   every file that reads the package's imports, even when they still bound the same things (decision 0150).
+- **An incremental build follows a name through a package to a module that is new.** With `from .box import *` in
+  `stock/__init__.py`, a file that takes `Cart` from `stock` kept a doubtful link after `stock/box/__init__.py` was added.
 - **A folder's README gives its module page a purpose.** When a folder has no docstring to quote, its page quotes the
   first prose paragraph of its README (`README.md`, `.rst`, `.txt` or plain `README`), labelled as such, after
   skipping titles, badges, directives, code and shell lines. Examples and tool folders often explain themselves this

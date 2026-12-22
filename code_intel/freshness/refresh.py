@@ -532,13 +532,11 @@ def changed_by_full_build_languages(
 
 @dataclass(frozen=True)
 class _Cascade:
-    """Unchanged files needing resolution, and the subset needing fresh definitions. ``follow_imports``: the files typed
-    through the imports of ``resolve`` are not in it, and join when such an import moves
-    (:func:`_resolve_python_imports`)."""
+    """Unchanged files needing resolution, and the subset needing fresh definitions. More join ``resolve`` when an import
+    they read moves (:func:`_resolve_python_imports`)."""
 
     resolve: set[str]
     reparse: set[str]
-    follow_imports: bool
 
 
 def _tracked_files(graph: KnowledgeGraph) -> tuple[set[str], set[str]]:
@@ -578,7 +576,7 @@ def _invalidate(work: SourceState, changes: _Changes, repo_path: Path, log: Log)
         removed.update(node.id for node in graph.iter_nodes() if node.file_path in reparse)
     graph.remove_edges_for_sources(removed, recheck_files=cascade if reuse else None)
     work.symbols.remove_for_files(changes.paths | reparse)
-    return _Cascade(cascade, reparse, follow_imports=reuse)
+    return _Cascade(cascade, reparse)
 
 
 def _invalidate_routes(graph: KnowledgeGraph, removed: set[str], cascade: set[str]) -> set[str]:
@@ -745,24 +743,28 @@ def _reparse_frontend(
         work.symbols.add(node)
 
 
-def _resolve_python_imports(work: SourceState, files: set[str], follow: bool, repo_path: Path, held: Iterable[str], log: Log) -> set[str]:
-    """Resolve the imports of ``files`` and, with ``follow``, of the files typed through an import that now binds
-    something else. Returns every file resolved. A reader of imports that did not move has nothing new to see: what it
-    read beyond them is a type source of its own (0018). ``held``: the files git holds."""
-    before = work.graph.import_digests(files)
-    work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=files, files=held)
-    if not follow:
-        return files
-    after = work.graph.import_digests(files)
-    readers = work.graph.files_typed_by({f for f in files if before[f] is None or before[f] != after[f]}) - files
-    if not readers:
-        return files
-    log(f"Cascade: {len(readers)} more files read an import that moved")
-    work.route_files |= _invalidate_routes(work.graph, set(), readers)
-    work.graph.remove_edges_for_sources(set(), recheck_files=readers)
-    # Their own imports were looked up in no changed file, so they bind what they bound: no reader of theirs joins.
-    work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=readers, files=held)
-    return files | readers
+def _resolve_python_imports(work: SourceState, files: set[str], repo_path: Path, held: Iterable[str], log: Log) -> set[str]:
+    """Resolve the imports of ``files`` and of each file that reads an import which now binds something else: to look up its
+    own there (``from pkg import n``, and pkg takes n from a module that is new) or to type its calls. Returns every
+    file resolved. A reader of imports that did not move has nothing new to see: what it read beyond them is a source of
+    its own (0018). ``held``: the files git holds."""
+    before: dict[str, str | None] = {}
+    readers = files
+    while True:
+        before.update(work.graph.import_digests(readers))
+        work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=files, files=held)
+        after = work.graph.import_digests(files)
+        moved = {f for f in files if before[f] is None or before[f] != after[f]}
+        readers = (work.graph.files_importing_through(moved) | work.graph.files_typed_by(moved)) - files
+        if not readers:
+            return files
+        log(f"Cascade: {len(readers)} more files read an import that moved")
+        work.route_files |= _invalidate_routes(work.graph, set(), readers)
+        work.graph.remove_edges_for_sources(set(), recheck_files=readers)
+        # All again, together: one resolved before may take a name with several choices from one that joins.
+        again = {n.id for n in work.graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path in files}
+        work.graph.remove_edges([e for e in work.graph.get_edges(EdgeType.IMPORTS) if e.source_id in again])
+        files = files | readers
 
 
 def _reresolve(
@@ -781,7 +783,7 @@ def _reresolve(
         python = (changes.be_paths | {f for f in cascade if f.endswith(".py")}) - changes.be_gone
         stage("resolve_imports")
         held = scan.walk_kwargs("be", repo_path)["files"]
-        python = _resolve_python_imports(work, python, invalid.follow_imports, repo_path, held, log)
+        python = _resolve_python_imports(work, python, repo_path, held, log)
         cascade = cascade | (python - changes.be_paths)
         stage("trace_calls")
         work.graph = trace_calls(work.graph, work.symbols, repo_path, changed_files=python)

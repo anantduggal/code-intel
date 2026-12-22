@@ -121,3 +121,18 @@ def test_two_names_from_one_module_are_told_apart(tmp_path: Path, traced: list[s
     _replay(tmp_path, base, {"stock/a.py": base["stock/a.py"].replace("return 1", "return 2")})
     assert "stock/__init__.py" in traced[-1]
     assert "use.py" not in traced[-1]
+
+
+@pytest.mark.parametrize("names", ["*", "Cart"])
+def test_an_import_through_a_package_follows_a_module_that_is_new(tmp_path: Path, names: str) -> None:
+    """stock/__init__.py takes Cart from stock.box, which only now becomes a package. Neither the new file nor use.py names
+    the other: what leads from one to the other is what stock/__init__.py imports."""
+    base = {
+        "stock/__init__.py": f"from .box import {names}\n",
+        "stock/box/core.py": "class Cart:\n    def total(self):\n        return 1\n",
+        "use.py": "from stock import Cart\n\n\ndef run():\n    return Cart().total()\n",
+        "again.py": "from use import Cart\n\n\ndef more():\n    return Cart().total()\n",
+    }
+    steps = _replay(tmp_path, base, {"stock/box/__init__.py": "from .core import Cart\n"})
+    total = "stock/box/core.py:Cart.total:Method"
+    assert [total in _calls(steps[-1].incremental, caller) for caller in ("use.py:run:Function", "again.py:more:Function")] == [True, True]

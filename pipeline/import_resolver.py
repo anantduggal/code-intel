@@ -151,6 +151,8 @@ def resolve_imports(
     bound: dict[str, list[str]] = {path: [] for path in sources}  # file -> all that a reader of its imports can see
     for imp in sorted(all_imports, key=lambda i: i.deferred):
         if imp.is_star:
+            source = _resolve_relative_import(imp.source_file, imp.dot_count, imp.module_path or None) if imp.dot_count else imp.module_path
+            bound[imp.source_file].append(repr(("*", source, file_index.get(source))))  # what a reader's lookup follows
             continue
         edges = _resolve_import(
             imp,

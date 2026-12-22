@@ -14,11 +14,16 @@ they read `django/db/models/__init__.py`, whose imports resolved exactly as befo
 
 - Resolve the imports of the redone files first. Re-trace the files typed through one of them only when its imports resolve
   to something else. What a reader reads beyond those imports is a type source of its own, so it is redone for that.
-- Import resolution keeps a digest of each file's resolved imports: every edge's target, confidence and metadata, and the
-  other choices of a name that imports in branches bind ([0149](0149-a-bare-name-means-the-class-its-scope-sees.md)). It is
-  build state, in the pickle beside the import sources, never in the database.
+- The files that look their own imports up in one whose imports moved are redone too, and so on until nothing moves. With
+  `from .box import *` in `stock/__init__.py`, `from stock import Cart` finds Cart only once `stock/box/` is a package, and
+  neither file names the other.
+- Import resolution keeps a digest of each file's resolved imports: every edge's target, confidence and metadata, the module
+  behind each `import *`, and the other choices of a name that imports in branches bind
+  ([0149](0149-a-bare-name-means-the-class-its-scope-sees.md)). It is build state, in the pickle beside the import sources,
+  never in the database.
 - A file with no digest counts as moved. A graph stored before digests needs no rebuild; it only re-traces more, once.
-- A change that also re-parses its dependents (frontend files, or a file that is not Python) keeps the old rule.
+- A change that also re-parses its dependents (frontend files, or a file that is not Python) redoes the old, wider set
+  from the start.
 
 ## Alternatives
 
