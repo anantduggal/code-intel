@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+import shutil
 import subprocess
 
 from code_intel.review import sources
@@ -52,6 +53,18 @@ def test_a_reader_that_dies_or_fails_mid_read_is_replaced_and_the_file_still_rea
     assert side.repo is not None
     assert sources.read_blob(side.repo, side.sha, "shop/empty.py") == b""  # dropped, read on a fresh reader
     assert sources._READERS[(str(side.repo), side.sha)] is not failing
+
+
+def test_a_repository_replaced_by_a_copy_of_itself_still_reads(git_repo, tmp_path):
+    side = _side(git_repo, tmp_path)
+    assert side.repo is not None
+    assert sources.read_blob(side.repo, side.sha, "shop/cart.py") is not None
+    shutil.copytree(side.repo, tmp_path / "copy")
+    shutil.rmtree(side.repo)
+    shutil.move(tmp_path / "copy", side.repo)
+
+    assert sources.read_blob(side.repo, side.sha, "shop/api.py") == b"from shop.cart import total\n"
+    assert sources.read_blob(side.repo, side.sha, "shop/absent.py") is None
 
 
 def test_past_the_cap_idle_readers_close_and_one_in_use_stays_open(git_repo, tmp_path):

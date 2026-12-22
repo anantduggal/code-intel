@@ -90,22 +90,30 @@ class _Blobs:
 
     def read(self, rel_path: str) -> bytes | None:
         """The file's bytes at the commit; None when git says it is absent there or not a file. Raises OSError when
-        the process fails or ends mid-object: its stream is then out of step, and the reader must go."""
+        the process fails or ends mid-object (its stream is then out of step), or no longer finds the commit itself (its
+        repository was deleted, and another may be in its place): the reader must go."""
+        with self.lock:
+            kind, data = self._object(f"{self.sha}:{rel_path}")
+            if kind is None and self._object(f"{self.sha}^{{tree}}")[0] is None:
+                raise OSError("git cat-file no longer finds the commit")
+        return data if kind == b"blob" else None
+
+    def _object(self, name: str) -> tuple[bytes | None, bytes]:
+        """The kind and the content of what git calls *name*; no kind when it finds nothing."""
         if self.proc.stdin is None or self.proc.stdout is None:
             raise OSError("git cat-file has no pipes")
-        with self.lock:
-            self.proc.stdin.write(f"{self.sha}:{rel_path}\n".encode())
-            self.proc.stdin.flush()
-            header = self.proc.stdout.readline().split()  # "<oid> <type> <size>", or "<name> missing"
-            if not header:
-                raise OSError("git cat-file ended")
-            if len(header) != 3 or not header[2].isdigit():
-                return None
-            size = int(header[2])
-            data = self.proc.stdout.read(size + 1)  # the content, then a newline of the protocol's own
-            if len(data) != size + 1:
-                raise OSError("git cat-file ended mid-object")
-        return data[:-1] if header[1] == b"blob" else None
+        self.proc.stdin.write(f"{name}\n".encode())
+        self.proc.stdin.flush()
+        header = self.proc.stdout.readline().split()  # "<oid> <type> <size>", or "<name> missing"
+        if not header:
+            raise OSError("git cat-file ended")
+        if len(header) != 3 or not header[2].isdigit():
+            return None, b""
+        size = int(header[2])
+        data = self.proc.stdout.read(size + 1)  # the content, then a newline of the protocol's own
+        if len(data) != size + 1:
+            raise OSError("git cat-file ended mid-object")
+        return header[1], data[:-1]
 
     def close(self) -> None:
         if self.proc.stdin is not None:
