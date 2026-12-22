@@ -8,6 +8,10 @@ config and a fixed neutral identity.
 No runner's settings: on GitHub, ``GITHUB_*`` describes the run of these tests, and
 ``code-intel pr`` reads it. A test sees only those it sets itself.
 
+No program that asks a model: GitHub's machines have no ``claude`` and no ``codex``, and a
+developer's have both, with a login. A test finds one only when it names it, by
+``@pytest.mark.program("codex")``, and is skipped where that program is not installed.
+
 An untouched environment: a test that changes the Python environment the tests
 run in (a sync, an install, a rebuild) fails by name.
 """
@@ -15,6 +19,7 @@ run in (a sync, an install, a rebuild) fails by name.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -109,6 +114,42 @@ def _no_settings_of_the_runner() -> Iterator[None]:
     with pytest.MonkeyPatch.context() as patch:
         for name in [n for n in os.environ if n.startswith("GITHUB_")]:
             patch.delenv(name)
+        yield
+
+
+MODEL_PROGRAMS = ("claude", "codex")
+FULL_PATH = os.environ.get("PATH", os.defpath)
+
+
+def path_without(programs: tuple[str, ...], path: str, scratch: Path) -> str:
+    """*path*, on which *programs* are not found: links to all the rest stand in for a folder that has one of them, since
+    git or node can lie beside it."""
+    places = path.split(os.pathsep)
+    for n, place in enumerate(places):
+        if any(os.path.lexists(os.path.join(place, name)) for name in programs):
+            places[n] = str(links := scratch / str(n))
+            links.mkdir()
+            for entry in Path(place).resolve().iterdir():
+                if entry.name not in programs:
+                    (links / entry.name).symlink_to(entry)
+    return os.pathsep.join(places)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_program_that_asks_a_model(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PATH", path_without(MODEL_PROGRAMS, FULL_PATH, tmp_path_factory.mktemp("programs")))
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _the_programs_a_test_names(request: pytest.FixtureRequest) -> Iterator[None]:
+    named = [name for mark in request.node.iter_markers("program") for name in mark.args]
+    with pytest.MonkeyPatch.context() as patch:
+        if named:
+            if missing := [name for name in named if shutil.which(name, path=FULL_PATH) is None]:
+                pytest.skip(f"needs the {' and '.join(missing)} CLI")
+            patch.setenv("PATH", FULL_PATH)
         yield
 
 

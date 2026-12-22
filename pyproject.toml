@@ -89,6 +89,7 @@ exclude = ["code_intel/tests", "code_intel/explorer/frontend"]
 testpaths = ["code_intel/tests"]
 # Only used with -n N (pytest-xdist): keep every test module on one worker, so module-scoped fixtures build once.
 addopts = "--dist loadfile"
+markers = ["program(name): the test starts this program that asks a model (claude, codex); see tests/conftest.py"]
 
 [tool.ruff]
 line-length = 140
