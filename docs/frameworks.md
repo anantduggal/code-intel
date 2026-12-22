@@ -1,4 +1,4 @@
-# Frameworks, flags and API calls
+# Frameworks and API calls
 
 ## Framework plug-ins: endpoints and alive roots
 
@@ -107,12 +107,6 @@ Each plug-in's time is logged under `pipeline.frameworks.stage`. A failing plug-
 fails the build. To write a plug-in, subclass `BaseFrameworkPlugin` (`pipeline/frameworks/base.py`) and register
 it in `_builtins()` (`pipeline/frameworks/__init__.py`), or ship it under the `code_intel.frameworks` entry-point
 group (see `CONTRIBUTING.md`).
-
-## Feature flags
-
-When a frontend repository is given (`--frontend`), flag reads are detected in both stacks. A `FeatureFlag` node
-`GATES` every symbol whose body reads it, `SAME_FLAG` links frontend and backend uses of one flag, and one-sided use
-is marked on the node. Query with the `feature_flag` tool.
 
 ## API calls across the stack
 

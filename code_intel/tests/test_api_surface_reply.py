@@ -112,11 +112,11 @@ def test_trailing_stars_add_nothing_and_the_scope_filters_only_the_endpoints() -
     assert "repo" not in graph.cypher[PATH_CALLS]  # FE calls are looked for in every repo
     graph = Graph()
     ask(graph, path="**")
-    assert graph.params(ENDPOINTS) == {"path_match": "", "scope_ep": "cross"}  # matches every endpoint name
+    assert graph.params(ENDPOINTS) == {"path_match": ""}  # matches every endpoint name, in every repo
 
 
-@pytest.mark.parametrize("scope", [None, "everything", ""])
-def test_a_scope_other_than_fe_be_or_cross_filters_nothing(scope: str | None) -> None:
+@pytest.mark.parametrize("scope", [None, "everything", "", "cross"])
+def test_a_scope_other_than_fe_or_be_filters_nothing(scope: str | None) -> None:
     graph = Graph()
     ask(graph, path="/v1/x", scope=scope)
     assert graph.params(ENDPOINTS) == {"path_match": "/v1/x"}

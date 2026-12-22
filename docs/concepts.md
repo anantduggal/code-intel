@@ -16,7 +16,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 | `Component`, `Hook` | React components and hooks (TS/TSX) |
 | `ExternalModule` | a package imported from outside the repository |
 | `Endpoint`, `Workflow`, `Activity` | entry points found by framework rules (HTTP routes, workflow engines) |
-| `FeatureFlag`, `APICall` | flag checks and frontend calls to backend endpoints |
+| `APICall` | a frontend call to a backend endpoint |
 | `Community` | a cluster of symbols that call each other (Leiden) |
 | `Process` | an execution flow from an entry point |
 
@@ -30,7 +30,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 | `ROUTES_TO` | endpoint → handler |
 | `MEMBER_OF`, `STEP_IN_PROCESS` | symbol → community; symbol → process |
 | `COUPLED_WITH` | files that change together in git history |
-| `GATES`, `SAME_FLAG`, `CALLS_ENDPOINT`, `RENDERS`, `USES_HOOK` | flags, API calls and React structure |
+| `CALLS_ENDPOINT`, `RENDERS`, `USES_HOOK` | API calls and React structure |
 
 ### Python files a grammar cannot read
 
@@ -69,7 +69,7 @@ Why the tracer leaves a call out rather than guess: [decision 0003](decisions/00
 The build runs in stages (`code-intel build --verbose` prints them):
 
 1. **Structure**: walk tracked files, parse each one with tree-sitter, resolve imports and calls.
-2. **Semantics**: entry points, heritage (`EXTENDS`/`IMPLEMENTS`), type use, feature flags, API calls.
+2. **Semantics**: entry points, heritage (`EXTENDS`/`IMPLEMENTS`), type use, API calls.
 3. **Graph-global analysis**: communities, processes, dead code and coupling. These read the whole graph, so an
    incremental build reruns them only when a change is large enough to move them.
 4. **Indexes**: the database load, the BM25 and symbol indexes, and optional embeddings.
@@ -98,5 +98,5 @@ The same input always gives the same answer, byte for byte: [decision 0008](deci
 
 ## Scope
 
-Tools accept `scope`: `be` (the main repository, every language in it), `fe` (a frontend repository given with the
-deprecated `--frontend`, mounted under `frontend/`), or `cross` (things shared by both, such as feature flags).
+Tools accept `scope`: `be` (the main repository, every language in it) or `fe` (a frontend repository given with the
+deprecated `--frontend`, mounted under `frontend/`).

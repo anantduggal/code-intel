@@ -118,8 +118,6 @@ def _repo_from_node_id(node_id: str) -> str:
     """Classify a node_id into a repo key using prefix conventions."""
     if node_id.startswith("frontend/"):
         return "fe"
-    if node_id.startswith("flag:"):
-        return "cross"
     return "be"
 
 

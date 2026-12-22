@@ -73,7 +73,7 @@ nav:
   - Configuration: configuration.md
   - Searching with an issue or a long question: issue-search.md
   - Semantic search (local embeddings): local-embeddings.md
-  - Frameworks, flags and API calls: frameworks.md
+  - Frameworks and API calls: frameworks.md
   - Precise mode (build --scip): precise-mode.md
   - Intent layer (optional): intent.md
   - Serving the graph: serving.md

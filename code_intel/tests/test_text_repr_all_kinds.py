@@ -46,16 +46,12 @@ def test_component_and_hook_carry_their_kind_word():
     assert "hook" in reprs[hook.id]
 
 
-def test_feature_flag_and_api_call_records_use_their_metadata():
+def test_api_call_records_use_their_metadata():
     graph = KnowledgeGraph()
-    flag = Node(id="flag:dark-mode", name="dark-mode", kind=NodeKind.FEATURE_FLAG, file_path="",
-                metadata={"flag_key": "dark-mode", "be_enum_name": "DARK_MODE", "possible_values": ["on", "off"]})
     call = _node(NodeKind.API_CALL, name="POST /api/orders",
                  metadata={"http_method": "POST", "url_path": "/api/orders", "func_name": "placeOrder"})
-    graph.add_node(flag)
     graph.add_node(call)
     reprs = generate_text_representations(graph)
-    assert "DARK_MODE" in reprs[flag.id] and "feature flag" in reprs[flag.id]
     assert "placeOrder" in reprs[call.id]
 
 

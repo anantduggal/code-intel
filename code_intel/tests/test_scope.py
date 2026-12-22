@@ -7,6 +7,7 @@ import json
 
 from code_intel.db import _derive_repo
 from code_intel.mcp.scope import build_scope_clause, filter_results_by_scope, format_repo_sections, partition_results_by_repo
+from code_intel.mcp.tools import dead_code
 
 
 class TestDeriveRepo:
@@ -17,26 +18,13 @@ class TestDeriveRepo:
         result = _derive_repo("frontend/packages/app/src/App.tsx:App:Component", "Component", None)
         assert result == "fe"
 
-    def test_feature_flag_cross_repo(self) -> None:
-        """FeatureFlag nodes with metadata.repo == 'cross' should return 'cross'."""
-        metadata_json = json.dumps({"repo": "cross", "flag_key": "some-flag"})
-        result = _derive_repo("flag:some-flag:FeatureFlag", "FeatureFlag", metadata_json)
-        assert result == "cross"
+    def test_the_repository_in_the_metadata_wins(self) -> None:
+        """A [[repos]] build stamps each node with its repository's name."""
+        result = _derive_repo("frontend/src/a.ts:f:Function", "Function", json.dumps({"repo": "shop"}))
+        assert result == "shop"
 
-    def test_feature_flag_fe_only(self) -> None:
-        """FeatureFlag nodes with metadata.repo == 'fe' should return 'fe'."""
-        metadata_json = json.dumps({"repo": "fe", "flag_key": "fe-only-flag"})
-        result = _derive_repo("flag:fe-only-flag:FeatureFlag", "FeatureFlag", metadata_json)
-        assert result == "fe"
-
-    def test_feature_flag_be_only(self) -> None:
-        """FeatureFlag nodes with metadata.repo == 'be' should return 'be'."""
-        metadata_json = json.dumps({"repo": "be", "flag_key": "be-only-flag"})
-        result = _derive_repo("flag:be-only-flag:FeatureFlag", "FeatureFlag", metadata_json)
-        assert result == "be"
-
-    def test_no_frontend_prefix_non_flag_returns_be(self) -> None:
-        """Nodes without frontend/ prefix and non-flag kind should return 'be'."""
+    def test_no_frontend_prefix_returns_be(self) -> None:
+        """Nodes without frontend/ prefix should return 'be'."""
         result = _derive_repo("example/services/auth/handler.py:login:Function", "Function", None)
         assert result == "be"
 
@@ -69,10 +57,12 @@ class TestBuildScopeClause:
         assert clause == ""
         assert params == {}
 
-    def test_scope_cross(self) -> None:
-        clause, params = build_scope_clause("n", "cross")
-        assert clause == " AND n.repo = $scope"
-        assert params == {"scope": "cross"}
+    def test_the_removed_scope_cross_filters_nothing(self) -> None:
+        """Only feature-flag nodes ever were "cross". Whoever still sends it must not read that nothing is affected."""
+        assert build_scope_clause("n", "cross") == ("", {})  # type: ignore[arg-type]
+        assert dead_code._languages(None, "cross") is None  # this tool refuses a word it does not know, but not this one
+        results = [{"node_id": "frontend/src/App.tsx:App:Component"}, {"node_id": "shop/auth.py:login:Function"}]
+        assert filter_results_by_scope(results, "cross") == results  # type: ignore[arg-type]
 
     def test_custom_param_name(self) -> None:
         clause, params = build_scope_clause("n", "fe", param_name="repo_filter")
@@ -88,19 +78,16 @@ class TestPartitionResultsByRepo:
             {"name": "login", "repo": "be"},
             {"name": "App", "repo": "fe"},
             {"name": "logout", "repo": "be"},
-            {"name": "Flag", "repo": "cross"},
         ]
         grouped = partition_results_by_repo(results)
-        assert set(grouped.keys()) == {"be", "fe", "cross"}
+        assert set(grouped.keys()) == {"be", "fe"}
         assert len(grouped["be"]) == 2
         assert len(grouped["fe"]) == 1
-        assert len(grouped["cross"]) == 1
 
     def test_omits_empty_keys(self) -> None:
         results = [{"name": "login", "repo": "be"}]
         grouped = partition_results_by_repo(results)
         assert "fe" not in grouped
-        assert "cross" not in grouped
 
     def test_empty_input(self) -> None:
         grouped = partition_results_by_repo([])
@@ -115,25 +102,23 @@ class TestPartitionResultsByRepo:
 class TestFormatRepoSections:
     """Tests for format_repo_sections markdown formatter."""
 
-    def test_correct_order_be_fe_cross(self) -> None:
+    def test_correct_order_be_fe(self) -> None:
         items = [
             {"name": "App", "repo": "fe"},
             {"name": "login", "repo": "be"},
-            {"name": "Flag", "repo": "cross"},
         ]
         output = format_repo_sections(items, lambda x: f"- {x['name']}")
         lines = output.strip().split("\n")
-        # be comes first, then fe, then cross
+        # be comes first, then fe
         headers = [line for line in lines if line.startswith("##")]
         assert "Backend" in headers[0]
         assert "Frontend" in headers[1]
-        assert "Cross-repo" in headers[2]
+        assert len(headers) == 2
 
     def test_omits_empty_sections(self) -> None:
         items = [{"name": "login", "repo": "be"}]
         output = format_repo_sections(items, lambda x: f"- {x['name']}")
         assert "Frontend" not in output
-        assert "Cross-repo" not in output
         assert "Backend" in output
 
     def test_includes_count_in_header(self) -> None:
@@ -152,7 +137,6 @@ class TestFilterResultsByScope:
         results = [
             {"node_id": "frontend/src/App.tsx:App:Component"},
             {"node_id": "example/services/auth.py:login:Function"},
-            {"node_id": "flag:test:FeatureFlag"},
         ]
         filtered = filter_results_by_scope(results, "fe")
         assert len(filtered) == 1
@@ -162,21 +146,10 @@ class TestFilterResultsByScope:
         results = [
             {"node_id": "frontend/src/App.tsx:App:Component"},
             {"node_id": "example/services/auth.py:login:Function"},
-            {"node_id": "flag:test:FeatureFlag"},
         ]
         filtered = filter_results_by_scope(results, "be")
         assert len(filtered) == 1
         assert "example/" in filtered[0]["node_id"]
-
-    def test_filter_cross(self) -> None:
-        results = [
-            {"node_id": "frontend/src/App.tsx:App:Component"},
-            {"node_id": "example/services/auth.py:login:Function"},
-            {"node_id": "flag:test:FeatureFlag"},
-        ]
-        filtered = filter_results_by_scope(results, "cross")
-        assert len(filtered) == 1
-        assert filtered[0]["node_id"].startswith("flag:")
 
     def test_filter_none_returns_all(self) -> None:
         results = [
@@ -208,12 +181,10 @@ class TestScopeQueryIntegration:
         results = [
             SearchResult(node_id="frontend/src/App.tsx:App:Component", score=0.9, bm25_rank=1, semantic_rank=None, text_snippet="App component"),
             SearchResult(node_id="example/services/auth.py:login:Function", score=0.8, bm25_rank=2, semantic_rank=None, text_snippet="Login handler"),
-            SearchResult(node_id="flag:test:FeatureFlag", score=0.7, bm25_rank=3, semantic_rank=None, text_snippet="Test flag"),
         ]
         output = format_query_results(results, None, "", include_hints=False, scope="fe")
         assert "App" in output
         assert "login" not in output
-        assert "flag:" not in output
 
     def test_format_query_results_scoped_be(self) -> None:
         """format_query_results with scope='be' returns only BE results."""
@@ -287,7 +258,7 @@ class TestScopeToolSignatures:
         assert "scope" in text
         assert "'fe'" in text
         assert "'be'" in text
-        assert "'cross'" in text
+        assert "cross" not in text
 
     def test_cypher_schema_includes_repo(self) -> None:
         """_cypher_schema string mentions 'repo' column."""

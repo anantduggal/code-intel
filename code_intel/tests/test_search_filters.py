@@ -79,8 +79,8 @@ def test_filters_need_the_symbol_index(shop):
 
 
 def test_prefiltered_results_are_not_filtered_again():
-    flag = SearchResult(node_id="flag:dark-mode", score=1.0, text_snippet="dark mode flag", bm25_rank=1, semantic_rank=None)
-    shown = format_query_results([flag], None, "", scope="be", prefiltered=True)
-    hidden = format_query_results([flag], None, "", scope="be")
-    assert "dark-mode [flag]" in shown
-    assert "dark-mode [flag]" not in hidden
+    page = SearchResult(node_id="frontend/cart.tsx:CartPage", score=1.0, text_snippet="cart page", bm25_rank=1, semantic_rank=None)
+    shown = format_query_results([page], None, "", scope="be", prefiltered=True)
+    hidden = format_query_results([page], None, "", scope="be")
+    assert "CartPage [frontend/cart.tsx]" in shown
+    assert "CartPage [frontend/cart.tsx]" not in hidden

@@ -5,7 +5,7 @@ flowchart LR
   subgraph build["code-intel build"]
     walk["walk tracked files<br/>(include / exclude)"] --> parse["parse<br/>(tree-sitter, one plug-in per language)"]
     parse --> resolve["resolve imports<br/>and calls (tiers)"]
-    resolve --> sem["entry points, heritage,<br/>types, flags, API calls"]
+    resolve --> sem["entry points, heritage,<br/>types, API calls"]
     sem --> global["communities, processes,<br/>dead code, coupling"]
   end
   global --> store[("KuzuDB graph<br/>+ graph.pickle")]

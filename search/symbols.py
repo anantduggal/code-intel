@@ -43,7 +43,6 @@ _PIN_PRIORITY: dict[str, int] = {
     NodeKind.WORKFLOW.value: 2,
     NodeKind.ACTIVITY.value: 2,
     NodeKind.RAYSERVE_DEPLOYMENT.value: 2,
-    NodeKind.FEATURE_FLAG.value: 2,
     NodeKind.CONSTANT.value: 3,
     NodeKind.FILE.value: 4,
 }

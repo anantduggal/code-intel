@@ -6,7 +6,7 @@
     imports    every (repository, plug-in), in order
     calls      every (repository, plug-in), in order
 
-Language-independent stages (feature flags, entry points, API clients, heritage, types, communities, processes,
+Language-independent stages (entry points, API clients, heritage, types, communities, processes,
 dead code, coupling) run afterwards: in ``code_intel.cli.build`` for one repository (``legacy_plans``), in
 ``code_intel.workspace_build`` for several ``[[repos]]`` (``repo_plans``).
 """

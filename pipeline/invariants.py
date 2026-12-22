@@ -35,7 +35,7 @@ CALL_RESOLUTION_TIERS = frozenset(
 
 # Node kinds that are not tied to a source file.
 _FILELESS_KINDS = frozenset(
-    {NodeKind.FOLDER, NodeKind.EXTERNAL_MODULE, NodeKind.COMMUNITY, NodeKind.PROCESS, NodeKind.FEATURE_FLAG}
+    {NodeKind.FOLDER, NodeKind.EXTERNAL_MODULE, NodeKind.COMMUNITY, NodeKind.PROCESS}
 )
 
 

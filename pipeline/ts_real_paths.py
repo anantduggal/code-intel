@@ -4,9 +4,6 @@ The TS stages (walk, parse, imports, calls) and the API-client mapper read TS/JS
 the deprecated ``build --frontend``. So a repository's TS/JS is built there, alone, then moved to its real paths and
 joined to the repository's other languages. Built alone, every ``frontend/`` path in it is a TS/JS path, so a real
 top-level ``frontend/`` folder of the repository never mixes with it.
-
-Feature flags pair a ``--frontend`` with its ``--repo`` (a fixed flag file on each side), so a build of a
-repository's own TS/JS does not detect them.
 """
 
 from __future__ import annotations

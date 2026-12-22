@@ -61,7 +61,6 @@ from code_intel.mcp.tools.dead_code import forbid_unknown_arguments, format_dead
 from code_intel.mcp.tools.detect_changes import format_detect_changes
 from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.mcp.tools.feature_context import register_feature_context_tool
-from code_intel.mcp.tools.feature_flag import register_feature_flag_tool
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _batch_callees
 from code_intel.mcp.tools.impact_answer import format_callees, format_impact_answer
 from code_intel.mcp.tools.link_doc import register_link_doc_tool
@@ -294,7 +293,7 @@ def register_tools(
             mode: Search mode -- "hybrid" (BM25 + semantic, default), "bm25" (exact matching),
                 or "semantic" (conceptual similarity). Falls back to BM25 if embeddings unavailable.
             scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
-                "cross" (shared feature flags), or null (all repos, partitioned in output).
+                or null (all repos, partitioned in output).
             include_hints: Set false to suppress Next Steps section.
             include: Sections to expand. Default compact numbered list.
                 Use ["all"] for full output, or selective tags: snippets, process_groups, rank_detail.
@@ -412,7 +411,7 @@ def register_tools(
         Args:
             ref: Git ref to diff against (e.g. "HEAD~3", "main..HEAD"). Default: working tree vs HEAD.
             scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
-                "cross" (shared feature flags), or null (all repos, partitioned in output).
+                or null (all repos, partitioned in output).
             include_hints: Set false to suppress Next Steps section.
 
         Output: Changed symbols grouped by file, plus unmapped files list.
@@ -476,7 +475,7 @@ def register_tools(
             ref: Git ref to diff against (e.g. "HEAD~3", "main..HEAD"). Default: working tree vs HEAD.
             max_depth: BFS traversal depth (default 3).
             scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
-                "cross" (shared feature flags), or null (all repos, partitioned in output).
+                or null (all repos, partitioned in output).
             include_hints: Set false to suppress Next Steps section.
             include: Sections to expand. Default compact merged tier counts.
                 Use ["all"] for full output, or selective tags: summary, per_symbol, processes.
@@ -536,7 +535,7 @@ def register_tools(
         Args:
             file_path: File to analyze (e.g. "app/api/auth.py").
             scope: Repo filter -- "fe" (Frontend TypeScript), "be" (backend Python),
-                "cross" (shared feature flags), or null (all repos, partitioned in output).
+                or null (all repos, partitioned in output).
             include_hints: Set false to suppress Next Steps section.
 
         Output: Table of coupled files with Jaccard scores, co-change counts, recent commits.
@@ -582,7 +581,6 @@ def register_tools(
     docs_dir = Path("docs/features")
     register_list_features_tool(mcp, docs_dir)
     register_feature_context_tool(mcp, docs_dir)
-    register_feature_flag_tool(mcp, adapter, staleness_header)
     register_api_surface_tool(mcp, adapter, staleness_header)
 
     if intent_tools:

@@ -158,18 +158,6 @@ def _repr_type_definition(node: Node) -> str:
     return " ".join(parts)
 
 
-def _repr_feature_flag(node: Node) -> str:
-    meta = node.metadata or {}
-    parts: list[str] = [str(meta.get("flag_key") or node.name), "feature flag"]
-    for key in ("be_enum_name", "be_enum_class", "flag_category", "schema_type"):
-        if meta.get(key):
-            parts.append(str(meta[key]))
-    values = meta.get("possible_values")
-    if isinstance(values, list) and values:
-        parts.append(" ".join(str(v) for v in values[:20]))
-    return " ".join(parts)
-
-
 def _repr_api_call(node: Node) -> str:
     """A client-side HTTP call: method, URL path, the calling function and its file."""
     meta = node.metadata or {}
@@ -214,7 +202,6 @@ _REPR_DISPATCH: dict[NodeKind, Callable[[Node], str]] = {
     NodeKind.INTERFACE: _repr_type_definition,
     NodeKind.TYPE_ALIAS: _repr_type_definition,
     NodeKind.ENUM: _repr_type_definition,
-    NodeKind.FEATURE_FLAG: _repr_feature_flag,
     NodeKind.API_CALL: _repr_api_call,
 }
 

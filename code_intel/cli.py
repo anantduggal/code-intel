@@ -54,7 +54,6 @@ from pipeline.community import detect_communities
 from pipeline.coupling import detect_coupling
 from pipeline.dead_code import detect_dead_code
 from pipeline.entry_points import detect_entry_points
-from pipeline.feature_flag_detector import detect_feature_flags
 from pipeline.fingerprint import (
     BuildManifest,
     create_manifest,
@@ -504,13 +503,6 @@ def _build_into(
             _log(f"  left out {path}: {why}")
     for side, counts in scan.excluded().items():
         click.echo(f"  Excluded {sum(counts.values())} {side} file(s) by pattern: " + ", ".join(f"{p} ({n})" for p, n in counts.items()))
-
-    # -- Feature flag detection (v1.2 Phase 39) --
-    if frontend_root and frontend_root.exists():
-        _log("Detecting feature flags...")
-        stage("flags")
-        graph = detect_feature_flags(graph, frontend_root, repo_path)
-        _log(f"Feature flags detected, {graph.node_count} nodes, {graph.edge_count} edges")
 
     # ── Entry points (Phase 17+18) ──
     _log("Detecting entry points...")

@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, UnreadableGraph
 
 # Node fields compared with --attrs (id is the key; everything else that describes the symbol).
 _NODE_FIELDS = ("name", "kind", "file_path", "start_line", "end_line", "qualified_name", "decorators", "metadata")
@@ -204,9 +204,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-ratio", type=float, default=0.0, help="exit 0 if differing/total <= this (default 0: identical)")
     args = ap.parse_args(argv)
 
+    try:
+        before, after = load_graph(args.before), load_graph(args.after)
+    except UnreadableGraph as exc:
+        ap.exit(2, f"a stored graph cannot be read: {exc}. Build it again: code-intel build\n")
     d = diff_graphs(
-        load_graph(args.before),
-        load_graph(args.after),
+        before,
+        after,
         attrs=args.attrs,
         all_columns=args.all_columns,
         ignore_kinds=frozenset(args.ignore_kind),

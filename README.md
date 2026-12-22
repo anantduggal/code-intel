@@ -69,7 +69,7 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   when the graph falls too far behind. `code-intel check` validates graph invariants
   ([Keeping the graph fresh](docs/freshness.md)).
 - **General:** a plug-in per language (`code-intel languages` lists them and how deep each goes), `.code-intel.toml` for excludes and
-  languages, and an optional frontend repository for cross-stack flags and API calls.
+  languages, and an optional frontend repository for cross-stack API calls.
 
 ## Numbers
 
@@ -130,7 +130,7 @@ Each core tool takes a symbol name or an id. Each answers in plain text, or fail
 | `cypher` | Any other question about the graph: read-only Cypher (MATCH ... RETURN only) |
 
 More tools are opt-in. Set `CODE_INTEL_TOOLS=all`, or name some, e.g. `CODE_INTEL_TOOLS=core,dead_code,coupling`.
-These keep the optional `scope` parameter (`fe` / `be` / `cross` / null).
+These keep the optional `scope` parameter (`fe` / `be` / null).
 
 | Tool | Description |
 |------|-------------|
@@ -139,7 +139,6 @@ These keep the optional `scope` parameter (`fe` / `be` / `cross` / null).
 | `detect_changes` | Map a git diff to affected graph nodes |
 | `dead_code` | What can I delete, and why is it safe? Confirmed-dead symbols grouped by file, each with the evidence for the verdict ([docs](docs/dead-code.md)) |
 | `coupling` | Find files that always change together |
-| `feature_flag` | Look up a flag: definition + gated symbols per repo + FE/BE coverage gap |
 | `api_surface` | Bidirectional endpoint ↔ frontend caller lookup with confidence + orphan status |
 | `trace` | How does A reach B? Call paths between two symbols, shortest first, with path:line per hop ([docs](docs/trace.md)) |
 | `span` | Which code emits this trace span? Emitting symbol, callers and tests ([docs](docs/span.md)) |
@@ -172,7 +171,7 @@ The docs site is built from [`docs/`](docs/) by `mkdocs build` (see [`docs/requi
 - [Searching with an issue or a long question](docs/issue-search.md) and
   [semantic search with local embeddings](docs/local-embeddings.md).
 - [Precise mode](docs/precise-mode.md): a SCIP index's calls laid over the graph (`build --scip`).
-- [Frameworks, flags and API calls](docs/frameworks.md), the [intent layer](docs/intent.md), [serving](docs/serving.md)
+- [Frameworks and API calls](docs/frameworks.md), the [intent layer](docs/intent.md), [serving](docs/serving.md)
   and [pointing the server at a graph](docs/serve-config.md).
 - [Architecture](docs/architecture.md) and [Benchmarks](docs/benchmarks.md).
 - The CLI, MCP tool and language references, generated from the code by `tools/docs_gen.py`.

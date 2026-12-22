@@ -6,9 +6,6 @@ heritage, types, dead code and coupling. Between entry points and API clients ea
 call can link to a route another repository serves. Each graph then moves under its mount and joins the others
 (:class:`pipeline.workspace_graph.WorkspaceGraph`); communities and processes run once, on the merged graph. Dead code
 and coupling run before them here and after them in a single build: neither reads the other's output.
-
-Feature flags pair one ``--frontend`` with one ``--repo`` (fixed flag files on each side), so they are not detected
-here yet: a TS/JS repository says so.
 """
 
 from __future__ import annotations
@@ -107,8 +104,6 @@ def _build_repositories(
 
     scans = {repo.name: repo_scan_context(scan.config, repo.spec, scan.scanner) for repo in workspace.repos}
     builds = [_RepoBuild.start(repo, plugins, disabled, scans[repo.name], log) for repo in workspace.repos]
-    if any(build.has_ts for build in builds):
-        click.echo("  Feature flags are not detected across several [[repos]] yet; skipped")
     endpoints = [node for build in builds for node in build.endpoints()]
     merged = WorkspaceGraph()
     for build in builds:

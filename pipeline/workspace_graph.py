@@ -2,7 +2,7 @@
 
 A repository is built alone, with its paths inside it (TS/JS at its real paths: ``pipeline.ts_real_paths``). Merging
 moves every graph path to ``<mount><path inside the repository>``. Ids that carry a path (``path:name:Kind``,
-``apicall:...:path:line``) move with it. Scheme ids (``flag:``, ``endpoint:``, ``<external>:``, ``__unresolved__:``)
+``apicall:...:path:line``) move with it. Scheme ids (``endpoint:``, ``<external>:``, ``__unresolved__:``)
 stay as they are, so the same one in two repositories is one node, stamped ``shared``: that node is the link between
 repositories.
 

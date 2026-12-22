@@ -98,3 +98,17 @@ def test_cli_exit_codes_and_json(base: KnowledgeGraph, tmp_path: Path, capsys: p
     report = json.loads(capsys.readouterr().out)
     assert report["edges"]["only_a"]["count"] == 2 and report["ratio"] == pytest.approx(2 / 5)
     assert main([str(tmp_path / "a"), str(tmp_path / "b.pickle"), "--max-ratio", "0.5"]) == 0
+
+
+def test_a_graph_with_a_kind_this_version_does_not_have_says_to_build_again(
+    base: KnowledgeGraph, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    saved = tmp_path / "graph.pickle"
+    KnowledgeGraph.serialize(base, SymbolTable(), saved)
+    saved.write_bytes(saved.read_bytes().replace(b"Function", b"GoneKind"))  # as long as before, so still a pickle
+    with pytest.raises(SystemExit) as stopped:
+        main([str(saved), str(saved)])
+    assert stopped.value.code == 2
+    assert capsys.readouterr().err == (
+        "a stored graph cannot be read: 'GoneKind' is not a valid NodeKind. Build it again: code-intel build\n"
+    )

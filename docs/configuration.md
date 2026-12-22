@@ -43,7 +43,6 @@ out by `[languages]` or `--no-language` is not built.
   as before, and prints a warning. For a frontend in another repository, list both as `[[repos]]` (below).
 - `--incremental` in a repository with TypeScript/JavaScript stays incremental for Python changes. A changed TS/JS
   file rebuilds in full, as a changed Go, Rust or Java file does.
-- Feature flags are detected only with `--frontend`: they pair a fixed flag file in each of two repositories.
 - A repository that tracks any TS/JS gets it built, so a Python project's bundled or static `.js` files join its
   graph too. Leave them out with an `exclude` pattern.
   ([decision 0053](decisions/0053-ts-js-at-its-real-paths.md))
@@ -79,9 +78,9 @@ code-intel build --repo FOLDER_WITH_THE_TOML --db graph/graph.db
 - `workspace.json` next to the database lists every repository with its root and mount.
 - Each repository must be inside a git work tree. `[frameworks]` settings come from each repository's own
   `.code-intel.toml`.
-- Limits today: feature flags are not detected, `--incremental` runs a full build, `--frontend` is refused (add the
+- Limits today: `--incremental` runs a full build, `--frontend` is refused (add the
   frontend as another `[[repos]]` entry), and `--enrich` is skipped. Commands that read source files or run git
-  (the explorer, module docs, `detect_changes`, `review`, `pr`) and the MCP `scope` filter (`fe` / `be` / `cross`)
+  (the explorer, module docs, `detect_changes`, `review`, `pr`) and the MCP `scope` filter (`fe` / `be`)
   still assume one repository. One repository in the file, or none, builds exactly as before.
 
 ## Command-line equivalents

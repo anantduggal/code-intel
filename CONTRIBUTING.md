@@ -56,7 +56,7 @@ code_intel/                      # Main package
   intent/                        # Intent capture (commits, PRs, Linear, Notion)
   mcp/
     server.py                    # MCP server entry point
-    scope.py                     # Shared scope utilities (fe / be / cross)
+    scope.py                     # Shared scope utilities (fe / be)
     tools/                       # 16 semantic tools (all scope-aware except cypher)
   synthesis/                     # LLM-powered feature doc generation
   tests/                         # pytest suite
@@ -72,7 +72,6 @@ pipeline/                        # Code parsing and analysis stages
   ts_file_walker.py              # pnpm workspace + package discovery
   ts_parser.py                   # tree-sitter TypeScript + JSX
   ts_import_resolver.py          # Path alias + cross-package TS imports
-  feature_flag_detector.py       # FE flag config → FE + BE cross-references
   api_client_mapper.py           # FE API calls → BE endpoints
   community.py                   # Leiden clustering
   process_detector.py            # Execution flow detection
@@ -91,7 +90,7 @@ search/                          # Hybrid search
 
 ## How to add a new pipeline stage
 
-1. Create a new file in `pipeline/` following the pattern of existing stages (see `ts_parser.py` or `feature_flag_detector.py`).
+1. Create a new file in `pipeline/` following the pattern of existing stages (see `ts_parser.py` or `api_client_mapper.py`).
 2. Your function should accept a `KnowledgeGraph` (plus any required paths / state) and return the mutated graph.
 3. Add the stage call to the `build` command in `code_intel/cli.py`. Honor `--incremental` if the stage can short-circuit on unchanged inputs.
 4. Add any new `NodeKind` or `EdgeType` values to `code_intel/constants.py`.
@@ -103,7 +102,7 @@ search/                          # Hybrid search
 2. Define a function decorated with `@mcp_server.tool()`.
 3. Accept a `scope: ScopeType = None` parameter and use `code_intel.mcp.scope.build_scope_clause` + `partition_results_by_repo` so results are consistent with the rest of the suite.
 4. Import and register it in `code_intel/mcp/server.py`.
-5. Add tests under `code_intel/tests/test_<tool_name>_tool.py`. See `test_feature_flag_tool.py` for the pattern.
+5. Add tests under `code_intel/tests/test_<tool_name>_tool.py`. See `test_api_surface_tool.py` for the pattern.
 
 ## How to add a new language
 
@@ -155,11 +154,11 @@ detect_dead_code(graph, repo_path, classifiers=DEFAULT_CLASSIFIERS + [my_classif
 
 ## Scope-aware tools
 
-All non-`cypher` MCP tools accept an optional `scope` parameter (`"fe"`, `"be"`, `"cross"`, or `None`). Honor it by:
+All non-`cypher` MCP tools accept an optional `scope` parameter (`"fe"`, `"be"`, or `None`). Honor it by:
 
 1. Importing `build_scope_clause` and `partition_results_by_repo` from `code_intel.mcp.scope`.
 2. Appending the scope clause to your Cypher WHERE predicate.
-3. When `scope is None`, partition your output so the caller sees `## Backend`, `## Frontend`, `## Cross-repo` sections.
+3. When `scope is None`, partition your output so the caller sees `## Backend` and `## Frontend` sections.
 4. Tests should include at least one case per scope value. See `test_scope.py` for the canonical patterns.
 
 ## Code style

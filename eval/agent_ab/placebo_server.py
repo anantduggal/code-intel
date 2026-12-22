@@ -30,7 +30,6 @@ EMPTY_REPLIES = {
     "dead_code": "No dead code found.",
     "coupling": "No co-change partners found.",
     "cypher": "[]",
-    "feature_flag": "Flag not found.",
     "api_surface": "No endpoints found.",
 }
 DEFAULT_REPLY = "No results."

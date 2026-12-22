@@ -60,10 +60,10 @@ def test_a_scope_keeps_its_language_and_still_lists_files_no_language_reads(adap
     )
 
 
-def test_the_cross_scope_maps_no_changed_file(adapter, monkeypatch):
-    assert reply(adapter, monkeypatch, CHANGED, scope="cross") == (
-        "# Detected Changes (0 symbols in 4 files)\n\nNo symbols mapped to changed files.\n\n### Unmapped Changes: 1 files\n\n- README.md\n"
-    )
+def test_a_scope_that_is_no_repository_keeps_every_file(adapter, monkeypatch):
+    """The scope "cross" went with the feature flags; it must not read as "nothing changed"."""
+    said = reply(adapter, monkeypatch, CHANGED, scope="cross")  # pyright: ignore[reportArgumentType]
+    assert said.startswith("# Detected Changes (3 symbols in 4 files)") and "- README.md\n- b.py\n" in said
 
 
 def test_a_diff_within_one_repository_has_no_repository_headings(adapter, monkeypatch):

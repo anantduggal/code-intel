@@ -34,7 +34,6 @@ from pipeline.community import detect_communities
 from pipeline.coupling import detect_coupling
 from pipeline.dead_code import detect_dead_code
 from pipeline.entry_points import ROUTE_NODE_KINDS, detect_entry_points
-from pipeline.feature_flag_detector import detect_feature_flags
 from pipeline.file_walker import walk_repo
 from pipeline.fingerprint import (
     BuildManifest,
@@ -790,9 +789,7 @@ def _reanalyze_changed(
     if changes.count == 0 and not work.replay_routes:
         return
     if not changes.fe.is_empty and frontend_root:
-        log("Re-detecting feature flags and API clients...")
-        stage("flags")
-        work.graph = detect_feature_flags(work.graph, frontend_root, repo_path)
+        log("Re-detecting API clients...")
         stage("api_clients")
         work.graph = map_api_clients(work.graph, frontend_root)
     reanalyze = changes.paths | cascade
