@@ -1,0 +1,276 @@
+"""An update sees what changes beside the files git holds: one that git ignores or does not hold yet, a link that leads out
+of the repository, a rule about what is ignored.
+
+Each history is compared with a full build of the same tree on every stored column.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from code_intel.cli import cli
+from code_intel.freshness.revisions import graph_dir
+from code_intel.graph_diff import load_graph
+from code_intel.tests.differential import Repo, run_replay
+from code_intel.tests.test_update_sees_every_change import (
+    FORGETS,
+    STORES,
+    TS,
+    TSCONFIG,
+    WORKSPACE,
+    Step,
+    _base,
+    _deleted,
+    _link,
+    _named,
+    _registry_is_a_link,
+)
+
+
+def _aliases(repo: Repo, folder: str) -> None:
+    repo.write("packages/web/.gen/tsconfig.json", TSCONFIG.format(f"../{folder}"))
+
+
+def _generated_aliases(repo: Repo) -> None:
+    for path, text in {**TS, "packages/web/tsconfig.json": '{"extends": "./.gen/tsconfig.json"}\n', ".gitignore": ".gen/\n"}.items():
+        repo.write(path, text)
+
+
+def _web_app(repo: Repo) -> None:
+    repo.write("app.py", "from flask import Flask\n\napp = Flask(__name__)\n\n\n@app.route('/pay')\ndef pay():\n    return 'ok'\n")
+    repo.write(".gitignore", ".code-intel.toml\n")
+
+
+def _package_with_a_compiled_part(repo: Repo) -> None:
+    repo.write("fast/__init__.py", "")
+    repo.write("use.py", "from fast import _speed\n\n\ndef go():\n    return _speed.go()\n")
+    repo.write(".gitignore", "*.so\n_speed/\n")
+
+
+def _crate(held: bool) -> Step:
+    def step(repo: Repo) -> None:
+        for path, text in CRATE.items():
+            repo.write(path, text)
+        repo.write(".gitignore", "Cargo.toml\n")
+        if held:
+            repo.git("add", "-f", "Cargo.toml")
+
+    return step
+
+
+def _asks_for_a_module(repo: Repo) -> None:
+    """``from shop import rows`` binds the module once git holds it, and before that only the name. No file mentions what
+    the module defines: only its own name leads to the import."""
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/asks.py", "from shop import rows\n\n\ndef ask():\n    return rows\n")
+
+
+def _joins_and_leaves(path: str) -> tuple[Step, list[Step]]:
+    """The file lies on disk, and only git's list changes until it goes."""
+    text = "def made():\n    return 1\n"
+    changes = [_named(path, text), _git("add", "-f", path), _git("rm", "-q", "--cached", path), _git("add", "-f", path)]
+    return _asks_for_a_module, [*changes, _git("rm", "-q", "--cached", path), _deleted(path)]
+
+
+def _ignored_setup(repo: Repo) -> None:
+    repo.write("setup.py", "from setuptools import setup\n\nsetup(name='x')\n")
+    repo.write(".gitignore", "setup.py\n")
+
+
+def _links_out(name: str, text: str) -> Step:
+    """``name`` is a link to a file of its own beside the repository, which holds ``text``."""
+
+    def step(repo: Repo) -> None:
+        outside = repo.path.parent / f"outside_{Path(name).name}"
+        outside.write_text(text)
+        _link(repo, name, str(outside))
+
+    return step
+
+
+GUIDE = "# Hooks\n\nWhat a sale runs.\n"
+
+
+def _ignored_guide_links_out(repo: Repo) -> None:
+    repo.write(".gitignore", "AGENTS.md\n")
+    _links_out("hooks/AGENTS.md", GUIDE)(repo)
+
+
+def _ignores(names: str) -> Step:
+    return _named(".gitignore", names + "\n")
+
+
+def _ignored_guide(repo: Repo) -> None:
+    repo.write("hooks/AGENTS.md", GUIDE)
+    repo.write(".gitignore", "AGENTS.md\n")
+
+
+def _target_becomes_ignored(repo: Repo) -> None:
+    repo.git("rm", "-q", "--cached", "hooks/plain.txt")
+    repo.write(".gitignore", "plain.txt\n")
+
+
+def _file_replaces_the_guide(repo: Repo) -> None:
+    (repo.path / "hooks/AGENTS.md").unlink()
+    repo.write("hooks/AGENTS.md", GUIDE)
+
+
+def _crate_manifest_links_out(repo: Repo) -> None:
+    for path, text in CRATE.items():
+        repo.write(path, text)
+    _links_out("Cargo.toml", CRATE["Cargo.toml"])(repo)
+
+
+def _git(*args: str) -> Step:
+    def step(repo: Repo) -> None:
+        repo.git(*args)
+
+    return step
+
+
+#: ``main`` calls the crate's own library by its name, which only the manifest gives
+CRATE = {
+    "Cargo.toml": '[package]\nname = "counter"\nversion = "0.1.0"\nedition = "2021"\n',
+    "src/lib.rs": "pub fn next_total() -> i32 {\n    42\n}\n",
+    "src/main.rs": "fn main() {\n    counter::next_total();\n}\n",
+}
+
+NOT_IN_GIT = {
+    "settings appear": (_web_app, [_named(".code-intel.toml", '[frameworks]\ndisabled = ["flask"]\n')]),
+    "settings go": (_web_app, [_named(".code-intel.toml", '[frameworks]\ndisabled = ["flask"]\n'), _deleted(".code-intel.toml")]),
+    "an extended tsconfig appears in an ignored folder": (_generated_aliases, [lambda repo: _aliases(repo, "new")]),
+    "it is edited": (_generated_aliases, [lambda repo: _aliases(repo, "old"), lambda repo: _aliases(repo, "new")]),
+    "it goes": (_generated_aliases, [lambda repo: _aliases(repo, "old"), _deleted("packages/web/.gen/tsconfig.json")]),
+    "a compiled module appears": (_package_with_a_compiled_part, [_named("fast/_speed.cpython-312-darwin.so", "")]),
+    "a folder of that name appears": (_package_with_a_compiled_part, [_named("fast/_speed/data.txt", "")]),
+    "setup.py stays on disk": (
+        _named("setup.py", "from setuptools import setup\n\nsetup(name='x')\n"),
+        [_git("rm", "-q", "--cached", "setup.py")],
+    ),
+    "setup.py joins git unchanged": (_ignored_setup, [_git("add", "-f", "setup.py")]),
+    "a guide becomes ignored": (_ignores(""), [_named("hooks/AGENTS.md", GUIDE), _ignores("AGENTS.md")]),
+    "a guide is no longer ignored": (_ignored_guide, [_ignores("")]),
+    "its folder becomes ignored": (_ignores(""), [_named("hooks/deep/AGENTS.md", GUIDE), _ignores("deep/")]),
+    "what a link leads to becomes ignored": (_registry_is_a_link, [_target_becomes_ignored]),
+    "what a link leads to is no longer ignored": (_registry_is_a_link, [_target_becomes_ignored, _ignores("")]),
+    "a module appears, joins git, leaves it and goes": _joins_and_leaves("shop/rows.py"),
+    "a package does": _joins_and_leaves("shop/rows/__init__.py"),
+    "Cargo.toml joins git unchanged": (_crate(held=False), [_git("add", "-f", "Cargo.toml")]),
+    "Cargo.toml leaves git and stays on disk": (_crate(held=True), [_git("rm", "-q", "--cached", "Cargo.toml")]),
+}
+
+
+#: a link that leads out of the repository: a source file behind it is not read, a project file is
+LINKS_OUT = {
+    "a source file becomes one": (_named("shop.py", STORES), [_links_out("shop.py", FORGETS)]),
+    "it was one": (_links_out("shop.py", STORES), [lambda repo: (repo.path / "shop.py").unlink(), _named("shop.py", STORES)]),
+    "a project file behind one is edited": (
+        _crate_manifest_links_out,
+        [_links_out("Cargo.toml", CRATE["Cargo.toml"].replace("counter", "other"))],
+    ),
+    "a guide becomes one": (_named("hooks/AGENTS.md", GUIDE), [_links_out("hooks/AGENTS.md", GUIDE)]),
+    "a guide of the same text replaces one, in no commit": (
+        _ignored_guide_links_out,
+        [_file_replaces_the_guide],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", LINKS_OUT)
+def test_an_update_sees_a_link_out_of_the_repository_come_and_go(tmp_path: Path, name: str) -> None:
+    before, changes = LINKS_OUT[name]
+    steps = [("before", before), *((f"dirty_{n}", step) for n, step in enumerate(changes))]
+    results = run_replay(tmp_path, [*steps, ("dirty_edit", _named("hooks/other.py", "x = 3\n"))], start=[_base])
+    for step in results:
+        assert step.diff.empty, (step.name, step.diff.summary())
+        assert step.db_diff == "", (step.name, step.db_diff)
+        assert step.strict == [], (step.name, [str(v) for v in step.strict])
+
+
+@pytest.mark.parametrize("name", NOT_IN_GIT)
+def test_an_update_sees_a_file_git_does_not_hold(tmp_path: Path, name: str) -> None:
+    before, changes = NOT_IN_GIT[name]
+    steps = [*((f"dirty_{n}", step) for n, step in enumerate(changes)), ("dirty_edit", _named("hooks/other.py", "x = 3\n"))]
+    results = run_replay(tmp_path, steps, start=[_base, before])
+    for step in results:
+        assert step.diff.empty, (step.name, step.diff.summary())
+        assert step.db_diff == "", (step.name, step.db_diff)
+        assert step.strict == [], (step.name, [str(v) for v in step.strict])
+    assert results[-1].incremental_path_taken  # what git does not hold is no reason to rebuild every time
+
+
+def _manifest(db: Path) -> str:
+    return (graph_dir(db) / "manifest.json").read_text()
+
+
+def _build(repo: Repo, db: Path, *options: str) -> str:
+    done = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *options])
+    assert done.exit_code == 0, done.output
+    return done.output
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["in git", "not in git"])
+def test_no_digest_of_a_file_outside_the_repository_is_kept(tmp_path: Path, held: bool) -> None:
+    text = "[project]\nname = 'another'\n"
+    repo = Repo(tmp_path / "repo")
+    _base(repo)
+    repo.commit("base")
+    _links_out("pyproject.toml", text)(repo)
+    if held:
+        repo.commit("a link")
+    _build(repo, tmp_path / "out" / "graph.db")
+    kept = _manifest(tmp_path / "out" / "graph.db")
+    assert '"pyproject.toml"' in kept  # an update still notices when it changes
+    assert hashlib.sha256(text.encode()).hexdigest() not in kept
+
+
+def test_a_name_that_is_no_utf8_stops_no_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linux allows any bytes in a name. A Mac's disk does not, so git's answer is given them here."""
+    real = shutil.which("git")
+    fake = tmp_path / "bin" / "git"
+    fake.parent.mkdir()
+    fake.write_text(f"""#!/bin/sh
+"{real}" "$@" || exit $?
+case "$*" in *--ignored*) ;; *ls-files*--others*) printf 'caf\\351/AGENTS.md\\0caf\\351.py\\0' ;; esac
+""")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    repo = Repo(tmp_path / "repo")
+    _base(repo)
+    repo.commit("base")
+    db = tmp_path / "out" / "graph.db"
+    _build(repo, db)
+    repo.write("hooks/other.py", "x = 3\n")
+    assert "Incremental build complete" in _build(repo, db, "--incremental", "--verbose")
+
+
+def test_an_update_links_a_package_whose_first_file_joins_git(tmp_path: Path) -> None:
+    """``packages/ui`` has only a package.json that git does not hold, so its tsconfig.json was looked for in vain. The
+    first file git holds there gives the package a name to import, and no file of git's says so but that one."""
+    repo = Repo(tmp_path / "repo")
+    app = {f"packages/app/src/p{i}.ts": f"export const p{i} = {i}\n" for i in range(12)}
+    app["packages/app/src/z.ts"] = "import { u } from '@x/ui'\nexport const z = u()\n"
+    app["packages/app/package.json"] = '{"name": "@x/app"}\n'
+    app["packages/app/tsconfig.json"] = '{"compilerOptions": {"baseUrl": "."}}\n'
+    for path, text in {**WORKSPACE, **app}.items():
+        repo.write(path, text)
+    repo.commit("base")
+    repo.write("packages/ui/package.json", '{"name": "@x/ui", "main": "src/index.ts"}\n')
+    repo.write("packages/ui/src/index.ts", "export function u() { return 1 }\n")
+
+    def links(db: Path, *options: str) -> set[tuple[str, str, str]]:
+        _build(repo, db, "--frontend", str(repo.path), *options)
+        return {(e.source_id, e.target_id, e.type) for e in load_graph(graph_dir(db)).iter_edges()}
+
+    updated = tmp_path / "updated" / "graph.db"
+    before = links(updated)
+    repo.git("add", "packages/ui/src/index.ts")
+    fresh = links(tmp_path / "fresh" / "graph.db")
+    assert any("app/src/z.ts" in source and "ui/src/index.ts" in target for source, target, _ in fresh - before)
+    assert links(updated, "--incremental") == fresh

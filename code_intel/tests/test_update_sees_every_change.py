@@ -114,8 +114,8 @@ def test_an_update_equals_a_full_build(tmp_path: Path, changes: list[Step]) -> N
         changes[-1](repo)
         repo.write("hooks/other.py", "x = 2\n")
 
-    steps = [("base", _base), *((f"before {n}", step) for n, step in enumerate(changes[:-1])), ("change", last)]
-    results = run_replay(tmp_path, [*steps, ("next", _named("hooks/other.py", "x = 3\n"))])
+    steps = [*((f"before {n}", step) for n, step in enumerate(changes[:-1])), ("change", last)]
+    results = run_replay(tmp_path, [*steps, ("next", _named("hooks/other.py", "x = 3\n"))], start=[_base])
     assert results[-2].incremental_path_taken
     for step in results:
         assert step.diff.empty, (step.name, step.diff.summary())
@@ -148,8 +148,7 @@ ALONE = {
 def test_an_update_equals_a_full_build_when_nothing_else_changed(tmp_path: Path, name: str) -> None:
     before, change = ALONE[name]
     idle = _named("hooks/idle.py", "def main():\n    return 1\n\n\ndef unused():\n    return 2\n")
-    steps = [("base", _base), ("idle", idle), *((f"before {n}", step) for n, step in enumerate(before)), ("dirty_change", change)]
-    last = run_replay(tmp_path, steps)[-1]
+    last = run_replay(tmp_path, [("dirty_change", change)], start=[_base, idle, *before])[-1]
     assert last.diff.empty, last.diff.summary()
     assert last.db_diff == "", last.db_diff
     assert last.strict == [], [str(v) for v in last.strict]
@@ -223,8 +222,15 @@ RUST = {
 @pytest.mark.parametrize(
     ("files", "path", "text"),
     [
-        pytest.param({**TS, "packages/web/tsconfig.json": TSCONFIG.format("old")}, "packages/web/tsconfig.json", TSCONFIG.format("new"), id="tsconfig.json"),
-        pytest.param(PACKAGES, "packages/a/package.json", PACKAGES["packages/a/package.json"].replace("@shop/a", "@shop/z"), id="package.json"),
+        pytest.param(
+            {**TS, "packages/web/tsconfig.json": TSCONFIG.format("old")},
+            "packages/web/tsconfig.json",
+            TSCONFIG.format("new"),
+            id="tsconfig.json",
+        ),
+        pytest.param(
+            PACKAGES, "packages/a/package.json", PACKAGES["packages/a/package.json"].replace("@shop/a", "@shop/z"), id="package.json"
+        ),
         pytest.param(GO, "go.mod", GO["go.mod"].replace("/x", "/y"), id="go.mod"),
         pytest.param(RUST, "Cargo.toml", RUST["Cargo.toml"].replace('"x"', '"y"'), id="Cargo.toml"),
     ],

@@ -25,7 +25,7 @@ import json
 import os
 import subprocess
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -405,14 +405,18 @@ def run_replay(
     steps: list[tuple[str, Callable[[Repo], None]]] | None = None,
     *,
     initial_files: dict[str, str] = INITIAL_FILES,
+    start: Iterable[Callable[[Repo], None]] = (),
 ) -> list[StepResult]:
-    """Build the fixture history: incremental chain vs full build at every commit."""
+    """Build the fixture history: incremental chain vs full build at every commit. *start* is what else belongs to the
+    first commit."""
     for key in ("GCP_CREDENTIALS_JSON", "GOOGLE_CREDENTIALS_JSON"):
         os.environ.pop(key, None)  # embeddings stay off: no network, no keys
 
     repo = Repo(workdir / "repo")
     for rel, text in initial_files.items():
         repo.write(rel, text)
+    for apply in start:
+        apply(repo)
     prev = repo.commit("initial shop")
 
     inc_db = workdir / "inc" / "graph.db"

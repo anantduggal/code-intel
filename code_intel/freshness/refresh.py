@@ -44,6 +44,7 @@ from pipeline.fingerprint import (
     _git_sha_exists,
     _is_python_source,
     _is_ts_source,
+    changed_beside,
     changed_sources,
     create_manifest,
     source_states,
@@ -233,7 +234,7 @@ def graph_is_current(
     if manifest.read_files is None:
         return False
     now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
-    return changed_sources(manifest.read_files, now).is_empty
+    return changed_sources(manifest.read_files, now).is_empty and changed_beside(manifest.read_files, now).is_empty
 
 
 def matching_revision(
@@ -418,8 +419,9 @@ def _find_changes(
     if manifest.read_files is None:
         return Fallback("The stored build did not record what it read of each file")
     now = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
-    changed = changed_sources(manifest.read_files, now)
-    if (decides := _decides_links(changed, manifest.looked_for.links)) is not None:
+    changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
+    links, whole_graph = manifest.looked_for.links, manifest.looked_for.whole_graph
+    if (decides := _decides_links(changed, links) or _asked(beside, links)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
     be, fe, other = _by_language(changed, ts_real_paths)
     if other:
@@ -429,7 +431,7 @@ def _find_changes(
     too_far = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head)
     if too_far is not None:
         return too_far
-    changes = _Changes(be, fe, be_head, whole_graph=_asked(changed, manifest.looked_for.whole_graph) is not None)
+    changes = _Changes(be, fe, be_head, whole_graph=any(_asked(files, whole_graph) for files in (changed, beside)))
     too_broad = _too_broad(changes, work.graph)
     if too_broad is not None:
         return too_broad
@@ -445,7 +447,7 @@ def _asked(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
 
 
 def _decides_links(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
-    """A changed file that decides links of unchanged ones. A new or removed module is no such file: the cascade finds
+    """A changed file of git's that decides links of unchanged ones. A new or removed module is no such file: the cascade finds
     the files that import it. A ``setup.py`` is one, though it is a module too."""
     sources = [path for path in changed.added + changed.removed if _is_source(path) and not looked_for.reads(path)]
     others = ChangedFileSet(*([p for p in paths if p not in sources] for paths in (changed.added, changed.modified, changed.removed)))

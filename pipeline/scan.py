@@ -336,6 +336,7 @@ class Scanner:
     def __init__(self) -> None:
         self._cache: dict[Path, list[str]] = {}
         self._untracked: dict[Path, list[str]] = {}
+        self._ignored: dict[Path, set[str]] = {}
         self._states: dict[Path, FileState | None] = {}
 
     def files(self, root: Path) -> list[str]:
@@ -346,11 +347,17 @@ class Scanner:
         return self._cache[key]
 
     def untracked(self, root: Path) -> list[str]:
-        """Files under *root* that git neither tracks nor ignores: no source file, but a stage may read one
-        (a new ``pyproject.toml``)."""
+        """Files under *root* that git does not track: no source file, but a stage may read one (a new
+        ``pyproject.toml``). A folder that git ignores as a whole is one entry, ending in ``/``."""
         if root not in self._untracked:
-            self._untracked[root] = _ls_files(root, "--others", "--exclude-standard")
+            self._untracked[root] = _ls_files(root, "--others", "--exclude-standard") + sorted(self.ignored(root))
         return self._untracked[root]
+
+    def ignored(self, root: Path) -> set[str]:
+        """Those that git ignores."""
+        if root not in self._ignored:
+            self._ignored[root] = set(_ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory"))
+        return self._ignored[root]
 
     def state(self, path: Path, stored: FileState | None = None) -> FileState | None:
         """``path``'s state (:func:`pipeline.file_state.file_state`) when the build first asked, before it parsed the
