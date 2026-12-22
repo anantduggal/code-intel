@@ -16,6 +16,7 @@ from typing import Any
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
+from pipeline import repo_files
 
 logger = logging.getLogger(__name__)
 
@@ -431,9 +432,9 @@ def _package_name(path: Path | None) -> str | None:
     import json
 
     try:
-        if path is None or not path.is_file():
+        if path is None or not repo_files.is_file(path):
             return None
-        name = json.loads(path.read_text(encoding="utf-8")).get("name")
+        name = json.loads(repo_files.read_text(path)).get("name")
     except (OSError, ValueError, AttributeError):
         return None
     return name if isinstance(name, str) else None

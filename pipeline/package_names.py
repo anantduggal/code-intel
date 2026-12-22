@@ -20,6 +20,8 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
+from pipeline import repo_files
+
 _MAX_BYTES = 256 * 1024
 
 
@@ -41,6 +43,7 @@ def _project_dirs(repo_path: Path, paths: list[str]) -> list[Path]:
 
 def read_small(path: Path) -> str:
     """The text of a regular file of at most _MAX_BYTES; "" for anything else (missing, a FIFO, a link, a huge file)."""
+    repo_files.is_file(path)  # noted, also when it is missing
     try:
         st = path.lstat()
         if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_BYTES:

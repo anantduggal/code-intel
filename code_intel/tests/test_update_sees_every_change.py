@@ -123,14 +123,24 @@ def test_an_update_equals_a_full_build(tmp_path: Path, changes: list[Step]) -> N
         assert step.strict == [], (step.name, [str(v) for v in step.strict])
 
 
+def _launch(repo: Repo) -> None:
+    repo.write("pyproject.toml", '[project]\nname = "hooks"\nversion = "1"\n\n[project.scripts]\nsell = "hooks.idle:main"\n')
+
+
 def _runs_in_docker(repo: Repo) -> None:
     repo.write("Dockerfile", 'FROM python:3.12\nCMD ["python", "-m", "hooks.idle"]\n')
+
+
+def _intent(repo: Repo) -> None:
+    repo.write("hooks/AGENTS.md", "# Hooks\n\n`idle.py` keeps functions called from a notebook.\n")
 
 
 ALONE = {
     "a file git is told to skip": ([], _skipped_edit),
     "a target outside the repository": ([_registry_links_outside], _edit_outside),
+    "a script in pyproject.toml": ([], _launch),
     "a command in a Dockerfile": ([], _runs_in_docker),
+    "an AGENTS.md": ([], _intent),
 }
 
 
@@ -143,6 +153,18 @@ def test_an_update_equals_a_full_build_when_nothing_else_changed(tmp_path: Path,
     assert last.diff.empty, last.diff.summary()
     assert last.db_diff == "", last.db_diff
     assert last.strict == [], [str(v) for v in last.strict]
+
+
+def test_switching_a_framework_off_removes_its_routes(tmp_path: Path) -> None:
+    def app(repo: Repo) -> None:
+        repo.write("app.py", "from flask import Flask\n\napp = Flask(__name__)\n\n\n@app.route('/pay')\ndef pay():\n    return 'ok'\n")
+        repo.write("other.py", "x = 1\n")
+
+    off = _named(".code-intel.toml", '[frameworks]\ndisabled = ["flask"]\n')
+    before, after = run_replay(tmp_path, [("app", app), ("off", off)])
+    assert [sum(n.kind == "Endpoint" for n in step.full.iter_nodes()) for step in (before, after)] == [1, 0]
+    assert after.diff.empty, after.diff.summary()
+    assert after.strict == [], [str(v) for v in after.strict]
 
 
 def test_an_edit_committed_while_a_build_runs_is_read_by_the_next_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -163,3 +185,58 @@ def test_an_edit_committed_while_a_build_runs_is_read_by_the_next_update(tmp_pat
     assert "Incremental build complete" in output and "falling back" not in output, output
     graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
     assert "late" in {node.name for node in graph.iter_nodes()}
+
+
+WORKSPACE = {"pnpm-workspace.yaml": "packages:\n  - packages/*\n"}  # without it a build reads neither file below
+TS = {
+    **WORKSPACE,
+    "packages/web/package.json": '{"name": "web", "version": "1.0.0"}\n',
+    **{
+        f"packages/web/{folder}/{name}": text
+        for folder in ("old", "new")
+        for name, text in {
+            "a.ts": f"export function f(): string {{\n  return '{folder}'\n}}\n",
+            "use.ts": 'import { f } from "@/a"\n\nexport function g(): string {\n  return f()\n}\n',
+        }.items()
+    },
+}
+TSCONFIG = '{{"compilerOptions": {{"baseUrl": ".", "paths": {{"@/*": ["{0}/*"]}}}}}}\n'
+PACKAGES = {
+    **WORKSPACE,
+    "packages/a/package.json": '{"name": "@shop/a", "version": "1.0.0", "main": "index.ts"}\n',
+    "packages/a/index.ts": "export function f(): number {\n  return 1\n}\n",
+    "packages/b/package.json": '{"name": "@shop/b", "version": "1.0.0", "main": "index.ts"}\n',
+    "packages/b/index.ts": 'import { f } from "@shop/a"\n\nexport function g(): number {\n  return f()\n}\n',
+}
+GO = {
+    "go.mod": "module example.com/x\n\ngo 1.22\n",
+    "a/a.go": "package a\n\nfunc F() int { return 1 }\n",
+    "main.go": 'package main\n\nimport "example.com/x/a"\n\nfunc main() { _ = a.F() }\n',
+}
+RUST = {
+    "Cargo.toml": '[package]\nname = "x"\nversion = "0.1.0"\nedition = "2021"\n',
+    "src/lib.rs": "pub fn f() -> i32 {\n    1\n}\n",
+    "src/main.rs": "fn main() {\n    let _ = x::f();\n}\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("files", "path", "text"),
+    [
+        pytest.param({**TS, "packages/web/tsconfig.json": TSCONFIG.format("old")}, "packages/web/tsconfig.json", TSCONFIG.format("new"), id="tsconfig.json"),
+        pytest.param(PACKAGES, "packages/a/package.json", PACKAGES["packages/a/package.json"].replace("@shop/a", "@shop/z"), id="package.json"),
+        pytest.param(GO, "go.mod", GO["go.mod"].replace("/x", "/y"), id="go.mod"),
+        pytest.param(RUST, "Cargo.toml", RUST["Cargo.toml"].replace('"x"', '"y"'), id="Cargo.toml"),
+    ],
+)
+def test_a_changed_project_file_moves_the_links_it_decides(tmp_path: Path, files: dict[str, str], path: str, text: str) -> None:
+    def write(repo: Repo) -> None:
+        for name, body in files.items():
+            repo.write(name, body)
+
+    before, after = run_replay(tmp_path, [("files", write), ("change", _named(path, text))])
+    links = [{(e.source_id, e.target_id) for e in step.full.iter_edges() if e.type in ("CALLS", "IMPORTS")} for step in (before, after)]
+    assert links[0] != links[1], "the change decides no link, so this proves nothing"
+    assert after.diff.empty, after.diff.summary()
+    assert after.db_diff == "", after.db_diff
+    assert after.strict == [], [str(v) for v in after.strict]

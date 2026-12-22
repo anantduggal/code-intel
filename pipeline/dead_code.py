@@ -29,6 +29,7 @@ from pathlib import Path
 from code_intel.constants import DUNDER_METHODS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline import repo_files
 from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
@@ -902,6 +903,7 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
         Mapping of directory (relative to repo_path) to intent paragraph text.
     """
     intents: dict[str, str] = {}
+    repo_files.look_for("AGENTS.md")
     for root, dirs, files in os.walk(repo_path):
         dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
         if "AGENTS.md" not in files:
@@ -911,7 +913,7 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
         if leads_out(repo_path, [str(agents_file.relative_to(repo_path))]):
             continue
         try:
-            text = agents_file.read_text(encoding="utf-8")
+            text = repo_files.read_text(agents_file)
         except OSError:
             continue
 
@@ -1108,11 +1110,11 @@ def _declared_entry_points(repo_path: Path) -> dict[str, str]:
             targets[ref] = name
 
     pyproject = repo_path / "pyproject.toml"
-    if pyproject.is_file():
+    if repo_files.is_file(pyproject):
         try:
             import tomllib
 
-            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            data = tomllib.loads(repo_files.read_text(pyproject))
         except (OSError, ValueError) as exc:
             logger.warning("Could not read %s: %s", pyproject, exc)
             data = {}
@@ -1127,7 +1129,7 @@ def _declared_entry_points(repo_path: Path) -> dict[str, str]:
             _add(name, value)
 
     setup_cfg = repo_path / "setup.cfg"
-    if setup_cfg.is_file():
+    if repo_files.is_file(setup_cfg):
         import configparser
 
         cfg = configparser.ConfigParser()
@@ -1194,11 +1196,11 @@ def _dead_code_config(repo_path: Path) -> tuple[list[str], list[str]]:
     """
     names, decorators = _pyproject_dead_code_config(repo_path)
     toml_file = repo_path / ".code-intel.toml"
-    if toml_file.is_file():
+    if repo_files.is_file(toml_file):
         try:
             import tomllib
 
-            section = tomllib.loads(toml_file.read_text(encoding="utf-8")).get("dead_code", {})
+            section = tomllib.loads(repo_files.read_text(toml_file)).get("dead_code", {})
         except (OSError, ValueError) as exc:
             logger.warning("Could not read %s: %s", toml_file, exc)
             section = {}
@@ -1218,12 +1220,12 @@ def _as_str_list(value: object) -> list[str]:
 def _pyproject_dead_code_config(repo_path: Path) -> tuple[list[str], list[str]]:
     """(ignore_names, ignore_decorators) globs from ``[tool.code-intel.dead-code]``, else ``[tool.vulture]``."""
     pyproject = repo_path / "pyproject.toml"
-    if not pyproject.is_file():
+    if not repo_files.is_file(pyproject):
         return [], []
     try:
         import tomllib
 
-        tool = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("tool", {})
+        tool = tomllib.loads(repo_files.read_text(pyproject)).get("tool", {})
     except (OSError, ValueError) as exc:
         logger.warning("Could not read %s: %s", pyproject, exc)
         return [], []
@@ -1239,12 +1241,12 @@ def _pyproject_dead_code_config(repo_path: Path) -> tuple[list[str], list[str]]:
 def _asv_benchmark_dir(repo_path: Path) -> str | None:
     """The asv benchmark directory (repo-relative) when ``asv.conf.json`` exists, else None."""
     conf = repo_path / "asv.conf.json"
-    if not conf.is_file():
+    if not repo_files.is_file(conf):
         return None
     import json
 
     try:
-        text = "\n".join(line for line in conf.read_text(encoding="utf-8").splitlines()
+        text = "\n".join(line for line in repo_files.read_text(conf).splitlines()
                          if not line.lstrip().startswith("//"))
         data = json.loads(text)
     except (OSError, ValueError):
@@ -1540,7 +1542,7 @@ def _is_library(project_dir: Path) -> bool:
     GUI scripts in any of them."""
     data = pyproject(project_dir)
     project, poetry = table(data, "project"), table(data, "tool", "poetry")
-    packaged = bool(project or poetry) or (project_dir / "setup.py").is_file() or (project_dir / "setup.cfg").is_file()
+    packaged = bool(project or poetry) or any(repo_files.is_file(project_dir / name) for name in ("setup.py", "setup.cfg"))
     if not packaged or project.get("scripts") or project.get("gui-scripts") or poetry.get("scripts"):
         return False
     return not _setup_declares_scripts(project_dir)
@@ -1569,7 +1571,7 @@ def _subproject_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
         d
         for d in dirs
         if not _NON_PACKAGE_DIRS.intersection(Path(d).parts) and not _private_or_vendored(Path(d).parts)
-        and any((repo_path / d / name).is_file() for name in _PACKAGING_FILES)
+        and any(repo_files.is_file(repo_path / d / name) for name in _PACKAGING_FILES)
     )
 
 
@@ -1767,6 +1769,7 @@ def _with_subclasses(cls: str, subclasses: dict[str, set[str]]) -> set[str]:
     return seen
 
 
+@repo_files.whole_graph_stage
 def detect_dead_code(
     graph: KnowledgeGraph,
     repo_path: Path,

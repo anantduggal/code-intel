@@ -20,6 +20,7 @@ from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from functools import cached_property
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -49,6 +50,7 @@ from pipeline.fingerprint import (
 )
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
+from pipeline.languages import load_plugins
 from pipeline.name_cascade import (
     Definition,
     GraphBindings,
@@ -60,6 +62,7 @@ from pipeline.parse_cache import release_build_trees
 from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
 from pipeline.references import collect_name_reads
+from pipeline.repo_files import LookedFor, noted, noting_reads
 from pipeline.scan import ScanContext, build_scan_context
 from pipeline.structure_sync import sync_file_structure
 from pipeline.symbol_table import SymbolTable
@@ -119,6 +122,7 @@ class _Changes:
     be: ChangedFileSet
     fe: ChangedFileSet
     be_head: str
+    whole_graph: bool = False  # another file changed that only the stages over the whole graph read
 
     @cached_property
     def be_gone(self) -> set[str]:
@@ -228,7 +232,7 @@ def graph_is_current(
         return False
     if manifest.read_files is None:
         return False
-    now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.read_files)
+    now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
     return changed_sources(manifest.read_files, now).is_empty
 
 
@@ -271,6 +275,7 @@ def matching_revision(
 # ── the refresh ──────────────────────────────────────────────────────────────────────────────────────────────────
 
 
+@noting_reads
 def refresh(
     repo_path: Path,
     db_path: Path,
@@ -412,8 +417,11 @@ def _find_changes(
     manifest = work.manifest
     if manifest.read_files is None:
         return Fallback("The stored build did not record what it read of each file")
-    now = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.read_files)
-    be, fe, other = _by_language(changed_sources(manifest.read_files, now), ts_real_paths)
+    now = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
+    changed = changed_sources(manifest.read_files, now)
+    if (decides := _decides_links(changed, manifest.looked_for.links)) is not None:
+        return Fallback(f"{decides} changed, which decides links in files that did not")
+    be, fe, other = _by_language(changed, ts_real_paths)
     if other:
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
     be_head = _git_rev_parse(repo_path)
@@ -421,12 +429,31 @@ def _find_changes(
     too_far = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head)
     if too_far is not None:
         return too_far
-    changes = _Changes(be, fe, be_head)
+    changes = _Changes(be, fe, be_head, whole_graph=_asked(changed, manifest.looked_for.whole_graph) is not None)
     too_broad = _too_broad(changes, work.graph)
     if too_broad is not None:
         return too_broad
     log(f"Incremental: {changes.count} files changed (BE={changes.be.total_count}, FE={changes.fe.total_count})")
     return changes
+
+
+def _asked(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
+    """A changed file whose text, or whose being there, one of these stages asked for."""
+    read = (path for path in changed.modified if looked_for.reads(path))
+    there = (path for path in changed.added + changed.removed if looked_for.asks_whether_exists(path))
+    return next(chain(read, there), None)
+
+
+def _decides_links(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
+    """A changed file that decides links of unchanged ones. A new or removed module is no such file: the cascade finds
+    the files that import it. A ``setup.py`` is one, though it is a module too."""
+    sources = [path for path in changed.added + changed.removed if _is_source(path) and not looked_for.reads(path)]
+    others = ChangedFileSet(*([p for p in paths if p not in sources] for paths in (changed.added, changed.modified, changed.removed)))
+    return _asked(others, looked_for)
+
+
+def _is_source(path: str) -> bool:
+    return any(plugin.owns(path) for plugin in load_plugins())
 
 
 def _by_language(changed: ChangedFileSet, ts_real_paths: bool) -> tuple[ChangedFileSet, ChangedFileSet, list[str]]:
@@ -440,7 +467,7 @@ def _by_language(changed: ChangedFileSet, ts_real_paths: bool) -> tuple[ChangedF
     def only(keep: Callable[[str], bool]) -> ChangedFileSet:
         return ChangedFileSet(*(list(filter(keep, paths)) for paths in (changed.added, changed.modified, changed.removed)))
 
-    other = only(lambda path: not (_is_python_source(path) or frontend(path)))
+    other = only(lambda path: _is_source(path) and not (_is_python_source(path) or frontend(path)))
     return only(_is_python_source), only(frontend), sorted(other.added + other.modified + other.removed)
 
 
@@ -648,7 +675,6 @@ def _root_walk(repo_path: Path, scan: ScanContext, disabled: AbstractSet[str]) -
     """The root skeleton with the files of every enabled plug-in, as a full build walks it: a Python edit must not
     drop the files another language owns."""
     from pipeline.build import legacy_plans
-    from pipeline.languages import load_plugins
 
     plan = legacy_plans(repo_path, None, load_plugins(), disabled=set(disabled), scan=scan)[0]
     return walk_repo(repo_path, extensions=plan.walk_extensions, **scan.walk_kwargs("be", repo_path))
@@ -779,7 +805,7 @@ def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log)
     # Layer 2 (communities, processes, dead code) is recomputed from the final Layer-1 graph whenever anything
     # changed. A smart skip (edge delta <= 100) kept communities whose members had moved, lost memberships of
     # re-parsed symbols, and left dead-code marks stale until a full build. It costs about 3 s on a 50k-node graph.
-    if changes.count > 0:
+    if changes.count > 0 or changes.whole_graph:
         log("Recomputing graph-global stages (communities, processes, dead code)...")
         stage("layer2_prep")
         work.graph.clear_layer2()
@@ -874,7 +900,8 @@ def _write_search_and_manifest(
     manifest.pickle_checksum = checksum
     manifest.path_filter = scan.fingerprint()
     manifest.inputs_digest = digest
-    manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, work.manifest.read_files)
+    manifest.looked_for = noted().merge(work.manifest.looked_for)
+    manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, work.manifest.read_files)
     manifest.ts_at_real_paths = ts_real_paths
     manifest.excluded = work.manifest.excluded
     manifest.save(output_dir)

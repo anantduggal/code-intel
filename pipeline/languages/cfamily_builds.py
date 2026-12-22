@@ -20,6 +20,8 @@ import re
 from collections.abc import Iterable
 from typing import Protocol
 
+from pipeline import repo_files
+
 BUILD_FILES = ("GNUmakefile", "makefile", "Makefile", "Makefile.in", "Makefile.am", "CMakeLists.txt", "meson.build")
 _INSTALL = re.compile(r"(?i)\binstall\w*")
 _ASSIGN = re.compile(r"(?m)^[ \t]*(\w+)[ \t]*[:+?]?=[ \t]*((?:[^\n\\]|\\\n|\\.)*)")
@@ -92,6 +94,7 @@ class Builds:
     def __init__(self, source_dirs: Iterable[str], repo: Repo) -> None:
         self.by_dir: dict[str, _BuildFile] = {}
         self._installers: dict[str, str | None] = {}
+        repo_files.look_for(*BUILD_FILES)
         for d in {p for s in source_dirs for p in _parents(s)}:
             names = set(repo.names_in(d))  # listed, not guessed: a case-insensitive disk opens `makefile` as `Makefile`
             rels = [posixpath.join(d, n) for n in BUILD_FILES if n in names]

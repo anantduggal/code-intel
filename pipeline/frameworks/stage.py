@@ -20,6 +20,7 @@ from typing import Any
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline import repo_files
 from pipeline.frameworks import EndpointHit, FrameworkPlugin, load_frameworks
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.test_clients import link_test_clients
@@ -75,8 +76,9 @@ def repo_sections(repo_path: Path | None) -> Mapping[str, Mapping[str, Any]]:
     """The ``.code-intel.toml`` sections of a repository (empty when absent or unreadable)."""
     if repo_path is None:
         return {}
-    from code_intel.repo_config import ConfigError, find_config, load_repo_config
+    from code_intel.repo_config import CONFIG_FILENAME, ConfigError, find_config, load_repo_config
 
+    repo_files.is_file(repo_path / CONFIG_FILENAME)  # noted: it decides which routes there are
     if find_config(repo_path) is None:
         return {}
     try:

@@ -19,6 +19,7 @@ from collections.abc import Callable
 from pathlib import PurePosixPath
 
 from code_intel.constants import NodeKind
+from pipeline import repo_files
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.cfamily_emit import ClassIndex, Emitter, ParsedFile, Scope, collect_classes
 from pipeline.languages.cfamily_includes import add_include_edges, include_macros
@@ -93,7 +94,10 @@ class _Sources:
     def read_rel(self, rel: str) -> bytes:
         """A file by its path from the repository root, read or not by a plug-in (`commands.def`); empty if none or
         outside the repository."""
-        return b"" if rel.startswith(("../", "/")) or rel == ".." else self.read(self.mount + rel)
+        if rel.startswith(("../", "/")) or rel == "..":
+            return b""
+        repo_files.is_file(self.root / rel)  # noted, also when it is missing
+        return self.read(self.mount + rel)
 
     def names_in(self, rel_dir: str) -> list[str]:
         """The names in a directory of the repository, as the disk spells them; none if it cannot be listed."""
