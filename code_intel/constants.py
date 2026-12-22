@@ -1,7 +1,18 @@
 from enum import StrEnum
 
 
-class NodeKind(StrEnum):
+class _Stored(StrEnum):
+    """Stored by class and value. Python 3.11 had stored a call of ``getattr`` at first, which no stored graph may ask for
+    (:class:`code_intel.graph.GraphReader`)."""
+
+    def __reduce_ex__(self, _protocol: object) -> tuple[type, tuple[str]]:
+        return self.__class__, (self.value,)
+
+    def __setstate__(self, _state: object) -> None:  # each value is there once in the process: what changed it would stay
+        raise TypeError("a stored graph may not change what a kind or a type is")
+
+
+class NodeKind(_Stored):
     """The kind of a graph node, as stored in its ``kind`` field."""
 
     FILE = "File"
@@ -48,7 +59,7 @@ SCOPE_KINDS = DEFINITION_KINDS - {NodeKind.CONSTANT}
 CONSTRUCTOR_INIT = "constructor_init"
 
 
-class EdgeType(StrEnum):
+class EdgeType(_Stored):
     """The type of a graph edge, as stored in its ``type`` field."""
 
     CONTAINS = "CONTAINS"

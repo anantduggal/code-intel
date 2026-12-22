@@ -299,7 +299,7 @@ def maybe_refresh(idx: Index, index_path: str) -> bool:
             fh.write(str(os.getpid()))
         subprocess.Popen(
             [
-                m["python"],
+                sys.executable,  # this one, never a program that a file in the repository names
                 "-P",
                 "-m",
                 "code_intel.agent.grep_index",
@@ -309,8 +309,6 @@ def maybe_refresh(idx: Index, index_path: str) -> bool:
                 m["root"],
                 "--out",
                 index_path,
-                "--python",
-                m["python"],
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,

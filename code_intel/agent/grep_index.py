@@ -18,7 +18,6 @@ import hashlib
 import json
 import os
 import sqlite3
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -66,7 +65,7 @@ def _qual(sid: str, path: str) -> str:
     return head[len(path) + 1 :] if head.startswith(path + ":") else head
 
 
-def build_index(db: Path, repo: Path, out: Path | None = None, python: str | None = None) -> dict:
+def build_index(db: Path, repo: Path, out: Path | None = None) -> dict:
     """Write the index for the graph at ``db`` (its published revision's ``graph.pickle``) and the checkout at
     ``repo``."""
     from code_intel.graph_diff import load_graph
@@ -144,7 +143,6 @@ def build_index(db: Path, repo: Path, out: Path | None = None, python: str | Non
             "root": str(repo),
             "db": str(db),
             "graph_stamp": stamp,
-            "python": python or sys.executable,
             "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "n_files": str(len(file_rows)),
             "n_defs": str(len(defs)),
@@ -185,11 +183,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--db", required=True)
     ap.add_argument("--repo", default=".")
     ap.add_argument("--out", default=None)
-    ap.add_argument("--python", default=None, help="interpreter the hook uses to start a refresh (default: this one)")
     a = ap.parse_args(argv)
     lock = Path(a.out or default_index(Path(a.db))).with_suffix(".refreshing")
     try:
-        info = build_index(Path(a.db), Path(a.repo), Path(a.out) if a.out else None, a.python)
+        info = build_index(Path(a.db), Path(a.repo), Path(a.out) if a.out else None)
     finally:
         lock.unlink(missing_ok=True)
     print(json.dumps(info))

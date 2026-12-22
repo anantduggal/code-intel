@@ -7,14 +7,11 @@ import pickle
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import cast
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Edge, GraphDelta, Node
-
-if TYPE_CHECKING:
-    from pipeline.symbol_table import SymbolTable
-
+from pipeline.symbol_table import SymbolTable
 
 # Language plug-ins write these during tracing (decision 0060). They are inputs to global analysis.
 _DEAD_CODE_INPUTS = frozenset({"dead_code_root", "dead_code_roots", "dead_code_refs"})
@@ -497,7 +494,7 @@ class KnowledgeGraph:
 
     @classmethod
     def deserialize(cls, path: Path) -> tuple[KnowledgeGraph, SymbolTable]:
-        """Deserialize (graph, symbol_table) from a pickle file.
+        """Read (graph, symbol_table) from a stored file, as data: the file runs nothing (:class:`GraphReader`).
 
         Does NOT catch exceptions -- caller handles fallback to full rebuild (D-19).
 
@@ -509,6 +506,36 @@ class KnowledgeGraph:
 
         Raises:
             FileNotFoundError: If path does not exist.
+            UnreadableGraph: If it holds anything but the two.
         """
         with open(path, "rb") as f:
-            return pickle.load(f)  # noqa: S301 — trusted local file
+            try:
+                stored: object = GraphReader(f).load()
+            except (pickle.UnpicklingError, EOFError, ArithmeticError, AttributeError, ImportError, LookupError, TypeError, ValueError) as exc:
+                raise UnreadableGraph(str(exc) or type(exc).__name__) from exc
+        parts = cast("tuple[object, ...]", stored) if isinstance(stored, tuple) else ()
+        graph, symbols = parts if len(parts) == 2 else (None, None)
+        if isinstance(graph, KnowledgeGraph) and isinstance(symbols, SymbolTable):
+            if _has(graph, _nodes=dict, _edges=list) and _has(symbols, _symbols=dict, _by_name=dict, _by_file=dict):
+                return graph, symbols
+        raise UnreadableGraph("it holds no graph with its symbols")
+
+
+def _has(stored: object, **kinds: type) -> bool:
+    return all(isinstance(vars(stored).get(name), kind) for name, kind in kinds.items())
+
+
+class UnreadableGraph(pickle.UnpicklingError):
+    """A stored graph that is damaged, of another version, or none that code-intel wrote. It is built new."""
+
+
+class GraphReader(pickle.Unpickler):
+    """Reads a stored graph as data. A pickle can name any function and have it called, and the folder it lies in belongs to
+    the repository, which can bring one of its own. Only the classes that a graph is made of are let in."""
+
+    _ours = frozenset((cls.__module__, cls.__qualname__) for cls in (KnowledgeGraph, Node, Edge, NodeKind, EdgeType, SymbolTable))
+
+    def find_class(self, module: str, name: str) -> type:
+        if (module, name) not in self._ours:
+            raise pickle.UnpicklingError(f"it names {module}.{name}, which is no part of a graph")
+        return super().find_class(module, name)
