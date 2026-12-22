@@ -304,11 +304,13 @@ class _LineOwners:
 
     def _look_past(self, owners: dict[str, set[int]], fmt: set[str], ignored: set[str]) -> bool:
         """Blame the lines of the formatting commits *fmt* again, skipping *ignored*; False when that blame fails."""
-        again = self._blame(sorted(ln for c in fmt for ln in owners[c]), ignored)
-        if not again:
+        lines = {ln for c in fmt for ln in owners[c]}
+        again = self._blame(sorted(lines), ignored)
+        older = lines & self.unknown  # behind the formatting commit is where a shallow clone was cut
+        if not again and not older:
             return False  # keep the formatting commits as owners
         through = fmt.union(*(self.past.get(c, ()) for c in fmt))  # black, then ruff: both were looked past
-        reached = set().union(*again.values())
+        reached = older.union(*again.values())
         for c in fmt:  # a line the second blame did not reach (a failed block, past the block cap) keeps its owner
             owners[c] -= reached
             if not owners[c]:
@@ -336,9 +338,13 @@ class _LineOwners:
 
 def _cut_commits(repo: str | Path) -> set[str]:
     """The commits a shallow clone's history starts at. Their parents are missing, so git blames them for every older
-    line too. The first commit of a complete clone is none of them."""
+    line too. A repository's own first commit is none of them, though git lists it in a clone as deep as the history: the
+    raw format shows the parents a commit was made with, there or not, and it has none."""
     listed = Path(repo, _git_out(repo, "rev-parse", "--git-path", "shallow", timeout=10).strip())
-    return set(listed.read_text().split()) if listed.is_file() else set()
+    if not listed.is_file() or not (cut := set(listed.read_text().split())):
+        return set()
+    raw = _git_out(repo, "log", "--no-walk", "--format=raw", *sorted(cut), timeout=10)
+    return cut - {c[:40] for c in re.split(r"^commit ", raw, flags=re.MULTILINE) if c and "\nparent " not in c}
 
 
 def _blocks(lines: list[int]) -> list[tuple[int, int]]:
