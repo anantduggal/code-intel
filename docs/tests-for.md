@@ -45,7 +45,8 @@ Closest first (hops from the code; "may" = through an object of a class whose me
 ...
 ```
 
-- **Two commands.** The closest 25 give fast feedback. "All" is the safe set to run before merging.
+- **Two commands.** The closest 25 give fast feedback. "All" is the safe set to run before merging. For a diff, the first
+  command holds every test at most one hop from a change, also when they are more than 25.
 - **Each line** gives the hops from the code and how the test reaches it: a direct call, a pytest fixture, a
   method called on a fixture's object, an object of a class whose method reaches the code ("may"), or a name
   match.

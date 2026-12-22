@@ -29,6 +29,7 @@ import os
 import re
 import subprocess
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -60,7 +61,6 @@ CLOSEST_N = 25
 _HOP_DECAY = 0.85
 _FIXTURE_FACTOR = 0.9
 _NAME_SCORE = 0.35
-_MAX_DIFF_TARGETS = 60
 _JS_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 _TEST_FILE_RE = re.compile(r"(^|/)(test_[^/]+\.py|[^/]+_test\.py|conftest\.py|[^/]+_test\.go|[^/]+\.(test|spec)\.[cm]?[jt]sx?)$")
 _PARAM_NAME = re.compile(r"[A-Za-z_]\w*")
@@ -77,6 +77,7 @@ class SelectedTest:
     via: str = ""  # the target / fixture it reaches, for the explanation
     may: bool = False  # the path holds an object of a class whose method reaches the target (an INSTANCE hop)
     named: bool = False  # the test file is named after the target's module or class (a tie-breaker in the ranking)
+    target: str = ""  # the id of the target it reaches, of several the one its path starts from
 
     @property
     def node_id(self) -> str:
@@ -93,12 +94,13 @@ class SelectedTest:
             "depth": self.depth,
             "via": self.via,
             "may": self.may,
+            "target": self.target,
         }
 
     def rank(self) -> tuple[int, int, int, float]:
-        """Sort key: a path without an INSTANCE hop first; then a test file named after the target's module or class
-        (on click it raised the precision of the first 10 from 0.357 to 0.391); then fewer hops; then confidence."""
-        return (int(self.may), int(not self.named), self.depth if self.depth is not None else 99, -self.score)
+        """Sort key: a path without an INSTANCE hop first; then fewer hops; then a test file named after the target's module
+        or class; then confidence."""
+        return (int(self.may), self.depth if self.depth is not None else 99, int(not self.named), -self.score)
 
 
 @dataclass
@@ -111,7 +113,8 @@ class SelectionResult:
     diff_ref: str | None = None
     hits: list[SelectedTest] = field(default_factory=list)
     commands: list[str] = field(default_factory=list)  # every selected test
-    closest_commands: list[str] = field(default_factory=list)  # the first CLOSEST_N, ranked by hop distance
+    closest_commands: list[str] = field(default_factory=list)  # the first ``closest`` hits
+    closest: int = 0
     unmapped_files: list[str] = field(default_factory=list)
     error: str = ""
     elapsed_ms: float = 0.0
@@ -390,7 +393,6 @@ _INSTANCE_FULL_AT = 5  # public methods: up to this many, the hop keeps its full
 # graph records calls, not name references, so the hop reads the source of the files that import the class.
 MENTION = "MENTION"
 _MENTION_CONF = 0.6
-_MAX_MENTION_FILES = 400
 
 
 def _dispatchable(name: str) -> bool:
@@ -509,7 +511,7 @@ class _Mentions:
         by_file: dict[str, list[NodeInfo]] = {}
         for cid, files in _importer_files(self.view, classes).items():
             cls = next(c for c in classes if c.id == cid)
-            for path in sorted(files)[:_MAX_MENTION_FILES]:
+            for path in sorted(files):
                 by_file.setdefault(path, []).append(cls)
         reads = {} if self.source else self._name_reads([p for p in by_file if p.endswith(".py")])
         out: list[tuple[str, str]] = []
@@ -559,8 +561,11 @@ def dependents(
     return _walk(view, seeds, max_depth, _Mentions(view, Source(roots, read_text)))
 
 
-def _walk(view: GraphView, seeds: set[str], max_depth: int, mentions: _Mentions) -> dict[str, tuple[int, float, str, bool]]:
-    """:func:`dependents`, reading class names through ``mentions`` (a :class:`Selector` keeps one for all its walks)."""
+def _walk(
+    view: GraphView, seeds: set[str], max_depth: int, mentions: _Mentions, origins: dict[_State, str] | None = None
+) -> dict[str, tuple[int, float, str, bool]]:
+    """:func:`dependents`, reading class names through ``mentions`` (a :class:`Selector` keeps one for all its walks).
+    ``origins`` holds the target of each seed, and gets that of each state reached: where its first path starts."""
     best: _Best = {(s, False): (0, 1.0, "") for s in seeds}
     kinds: dict[str, str] = {}
     hops = _Hops(view, mentions, kinds)
@@ -568,7 +573,12 @@ def _walk(view: GraphView, seeds: set[str], max_depth: int, mentions: _Mentions)
     for depth in range(1, max_depth + 1):
         if not frontier:
             break
-        frontier = _next_frontier(_relax(hops.into(frontier), frontier, best, kinds, depth), best)
+        edges = hops.into(frontier)
+        known = set(best)
+        reached = _relax(edges, frontier, best, kinds, depth)
+        if origins is not None:
+            _note_origins(edges, frontier, known, origins)
+        frontier = _next_frontier(reached, best)
     return _per_node(best, set(seeds))
 
 
@@ -625,6 +635,17 @@ def _relax(edges: list[tuple[str, str, EdgeInfo]], frontier: set[_State], best: 
     return reached
 
 
+def _note_origins(edges: list[tuple[str, str, EdgeInfo]], frontier: set[_State], known: set[_State], origins: dict[_State, str]) -> None:
+    """The target behind each state that this level reached first; of several the first by id, whatever the store's order."""
+    found: dict[_State, str] = {}
+    for src, dst, info in edges:
+        for flag in (False, True):
+            state = (src, flag or info.type == INSTANCE)
+            if (dst, flag) in frontier and state not in known and not (info.type == INSTANCE and flag):
+                found[state] = min(found.get(state, origins[(dst, flag)]), origins[(dst, flag)])
+    origins.update(found)
+
+
 def _offer(best: _Best, state: _State, path: tuple[int, float, str]) -> bool:
     """Record ``path`` to ``state``; True when it is the first path there. A later one keeps the first depth and
     takes the higher confidence, or on equal confidence the edge type in a fixed order. Seeds never change."""
@@ -639,9 +660,12 @@ def _offer(best: _Best, state: _State, path: tuple[int, float, str]) -> bool:
 
 
 def _next_frontier(reached: set[_State], best: _Best) -> set[_State]:
-    """The states to expand next: a node reached without an INSTANCE hop needs no second visit with one."""
+    """The states to expand next, the surest when there are too many: a node reached without an INSTANCE hop needs no
+    second visit with one."""
     frontier = {st for st in reached if not (st[1] and (st[0], False) in best)}
-    return set(sorted(frontier)[:_FRONTIER_CAP]) if len(frontier) > _FRONTIER_CAP else frontier
+    if len(frontier) <= _FRONTIER_CAP:
+        return frontier
+    return set(sorted(frontier, key=lambda state: (-best[state][1], state))[:_FRONTIER_CAP])
 
 
 def _per_node(best: _Best, seeds: set[str]) -> dict[str, tuple[int, float, str, bool]]:
@@ -755,11 +779,12 @@ class Selector:
         the tests that use a fixture it reaches, then calls on fixture objects, then tests named after a target."""
         hits = _Hits()
         seeds = self._seeds(targets, hits)
-        deps = _walk(self.view, seeds, max_depth, self._mentions)
-        label = targets[0].qualified if len(targets) == 1 else f"{len(targets)} changed symbols"
-        self._graph_hits(deps, label, hits)
+        origins = {(seed, False): target for seed, target in seeds.items()}
+        deps = _walk(self.view, set(seeds), max_depth, self._mentions, origins)
+        starts = {**seeds, **{nid: origins[(nid, may)] for nid, (_, _, _, may) in deps.items()}}
+        self._graph_hits(deps, starts, {t.id: t.qualified for t in targets}, hits)
         if self.source and self._typed:
-            self._fixture_calls({**deps, **dict.fromkeys(seeds, (0, 1.0, "", False))}, hits)
+            self._fixture_calls({**deps, **dict.fromkeys(seeds, (0, 1.0, "", False))}, starts, hits)
         self._name_guesses(targets, hits)
         return hits.ranked(targets)
 
@@ -788,18 +813,22 @@ class Selector:
     def _params(self) -> dict[str, Any]:
         return self.view.field([t.id for t in self._tests], "parameters")
 
-    def _seeds(self, targets: list[NodeInfo], hits: _Hits) -> set[str]:
-        """The targets and their members (a class's methods); a target that is a test selects itself."""
-        seeds: set[str] = set()
+    def _seeds(self, targets: list[NodeInfo], hits: _Hits) -> dict[str, str]:
+        """The targets and their members (a class's methods), each with its target; a target that is a test selects
+        itself."""
+        seeds = {t.id: t.id for t in targets}
         for t in targets:
-            seeds.add(t.id)
-            seeds.update(_members(self.view, t))
+            for member in _members(self.view, t):
+                seeds.setdefault(member, t.id)
             if is_test_case(t, self._rust):
-                hits.offer(SelectedTest(t, 1.0, "is the test", 0, t.qualified))
+                hits.offer(SelectedTest(t, 1.0, "is the test", 0, t.qualified, target=t.id))
         return seeds
 
-    def _graph_hits(self, deps: dict[str, tuple[int, float, str, bool]], label: str, hits: _Hits) -> None:
-        """The tests the walk reached, and the tests that use a fixture it reached."""
+    def _graph_hits(
+        self, deps: dict[str, tuple[int, float, str, bool]], starts: dict[str, str], names: dict[str, str], hits: _Hits
+    ) -> None:
+        """The tests the walk reached, and the tests that use a fixture it reached. ``starts``: the target that each node was
+        reached from; ``names``: what the targets are called."""
         infos = self.view.infos(deps)
         decos = self._test_side_decorators(infos)
         fixtures: dict[str, tuple[NodeInfo, float, int, bool]] = {}
@@ -809,21 +838,21 @@ class Selector:
                 continue
             score = conf * _HOP_DECAY ** max(0, depth - 1)
             if is_test_case(info, self._rust):
-                hits.offer(SelectedTest(info, score, _reached_by(info, via), depth, label, may))
+                hits.offer(SelectedTest(info, score, _reached_by(info, via), depth, names[starts[nid]], may, target=starts[nid]))
             elif _is_fixture(info, decos.get(nid)) and (nid not in fixtures or score > fixtures[nid][1]):
                 fixtures[nid] = (info, score, depth, may)
         for test, fixture, score, depth, may in _fixture_users(self.view, fixtures, self._side_params):
-            hits.offer(SelectedTest(test, score * _FIXTURE_FACTOR, "fixture", depth + 1, fixture.name, may))
+            hits.offer(SelectedTest(test, score * _FIXTURE_FACTOR, "fixture", depth + 1, fixture.name, may, target=starts[fixture.id]))
 
     def _test_side_decorators(self, infos: dict[str, NodeInfo]) -> dict[str, Any]:
         """The decorators of the reached nodes on the test side, where fixtures are."""
         return self.view.field([i for i, n in infos.items() if n.is_test or is_test_file(n.file_path)], "decorators")
 
-    def _fixture_calls(self, reach: dict[str, tuple[int, float, str, bool]], hits: _Hits) -> None:
+    def _fixture_calls(self, reach: dict[str, tuple[int, float, str, bool]], starts: dict[str, str], hits: _Hits) -> None:
         """Fixture-typed receivers: a test's ``runner`` parameter holds what the ``runner`` fixture constructs, so
         ``runner.invoke(...)`` in its body reaches that class's ``invoke`` (the graph cannot type the parameter)."""
         for test, pname, called, scoped in self._fixture_uses:
-            for hit in self._calls_on(test, pname, called, scoped, reach):
+            for hit in self._calls_on(test, pname, called, scoped, reach, starts):
                 hits.offer(hit)
 
     @cached_property
@@ -849,6 +878,7 @@ class Selector:
         called: set[str],
         scoped: list[tuple[NodeInfo, set[str]]],
         reach: dict[str, tuple[int, float, str, bool]],
+        starts: dict[str, str],
     ) -> Iterator[SelectedTest]:
         """The hits from the calls *called* on the fixture object ``pname`` in ``test``'s body that reach the walk."""
         for _fixture, class_ids in scoped:
@@ -858,7 +888,7 @@ class Selector:
                     if mid and mid in reach:
                         depth, conf, _, may = reach[mid]
                         score = conf * _FIXTURE_FACTOR * _HOP_DECAY**depth
-                        yield SelectedTest(test, score, "fixture call", depth + 1, f"{pname}.{name}", may)
+                        yield SelectedTest(test, score, "fixture call", depth + 1, f"{pname}.{name}", may, target=starts[mid])
 
     @cached_property
     def _normalized_names(self) -> list[str]:
@@ -892,7 +922,7 @@ class Selector:
             for k in self._named_after(leaf):
                 t = self._tests[k]
                 if t.id not in hits.best:
-                    hits.offer(SelectedTest(t, _NAME_SCORE, "name", None, target.qualified))
+                    hits.offer(SelectedTest(t, _NAME_SCORE, "name", None, target.qualified, target=target.id))
 
 
 class _Hits:
@@ -911,11 +941,23 @@ class _Hits:
         """Ranked by hop distance (the tests closest to the code first), then by path confidence. Paths through an
         object of a class (INSTANCE) come after the direct ones, and name guesses, with no path, come last. Guesses
         from a test file named after the module, or from a test file that imports it, were dropped: on click they
-        were right for 41 of 1,096 and 2 of 864 selections."""
-        stems = {stem for t in targets for stem in _target_stems(t)}
+        were right for 41 of 1,096 and 2 of 864 selections.
+
+        For several targets, as of a diff, the hops decide first, and among tests equally far each target's best comes before
+        any target's second: no target is left out by its place in the list."""
+        stems = {t.id: _target_stems(t) for t in targets}
         for hit in self.best.values():
-            hit.named = _file_named_after(hit.node.file_path, stems)
-        return sorted(self.best.values(), key=lambda h: (*h.rank(), h.node.file_path, h.node.start_line or 0))
+            hit.named = _file_named_after(hit.node.file_path, stems[hit.target])
+        ranked = sorted(self.best.values(), key=lambda h: (*h.rank(), h.node.file_path, h.node.start_line or 0))
+        if len(targets) == 1:
+            return ranked
+        before: Counter[tuple[str, tuple[int, int]]] = Counter()
+        turns: dict[str, tuple[tuple[int, int], int]] = {}
+        for hit in ranked:
+            far = hit.rank()[:2]
+            turns[hit.node.id] = (far, before[hit.target, far])
+            before[hit.target, far] += 1
+        return sorted(ranked, key=lambda h: turns[h.node.id])
 
 
 def _reached_by(info: NodeInfo, via: str) -> str:
@@ -996,18 +1038,14 @@ def tests_for(
             # review's helpers: ValueError for a refused or unknown ref, RuntimeError when git fails
             result.error = str(exc)
             return result
-        if len(changed) > _MAX_DIFF_TARGETS:
-            result.error = (
-                f"the diff touches {len(changed)} symbols; selecting for the first {_MAX_DIFF_TARGETS} "
-                "(narrow the ref for an exact selection)"
-            )
-            changed = changed[:_MAX_DIFF_TARGETS]
         targets.extend(changed)
     result.targets = targets
     if targets:
         result.hits = select_tests(adapter, targets, max_depth=max_depth, roots=roots)
         result.commands = run_commands(result.hits, roots=roots)
-        result.closest_commands = run_commands(result.hits[:CLOSEST_N], limit=CLOSEST_N, roots=roots)
+        near = sum(h.depth is not None and h.depth <= 1 and not h.may for h in result.hits) if len(targets) > 1 else 0
+        result.closest = max(CLOSEST_N, near)
+        result.closest_commands = run_commands(result.hits[: result.closest], limit=CLOSEST_N, roots=roots)
     result.elapsed_ms = (time.perf_counter() - start) * 1000
     return result
 
@@ -1079,8 +1117,8 @@ def format_tests_for(result: SelectionResult, *, token_budget: int = DEFAULT_TOK
     budget.add(
         f"{_count(len(hits), 'test')} in {_count(files, 'file')}: " + "; ".join(p for p in parts if p) + f" ({result.elapsed_ms:.0f} ms)."
     )
-    if len(hits) > CLOSEST_N:
-        budget.add(f"\nRun the closest {CLOSEST_N} first:\n" + "\n".join(f"  {c}" for c in result.closest_commands))
+    if len(hits) > result.closest:
+        budget.add(f"\nRun the closest {result.closest} first:\n" + "\n".join(f"  {c}" for c in result.closest_commands))
         budget.add(f"Then all {len(hits)}:\n" + "\n".join(f"  {c}" for c in result.commands))
     else:
         budget.add("\nRun:\n" + "\n".join(f"  {c}" for c in result.commands))

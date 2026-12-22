@@ -173,6 +173,48 @@ def test_diff_mode_selects_for_the_changed_symbols(shop) -> None:
     assert "touches 1 symbol: Cart.total" in format_tests_for(result)
 
 
+def test_a_large_diff_leaves_no_changed_symbol_out(tmp_path) -> None:
+    """The changed symbol is the last by file, its test is one step away, and most other tests are named after a changed
+    module and farther away."""
+    n = 80
+    files = {f"lib/m{i:03}.py": f"def f{i}():\n    return {i}\n\n\ndef over{i}():\n    return f{i}()\n" for i in range(n)}
+    files |= {f"tests/test_m{i:03}.py": f"from lib.m{i:03} import over{i}\n\n\ndef test_{i}():\n    over{i}()\n" for i in range(n)}
+    files |= {
+        "lib/zz_last.py": "def last():\n    return 1\n",
+        "tests/test_other.py": "from lib.zz_last import last\n\n\ndef test_it():\n    last()\n",
+    }
+    files |= {"lib/__init__.py": "", "tests/__init__.py": ""}
+    repo = tmp_path / "repo"
+    graph = build_python_graph(repo, files)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "one"], cwd=repo, check=True, env=_GIT)
+    for path in [*(f"lib/m{i:03}.py" for i in range(n)), "lib/zz_last.py"]:
+        text = (repo / path).read_text()
+        (repo / path).write_text(text.replace("return ", "return 10 + ", 1))
+    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter.init_db()
+    adapter.bulk_load(graph)
+    result = select_for(adapter, diff="HEAD", repo=repo, roots={"": repo})
+    assert len(result.targets) == n + 1
+    assert not result.error
+    assert result.hits[0].node_id == "tests/test_other.py::test_it"
+    assert result.hits[0].via == "last"
+    assert "tests/test_other.py" in result.closest_commands[0]
+
+
+def test_each_changed_symbol_has_its_nearest_test_before_any_has_two(tmp_path) -> None:
+    tests = "\n\n".join(f"def test_{i}():\n    many()\n" for i in range(40))
+    files = {
+        "lib.py": "def many():\n    return 1\n\n\ndef one():\n    return 1\n",
+        "tests/test_lib.py": f"from lib import many\n\n\n{tests}",
+        "tests/test_rest.py": "from lib import one\n\n\ndef test_one():\n    one()\n",
+    }
+    view = MemoryView(build_python_graph(tmp_path / "repo", files))
+    targets = [view.infos([i])[i] for i in ("lib.py:many:Function", "lib.py:one:Function")]
+    names = [h.node.name for h in select_tests(view, targets)]
+    assert names.index("test_one") <= 1
+    assert len(names) == 41
+
+
 def test_refs_that_look_like_options_or_do_not_exist_are_refused(shop) -> None:
     """A ref goes through review's checks (resolve_ref): never passed to git as an option, never run unverified."""
     adapter, repo, _ = shop
@@ -594,8 +636,8 @@ def test_the_selection_does_not_depend_on_the_order_rows_arrive_in(shop_both) ->
         assert dependents(mem, {t.id}, 6) == dependents(flipped, {t.id}, 6), t.id
 
 
-def _fixture_calls_before(self, reach, hits) -> None:
-    """The selector's fixture-call pass as it was before it read each test body once (verbatim): the reference."""
+def _fixture_calls_before(self, reach, starts, hits) -> None:
+    """The selector's fixture-call pass as it was before it read each test body once but for the target it notes: the reference."""
     import re
 
     from code_intel.advanced import tests_for as tf
@@ -614,7 +656,7 @@ def _fixture_calls_before(self, reach, hits) -> None:
                             if mid and mid in reach:
                                 depth, conf, _, may = reach[mid]
                                 score = conf * tf._FIXTURE_FACTOR * tf._HOP_DECAY**depth
-                                hits.offer(SelectedTest(t, score, "fixture call", depth + 1, f"{pname}.{called}", may))
+                                hits.offer(SelectedTest(t, score, "fixture call", depth + 1, f"{pname}.{called}", may, target=starts[mid]))
 
 
 def test_reading_each_test_body_once_selects_the_same_tests_for_every_target(shop_both, monkeypatch) -> None:
@@ -685,7 +727,7 @@ def test_the_word_index_finds_exactly_the_names_the_word_pattern_matches() -> No
 
 
 def _name_guesses_before(self, targets, hits) -> None:
-    """The name pass as it was before the word index (verbatim): the reference."""
+    """The name pass as it was before the word index but for the target it notes: the reference."""
     from code_intel.advanced import tests_for as tf
 
     for target in targets:
@@ -694,7 +736,7 @@ def _name_guesses_before(self, targets, hits) -> None:
             continue
         for t, name in zip(self._tests, self._normalized_names, strict=True):
             if t.id not in hits.best and pattern.search(name):
-                hits.offer(SelectedTest(t, tf._NAME_SCORE, "name", None, target.qualified))
+                hits.offer(SelectedTest(t, tf._NAME_SCORE, "name", None, target.qualified, target=target.id))
 
 
 def test_the_word_index_selects_the_same_tests_for_every_target_and_scans_no_name(shop_both, monkeypatch) -> None:
@@ -737,7 +779,7 @@ def test_a_selector_reads_the_test_side_parameters_once_however_many_targets_it_
 
 
 def _fixture_users_before(view, fixtures):
-    """``_fixture_users`` as it was before the test-side parameters were read once (verbatim): the reference."""
+    """``_fixture_users`` as it was before the test-side parameters were read once but for the target it notes: the reference."""
     from code_intel.advanced import tests_for as tf
 
     if not fixtures:

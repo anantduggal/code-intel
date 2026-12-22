@@ -32,9 +32,11 @@ The graph's call edges alone do not get there.
 - A path takes at most one INSTANCE hop. Private methods get none.
 - Rank:
   - paths without an INSTANCE hop first;
-  - then tests whose file is named after the code's module or class;
   - then fewer hops;
+  - then tests whose file is named after the code's module or class;
   - then path confidence.
+- For a diff, look from every changed symbol, however many there are. Among tests equally far, each changed symbol has its
+  best test before any has two, and the first command holds every test at most one hop away.
 - Give two commands: the closest 25, then all of them.
 - Recognise each runner's tests: pytest `test*`, Go `TestXxx` in `_test.go`, Rust functions with a test attribute
   (with their cargo target), and JS/TS test files.
@@ -50,8 +52,11 @@ The graph's call edges alone do not get there.
   recall falls from 0.865 to 0.775 at nearly the same precision (0.291 against 0.276), because string
   annotations (`ctx: "Context"`) are not reads. Name reads remain the fallback when no source is on disk.
 - **Test files named after the module, or test files that import it, as selections.** On click they were right
-  for 41 of 1,096 and 2 of 864 selections. They were dropped. The file name stays only as a ranking tie-breaker,
-  where it raised the precision of the first 10 from 0.357 to 0.391.
+  for 41 of 1,096 and 2 of 864 selections. They were dropped. The file name stays only as a ranking tie-breaker.
+- **The file name before the hops.** For one symbol the two orders are close: precision of the first 10 is 0.451 with the
+  name first and 0.439 with the hops first on click, 0.540 and 0.533 on flask, 0.444 and 0.444 on rich. For a diff the
+  name says nothing: with 69 changed symbols nearly every test file is named after one of them, and a test that calls the
+  changed code directly stood at place 1,341 of 1,759. It stands at place 84 of 1,773 with the hops first.
 - **A depth cut-off instead of ranking.** Every cut traded recall for precision along one curve:
   - direct paths up to 2 hops: recall 0.09, precision 0.88;
   - everything: recall 0.87, precision 0.27.

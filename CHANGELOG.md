@@ -180,6 +180,9 @@
   To keep values intact, `graph.db` now uses more space. In three local Mac builds per project, its size rose from
   6.36 to 10.91 MiB for HTTPX, 10.33 to 21.38 MiB for TanStack Query and 19.02 to 47.61 MiB for GitHub CLI.
 
+- **`tests-for --diff` leaves no changed symbol out, and lists the nearest tests first.** Of a diff with more than 60
+  changed symbols it looked at the first 60 by file. And a test file named after any of them came before a test that calls
+  the changed code directly.
 - **A name that imports in different branches bind is linked to each of them, as possible.** After
   `try: from fast import run` / `except ImportError: from slow import run`, a call of `run` had one certain link, to
   `slow.run`, though Python takes `fast.run` when that module is there. It now has a link to both, at 0.6. The same holds
