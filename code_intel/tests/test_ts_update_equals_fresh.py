@@ -24,10 +24,12 @@ export class Late extends Kid { constructor() { super(1) } show() { return 2 } }
 export interface Store { load(): Box; each(run: (b: Box) => void): void }
 
 export type Visit = (b: Box) => void
+
+export abstract class Sum { abstract pay(): number; all() { return this.pay() } }
 """,
     "src/use.ts": """import { Kid, Late } from "./types"
 
-import type { Store, Visit } from "./types"
+import type { Store, Sum, Visit } from "./types"
 
 export function construct() { return new Kid(2).id }
 
@@ -36,6 +38,8 @@ export function late() { return new Late().show() }
 export function display(s: Store) { s.load().show(); s.each((b) => b.show()) }
 
 export const visit: Visit = (b) => { b.show() }
+
+export function total(s: Sum) { return s.pay() + s.all() }
 """,
     "src/index.ts": """export * from "./types"
 
