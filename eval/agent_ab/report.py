@@ -26,6 +26,8 @@ import stats  # A17's paired tests (eval/agent_ab, on sys.path as the script's o
 import yaml
 from codex_agent import cost_from_tokens
 
+from code_intel.review.price import PRICES, load_prices
+
 METRICS = [
     # key, label, getter, format
     # None = not applicable (a loc task with no gold function): left out of means and pairs, never read as a miss
@@ -67,13 +69,10 @@ def retag(rows: list[dict], task_glob: str) -> list[dict]:
     return [{**r, **tags.get(r["task_id"], {})} for r in rows]
 
 
-PRICES = Path(__file__).resolve().parent / "prices.yaml"
-
-
 def reprice(rows: list[dict], prices: Path = PRICES) -> list[dict]:
     """A Codex run recorded before its model had a sourced price gets one from its tokens (codex_agent's own formula),
     marked ``cost_repriced``; Claude Code reports its own cost, and a model still without a price stays n/a."""
-    table = (yaml.safe_load(prices.read_text()) or {}).get("models") or {}
+    table = load_prices(prices)
     return [
         {**r, "cost_usd": cost_from_tokens(r["tokens"], table[r["model"]]), "cost_repriced": True}
         if r.get("agent") == "codex" and r.get("cost_usd") is None and r.get("model") in table and r.get("tokens")

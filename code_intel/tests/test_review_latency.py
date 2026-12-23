@@ -63,11 +63,17 @@ def test_stream_respects_output_cap_and_rejects_truncated_json(monkeypatch, trun
 
     from code_intel import extras
     from code_intel.review.backend import api_complete
+    from code_intel.review.price import Use
 
     def stream(**kwargs):
         assert kwargs["max_tokens"] == 8000
         assert kwargs["messages"] == [{"role": "user", "content": "prompt"}]
-        message = SimpleNamespace(stop_reason="max_tokens" if truncated else "end_turn", content=[SimpleNamespace(text="ok")])
+        usage = {"input_tokens": 10, "cache_creation_input_tokens": None, "cache_read_input_tokens": 4, "output_tokens": 2}
+        message = SimpleNamespace(
+            stop_reason="max_tokens" if truncated else "end_turn",
+            content=[SimpleNamespace(text="ok")],
+            usage=SimpleNamespace(model_dump=lambda: usage),
+        )
         return nullcontext(SimpleNamespace(get_final_message=lambda: message))
 
     client = SimpleNamespace(messages=SimpleNamespace(stream=stream))
@@ -77,7 +83,8 @@ def test_stream_respects_output_cap_and_rejects_truncated_json(monkeypatch, trun
         with pytest.raises(RuntimeError, match="token limit"):
             api_complete("prompt", "model")
     else:
-        assert api_complete("prompt", "model") == "ok"
+        answer = api_complete("prompt", "model")
+        assert answer == "ok" and answer.use == Use("model", input=14, cached=4, written=0, output=2)  # type: ignore[attr-defined]
 
 
 def test_both_history_rules_overlap_later_config_checks_and_preserve_order(git_repo, monkeypatch):

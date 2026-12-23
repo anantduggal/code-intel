@@ -6,6 +6,7 @@ import json
 from typing import TYPE_CHECKING
 
 from code_intel.review.model import Finding, Report
+from code_intel.review.price import price_line
 
 if TYPE_CHECKING:
     from code_intel.review.design import DesignNote
@@ -138,7 +139,7 @@ def render_answer(report: Report, answer: Answer) -> str:
         out += ["", "CODE-INTEL FLAGS (its checks' findings, not ranked with the issues)"]
         out += [f"  - {_loc(i.path, i.line)}  {_flat(i.what)}" for i in answer.graph_flags]
     out += ["", "NOTES", *(f"  - {n}" for n in answer.notes)] if answer.notes else []
-    return "\n".join([*out, "", "SUMMARY", f"  {_summary(report, answer)}"]) + "\n"
+    return "\n".join([*out, "", "SUMMARY", f"  {_summary(report, answer)}", *_prefixed("  ", _price(report))]) + "\n"
 
 
 def _issue_text(n: int, issue: Issue) -> list[str]:
@@ -168,7 +169,7 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
         lines += [f"- `{_loc(i.path, i.line)}` {_cell(i.what)}" for i in answer.graph_flags]
     lines += ["", "**Notes**", "", *(f"- {n}" for n in answer.notes)] if answer.notes else []
     counts = {s: answer.counts()[s] for s in ("blocker", "major", "minor")}
-    return "\n".join([*lines, "", f"_{_summary(report, answer)}_", "",
+    return "\n".join([*lines, "", f"_{_summary(report, answer)}_", "", *_prefixed("", _price(report), end="\n"),
                       f"<!-- code-intel-review: {json.dumps(counts, separators=(',', ':'))} -->"]) + "\n"
 
 
@@ -243,6 +244,10 @@ def _code(text: str) -> str:
 
 def _sym(symbol: str) -> str:
     return f"  `{symbol}`" if symbol else ""
+
+
+def _price(report: Report) -> list[str]:
+    return [price_line(cost)] if (cost := report.stats.get("api_price")) else []
 
 
 def _summary(report: Report, answer: Answer) -> str:

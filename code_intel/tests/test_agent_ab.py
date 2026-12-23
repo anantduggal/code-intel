@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from code_intel.review.price import load_prices
+
 ROOT = Path(__file__).resolve().parents[2]
 AB = ROOT / "eval" / "agent_ab"
 sys.path.insert(0, str(AB))
@@ -2033,13 +2035,13 @@ def test_report_reprices_codex_runs_from_their_tokens(tmp_path):
     )
 
     usage = Counter(input_tokens=47612, cached_input_tokens=37718, output_tokens=288)
-    (tmp_path / "p.yaml").write_text("models:\n  m: {input: 8.0, cached_input: 0.4, output: 40.0, source: u, as_of: d}\n")
+    (tmp_path / "p.toml").write_text("[models.m]\ninput = 8.0\ncached_input = 0.4\noutput = 40.0\n")
     rows = [
         {"agent": "codex", "model": "m", "cost_usd": None, "tokens": _tokens(usage)},
         {"agent": "codex", "model": "other", "cost_usd": None, "tokens": _tokens(usage)},
         {"agent": "claude", "model": "m", "cost_usd": None, "tokens": _tokens(usage)},
     ]
-    out = report.reprice(rows, tmp_path / "p.yaml")
+    out = report.reprice(rows, tmp_path / "p.toml")
     assert out[0]["cost_usd"] == cost_usd(usage, {"input": 8.0, "cached_input": 0.4, "output": 40.0}) == 0.105759
     assert out[0]["cost_repriced"] and out[1:] == rows[1:]
 
@@ -2218,7 +2220,7 @@ def test_pipeline_answer_becomes_an_agent_row_and_is_priced_by_the_harness(tmp_p
     t = pipeline_agent.parse_pipeline(timed, "", {"input": 1.0, "cached_input": 0.1, "output": 5.0})
     assert t["cost_usd"] is None and t["pipeline_failure"] == "TimeoutError" and t["points"] == [{"symbol": "a.py:f"}]
     assert pipeline_agent.pipeline_problem("RL", t) == ""  # the run stands: a miss of arm RL
-    assert run.load_prices()["gpt-6-luna"]["source"].startswith("https://")
+    assert load_prices()["gpt-6-luna"]["source"].startswith("https://")
     assert pipeline_agent.read_answer(tmp_path / "missing.json")[1].startswith("no readable answer.json")
 
 
