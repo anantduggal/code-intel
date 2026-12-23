@@ -411,6 +411,42 @@ def test_two_different_faults_on_one_line_are_both_told(long_change, monkeypatch
     assert [c["what"] for c in drafts.issues] == ["one", "another"]
 
 
+def test_the_worst_of_every_part_stands_before_the_least_of_any(long_change, monkeypatch):
+    """Each part lists its worst problem first. One part after the other put the worst of the second under the least of the first."""
+    monkeypatch.setattr(llm, "room", lambda _model: SIZE)
+    said = {"A": ["the worst of a", "less", "the least of a"], "B": ["the worst of b"], "D": ["the worst of d", "the least of d"]}
+
+    def reads(prompt: str, _model: str) -> str:
+        change = prompt[: prompt.index("## The other parts")]
+        return json.dumps(
+            {
+                "issues": [
+                    _claim(f"pkg/{n.lower()}.py", 3 + 5 * k, w) for n in said if f"PLANTED_{n}" in change for k, w in enumerate(said[n])
+                ]
+            }
+        )
+
+    drafts = issues_pass(long_change.path, _report(long_change), reads, facts=False)
+    assert [c["what"] for c in drafts.issues] == [
+        "the worst of a",
+        "the worst of b",
+        "the worst of d",
+        "less",
+        "the least of d",
+        "the least of a",
+    ]
+
+
+def test_two_faults_that_one_part_names_on_one_line_are_both_told(long_change, monkeypatch):
+    monkeypatch.setattr(llm, "room", lambda _model: SIZE)
+    two = json.dumps({"issues": [_claim("pkg/a.py", 3, "one"), _claim("pkg/a.py", 3, "another")]})
+    none = '{"issues": []}'
+    drafts = issues_pass(
+        long_change.path, _report(long_change), lambda p, _m: two if "PLANTED_A" in p.partition("## The other")[0] else none, facts=False
+    )
+    assert [c["what"] for c in drafts.issues] == ["one", "another"]
+
+
 def test_two_rounds_over_a_long_change_keep_each_place_once(long_change, monkeypatch):
     monkeypatch.setattr(llm, "room", lambda _model: SIZE)
     say = json.dumps({"issues": [_claim("pkg/a.py", 3, "the same")]})

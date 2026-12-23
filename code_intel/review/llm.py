@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -755,12 +756,19 @@ def issues_pass(
     _say_unread(report, whole, answers)
     for draw in answers:
         before, steps = [*out.issues], []
-        for answer in (a for a in draw if isinstance(a, str)):  # the parts of the change: two of them seldom name one place
-            claims = [cited.placed(c, lines_of) if lines_of else c for c in parse_issues(answer)]
-            mine = out.issues[len(before) :]
-            out.issues += [c for c in claims if not any(_near(c, d) for d in before) and not any(_same_claim(c, d) for d in mine)]
+        told: list[list[dict[str, Any]]] = []
+        for answer in (a for a in draw if isinstance(a, str)):
+            told.append([cited.placed(c, lines_of) if lines_of else c for c in parse_issues(answer)])
             out.design += parse_design(answer) if design else []
             steps += parse_walk(answer)
+        # each part of the change lists its worst problem first: the first of every part, then the second of every part
+        mine: list[tuple[int, dict[str, Any]]] = []
+        for claims in itertools.zip_longest(*told):
+            for part, c in enumerate(claims):
+                if c is None or any(_near(c, d) for d in before) or any(n != part and _same_claim(c, d) for n, d in mine):
+                    continue  # two parts seldom name one problem
+                mine.append((part, c))
+        out.issues += [c for _, c in mine]
         out.walk += steps
         walked.append([f"{w.get('path', '')}:{w.get('symbol', '')}" + ("!" if _breaks(w) else "") for w in steps])
     # proof the model walked the changed functions before its issues: per draw, the places it walked (a "!" where it
