@@ -48,6 +48,7 @@ logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 _Kept = tuple[list[Any], bool, frozenset[str]]  # what an answer may be, whether that is unsure, the files read
+_TYPING = frozenset({"typing", "typing_extensions", "collections.abc"})
 _Slot = tuple[str, int]  # the place of a base in the list of a class
 #: Whether a value is of just the class it has: None, it is declared to be of it; else yes, unless a class below one of these has a
 #: member of its own by the name (``_ClassResolver.exact``).
@@ -73,7 +74,7 @@ class RawCall:
     caller_file: str  # file_path of source file
     call_name: str  # Resolved callable name
     call_line: int  # 1-indexed source line
-    call_type: str  # "simple", "self_method", "self_attr_method", "attribute", "path" (``"shop.cart.total"``, as text; whole in receiver)
+    call_type: str  # "simple", "self_method", "self_attr_method", "attribute", "path" (``"shop.cart.total"``, as text; whole in receiver), "named" (``"total"``, as text)
     arg_count: int  # Number of arguments at the call site
     receiver: str | None  # For attribute calls: object name
     attr_chain: list[str] | None  # For self.client.method: ["client", "method"]
@@ -94,6 +95,8 @@ class RawCall:
     for_def: str | None = None  # The def or class whose decorators or header the call is in: it runs with that statement
     no_type_if: tuple[tuple[str, str], ...] = ()  # For a name in an annotation: see ``_names_in_type``
     postponed: bool = False  # Nothing calls it here: in an annotation the file does not evaluate, or in a type alias's value
+    written: tuple[int, int] | None = None  # The place of the variable, for a call through one: ``at`` is that of its value
+    call_at: tuple[int, int] | None = None  # Where the call's name is written, the column in characters; None where none is
 
 
 # ---------------------------------------------------------------------------
@@ -179,11 +182,11 @@ def trace_calls(
                     if unless is not None:
                         made_unless.append([edge.source_id, edge.target_id, *unless, dict(edge.metadata or {})])
                 if call.for_def is not None and call.for_def != edge.target_id:
-                    built = {"call_line": call.call_line, "built_by": True}
+                    built = {"call_line": call.call_line, **_place(call), "built_by": True}
                     graph.add_edge(replace(edge, source_id=call.for_def, type=EdgeType.REFERENCES, metadata=built))
             if is_open:  # a subclass that comes later can answer, too, whatever a checker says now
                 made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
-                made.append([call.call_name, call.call_line, call.arg_count, *sorted((said or {}).keys() - {call.caller_node_id})])
+                made.append([call.call_name, call.call_line, call.arg_count, call.call_at, *sorted((said or {}).keys() - {call.caller_node_id})])
         # Even a file that lost its last call must forget its old dependencies.
         graph.set_type_sources(path, reads)
         kept = {k: v for k, v in (file_node.metadata or {}).items() if k not in (_OPEN_SELF_CALLS, _MADE_UNLESS)}
@@ -228,7 +231,7 @@ _DISPATCH_IF = "dispatch_if"
 #: name: [caller, target, class of the value, [[class, member], ...], the link's metadata]. Override dispatch decides on every build.
 _MADE_UNLESS = "made_unless"
 #: File node metadata: its ``self.x(...)`` calls that no method of the class or its bases answers, for each caller
-#: [caller, class, [[x, line, argument count], ...]]. Override dispatch reads them on every build, for a subclass that
+#: [caller, class, [[x, line, argument count, place], ...]]. Override dispatch reads them on every build, for a subclass that
 #: comes later answers one.
 _OPEN_SELF_CALLS = "open_self_calls"
 _PROPERTY_DECORATORS = frozenset({"property", "cached_property", "getter", "setter", "deleter"})
@@ -319,7 +322,7 @@ def _as_reference(edge: Edge, graph: KnowledgeGraph, read_only: bool = False, on
     meta = edge.metadata or {}
     if meta.get("resolution_tier") == _FUZZY_TIER or edge.source_id == edge.target_id:
         return None
-    if meta.get("call_type") == "path":
+    if meta.get("call_type") in ("path", "named"):
         return edge
     if not edge.target_id.endswith((f":{NodeKind.FUNCTION}", f":{NodeKind.METHOD}")):
         return None
@@ -428,7 +431,7 @@ def _add_override_dispatch(
         return descendants[class_id]
 
     added: list[Edge] = []
-    seen_edges: set[tuple[str, str, int]] = set()
+    seen_edges: set[tuple[str, str, int, tuple[int, ...]]] = set()  # with the place: two calls on one line are two
 
     def reach(caller: str, target: str, origin: str, meta: dict[str, Any]) -> None:
         name = target.rsplit(":", 2)[1].rsplit(".", 1)[-1]
@@ -436,7 +439,7 @@ def _add_override_dispatch(
             return
         for sub in below(origin):
             override = class_method_index.get((sub, name))
-            key = (caller, override or "", meta.get("call_line") or 0)
+            key = (caller, override or "", meta.get("call_line") or 0, tuple(meta.get("call_at") or ()))
             if override is None or override == target or key in seen_edges:
                 continue
             seen_edges.add(key)
@@ -458,14 +461,15 @@ def _add_override_dispatch(
                 reach(caller, target, origin, meta)
     for file_node in graph.iter_nodes():
         open_calls = (file_node.metadata or {}).get(_OPEN_SELF_CALLS, ())
-        for caller, owner, name, line, args, *said in ((*who, *call) for *who, made in open_calls for call in made):
+        for caller, owner, name, line, args, at, *said in ((*who, *call) for *who, made in open_calls for call in made):
             for target in (*_open_targets(owner, below(owner), name, classes, name in held), *said):  # said: by the type checker
-                if (caller, target, line) in seen_edges or graph.get_node(target) is None:
+                key = (caller, target, line, tuple(at or ()))
+                if key in seen_edges or graph.get_node(target) is None:
                     continue
-                seen_edges.add((caller, target, line))
+                seen_edges.add(key)
                 added.append(Edge(source_id=caller, target_id=target, type=EdgeType.CALLS, confidence=MAY_RUN, metadata={
                     "call_line": line, "resolution_tier": _DISPATCH_TIER, "call_type": "self_method", "arg_count": args,
-                    "is_method": True, "source_line": line}))
+                    "is_method": True, "source_line": line, **({"call_at": list(at)} if at else {})}))
     for edge in added:
         graph.add_edge(edge)
     return len(added)
@@ -799,6 +803,11 @@ def _extract_calls_from_file(
             if raw.call_type == "attribute" and raw.receiver_hint is None:
                 raw.receiver_hint = module_hints.get(raw.receiver or "")
 
+    lines = None if source.isascii() else source.split(b"\n")
+    for raw in calls:
+        if (place := raw.written or raw.at) is not None:
+            line, column = place
+            raw.call_at = (line, column if lines is None else len(lines[line - 1][:column].decode("utf-8", errors="replace")))
     return calls
 
 
@@ -1285,7 +1294,7 @@ def _apply_closure(raws: list[RawCall], closure: _Closure) -> None:
         raw.local_defs = closure.defs or None
         if raw.call_type == "attribute" and raw.receiver_hint is None and raw.receiver not in (None, "self", "cls"):
             raw.receiver_hint = closure.hints.get(raw.receiver)
-        raw.on_own = raw.call_type in ("attribute", "self_method") and raw.receiver == closure.own != ""
+        raw.on_own = raw.call_type in ("attribute", "self_method", "named") and raw.receiver == closure.own != ""
 
 
 def _own_object(method: Any) -> str:
@@ -1536,11 +1545,13 @@ def _add_value_ref(node: Any, out: list[RawCall], source_node_id: str, file_path
     value = _in_value_position(node)
     if node.type == "string":
         path = _path_in(node) if value else None
-        if path is not None:
-            name = path.replace(":", ".").rpartition(".")[2]
+        name = path.replace(":", ".").rpartition(".")[2] if path is not None else ""
+        told = _told(node) if name == path and enclosing_class_id is not None else None  # its own object? ``on_own`` says so
+        if path is not None and (name != path or told is not None):
             out.append(RawCall(
                 caller_node_id=source_node_id, caller_file=file_path, call_name=name, call_line=node.start_point[0] + 1,
-                call_type="path", arg_count=0, receiver=path, attr_chain=None, enclosing_class_id=enclosing_class_id, as_value=True,
+                call_type="named" if name == path else "path", arg_count=0, receiver=told or path, attr_chain=None,
+                enclosing_class_id=enclosing_class_id, as_value=True,
             ))
         return
     if not value and not (node.type == "attribute" and _is_load(node)):
@@ -1552,14 +1563,23 @@ def _add_value_ref(node: Any, out: list[RawCall], source_node_id: str, file_path
 
 
 def _path_in(string: Any) -> str | None:
-    """The path that a string is, whole, in one of the two forms that ``pkgutil.resolve_name`` reads: ``"shop.cart.total"``, or
-    ``"shop.cart:total"`` with a colon after the module."""
+    """The name that a string is, whole, or the path, in one of the two forms that ``pkgutil.resolve_name`` reads: ``"shop.cart.total"``,
+    or ``"shop.cart:total"`` with a colon after the module."""
     parts = string.named_children
     if len(parts) != 3 or parts[1].type != "string_content" or parts[1].named_child_count:
         return None
     text = _node_text(parts[1])
     parts = text.replace(":", ".", 1).split(".")
-    return text if len(parts) > 1 and all(part.isidentifier() for part in parts) else None
+    return text if all(part.isidentifier() for part in parts) else None
+
+
+def _told(string: Any) -> str | None:
+    """``shop`` for a string that is an argument of a call of a method of it: ``shop.call_method("_render", context)``."""
+    holder = string.parent if string.parent.type != "keyword_argument" else string.parent.parent
+    call = holder.parent if holder is not None and holder.type == "argument_list" else None
+    function = call.child_by_field_name("function") if call is not None and call.type == "call" else None
+    owner = function.child_by_field_name("object") if function is not None and function.type == "attribute" else None
+    return _node_text(owner) if owner is not None and owner.type == "identifier" else None
 
 
 _STORES = {"assignment": "left", "for_statement": "left", "for_in_clause": "left", "as_pattern": "alias"}
@@ -2464,14 +2484,15 @@ class _ClassResolver:
 
     def is_type(self, file_path: str, no_type_if: tuple[tuple[str, str], ...]) -> bool:
         """Whether a name in an annotation of ``file_path`` is one of a type (``_names_in_type``)."""
-        return not any(self._typing_name(file_path, written) == special for special, written in no_type_if)
+        return not any(self.typing_name(file_path, written) == special for special, written in no_type_if)
 
-    def _typing_name(self, file_path: str, written: str) -> str | None:
-        """The name in ``typing`` or ``typing_extensions`` that ``written`` (``Literal``, ``t.Literal``) is by the file's imports."""
+    def typing_name(self, file_path: str, written: str) -> str | None:
+        """The name in ``typing``, ``typing_extensions`` or ``collections.abc`` that ``written`` (``Literal``, ``t.Literal``) is by the
+        file's imports."""
         node = self.graph.get_node(_file_id(file_path))
         head, _, name = written.rpartition(".")
         for imp in ((node.metadata or {}).get("py_imports") if node is not None else None) or ():
-            if imp.get("dot_count") or imp.get("module_path") not in ("typing", "typing_extensions"):
+            if imp.get("dot_count") or imp.get("module_path") not in _TYPING:
                 continue
             if head and imp.get("style") == "import" and head in _bound_by_record(imp):
                 return name
@@ -3295,10 +3316,10 @@ class _ClassResolver:
 
     def in_scope(self, user: Node, name: str, *, runs_in_order: bool) -> str | None:
         """The node a bare name means where ``user`` is defined (pipeline.class_scope)."""
-        imported, binds = self.imports.get((user.file_path, name)), self._import_binds(user.file_path, name)
+        imported, binds = self.imports.get((user.file_path, name)), self.import_binds(user.file_path, name)
         return class_in_scope(self.graph, user, name, imported, import_binds=binds, runs_in_order=runs_in_order)
 
-    def _import_binds(self, file_path: str, name: str) -> bool:
+    def import_binds(self, file_path: str, name: str) -> bool:
         """Whether one of the file's imports binds ``name``, in the repository or outside it."""
         if file_path not in self._import_names:
             file_node = self.graph.get_node(f"{file_path}:{PurePosixPath(file_path).name}:File")
@@ -3415,7 +3436,7 @@ class _ClassResolver:
             return nested.id
         seen = self._base(cls, name)
         if seen is None or seen == cls.id:
-            return cls.id if name == cls.name and not self._import_binds(path, name) else None
+            return cls.id if name == cls.name and not self.import_binds(path, name) else None
         imported = self.imports.get((path, name))
         if imported is not None and imported.endswith(f":{NodeKind.CLASS}") and seen.rsplit(":", 2)[:2] == [path, name]:
             here = self.graph.get_node(seen)
@@ -3564,6 +3585,7 @@ def _alias_calls(
         )
         if raw is not None:
             raw.via_alias = name
+            raw.written = (func.start_point[0] + 1, func.start_point[1])
             raws.append(raw)
     return raws
 
@@ -3667,6 +3689,12 @@ def _count_call_args(call_node: Any) -> int:
     return len(args_node.named_children)
 
 
+def _place(call: RawCall) -> dict[str, Any]:
+    """``call_at``: [line, column] where the name of the call begins, as it is written there (an alias has its own). ``call_line`` is
+    where the whole call begins, which two calls on one line, or in one chain, have in common."""
+    return {"call_at": list(call.call_at)} if call.call_at is not None else {}
+
+
 def _build_edge_metadata(call: RawCall, resolution_tier: str) -> dict[str, Any]:
     """Build standard metadata dict for a CALLS edge.
 
@@ -3682,6 +3710,7 @@ def _build_edge_metadata(call: RawCall, resolution_tier: str) -> dict[str, Any]:
         "is_method": call.call_type != "simple",
         "source_line": call.call_line,
     }
+    meta |= _place(call)
     if call.via_alias:
         meta["via_alias"] = call.via_alias
     if call.caller_node_id.endswith(f":{NodeKind.FILE}"):
@@ -4053,7 +4082,7 @@ def _resolve_call(
 ) -> Edge | None:
     """Resolve a single call through the 4-tier cascade. First match wins."""
     stats.total += 1
-    if call.call_type == "path":
+    if call.call_type in ("path", "named"):
         return _resolve_path(call, classes, stats)
     simple = call.call_type == "simple"
     # A bare name bound in the caller's own scope is that local binding, never a
@@ -4158,8 +4187,15 @@ def _resolve_call(
 
 
 def _resolve_path(call: RawCall, classes: _ClassResolver | None, stats: _ResolutionStats) -> Edge | None:
-    """What a path written as text names. It only may be used as one: nothing here says what is done with the text."""
-    target = classes.at_path(call.receiver) if call.receiver and classes is not None else None
+    """What a path written as text names, or a name that an object's own method is given. It only may be used as one: nothing here says
+    what is done with the text."""
+    target = None
+    if call.call_type == "named":
+        if call.on_own and call.enclosing_class_id is not None and classes is not None:
+            beside = classes.same_file.get((call.caller_file, call.call_name)) or ""  # a function beside a class that has none of the name
+            target = classes.lookup(call.enclosing_class_id, call.call_name) or (beside if beside.endswith(f":{NodeKind.FUNCTION}") else None)
+    elif call.receiver and classes is not None:
+        target = classes.at_path(call.receiver)
     if target is None or target == call.caller_node_id:
         stats.skipped += 1
         return None

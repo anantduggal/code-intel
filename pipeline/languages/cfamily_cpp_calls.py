@@ -47,7 +47,7 @@ _RECORDS = frozenset({"class_specifier", "struct_specifier", "union_specifier"})
 # words before a return type that are not part of it, and a project's specifier macros (`FMT_CONSTEXPR20`)
 _SPECIFIERS = re.compile(r"\b(?:virtual|static|inline|constexpr|consteval|explicit|friend|extern|[A-Z][A-Z0-9_]{2,})\b")
 _OUTSIDE = ""  # the class of a value declared with a type from outside the repository (`std::string s`)
-_TWIN = re.compile(r"#\d+$")  # a second definition of one name carries its line: `kv::DB::Get#5`
+_TWIN = re.compile(r"#\d+$")  # a second definition of one name carries its ordinal: `kv::DB::Get#2`
 
 
 def _qual(n: Node) -> str:

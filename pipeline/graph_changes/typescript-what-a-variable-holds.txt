@@ -1,0 +1,2 @@
+In TypeScript and JavaScript, a call on a variable that is set more than once leads to what it holds at that place, or to each value it
+can hold.

@@ -31,7 +31,9 @@ $ code-intel review main...HEAD --no-model   # what the PR shows; also A..B, A (
 ```
 
 Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, `A` (the working tree against A,
-untracked files included), or nothing (uncommitted changes against `HEAD`). Output: `--format text|markdown|json`
+untracked files included), or nothing (uncommitted changes against `HEAD`). Files that git ignores are not
+read, and of a file whose changes you hide from git (`git update-index --skip-worktree` or `--assume-unchanged`) a review
+reads what git holds. Output: `--format text|markdown|json`
 (`json` is the `code-intel.review/1` report), `--fail-on blocker|major|minor|error|warning|never`, `--min-severity`,
 `--max-findings`, `--out`.
 Typed in a folder of the repository, it reviews the whole change, as at the top.
@@ -172,12 +174,12 @@ issues only.
   so too when Claude is there; without it codex checks its own issues, which is weaker, and the review says so.
   `--checker codex` is refused for a Codex review. With `--units` both are as for Claude.
 - `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, `gpt-6.3-astra`, which thinks at `medium`
-  effort; a different codex model keeps the effort that codex has for it); `--max-issues` caps
-  the answer (default 10).
+  effort; a different codex model keeps the effort that codex has for it); a review
+  tells every issue that the model finds, and `--max-issues N` asks for N at most.
 - With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.
 - A long change is read whole. What a model holds decides how much of a change one question carries (about 200,000 characters
   for `gpt-6.3-astra`, 750,000 for a Claude model). A longer change is read in parts of whole files, four at a time, and a
-  line on stderr says how many: each part is a call of its own, with its own price and up to `--max-issues` issues. Each part
+  line on stderr says how many: each part is a call of its own, with its own price; `--max-issues` counts for each. Each part
   is told which files the others change, and at which definitions. Lock files, and what `.gitattributes` marks
   `linguist-generated`, come last: where there is no room beside the rest, the notes name them as not read. Any other file is
   read whole, whatever its format; where one file takes several parts, stderr names it before the model is asked. Of a single line
@@ -196,7 +198,8 @@ what the change touches (README, guides, ADRs and design notes, changelogs) and 
 functions and classes, all read at the base, in a section after the code facts. It can then judge the change against
 what the project says the code is for, its design as well as its behaviour. A doc shows intent, never a defect: an
 issue that cites only docs stays minor. `--docs-root DIR` (repeatable, implies `--docs-context`) also searches a folder
-of docs kept outside the repository. The JSON's `stats.docs_context` counts the passages found.
+of docs kept outside the repository; where it is in one, files that git ignores there are not read. The JSON's
+`stats.docs_context` counts the passages found.
 
 With `--docs-context` the answer also has DESIGN NOTES, at most 3: the design decisions the change makes. Each names
 the choice, the alternative it passes over, and why the choice fits or goes against what the project says (a cited

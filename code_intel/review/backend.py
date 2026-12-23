@@ -19,14 +19,12 @@ and keeps the exported repository's settings and hooks from running.
 from __future__ import annotations
 
 import functools
-import io
 import itertools
 import json
 import os
 import shutil
 import signal
 import subprocess
-import tarfile
 import tempfile
 import threading
 import tomllib
@@ -35,7 +33,7 @@ from contextlib import contextmanager, suppress
 from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from code_intel.review import folder_tools
 from code_intel.review.price import Reply, Use, counted
@@ -201,18 +199,34 @@ def pick(name: str) -> tuple[str, Complete]:
     )
 
 
+API_WRITES = 8000  # tokens of an answer, where the service does not say how many the model can write
+#: The reasons with which the service ends an answer before the model does.
+CUT_OFF = {
+    "max_tokens": "the review reached its output token limit",
+    "model_context_window_exceeded": "the question and the review together are longer than the model can hold",
+}
+
+
+def _writes(said: object) -> int:
+    """How many tokens the model can write, from what the service *said* of it (None: nothing)."""
+    most = said.get("max_tokens") if isinstance(said, dict) else None
+    return most if isinstance(most, int) and most > 0 else API_WRITES
+
+
 def api_complete(prompt: str, model: str) -> str:
     from code_intel.extras import require
 
     sdk = require("synthesis", "anthropic")
-    with (
-        sdk.Anthropic() as client,
-        client.messages.stream(model=model, max_tokens=8000, messages=[{"role": "user", "content": prompt}]) as stream,
-    ):
-        msg = stream.get_final_message()
+    with sdk.Anthropic() as client:
+        try:  # by address: the oldest version of the library that we allow has no call for it, and later ones know other fields
+            said = client.get(f"/v1/models/{quote(model, safe='')}", cast_to=object)
+        except sdk.APIStatusError:  # a gateway that passes messages on and has no list of models
+            said = None
+        with client.messages.stream(model=model, max_tokens=_writes(said), messages=[{"role": "user", "content": prompt}]) as stream:
+            msg = stream.get_final_message()
     # Partial JSON must never look like a clean review.
-    if msg.stop_reason == "max_tokens":
-        raise UnreadAnswer("the review reached its output token limit")
+    if msg.stop_reason in CUT_OFF:
+        raise UnreadAnswer(CUT_OFF[msg.stop_reason])
     return Reply("".join(getattr(b, "text", "") for b in msg.content), _claude_use(msg.usage.model_dump(), model))
 
 
@@ -252,30 +266,14 @@ def agent_complete(tree: Path) -> Complete:
 
 
 def export_tree(repo: Path, sha: str, into: Path) -> Path:
-    """The files of *repo* at *sha*, written under *into* (``git archive``: no ``.git``, nothing of the checkout's own
-    state). With uncommitted changes as the head, the checkout's files as they stand: tracked and new ones, none that git
-    ignores, none behind a link that leads out and none that cannot be read. Of a file whose changes the user hides from git
-    (``git update-index --skip-worktree``, ``--assume-unchanged``) it is what git holds. Raises on any other failure."""
-    from code_intel.review.snapshot import WORKTREE, git, tracked_worktree  # not at the top: that module loads the graph's code
-    from code_intel.review.sources import read_listed
+    """The files of *repo* at *sha*, written under *into* (:func:`~code_intel.review.snapshot.extract`: no ``.git``, nothing of
+    the checkout's own state, no link that leads out). With uncommitted changes as the head, the checkout's files
+    (:func:`~code_intel.review.snapshot.lay_out`). Raises on any other failure."""
+    from code_intel.review.snapshot import WORKTREE, extract, lay_out  # not at the top: it loads the graph's code
 
     if sha == WORKTREE:
-        files = frozenset(tracked_worktree(repo))
-        # git ls-files, "-v": S is skip-worktree, a small letter assume unchanged
-        tags = (row.partition(" ") for row in str(git(repo, "ls-files", "-v", "-z")).split("\0") if row)
-        hidden = {name for tag, _, name in tags if tag == "S" or tag.islower()}
-        for name in files:
-            data = git(repo, "cat-file", "blob", f":./{name}", binary=True) if name in hidden else read_listed(repo, name, files)
-            if isinstance(data, bytes):  # None: it can be gone since, as an editor's own files
-                to = into / name
-                to.parent.mkdir(parents=True, exist_ok=True)
-                to.write_bytes(data)
-        return into
-    proc = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", sha], capture_output=True, check=False)
-    if proc.returncode:
-        raise RuntimeError(f"git archive {sha[:12]}: {proc.stderr.decode(errors='replace').strip()[-300:]}")
-    with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tar:
-        tar.extractall(into, filter="data")
+        return lay_out(repo, into)
+    extract(repo, sha, into, links=True)
     return into
 
 

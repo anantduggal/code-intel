@@ -32,9 +32,10 @@ from code_intel.review.latency import together
 from code_intel.review.linemap import new_file_text, new_files
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.pack import pack_context
-from code_intel.review.snapshot import WORKTREE, git, tracked_worktree
+from code_intel.review.snapshot import WORKTREE, git, working_files
 from code_intel.review.sources import read_listed
 from code_intel.review.whole import Whole, lines_in, room, split
+from code_intel.review.word_search import lines_naming
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
@@ -193,7 +194,7 @@ def diff_text(repo: Path, base_sha: str, head_sha: str) -> str:
     args = ["diff", "--no-color", "--no-ext-diff", "-U3", "-M", "--end-of-options", base_sha]
     if head_sha != WORKTREE:
         return str(git(repo, *args, head_sha))
-    files = frozenset(tracked_worktree(repo))
+    files = working_files(repo)
     new = [(name, data) for name in new_files(repo) if (data := read_listed(repo, name, files)) is not None]
     return str(git(repo, *args)) + "".join(new_file_text(*f) for f in sorted(new, key=lambda f: (len(f[1]), f[0])))
 
@@ -384,7 +385,7 @@ nothing>"}}], "issues": [{{"path": "<file>", "line": <line in the new file, or t
 Confidence: 9-10 = you traced it in the code shown, with a concrete trigger; 7-8 = it needs one reasonable assumption \
 about code not shown; 5-6 = plausible but unverified; below 5 = a suspicion the code shown cannot settle (report it; \
 it is listed last). {how} List the issues most severe and most \
-certain first, at most {n}.{design_ask} If nothing is wrong, "issues" is []."""
+certain first{most}.{design_ask} If nothing is wrong, "issues" is []."""
 
 #: How the evidence is written: the code copied, or (*short*, for a model that opens the files itself) its place alone,
 #: in an answer without line breaks. Both spare the model words that the program does not need.
@@ -437,15 +438,19 @@ USE_CODE_INTEL = (
 )
 
 
-def issues_prompt(max_issues: int, facts: bool = True, design: bool = False, *, steps: bool = True, short: bool = False) -> str:
+def issues_prompt(
+    max_issues: int | None = None, facts: bool = True, design: bool = False, *, steps: bool = True, short: bool = False
+) -> str:
     """The review's question; ``design``: also the design decisions the change makes (:mod:`code_intel.review.design`),
     in the same answer. With code-intel (*facts*), :data:`USE_CODE_INTEL` closes it, unless *steps* is False (the
-    graph tools' note says the same steps). *short*: without facts, the answer in as few words as the program needs."""
+    graph tools' note says the same steps). *short*: without facts, the answer in as few words as the program needs.
+    *max_issues*: only who asks for a limit gets one; a model that is told one leaves out what does not fit, unsaid."""
     from code_intel.review import design as notes
 
     asked = {"design_schema": notes.SCHEMA, "design_ask": notes.ASK.format(n=notes.MAX_NOTES)}
     parts = _WITH[facts] | (_SHORT if short else _COPIED) | (asked if design else _NO_DESIGN)
-    text = ISSUES.format(n=max_issues, fill=min(FILL_TO, max_issues), walk=WALK_MAX, **parts)
+    most = "" if max_issues is None else f", at most {max_issues}"
+    text = ISSUES.format(most=most, fill=min(FILL_TO, max_issues or FILL_TO), walk=WALK_MAX, **parts)
     if anchoring():
         text = text.replace(_LINE_SPEC, _ANCHORED_LINE_SPEC, 1)
     return text + USE_CODE_INTEL if facts and steps else text
@@ -558,7 +563,7 @@ def unseen_files(repo: Path, report: Report) -> str:
     files aside), so the model reviews it from its diff and its text: code-intel has no graph context for it. At most
     :data:`UNSEEN_FILES` files and :data:`UNSEEN_CHARS` characters; a file past them is named, to read in the diff."""
     paths = [str(f["path"]) for f in report.stats.get("not_in_graph", []) if f.get("side") == "head" and not f.get("deliberate")]
-    files = frozenset(tracked_worktree(repo)) if paths and report.head_sha == WORKTREE else frozenset()
+    files = working_files(repo) if paths and report.head_sha == WORKTREE else frozenset()
     out: list[str] = []
     left = UNSEEN_CHARS
     for n, path in enumerate(paths):
@@ -638,7 +643,7 @@ def issues_pass(
     *,
     model: str = REVIEW_MODEL,
     reach: str = "",
-    max_issues: int = 10,
+    max_issues: int | None = None,
     draws: int = 1,
     facts: bool = True,
     design: bool = False,
@@ -797,22 +802,15 @@ def _depends(repo: Path, report: Report, diff: str) -> str:
     if report.context is not None:
         return evidence_block(report, cap=DEPENDS_CAP, tools=False)  # one call: the model cannot open files
     names = sorted({a or b for a, b in _DEF.findall(diff)} - {""})
-    rows = [row for name in names for row in _grep(repo, report.head_sha, name)][:DEPENDS_CAP]
+    found = lines_naming(repo, report.head_sha, names, "*.py")  # one search for all: each one reads every file
+    rows = [
+        f"- {path}:{line}: {text.strip()[:160]}"
+        for name in names
+        for path, lines in sorted(found.get(name, {}).items())
+        for line, text in lines.items()
+        if not re.match(rf"\s*(async\s+)?def\s+{re.escape(name)}\b", text)
+    ][:DEPENDS_CAP]
     return f"{GREP_NOTE}\n" + "\n".join(rows) if rows else ""
-
-
-def _grep(repo: Path, head: str, name: str) -> list[str]:
-    """``- path:line: text`` for each line at *head* that names *name* and does not define it."""
-    try:
-        out = git(repo, "grep", "-n", "-w", "-I", *(["--untracked", name] if head == WORKTREE else [name, head]), "--", "*.py")
-    except RuntimeError:
-        return []  # git grep exits 1 when nothing matches
-    rows = []
-    for hit in str(out).splitlines():
-        path, line, text = [*hit.removeprefix(f"{head}:").split(":", 2), "", ""][:3]
-        if not re.match(rf"\s*(async\s+)?def\s+{re.escape(name)}\b", text):
-            rows.append(f"- {path}:{line}: {text.strip()[:160]}")
-    return rows
 
 
 def _same_claim(a: dict[str, Any], b: dict[str, Any]) -> bool:
