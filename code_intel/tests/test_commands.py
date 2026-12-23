@@ -236,7 +236,8 @@ def test_only_what_declares_it_reads_the_repository_from_the_environment(shop, o
     assert "routes.py" in _type(shop, "callers", "total")
     assert _serve(shop).returncode == 0
     shutil.rmtree(other / ".code-intel")
-    assert str(other) in _serve(shop).stderr and _serve(shop).returncode == 1  # not this folder's in its place
+    assert _reaches("serve")["db"] == str(other / ".code-intel" / "graph.db")  # not this folder's in its place
+    assert _serve(shop).returncode == 0 and str(shop) not in _serve(shop).stderr
 
 
 def test_a_file_that_lies_here_is_not_meant_in_a_graph_that_is_of_another_repository(shop, other) -> None:
@@ -254,9 +255,11 @@ def test_a_file_that_lies_here_is_not_meant_in_a_graph_that_is_of_another_reposi
     assert _type(below, "impact", "../cart.py", "--db", own) == _type(shop, "impact", "shop/cart.py")
 
 
-def test_the_server_finds_the_graph_as_the_commands_do(shop) -> None:
+def test_the_server_finds_the_graph_as_the_commands_do(shop, tmp_path) -> None:
     below = shop / "shop" / "api"
-    assert _serve(below).returncode == 1
+    assert _serve(below).returncode == 0  # the first question builds it
+    nowhere = _serve(tmp_path)
+    assert nowhere.returncode == 1 and "no folder of a git repository" in nowhere.stderr
     _type(shop, "build")
     assert _serve(below).returncode == 0 and _serve(shop).returncode == 0
 
@@ -466,7 +469,7 @@ def test_what_to_type_for_a_graph_is_as_short_as_it_is_true(shop, other) -> None
         assert _refused(folder, *words).endswith(said), words
     assert _type(shop, "setup", "--agents", "claude").endswith("build it with: code-intel build\n")
     assert _type(shop, "setup", "--agents", "claude", "--repo", str(other)).endswith(f"build it with: code-intel build --repo {other}\n")
-    assert "rebuild it: `code-intel build`." in (shop / "CLAUDE.md").read_text()
+    assert "never rebuild it" in (shop / "CLAUDE.md").read_text()  # each question brings the graph up to date
     said = _type(shop, "setup", "--agents", "claude", "--db", ".code-intel/team.db").strip()
     assert said.endswith(f"build it with: code-intel build --db {shop}/.code-intel/team.db")
     _type(shop, *said.rpartition("code-intel ")[2].split())
