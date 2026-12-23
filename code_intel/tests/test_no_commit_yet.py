@@ -82,12 +82,17 @@ def test_a_wrong_name_is_still_a_wrong_name_once_there_is_a_commit(new):
     assert res.exit_code == 2 and "unknown git ref: 'no-such-branch'" in res.output and NO_COMMIT not in res.output
 
 
-def test_a_project_with_nothing_added_is_told_to_add_its_files(new):
-    """It got an empty graph: only files that git tracks are read."""
+def test_a_project_with_nothing_added_is_built(new):
+    assert _run("build").exit_code == 0 and _callers_of_key() == ["use"]
+
+
+def test_a_project_without_a_file_is_told_so(new):
+    """It got an empty graph."""
+    new.write(".gitignore", "*\n")
     res = _run("build")
-    assert res.exit_code == 1 and "tracks no file" in res.output and "git add -A" in res.output
+    assert res.exit_code == 1 and "there is no file" in res.output and ".gitignore" in res.output
     assert "unknown language(s) cobol" in _run("build", "--no-language", "cobol").output
-    assert not (new.path / ".code-intel").exists()  # `git add -A` would take it in
+    assert not (new.path / ".code-intel").exists()
 
 
 @pytest.mark.parametrize("committed", [False, True])
@@ -229,26 +234,25 @@ def test_a_damaged_branch_in_a_worktree_is_found(new):
         _git_rev_parse(path)
 
 
-def test_a_frontend_with_nothing_added_is_named(new):
+def test_a_frontend_without_a_file_is_named(new):
     """The build went on without it, and nothing said that its files are missing."""
     new.commit("first")
-    GitRepo(new.path.parent / "web").write("src/x.ts", "export function far() { return 1 }\n")
+    GitRepo(new.path.parent / "web")
     res = _run("build", "--frontend", "../web")
-    assert res.exit_code == 1 and "tracks no file" in res.output and "web" in res.output
+    assert res.exit_code == 1 and "there is no file" in res.output and "web" in res.output
     assert not (new.path / ".code-intel/CURRENT").exists()
 
 
 @pytest.mark.parametrize("bare", ["one", "two"])
-def test_a_listed_repository_with_nothing_added_is_named(tmp_path, monkeypatch, bare):
+def test_a_listed_repository_without_a_file_is_named(tmp_path, monkeypatch, bare):
     for name in ("one", "two"):
         repo = GitRepo(tmp_path / name)
-        repo.write(f"{name}.py", f"def {name}():\n    return 1\n")
         if name != bare:
-            repo.git("add", "-A")
+            repo.write(f"{name}.py", f"def {name}():\n    return 1\n")
     (tmp_path / ".code-intel.toml").write_text('[[repos]]\nname = "one"\npath = "one"\n\n[[repos]]\nname = "two"\npath = "two"\n')
     monkeypatch.chdir(tmp_path)
     res = _run("build")
-    assert res.exit_code == 1 and "tracks no file" in res.output and str(tmp_path / bare) in res.output
+    assert res.exit_code == 1 and "there is no file" in res.output and str(tmp_path / bare) in res.output
 
 
 def test_a_wrong_name_is_not_blamed_on_the_missing_commit(new):

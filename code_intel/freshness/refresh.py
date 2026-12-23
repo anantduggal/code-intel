@@ -7,15 +7,15 @@ indexes and manifest. The result equals a full build of the same tree on every s
 (decision 0041). When the change is too broad for this to pay, or a stored input is missing, it returns a `Fallback`
 naming why, and the caller runs a full build into the same staging directory.
 
-``matching_revision()`` is the check the build runs first: the same commit, the same inputs and a clean tree mean a
-stored graph already is what a build would produce. The published one means nothing to do; a kept older one (a switch
-back to a commit built before) only needs CURRENT pointed at it again.
+``matching_revision()`` is the check the build runs first: the same commit, the same inputs and the same files,
+committed or not, mean a stored graph already is what a build would produce. The published one means nothing to do; a
+kept older one (a switch back to a commit built before, an edit undone) only needs CURRENT pointed at it again.
 """
 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -36,6 +36,7 @@ from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
 from pipeline.dead_code import detect_dead_code
 from pipeline.entry_points import ROUTE_NODE_KINDS, detect_entry_points
+from pipeline.file_state import MIXED, is_source
 from pipeline.file_walker import walk_repo
 from pipeline.fingerprint import (
     BuildManifest,
@@ -50,7 +51,7 @@ from pipeline.fingerprint import (
     create_manifest,
     source_states,
 )
-from pipeline.git_head import WorktreeStatus, worktree_status
+from pipeline.git_head import WorktreeStatus
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
 from pipeline.languages import load_plugins
@@ -199,16 +200,6 @@ def inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tu
     return h.hexdigest()[:32]
 
 
-def worktrees_clean(status: WorktreeStatus | None, frontend_root: Path | None) -> bool:
-    """Only a successful observation with no tracked edits permits reuse."""
-    if status is None or not status.clean:
-        return False
-    if frontend_root and frontend_root.exists():
-        frontend = worktree_status(frontend_root)
-        return frontend is not None and frontend.clean
-    return True
-
-
 def graph_is_current(
     repo_path: Path,
     db_path: Path,
@@ -218,11 +209,10 @@ def graph_is_current(
     scan: ScanContext,
     head: str | None = None,
 ) -> bool:
-    """True when the stored graph already is what a build would produce: same commit(s), same inputs, clean tree.
+    """True when the stored graph already is what a build would produce: same commit(s), same inputs, same files.
 
-    ``digest`` is None when the worktree is dirty now, and the manifest's is None when it was dirty at the last
-    build, so both builds must have read clean trees. Git does not report every edit (a file it was told to skip, the
-    target of a link), so the source files are compared with what the stored build read too.
+    Every file that the graph was made from is compared with what the stored build read of it (``source_states``), so
+    whether the edits are committed makes no difference. The commit counts for the history: what changed together.
     """
     if not digest or manifest.inputs_digest != digest:
         return False
@@ -242,8 +232,8 @@ def graph_is_current(
     now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
     if not changed_sources(manifest.read_files, now).is_empty or not changed_beside(manifest.read_files, now).is_empty:
         return False
-    # A hit can skip staging entirely. HEAD or the tracked files may have changed during the comparison.
-    return head is None or worktree_status(repo_path) == WorktreeStatus(head, True)
+    # HEAD may have moved during the comparison, and a hit skips staging, where it would be noticed.
+    return head is None or _git_rev_parse(repo_path) == head
 
 
 def matching_revision(
@@ -270,9 +260,9 @@ def matching_revision(
         scan = build_scan_context(repo_path, exclude, exclude_file, config)
     except ConfigError:
         return None  # the build reports it
-    frontend_root = Path(frontend) if frontend else None
-    if status is None or not worktrees_clean(status, frontend_root):
+    if status is None:  # git gives no answer: nothing is known, and the build says so
         return None
+    frontend_root = Path(frontend) if frontend else None
     digest = inputs_digest(scan, frontend_root, no_language)
     for path in candidates:
         manifest = BuildManifest.load(path)
@@ -301,7 +291,7 @@ def refresh(
 ) -> Fallback | None:
     """Bring the graph stored next to ``db_path`` up to date with the working tree; None when it is.
 
-    ``digest`` is the build's inputs digest (None when the worktree is dirty). ``disabled`` names the language
+    ``digest`` is the build's inputs digest. ``disabled`` names the language
     plug-ins switched off (--no-language, [languages]); the caller validates the names. ``ts`` is where the build
     reads TS/JS (``pipeline.ts_real_paths``). Exceptions propagate: the caller treats any of them as a fallback too.
     """
@@ -313,7 +303,7 @@ def refresh(
     if isinstance(manifest, Fallback):
         return manifest
     if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None):
-        log("Nothing changed since the last build (same commit, inputs and clean worktree) -- graph kept")
+        log("Nothing changed since the last build (same commit, inputs and files) -- graph kept")
         no_op()  # --profile reports mode "noop": no stage after read_cache ran
         log("Incremental build complete")
         return None
@@ -352,14 +342,14 @@ def refresh(
 
 
 def refresh_sources(
-    work: SourceState, changed: ChangedFileSet, root: Path, ts: TsSource, log: Log, disabled: AbstractSet[str]
+    work: SourceState, python: ChangedFileSet, typescript: ChangedFileSet, root: Path, ts: TsSource, log: Log, disabled: AbstractSet[str]
 ) -> Fallback | None:
     """Update a private review graph. The caller owns global analysis and publication.
 
     The exported tree is authoritative even for a non-Python edit, which can
     affect File nodes without invalidating a single definition.
     """
-    changes = _Changes(changed, ChangedFileSet(), be_head="")
+    changes = _Changes(python, typescript, be_head="")
     return _update_sources(work, changes, root, None, ts.scan, log, disabled, ts.real_paths)
 
 
@@ -464,9 +454,9 @@ def _find_changes(
     now = noted().at_start = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
     links, whole_graph = manifest.looked_for.links, manifest.looked_for.whole_graph
-    if (decides := _decides_links(changed, links) or _asked(beside, links)) is not None:
+    if (decides := decides_links(changed, links) or asked(beside, links)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
-    be, fe, other = _by_language(changed)
+    be, fe, other = by_language(changed)
     if other:
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
     be_head = history.head if history else _git_rev_parse(repo_path)
@@ -474,7 +464,7 @@ def _find_changes(
     too_far = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head, history)
     if too_far is not None:
         return too_far
-    changes = _Changes(be, fe, be_head, whole_graph=any(_asked(files, whole_graph) for files in (changed, beside)))
+    changes = _Changes(be, fe, be_head, whole_graph=any(asked(files, whole_graph) for files in (changed, beside)))
     too_broad = _too_broad(changes, work.graph)
     if too_broad is not None:
         return too_broad
@@ -482,26 +472,26 @@ def _find_changes(
     return changes
 
 
-def _asked(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
+def asked(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
     """A changed file whose text, or whose being there, one of these stages asked for."""
     read = (path for path in changed.modified if looked_for.reads(path))
     there = (path for path in changed.added + changed.removed if looked_for.asks_whether_exists(path))
     return next(chain(read, there), None)
 
 
-def _decides_links(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
+def decides_links(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
     """A changed file of git's that decides links of unchanged ones. A new or removed module is no such file: the cascade finds
     the files that import it. A ``setup.py`` is one, though it is a module too."""
     sources = [path for path in changed.added + changed.removed if _is_source(path) and not looked_for.reads(path)]
     others = ChangedFileSet(*([p for p in paths if p not in sources] for paths in (changed.added, changed.modified, changed.removed)))
-    return _asked(others, looked_for)
+    return asked(others, looked_for)
 
 
 def _is_source(path: str) -> bool:
     return any(plugin.owns(path) for plugin in load_plugins())
 
 
-def _by_language(changed: ChangedFileSet) -> tuple[ChangedFileSet, ChangedFileSet, list[str]]:
+def by_language(changed: ChangedFileSet) -> tuple[ChangedFileSet, ChangedFileSet, list[str]]:
     """The changed Python files, the changed TS/JS, and the files of every language with no incremental path here."""
 
     def only(keep: Callable[[str], bool]) -> ChangedFileSet:
@@ -718,7 +708,7 @@ def _resync_structure(
 ) -> None:
     log("Refreshing tracked files and folders...")
     stage("walk")
-    fresh_walk, in_scope = _root_skeleton(repo_path, scan, disabled, ts_real_paths)
+    fresh_walk, in_scope = _root_skeleton(repo_path, scan, disabled, ts_real_paths, _counted(work))
     for node in fresh_walk.iter_nodes():
         if node.file_path in changes.be_paths:
             work.graph.add_node(node)
@@ -727,12 +717,28 @@ def _resync_structure(
     log(f"File structure synced: {sync_stats}")
 
 
+def _counted(work: SourceState) -> dict[str, tuple[int, int]]:
+    """Size and number of lines of every file that still is what the stored build read. None for a review, which has not
+    compared them."""
+    now = noted().at_start
+    if not isinstance(work, _Work) or work.manifest.read_files is None or now is None:
+        return {}
+    then = work.manifest.read_files
+    return {
+        node.file_path: (node.size_bytes, node.line_count)
+        for node in work.graph.iter_nodes()
+        if node.kind == NodeKind.FILE and node.size_bytes is not None and node.line_count is not None
+        if (state := now.get(node.file_path)) is not None and is_source(state) and state != MIXED
+        if (read := then.get(node.file_path)) is not None and read.sha256 == state.sha256
+    }
+
+
 def _root_skeleton(
-    repo_path: Path, scan: ScanContext, disabled: AbstractSet[str], ts_real_paths: bool
+    repo_path: Path, scan: ScanContext, disabled: AbstractSet[str], ts_real_paths: bool, counted: Mapping[str, tuple[int, int]]
 ) -> tuple[KnowledgeGraph, Callable[[str], bool]]:
     """The root repository's File/Folder walk, and the part of the graph it covers: all but a ``--frontend`` tree, or,
     when the graph holds the root's own TS/JS at real paths, all of it (that TS/JS walked and moved there too)."""
-    walk = _root_walk(repo_path, scan, disabled)  # the enabled plug-ins' files, as a full build walks
+    walk = _root_walk(repo_path, scan, disabled, counted)  # the enabled plug-ins' files, as a full build walks
     if not ts_real_paths:
         return walk, in_backend_tree
     from pipeline.ts_real_paths import skeleton_at_real_paths
@@ -740,13 +746,13 @@ def _root_skeleton(
     return skeleton_at_real_paths(walk, repo_path, scan), lambda _path: True
 
 
-def _root_walk(repo_path: Path, scan: ScanContext, disabled: AbstractSet[str]) -> KnowledgeGraph:
+def _root_walk(repo_path: Path, scan: ScanContext, disabled: AbstractSet[str], counted: Mapping[str, tuple[int, int]]) -> KnowledgeGraph:
     """The root skeleton with the files of every enabled plug-in, as a full build walks it: a Python edit must not
     drop the files another language owns."""
     from pipeline.build import legacy_plans
 
     plan = legacy_plans(repo_path, None, load_plugins(), disabled=set(disabled), scan=scan)[0]
-    return walk_repo(repo_path, extensions=plan.walk_extensions, **scan.walk_kwargs("be", repo_path))
+    return walk_repo(repo_path, extensions=plan.walk_extensions, counted=counted, **scan.walk_kwargs("be", repo_path))
 
 
 def _frontend_reprocess(changes: _Changes, cascade: set[str]) -> set[str]:

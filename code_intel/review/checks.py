@@ -1011,17 +1011,22 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
         if sig is None or def_node is None:
             continue
         bad: list[Evidence] = []
-        seen: set[tuple[str, int]] = set()
+        seen: set[tuple[str, tuple[int, int]]] = set()
         for e in edges:
-            line = (e.metadata or {}).get("call_line")
-            path = ix.file_of(e.source_id)
-            if not line or not path.endswith(".py") or (path, line) in seen:
+            said = e.metadata or {}
+            line, path = said.get("call_line"), ix.file_of(e.source_id)
+            if not line or not path.endswith(".py") or not said.get("call_at"):
+                continue  # nothing is written there that calls it (a route that a test client asks for)
+            at = (said["call_at"][0], said["call_at"][1])
+            if (path, at) in seen:
                 continue
-            seen.add((path, line))
+            seen.add((path, at))
+            # an import can give it another name there; what a variable or `cls` stands for at that point is not certain
+            by_name = None if said.get("resolution_tier") == "import_resolved" and not said.get("via_alias") else tgt.name
             cix = ix.calls_index(path)
             if not getattr(cix, "ok", False):
                 continue
-            for site, node in call_sites(cix, line, tgt.name, ctx.head.lines(path)):
+            for site, node in call_sites(cix, line, by_name, ctx.head.lines(path), at):
                 if mode == "instance":
                     by_an_object = (e.metadata or {}).get("resolution_tier") in _RECEIVER_TIERS
                     from_class = ctx.names.from_class(path, node, by_an_object=by_an_object)

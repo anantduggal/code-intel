@@ -2071,7 +2071,7 @@ def _scope_end(let_condition) -> int:
 
 def _twins(st) -> dict[int, list]:
     """cfg twins (`#[cfg(unix)] fn f` + `#[cfg(windows)] fn f`), by item id: a call may reach any of them, so each
-    gets the edge. Twins share a symbol, and the plug-in suffixes the later ones `#line`; a trait's arguments are in
+    gets the edge. Twins share a symbol, and the plug-in suffixes later ones `#2`, `#3`, etc. A trait's arguments are in
     the id, so `From<u32>` and `From<String>` impls are not twins."""
     groups: dict[tuple, list] = defaultdict(list)
     for nid, item in st.items.items():

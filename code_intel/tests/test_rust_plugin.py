@@ -13,6 +13,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.tests.graph_fixture import build_graph
 from pipeline.languages.rust import Crate, Item, Module, Resolver, RustPlugin, Use, _args, _norm, _RepoState, discover_crates
 
 FILES = {
@@ -397,6 +398,25 @@ def test_definitions_kinds_and_qualified_names(built) -> None:
     assert not _node(g, f"{lib}:Priced.price:Method").metadata["has_body"]
     assert _node(g, f"{lib}:Priced.discounted:Method").metadata["has_body"]
     assert _node(g, f"{lib}:<Cart as Priced>.price:Method").metadata["trait"] == "Priced"
+
+
+CFG_VARIANTS = """\
+#[cfg(one)] fn pick() {}
+#[cfg(two)] fn pick() {} #[cfg(not(any(one, two)))] fn pick() {}
+pub fn run() { pick(); }
+"""
+
+
+def test_cfg_variants_keep_distinct_ids_when_lines_move(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    expected = {f"src/lib.rs:pick{suffix}:Function": f"variants::pick{suffix}" for suffix in ("", "#2", "#3")}
+    for folder, prefix in (("original", ""), ("moved", "// header\n")):
+        graph = build_graph(tmp_path / folder, {
+            "Cargo.toml": '[package]\nname = "variants"\nversion = "0.1.0"\nedition = "2021"\n',
+            "src/lib.rs": prefix + CFG_VARIANTS,
+        })
+        assert {n.id: n.qualified_name for n in graph.iter_nodes() if n.name == "pick"} == expected
+        assert {e.target_id for e in graph.get_edges(EdgeType.CALLS, "src/lib.rs:run:Function")} == expected.keys()
 
 
 def test_docs_attributes_cfg_and_twins(built) -> None:

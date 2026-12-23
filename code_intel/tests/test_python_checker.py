@@ -499,3 +499,13 @@ def test_a_class_that_an_attribute_holds_is_linked_once_with_its_reason(tmp_path
     graph = build_python_graph(tmp_path, {"boxes.py": HELD})
     edges = graph.get_edges(EdgeType.CALLS, source_id="boxes.py:Maker.make:Method")
     assert [(e.target_id, e.confidence, e.metadata["resolution_tier"]) for e in edges] == [("boxes.py:Box:Class", 0.6, "override_dispatch")]
+
+
+def test_through_a_variable_it_is_asked_about_the_value_and_the_link_has_the_place_of_the_call(tmp_path):
+    app = 'from lib import Cart\n\n\ndef use(x):\n    run = x.total\n    "é"; return run()\n'
+    graph = build_python_graph(tmp_path / "repo", {"lib.py": LIB, "app.py": app}, dead_code=False)
+    graph.remove_edges(list(graph.get_edges(edge_type=EdgeType.CALLS)))
+    trace_calls(graph, SymbolTable(), tmp_path / "repo", answers=Answers({("app.py", 5, 12): [BOX_TOTAL]}))
+    [link] = graph.get_edges(edge_type=EdgeType.CALLS)
+    assert link.target_id == "lib.py:Box.total:Method" and link.metadata is not None
+    assert (link.metadata["via_alias"], link.metadata["call_at"]) == ("run", [6, 16])

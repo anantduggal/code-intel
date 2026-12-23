@@ -35,7 +35,7 @@ from code_intel.models import Node
 from code_intel.review.checks import Context, is_test_path
 from code_intel.review.contracts import contract_of, dotted, file_imports, resolve
 from code_intel.review.model import Report
-from code_intel.review.snapshot import tracked_at
+from code_intel.review.snapshot import NamedFiles, tracked_at
 
 SITE_ENV = "CODE_INTEL_SITE_PACKAGES"
 VENVS = (".venv", "venv", "env")
@@ -160,6 +160,7 @@ class Packages:
         self.dirs = list(dirs)
         self.local = local  # the repository's own top modules: never read from site-packages
         self._parsed: dict[Path, tuple[list[str], ast.Module] | None] = {}
+        self._files = NamedFiles(ignored=True)  # packages can lie in the project, tracked, and a .venv is one that git ignores
         self._contracts: dict[str, PackageContract | None] = {}
 
     def text(self, calls: Iterable[tuple[str, str]], *, tokens: int = UNIT_TOKENS, most: int = MAX_FUNCTIONS) -> str:
@@ -223,15 +224,15 @@ class Packages:
 
     def _parse(self, path: Path) -> tuple[list[str], ast.Module] | None:
         if path not in self._parsed:
-            self._parsed[path] = _read(path)
+            self._parsed[path] = _read(path, self._files)
         return self._parsed[path]
 
 
-def _read(path: Path) -> tuple[list[str], ast.Module] | None:
+def _read(path: Path, files: NamedFiles) -> tuple[list[str], ast.Module] | None:
     try:
         if path.stat().st_size > MAX_BYTES:
             return None
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = (files.read(path) or b"").decode(errors="replace")
         return text.splitlines(), ast.parse(text)
     except (OSError, SyntaxError, ValueError):
         return None

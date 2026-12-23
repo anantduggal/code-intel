@@ -76,6 +76,7 @@ TOUCHES_FILES = {
     "pipeline/file_state.py:file_state",
     "pipeline/file_walker.py:count_lines",
     "pipeline/file_walker.py:walk_repo",
+    "pipeline/fingerprint.py:source_states",  # the watcher itself: whether a name asked for is a folder that git does not list
     "pipeline/frameworks/stage.py:repo_sections",
     "pipeline/languages/cfamily.py:read",
     "pipeline/launchers.py:_read",
@@ -296,8 +297,7 @@ def test_a_project_file_behind_a_link_out_is_as_good_as_absent(
     _opened.clear()
     named, linked = _build_graph(repo, tmp_path / "linked" / "graph.db")
     assert os.path.realpath(outside) not in _opened
-    # git holds a Cargo.toml or the build does not look at it
-    assert named == ([] if path == "Cargo.toml" and not held else [path])
+    assert named == [path]
     assert _content(linked) == _content(absent)
 
 
@@ -365,11 +365,8 @@ NOT_HELD = {
 }
 
 
-@pytest.mark.parametrize("ignored", [True, False], ids=["ignored", "not added yet"])
 @pytest.mark.parametrize("frontend", [True, False], ids=["with --frontend", "alone"])
-def test_a_build_opens_no_source_file_that_git_does_not_hold(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frontend: bool, ignored: bool
-) -> None:
+def test_a_build_opens_no_source_file_that_git_ignores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frontend: bool) -> None:
     """Such a file can hold a key. A generated project file is read, for the paths it gives, and nothing of its text is
     kept."""
     repo, db = Repo(tmp_path / "repo"), tmp_path / "out" / "graph.db"
@@ -384,8 +381,7 @@ def test_a_build_opens_no_source_file_that_git_does_not_hold(
     repo.write("packages/web/tsconfig.json", '{"extends": "./.gen/tsconfig.json"}\n')
     repo.write("native/table.c", 'int twice(int x);\nint (*table[])(int) = {\n#include "rows.def"\n};\n')
     repo.write("plugins/new/new.py", "x = 1\n")
-    if ignored:
-        repo.write(".gitignore", "".join(f"/{path}\n" for path in [*NOT_HELD, *generated]))
+    repo.write(".gitignore", "".join(f"/{path}\n" for path in [*NOT_HELD, *generated]))
     repo.commit("base")
     for path, text in {**NOT_HELD, **generated}.items():
         repo.write(path, text)

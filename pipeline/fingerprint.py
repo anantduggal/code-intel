@@ -15,6 +15,7 @@ Phase 44 (v1.3 Self-Healing Graph): Foundation for incremental builds.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import subprocess
@@ -25,9 +26,9 @@ from pathlib import Path
 
 import pipeline
 from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, FileState, as_read, aside, file_state, is_source, was_read
-from pipeline.file_walker import DEFAULT_EXTENSIONS  # noqa: F401 — available for future use
+from pipeline.file_walker import DEFAULT_EXTENSIONS, is_walked, suffix
 from pipeline.git_head import damaged_branch
-from pipeline.languages import load_plugins
+from pipeline.languages import all_extensions, load_plugins
 from pipeline.repo_files import RepoReads, folded
 from pipeline.scan import ScanContext, leads_out
 from pipeline.symbol_table import SymbolTable
@@ -62,7 +63,7 @@ class BuildManifest:
     # Files left out per pattern, by repo side ("be"/"fe").
     excluded: dict[str, dict[str, int]] = field(default_factory=dict)
     # Digest of the build's non-git inputs (tool version, config file, patterns, frontend, disabled
-    # languages): an incremental build with the same commit, the same digest and a clean worktree is a
+    # languages): an incremental build with the same commit, the same digest and the same files is a
     # no-op. None (older manifests) never matches.
     inputs_digest: str | None = None
     # Absolute roots of the repositories the graph was built from; the MCP tools run git there.
@@ -222,35 +223,44 @@ def source_states(
     """The state of every source file a build of these repositories reads, and of every other file its stages looked
     for, by graph path.
 
-    The files are listed as the walkers list them: tracked by git, kept by the patterns, on disk, and of a language
-    some plug-in reads. The root's own TS/JS counts when the graph holds it at its real paths. A file whose stamp is
-    still the one in ``stored`` is not read. Raises when git cannot list the files.
+    The files are listed as the walkers list them: held by git or new and not ignored, kept by the patterns, on disk, and of a language
+    some plug-in reads, or with a File node only, for its size and its number of lines (a workflow, a lock file). The root's
+    own TS/JS counts when the graph holds it at its real paths. A file whose stamp is still the one in ``stored`` is not
+    read. Raises when git cannot list the files.
 
-    The other files are those of a name looked for, tracked by git or not, with one list for the whole tree. That list
+    The other files are those of a name looked for, ignored by git or not, with one list for the whole tree. That list
     does not open a folder that git ignores, so a file looked for in vain in a folder without tracked files counts as
     ``MISSING`` (``extends`` of a generated ``.svelte-kit/tsconfig.json``). One behind a link that leads out of the
     repository, or one that git does not hold and no stage read, is ``UNREAD``, whatever it holds: it is not opened.
     """
     stored = stored or {}
     plugins = [p for p in load_plugins() if ts_at_real_paths or p.id != "typescript"]
-    sides: list[tuple[str, Path, str, Callable[[str], bool]]] = [("be", repo_path, "", lambda rel: any(p.owns(rel) for p in plugins))]
+    walked = DEFAULT_EXTENSIONS | all_extensions(plugins)
+    readers = {ext: [p for p in plugins if ext in p.extensions] for ext in walked}
+    sides: list[tuple[str, Path, str, Callable[[str], bool], Callable[[str], bool]]] = [
+        ("be", repo_path, "", lambda rel: any(p.owns(rel) for p in readers.get(suffix(rel), ())), lambda rel: is_walked(rel, walked))
+    ]
     if frontend_root is not None and frontend_root.exists():
-        sides.append(("fe", frontend_root, "frontend/", _is_ts_source))
+        sides.append(("fe", frontend_root, "frontend/", _is_ts_source, _is_ts_source))
     states: dict[str, FileState] = {}
-    for side, root, mount, owned in sides:
-        source = scan.source_predicate(side, owned)
+    for side, root, mount, reads, has_node in sides:
+        owned = functools.cache(reads)  # asked for the files of the last build and for those of git, mostly the same
+        source, counted = scan.source_predicate(side, owned), scan.source_predicate(side, has_node)
         tracked = set(scan.scanner.files(root))
         folders = _folders(tracked)
-        untracked, ignored = set(scan.scanner.untracked(root)), scan.scanner.ignored(root)
-        listed = tracked | untracked  # when the build began: each list is made once
-        untracked |= {p.relative_to(root).as_posix() for p in looked_for.states if p.is_relative_to(root)}
+        ignored = scan.scanner.ignored(root)
+        listed = tracked | ignored  # when the build began: each list is made once
+        untracked = ignored | {p.relative_to(root).as_posix() for p in looked_for.states if p.is_relative_to(root)}
         untracked |= {
             rel for p, state in stored.items() if p.startswith(mount) and not (owned(rel := p.removeprefix(mount)) and is_source(state))
         }
+        # git lists no empty folder, and Python takes one for a package
+        asked = {path.removeprefix(mount) for path in looked_for.links.modules | looked_for.whole_graph.modules if path.startswith(mount)}
+        untracked |= {rel for rel in asked - folders if os.path.isdir(root / rel)}
         linked = set(leads_out(root, [rel for rel in untracked - tracked if looked_for.includes(rel)]))
         for rel in tracked | untracked:
             indexed = rel in tracked and source(rel)
-            if not indexed and not looked_for.includes(rel, rel in tracked):
+            if not indexed and not looked_for.includes(rel, rel in tracked) and not (rel in tracked and counted(rel)):
                 continue
             path, stored_state = root / rel, stored.get(mount + rel)
             touched = scan.scanner.touched(path)
@@ -262,7 +272,7 @@ def source_states(
                 came = there and (path in looked_for.late or not _was_listed(rel, listed))
                 state = _seen_by_all(looked_for, path, mount + rel, came, updated=bool(stored))
             elif rel in linked or (rel not in tracked and not looked_for.reads(rel, in_git=False)):
-                state = UNREAD if os.path.lexists(path) else None
+                state = FOLDER if rel not in linked and path.is_dir() else UNREAD if os.path.lexists(path) else None
             elif rel in tracked or was_read(stored_state, is_ignored):
                 state = scan.scanner.state(path, as_read(stored_state))
             else:  # set aside, so that a stage is asked again once the file is no longer ignored
@@ -340,10 +350,15 @@ def changed_sources(stored: Mapping[str, FileState], now: Mapping[str, FileState
 
 def changed_beside(stored: Mapping[str, FileState], now: Mapping[str, FileState]) -> ChangedFileSet:
     """What differs among the others, which a stage looked for; not one that joined or left git. A file looked for in
-    vain counts as ``MISSING`` only while its folder holds no file of git's: that this ended is a change too."""
+    vain counts as ``MISSING`` only while its folder holds no file of git's: that this ended is a change too. A folder that
+    lost its last file, or got its first one, was there before and is now."""
     held = {p for states in (stored, now) for p, s in states.items() if is_source(s)}
     then, today = ({p: s.sha256 for p, s in states.items() if p not in held} for states in (stored, now))
     differs = sorted(p for p in then.keys() | today.keys() if then.get(p) != today.get(p))
+    empty = aside(FOLDER, ignored=False).sha256
+    if any(empty in (then.get(p), today.get(p)) for p in differs):
+        filled = _folders(p for states in (stored, now) for p, s in states.items() if is_source(s))
+        differs = [p for p in differs if p not in filled or {then.get(p), today.get(p)} != {empty, None}]
     absent = (None, MISSING.sha256)
     return ChangedFileSet(
         added=[p for p in differs if then.get(p) in absent],

@@ -10,6 +10,7 @@ import pytest
 
 from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
+from code_intel.review.engine import review
 from code_intel.review.snapshot import SnapshotBuilder
 from code_intel.tests.differential import Repo, build, load, stored_db_diff
 from pipeline.checker import TIER, native_program
@@ -96,6 +97,19 @@ def test_a_review_keeps_no_graph_without_the_answer_for_the_next_one(tmp_path: P
         with SnapshotBuilder(repo.path, tmp_path / "cache") as builder:
             said.append((_said_by_the_checker(builder.at("HEAD").graph), len(list((tmp_path / "cache").glob("*.pickle")))))
     assert said == [(set(), 0), ({"pay", "more"}, 1), ({"pay", "more"}, 1)]
+
+
+def test_a_review_whose_checker_is_killed_ends_each_time(tmp_path: Path, repo: Repo, killed) -> None:
+    """The head's graph starts from the base's, so what a side says of the checker goes through both."""
+    repo.write("shop/cart.py", SHOP["shop/cart.py"].replace("def total(self)", "def total(self, tax)", 1))
+    repo.commit("two")
+    said = []
+    for on in (True, True, False):
+        killed(on)
+        report = review(repo.path, "HEAD~1..HEAD", cache_dir=tmp_path / "cache")
+        assert report.context is not None
+        said.append([_said_by_the_checker(side.snap.graph) for side in (report.context.bix, report.context.hix)])
+    assert said == [[set(), set()], [set(), set()], [{"pay", "more"}, {"pay", "more"}]]
 
 
 def test_a_review_takes_no_graph_that_was_made_without_the_checker(
