@@ -498,6 +498,10 @@ def _build_into(
         _log("No TypeScript/JavaScript to parse")
     lang_build = ts.build_languages(plans)
     graph, symbol_table = lang_build.graph, lang_build.symtab
+    if ts.root is not None and ts.sources.left_out:
+        click.echo(f"  Left out {len(ts.sources.left_out)} TypeScript/JavaScript file(s): {ts.sources.summary()}")
+        for path, why in sorted(ts.sources.left_out.items()):
+            _log(f"  left out {path}: {why}")
     for side, counts in scan.excluded().items():
         click.echo(f"  Excluded {sum(counts.values())} {side} file(s) by pattern: " + ", ".join(f"{p} ({n})" for p, n in counts.items()))
 

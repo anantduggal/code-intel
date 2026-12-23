@@ -13,7 +13,9 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph_diff import load_graph
-from pipeline.ts_import_resolver import _read_tsconfig, strip_jsonc
+from code_intel.tests.graph_fixture import build_graph
+from pipeline.languages.ts_calls import TsCallTracer
+from pipeline.tsconfig import read_tsconfig, strip_jsonc
 
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
 
@@ -230,6 +232,11 @@ def _node(g, node_id: str):
     return node
 
 
+def _metadata(node) -> dict:
+    assert node.metadata is not None
+    return node.metadata
+
+
 @pytest.fixture(scope="module")
 def built(tmp_path_factory: pytest.TempPathFactory):
     root = tmp_path_factory.mktemp("tscalls")
@@ -270,10 +277,13 @@ def test_declared_type_receivers(built) -> None:
     }
     for pair in expect:
         assert calls.get(pair, ("missing",))[0] == "receiver_method", pair
-    assert calls[(RUN, "core/src/orders.ts:createOrderService:Function")][0] == "receiver_method"  # factory object
+    assert calls[(RUN, "core/src/orders.ts:createOrderService.place:Function")][0] == "receiver_method"  # factory object
     assert calls[(CART + "Cart.constructor:Method", "core/src/removable.ts:Removable:Class")] == ("import_resolved", "super")
-    assert all(e.confidence == 0.8 for e in built[3].iter_edges() if (e.metadata or {}).get("resolution_tier") == "receiver_method"
-               and (e.metadata or {}).get("language") == "typescript")
+    assert all(
+        e.confidence == 0.8
+        for e in built[3].iter_edges()
+        if (e.metadata or {}).get("resolution_tier") == "receiver_method" and (e.metadata or {}).get("language") == "typescript"
+    )
 
 
 def test_no_edge_for_locals_ambiguous_stars_any_or_third_party(built) -> None:
@@ -281,7 +291,8 @@ def test_no_edge_for_locals_ambiguous_stars_any_or_third_party(built) -> None:
     targets_from_run = {t for (s, t) in calls if s == RUN}
     assert not any(t.startswith(("core/src/a.ts", "core/src/b.ts")) for t in targets_from_run)  # two stars disagree
     assert (RUN, CART + "Product.code:Method") not in calls  # `any` receiver
-    assert not any(s == "web/src/app.tsx:shadow:Function" for (s, _t) in calls)  # local shadows the import
+    shadow = {t for (s, t) in calls if s == "web/src/app.tsx:shadow:Function"}
+    assert all(t.startswith("web/src/app.tsx:shadow.") for t in shadow)  # local shadows the import
     ids = {n.id for n in built[3].iter_nodes()}
     assert ("web/src/app.tsx:App:Component", "web/src/widget.tsx:Widget:Component") in calls  # aliased JSX import
     dangling = [e for e in built[3].iter_edges() if e.target_id not in ids]
@@ -302,7 +313,10 @@ def test_check_and_incremental_match_full(built, tmp_path: Path) -> None:
     db2 = work / "out" / "graph.db"
     _build(be2, fe2, db2)
     pricing = fe2 / "packages/core/src/pricing.ts"
-    pricing.write_text(pricing.read_text().replace("return discount(1)", "return rebate(discount(1))") + "\nexport function rebate(n: number): number {\n  return n\n}\n")
+    pricing.write_text(
+        pricing.read_text().replace("return discount(1)", "return rebate(discount(1))")
+        + "\nexport function rebate(n: number): number {\n  return n\n}\n"
+    )
     subprocess.run([*GIT, "commit", "-qam", "rebate"], cwd=fe2, check=True)
     _build(be2, fe2, db2, "--incremental")
     inc = _call_edges(load_graph(db2.parent))
@@ -316,12 +330,15 @@ def test_check_and_incremental_match_full(built, tmp_path: Path) -> None:
 def test_strip_jsonc_and_extends(tmp_path: Path) -> None:
     raw = '{"$schema": "https://json.schemastore.org/tsconfig", // c\n "a": [1, 2,], /* x, */ "s": "//not,}",}'
     assert json.loads(strip_jsonc(raw)) == {"$schema": "https://json.schemastore.org/tsconfig", "a": [1, 2], "s": "//not,}"}
-    _write(tmp_path, {
-        "base.json": '{"compilerOptions": {"baseUrl": ".", "strict": true}}',
-        "pkg/tsconfig.json": '{\n  "$schema": "https://x/y",\n  "extends": "../base.json",\n  "compilerOptions": {"strict": false},\n}',
-    })
-    read = _read_tsconfig(tmp_path, tmp_path / "pkg/tsconfig.json")
-    assert read is not None and read["compilerOptions"] == {"baseUrl": ".", "strict": False}
+    _write(
+        tmp_path,
+        {
+            "base.json": '{"compilerOptions": {"baseUrl": ".", "strict": true}}',
+            "pkg/tsconfig.json": '{\n  "$schema": "https://x/y",\n  "extends": "../base.json",\n  "compilerOptions": {"strict": false},\n}',
+        },
+    )
+    config = read_tsconfig(tmp_path, tmp_path / "pkg/tsconfig.json")
+    assert config is not None and config["compilerOptions"] == {"baseUrl": ".", "strict": False}
 
 
 def test_truth_scorer(tmp_path: Path, built) -> None:
@@ -329,10 +346,24 @@ def test_truth_scorer(tmp_path: Path, built) -> None:
 
     _be, _fe, db, g = built
     rows = [
-        {"caller_file": "packages/web/src/app.tsx", "caller_name": "run", "caller_line": "7",
-         "callee_file": "packages/core/src/orders.ts", "callee_name": "makeCart", "callee_line": "10", "kind": "call"},
-        {"caller_file": "packages/web/src/app.tsx", "caller_name": "run", "caller_line": "7",
-         "callee_file": "packages/core/src/a.ts", "callee_name": "dup", "callee_line": "1", "kind": "call"},
+        {
+            "caller_file": "packages/web/src/app.tsx",
+            "caller_name": "run",
+            "caller_line": "7",
+            "callee_file": "packages/core/src/orders.ts",
+            "callee_name": "makeCart",
+            "callee_line": "10",
+            "kind": "call",
+        },
+        {
+            "caller_file": "packages/web/src/app.tsx",
+            "caller_name": "run",
+            "caller_line": "7",
+            "callee_file": "packages/core/src/a.ts",
+            "callee_name": "dup",
+            "callee_line": "1",
+            "kind": "call",
+        },
     ]
     rep = score(g, rows, "frontend/")
     assert rep["fn_recall"]["hit"] == 1 and rep["fn_recall"]["n"] == 2
@@ -340,7 +371,6 @@ def test_truth_scorer(tmp_path: Path, built) -> None:
     cols = ["caller_file", "caller_name", "caller_line", "callee_file", "callee_name", "callee_line", "kind", "site_line"]
     truth.write_text("\t".join(cols) + "\n" + "\n".join("\t".join([*(r[c] for c in cols[:-1]), "1"]) for r in rows) + "\n")
     assert main(["--graph", str(db.parent), "--truth", str(truth)]) == 0
-
 
 
 def test_truth_scorer_judges_only_edges_whose_caller_the_truth_covers() -> None:
@@ -354,19 +384,44 @@ def test_truth_scorer_judges_only_edges_whose_caller_the_truth_covers() -> None:
 
     g = KnowledgeGraph()
     for path, name, line in (("web/src/app.ts", "run", 1), ("core/src/cart.ts", "total", 1), ("core/src/cart.ts", "tax", 5)):
-        g.add_node(Node(id=f"frontend/{path}:{name}:Function", name=name, kind=NodeKind.FUNCTION,
-                        file_path=f"frontend/{path}", start_line=line, end_line=line + 2))
+        g.add_node(
+            Node(
+                id=f"frontend/{path}:{name}:Function",
+                name=name,
+                kind=NodeKind.FUNCTION,
+                file_path=f"frontend/{path}",
+                start_line=line,
+                end_line=line + 2,
+            )
+        )
     g.add_edge(Edge("frontend/web/src/app.ts:run:Function", "frontend/core/src/cart.ts:total:Function", EdgeType.CALLS))
     g.add_edge(Edge("frontend/core/src/cart.ts:total:Function", "frontend/core/src/cart.ts:tax:Function", EdgeType.CALLS))
-    rows = [{"caller_file": "web/src/app.ts", "caller_name": "run", "caller_line": "2",
-             "callee_file": "core/src/cart.ts", "callee_name": "total", "callee_line": "1", "kind": "call"},
-            {"caller_file": "web/src/app.ts", "caller_name": "run", "caller_line": "2",
-             "callee_file": "core/src/cart.ts", "callee_name": "tax", "callee_line": "5", "kind": "call"}]
+    rows = [
+        {
+            "caller_file": "web/src/app.ts",
+            "caller_name": "run",
+            "caller_line": "2",
+            "callee_file": "core/src/cart.ts",
+            "callee_name": "total",
+            "callee_line": "1",
+            "kind": "call",
+        },
+        {
+            "caller_file": "web/src/app.ts",
+            "caller_name": "run",
+            "caller_line": "2",
+            "callee_file": "core/src/cart.ts",
+            "callee_name": "tax",
+            "callee_line": "5",
+            "kind": "call",
+        },
+    ]
     unscoped = score(g, rows, "frontend/")
     assert unscoped["fn_precision"]["hit"] == 1 and unscoped["fn_precision"]["n"] == 2  # core -> core judged
     scoped = score(g, rows, "frontend/", caller_scope=lambda p: p.startswith("web/"))
     assert scoped["fn_precision"]["hit"] == 1 and scoped["fn_precision"]["n"] == 1
     assert scoped["fn_recall"] == unscoped["fn_recall"]
+
 
 # -- F7: JSX tags and hooks bind in the file's scope, never to the first definition of the name ----------------------
 
@@ -471,7 +526,8 @@ def test_test_files_are_walked_marked_and_their_calls_count(tmp_path: Path) -> N
     """The walker used to drop .test/.spec files and __tests__ folders, so "which tests exercise X" had no answer and
     code only tests call looked dead. On TanStack query-core + react-query, 38 % of src functions are called from
     tests and 12.9 % only from tests. Tests are walked now and marked is_test (File and symbols). Their calls are
-    traced like any other, from a named function or, inside describe/it callbacks, from the File. Mocks stay out."""
+    traced like any other, from a named function or, inside describe/it callbacks, from the File. A mock is a test file,
+    and an import of the real file links to the real one."""
     be = tmp_path / "be"
     be.mkdir()
     (be / "keep.py").write_text("x = 1\n")
@@ -487,7 +543,11 @@ def test_test_files_are_walked_marked_and_their_calls_count(tmp_path: Path) -> N
     assert _node(g, "frontend/src/__tests__/cart.test.ts:sumOf:Function").is_test is True
     assert not _node(g, "frontend/src/cart.ts:cart.ts:File").is_test
     assert not _node(g, "frontend/src/cart.ts:total:Function").is_test
-    assert not [n for n in g.iter_nodes() if "__mocks__" in n.file_path]
+    mocked = [n for n in g.iter_nodes() if "__mocks__/cart.ts" in n.file_path]
+    assert mocked and all(n.is_test and (n.metadata or {}).get("dead_status") != "dead" for n in mocked)
+    assert not [
+        e for e in g.iter_edges() if e.type != EdgeType.DEFINES and e.target_id in {n.id for n in mocked if n.kind == NodeKind.FUNCTION}
+    ]
 
     calls = {(e.source_id, e.target_id) for e in g.iter_edges() if e.type == EdgeType.CALLS}
     assert ("frontend/src/__tests__/cart.test.ts:sumOf:Function", "frontend/src/cart.ts:total:Function") in calls
@@ -500,10 +560,1034 @@ def test_test_files_are_walked_marked_and_their_calls_count(tmp_path: Path) -> N
 
     from eval.oracle.ts_truth import score_tests
 
-    row = {"caller_file": "src/__tests__/cart.test.ts", "caller_name": "<module>", "caller_line": "0",
-           "callee_file": "src/cart.ts", "kind": "call"}
+    row = {
+        "caller_file": "src/__tests__/cart.test.ts",
+        "caller_name": "<module>",
+        "caller_line": "0",
+        "callee_file": "src/cart.ts",
+        "kind": "call",
+    }
     rows = [{**row, "callee_name": "onlyTested", "callee_line": "4"}, {**row, "callee_name": "total", "callee_line": "1"}]
     rep = score_tests(g, rows, "frontend/")
     assert (rep["test_recall"]["hit"], rep["test_recall"]["n"]) == (2, 2)
     assert (rep["test_precision"]["hit"], rep["test_precision"]["n"]) == (2, 2)
     assert rep["test_zero_caller"]["hit"] == 0
+
+
+def test_an_import_alone_is_no_call(tmp_path: Path) -> None:
+    files = {
+        "lib.ts": "export function used() { return 1 }\nexport function idle() { return 2 }\nexport function top() { return 3 }\n",
+        "app.ts": 'import { idle, top, used } from "./lib"\ntop()\nexport function run() { return used() }\nexport const handlers = [idle]\n',
+    }
+    g = build_graph(tmp_path, files)
+    into = {(e.source_id, e.target_id) for e in g.iter_edges() if e.type == EdgeType.CALLS}
+    assert into == {("app.ts:app.ts:File", "lib.ts:top:Function"), ("app.ts:run:Function", "lib.ts:used:Function")}
+    assert _metadata(_node(g, "lib.ts:idle:Function"))["dead_status"] == "alive"  # imported, so used
+
+
+def test_a_class_field_that_holds_a_function_is_a_method(tmp_path: Path) -> None:
+    files = {
+        "app.ts": """export class Reply {
+  text() { return "" }
+}
+export class App {
+  count = 1
+  static make = function () { return new App() }
+  #load = async (n: number) => helper(n)
+  request = (path: string): Reply => {
+    this.#load(1)
+    return new Reply()
+  }
+}
+function helper(n: number) { return n }
+""",
+        "use.ts": 'import { App } from "./app"\nexport function run() {\n  const app = new App()\n  App.make()\n  return app.request("/").text()\n}\n',
+    }
+    g = build_graph(tmp_path, files)
+    calls = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in g.iter_edges() if e.type == EdgeType.CALLS}
+    assert {
+        ("run", "App.request"),
+        ("run", "App.make"),
+        ("run", "Reply.text"),
+        ("App.request", "App.#load"),
+        ("App.#load", "helper"),
+    } <= calls
+    load = _node(g, "app.ts:App.#load:Method")
+    assert (load.is_async, load.parameters) == (True, "(n: number)")
+    assert _metadata(_node(g, "app.ts:App.make:Method"))["is_static"] is True
+    assert g.get_node("app.ts:App.count:Method") is None
+
+
+def test_comments_after_the_word_import_take_no_longer(tmp_path: Path) -> None:
+    files = {
+        "a.ts": f"import {'/* why */ ' * 40}{{ b }} from './b'\nexport function one() {{ return b() }}\n",
+        "b.ts": "export function b() { return 1 }\n",
+    }
+    assert _calls(tmp_path, files, "b.ts") == {"one": {"b"}}
+
+
+def test_re_exports_and_dynamic_imports_link_their_files(tmp_path: Path) -> None:
+    files = {
+        "lib.ts": "export function a() { return 1 }\nexport function b() { return 2 }\nexport interface T { x: 1 }\n",
+        "stars.ts": "export const S = 1\n",
+        "both.ts": "export function used() { return 1 }\n",
+        "lazy.ts": "export function late() { return 1 }\n",
+        "page.ts": "export const Page = 1\n",
+        "index.ts": 'import { used } from "./both"\nexport { a, b as c, type T } from "./lib"\nexport * from "./stars"\nexport { used } from "./both"\nused()\n',
+        "app.ts": 'const lazy = (load: unknown) => load\nlazy(() => import("./page"))\n'
+        'export async function run(name: string) {\n  const { late } = await import("./lazy")\n  await import(`./${name}`)\n  return late()\n}\n',
+    }
+    g = build_graph(tmp_path, files)
+    links = {(e.source_id.split(":")[0], e.target_id.split(":", 1)[1], str(e.type)): e.metadata for e in g.iter_edges()}
+    for target in ("lib.ts:File", "a:Function", "b:Function", "stars.ts:File", "both.ts:File"):
+        assert links["index.ts", target, "IMPORTS"]["reexport"] is True
+    assert "deferred" not in links["index.ts", "lib.ts:File", "IMPORTS"]
+    assert links["index.ts", "T:Interface", "USES_TYPE"]["reexport"] is True
+    for target in ("page.ts:File", "lazy.ts:File", "late:Function"):
+        assert links["app.ts", target, "IMPORTS"]["deferred"] is True
+
+
+def test_a_name_reused_in_a_block_keeps_to_that_block(tmp_path: Path) -> None:
+    files = {
+        "lib.ts": "export class A { go() {} }\nexport class B { go() {} }\nexport function load() {}\n",
+        "use.ts": """import { A, B, load } from "./lib"
+export function inside() { const x = new A(); { const x = new B(); x.go() } }
+export function after() { const x = new A(); { const x = new B(); String(x) } x.go() }
+export function branch(f: boolean) { const x = new A(); if (f) { const x = new B(); String(x) } x.go() }
+export function loop(xs: B[]) { const x = new A(); for (const x of xs) { String(x) } x.go() }
+export function counted() { const x = new A(); for (let x = new B(); ; ) { String(x) } x.go() }
+export function cases(k: number) { const x = new A(); switch (k) { case 1: const x = new B(); String(x) } x.go() }
+export function handler() { const x = new A(); try { load() } catch (x) { x.go() } }
+export function hoisted() { { var x = new B() } x.go() }
+export function local() { { const load = () => 1; load() } }
+export function imported() { { const load = () => 1; String(load) } load() }
+""",
+    }
+    g = build_graph(tmp_path, files)
+    calls: dict[str, set[str]] = {}
+    for e in g.iter_edges():
+        if e.type == EdgeType.CALLS and e.metadata["call_kind"] == "call":
+            calls.setdefault(e.source_id.split(":")[1], set()).add(e.target_id.split(":")[1])
+    assert calls == {
+        "inside": {"B.go"},
+        "after": {"A.go"},
+        "branch": {"A.go"},
+        "loop": {"A.go"},
+        "counted": {"A.go"},
+        "cases": {"A.go"},
+        "handler": {"load"},
+        "hoisted": {"B.go"},
+        "local": {"local.load"},
+        "imported": {"load"},
+    }
+
+
+def test_a_class_field_with_a_function_type_is_a_method(tmp_path: Path) -> None:
+    files = {
+        "types.ts": """import type { App } from "./app"
+export interface Route {
+  (path: string): App
+  <T>(path: string, handler: T): App
+}
+export type Handler = (() => App) | undefined
+export interface Options { strict: boolean }
+""",
+        "app.ts": """import type { Handler, Options, Route } from "./types"
+export function match(): App { return new App() }
+export class App {
+  get!: Route
+  missing?: Handler
+  find: typeof match = match
+  options!: Options
+  router!: Map<string, string>
+}
+""",
+        "use.ts": """import { App } from "./app"
+export function chained() { return new App().get("/").get("/x").missing() }
+export function typed(app: App) { app.find().get("/") }
+""",
+    }
+    g = build_graph(tmp_path, files)
+    calls = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in g.iter_edges() if e.type == EdgeType.CALLS}
+    assert {("chained", "App.get"), ("chained", "App.missing"), ("typed", "App.find"), ("typed", "App.get")} <= calls
+    methods = {n.name for n in g.iter_nodes() if n.kind == NodeKind.METHOD}
+    assert methods == {"get", "missing", "find"}  # a field that holds data is no method
+    assert _metadata(_node(g, "app.ts:App.get:Method"))["dead_status"] == "alive"
+
+
+def test_a_call_through_an_interface_links_the_member_it_declares(tmp_path: Path) -> None:
+    files = {
+        "store.ts": """export interface Store {
+  size: number
+  load(id: string): Row
+  save: (row: Row) => void
+}
+export type Row = { touch(): void }
+export class Disk implements Store {
+  size = 0
+  load(id: string): Row { return { touch() {} } }
+  save = (row: Row) => {}
+}
+""",
+        "use.ts": 'import type { Store } from "./store"\nexport function run(s: Store) {\n  s.save(s.load("1"))\n  s.load("2").touch()\n}\n',
+    }
+    g = build_graph(tmp_path, files)
+    calls = {e.target_id for e in g.iter_edges() if e.type == EdgeType.CALLS and e.source_id == "use.ts:run:Function"}
+    assert calls == {"store.ts:Store.load:Method", "store.ts:Store.save:Method", "store.ts:Row.touch:Method"}
+    assert g.get_node("store.ts:Store.size:Method") is None
+    assert _metadata(_node(g, "store.ts:Store.load:Method"))["dead_status"] == "alive"
+    owners = {e.source_id for e in g.iter_edges() if e.type == EdgeType.DEFINES and e.target_id == "store.ts:Store.save:Method"}
+    assert owners == {"store.ts:Store:Interface"}
+
+
+def test_functions_and_classes_inside_functions_are_symbols(tmp_path: Path) -> None:
+    files = {
+        "lib.ts": "export function save() {}\nexport class Base { stop() {} }\n",
+        "make.ts": """import { Base, save } from "./lib"
+export function make() {
+  start()
+  const flush = async (n: number): Promise<Base> => { save(); return new Base() }
+  function start() { flush(1).then((b) => b) }
+  class Timer extends Base {
+    tick() { const step = () => save(); step() }
+  }
+  new Timer().tick()
+  return { flush, run: start, stop() {} }
+}
+export async function use() { const m = make(); (await m.flush(1)).stop(); m.run(); m.stop() }
+""",
+        "a.test.ts": """import { save } from "./lib"
+describe("save", () => {
+  const helper = () => save()
+  it("one", () => { helper() })
+  it("two", () => {
+    const helper = () => 1
+    helper()
+  })
+})
+""",
+    }
+    g = build_graph(tmp_path, files)
+    calls = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in g.iter_edges() if e.type == EdgeType.CALLS}
+    assert calls >= {
+        ("make", "make.start"),
+        ("make.start", "make.flush"),
+        ("make.flush", "save"),
+        ("make.flush", "Base"),
+        ("make", "make.Timer"),
+        ("make", "make.Timer.tick"),
+        ("make.Timer.tick", "make.Timer.tick.step"),
+        ("make.Timer.tick.step", "save"),
+        ("use", "make.flush"),
+        ("use", "make.start"),
+        ("use", "make"),
+        ("a.test.ts", "helper#3"),
+        ("a.test.ts", "helper#6"),
+        ("helper#3", "save"),
+    }
+    assert ("make", "save") not in calls and ("a.test.ts", "save") not in calls
+    flush = _node(g, "make.ts:make.flush:Function")
+    assert (flush.name, flush.is_async, flush.parameters) == ("flush", True, "(n: number)")
+    assert _metadata(flush)["nested_in"] == "make.ts:make:Function"
+    assert _metadata(_node(g, "a.test.ts:helper#3:Function"))["nested_in"] == "a.test.ts:a.test.ts:File"
+
+
+def test_a_callback_parameter_has_the_type_its_place_declares(tmp_path: Path) -> None:
+    files = {
+        "types.ts": """export class Ctx { json() {} }
+export class Row { save() {} }
+export type Next = () => Promise<void>
+export type Handler<E = any> = (c: Ctx, next: Next) => void
+export type Middleware = (c: Ctx, next: Next) => Promise<void>
+export type H = Handler | Middleware
+export interface Route {
+  (path: string, handler: H): App
+  <M extends H>(handler: M): App
+  (...handlers: [H, H & Handler]): App
+}
+export interface Options { onError?: (c: Ctx) => void; label(c: Ctx): string }
+export class App {
+  get!: Route
+  each(run: (row: Row) => void): void
+  each(run: (row: Ctx) => void, all: boolean): void
+  each(run: any): void {}
+}
+export function on(run: (c: Ctx) => void): void
+export function on(run: (r: Row) => void): void
+export function on(run: any): void {}
+export function setup(options: Options) {}
+""",
+        "use.ts": """import { App, Ctx, Handler, on, setup } from "./types"
+import type { Middleware } from "./types"
+const app = new App()
+export const path = () => { app.get("/", (c) => c.json()) }
+export const only = () => { app.get((c) => { c.json() }) }
+export const pair = () => { app.get(async (a, next) => next(), (b) => b.json()) }
+export const typed: Handler = (c) => c.json()
+export const returned = (): Middleware => async (c, next) => { c.json() }
+export const option = () => { setup({ onError: (c) => c.json(), label(c) { c.json(); return "" } }) }
+export const arity = () => { app.each((row) => row.save()) }
+export const disagree = () => { on((x) => x.json()) }
+export const own = () => { app.get("/", (c: any) => c.json()) }
+""",
+    }
+    g = build_graph(tmp_path, files)
+    calls: dict[str, set[str]] = {}
+    for e in g.iter_edges():
+        if e.type == EdgeType.CALLS and e.target_id.split(":")[1] in ("Ctx.json", "Row.save"):
+            calls.setdefault(e.source_id.split(":")[1], set()).add(e.target_id.split(":")[1])
+    json = {"Ctx.json"}
+    # `disagree`: its overloads give two types, and only the compiler says which one, so its link is not certain
+    assert {
+        e.confidence for e in g.iter_edges() if e.type == EdgeType.CALLS and ":disagree:" in e.source_id and ":Ctx." in e.target_id
+    } == {0.5}
+    del calls["disagree"]
+    assert calls == {"path": json, "only": json, "pair": json, "typed": json, "returned": json, "option": json, "arity": {"Row.save"}}
+
+
+def _calls(tmp_path: Path, files: dict[str, str], of: str, sure: bool = True) -> dict[str, set[str]]:
+    """Caller -> what it calls in file *of*, as ``Class.method`` or ``function``: the links the tracer is sure of, or the
+    others."""
+    out: dict[str, set[str]] = {}
+    for e in build_graph(tmp_path, files).iter_edges():
+        if e.type == EdgeType.CALLS and (e.confidence >= 0.7) == sure and e.target_id.startswith(of + ":"):
+            out.setdefault(e.source_id.split(":")[1], set()).add(e.target_id.split(":")[1])
+    return out
+
+
+_TWO = """export class A { go() { return "A" } }
+export class B { go() { return "B" } }
+"""
+
+
+def test_the_arguments_choose_the_overload_where_no_type_checker_is_needed(tmp_path: Path) -> None:
+    """How many arguments there are, and a function where none is taken, rule an overload out. Which value a literal
+    is does not: every overload that is left is a possible link."""
+    files = {
+        "two.ts": _TWO,
+        "make.ts": """import { A, B } from "./two"
+export function make(k: 10, run: (b: B) => string): B
+export function make(k: number, run: (a: A) => string): A
+export function make(k: any, run: any): any { return run(k) }
+export async function open(): Promise<Factory> { return {} as Factory }
+export interface Factory { get(k: "a"): A; get(k: "b"): B; get(run: () => void): B; get(k: string, twice: boolean): A }
+export class Kid extends A {}
+export function same(k: "a"): A
+export function same(k: "b"): Kid
+export function same(k: any): any { return k }
+""",
+        "use.ts": """import { Factory, make, open, same } from "./make"
+export function hex() { return make(0xa, (x) => x.go()) }
+export function result() { return make(1_0, () => "").go() }
+export function literal(f: Factory) { return f.get("\\x62").go() }
+export function byKind(f: Factory) { return f.get(() => {}).go() }
+export function byCount(f: Factory) { return f.get("a", true).go() }
+export function inherited() { return same("b").go() }
+export async function later() { return (await open()).get("a").go() }
+""",
+    }
+    both = {"A.go", "B.go"}
+    assert _calls(tmp_path / "sure", files, "two.ts") == {"byKind": {"B.go"}, "byCount": {"A.go"}, "inherited": {"A.go"}}
+    assert _calls(tmp_path / "other", files, "two.ts", sure=False) == {"hex": both, "result": both, "literal": both, "later": both}
+
+
+def test_a_type_declared_in_a_function_is_not_the_built_in(tmp_path: Path) -> None:
+    files = {
+        "two.ts": """export class A { go() { return "A" } }
+export class B extends A { go() { return "B" } }
+""",
+        "use.ts": """import { A, B } from "./two"
+export function array() { type Array<T> = B[]; const xs: Array<A> = [new B()]; return xs[0].go() }
+export function set() { type Set<T> = B[]; const xs: Set<A> = [new B()]; for (const x of xs) return x.go() }
+export function map() { type Map<K, V> = { get(k: K): B }; const m: Map<string, A> = { get: () => new B() }; return m.get("k").go() }
+export async function promise() { type Promise<T> = B; const x: Promise<A> = new B(); return (await x).go() }
+export function cases(k: number, xs: Array<A>) { switch (k) { case 1: type Array<T> = B[]; default: let ys: Array<A>; return ys[0].go() } }
+export function builtIn() { const xs: Array<A> = []; return xs[0].go() }
+""",
+    }
+    assert {c: t for c, t in _calls(tmp_path, files, "two.ts").items() if "A.go" in t} == {"builtIn": {"A.go"}}
+
+
+def test_a_file_with_its_own_require_loads_nothing_through_it(tmp_path: Path) -> None:
+    own = {
+        "declared.ts": "function require(name: string) { return { read: () => name } }",
+        "value.ts": "const require = (name: string) => ({ read: () => name })",
+        "imported.ts": 'import { load as require } from "./own"',
+        "unpacked.ts": 'const { require } = { require: (name: string) => ({ read: () => "local" }) }',
+        "renamed.ts": "const { load: [require] } = own",
+        "defaulted.ts": "const { require = own } = options",
+        "rest.ts": "const [, ...require] = own",
+    }
+    made = {
+        "node.mjs": 'import { createRequire } from "node:module"\nconst require = createRequire(import.meta.url)',
+        "whole.mjs": 'import module from "node:module"\nconst require = module.createRequire(import.meta.url)',
+        "late.mjs": 'const { createRequire: make } = await import("node:module")\nconst require = make(import.meta.url)',
+    }
+    use = '\nconst { read } = require("./lib")\nexport function run() { return read() }\n'
+    files = {
+        "lib.ts": "export function read() { return 1 }\n",
+        **{name: text + use for name, text in own.items()},
+        **{name: text + use for name, text in made.items()},
+        "plain.js": use,
+    }
+    g = build_graph(tmp_path, files)
+    into = {
+        (e.type, e.source_id.split(":")[0]) for e in g.iter_edges() if e.target_id == "lib.ts:read:Function" and e.type != EdgeType.DEFINES
+    }
+    assert into == {(t, f) for t in (EdgeType.CALLS, EdgeType.IMPORTS) for f in (*made, "plain.js")}
+
+
+def test_a_variable_that_can_hold_two_classes_links_to_neither(tmp_path: Path) -> None:
+    files = {
+        "two.ts": _TWO,
+        "use.ts": """import { A, B } from "./two"
+export function loop() { let x: A | B = new A(); for (x of [new B()]) {} return x.go() }
+export function plain() { let x: A | B = new A(); x = new B(); return x.go() }
+export function list() { let x: A | B = new A(); [x] = [new B()]; return x.go() }
+export function object() { let x: A | B = new A(); ({ x } = { x: new B() }); return x.go() }
+export function callback() { let x: A | B = new A(); const set = () => { x = new B() }; set(); return x.go() }
+export function either(f: boolean) { const x = f ? new A() : new B(); return x.go() }
+export function same(f: boolean) { const x = f ? new B() : new B(); return x.go() }
+export function maybe(f: boolean) { const x = f ? new B() : null; return x?.go() }
+export function once() { let x: A | B = new B(); return x.go() }
+export function shadowed() { let x: A | B = new B(); for (const x of [1]) {} return x.go() }
+let top: A | B = new A()
+export function swap() { top = new B() }
+export function useTop() { return top.go() }
+""",
+    }
+    calls = _calls(tmp_path, files, "two.ts")
+    assert {k: v & {"A.go", "B.go"} for k, v in calls.items() if v & {"A.go", "B.go"}} == {
+        k: {"B.go"} for k in ("same", "maybe", "once", "shadowed")
+    }
+
+
+def test_two_inner_functions_of_one_name_stay_two(tmp_path: Path) -> None:
+    files = {
+        "sides.ts": "export function left() {}\nexport function right() {}\n",
+        "use.ts": """import { left, right } from "./sides"
+export function choose(flag: boolean) {
+  if (flag) {
+    function run() { return left() }
+    return run()
+  } else {
+    function run() { return right() }
+    return run()
+  }
+}
+""",
+    }
+    assert _calls(tmp_path, files, "sides.ts") == {"choose.run": {"left"}, "choose.run#7": {"right"}}
+
+
+def test_factory_members_link_to_the_function_they_hold(tmp_path: Path) -> None:
+    files = {
+        "make.ts": """export function left() {}
+export function right() {}
+export function twice() { function work() {} return { start: work, run: work } }
+export function outside() { return { run: left, own() {} } }
+export function either(f: boolean) { if (f) return { run: left }; return { run: right } }
+""",
+        "use.ts": """import { either, outside, twice } from "./make"
+export function start() { twice().start() }
+export function run() { twice().run() }
+export function outer() { outside().run() }
+export function own() { outside().own() }
+export function unsure() { either(true).run() }
+""",
+    }
+    assert _calls(tmp_path, files, "make.ts") == {
+        "start": {"twice", "twice.work"}, "run": {"twice", "twice.work"}, "outer": {"outside", "left"}, "own": {"outside", "outside.own"}, "unsure": {"either"},
+    }  # fmt: skip
+
+
+def test_undefined_can_be_a_name_of_the_code(tmp_path: Path) -> None:
+    files = {
+        "a.ts": """export class A { go() { return 1 } }
+export function local(undefined: any, f: boolean) { const x = f ? undefined : new A(); return x.go() }
+export function plain(f: boolean) { const x = f ? undefined : new A(); return x.go() }
+""",
+    }
+    calls = _calls(tmp_path, files, "a.ts")
+    assert {user for user, used in calls.items() if "A.go" in used} == {"plain"}
+
+
+def test_a_var_in_a_block_is_a_name_of_the_whole_file(tmp_path: Path) -> None:
+    body = """
+export class A { go() { return 1 } }
+export function use() { const x = true ? undefined : new A(); return x.go() }
+export function all() { const xs = new Map<string, A>(); return xs.get("a").go() }
+"""
+    hidden = {
+        "block": "if (true) { var undefined = {} as any; var Map = {} as any }",
+        "loop": "for (var undefined of [1]) { for (var Map = 1; ; ) {} }",
+        "elsewhere": "function other() { if (true) { var undefined = {} as any; var Map = 1 } }",
+    }
+    users = {}
+    for name, start in hidden.items():
+        calls = _calls(tmp_path / name, {"a.ts": start + body}, "a.ts")
+        users[name] = {user for user, used in calls.items() if "A.go" in used}
+    assert users == {"block": set(), "loop": set(), "elsewhere": {"use", "all"}}
+
+
+def test_an_argument_of_type_void_can_be_left_out(tmp_path: Path) -> None:
+    files = {
+        "make.ts": """export class A { go() {} }
+export class B { go() {} }
+type Nothing = void
+export function plain(x: void): A
+export function plain(x?: string): B
+export function plain(x: any): any { return x }
+export function named(x: number | Nothing): A
+export function named(x?: string): B
+export function named(x: any): any { return x }
+export function needed(x: number): A
+export function needed(x?: string): B
+export function needed(x: any): any { return x }
+""",
+        "use.ts": """import { named, needed, plain } from "./make"
+export function one() { plain().go() }
+export function two() { named().go() }
+export function three() { needed().go() }
+""",
+    }
+    calls = {user: {u for u in used if "." in u} for user, used in _calls(tmp_path, files, "make.ts").items()}
+    assert calls == {"one": set(), "two": set(), "three": {"B.go"}}
+
+
+def test_the_classes_of_a_file_are_looked_up_in_one_walk(tmp_path: Path, monkeypatch) -> None:
+    walks: list[str] = []
+    walk = TsCallTracer.class_nodes
+    monkeypatch.setattr(TsCallTracer, "class_nodes", staticmethod(lambda m: walks.append(m.path) or walk(m)))
+    inner = "".join(f"  class C{i} {{ constructor() {{ start() }} }}\n  function f{i}() {{ return new C{i}() }}\n" for i in range(20))
+    calls = _calls(tmp_path, {"a.ts": f"function start() {{}}\nexport function all() {{\n{inner}}}\n"}, "a.ts")
+    assert calls["all.C7"] == {"all.C7.constructor"}
+    assert len(walks) == 1
+
+
+_MAKE = """export function make() {
+  function read() { return 3 }
+  const held = () => 4
+  return { set: () => 1, reset() { return 2 }, late: function () { return 5 }, read, held, get size() { return 6 } }
+}
+"""
+
+
+def test_a_call_on_a_built_object_goes_to_the_function_it_holds(tmp_path: Path) -> None:
+    names = ("set", "reset", "late", "read", "held", "size")
+    uses = "".join(f"export function use_{n}() {{ return api.{n}() }}\n" for n in names)
+    files = {"make.ts": _MAKE + "export const api = make()\n", "use.ts": 'import { api } from "./make"\n' + uses}
+    held = {f"use_{n}": {f"make.{n}"} for n in names if n != "size"}  # what a getter gives is not known
+    assert _calls(tmp_path / "sure", files, "make.ts") == {"make.ts": {"make"}, **held}
+    assert _calls(tmp_path / "possible", files, "make.ts", sure=False) == {}
+
+
+def test_members_of_one_name_do_not_stand_for_each_other(tmp_path: Path) -> None:
+    files = {
+        "make.ts": """export function pick(f: boolean) { const go = () => 1; return { go: () => 2 } }
+export function either(f: boolean) { if (f) return { go: () => 1 }; return { go: () => 2 } }
+export function deep() { return { inner: { go: () => 1 } } }
+""",
+        "use.ts": """import { deep, either, pick } from "./make"
+export function one() { return pick(true).go() }
+export function two() { return either(true).go() }
+export function three() { return deep().inner.go() }
+""",
+    }
+    graph = build_graph(tmp_path, files)
+    calls = {(e.source_id.split(":")[1], e.target_id) for e in graph.iter_edges() if e.type == EdgeType.CALLS and "use.ts" in e.source_id}
+    assert {(user, used) for user, used in calls if "." in used.split(":")[1]} == {("one", "make.ts:pick.go#1:Function")}
+
+
+def test_a_cast_decides_what_a_function_returns(tmp_path: Path) -> None:
+    files = {
+        "make.ts": """export type Store = { save: () => number }
+export function cast() { return { save() { return 1 } } as Store }
+export const arrow = () => ({ save: () => 1 }) as Store
+export function kept() { return { save() { return 1 } } as const }
+export function mixed(f: boolean) { if (f) return { save() { return 1 } }; return other() as Store }
+declare function other(): unknown
+""",
+        "use.ts": """import { arrow, cast, kept, mixed } from "./make"
+export function one() { return cast().save() }
+export function two() { return arrow().save() }
+export function three() { return kept().save() }
+export function four() { return mixed(true).save() }
+""",
+    }
+    calls = {user: {u for u in used if "." in u} for user, used in _calls(tmp_path, files, "make.ts").items()}
+    assert calls == {"one": {"Store.save"}, "two": {"Store.save"}, "three": {"kept.save"}, "four": set()}
+
+
+def test_the_last_member_of_a_name_is_the_one_an_object_holds(tmp_path: Path) -> None:
+    built = {
+        "after": "{ send() { return 1 }, ...newer }",
+        "before": "{ ...newer, send() { return 1 } }",
+        "computed": "{ send() { return 1 }, [name]: () => 2 }",
+        "twice": "{ send: old, send() { return 1 } }",
+        "getter": "{ send() { return 1 }, get send() { return old } }",
+    }
+    returns = {
+        "cached": "if (f) return newer; return { send() { return 1 } }",
+        "nothing": "if (f) return null; return { send() { return 1 } }",
+        "absent": "if (f) return undefined; return { send() { return 1 } }",
+        "inherited": "if (f) return { __proto__: newer }; return { send() { return 1 } }",
+        "lacking": "if (f) return { other: 1 }; return { send() { return 1 } }",
+        "hidden": "if (f) return { ...newer }; return { send() { return 1 } }",
+        "chosen": "return f ? { send: old } : { send: old }",
+    }
+    bodies = {**{k: f"return {v}" for k, v in built.items()}, **returns}
+    files = {
+        "make.ts": "const newer = { send() { return 2 } }\nexport const name = 'send'\nfunction old() { return 0 }\n"
+        + "".join(f"export function {k}(f: boolean) {{\n  {v}\n}}\n" for k, v in bodies.items()),
+        "use.ts": f"import {{ {', '.join(bodies)} }} from './make'\n"
+        + "".join(f"export function use_{k}() {{ return {k}(true)?.send() }}\n" for k in bodies),
+    }
+    own = {f"use_{k}": {k, f"{k}.send"} for k in ("before", "twice", "nothing", "absent")}
+    unsure = {f"use_{k}": {k} for k in ("after", "computed", "getter", "cached", "hidden", "inherited", "lacking")}
+    assert _calls(tmp_path / "sure", files, "make.ts") == {**own, **unsure, "use_chosen": {"chosen", "old"}}
+    assert _calls(tmp_path / "possible", files, "make.ts", sure=False) == {"use_cached": {"cached.send"}}
+
+
+def test_an_object_holds_the_nearest_thing_of_a_name(tmp_path: Path) -> None:
+    files = {
+        "make.ts": """export function send() { return 0 }
+export function given(send: any) { return { send } }
+export function taken(o: any) { const { send } = o; return { send } }
+export function block(o: any) { if (o) { let send = o.x; return { send: send } } return { send: send } }
+export function caught() { try { return null } catch (send) { return { send } } }
+export function own() { return { send } }
+export function named(undefined: any, f: boolean) { if (f) return undefined; return { send } }
+""",
+        "use.ts": """import { block, caught, given, named, own, taken } from "./make"
+export function one() { return given(1).send() }
+export function two() { return taken(1).send() }
+export function three() { return block(1).send() }
+export function four() { return caught().send() }
+export function five() { return own().send() }
+export function six() { return named({}, true).send() }
+""",
+    }
+    calls = _calls(tmp_path, files, "make.ts")
+    assert {user for user, used in calls.items() if "send" in used} == {"five"}
+
+
+def test_a_function_of_the_factory_is_found_in_its_own_block(tmp_path: Path) -> None:
+    files = {
+        "make.ts": """export function hoisted() { return { send }; function send() { return 1 } }
+export function constant() { const send = () => 1; return { go: send } }
+export function other(o: any) { if (o.a) { const send = () => 1; send() } const send = o.b; return { send } }
+export function changed(o: any) { let send = () => 1; send = o.b; return { send } }
+""",
+        "use.ts": """import { changed, constant, hoisted, other } from "./make"
+export function one() { return hoisted().send() }
+export function two() { return constant().go() }
+export function three() { return other({}).send() }
+export function four() { return changed({}).send() }
+""",
+    }
+    calls = {user: {u for u in used if "." in u} for user, used in _calls(tmp_path, files, "make.ts").items()}
+    assert calls == {"one": {"hoisted.send"}, "two": {"constant.send"}, "other": {"other.send"}, "three": set(), "four": set()}
+
+
+def test_a_generator_and_an_async_function_do_not_return_what_they_write(tmp_path: Path) -> None:
+    files = {
+        "make.ts": """export function* steps() { yield 1; return { next() { return 5 } } }
+export async function later() { return { then() { return 1 }, go() { return 1 } } }
+""",
+        "use.ts": """import { later, steps } from "./make"
+export function one() { return steps().next() }
+export function two() { return later().then() }
+export async function three() { return (await later()).go() }
+""",
+    }
+    calls = _calls(tmp_path, files, "make.ts")
+    assert calls == {"one": {"steps"}, "two": {"later"}, "three": {"later", "later.go"}}
+
+
+def _references(tmp_path: Path, files: dict[str, str]) -> set[tuple[str, str, bool]]:
+    """(user, used, whether the used one built the value) of every REFERENCES link."""
+    return {
+        (e.source_id.split(":")[1], e.target_id.split(":")[1], bool((e.metadata or {}).get("built_by")))
+        for e in build_graph(tmp_path, files).iter_edges()
+        if e.type == EdgeType.REFERENCES
+    }
+
+
+def test_a_value_depends_on_what_built_it_and_its_users_on_the_value(tmp_path: Path) -> None:
+    files = {
+        "make.ts": _MAKE + "export const api = make()\nexport const alias = api\n",
+        "use.ts": """import * as all from "./make"
+import { alias, api } from "./make"
+export function apply() { return api.set() }
+export function second() { return alias.set() }
+export function space() { return all.api.set() }
+export function other(api: any) { return api.set() }
+export function inner() { const api = 1; return api }
+""",
+    }
+    assert _references(tmp_path / "links", files) == {
+        ("api", "make", True), ("alias", "api", False), ("apply", "api", False), ("second", "alias", False), ("space", "api", False),
+    }  # fmt: skip
+    # The module's code calls make when it loads, whether or not anyone reads the value.
+    assert {k for k, v in _calls(tmp_path / "calls", files, "make.ts").items() if "make" in v} == {"make.ts"}
+
+
+def test_impact_reaches_the_users_of_a_built_value_and_callers_does_not_name_them(tmp_path: Path) -> None:
+    files = {
+        "store.ts": "export function make() { return { save() { return 1 } } }\nexport const api = make()\n",
+        "bill.ts": "import { api } from './store'\nexport function apply() { return api.save() }\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    _git_repo(tmp_path)
+    db = tmp_path / "out" / "graph.db"
+    _build(tmp_path, tmp_path, db)
+
+    def rows(command: str) -> dict[str, set[str]]:
+        result = CliRunner().invoke(cli, [command, "make", "--json", "--db", str(db), "--repo", str(tmp_path)])
+        assert result.exit_code == 0, result.output
+        answer = json.loads(result.output)
+        groups = answer.get("tiers", answer)
+        return {k: {row["name"] for row in v} for k, v in groups.items() if isinstance(v, list)}
+
+    impact, callers = rows("impact"), rows("callers")
+    assert impact["will_break"] == {"store.ts", "api"} and "apply" in impact["likely_affected"]
+    assert "store.ts" in callers["callers"] and "apply" not in callers["callers"]
+
+
+def test_the_users_of_a_value_that_is_no_symbol_depend_on_what_built_it(tmp_path: Path) -> None:
+    files = {
+        "make.ts": _MAKE
+        + """export const { set, reset: again } = make()
+const hidden = make()
+export function inside() { return hidden.set() }
+const passed = hidden
+export default passed
+""",
+        "use.ts": """import passed, { again, set } from "./make"
+export function a() { return set() }
+export function b() { return again() }
+export function c() { return passed.set() }
+export function d(x = passed) { return x }
+""",
+    }
+    assert _references(tmp_path, files) == {(user, "make", True) for user in ("inside", "a", "b", "c", "d")}
+
+
+def test_what_runs_at_load_is_used_though_nobody_reads_the_value(tmp_path: Path) -> None:
+    files = {"main.ts": "function startServer() { return 1 }\nfunction unused() { return 1 }\nexport const server = startServer()\n"}
+    status = {n.name: (n.metadata or {}).get("dead_status") for n in build_graph(tmp_path, files).iter_nodes()}
+    assert status["startServer"] not in ("dead", "suspected") and status["unused"] == "dead"
+
+
+def test_a_call_on_a_module_imported_on_the_spot(tmp_path: Path) -> None:
+    files = {
+        "lib.ts": "export function left() {}\n",
+        "use.ts": 'export async function read() { return (await import ("./lib")).left() }\n',
+    }
+    assert _calls(tmp_path, files, "lib.ts") == {"read": {"left"}}
+    deferred = [
+        e for e in build_graph(tmp_path / "again", files).iter_edges() if e.type == EdgeType.IMPORTS and (e.metadata or {}).get("deferred")
+    ]
+    assert [(e.source_id.split(":")[0], e.target_id.split(":")[0]) for e in deferred] == [("use.ts", "lib.ts")]
+
+
+def test_a_constructed_class_links_to_the_constructor_it_runs(tmp_path: Path) -> None:
+    files = {
+        "k.ts": """export class Base { constructor(a: number) {} }
+export class Kid extends Base {}
+export class Own extends Base { constructor() { super(1) } }
+export class Plain {}
+export class Unused { constructor() {} }
+""",
+        "use.ts": """import { Kid, Own, Plain } from "./k"
+export function kid() { return new Kid(1) }
+export function own() { return [new Own(), new Own()] }
+export function plain() { return new Plain() }
+""",
+        "m.py": "class P:\n    def __init__(self):\n        pass\n\n\ndef make():\n    return P()\n",
+    }
+    graph = build_graph(tmp_path, files)
+    inits = [
+        (e.source_id.split(":")[1], e.target_id.split(":")[1])
+        for e in graph.iter_edges()
+        if (e.metadata or {}).get("resolution_tier") == "constructor_init"
+    ]
+    assert sorted(inits) == [("Base", "Base.constructor"), ("Kid", "Base.constructor"), ("Own", "Own.constructor"), ("P", "P.__init__")]
+
+
+def test_a_callback_is_typed_by_the_argument_it_is(tmp_path: Path) -> None:
+    files = {
+        "two.ts": _TWO,
+        "take.ts": """import { A, B } from "./two"
+import type { Handler } from "elsewhere"
+export function both(cb: (a: A, b: B) => string) { return cb(new A(), new B()) }
+export function last(k: string, prev: (a: A) => string, cb: (b: B) => string) { return cb(new B()) }
+export type Visit<A> = (v: A) => string
+export type Hold<F extends (a: A) => string> = F
+export function pick(k: string | (() => void), cb: (b: B) => string): string
+export function pick(k: number, cb: (a: A) => string): string
+export function pick(k: any, cb: any): string { return cb(k) }
+export function partly(cb: ((a: A) => string) | Handler) {}
+export function given<F extends (a: A) => string>(cb: F) {}
+export function rest(...cbs: [(a: A) => string, (b: B) => string]) {}
+export function open(...cbs: [(a: A) => string, ...((b: B) => string)[]]) {}
+export function closed(...cbs: [...((a: A) => string)[], (b: B) => string]) {}
+export function many(k: string, ...cbs: [(a: A) => string]): void
+export function many(k: string, ...cbs: [(a: A) => string, (b: B) => string]): void
+export function many(...all: any[]) {}
+""",
+        "use.ts": """import { A, B } from "./two"
+import { both, closed, given, last, many, open, partly, pick, rest, Hold, Visit } from "./take"
+const pair: [string, (a: A) => string] = ["a", (a) => "skip"]
+export function plain() { both((x) => x.go()) }
+export function comment() { both((/* payload */ x) => x.go()) }
+export function receiver() { both(function (this: void, x) { return x.go() }) }
+export function spread() { last(...pair, (v) => v.go()) }
+export function generic() { const visit: Visit<B> = (v) => v.go(); return visit }
+export function held() { const hold: Hold<(b: B) => string> = (v) => v.go(); return hold }
+export function union() { pick("b", (x) => x.go()) }
+export function number() { pick(1, (x) => x.go()) }
+export function unread() { partly((x) => x.go()) }
+export function inferred() { given((x) => x.go()) }
+export function written() { given<(b: B) => string>((x: any) => x.go()); given<(b: B) => string>((x) => x.go()) }
+export function second() { rest((a) => "", (b) => b.go()) }
+export function after() { open((a) => "", (b) => "", (b) => b.go()) }
+export function before() { closed((a) => "", (b) => b.go()) }
+export function counted() { many("k", (a) => a.go()); many("k", (a) => "", (b) => b.go()) }
+export function local() { class A { go() {} } const x: A = new A(); x.go() }
+""",
+    }
+    calls = {k: v & {"A.go", "B.go"} for k, v in _calls(tmp_path, files, "two.ts").items() if v & {"A.go", "B.go"}}
+    a, b = {"A.go"}, {"B.go"}
+    assert calls == {
+        "plain": a,
+        "comment": a,
+        "receiver": a,
+        "union": b,
+        "number": a,
+        "inferred": a,
+        "second": b,
+        "counted": a | b,
+        "after": b,
+    }
+
+
+def test_an_update_calls_members_of_files_that_did_not_change(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    files = {
+        "types.ts": "export class A { go() {} }\nexport type Handler = () => A\n",
+        "store.ts": 'import type { Handler } from "./types"\nexport interface Store { load: Handler }\n',
+        "page.ts": 'import type { Store } from "./store"\nexport function display(s: Store) { return s.load().go() }\n',
+    }
+    repo.mkdir()
+    for name, text in files.items():
+        (repo / name).write_text(text)
+
+    def commit() -> None:
+        for args in (["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x"]):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    def build(db: str, *flags: str) -> set[tuple[str, str]]:
+        args = ["build", "--repo", str(repo), "--frontend", str(repo), "--db", str(tmp_path / db / "graph.db"), *flags]
+        result = CliRunner().invoke(cli, args)
+        assert result.exit_code == 0, result.output
+        edges = load_graph(tmp_path / db).iter_edges()
+        return {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in edges if e.type == EdgeType.CALLS}
+
+    commit()
+    build("kept")
+    (repo / "page.ts").write_text("\n" + files["page.ts"])
+    commit()
+    assert build("kept", "--incremental") == build("fresh") == {("display", "Store.load"), ("display", "A.go")}
+
+
+def test_a_cast_replaces_the_type_and_satisfies_keeps_it(tmp_path: Path) -> None:
+    files = {
+        "two.ts": _TWO + "export interface Shape { go(): string }\n",
+        "use.ts": """import { A, B, Shape } from "./two"
+export function cast() { return (new A() as unknown as B).go() }
+export function angle() { return (<B>(<unknown>new A())).go() }
+export function unread() { return (new A() as Record<string, () => string>).go() }
+export function loose() { return (new A() as any).go() }
+export function constant() { return (new A() as const).go() }
+export function satisfied() { return (new A() satisfies Shape).go() }
+""",
+    }
+    calls = {k: v - {"A", "B"} for k, v in _calls(tmp_path, files, "two.ts").items() if v - {"A", "B"}}
+    assert calls == {"cast": {"B.go"}, "angle": {"B.go"}, "loose": {"A.go"}, "constant": {"A.go"}, "satisfied": {"A.go"}}
+
+
+def test_a_tag_in_an_inner_function_links_to_no_namesake(tmp_path: Path) -> None:
+    files = {
+        "other/list.ts": "export interface Message { text: string }\n",
+        "app/message.tsx": "export function Message() { return <p /> }\n",
+        "app/page.tsx": """import { Message } from "./message"
+export function Home() {
+  const send = () => { return <Message /> }
+  return <button onClick={send} />
+}
+""",
+    }
+    renders = {(e.source_id, e.target_id) for e in build_graph(tmp_path, files).iter_edges() if e.type == EdgeType.RENDERS}
+    assert renders == {("app/page.tsx:Home.send:Function", "app/message.tsx:Message:Component")}
+
+
+def test_a_second_name_of_a_function_is_followed_to_the_function(tmp_path: Path) -> None:
+    files = {
+        "one.ts": """export function insert() {}
+export class Row { width() { return 1 } }
+export const add = insert
+export const append = add
+export const Line = Row
+export class Sub extends Line { size() { return this.width() } }
+export const typed: () => void = insert
+export let changing = insert
+changing = () => {}
+""",
+        "use.ts": """import * as one from "./one"
+import { add, append, changing, Line, typed } from "./one"
+export function second() { add() }
+export function third() { append() }
+export function space() { one.add() }
+export function built() { return new Line() }
+export function declared() { typed() }
+export function changed() { changing() }
+""",
+    }
+    links: dict[EdgeType, dict[str, set[str]]] = {EdgeType.CALLS: {}, EdgeType.REFERENCES: {}}
+    g = build_graph(tmp_path, files)
+    for e in g.iter_edges():
+        if e.type in links:
+            links[e.type].setdefault(e.source_id.split(":")[1], set()).add(e.target_id.split(":")[1])
+    insert = {"insert"}
+    assert links[EdgeType.CALLS] == {
+        "second": insert, "third": insert, "space": insert, "built": {"Row"}, "Sub.size": {"Row.width"}, "declared": {"typed"},
+    }  # fmt: skip
+    assert links[EdgeType.REFERENCES] == {
+        "second": {"add"}, "third": {"append"}, "space": {"add"}, "built": {"Line"}, "append": {"add"}, "Sub": {"Line"},
+    }  # fmt: skip
+    assert not [n.id for n in g.iter_nodes() if n.name in ("add", "append", "Line") and (n.metadata or {}).get("dead_status") == "dead"]
+
+
+def test_a_value_of_which_one_branch_cannot_be_read_gives_a_possible_link(tmp_path: Path) -> None:
+    files = {"two.ts": _TWO, "use.ts": 'import { A } from "./two"\nexport function run(x: any) { return (x ? new A() : x).go() }\n'}
+    assert _calls(tmp_path / "sure", files, "two.ts") == {"run": {"A"}}
+    assert _calls(tmp_path / "other", files, "two.ts", sure=False) == {"run": {"A.go"}}
+
+
+def test_an_object_type_written_in_place_gives_its_members_types(tmp_path: Path) -> None:
+    files = {
+        "two.ts": _TWO,
+        "use.ts": """import { A, B } from "./two"
+export function taken({ a, b: other }: { a?: A; b: B }) { (a || new A()).go(); other.go() }
+export function defaulted({ a = make() }: { a?: A }) { a.go() }
+export function whole(options: { inner: { b: B } }) { options.inner.b.go() }
+export function given(options: { run: (a: A) => void }) {}
+export function passes() { given({ run: (x) => { x.go() } }) }
+export function generic<A>({ a }: { a: A }) { (a as any).go() }
+""",
+    }
+    assert _calls(tmp_path, files, "two.ts") == {
+        "taken": {"A", "A.go", "B.go"},
+        "defaulted": {"A.go"},
+        "whole": {"B.go"},
+        "passes": {"A.go"},
+    }
+
+
+def test_a_default_inside_a_pattern_is_a_call(tmp_path: Path) -> None:
+    files = {
+        "make.ts": "export function make() { return 1 }\n",
+        "use.ts": """import { make } from "./make"
+export function parameter({ a = make() }: { a?: number }) { return a }
+export const arrow = ([a = make()]: number[]) => a
+export function variable(x: any) { const { b: { c = make() } } = x; return c }
+""",
+    }
+    assert _calls(tmp_path, files, "make.ts") == {"parameter": {"make"}, "arrow": {"make"}, "variable": {"make"}}
+
+
+def test_an_operator_before_a_call_with_type_arguments(tmp_path: Path) -> None:
+    files = {
+        "a.ts": """class User { greet() {} }
+class Db {
+  async query<T>(sql: string): Promise<User> { return new User() }
+  from<T>(): Query { return new Query() }
+}
+class Query { async first(): Promise<User> { return new User() } }
+async function get<T>(id: string): Promise<User> { return new User() }
+function has<T>(x: T): boolean { return true }
+function one<T>(): T { return null as any }
+export async function method(db: Db) { const u = await db.query<User>("x"); u.greet() }
+export async function plain() { const u = await get<User>("x"); u.greet() }
+export async function chain(db: Db) { const u = await db.from<User>().first(); u.greet() }
+export async function chosen(q: boolean) { const u = q ? await get<User>("a") : await get<User>("b"); u.greet() }
+export async function statement() { await get<User>("x") }
+export function not(u: User) { if (!has<User>(u)) return; void has<User>(u) }
+export function sum() { return 1 + one<number>() }
+""",
+        "same.ts": """class Box<T> { open() {} }
+function get<T>(x?: unknown): Box<T> { return new Box<T>() }
+function tag<T>(parts: TemplateStringsArray) { return new Box<T>() }
+async function wait() { return get }
+export function made() { return new Box<string>().open() }
+export function plain() { get<string>().open() }
+export function optional() { get?.<string>()?.open() }
+export function cast() { (get<string>() as Box<string>).open(); (get<string>() satisfies Box<string>).open() }
+export function compared(a: number, b: number, c: number) { return !(a < b) || a > c }
+export async function brackets() { (await wait())<string>("x").open() }
+""",
+        "old.js": "export function get(x) {}\nexport function compared(b, c) { return !get < b > (c) }\n",
+    }
+    found = _calls(tmp_path, files, "a.ts")
+    assert found["method"] == {"Db.query", "User.greet"}
+    assert found["plain"] == found["chosen"] == {"get", "User.greet"}
+    assert found["chain"] == {"Db.from", "Query.first", "User.greet"}
+    assert found["statement"] == {"get"} and found["not"] == {"has"} and found["sum"] == {"one"}
+    same = _calls(tmp_path / "same", files, "same.ts")
+    assert same["made"] == {"Box", "Box.open"}
+    assert same["plain"] == same["optional"] == same["cast"] == {"get", "Box.open"}
+    assert "compared" not in same and "wait" in same["brackets"]
+    assert not _calls(tmp_path / "js", files, "old.js")
+
+
+def test_an_awaited_call_with_type_arguments_gives_what_its_promise_holds(tmp_path: Path) -> None:
+    files = {
+        "a.ts": """class Row { first() {} }
+class Query { first() {} then<R>(done: (row: Row) => R): Promise<R> { return null as any } }
+class Later extends Promise<Row> { first() {} }
+function from<T>(): Query { return new Query() }
+function later<T>(): Later { return null as any }
+export async function typed() { const row = await from<Row>(); row.first() }
+export async function extended() { const row = await later<Row>(); row.first() }
+export async function held() { const row = await from<Row>().then<Row>((row) => row); row.first() }
+""",
+    }
+    found = _calls(tmp_path, files, "a.ts")
+    assert found["typed"] == {"from"} and found["extended"] == {"later"}
+    assert found["held"] == {"from", "Query.then"}
+
+
+def test_an_operator_does_not_move_a_call_or_end_it_early(tmp_path: Path) -> None:
+    files = {
+        "a.ts": """class Row { catch(run?: unknown) {} }
+async function load<T>(): Promise<Row> { return new Row() }
+class Part { next<T>(): Part { return this } }
+function part<T>(n: number): Part { return new Part() }
+export function lines(n: number) {
+  return `${n}` +
+    "b" +
+    part<string>(1).next().next<string>()
+}
+export async function early(row: Row) { return row ?? await load<Row>()!.catch(null) }
+""",
+    }
+    lines = {
+        e.target_id.split(":")[1]: e.metadata["call_line"]
+        for e in build_graph(tmp_path, files).iter_edges()
+        if e.type == EdgeType.CALLS and e.source_id == "a.ts:lines:Function"
+    }
+    assert lines == {"part": 8, "Part.next": 8}
+    assert _calls(tmp_path / "early", files, "a.ts")["early"] == {"load"}

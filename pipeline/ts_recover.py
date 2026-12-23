@@ -1,4 +1,4 @@
-"""Read valid TypeScript that tree-sitter-typescript 0.23 rejects.
+"""Read valid TypeScript that tree-sitter-typescript 0.23 rejects or reads wrongly.
 
 Its error recovery drops the statements around the error, and with them their symbols and calls. Two forms are known:
 
@@ -7,13 +7,17 @@ Its error recovery drops the statements around the error, and with them their sy
 * ``export type * from "./x"`` and ``export type * as ns from "./x"``.
 
 The edits keep every byte position, so nodes keep their line and column.
+
+It also puts an operator before a call with type arguments inside the call: ``await query<User>(id)`` is read as
+``(await query)<User>(id)``. ``called`` and ``prefixed`` say what such a call calls, and what the operator is for.
 """
 
 from __future__ import annotations
 
+import functools
 import re
 
-from tree_sitter import Node, Parser, Tree
+from tree_sitter import Language, Node, Parser, Query, QueryCursor, Tree
 
 _CALL_SIGNATURE = re.compile(rb"^([ \t]*)[ \t](?=<[\s\w$])", re.MULTILINE)
 _EXPORT_TYPE_STAR = re.compile(rb"^([ \t]*export[ \t]+)type(?=[ \t]*\*)", re.MULTILINE)
@@ -43,3 +47,40 @@ def _lost(root: Node) -> int:
         elif node.has_error:
             stack.extend(node.children)
     return lost
+
+
+_PREFIXED = frozenset({"await_expression", "unary_expression", "update_expression", "binary_expression"})
+
+
+def called(call: Node) -> Node | None:
+    """What a call calls. An operator that the code itself puts there stands in brackets, in a node of its own."""
+    fn = call.child_by_field_name("function")
+    while fn is not None and fn.type in _PREFIXED:
+        fn = fn.named_children[-1]
+    return fn
+
+
+def prefixed(tree: Tree) -> dict[tuple[int, int, str], bool]:
+    """Where the expressions stand that such an operator is really written before, ``await query<User>(id).first()`` as a
+    whole, as (start, end, type); True where every operator is ``await``."""
+    found = {}
+    for call in QueryCursor(_prefixed_query(tree.language)).captures(tree.root_node).get("call", []):
+        fn, only_awaits = call.child_by_field_name("function"), True
+        while fn is not None and fn.type in _PREFIXED:
+            only_awaits = only_awaits and fn.type == "await_expression"
+            fn = fn.named_children[-1]
+        whole = call
+        while (around := whole.parent) is not None and around.type in POSTFIX and around.named_children[0] == whole:
+            whole = around
+        if around is not None and around.type in _PREFIXED and around.parent is not None and around.parent.type == "non_null_expression":
+            only_awaits = False  # ``shop ?? await load<Shop>()!.open()``: the grammar ends it at the ``!``, before its end
+        found[whole.start_byte, whole.end_byte, whole.type] = only_awaits
+    return found
+
+
+POSTFIX = frozenset({"call_expression", "member_expression", "subscript_expression", "non_null_expression"})
+
+
+@functools.cache
+def _prefixed_query(language: Language) -> Query:
+    return Query(language, "(call_expression function: [" + " ".join(f"({kind})" for kind in sorted(_PREFIXED)) + "]) @call")

@@ -24,6 +24,7 @@ from pipeline.symbol_table import SymbolTable
 FRONTEND = "frontend"  # where the TS stages build TS/JS
 SHARED = "shared"  # metadata.repo of a node that several repositories have
 ID_LISTS = ("dead_code_refs",)  # metadata keys that name other nodes by id (decision 0060): they move with those nodes
+ID_KEYS = ("nested_in",)  # the same, for one node
 
 
 @dataclass
@@ -158,13 +159,15 @@ class _Move:
         )
 
     def uses(self, node: Node) -> Node:
-        """``node`` with the ids its metadata names (``ID_LISTS``) moved too; a use of a node with no place at the mount
+        """``node`` with the ids its metadata names (``ID_LISTS``, ``ID_KEYS``) moved too; a use of a node with no place at the mount
         (the TS root folder) goes."""
-        lists = {key: refs for key in ID_LISTS if (refs := (node.metadata or {}).get(key))}
-        if not lists:
+        metadata = node.metadata or {}
+        lists = {key: refs for key in ID_LISTS if (refs := metadata.get(key))}
+        single = {key: self._end(ref) for key in ID_KEYS if (ref := metadata.get(key))}
+        if not lists and not single:
             return node
         moved = {key: [end for ref in refs if (end := self._end(ref)) is not None] for key, refs in lists.items()}
-        return replace(node, metadata={**(node.metadata or {}), **moved})
+        return replace(node, metadata={**metadata, **moved, **single})
 
     def _metadata(self, node: Node) -> dict | None:
         """TS/JS leaving ``frontend/`` leaves behind the side that layout marked it with (``repo: fe``): at its real

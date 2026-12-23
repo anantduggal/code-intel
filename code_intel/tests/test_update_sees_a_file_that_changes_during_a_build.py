@@ -52,7 +52,7 @@ def _moves_in(repo: Repo) -> None:
 
 GENERATED = "packages/web/.gen/tsconfig.json"
 EXTENDS = {**TS, "packages/web/tsconfig.json": '{"extends": "./.gen/tsconfig.json"}\n', ".gitignore": ".gen\n"}
-LISTS_GUIDES, WALKS = "pipeline.community.files_named", "pipeline.ts_file_walker._discover_packages"
+LISTS_GUIDES, WALKS = "pipeline.community.files_named", "pipeline.ts_file_walker.source_files"
 RESOLVES = "pipeline.ts_import_resolver._load_tsconfigs"  # after the walk has asked for each tsconfig
 MAPS_PACKAGES = "pipeline.ts_import_resolver._build_workspace_index"  # after the walk has listed the packages
 LISTS_AGAIN = "pipeline.dead_code._load_agents_intents"  # after the communities have read the guides
@@ -82,7 +82,6 @@ WHILE_IT_RUNS = {
     "a guide goes before it is listed": (GUIDE, "pipeline.community._load_agents_intents", _deleted("pad/AGENTS.md")),
     "a guide comes with its folder": ({}, LISTS_GUIDES, _swaps_pad),
     "a launch script goes": (LIBRARY, "pipeline.launchers._read", _deleted("train.sh")),
-    # an update resolves the changed files by the new aliases, and leaves the links of the others
     "a tsconfig changes": ({**TS, "packages/web/tsconfig.json": TSCONFIG.format("old")}, WALKS, _aliases("new")),
     "a tsconfig changes after the walk": ({**TS, "packages/web/tsconfig.json": TSCONFIG.format("old")}, RESOLVES, _aliases("new")),
     "a tsconfig comes": (TS, WALKS, _aliases("new")),
@@ -122,11 +121,14 @@ IN_TIME = {
         for name in ("a guide changes", "a guide goes before it is listed", "a launch script goes")
         for run in (AN_UPDATE, A_FULL_BUILD)
     ),
-    *((name, A_FULL_BUILD) for name in WHILE_IT_RUNS if name.startswith(("a tsconfig c", "its folder", "a link", "what it"))),
+    # an update with a frontend file in it resolves the imports of all of them, by the aliases that it reads once
     *(
-        (name, AN_UPDATE + BACK)
-        for name in ("a package goes", "a package goes after the walk", "an imported file changes", "an imported file goes")
+        (name, run)
+        for name in WHILE_IT_RUNS
+        if name.startswith(("a tsconfig c", "its folder", "a link", "what it"))
+        for run in (AN_UPDATE, A_FULL_BUILD)
     ),
+    *((name, AN_UPDATE + BACK) for name in ("an imported file changes", "an imported file goes")),
     *(("a compiled module goes", run) for run in (AN_UPDATE, A_FULL_BUILD)),
     ("an imported file changes", A_FULL_BUILD),
 }
@@ -269,7 +271,7 @@ def test_a_tool_that_writes_the_same_settings_in_every_build_costs_no_full_build
 ) -> None:
     repo, files, writes = Repo(tmp_path / "repo"), {**TS, "packages/web/tsconfig.json": TSCONFIG.format("old")}, _aliases("old")
     _start(repo, files if held else TS)
-    walk = importlib.import_module("pipeline.ts_file_walker")._discover_packages
+    walk = importlib.import_module("pipeline.ts_file_walker").source_files
     monkeypatch.setattr(WALKS, lambda *args: (writes(repo), walk(*args))[1])
     build, full = _builds(repo, tmp_path, frontend=True), []
     build("kept")

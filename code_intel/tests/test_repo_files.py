@@ -61,7 +61,6 @@ LISTS_FOLDERS = {
     "pipeline/languages/cfamily.py:names_in",  # C headers, and the build files cfamily_builds names
     "pipeline/languages/go.py:_module_paths",
     "pipeline/scan.py:files_named",  # AGENTS.md, for the two stages that look for it
-    "pipeline/ts_file_walker.py:_discover_packages",
     "pipeline/ts_import_resolver.py:_build_workspace_index",
 }
 
@@ -78,7 +77,7 @@ TOUCHES_FILES = {
     "pipeline/launchers.py:_read",
     "pipeline/package_names.py:read_small",
     "pipeline/scan.py:build_scan_context",
-    "pipeline/ts_import_resolver.py:_read_tsconfig",  # whether "extends" names a folder
+    "pipeline/tsconfig.py:read_tsconfig",  # whether "extends" names a folder
 }
 
 

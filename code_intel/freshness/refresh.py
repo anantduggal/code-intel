@@ -540,6 +540,8 @@ def _invalidate(work: SourceState, changes: _Changes, repo_path: Path, log: Log)
     # (``make().cart.total()`` reads ``cart: Cart`` in box.py) or through the imports of a file redone.
     changed = changes.paths | changes.packages
     readers = graph.files_reading(changed)
+    if not changes.fe.is_empty:  # types pass through any number of TypeScript files, and nothing records which
+        cascade |= {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path.startswith("frontend/")}
     # Reuse only when every dependent has a known Python parse. Mixed-language edits keep the old budget.
     reuse = changes.fe.is_empty and cascade | readers <= tracked_py and all(p.endswith(".py") for p in changes.paths)
     # With reuse, readers of a redone file's imports wait until those are resolved: most still bind what they bound.
@@ -705,7 +707,7 @@ def _reparse_frontend(
     log("Re-walking and re-parsing changed TypeScript files...")
     stage("walk")
     graph = work.graph
-    ts_walk = walk_ts_repo(frontend_root, subdirs=None, **scan.walk_kwargs("fe", frontend_root))
+    ts_walk = walk_ts_repo(frontend_root, **scan.walk_kwargs("fe", frontend_root))
     for node in ts_walk.iter_nodes():
         if node.file_path in changes.fe_paths:
             graph.add_node(node)

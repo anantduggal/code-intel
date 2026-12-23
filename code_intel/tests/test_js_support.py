@@ -74,7 +74,7 @@ FILES = {
         module.exports = { legacyTotal };
     """,
     "js/cart.test.js": "import { addToCart } from './cart.js';\n",
-    "vendor/lib.min.js": "function a(){return 1}\n",
+    "vendor/lib.min.js": "function a(){return 1}" * 20 + "\n",
     "index.html": '<script type="module" src="js/checkout.js"></script>\n',
 }
 
@@ -110,7 +110,7 @@ def _dump(graph) -> str:
 
 def test_walker_takes_js_without_a_workspace(tmp_path: Path) -> None:
     site = _site(tmp_path)
-    files = sorted(n.file_path for n in walk_ts_repo(site, subdirs=None).iter_nodes() if str(n.kind) == "File")
+    files = sorted(n.file_path for n in walk_ts_repo(site).iter_nodes() if str(n.kind) == "File")
     assert files == [
         "frontend/js/cart.js",
         "frontend/js/cart.test.js",
@@ -120,7 +120,7 @@ def test_walker_takes_js_without_a_workspace(tmp_path: Path) -> None:
         "frontend/js/format.mjs",
         "frontend/js/legacy.cjs",
     ]  # minified bundles are excluded; test files are walked and marked is_test, like their TS counterparts
-    test_file = next(n for n in walk_ts_repo(site, subdirs=None).iter_nodes() if n.file_path == "frontend/js/cart.test.js")
+    test_file = next(n for n in walk_ts_repo(site).iter_nodes() if n.file_path == "frontend/js/cart.test.js")
     assert test_file.is_test is True
 
 
@@ -141,7 +141,7 @@ def test_walker_leaves_out_minified_javascript_named_like_source(tmp_path: Path)
         (tmp_path / rel).write_text(text)
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
-    walked = sorted(n.file_path for n in walk_ts_repo(tmp_path, subdirs=None).iter_nodes() if str(n.kind) == "File")
+    walked = sorted(n.file_path for n in walk_ts_repo(tmp_path).iter_nodes() if str(n.kind) == "File")
     assert walked == ["frontend/src/cart.js", "frontend/src/icons.js"]
 
 
@@ -149,14 +149,14 @@ def test_walker_takes_a_workspace_whose_root_is_a_package(tmp_path: Path) -> Non
     site = _site(tmp_path)
     (site / "package.json").write_text('{"name": "shop"}\n', encoding="utf-8")
     (site / "pnpm-workspace.yaml").write_text("packages:\n  - .\n", encoding="utf-8")
-    files = {n.file_path for n in walk_ts_repo(site, subdirs=None).iter_nodes() if str(n.kind) == "File"}
+    files = {n.file_path for n in walk_ts_repo(site).iter_nodes() if str(n.kind) == "File"}
     assert "frontend/js/cart.js" in files  # "." is the repo root, not a directory named "."
 
 
 def test_change_detection_matches_the_walker() -> None:
     assert _is_ts_source("js/cart.js") and _is_ts_source("a/b.cjs") and _is_ts_source("c.mjs") and _is_ts_source("d.jsx")
     assert _is_ts_source("js/cart.test.js")  # walked (is_test), so a change to it must trigger a rebuild
-    assert not _is_ts_source("vendor/lib.min.js") and not _is_ts_source("x.json")
+    assert not _is_ts_source("types/lib.d.ts") and not _is_ts_source("x.json")
 
 
 def test_symbols_from_js_with_jsx(built) -> None:
@@ -193,9 +193,9 @@ def _calls(graph) -> set[tuple[str, str]]:
 
 def test_imported_symbols_link_files_to_definitions(built) -> None:
     _, graph = built
-    calls = _calls(graph)
+    imports = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in graph.iter_edges() if str(e.type) == "IMPORTS"}
     for want in [("checkout.js", "addToCart"), ("checkout.js", "formatPrice"), ("Widget.js", "checkout"), ("legacy.cjs", "cartTotal")]:
-        assert want in calls, _dump(graph)
+        assert want in imports, _dump(graph)
     renders = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in graph.iter_edges() if str(e.type) == "RENDERS"}
     assert ("Shop", "Widget") in renders, _dump(graph)
 

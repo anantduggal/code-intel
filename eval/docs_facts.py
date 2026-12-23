@@ -110,7 +110,8 @@ def indexed_source(root: Path) -> Callable[[str], bool]:
     ts, _ = ts_source(root, None, plugins, set(), build_scan_context(root))  # the choice `build --repo` makes
     root_plan, *_ = legacy_plans(root, None, plugins, disabled=set())  # every language but TS/JS
     walked = SOURCE_EXTENSIONS & root_plan.walk_extensions
-    return lambda rel: posixpath.splitext(rel)[1] in walked or (ts.real_paths and ts.walks(rel))
+    own = frozenset(ts.sources.kept if ts.real_paths else ())
+    return lambda rel: posixpath.splitext(rel)[1] in walked or rel in own
 
 
 def tracked_source_files(root: Path) -> dict[str, list[str]]:

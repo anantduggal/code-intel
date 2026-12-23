@@ -21,7 +21,7 @@ from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from pipeline.build import LanguageBuild, RepoPlan, apply_post_calls, build_languages, language_phases, select_plugins
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_file_walker import is_minified
+from pipeline.ts_file_walker import SourceFiles, source_files
 from pipeline.workspace_graph import FRONTEND, RepoGraph, WorkspaceGraph
 
 if TYPE_CHECKING:
@@ -48,14 +48,14 @@ class TsSource:
         keeps a tracked file of it. A Python repository whose only JS is a committed bundle builds as before."""
         if self.frontend is not None:
             return False
-        return any(self.walks(p) for p in self.scan.scanner.files(self.repo))
+        return bool(self.typescript is not None and self.sources.kept)
 
-    def walks(self, rel: str) -> bool:
-        """Does the walk of the repository's own TS/JS keep the tracked file *rel*: one the plug-in owns and the
-        repository's patterns keep, and not minified (``is_minified``)?"""
-        if self.typescript is None:
-            return False
-        return self.scan.source_predicate("be", self.typescript.owns)(rel) and not is_minified(self.repo / rel)
+    @cached_property
+    def sources(self) -> SourceFiles:
+        """The TS/JS files the walk reads and the ones it leaves out, among those the repository's patterns keep."""
+        root = self.frontend or self.repo
+        keep = self.scan.source_predicate("be" if self.frontend is None else "fe", lambda _path: True)
+        return source_files(root, [f for f in self.scan.scanner.files(root) if keep(f)])
 
     @property
     def root(self) -> Path | None:
@@ -116,7 +116,7 @@ def skeleton_at_real_paths(root_walk: KnowledgeGraph, repo: Path, scan: ScanCont
     of a build of the repository's own TS/JS, for an incremental build to sync against."""
     from pipeline.ts_file_walker import walk_ts_repo
 
-    ts_walk = walk_ts_repo(repo, subdirs=None, **scan.walk_kwargs("fe", repo))
+    ts_walk = walk_ts_repo(repo, **scan.walk_kwargs("fe", repo))
     return _join(root_walk, ts_walk, SymbolTable())[0]
 
 
