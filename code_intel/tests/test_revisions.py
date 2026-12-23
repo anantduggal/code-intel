@@ -12,7 +12,9 @@ from code_intel.db import KuzuAdapter
 from code_intel.freshness.revisions import (
     CURRENT_FILE,
     BuildLocked,
+    LinkedState,
     RevisionStore,
+    refuse_links,
     resolve_graph,
     state_dir_of,
 )
@@ -43,20 +45,19 @@ def test_publish_resolve_and_state_dir(tmp_path: Path) -> None:
 
 
 def test_stage_seeds_everything_but_the_database(tmp_path: Path) -> None:
-    state = tmp_path / ".code-intel"
-    state.mkdir()
+    store = RevisionStore(tmp_path / ".code-intel")
+    built = store.stage()
     for name in ("graph.pickle", "manifest.json", "text_representations.json", "graph.db", "graph.db.wal"):
-        (state / name).write_text(name)
-    (state / "embedding_index").mkdir()
-    (state / "embedding_index" / "vectors.json").write_text("[]")
-    store = RevisionStore(state)
-    assert store.input_dir() == state  # legacy layout is the input until the first publish
+        (built / name).write_text(name)
+    (built / "embedding_index").mkdir()
+    (built / "embedding_index" / "vectors.json").write_text("[]")
+    store.publish(built, "a" * 40)
 
     staging = store.stage(seed_from=store.input_dir())
     seeded = {p.name for p in staging.iterdir()}
     assert seeded == {"graph.pickle", "manifest.json", "text_representations.json", "embedding_index"}
     assert (staging / "embedding_index" / "vectors.json").read_text() == "[]"
-    assert store.revisions() == []  # staging is never a revision
+    assert len(store.revisions()) == 1  # staging is never a revision
 
 
 def test_staging_clones_every_seeded_file_including_those_in_segment_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -66,12 +67,11 @@ def test_staging_clones_every_seeded_file_including_those_in_segment_folders(tmp
     """
     from code_intel.freshness import revisions
 
-    state = tmp_path / ".code-intel"
-    (state / "bm25_index.parts").mkdir(parents=True)
-    (state / "bm25_index.parts" / "seg-0001.json").write_text("{}")
-    (state / "graph.pickle").write_text("pickle")
-    (state / "graph.db").write_text("db")
-    (state / "linked.json").symlink_to(state / "graph.pickle")
+    state, before = tmp_path / ".code-intel", tmp_path / "before"
+    (before / "bm25_index.parts").mkdir(parents=True)
+    (before / "bm25_index.parts" / "seg-0001.json").write_text("{}")
+    (before / "graph.pickle").write_text("pickle")
+    (before / "graph.db").write_text("db")
     clone, cloned = revisions.clone_or_copy, []
 
     def spy(src: Path, dst: Path) -> str:
@@ -79,12 +79,10 @@ def test_staging_clones_every_seeded_file_including_those_in_segment_folders(tmp
         return clone(src, dst)
 
     monkeypatch.setattr(revisions, "clone_or_copy", spy)
-    staging = RevisionStore(state).stage(seed_from=state, seed_db=True)
+    staging = RevisionStore(state).stage(seed_from=before, seed_db=True)
 
-    assert sorted(cloned) == ["bm25_index.parts/seg-0001.json", "graph.db", "graph.pickle", "linked.json"]
+    assert sorted(cloned) == ["bm25_index.parts/seg-0001.json", "graph.db", "graph.pickle"]
     assert (staging / "bm25_index.parts" / "seg-0001.json").read_text() == "{}"
-    assert not (staging / "linked.json").is_symlink()  # followed, as shutil.copy2 does
-    assert (staging / "linked.json").read_text() == "pickle"
 
 
 def test_crash_before_publish_keeps_current_and_gc_cleans_up(tmp_path: Path) -> None:
@@ -108,6 +106,137 @@ def test_gc_keeps_newest_and_never_current(tmp_path: Path) -> None:
     (store.state_dir / CURRENT_FILE).write_text(json.dumps({"rev": revs[2]}))
     store.gc(keep=1)
     assert revs[2] in store.revisions()
+
+
+def _others_work(folder: Path) -> dict[Path, str]:
+    """Five folders of somebody else in ``folder``."""
+    for name in ("2024", "charts", "old", "sales", ".staging-area"):
+        (folder / name).mkdir(parents=True)
+        (folder / name / "data.csv").write_text(name)
+    return _files(folder)
+
+
+def _files(folder: Path) -> dict[Path, str]:
+    return {file: file.read_text() for file in sorted(folder.rglob("*")) if file.is_file()}
+
+
+def test_a_build_never_deletes_a_folder_it_did_not_make(tmp_path: Path) -> None:
+    """``--db`` may name any folder, also one where ``graphs/`` holds somebody's own work."""
+    repo = _shop(tmp_path)
+    db = tmp_path / "work" / "graph.db"
+    theirs = _others_work(db.parent / "graphs")
+    assert _build(repo, db).exit_code == 0
+    assert [str(file) for file, text in theirs.items() if not file.is_file() or file.read_text() != text] == []
+    assert RevisionStore(db.parent).revisions() == [_rev(db)]  # nor is one of them read as a graph
+
+
+A_GRAPH = "graphs/20260101T000000000000Z-abc"
+
+
+@pytest.mark.parametrize(
+    "link", ["", "graphs", "build.lock", "review-cache", A_GRAPH, f"{A_GRAPH}/graph.pickle", f"{A_GRAPH}/bm25_index.parts/seg.json"]
+)
+def test_a_build_writes_nothing_where_a_link_of_the_repository_leads(tmp_path: Path, link: str) -> None:
+    repo = _shop(tmp_path)
+    outside, state = tmp_path / "outside", repo.path / ".code-intel"
+    theirs = _others_work(outside)
+    (state / link).parent.mkdir(parents=True, exist_ok=True)
+    (state / link).symlink_to(outside / "new.txt" if Path(link).suffix else outside)
+    repo.commit("a link")
+    for how in ([], ["--incremental"]):
+        result = _build(repo, state / "graph.db", *how)
+        assert result.exit_code == 1 and f"{state / link} is a link" in result.output, result.output
+    assert _files(outside) == theirs
+
+
+def test_worktrees_can_share_a_graph_through_a_link(tmp_path: Path) -> None:
+    """Every question is answered through the link; a build there is refused, and changes nothing for the other worktree."""
+    from code_intel.cli import cli
+
+    repo = _shop(tmp_path)
+    repo.write(".gitignore", ".code-intel\n")
+    repo.commit("ignore")
+    assert _build(repo, repo.path / ".code-intel" / "graph.db").exit_code == 0
+    second = tmp_path / "second"
+    repo.git("worktree", "add", "-q", str(second))
+    (second / ".code-intel").symlink_to(repo.path / ".code-intel")
+    shared = second / ".code-intel" / "graph.db"
+    repo.write("shop/cart/discount.py", "def apply_discount(total):\n    return total\n")
+    repo.commit("add discount")
+    assert _build(repo, repo.path / ".code-intel" / "graph.db").exit_code == 0  # the second worktree's own graph is kept beside it
+    before = _rev(shared)
+    found = _runner().invoke(cli, ["where", "Cart", "--db", str(shared)])
+    assert found.exit_code == 0 and "shop/cart/" in found.output, found.output
+    for how in ([], ["--incremental"]):
+        result = _runner().invoke(cli, ["build", "--repo", str(second), "--db", str(shared), *how])
+        assert result.exit_code == 1 and f"{shared.parent} is a link" in result.output, result.output
+    assert _rev(shared) == before and len(RevisionStore(shared.parent).revisions()) == 2
+
+
+def test_a_folder_that_the_user_names_may_be_a_link_and_hold_links(tmp_path: Path) -> None:
+    """As ``--db /tmp/shop.db`` is on macOS. Only what bears our names is asked there."""
+    folder, db = tmp_path / "real", tmp_path / "short" / "graph.db"
+    _others_work(folder / "graphs")
+    db.parent.symlink_to(folder)
+    for link in ("latest", "graphs/latest", "graphs/charts/latest"):
+        (folder / link).symlink_to(folder / "graphs" / "old")
+    assert _build(_shop(tmp_path), db).exit_code == 0
+    assert "Cart" in _symbols(resolve_graph(db))
+    for link in (A_GRAPH, f"{A_GRAPH}/seg.json", "freshness.jsonl", "CURRENT", "build.lock"):
+        (folder / link).unlink(missing_ok=True)
+        (folder / link).parent.mkdir(exist_ok=True)
+        (folder / link).symlink_to(folder / "graphs" / "old")
+        with pytest.raises(LinkedState, match=link):
+            refuse_links(db.parent)
+        (folder / link).unlink()
+    refuse_links(db.parent)
+
+
+@pytest.mark.parametrize("place", ["../../outside", "../../outside/charts", "/", "..", ".", "", "charts"])
+def test_current_names_only_a_folder_that_a_build_made(tmp_path: Path, place: str) -> None:
+    store = RevisionStore(tmp_path / "repo" / ".code-intel")
+    _others_work(tmp_path / "outside")
+    (tmp_path / "outside" / "graph.pickle").write_text("")
+    _others_work(store.graphs)
+    (store.state_dir / CURRENT_FILE).write_text(json.dumps({"rev": place}))
+    assert store.current() is None and store.reuse_order() == []
+    assert list(store.stage(seed_from=store.input_dir()).iterdir()) == []
+
+
+def test_a_project_beside_the_database_is_not_taken_for_an_old_graph(tmp_path: Path) -> None:
+    """A web project has a ``manifest.json`` of its own: the build took its folder for a graph and copied all of it."""
+    repo = _shop(tmp_path)
+    repo.write("manifest.json", '{"name": "a web app"}')
+    repo.write("assets/logo.svg", "<svg/>")
+    repo.commit("a web app")
+    db = repo.path / "shop.db"
+    assert _build(repo, db).exit_code == 0
+    assert not (resolve_graph(db).parent / "assets").exists()
+
+
+def test_what_an_interrupted_build_or_clean_up_left_is_deleted(tmp_path: Path) -> None:
+    """Whichever of its files are still in the folder, or none."""
+    store = RevisionStore(tmp_path / ".code-intel")
+    revs = [_publish(store, f"{i}" * 40, str(i)) for i in range(5)]
+    left = [revs[0], revs[1], store.stage()]
+    for folder in left:
+        for file in folder.iterdir():
+            file.unlink()
+    for folder in left[1:]:
+        (folder / "graph.db").write_text("half of it")
+    assert sorted(store.gc()) == sorted(folder.name for folder in left)
+    assert sorted(p.name for p in store.graphs.iterdir()) == [rev.name for rev in revs[2:]]
+
+
+def test_a_build_into_the_folder_of_a_revision_does_not_hide_the_next_ones(tmp_path: Path) -> None:
+    repo = _shop(tmp_path)
+    db = tmp_path / ".code-intel" / "graph.db"
+    assert _build(repo, db).exit_code == 0
+    assert _build(repo, resolve_graph(db)).exit_code == 0
+    repo.write("shop/cart/discount.py", "def apply_discount(total):\n    return total\n")
+    repo.commit("add discount")
+    assert _build(repo, db).exit_code == 0
+    assert resolve_graph(db).is_file() and "apply_discount" in _symbols(resolve_graph(db))
 
 
 def test_build_lock_is_exclusive(tmp_path: Path) -> None:
@@ -226,7 +355,6 @@ def test_legacy_layout_is_read_then_migrated(tmp_path: Path) -> None:
     repo.commit("add discount")
     res = _build(repo, db, "--incremental", "--verbose")
     assert res.exit_code == 0, res.output
-    assert "Incremental build complete" in res.output  # seeded from the legacy files
     assert resolve_graph(db) != db and "apply_discount" in _symbols(resolve_graph(db))
 
 

@@ -113,12 +113,15 @@ def test_hook_resolves_the_call_and_lists_callers_per_definition(tmp_path):
     assert rec["hits"] == 2 and rec["annotated"] == 2 and rec["resolved"] == 1 and rec["chars"] == len(text)
 
 
+REV1, REV2 = "20260101T000000000001Z-r1", "20260101T000000000002Z-r2"
+
+
 @pytest.mark.parametrize(
     ("current", "db_rel", "expect_rel"),
     [
         (None, "graph.db", "graph.pickle"),  # legacy: the graph beside its db
-        ('{"rev": "r2", "sha": "abc"}', "graph.db", "graphs/r2/graph.pickle"),  # published
-        ('{"rev": "r2"}', "graphs/r2/graph.db", "graphs/r2/graph.pickle"),  # a db inside a revision
+        (f'{{"rev": "{REV2}", "sha": "abc"}}', "graph.db", f"graphs/{REV2}/graph.pickle"),  # published
+        (f'{{"rev": "{REV2}"}}', f"graphs/{REV2}/graph.db", f"graphs/{REV2}/graph.pickle"),  # a db inside a revision
         ('{"rev": "r9"}', "graph.db", "graph.pickle"),  # CURRENT names no folder
         ("{", "graph.db", "graph.pickle"),  # CURRENT unreadable
     ],
@@ -128,7 +131,7 @@ def test_hook_finds_the_pickle_where_code_intel_does(tmp_path, current, db_rel, 
     from code_intel.freshness.revisions import graph_dir
 
     state = tmp_path / ".code-intel"
-    (state / "graphs" / "r2").mkdir(parents=True)
+    (state / "graphs" / REV2).mkdir(parents=True)
     if current is not None:
         (state / "CURRENT").write_text(current)
     db = state / db_rel
@@ -140,17 +143,17 @@ def test_index_is_built_from_the_published_revision_and_goes_stale_on_the_next(t
     look for graph.pickle beside graph.db and fail; the hook found no pickle there and never refreshed."""
     repo, db = _repo(tmp_path)
     state = db.parent
-    for rev in ("r1", "r2"):
+    for rev in (REV1, REV2):
         (state / "graphs" / rev).mkdir(parents=True)
         (state / "graphs" / rev / "graph.pickle").write_bytes((state / "graph.pickle").read_bytes())
-    os.utime(state / "graphs" / "r2" / "graph.pickle", ns=(1, 1))  # a later build's pickle: another stamp
+    os.utime(state / "graphs" / REV2 / "graph.pickle", ns=(1, 1))  # a later build's pickle: another stamp
     (state / "graph.pickle").unlink()
-    (state / "CURRENT").write_text(json.dumps({"rev": "r1"}))
+    (state / "CURRENT").write_text(json.dumps({"rev": REV1}))
     info = build_index(db, repo)
     assert info["defs"] == 6 and index_is_fresh(Path(info["index"]), db)
-    (state / "CURRENT").write_text(json.dumps({"rev": "r2"}))
+    (state / "CURRENT").write_text(json.dumps({"rev": REV2}))
     assert not index_is_fresh(Path(info["index"]), db)
-    assert gh.graph_pickle(str(db)) == str(state / "graphs" / "r2" / "graph.pickle")
+    assert gh.graph_pickle(str(db)) == str(state / "graphs" / REV2 / "graph.pickle")
 
 
 def test_hook_never_uses_the_graph_for_an_edited_file(tmp_path):

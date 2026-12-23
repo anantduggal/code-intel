@@ -36,7 +36,7 @@ from code_intel.contextpack import pack, plan
 from code_intel.explorer.command import register as register_explorer
 from code_intel.extras import has_extra
 from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh, worktrees_clean
-from code_intel.freshness.revisions import BuildLocked, Revision, RevisionStore, resolve_graph
+from code_intel.freshness.revisions import BuildLocked, LinkedState, Revision, RevisionStore, resolve_graph
 from code_intel.freshness.status import record_update
 from code_intel.git_settings import for_reading
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
@@ -338,6 +338,8 @@ def _publish_build(
             store.gc()
     except BuildLocked as exc:
         _fail(f"{exc}.", "try again when it finishes", code=3)
+    except LinkedState as exc:
+        _fail(f"{exc}.", "remove the link, or name the folder to use with --db")
     click.echo(f"Published revision {revision.rev}")
     return ("incremental" if went_incremental else "full"), revision
 
@@ -362,7 +364,7 @@ def _stored_graph_serves(
             click.echo("  [  0.0s] Nothing changed since the last build (same commit, inputs and clean worktree) -- graph kept")
             click.echo("  [  0.0s] Incremental build complete")
         current = store.current()
-        click.echo(f"Graph is current (revision {current.rev if current else 'legacy'}); nothing to build")
+        click.echo(f"Graph is current (revision {match.name}); nothing to build")
         return "current", current
     manifest = BuildManifest.load(match)
     try:
@@ -370,8 +372,8 @@ def _stored_graph_serves(
             if not match.is_dir():  # a concurrent build's GC removed it since the check: build as usual
                 return None
             revision = store.republish(match, manifest.be_commit_sha if manifest else "")
-    except BuildLocked:
-        return None  # the build path reports the lock
+    except (BuildLocked, LinkedState):
+        return None  # the build path reports it
     reused()  # --profile reports mode "reuse"
     # Not an update for the SLO: this commit was built, and its commit -> queryable recorded, the first time.
     record_update(store.state_dir, repo_path, revision.rev, revision.sha, time.perf_counter() - started,

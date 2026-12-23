@@ -61,13 +61,11 @@ def test_resolve_repo_root_falls_back_to_the_folder_above(tmp_path: Path) -> Non
 def test_resolve_repo_root_falls_back_above_the_state_dir_of_a_revision(tmp_path: Path) -> None:
     """A published revision lives two folders deeper (``.code-intel/graphs/<rev>/graph.db``); with no manifest the
     repo is still the folder above ``.code-intel``, whether the caller passes the state path or the revision path."""
-    from code_intel.freshness.revisions import CURRENT_FILE, GRAPHS_DIR
+    from code_intel.freshness.revisions import RevisionStore
     from pipeline.fingerprint import resolve_repo_root
 
     state = tmp_path / "repo" / ".code-intel"
-    rev = state / GRAPHS_DIR / "r1"
-    rev.mkdir(parents=True)
-    (state / CURRENT_FILE).write_text('{"rev": "r1"}')
+    rev = RevisionStore(state).publish(RevisionStore(state).stage()).path
     assert resolve_repo_root(rev / "graph.db") == (tmp_path / "repo").resolve()
     assert resolve_repo_root(state / "graph.db") == (tmp_path / "repo").resolve()
 
