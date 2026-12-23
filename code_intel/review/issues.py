@@ -53,6 +53,7 @@ DEPTH = 2  # callers and callees this many hops from a changed symbol count as c
 # verify's reasons for a place that is about the change: on it, inside a changed symbol, in a caller or callee of it,
 # or in a test that names it. Anything else is away from the change.
 _ABOUT_CHANGE = ("on a changed line", "from a changed line", "inside changed", "of the change", "names changed")
+_EACH_NOTED = 5  # names of which a check says the same: up to so many have a note each, more have one together
 _SAME_PLACE = 2  # lines: a model claim this close to a graph issue in one file is about the same thing
 
 
@@ -302,16 +303,35 @@ def _text_only(report: Report) -> list[str]:
 
 
 def from_graph(report: Report, *, with_model: bool) -> tuple[list[Issue], list[str]]:
-    """The graph findings as issues (errors; warnings too without a model) and the rest as notes."""
-    issues, notes = [], []
-    for f in report.ranked():
+    """The graph findings as issues (errors; warnings too without a model) and the rest as notes: one for each, and one for all where
+    the same is said of many names, with the options that show each."""
+    issues, rest = [], []
+    ranked = report.ranked()
+    for f in ranked:
         if f.source != "graph":
             continue
         if f.severity == "error" or (f.severity == "warning" and not with_model):
             issues.append(_graph_issue(f))
         else:
+            rest.append(f)
+    alike: dict[str, list[Finding]] = defaultdict(list)
+    for f in rest:
+        alike[_said_of_a_name(f)].append(f)
+    notes = []
+    for f in rest:
+        same = alike[said := _said_of_a_name(f)]
+        if len(same) <= _EACH_NOTED or said == f.title:
             notes.append(f"{f.title} ({f.path}:{f.line})" if f.line else f.title)
+        elif f is same[0]:
+            first = ", ".join(f"{s.title.removesuffix(said).strip()} ({s.path}:{s.line})" for s in same[:3])
+            each = f"all of them: --format json --max-findings {len(ranked)}"
+            notes.append(f"each of {len(same)} names {said}: {first} and {len(same) - 3} more ({each})")
     return issues, notes
+
+
+def _said_of_a_name(f: Finding) -> str:
+    """The title without the name that it begins with."""
+    return re.sub(r"^`[^`]*` ", "", f.title)
 
 
 def is_flag(i: Issue) -> bool:
