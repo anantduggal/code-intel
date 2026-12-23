@@ -34,6 +34,7 @@ from code_intel.review.reach import changed_symbols, walk
 from code_intel.review.verify import Verifier, claim_of
 
 if TYPE_CHECKING:
+    from code_intel.review.accepted import Accepted
     from code_intel.review.checks import Context
     from code_intel.review.crosscheck import Checked
     from code_intel.review.design import DesignNote
@@ -125,6 +126,7 @@ class Answer:
     unreachable: int = 0  # issues no listed call site can reach (kept, minor, last)
     design: list[DesignNote] = field(default_factory=list)  # with --docs-context: the decisions the change makes
     graph_flags: list[Issue] = field(default_factory=list)  # with flags_last: code-intel's findings past the first, unranked
+    accepted: list[Accepted] = field(default_factory=list)  # left out: the author names and accepts it (code_intel.review.accepted)
     read: str = "whole"  # how much of the change was read: "part" when the report has a problem, "none" when no model was asked
 
     def counts(self) -> dict[str, int]:
@@ -136,11 +138,12 @@ class Answer:
         never called free of issues."""
         c = self.counts()
         found = sum(c.values())
-        short = "; the review is incomplete" if self.read == "part" else ""
+        short = f"; {len(self.accepted)} left out, which the author names and accepts" if self.accepted else ""
+        short += "; the review is incomplete" if self.read == "part" else ""
         if not found and self.read == "none":
             return "Nothing was reviewed"
         if not found:
-            return "No issues found" + (f" in what was read{short}" if short else "")
+            return f"No issues {'left' if self.accepted else 'found'}{' in what was read' if self.read == 'part' else ''}{short}"
         if c.get(UNRANKED):
             return f"{found} issue{'s' * (found != 1)}, in the order the model gave them{short}"
         return f"{found} issue{'s' * (found != 1)}: {c['blocker']} blocker, {c['major']} major, {c['minor']} minor{short}"
@@ -193,6 +196,7 @@ class Answer:
             "unreachable": self.unreachable,
             "design": [d.to_dict() for d in self.design],
             "graph_flags": [i.to_dict() for i in self.graph_flags],
+            "accepted": [a.to_dict() for a in self.accepted],
         }
 
 

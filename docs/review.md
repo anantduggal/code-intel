@@ -41,6 +41,21 @@ comment's report, read locally) run the checks by default; `--no-checks` turns t
 
 ## The model review (the default)
 
+**What you did on purpose.** Give the pull request's title and text, and an issue that they name and accept is left out:
+
+```bash
+gh pr view 42 --json title,body --jq '.title + "\n\n" + .body' | code-intel review main...HEAD --description -
+```
+
+The search never sees the text, so it finds the same with and without it (only a prompt of your own shows it, if it has `{description}` in
+it). Once the search is done, the model that reviewed gets the list of issues and the text, and is asked for each issue: do the author's
+words name this very consequence, and accept it? "An empty cart gives `None` from now on, which the shop wants" does. "`total` is easier
+to read now" does not, and neither does "all of this is on purpose". A yes counts only with words that stand in the text. What is left out
+is not checked by the second model. The first line says how many there are, and they are listed with their grade, their place and those
+words (`accepted` in the JSON). `--fail-on blocker`, `major` or `minor` does not count them; `error` and `warning` go by the findings of
+the checks, which no text takes away. When the call fails, every issue stays and a note says so. It is one short call more, and none
+without a description.
+
 With no flag, a model reviews the change. Where you are logged in to Codex it is a Codex model, which reads the files
 itself and is asked once ([`--backend codex`](#choosing-the-model)). Otherwise it is a Claude model: code-intel gives it the
 evidence and checks what it says, as the steps below describe. Before anything is sent, a line on stderr says which models
@@ -423,7 +438,9 @@ Where the description comes from:
 - `code-intel pr`: the pull request's title and body, from the GitHub event; without an event, the commit messages
   of the range.
 - `code-intel prepush --description FILE`, or, with `--committed`, the commit messages of the branch.
-- `code-intel review --description FILE` (or `-` for stdin).
+- `code-intel review --description FILE` (or `-` for stdin): these checks run where the review uses the graph, and the errors and warnings
+  stand under "The description and the change do not agree". In every review by a model the text also decides what is left out
+  ([above](#the-model-review-the-default)).
 - Uncommitted work has no description, so plain `code-intel review` and `code-intel prepush` skip these checks.
 
 The JSON report lists the claims it read under `description`.
