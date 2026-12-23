@@ -8,7 +8,16 @@ from copy import copy
 from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.freshness.refresh import MAX_CASCADE_FILES, Fallback, SourceState, asked, by_language, decides_links, refresh_sources
+from code_intel.freshness.refresh import (
+    MAX_CASCADE_FILES,
+    Fallback,
+    SourceState,
+    asked,
+    by_language,
+    decides_links,
+    python_settings_changed,
+    refresh_sources,
+)
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.review.snapshot import WORKTREE, _plans, diff_of_open_files, git
@@ -40,7 +49,7 @@ def _changed(repo: Path, before: str, after: str) -> set[str]:
 
 
 def _inputs(
-    graph: KnowledgeGraph, notes: RepoReads, paths: set[str], files: list[str], ts: TsSource, disabled: set[str]
+    root: Path, graph: KnowledgeGraph, notes: RepoReads, paths: set[str], files: list[str], ts: TsSource, disabled: set[str]
 ) -> tuple[ChangedFileSet, ChangedFileSet, bool] | Fallback:
     """The changed Python files, the changed TypeScript and JavaScript, and whether a file changed that says where the
     imports of these lead."""
@@ -57,6 +66,8 @@ def _inputs(
     changed = ChangedFileSet(added=sorted(now & paths - there), removed=sorted(paths - now), modified=sorted(now & paths & there))
     if (decides := decides_links(changed, notes.links)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
+    if (decides := python_settings_changed(root, graph, notes, changed)) is not None:
+        return Fallback(f"{decides} changed what a Python project installs or tests, which decides links in files that did not")
     read = ts.scan.source_predicate("be", lambda _path: True)
     read_ones = ChangedFileSet(*(list(filter(read, some)) for some in (changed.added, changed.modified, changed.removed)))
     *_, other = by_language(read_ones, programs | programs_now)
@@ -186,7 +197,7 @@ def update(
         paths.update(str(git(repo, "ls-files", "--others", "--exclude-standard", "-z")).split("\0"))
     ts, _ = _plans(root, files, log)
     disabled = disabled_languages(ts.scan, {p.id for p in load_plugins()})
-    delta = _inputs(base, notes, paths, files, ts, disabled)
+    delta = _inputs(root, base, notes, paths, files, ts, disabled)
     if isinstance(delta, Fallback):
         return delta
     work = _state(base)

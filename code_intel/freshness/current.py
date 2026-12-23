@@ -68,10 +68,11 @@ def waited_for(manifest: BuildManifest) -> frozenset[str] | None:
 
 def waits_for(path: str, language: str, endings: frozenset[str], looked_for: RepoReads) -> bool:
     """Whether a question waits for an edit of this file, by :func:`waited_for`: a source file, or one that says where TypeScript imports
-    lead (``package.json``). ``language``: what the first line of one without an ending names. A ``setup.py`` that decides links needs a
+    lead (``package.json``). ``language``: what the first line of one without an ending names. A ``setup.py`` that moves imports needs a
     build of the whole graph."""
-    ending = suffix(with_ending(path, language))
-    return not looked_for.links.reads(path) and (ending in endings or looked_for.ts_imports.asks_whether_exists(path))
+    if looked_for.links.reads(path) or looked_for.python.reads(path):
+        return False
+    return suffix(with_ending(path, language)) in endings or looked_for.ts_imports.asks_whether_exists(path)
 
 
 def without_what_is_left(

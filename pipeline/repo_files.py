@@ -79,11 +79,16 @@ class RepoReads:
     """One build's notes. ``links``: asked by a stage that an update runs for the changed files only, so a change needs
     a full build. ``whole_graph``: asked by stages that an update can run over the whole graph again. ``ts_imports``: asked
     to find where a TypeScript import leads (``package.json``, ``tsconfig.json``): an update looks all of them up again.
-    ``python_tests``: what pytest takes for a test, by project (``pipeline.package_names``)."""
+    ``python``: asked to find how Python projects are installed (``pyproject.toml``), of which the graph depends on three
+    answers alone: ``python_names``, the import names that they declare, and by project ``python_folders``, what it installs from, and
+    ``python_tests``, what pytest takes for a test (``pipeline.package_names``)."""
 
     links: LookedFor = field(default_factory=LookedFor)
     whole_graph: LookedFor = field(default_factory=LookedFor)
     ts_imports: LookedFor = field(default_factory=LookedFor)
+    python: LookedFor = field(default_factory=LookedFor)
+    python_names: frozenset[str] | None = None
+    python_folders: dict[str, frozenset[str]] = field(default_factory=dict)
     states: dict[Path, FileState | None] = field(default_factory=dict)  # taken before the file was read
     scanner: Scanner | None = None  # the build's scan, which knows where the links among its files lead
     since: int = field(default_factory=time.time_ns)  # when the build began
@@ -97,29 +102,41 @@ class RepoReads:
     python_tests: dict[str, frozenset[str]] = field(default_factory=dict)
 
     def includes(self, path: str, in_git: bool = True) -> bool:
-        return any(notes.asks_whether_exists(path, in_git) for notes in (self.links, self.whole_graph, self.ts_imports))
+        return any(notes.asks_whether_exists(path, in_git) for notes in self._by_kind().values())
 
     def reads(self, path: str, in_git: bool = True) -> bool:
-        return any(notes.reads(path, in_git) for notes in (self.links, self.whole_graph, self.ts_imports))
+        return any(notes.reads(path, in_git) for notes in self._by_kind().values())
+
+    def _by_kind(self) -> dict[Kind, LookedFor]:
+        return {"links": self.links, "whole_graph": self.whole_graph, "ts_imports": self.ts_imports, "python": self.python}
 
     def to_json(self) -> dict[str, dict[str, list[str]]]:
+        """The names by kind, and under ``folders`` those by their state. The answers for Python projects have a key each: a project's own
+        is ``python_folders/`` and its path."""
+        answers = {f"{_FOLDERS}{project}": {"in": sorted(folders)} for project, folders in self.python_folders.items()}
+        if self.python_names is not None:
+            answers[_NAMES] = {"in": sorted(self.python_names)}
         folders: dict[str, list[str]] = {}
         for folder, state in sorted(self.folders.items()):
             folders.setdefault(state, []).append(folder)
         tests = {project: sorted(told) for project, told in sorted(self.python_tests.items())}
-        kinds = {"links": self.links, "whole_graph": self.whole_graph, "ts_imports": self.ts_imports}
-        return {**{kind: notes.to_json() for kind, notes in kinds.items()}, "folders": folders, "python_tests": tests}
+        return {kind: notes.to_json() for kind, notes in self._by_kind().items()} | {"folders": folders, "python_tests": tests} | answers
 
     @classmethod
     def from_json(cls, stored: Mapping[str, Mapping[str, Iterable[str]]]) -> RepoReads:
-        links, whole_graph, ts_imports = (LookedFor.from_json(stored.get(kind, {})) for kind in ("links", "whole_graph", "ts_imports"))
+        links, whole_graph, ts_imports, python = (
+            LookedFor.from_json(stored.get(kind, {})) for kind in ("links", "whole_graph", "ts_imports", "python")
+        )
+        names = frozenset(stored[_NAMES]["in"]) if _NAMES in stored else None
+        projects = {key.removeprefix(_FOLDERS): frozenset(answer["in"]) for key, answer in stored.items() if key.startswith(_FOLDERS)}
         folders = {folder: state for state, those in stored.get("folders", {}).items() for folder in those}
         tests = {project: frozenset(told) for project, told in stored.get("python_tests", {}).items()}
-        return cls(links, whole_graph, ts_imports, folders=folders, python_tests=tests)
+        return cls(links, whole_graph, ts_imports, python, names, projects, folders=folders, python_tests=tests)
 
     def notes(self) -> RepoReads:
         """What was looked for, without what the running build knows of the files: to keep beside a graph in memory."""
-        return RepoReads(self.links, self.whole_graph, self.ts_imports, folders=self.folders, python_tests=self.python_tests)
+        kept = RepoReads(self.links, self.whole_graph, self.ts_imports, self.python, self.python_names, self.python_folders)
+        return replace(kept, folders=self.folders, python_tests=self.python_tests)
 
     def changed_folder(self) -> str | None:
         """A folder of ``folders`` that is not in the state noted."""
@@ -133,6 +150,9 @@ class RepoReads:
             links=self.links.merge(other.links),
             whole_graph=self.whole_graph.merge(other.whole_graph),
             ts_imports=self.ts_imports.merge(other.ts_imports),
+            python=self.python.merge(other.python),
+            python_names=self.python_names if self.python_names is not None else other.python_names,
+            python_folders={**other.python_folders, **self.python_folders},
             states={**other.states, **self.states},
             folders={**other.folders, **self.folders},
             python_tests={**other.python_tests, **self.python_tests},
@@ -140,7 +160,9 @@ class RepoReads:
 
 
 _build: ContextVar[RepoReads | None] = ContextVar("repo_reads", default=None)
-_kind: ContextVar[Literal["links", "whole_graph", "ts_imports"]] = ContextVar("kind_of_stage", default="links")
+_NAMES, _FOLDERS = "python_names", "python_folders/"
+Kind = Literal["links", "whole_graph", "ts_imports", "python"]
+_kind: ContextVar[Kind] = ContextVar("kind_of_stage", default="links")
 
 
 def noting_reads(build: Callable[P, R]) -> Callable[P, R]:
@@ -157,34 +179,31 @@ def noting_reads(build: Callable[P, R]) -> Callable[P, R]:
     return wrapper
 
 
-def whole_graph_stage(stage: Callable[P, R]) -> Callable[P, R]:
-    """Decorator for a stage that an update runs again over the whole graph."""
+def _noting_in(kind: Kind) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Decorator: what the function looks for is noted under ``kind``, unless who calls it notes under one already."""
 
-    @functools.wraps(stage)
-    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-        token = _kind.set("whole_graph")
-        try:
-            return stage(*args, **kwargs)
-        finally:
-            _kind.reset(token)
+    def decorator(function: Callable[P, R]) -> Callable[P, R]:
+        @functools.wraps(function)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            if _kind.get() != "links":
+                return function(*args, **kwargs)
+            token = _kind.set(kind)
+            try:
+                return function(*args, **kwargs)
+            finally:
+                _kind.reset(token)
 
-    return wrapper
+        return wrapper
+
+    return decorator
 
 
-def ts_import_lookup(lookup: Callable[P, R]) -> Callable[P, R]:
-    """Decorator for a question about TypeScript imports, which an update asks again when a file read for it changes."""
-
-    @functools.wraps(lookup)
-    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-        if _kind.get() != "links":  # a stage over the whole graph asks: it runs again as a whole
-            return lookup(*args, **kwargs)
-        token = _kind.set("ts_imports")
-        try:
-            return lookup(*args, **kwargs)
-        finally:
-            _kind.reset(token)
-
-    return wrapper
+#: For a stage that an update runs again over the whole graph.
+whole_graph_stage = _noting_in("whole_graph")
+#: For a question about TypeScript imports, which an update asks again when a file read for it changes.
+ts_import_lookup = _noting_in("ts_imports")
+#: For a question about how a Python project is installed, of which the notes keep the answer too.
+python_settings = _noting_in("python")
 
 
 def noted() -> RepoReads:
@@ -194,7 +213,7 @@ def noted() -> RepoReads:
 
 def _notes() -> LookedFor:
     reads = noted()
-    return {"links": reads.links, "whole_graph": reads.whole_graph, "ts_imports": reads.ts_imports}[_kind.get()]
+    return reads._by_kind()[_kind.get()]
 
 
 def look_for(*names: str, endings: Iterable[str] = ()) -> None:

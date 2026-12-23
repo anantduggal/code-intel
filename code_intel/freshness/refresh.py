@@ -66,14 +66,14 @@ from pipeline.name_cascade import (
     files_mentioning,
     graph_definitions,
 )
-from pipeline.package_names import tests_say_the_same
+from pipeline.package_names import says_the_same, tests_say_the_same
 from pipeline.parse_cache import release_build_trees
 from pipeline.parser import parse_repo, parse_tree
 from pipeline.process_detector import detect_processes
 from pipeline.py_field_links import names_declared
 from pipeline.py_fields import add_fields
 from pipeline.references import collect_name_reads
-from pipeline.repo_files import LookedFor, noted, noting_reads
+from pipeline.repo_files import LookedFor, RepoReads, noted, noting_reads
 from pipeline.scan import ScanContext
 from pipeline.source import read_source, read_source_text
 from pipeline.structure_sync import sync_file_structure
@@ -391,6 +391,8 @@ def _find_changes(
     looked_for = manifest.looked_for
     if (decides := decides_links(changed, looked_for.links) or asked(beside, looked_for.links)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
+    if (decides := python_settings_changed(repo_path, work.graph, looked_for, changed, beside)) is not None:
+        return Fallback(f"{decides} changed what a Python project installs or tests, which decides links in files that did not")
     moved = next((path for files in (changed, beside) for path in files.added + files.removed), None)
     if moved is not None and not tests_say_the_same(repo_path, manifest.looked_for):
         return Fallback(f"{moved} came or went, and the settings for pytest take other files for tests now")
@@ -421,6 +423,18 @@ def asked(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
     read = (path for path in changed.modified if looked_for.reads(path))
     there = (path for path in changed.added + changed.removed if looked_for.asks_whether_exists(path))
     return next(chain(read, there), None)
+
+
+def python_settings_changed(root: Path, graph: KnowledgeGraph, notes: RepoReads, *changed: ChangedFileSet) -> str | None:
+    """A changed file that says how a Python project is installed, where that is another way now: one came or went, or their
+    text gives other import names or folders. A new version or a new dependency gives the same."""
+    for files in changed:
+        if (moved := asked(ChangedFileSet(added=files.added, removed=files.removed), notes.python)) is not None:
+            return moved
+    edited = next((path for files in changed if (path := asked(files, notes.python)) is not None), None)
+    if edited is None or says_the_same(root, (path for path in _tracked_files(graph)[0] if path.endswith((".py", ".pyi"))), notes):
+        return None
+    return edited
 
 
 def decides_links(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
