@@ -227,6 +227,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel review` no longer calls a correct call broken where a class stands in an attribute or behind a `try` in another
+  file.** With `kind = Till` in a class, `self.kind.add(till, 1, 2)` was reported as a call that would raise `TypeError`, since
+  the class was taken for an object. The same went for `super()` in a classmethod. The review now follows a name to what it is
+  bound to: in the same file, in another one, or in the body of a class.
 - **A stopped review leaves no process behind.** With `CODE_INTEL_REVIEW_AT_ONCE=1` a review builds its two graphs in two processes. When
   the review was stopped in the moment in which one of them started, or twice in a row, one could run on by itself. Both now end with
   the review.
