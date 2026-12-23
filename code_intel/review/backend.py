@@ -58,6 +58,21 @@ class NoBackend(RuntimeError):
     """No model can answer: the reason says how to get one, or to pass ``--no-model``."""
 
 
+def ready(name: str) -> None:
+    """:class:`NoBackend` when a review with ``--backend`` *name* could not ask its model. Nothing is asked here, so a review
+    says it before it builds a graph."""
+    if name == "codex":
+        if shutil.which("codex") is None:
+            raise NoBackend("the codex backend needs the codex CLI on PATH")
+        if not _codex_login():  # without one codex sends its question all the same, and the change in it
+            raise NoBackend(f"codex has no login that a review can use: {LOG_IN}")
+    elif name == "claude-agent":
+        if shutil.which("claude") is None:
+            raise NoBackend("the claude-agent backend needs the claude CLI on PATH")
+    else:
+        pick(name)
+
+
 def pick(name: str) -> tuple[str, Complete]:
     """``(backend name, complete)`` for ``auto``, ``api`` or ``claude``; ``claude-agent`` is :func:`pick_agent`."""
     api = bool(os.environ.get("ANTHROPIC_API_KEY")) and find_spec("anthropic") is not None
@@ -70,7 +85,10 @@ def pick(name: str) -> tuple[str, Complete]:
         if not cli:
             raise NoBackend("the claude backend needs the claude CLI on PATH")
         return "claude", claude_complete
-    raise NoBackend("no model backend: set ANTHROPIC_API_KEY, or install the claude CLI; --no-model runs code-intel's checks alone")
+    raise NoBackend(
+        "no model backend: set ANTHROPIC_API_KEY, install the claude CLI, or pass --backend codex if you have a Codex login; "
+        "--no-model runs code-intel's checks alone"
+    )
 
 
 def api_complete(prompt: str, model: str) -> str:
@@ -528,21 +546,46 @@ def _toml(value: object) -> str:
     return "[" + ", ".join(map(_toml, value)) + "]" if isinstance(value, list) else json.dumps(value, ensure_ascii=False, default=str)
 
 
+#: What a user without a login can do. One that codex keeps in the system's keychain belongs to the user's own CODEX_HOME
+#: and is not found from the one of a call (:func:`codex_env`).
+LOG_IN = (
+    'run `codex login`, with `cli_auth_credentials_store = "file"` in your Codex config if it uses the system\'s keychain, or '
+    "set CODEX_API_KEY"
+)
+
+
+def _codex_login() -> bool:
+    """Whether a codex call finds a login to send: in the user's auth.json or in one of the two variables that ``codex exec``
+    reads. Whether it still holds only the service can say. A service of the user's own may need none, or another one. Any
+    other key (OPENAI_API_KEY, the ``.env`` file) is not sent."""
+    service = _codex_service()
+    own = service.get("model_provider", "openai") != "openai" or "openai_base_url" in service or "chatgpt_base_url" in service
+    return own or _holds_something(_codex_home() / "auth.json") or any(os.environ.get(k) for k in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN"))
+
+
+def _holds_something(file: Path) -> bool:
+    """Whether *file* is there and is not blank: no text, or JSON in which nothing has a value."""
+    try:
+        text = file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    try:
+        kept = json.loads(text)
+    except ValueError:
+        return bool(text)
+    return any(kept.values()) if isinstance(kept, dict) else bool(kept)
+
+
 def _no_answer(proc: subprocess.CompletedProcess[str]) -> RuntimeError:
-    """Why ``codex exec`` gave no answer: its own error, or, where a review finds no login, what the user can do. A login
-    that codex keeps in the system's keychain belongs to the user's own CODEX_HOME and is not found from another one."""
-    known = (_codex_home() / "auth.json").exists() or any(os.environ.get(k) for k in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN"))
-    if known or _codex_service().get("model_provider", "openai") != "openai":
+    """Why ``codex exec`` gave no answer: its own error, or, where a review finds no login, what the user can do."""
+    if _codex_login():
         said = [
             str(e.get("message") or _table(e.get("error")).get("message") or "")
             for e in _events(proc.stdout)
             if e.get("type") in ("error", "turn.failed")
         ]
         return RuntimeError(f"codex exec rc={proc.returncode}: {(said[-1] if said else proc.stderr or proc.stdout).strip()[-300:]}")
-    return NoBackend(
-        "codex gave no answer, and there is no login in its auth.json: run `codex login`, with `cli_auth_credentials_store = "
-        '"file"` in your Codex config if it uses the system\'s keychain, or set CODEX_API_KEY'
-    )
+    return NoBackend(f"codex gave no answer, and there is no login in its auth.json: {LOG_IN}")
 
 
 def pick_codex(tree: Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> tuple[str, Complete]:

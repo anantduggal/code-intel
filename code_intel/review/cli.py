@@ -200,7 +200,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
-    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, CODEX_REACH
+    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, CODEX_REACH, NoBackend, ready
 
     started = time.perf_counter()
     review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
@@ -217,8 +217,14 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     if units and (plain or graph_tools or prompt_file):
         raise click.BadParameter("unit review has its own prompt and arms (--no-graph-context for no graph)", param_hint="--units")
     repo_path = Path(repo).resolve()
-    if backend == "codex" and not (no_model or dump_units or verify_path):
-        click.echo(f"Note: {CODEX_REACH}", err=True)
+    if not (no_model or dump_units or verify_path):
+        if backend == "codex":
+            click.echo(f"Note: {CODEX_REACH}", err=True)
+        try:
+            ready(backend)
+        except NoBackend as exc:
+            click.echo(f"Error: {exc}", err=True)
+            sys.exit(2)
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
     graphs = not plain and not no_graph_context
     if run_tests_here:

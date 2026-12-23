@@ -111,7 +111,7 @@ def test_a_change_in_a_language_whose_grammar_is_missing_is_reviewed_and_names_i
 
 def test_a_range_whose_base_already_contains_the_head_stops_before_any_model_call(shop, monkeypatch):
     repo, base, head = shop  # head...base: the base side holds the change already, as after a merge
-    monkeypatch.setattr(backend, "pick", lambda _name: pytest.fail("no model call for an empty range"))
+    monkeypatch.setattr(backend, "pick", lambda _name: ("claude", lambda *_: pytest.fail("no model call for an empty range")))
     result = CliRunner().invoke(cli, ["review", f"{head}...{base}", "--repo", str(repo.path), "--format", "json", "--no-cache"])
     data = json.loads(result.stdout)
     assert result.exit_code == 2 and data["summary"]["findings"] == 0 and data["summary"]["verdict"] == "incomplete"

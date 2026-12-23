@@ -122,9 +122,13 @@ def test_the_evidence_not_the_model_decides_severity_and_made_up_claims_are_drop
 def test_no_model_is_an_error_with_what_to_do_never_a_quiet_fall_back(shop, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setattr(backend.shutil, "which", lambda _name: None)
+    monkeypatch.setattr("code_intel.review.engine.review", lambda *_a, **_kw: pytest.fail("built before it was said"))
     code, out, err = run(shop)
     assert (code, out) == (2, "")
-    assert "Error: no model backend: set ANTHROPIC_API_KEY, or install the claude CLI; --no-model" in err
+    assert "Error: no model backend: set ANTHROPIC_API_KEY, install the claude CLI, or pass --backend codex" in err
+    for name in ("claude", "claude-agent", "api"):
+        code, out, err = run(shop, "--backend", name)
+        assert (code, out) == (2, "") and f"Error: the {name} backend needs" in err
 
 
 def test_a_model_that_fails_stops_the_review_loudly(shop, monkeypatch):
@@ -689,6 +693,7 @@ def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "
 
     monkeypatch.setattr(backend.subprocess, "run", fake_run)
     monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name in ("codex", "claude") else None)
+    monkeypatch.setenv("CODEX_API_KEY", "made-up")  # a login, on every machine
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
 
@@ -733,6 +738,32 @@ def test_the_codex_backend_without_the_codex_cli_is_an_error_with_what_to_do(sho
     monkeypatch.setattr(backend.shutil, "which", lambda _name: None)
     code, out, err = run(shop, "--backend", "codex")
     assert (code, out) == (2, "") and "Error: the codex backend needs the codex CLI on PATH" in err
+
+
+def test_a_codex_without_a_login_is_told_what_to_do_before_anything_is_built_or_sent(shop, tmp_path, monkeypatch):
+    for name in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr("code_intel.review.engine.review", lambda *_a, **_kw: pytest.fail("built before it was said"))
+    home = tmp_path / "codex"
+    home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setenv("OPENAI_API_KEY", "made-up")  # codex exec does not send this one
+    code, out, err = run(shop, "--backend", "codex")
+    assert (code, out) == (2, "") and "Error: codex has no login that a review can use: run `codex login`" in err
+    for key in ("model_provider", "openai_base_url"):  # a service of the user's own may need no login
+        (home / "config.toml").write_text(f'{key} = "mine"\n')
+        backend.ready("codex")
+    (home / "config.toml").unlink()
+    with monkeypatch.context() as with_key:
+        with_key.setenv("CODEX_API_KEY", "made-up")
+        backend.ready("codex")
+    for blank in ("", "{}", '{"OPENAI_API_KEY": null, "tokens": null}'):  # a file that is there, and no login in it
+        (home / "auth.json").write_text(blank)
+        with pytest.raises(backend.NoBackend, match="codex has no login"):
+            backend.ready("codex")
+    (home / "auth.json").write_text('{"OPENAI_API_KEY": null, "tokens": {"access_token": "made-up"}}')
+    backend.ready("codex")
 
 
 def test_a_review_by_codex_first_says_what_codex_can_do_on_this_machine(shop, monkeypatch):
