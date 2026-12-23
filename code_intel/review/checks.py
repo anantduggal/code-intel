@@ -31,8 +31,6 @@ from code_intel.review.signatures import (
     call_sites,
     decorator_base,
     index_calls,
-    is_super_call,
-    receiver_is_class,
 )
 from code_intel.review.snapshot import Snapshot
 
@@ -953,7 +951,10 @@ def _target_signature(ctx: Context, tgt: Node) -> tuple[Signature | None, Node |
 def check_call_bindings(ctx: Context) -> list[Finding]:
     """Bind every call that might have changed: calls of a symbol whose signature changed, and calls on changed
     lines. One finding per called symbol, listing every site that would raise ``TypeError``."""
+    from code_intel.review.removed_uses import head_of  # here: that module reads this one
+
     ix = ctx.hix
+    names = head_of(ix, ctx.bix, ctx.diff)
     sig_changed: set[str] = set()
     for sid in ctx.modified_ids:
         hn, bn = ix.symbols[sid], ctx.bix.symbols[sid]
@@ -997,16 +998,14 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
             if not getattr(cix, "ok", False):
                 continue
             for site, node in call_sites(cix, line, tgt.name, ctx.head.lines(path)):
-                if is_super_call(node) and mode == "instance":
-                    s = sig.drop_first()
-                elif mode == "instance":
+                if mode == "instance":
                     cls = ix.nodes.get(class_id_of(def_node) or "")
-                    s = sig if (cls is not None and receiver_is_class(node, cls.name)) else sig.drop_first()
-                elif mode == "class":
-                    s = sig.drop_first()
+                    from_class = names.from_class(path, node, cls.name if cls is not None else "")
+                    problems = bind(sig if from_class else sig.drop_first(), site)
+                    if from_class is None and not bind(sig, site):  # it may be either: told when neither fits
+                        problems = []
                 else:
-                    s = sig
-                problems = bind(s, site)
+                    problems = bind(sig.drop_first() if mode == "class" else sig, site)
                 if problems:
                     bad.append(Evidence(path, line, "; ".join(problems), site.text, "RIGHT",
                                         f"{_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(path, line)))

@@ -223,17 +223,6 @@ def call_sites(index: _FileCalls, line: int, name: str, lines: list[str]) -> lis
     return out
 
 
-def receiver_is_class(call: ast.Call, class_name: str) -> bool:
-    """``Cls.method(...)``: called through the class, so ``self`` is passed explicitly."""
-    f = call.func
-    return isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == class_name
-
-
-def is_super_call(call: ast.Call) -> bool:
-    f = call.func
-    return isinstance(f, ast.Attribute) and isinstance(f.value, ast.Call) and _callee_name(f.value.func) == "super"
-
-
 def decorator_base(d: str) -> str:
     d = d.strip().lstrip("@")
     return d.split("(", 1)[0].strip()
