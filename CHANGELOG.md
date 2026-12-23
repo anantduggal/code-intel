@@ -244,6 +244,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python with the type checker: one that was killed takes no link away for good.** A checker that the system ended while it worked, or a full
+  disk, left links out without a word or stopped the build, and they stayed away until somebody edited a Python file. Now the next command asks
+  it again, also when nothing was edited.
 - **A call through a variable leads to what the variable holds at that place.** After `run = first`, `run()`, `run = second`, `run()` both
   calls were linked to `second`, with certainty, and `first` had no caller. Each call has its own link now. Where a branch, a loop or a
   parameter leaves several choices, there is a link to each function that is named there, marked as possible. And a name that a `match`, a
