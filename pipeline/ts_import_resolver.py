@@ -6,76 +6,31 @@ require a name search across the frontend graph.
 
 from __future__ import annotations
 
-import glob as globmod
-import json
 import logging
-import re
-from dataclasses import dataclass
 from pathlib import Path
 from typing import NotRequired, TypedDict
-
-import yaml
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from pipeline import repo_files
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_files import frontend_files
-from pipeline.ts_recover import parse_ts
-from pipeline.tsconfig import read_tsconfig
+from pipeline.ts_modules import ModuleResolver
 
 logger = logging.getLogger(__name__)
-
-# TypeScript module resolution probe order
-_TS_PROBE_EXTENSIONS = [
-    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
-    "/index.ts", "/index.tsx", "/index.js", "/index.jsx", "/index.mjs",
-]  # fmt: skip
-# An ES-module specifier names the emitted file (``./cart.js``); in a TS project that is the ``.ts`` source.
-_EMITTED_TO_SOURCE = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
-
-# Packages where lib/ is build output (not source). Subpath imports
-# referencing lib/ should be mapped to src/ equivalent.
-_LIB_IS_BUILD_OUTPUT = frozenset({"tools", "ui-kit", "canvas-kit", "caption", "theme"})
-
-
-# ---------------------------------------------------------------------------
-# Dataclasses
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class TsconfigPaths:
-    """Resolved path alias configuration for a single package."""
-
-    package_name: str  # e.g., "app"
-    package_dir: str  # e.g., "packages/app"
-    base_url: str  # e.g., "./" (relative to package root)
-    paths: dict[str, list[str]]  # e.g., {"@/*": ["src/*"]}
-    source_root: str  # e.g., "src" (derived from paths or include)
-
-
-@dataclass
-class ResolvedImport:
-    """Result of resolving a single import specifier."""
-
-    target_file: str  # frontend/ prefixed path
-    symbol_name: str
-    confidence: float  # 0.95 (direct), 0.75 (re-export chain), 0.50 (fuzzy)
-    is_type_only: bool
-    resolution_method: str  # For diagnostics: "path_alias", "relative", "cross_package", etc.
-
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
 
-# frontend root -> (package index, tsconfigs) of the last resolve_ts_imports run, handed to the call tracer of the
-# same build (pipeline.languages.ts_calls pops it and clears it), so neither is loaded twice.
-LOADED: dict[Path, tuple[dict[str, str], dict]] = {}
+# frontend root -> the module resolver of the last resolve_ts_imports run, handed to the call tracer of the same build
+# (pipeline.languages.ts_calls pops it and clears it), so no configuration is read twice.
+LOADED: dict[Path, ModuleResolver] = {}
+
+
+def module_resolver(graph: KnowledgeGraph, frontend_root: Path) -> ModuleResolver:
+    return ModuleResolver(frontend_root, [node.file_path.removeprefix("frontend/") for node in frontend_files(graph, None)])
 
 
 def resolve_ts_imports(
@@ -86,10 +41,9 @@ def resolve_ts_imports(
 ) -> KnowledgeGraph:
     """Resolve TS imports and create IMPORTS/CALLS/USES_TYPE edges.
 
-    Three-pass architecture:
-    1. Load package and path-alias configuration
-    2. Resolve each File node's import metadata to edges
-    3. Patch ``__unresolved__`` targets from Phase 37
+    Two passes:
+    1. Resolve each File node's import metadata to edges
+    2. Patch ``__unresolved__`` targets from Phase 37
 
     Args:
         graph: KnowledgeGraph with File/Folder + symbol nodes.
@@ -103,18 +57,12 @@ def resolve_ts_imports(
         logger.warning("Frontend root not found at %s, skipping TS import resolution", frontend_root)
         return graph
 
-    # Pass 1: Build indexes
-    workspace = _build_workspace_index(frontend_root)
-    tsconfigs = _load_tsconfigs(frontend_root, workspace)
-    LOADED[frontend_root.resolve()] = (workspace, tsconfigs)  # for the call tracer, which runs next
-
-    logger.info("TS import resolver initialized: %d packages, %d tsconfigs", len(workspace), len(tsconfigs))
+    modules = LOADED[frontend_root.resolve()] = module_resolver(graph, frontend_root)
 
     before = graph.edge_count
     for node in frontend_files(graph, changed_files):
         if node.metadata and "imports" in node.metadata:
-            config = _find_tsconfig_for_file(node.file_path, tsconfigs)
-            _link_imports(graph, node, node.metadata["imports"], workspace, config, frontend_root)
+            _link_imports(graph, node, node.metadata["imports"], modules)
     logger.info("TS import resolver created %d edges", graph.edge_count - before)
 
     resolved_count, total_count = _patch_unresolved_targets(graph)
@@ -136,15 +84,14 @@ class _Import(TypedDict):
     specifiers: NotRequired[list[_Specifier]]
     reexport: NotRequired[bool]
     deferred: NotRequired[bool]
+    loaded_by: NotRequired[str]
 
 
 def _link_imports(
     graph: KnowledgeGraph,
     node: Node,
     imports: list[_Import],
-    workspace: dict[str, str],
-    config: TsconfigPaths | None,
-    root: Path,
+    modules: ModuleResolver,
 ) -> None:
     # One file-level edge per destination. Named specifiers in subsequent
     # imports of the same module can still contribute new symbol edges.
@@ -153,13 +100,13 @@ def _link_imports(
     source = f"{node.file_path}:{Path(node.file_path).name}:File"
     for item in imports:
         specifier = item["source"]
-        if _is_third_party(specifier, workspace):
+        resolved = modules.resolve(specifier, node.file_path.removeprefix("frontend/"), item.get("loaded_by"))
+        if resolved is None:
             continue
-        target, confidence, method = _resolve_import_specifier(specifier, node.file_path, config, workspace, {}, graph, root)
-        if target is None:
-            continue
+        target = f"frontend/{resolved.path}"
+        confidence = 0.5 if modules.is_guess(node.file_path.removeprefix("frontend/"), resolved.path) else 0.95
         marks = {mark: True for mark in ("reexport", "deferred") if item.get(mark)}
-        metadata = {"resolution_method": method, "source_specifier": specifier, **marks}
+        metadata = {"resolution_method": resolved.how, "source_specifier": specifier, **marks}
         if target not in seen:
             destination = f"{target}:{Path(target).name}:File"
             seen[target] = Edge(source, destination, EdgeType.IMPORTS, confidence, dict(metadata))
@@ -184,101 +131,6 @@ def _link_imports(
 # ---------------------------------------------------------------------------
 
 
-def _build_workspace_index(frontend_root: Path) -> dict[str, str]:
-    """Read pnpm-workspace.yaml and map @frontend/<name> -> packages/<name>/.
-
-    Returns:
-        Dict mapping scope-prefixed package names to relative package directories.
-        E.g., ``{"@frontend/app": "packages/app", "@frontend/core": "packages/core"}``.
-    """
-    workspace_file = frontend_root / "pnpm-workspace.yaml"
-    if not repo_files.is_file(frontend_root, workspace_file):
-        logger.info("pnpm-workspace.yaml not found at %s -- no workspace packages", frontend_root)  # most repositories
-        return {}
-
-    ws = yaml.safe_load(repo_files.read_text(frontend_root, workspace_file))
-
-    globs = ws.get("packages", [])
-    index: dict[str, str] = {}
-
-    for pattern in globs:
-        matches = sorted(globmod.glob(str(frontend_root / pattern)))
-        for m in matches:
-            pkg_dir = Path(m)
-            if not pkg_dir.is_dir():
-                continue
-            pkg_json = pkg_dir / "package.json"
-            if not repo_files.is_file(frontend_root, pkg_json):
-                continue
-            try:
-                pkg_data = json.loads(repo_files.read_text(frontend_root, pkg_json))
-                pkg_name = pkg_data.get("name", "")
-            except (json.JSONDecodeError, OSError):
-                continue
-            if pkg_name:
-                rel_dir = str(pkg_dir.relative_to(frontend_root))
-                index[pkg_name] = rel_dir
-    repo_files.look_for_listed(frontend_root, "package.json")
-
-    return index
-
-
-def _load_tsconfig(root: Path, tsconfig_file: Path) -> TsconfigPaths | None:
-    """Load and parse a single tsconfig.json file with JSONC comment stripping.
-
-    Handles ``//`` line comments and trailing commas before ``}`` or ``]``.
-    """
-    if not repo_files.is_file(root, tsconfig_file):
-        return None
-
-    tsconfig = read_tsconfig(root, tsconfig_file)
-    if tsconfig is None:
-        return None
-
-    compiler_opts = tsconfig.get("compilerOptions", {})
-    base_url = compiler_opts.get("baseUrl", "./")
-    paths = compiler_opts.get("paths", {})
-
-    # Derive source root from @/* mapping
-    source_root = "src"  # default
-    at_mapping = paths.get("@/*", [])
-    if at_mapping:
-        source_root = at_mapping[0].rstrip("/*").rstrip("/")
-    elif compiler_opts.get("rootDir") and compiler_opts["rootDir"] not in (".", "./"):
-        source_root = compiler_opts["rootDir"]
-
-    pkg_dir = tsconfig_file.parent
-    pkg_name = pkg_dir.name
-
-    return TsconfigPaths(
-        package_name=pkg_name,
-        package_dir=str(pkg_dir.parent.name + "/" + pkg_name)
-        if pkg_dir.parent.name == "packages"
-        else str(pkg_dir),
-        base_url=base_url,
-        paths=paths,
-        source_root=source_root,
-    )
-
-
-def _load_tsconfigs(frontend_root: Path, workspace: dict[str, str]) -> dict[str, TsconfigPaths]:
-    """Load tsconfig.json for each package in the workspace.
-
-    Returns:
-        Dict mapping package short name to TsconfigPaths.
-    """
-    tsconfigs: dict[str, TsconfigPaths] = {}
-    for pkg_scope_name, pkg_rel_dir in workspace.items():
-        pkg_short = pkg_scope_name.split("/")[-1]
-        tsconfig_file = frontend_root / pkg_rel_dir / "tsconfig.json"
-        result = _load_tsconfig(frontend_root, tsconfig_file)
-        if result:
-            # Fix package_dir to use the actual relative path from workspace
-            result.package_dir = pkg_rel_dir
-            tsconfigs[pkg_short] = result
-    return tsconfigs
-
-
 def _build_suffix_index(graph: KnowledgeGraph) -> dict[str, list[str]]:
     """Build basename/stem -> [full file paths] index for O(1) suffix lookup.
 
@@ -299,440 +151,6 @@ def _build_suffix_index(graph: KnowledgeGraph) -> dict[str, list[str]]:
         if stem != "index":
             index.setdefault(stem, []).append(node.file_path)
     return index
-
-
-# ---------------------------------------------------------------------------
-# Resolution functions (Pass 2)
-# ---------------------------------------------------------------------------
-
-
-def _probe_ts_file(base_path: str, graph: KnowledgeGraph) -> str | None:
-    """Probe for a TypeScript file with extension fallbacks.
-
-    Given a base path (without extension), tries ``.ts``, ``.tsx``,
-    ``/index.ts``, ``/index.tsx`` in order. Returns the first match
-    that exists as a File node in the graph, or None.
-    """
-    def exists(candidate: str) -> bool:
-        return graph.get_node(f"{candidate}:{Path(candidate).name}:File") is not None
-
-    suffix = Path(base_path).suffix
-    if suffix in _TS_EXTENSIONS and exists(base_path):  # explicit extension: ./cart.js
-        return base_path
-    for src_ext in _EMITTED_TO_SOURCE.get(suffix, ()):  # ./cart.js -> ./cart.ts
-        candidate = base_path[: -len(suffix)] + src_ext
-        if exists(candidate):
-            return candidate
-    for ext in _TS_PROBE_EXTENSIONS:
-        candidate = base_path + ext
-        if exists(candidate):
-            return candidate
-    return None
-
-
-def _resolve_path_alias(
-    specifier: str,
-    importing_file: str,
-    tsconfig: TsconfigPaths,
-    graph: KnowledgeGraph,
-) -> str | None:
-    """Resolve a path alias like ``@/components/Foo`` to a real file path.
-
-    Matches the specifier against tsconfig ``paths`` patterns, substitutes
-    the replacement, and probes for the file with TS extension fallbacks.
-    """
-    for pattern, replacements in tsconfig.paths.items():
-        # Convert pattern to prefix: "@/*" -> "@/"
-        prefix = pattern.replace("*", "")
-        if not specifier.startswith(prefix):
-            continue
-        suffix = specifier[len(prefix):]
-        for replacement in replacements:
-            real_prefix = replacement.replace("*", "")
-            candidate = f"frontend/{tsconfig.package_dir}/{real_prefix}{suffix}"
-            # Try exact match first (specifier might include extension)
-            exact_id = f"{candidate}:{Path(candidate).name}:File"
-            if graph.get_node(exact_id):
-                return candidate
-            # Probe with extensions
-            resolved = _probe_ts_file(candidate, graph)
-            if resolved:
-                return resolved
-    return None
-
-
-def _resolve_relative(
-    specifier: str,
-    importing_file: str,
-    graph: KnowledgeGraph,
-) -> str | None:
-    """Resolve a relative import (``./foo``, ``../bar``) to a file path.
-
-    Resolves relative to the importing file's directory, then probes
-    for the file with TS extension fallbacks.
-    """
-    if not specifier.startswith("."):
-        return None
-
-    # Get the directory of the importing file
-    import_dir = str(Path(importing_file).parent)
-    # Resolve the relative path
-    resolved = str(Path(import_dir) / specifier)
-    # For ../ paths, manually resolve relative to import_dir
-    if ".." in specifier:
-        parts = import_dir.split("/")
-        spec_parts = specifier.split("/")
-        for part in spec_parts:
-            if part == "..":
-                if parts:
-                    parts.pop()
-            elif part != ".":
-                parts.append(part)
-        resolved = "/".join(parts)
-
-    # Try exact match
-    exact_id = f"{resolved}:{Path(resolved).name}:File"
-    if graph.get_node(exact_id):
-        return resolved
-
-    # Probe with extensions
-    return _probe_ts_file(resolved, graph)
-
-
-def _resolve_cross_package(
-    specifier: str,
-    workspace: dict[str, str],
-    export_index: dict[str, dict[str, str]],
-    suffix_index: dict[str, list[str]],
-    graph: KnowledgeGraph,
-) -> tuple[str | None, float]:
-    """Resolve cross-package import (@frontend/*).
-
-    Handles both bare package imports (``@frontend/design-system``) and
-    subpath imports (``@frontend/tools/lib/logger``).
-
-    Returns:
-        Tuple of (resolved file path or None, confidence score).
-    """
-    # Find matching package (longest match wins)
-    matched_pkg: str | None = None
-    matched_dir: str | None = None
-    for pkg_name, pkg_dir in workspace.items():
-        if specifier == pkg_name or specifier.startswith(pkg_name + "/"):
-            if matched_pkg is None or len(pkg_name) > len(matched_pkg):
-                matched_pkg = pkg_name
-                matched_dir = pkg_dir
-
-    if not matched_pkg or not matched_dir:
-        return None, 0.0
-
-    subpath = specifier[len(matched_pkg):].lstrip("/")
-
-    if not subpath:
-        # Bare package import: resolve via entry point (index.ts or src/index.ts)
-        entry = _resolve_package_entry(matched_dir, graph)
-        return entry, 0.75 if entry else 0.0
-
-    # Subpath import
-    pkg_short = matched_pkg.split("/")[-1]
-
-    # Handle lib/ -> src/ mapping for packages where lib/ is build output
-    if subpath.startswith("lib/") and pkg_short in _LIB_IS_BUILD_OUTPUT:
-        src_subpath = "src/" + subpath[len("lib/"):]
-        candidate = f"frontend/{matched_dir}/{src_subpath}"
-        resolved = _probe_ts_file(candidate, graph)
-        if resolved:
-            return resolved, 0.95
-
-    # Direct subpath resolution
-    candidate = f"frontend/{matched_dir}/{subpath}"
-    resolved = _probe_ts_file(candidate, graph)
-    if resolved:
-        return resolved, 0.95
-
-    # Try with src/ prefix
-    candidate_src = f"frontend/{matched_dir}/src/{subpath}"
-    resolved = _probe_ts_file(candidate_src, graph)
-    if resolved:
-        return resolved, 0.95
-
-    return None, 0.0
-
-
-def _resolve_package_entry(pkg_dir: str, graph: KnowledgeGraph) -> str | None:
-    """Resolve a package's entry point (index.ts or src/index.ts)."""
-    # Try common entry points
-    for entry_path in [
-        f"frontend/{pkg_dir}/src/index.ts",
-        f"frontend/{pkg_dir}/src/index.tsx",
-        f"frontend/{pkg_dir}/index.ts",
-        f"frontend/{pkg_dir}/index.tsx",
-        f"frontend/{pkg_dir}/lib/index.ts",
-        f"frontend/{pkg_dir}/src/index.js",
-        f"frontend/{pkg_dir}/index.js",
-        f"frontend/{pkg_dir}/lib/index.js",
-    ]:
-        node_id = f"{entry_path}:{Path(entry_path).name}:File"
-        if graph.get_node(node_id):
-            return entry_path
-    return None
-
-
-def _follow_reexport_chain(
-    symbol_name: str,
-    entry_file: str,
-    frontend_root: Path,
-    graph: KnowledgeGraph,
-    visited: set[str] | None = None,
-    depth: int = 0,
-) -> str | None:
-    """Walk re-export chain from barrel file to find actual symbol definition.
-
-    Handles:
-    - ``export { X } from './path'`` (named re-exports)
-    - ``export * from './path'`` (wildcard re-exports)
-
-    Depth limit: 5 (configurable). Circular detection via visited set.
-
-    Returns:
-        The resolved file path containing the symbol definition, or None.
-    """
-    if depth >= 5:
-        return None
-    if visited is None:
-        visited = set()
-    if entry_file in visited:
-        return None  # Circular
-    visited.add(entry_file)
-
-    # Read the file from disk
-    # entry_file has frontend/ prefix, strip it to get relative path
-    rel_path = entry_file.removeprefix("frontend/")
-    abs_path = frontend_root / rel_path
-    if not abs_path.exists():
-        return None
-
-    try:
-        source = abs_path.read_text()
-    except OSError:
-        return None
-
-    # Parse re-export statements using tree-sitter
-    reexports = _parse_reexports(source)
-
-    for reexport in reexports:
-        names = reexport["names"]  # list of exported names, or ["*"] for wildcard
-        source_path = reexport["source"]  # relative path like './components/button'
-
-        # Check if this re-export covers our symbol
-        is_match = symbol_name in names or "*" in names
-        if not is_match:
-            continue
-
-        # Resolve the relative source path
-        entry_dir = str(Path(entry_file).parent)
-        resolved_source = str(Path(entry_dir) / source_path)
-
-        # Probe for the file
-        resolved_file = _probe_ts_file(resolved_source, graph)
-        if not resolved_file:
-            # Try index.ts inside the directory
-            resolved_file = _probe_ts_file(resolved_source, graph)
-            if not resolved_file:
-                continue
-
-        # For wildcard exports, recursively check if the target file
-        # defines or re-exports the symbol
-        # Check if resolved file was already visited BEFORE recursion
-        # (indicates a true circular reference)
-        was_visited = resolved_file in visited
-
-        # Recurse into the resolved file to check for further re-exports
-        result = _follow_reexport_chain(
-            symbol_name, resolved_file, frontend_root, graph, visited, depth + 1
-        )
-        if result:
-            return result
-
-        # Recursion returned None. If the file was already visited before
-        # we recursed, this is a circular reference -- skip.
-        if was_visited:
-            continue
-
-        # The target file has no further re-exports for this symbol.
-        # Check if the target file itself DEFINES the symbol (not just re-exports it).
-        # If the file has re-export statements for this symbol, it's a barrel file
-        # whose re-export target doesn't define it either -- skip.
-        target_rel = resolved_file.removeprefix("frontend/")
-        target_abs = frontend_root / target_rel
-        if target_abs.exists():
-            try:
-                target_source = target_abs.read_text()
-                target_reexports = _parse_reexports(target_source)
-                # If the target file re-exports this symbol (or wildcard), it's not
-                # a definition site -- the chain failed to resolve further.
-                target_reexports_symbol = any(
-                    symbol_name in r["names"] or "*" in r["names"] for r in target_reexports
-                )
-                if target_reexports_symbol:
-                    continue  # Target is a barrel, not a definition
-            except OSError:
-                pass
-
-        # The target file contains the definition
-        if "*" in names:
-            if Path(resolved_file).stem == symbol_name:
-                return resolved_file
-        else:
-            return resolved_file
-
-    return None
-
-
-def _parse_reexports(source: str) -> list[dict[str, list[str] | str]]:
-    """Parse re-export statements from TypeScript source using tree-sitter.
-
-    Returns list of dicts with:
-    - ``names``: list of exported symbol names, or ``["*"]`` for wildcard
-    - ``source``: the module specifier string (e.g., ``./Button``)
-    """
-    try:
-        import tree_sitter_typescript
-        from tree_sitter import Language, Parser
-
-        TSX_LANGUAGE = Language(tree_sitter_typescript.language_tsx())
-    except ImportError:
-        # Fallback to regex if tree-sitter not available
-        return _parse_reexports_regex(source)
-
-    parser = Parser(TSX_LANGUAGE)
-    tree = parse_ts(parser, source.encode("utf-8"))
-
-    reexports: list[dict[str, list[str] | str]] = []
-
-    for child in tree.root_node.children:
-        if child.type != "export_statement":
-            continue
-
-        source_node = child.child_by_field_name("source")
-        if source_node is None:
-            continue
-
-        # Extract the module specifier (strip quotes)
-        source_text = source_node.text.decode("utf-8", errors="replace").strip("'\"")
-
-        # Check for export * from
-        has_wildcard = False
-        names: list[str] = []
-        for sub in child.children:
-            if sub.type == "*":
-                has_wildcard = True
-            elif sub.type == "export_clause":
-                for spec in sub.named_children:
-                    if spec.type == "export_specifier":
-                        name_node = spec.child_by_field_name("name")
-                        if name_node:
-                            names.append(name_node.text.decode("utf-8", errors="replace"))
-
-        if has_wildcard:
-            reexports.append({"names": ["*"], "source": source_text})
-        elif names:
-            reexports.append({"names": names, "source": source_text})
-
-    return reexports
-
-
-def _parse_reexports_regex(source: str) -> list[dict[str, list[str] | str]]:
-    """Fallback regex-based re-export parser."""
-    reexports: list[dict[str, list[str] | str]] = []
-
-    # export * from './path'
-    for m in re.finditer(r"export\s+\*\s+from\s+['\"]([^'\"]+)['\"]", source):
-        reexports.append({"names": ["*"], "source": m.group(1)})
-
-    # export { A, B } from './path'
-    for m in re.finditer(r"export\s*\{([^}]+)\}\s*from\s*['\"]([^'\"]+)['\"]", source):
-        names = [n.strip().split(" as ")[0].strip() for n in m.group(1).split(",")]
-        reexports.append({"names": names, "source": m.group(2)})
-
-    return reexports
-
-
-def _is_third_party(specifier: str, workspace: dict[str, str]) -> bool:
-    """Return True if the specifier is a third-party (node_modules) import.
-
-    Third-party = doesn't start with ``.``, ``@/``, or any ``@frontend/`` prefix.
-    These are node_modules imports -- skip per locked decision.
-    """
-    # Relative imports are never third-party
-    if specifier.startswith("."):
-        return False
-
-    # Path alias imports are never third-party
-    if specifier.startswith("@/"):
-        return False
-
-    # Check if it matches any workspace package
-    for pkg_name in workspace:
-        if specifier == pkg_name or specifier.startswith(pkg_name + "/"):
-            return False
-
-    return True
-
-
-def _find_tsconfig_for_file(file_path: str, tsconfigs: dict[str, TsconfigPaths]) -> TsconfigPaths | None:
-    """Find the tsconfig for the package containing the given file.
-
-    Matches by checking which package directory prefix the file_path falls under.
-    """
-    # file_path is like "frontend/packages/app/src/foo.ts"
-    for _pkg_name, tsconfig in tsconfigs.items():
-        pkg_prefix = f"frontend/{tsconfig.package_dir}/"
-        if file_path.startswith(pkg_prefix):
-            return tsconfig
-    return None
-
-
-def _resolve_import_specifier(
-    specifier: str,
-    importing_file: str,
-    tsconfig: TsconfigPaths | None,
-    workspace: dict[str, str],
-    suffix_index: dict[str, list[str]],
-    graph: KnowledgeGraph,
-    frontend_root: Path,
-) -> tuple[str | None, float, str]:
-    """Resolve an import specifier to a target file path, confidence, and method.
-
-    Tries resolution strategies in order:
-    1. Relative import (./foo, ../bar)
-    2. Path alias (@/* via tsconfig)
-    3. Cross-package (@frontend/*)
-
-    Returns:
-        Tuple of (target_file_path, confidence, resolution_method).
-        (None, 0.0, "") if unresolvable.
-    """
-    # 1. Relative imports
-    if specifier.startswith("."):
-        resolved = _resolve_relative(specifier, importing_file, graph)
-        if resolved:
-            return resolved, 0.95, "relative"
-        return None, 0.0, ""
-
-    # 2. Path alias (@/* via tsconfig)
-    if specifier.startswith("@/") and tsconfig:
-        resolved = _resolve_path_alias(specifier, importing_file, tsconfig, graph)
-        if resolved:
-            return resolved, 0.95, "path_alias"
-        return None, 0.0, ""
-
-    # 3. Cross-package (@frontend/* or other workspace packages)
-    resolved, confidence = _resolve_cross_package(specifier, workspace, {}, suffix_index, graph)
-    if resolved:
-        return resolved, confidence, "cross_package"
-
-    return None, 0.0, ""
 
 
 # Node kinds to probe when looking up a symbol in a file

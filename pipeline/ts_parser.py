@@ -1293,7 +1293,9 @@ def _extract_dynamic_imports(tree: Tree) -> list[dict[str, Any]]:
         holder = parent.parent if parent.type == "await_expression" else None
         pattern = holder.child_by_field_name("name") if holder is not None and holder.type == "variable_declarator" else None
         specifiers = _pattern_specifiers(pattern) if pattern is not None else []
-        out.append({"source": _node_text(module).strip("'\"`"), "specifiers": specifiers, "type_only": False, "deferred": True})
+        out.append(
+            {"source": _node_text(module).strip("'\"`"), "specifiers": specifiers, "type_only": False, "deferred": True, "loaded_by": "import"}
+        )
     return out
 
 
@@ -1409,5 +1411,5 @@ def _extract_require(decl: Any) -> list[dict[str, Any]]:
             specifiers.append({"name": name.text.decode("utf-8", errors="replace"), "type_only": False})
         elif name is not None:
             specifiers.extend(_pattern_specifiers(name))
-        out.append({"source": module_path, "specifiers": specifiers, "type_only": False})
+        out.append({"source": module_path, "specifiers": specifiers, "type_only": False, "loaded_by": "require"})
     return out

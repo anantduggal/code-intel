@@ -40,12 +40,12 @@ def test_incremental_parser_skips_untouched_files_and_missing_paths(tmp_path: Pa
     assert graph.get_node("frontend/tax.ts:tax:Function") is None
 
 
-def test_direct_import_resolution_uses_file_ids_without_global_indexes(tmp_path: Path):
+def test_an_update_links_only_the_imports_of_the_changed_files(tmp_path: Path):
     from code_intel.constants import EdgeType
     from pipeline.symbol_table import SymbolTable
     from pipeline.ts_import_resolver import resolve_ts_imports
 
-    graph = DirectLookup()
+    graph = KnowledgeGraph()
     for name in ("cart.ts", "tax.ts", "unrelated.ts"):
         node = _file(f"frontend/{name}")
         node.metadata = {"imports": [{"source": "./tax"}]}

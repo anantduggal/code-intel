@@ -45,10 +45,14 @@ FILES = {
     "Cargo.toml": '[package]\nname = "x"\nversion = "0.1.0"\nedition = "2021"\n',
     "src/main.rs": "fn main() {}\n",
     "pnpm-workspace.yaml": "packages:\n  - packages/*\n",
-    "packages/web/package.json": '{"name": "@shop/web", "dependencies": {"next": "15"}}\n',
+    "packages/web/package.json": '{"name": "@shop/web", "dependencies": {"next": "15", "@shop/ui": "*"}}\n',
+    "packages/ui/package.json": '{"name": "@shop/ui", "version": "1.0.0", "main": "index.ts"}\n',
+    "packages/ui/index.ts": "export function g(): number {\n  return 2\n}\n",
     "packages/web/tsconfig.json": '{"extends": "./base.json", "compilerOptions": {"paths": {"@/*": ["./*"]}}}\n',
     "packages/web/base.json": "{}\n",
-    "packages/web/app/page.tsx": 'import { f } from "@/lib"\n\nexport default function Page() {\n  return f()\n}\n',
+    "packages/web/app/page.tsx": (
+        'import { f } from "@/lib"\nimport { g } from "@shop/ui"\n\nexport default function Page() {\n  return f() + g()\n}\n'
+    ),
     "packages/web/lib.ts": "export function f(): number {\n  return 1\n}\n",
 }
 
@@ -61,7 +65,7 @@ LISTS_FOLDERS = {
     "pipeline/languages/cfamily.py:names_in",  # C headers, and the build files cfamily_builds names
     "pipeline/languages/go.py:_module_paths",
     "pipeline/scan.py:files_named",  # AGENTS.md, for the two stages that look for it
-    "pipeline/ts_import_resolver.py:_build_workspace_index",
+    "pipeline/ts_modules.py:_layout",
 }
 
 
@@ -77,7 +81,7 @@ TOUCHES_FILES = {
     "pipeline/launchers.py:_read",
     "pipeline/package_names.py:read_small",
     "pipeline/scan.py:build_scan_context",
-    "pipeline/tsconfig.py:read_tsconfig",  # whether "extends" names a folder
+    "pipeline/tsconfig.py:config_at",  # whether "extends" names a folder
 }
 
 

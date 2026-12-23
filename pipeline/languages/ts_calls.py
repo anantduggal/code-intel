@@ -180,6 +180,7 @@ class Module:
     exports: dict[str, tuple] = field(default_factory=dict)  # name -> (local, n) | (from, spec, n) | (ns, spec)
     stars: list[str] = field(default_factory=list)
     has_esm: bool = False
+    required: set[str] = field(default_factory=set)  # the names in ``imports`` that a ``require`` gives
     own_require: bool = False  # its ``require`` is a declaration of the file, not the module loader
     decls: dict[str, str] = field(default_factory=dict)  # top-level name -> graph node id
     classes: dict[str, ClassInfo] = field(default_factory=dict)
@@ -202,21 +203,13 @@ class TsCallTracer:
 
         self.graph = graph
         self.root = frontend_root
-        self._tsr = tsr
         self._ts_ext = _TS_GRAMMAR_EXTENSIONS
         self._replaces_require = replaces_require
         self._parsers = {"ts": Parser(TS_LANGUAGE), "tsx": Parser(TSX_LANGUAGE)}
-        # The import resolver ran moments ago on the same root and left its package index and tsconfigs here, so
-        # the tracer does not read and JSONC-parse ~200 files a second time. Recomputed when absent.
-        loaded = tsr.LOADED.pop(Path(frontend_root).resolve(), None)
-        if loaded is not None:
-            self.workspace, self.tsconfigs = loaded
-        else:
-            self.workspace = tsr._build_workspace_index(frontend_root)
-            self.tsconfigs = tsr._load_tsconfigs(frontend_root, self.workspace)
-        self.suffix_index = tsr._build_suffix_index(graph)
+        # The import resolver ran moments ago on the same root and left what it read of the configuration here.
+        self.resolver = tsr.LOADED.pop(Path(frontend_root).resolve(), None) or tsr.module_resolver(graph, frontend_root)
         self.modules: dict[str, Module | None] = {}
-        self._targets: dict[tuple[str, str], Module | None] = {}
+        self._targets: dict[tuple[str, str, str | None], Module | None] = {}
         self._field_cache: dict[tuple[int, str], Any] = {}
         self._var_cache: dict[tuple[str, str], Any] = {}
         self._assigned: dict[tuple, set[str]] = {}
@@ -405,6 +398,7 @@ class TsCallTracer:
                         m.returns[n] = fn.child_by_field_name("return_type")
                     if _is_require(value) and not m.own_require:
                         m.imports[n] = (_require_spec(value), "*")
+                        m.required.add(n)
                 elif not _is_require(value) or m.own_require:
                     parts: set[str] = set()
                     _pattern_names(name, parts)
@@ -415,10 +409,12 @@ class TsCallTracer:
                     for p in name.named_children:
                         if p.type == "shorthand_property_identifier_pattern":
                             m.imports[_text(p)] = (spec, _text(p))
+                            m.required.add(_text(p))
                         elif p.type == "pair_pattern":
                             key, val = p.child_by_field_name("key"), p.child_by_field_name("value")
                             if key is not None and val is not None and val.type == "identifier":
                                 m.imports[_text(val)] = (spec, _text(key))
+                                m.required.add(_text(val))
             return names
         if t in ("interface_declaration", "type_alias_declaration"):
             m.types[_text(decl.child_by_field_name("name"))] = decl.child_by_field_name("body") or decl.child_by_field_name("value")
@@ -540,27 +536,19 @@ class TsCallTracer:
 
     # -- binding and exports ---------------------------------------------------------------------------------------
 
-    def target(self, m: Module, spec: str) -> Module | None:
-        key = (m.path, spec)
+    def target(self, m: Module, spec: str, loaded_by: str | None = None) -> Module | None:
+        key = (m.path, spec, loaded_by)
         if key in self._targets:
             return self._targets[key]
         self._targets[key] = None
-        tsr = self._tsr
-        if tsr._is_third_party(spec, self.workspace):
-            return None
-        tsconfig = tsr._find_tsconfig_for_file(m.path, self.tsconfigs)
-        path, _conf, _method = tsr._resolve_import_specifier(
-            spec,
-            m.path,
-            tsconfig,
-            self.workspace,
-            self.suffix_index,
-            self.graph,
-            self.root,
-        )
-        result = self.module(path) if path else None
+        found = self.resolver.resolve(spec, m.path.removeprefix("frontend/"), loaded_by)
+        result = self.module(f"frontend/{found.path}") if found is not None else None
         self._targets[key] = result
         return result
+
+    def is_guess(self, m: Module, target: str) -> bool:
+        node = self.graph.get_node(target)
+        return node is not None and self.resolver.is_guess(m.path.removeprefix("frontend/"), node.file_path.removeprefix("frontend/"))
 
     def resolve_export(self, m: Module, name: str, seen: frozenset = frozenset()) -> tuple | None:
         """What ``name`` exported by module ``m`` is: ("local", module, local name) or ("ns", module)."""
@@ -598,7 +586,7 @@ class TsCallTracer:
         imp = m.imports.get(name)
         if imp is None:
             return ("local", m, name) if name in m.decls else None
-        t = self.target(m, imp[0])
+        t = self.target(m, imp[0], "require" if name in m.required else None)
         if t is None:
             return None
         return ("ns", t) if imp[1] == "*" else self.resolve_export(t, imp[1], seen)
@@ -1590,6 +1578,8 @@ class _Walker:
             return
         self.tr.pairs.add((caller, target))
         conf = 0.8 if tier == "receiver_method" else 1.0
+        if self.tr.resolver.guessed and self.tr.is_guess(self.m, target):
+            conf, kind = 0.5, "possible"
         self.edges.append(
             Edge(
                 source_id=caller,
@@ -2033,7 +2023,7 @@ class _Walker:
             return None
         args = _arguments(call)
         if fn.type == "import":
-            module = self.tr.target(self.m, _text(args[0]).strip("'\"`")) if args and args[0].type == "string" else None
+            module = self.tr.target(self.m, _text(args[0]).strip("'\"`"), "import") if args and args[0].type == "string" else None
             return ("promise", ("ns", module)) if module is not None else None
         if fn.type == "identifier":
             local = self.lookup(_text(fn))

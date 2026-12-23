@@ -21,6 +21,8 @@ from pipeline.fingerprint import _was_listed
 
 # Three folders, or the walk would take the alias's own for the only source folder and leave the edited file out.
 TSCONFIG = '{{"include": ["old", "new", "src"], "compilerOptions": {{"baseUrl": ".", "paths": {{"@/*": ["{0}/*"]}}}}}}\n'
+# The same from a folder below: what a tsconfig says counts from its own folder, also for the one that extends it.
+BELOW = TSCONFIG.replace('"old", "new", "src"', '"../old", "../new", "../src"').replace('"baseUrl": "."', '"baseUrl": ".."')
 SIDE_FILE = "packages/web/src/side.ts"
 
 
@@ -37,7 +39,7 @@ def _prepared(repo: Repo) -> None:
     shutil.copytree(repo.path / "pad", repo.path.parent / "pad")
     (repo.path.parent / "pad" / "AGENTS.md").write_text("# Pad\n\nThe legacy padding service.\n")
     (repo.path.parent / "ready").mkdir()
-    (repo.path.parent / "ready" / "tsconfig.json").write_text(TSCONFIG.format("new"))
+    (repo.path.parent / "ready" / "tsconfig.json").write_text(BELOW.format("new"))
 
 
 def _swaps_pad(repo: Repo) -> None:
@@ -53,8 +55,7 @@ def _moves_in(repo: Repo) -> None:
 GENERATED = "packages/web/.gen/tsconfig.json"
 EXTENDS = {**TS, "packages/web/tsconfig.json": '{"extends": "./.gen/tsconfig.json"}\n', ".gitignore": ".gen\n"}
 LISTS_GUIDES, WALKS = "pipeline.community.files_named", "pipeline.ts_file_walker.source_files"
-RESOLVES = "pipeline.ts_import_resolver._load_tsconfigs"  # after the walk has asked for each tsconfig
-MAPS_PACKAGES = "pipeline.ts_import_resolver._build_workspace_index"  # after the walk has listed the packages
+RESOLVES = "pipeline.ts_import_resolver.module_resolver"  # after the walk: imports ask for the settings and the packages
 LISTS_AGAIN = "pipeline.dead_code._load_agents_intents"  # after the communities have read the guides
 GUIDE = {"pad/AGENTS.md": "# Pad\n\nThe first legacy service.\n"}
 PARSES = "pipeline.parser.extract_file_symbols"
@@ -93,7 +94,7 @@ WHILE_IT_RUNS = {
         _deleted("packages/web/tsconfig.json"),
     ),
     "a package goes": (PACKAGES, WALKS, _deleted("packages/lib/package.json")),
-    "a package goes after the walk": (PACKAGES, MAPS_PACKAGES, _deleted("packages/lib/package.json")),
+    "a package goes after the walk": (PACKAGES, RESOLVES, _deleted("packages/lib/package.json")),
     # sources: the edited file itself, one that it imports, and one that is only asked for
     "a source file changes": ({}, PARSES, _named("pad/m1.py", "def other():\n    return 1\n")),
     "a source file goes": ({}, PARSES, _deleted("pad/m1.py")),
@@ -102,13 +103,13 @@ WHILE_IT_RUNS = {
     "a compiled module goes": (COMPILED, "pipeline.import_resolver._maybe_submodule", _deleted("pad/_speed.so")),
     # these keep their old times
     "its folder is moved in": ({**EXTENDS, ".gitignore": ""}, WALKS, _moves_in),
-    "its folder is replaced": ({**EXTENDS, GENERATED: TSCONFIG.format("old")}, WALKS, _moves_in),
+    "its folder is replaced": ({**EXTENDS, GENERATED: BELOW.format("old")}, WALKS, _moves_in),
     "a link leads to its folder": (
-        {**EXTENDS, "packages/web/given/tsconfig.json": TSCONFIG.format("new")},
+        {**EXTENDS, "packages/web/given/tsconfig.json": BELOW.format("new")},
         WALKS,
         lambda repo: _link(repo, "packages/web/.gen", "given"),
     ),
-    "what it extends goes": ({**EXTENDS, GENERATED: TSCONFIG.format("old")}, WALKS, _deleted(GENERATED)),
+    "what it extends goes": ({**EXTENDS, GENERATED: BELOW.format("old")}, WALKS, _deleted(GENERATED)),
 }
 
 
@@ -286,7 +287,7 @@ def test_settings_behind_a_link_that_leads_out_are_no_change(tmp_path: Path) -> 
     repo = Repo(tmp_path / "repo")
     _start(repo, {**EXTENDS, ".gitignore": ""})
     (tmp_path / "given").mkdir()
-    (tmp_path / "given" / "tsconfig.json").write_text(TSCONFIG.format("new"))
+    (tmp_path / "given" / "tsconfig.json").write_text(BELOW.format("new"))
     _link(repo, "packages/web/.gen", str(tmp_path / "given"))
     repo.commit("a link")
     build = _builds(repo, tmp_path, frontend=True)

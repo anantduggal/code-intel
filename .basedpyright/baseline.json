@@ -3122,32 +3122,6 @@
                 }
             }
         ],
-        "./pipeline/ts_import_resolver.py": [
-            {
-                "code": "reportOperatorIssue",
-                "range": {
-                    "startColumn": 30,
-                    "endColumn": 59,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportOptionalMemberAccess",
-                "range": {
-                    "startColumn": 39,
-                    "endColumn": 45,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportOptionalMemberAccess",
-                "range": {
-                    "startColumn": 56,
-                    "endColumn": 62,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./search/bm25.py": [
             {
                 "code": "reportOptionalMemberAccess",

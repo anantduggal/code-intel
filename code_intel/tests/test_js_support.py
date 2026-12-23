@@ -210,8 +210,8 @@ def test_commonjs_require_shapes() -> None:
     src = b"const a = require('./a');\nconst { b, c: d } = require(\"./b.js\");\nlet x = foo('./c');\n"
     tree = Parser(TSX_LANGUAGE).parse(src)
     assert _extract_imports(tree, src) == [
-        {"source": "./a", "specifiers": [{"name": "a", "type_only": False}], "type_only": False},
-        {"source": "./b.js", "specifiers": [{"name": "b", "type_only": False}, {"name": "c", "type_only": False}], "type_only": False},
+        {"source": source, "specifiers": [{"name": name, "type_only": False} for name in names], "type_only": False, "loaded_by": "require"}
+        for source, names in (("./a", "a"), ("./b.js", "bc"))
     ]
 
 
