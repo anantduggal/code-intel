@@ -48,10 +48,6 @@
   GitHub Action. A stored graph that holds anything but a graph is refused, and the next build makes it new. The search
   hook of `code-intel setup --grep-hook` starts the Python that runs it, and no program that a file in that folder names.
   Update if you run code-intel on repositories or pull requests of people you do not know.
-- **`code-intel review --backend codex` now says what it can do before it starts.** codex runs commands on your machine and
-  can see your tokens: use it only on changes you trust.
-- **`code-intel review --run-tests` now says what it does before it starts.** It runs the change's own code on your machine,
-  with your network and your tokens: use it only on changes you trust.
 - **A review of uncommitted work could send the text of a file that git ignores to a model.** This concerns every
   `code-intel review` of uncommitted work that asked a model, with or without options, since the command was added
   (2026-12-16). The model names the places it found a problem at, and the review looked each place up on the disk
@@ -218,6 +214,37 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Every build and every update writes a new database file.** An update changed rows in a copy of the last `graph.db`, and a
+  full build could empty such a copy and fill it again. What was deleted stayed in the file, so it grew: ours had 2.2 GB
+  where a new one has 66 MB. In some of these files an update could end with a segmentation fault. There is nothing to do:
+  your next build is a full one, also with `--incremental`, and replaces the old file. A small update takes a little longer.
+- **A link is "possible" only where its own import is a guess.** Where one file imported a package of the repository by a
+  compiled entry whose source nothing names, all links into that package from outside became possible ones, also those by
+  the path of the file, which are certain. Which links were marked could also depend on the order of the files. In a file
+  that imports the package both ways, they stay possible. Existing graphs are rebuilt once.
+- **A method that an abstract TypeScript class declares is a symbol, and calls through the class lead to it.**
+  `abstract class Report { abstract print(): void; end() { this.print() } }` had no symbol for `print`, so the call in `end`
+  led nowhere, and nobody was shown as its caller. In Yarn's own repository, 578 of the 684 calls to such methods have a
+  link now, and none had one before. Existing graphs are rebuilt once.
+- **A frontend call links to its route when the two are written differently.** Only addresses that begin with `/v1/` or
+  `/v2/` were linked, and only to a route whose path was the same text. Now `/api/items` is too, `/items/` for `/items`, and a
+  route that serves every method. Where part of the address or of the route could not be read, up to three routes are linked
+  at 0.6. An unread base address before a `/v1/` path was partly taken for nothing and gave 0.95 or 0.85; it gives 0.6 now.
+  A call that names another host is not linked. Addresses put together with `+` are read in `request` calls as well. Tests
+  that request a route use the same rule as before, now shared. Existing graphs are rebuilt once, by the next build
+  or update. The docs said that calls made with `fetch` and `axios` are linked: they are not yet, only one frontend layout
+  is read, and `impact` does not follow these links. The docs now say so.
+- **A call through a TypeScript type `A & B` is linked.** Its methods had no link, nor had those that an interface inherits
+  from its second base. In Yarn's own repository, 2,454 of the 3,944 calls from other packages into its file system
+  package that had no certain link have one now. Where several parts of the type declare the method, each gets a possible
+  link. Existing graphs are rebuilt once.
+- **The links of React components and hooks have their lines.** Where only one component or hook in the project had a name,
+  the link from the component that uses it had no line and no tier, and `trace` could not say where it is used. With
+  `--frontend`, an update could also store such a link differently from a full build when another file got a component of
+  the same name. A
+  component that renders itself has no link to itself any more, as with functions. Existing graphs are rebuilt once.
+- The first line of `code-intel review --backend codex` named code-intel beside the model, also where the model reviewed
+  without code-intel's facts. It names code-intel now only where its graph took part.
 - `code-intel build` follows `export *` in TypeScript and JavaScript in one step for each module and name. In a project
   whose barrels export each other, the time doubled with every level. A name is now also followed through any number of
   modules, and one that two `export *` give differently has no link at any depth.
@@ -444,15 +471,18 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- After a change of TypeScript or JavaScript files, `build --incremental` makes the links again only for those files and for the
+  files that import them, directly or through others. Files that these import may be read to resolve a call. Until now one
+  changed file built the whole graph again.
 - **`code-intel review --backend codex` asks one model once.** It asked codex twice and then had Claude check the answers, so it
   needed both logins to be whole. `--draws 2` and `--checker auto` bring that back, and the review says that no second model
   checked it. A review by Claude, and one with `--units`, are as before.
 - `code-intel review --backend codex` asks codex the question alone, without code-intel's facts in front of it, and shows
   all it says in one list, in its order. Codex opens the files itself, and names the lines it cites instead of copying
   them: the review puts the code beside each. On 12 practice changes, two runs each, it found as many real problems as
-  with the longer question, at about an eighth less. No graph is built for it. A review is a sample: two runs differ. An
+  with the longer question, at about a tenth less. No graph is built for it. A review is a sample: two runs differ. An
   option that needs the graph, such as `--reach`, `--fail-on` or `--checker claude`, works as before.
-- A build reads each source file from the disk once. Every stage works with the same text, also when the file changes meanwhile.
+- The stages of a build work with one text of each source file, also when the file changes meanwhile.
 - **`impact` searches to the end.** It stopped after 3 calls: the numbers in its first line were too low, and a test four
   calls away was not among the tests to run. It now follows every caller of a caller, in the terminal and over MCP.
   `--depth` and `max_depth` still stop it earlier, and the answer then says so.
