@@ -368,6 +368,7 @@ class GoPlugin(BaseLanguagePlugin):
     extensions = SPEC.extensions
     maturity = "L3"
     grammar_module = SPEC.grammar_module
+    import_statements = frozenset({"import_declaration"})
 
     dispatch = "wrappers"  # interface calls: "wrappers" (see dispatch_targets) or "off"
 

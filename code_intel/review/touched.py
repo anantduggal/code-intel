@@ -48,6 +48,7 @@ class Touched:
     symbols: list[TouchedSymbol]
     removed: list[Node]  # symbols of the old side that their file no longer has
     notes: list[str] = field(default_factory=list)  # what of the diff the symbols do not show
+    unread: list[Node] = field(default_factory=list)  # symbols of the old side in the hunks of a file whose new side no parser reads
 
 
 def range_diff(repo: Path, spec: str | None) -> Diff:
@@ -83,6 +84,9 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
                 _compare(was, now, f.old_path in unread.unread_base, out)
                 if was.outside_symbols() or now.outside_symbols():
                     loose.append(f.new_path or f.old_path or "")
+            elif f.hunks:
+                was = _File(base, f.old_path, {line for h in f.hunks for line in range(h.old_start, h.old_start + h.old_len)})
+                out.unread.extend(n for n in was.symbols if was.changed_in(n))
         if loose:
             shown = ", ".join(loose[:3]) + (f" and {len(loose) - 3} more files" if len(loose) > 3 else "")
             out.notes.append(f"code outside every function and class changed in {shown}; what reads it is not followed")
@@ -215,7 +219,7 @@ def _side(repo: Path, sha: str, paths: list[str], root: Path) -> Index:
         gone = leads_out(repo, paths)
         files = [p for p in paths if (repo / p).is_file() and p not in gone]
         listed = WorkingFiles(files, hidden_files(repo))
-        if listed.hidden.isdisjoint(files):
+        if all(listed.is_hidden(repo, p) is None for p in files):  # a link can lead to a hidden one
             return Index.of(Snapshot(sha, sha, repo, _parsed(repo, files), files))
     files = []
     root.mkdir()
