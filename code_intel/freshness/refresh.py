@@ -97,7 +97,6 @@ Log = Callable[[str], None]
 # Past these, re-analysing the change costs about as much as a full build, so the build runs one instead.
 MAX_CHANGED_FILE_SHARE = 0.30  # of the graph's files
 MAX_COMMITS = 100  # between the stored graph and HEAD
-MAX_CASCADE_FILES = 500  # files requiring a fresh parse, including dependents without reusable definitions
 
 
 @dataclass(frozen=True)
@@ -300,8 +299,6 @@ def _update_sources(
         changes = _with_moved_imports(work.graph, changes, ts_walk, ts_root, ts_real_paths)
         importers = _ts_importers(work.graph, changes.fe_paths)
     cascade = _invalidate(work, changes, importers, repo_path, log)
-    if isinstance(cascade, Fallback):
-        return cascade
     _reparse(work, changes, cascade.reparse, repo_path, frontend_root, ts_walk, scan, log, disabled, ts_real_paths)
     resolved = _reresolve(work, changes, cascade, repo_path, frontend_root, scan, log)
     if ts_real_paths and (changes.ts_settings or not changes.fe.is_empty):  # the settings also say what a package gives its users
@@ -542,7 +539,7 @@ def _ts_importers(graph: KnowledgeGraph, changed: set[str]) -> set[str]:
     return reached - changed
 
 
-def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], repo_path: Path, log: Log) -> _Cascade | Fallback:
+def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], repo_path: Path, log: Log) -> _Cascade:
     """Keep parsed definitions for tracked Python consumers, but recheck all their derived edges."""
     stage("cascade")
     graph = work.graph
@@ -570,8 +567,6 @@ def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], re
         readers = graph.files_importing_through(changed) | graph.files_typed_by(changes.paths)
     cascade |= readers
     reparse = set() if reuse else cascade
-    if len(reparse) + len(changes.paths) > MAX_CASCADE_FILES:
-        return Fallback(f"Cascade set too large ({len(reparse)} + {len(changes.paths)} > {MAX_CASCADE_FILES})")
     if cascade:
         log(f"Cascade: {len(cascade)} additional files need re-resolution, {len(reparse)} need parsing")
     work.route_files = _invalidate_routes(graph, removed, cascade)
