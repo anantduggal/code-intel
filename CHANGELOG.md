@@ -244,6 +244,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A call through a variable leads to what the variable holds at that place.** After `run = first`, `run()`, `run = second`, `run()` both
+  calls were linked to `second`, with certainty, and `first` had no caller. Each call has its own link now. Where a branch, a loop or a
+  parameter leaves several choices, there is a link to each function that is named there, marked as possible. And a name that a `match`, a
+  `with` or a `del` binds in a function is the function's own: a call of it is no longer linked to a function of that name elsewhere in the
+  file.
 - **A chain of Python calls has the same links however its lines are broken.** With `q` on one line and `.keep(1)` and `.keep(2)` on
   the next ones, or a comment between them, the second call was in no answer: not in `callers`, not in `impact`, not in the review.
 - **`code-intel review` checks a call when any of its lines changes.** Take one argument out of a call that is written over several
