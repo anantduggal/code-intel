@@ -15,20 +15,23 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from code_intel.advanced.resolve import NodeInfo
+from code_intel.advanced.tests_for import file_id, is_fixture, is_rust_test, is_test_case
 from code_intel.mcp.formatting import qualified_name_of, stable_key
-from code_intel.mcp.serving import ServingGraph
+from code_intel.mcp.serving import DECORATORS, METADATA, ServingGraph
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _seed_members, callees_by_depth, surest_first
 from search.symbols import looks_like_test_path
 from search.text_repr import resolve_source_path
 
-#: Production symbols listed by default (all of them, up to ``_MAX_ALL``, with include=["all"]).
+#: Production symbols and test files listed by default; include=["all"] lists every symbol and test.
 _DEFAULT_SHOWN = 15
-_MAX_ALL = 200
-_MAX_TEST_FILES = 10
+_DEFAULT_TEST_FILES = 10
+_DEFAULT_DEPTH = 3
 #: Callees by depth: deepest walk, most listed, and lines of each callee's code shown.
 MAX_CALLEE_DEPTH = 3
 _CALLEES_SHOWN = 30
 _CODE_LINES = 3
+
 
 def _n(count: int, word: str) -> str:
     return f"{count} {word}" + ("" if count == 1 else "s")
@@ -40,6 +43,20 @@ _TIER_WORDS = {"WILL BREAK": "will break", "LIKELY AFFECTED": "likely affected",
 def _is_test(sym: dict[str, Any], symbols: Any) -> bool:
     entry = symbols.get(sym["id"]) if symbols is not None else None
     return entry.is_test if entry is not None else looks_like_test_path(sym["file_path"] or "")
+
+
+def _is_case(sym: dict[str, Any], adapter: Any) -> bool:
+    """Whether what stands in test code is itself a test, by the rule of ``tests-for``: a helper, a fixture and a file that
+    only imports the code are none."""
+    info = NodeInfo(sym["id"], sym["name"], sym["kind"], sym["file_path"] or "", sym["start_line"], None, True)
+    row = adapter.find_node(sym["id"]) if info.file_path.endswith((".rs", ".py")) else None
+    if row is None or not row[DECORATORS]:
+        return is_test_case(info, set())
+    if info.file_path.endswith(".rs"):
+        return is_test_case(info, {info.id} if is_rust_test(row[DECORATORS]) else set())
+    file = file_id(info.file_path)
+    fixture = is_fixture(row[DECORATORS], lambda: found[METADATA] if (found := adapter.find_node(file)) is not None else None)
+    return is_test_case(info, set(), {info.id} if fixture else ())
 
 
 def _more_callers_beyond(adapter: Any, frontier: list[str], seen: set[str]) -> bool:
@@ -55,10 +72,30 @@ def _more_callers_beyond(adapter: Any, frontier: list[str], seen: set[str]) -> b
     return any(r[0] not in seen for r in rows)
 
 
+def _by_file(symbols: list[dict[str, Any]], cases: set[str] | None = None) -> list[str]:
+    """The symbols, each with its line and how sure it is affected, under their files, in the order given. Of test code,
+    with the tests in it (*cases*), what is no test says so, and a file is only the heading."""
+    by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for s in symbols:
+        by_file[s["file_path"]].append(s)
+    lines: list[str] = []
+    for path, syms in by_file.items():
+        lines.append(f"{path}")
+        for s in syms:
+            if cases is not None and s["kind"] == "File":
+                continue
+            direct = "direct caller" if s["via"] == "CALLS" else "uses it directly"
+            how = direct if s["depth"] == 1 else f"{s['depth']} hops"
+            line = f":{s['start_line']}" if s["start_line"] is not None else ""
+            helper = ", no test itself" if cases is not None and s["id"] not in cases else ""
+            lines.append(f"- `{qualified_name_of(s['id'], s['name'])}`{line} -- {_TIER_WORDS[s['tier']]} ({how}{helper})")
+    return lines
+
+
 def format_impact_answer(
     node_id: str,
     adapter: Any,
-    max_depth: int = 3,
+    max_depth: int = _DEFAULT_DEPTH,
     staleness_header: str = "",
     symbols: Any = None,
     include: list[str] | None = None,
@@ -73,6 +110,7 @@ def format_impact_answer(
     affected = [dict(s, tier=t) for t in _TIER_ORDER for s in tiers[t]]
     prod = [s for s in affected if not _is_test(s, symbols)]
     tests = [s for s in affected if _is_test(s, symbols)]
+    cases = [s for s in tests if _is_case(s, adapter)]
     prod.sort(key=surest_first)
     nearest: dict[str, tuple] = {}  # test file -> its closest test's key: the files to run, nearest first
     for s in tests:
@@ -80,6 +118,7 @@ def format_impact_answer(
         if s["file_path"] not in nearest or key < nearest[s["file_path"]]:
             nearest[s["file_path"]] = key
     test_files = sorted(nearest, key=lambda f: (nearest[f][:2], f))
+    order = {f: n for n, f in enumerate(test_files)}
     files = {s["file_path"] for s in prod}
 
     parts: list[str] = [staleness_header] if staleness_header else []
@@ -91,38 +130,38 @@ def format_impact_answer(
         )
         return "\n".join(parts)
 
-    parts.append(
-        f"## Changing `{target}` [{loc}] affects {_n(len(prod), 'symbol')} in {_n(len(files), 'file')}"
-        + (f", and {_n(len(tests), 'test')} in {_n(len(test_files), 'file')}" if tests else ", and no tests")
-        + "\n"
-    )
+    held = f"{_n(len(cases), 'test')} in {_n(len({s['file_path'] for s in cases}), 'file')}"
+    if not cases:
+        held = f"test code in {_n(len(test_files), 'file')}" if test_files else "no tests"
+    parts.append(f"## Changing `{target}` [{loc}] affects {_n(len(prod), 'symbol')} in {_n(len(files), 'file')}" + f", and {held}\n")
 
-    limit = _MAX_ALL if include and "all" in include else _DEFAULT_SHOWN
-    shown = prod[:limit]
-    by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for s in shown:
-        by_file[s["file_path"]].append(s)
-    for path, syms in by_file.items():  # files in the order of their most certain symbol
-        parts.append(f"{path}")
-        for s in syms:
-            how = "direct caller" if s["depth"] == 1 else f"{s['depth']} hops"
-            line = f":{s['start_line']}" if s["start_line"] is not None else ""
-            parts.append(f"- `{qualified_name_of(s['id'], s['name'])}`{line} -- {_TIER_WORDS[s['tier']]} ({how})")
+    everything = include is not None and "all" in include
+    shown = prod if everything else prod[:_DEFAULT_SHOWN]
+    parts += _by_file(shown)
+    depth = f", max_depth={max_depth}" if max_depth != _DEFAULT_DEPTH else ""
+    all_of_it = f'`impact(symbol="{node_id}"{depth}, include=["all"])`'
     if len(prod) > len(shown):
-        parts.append(f"\n+{len(prod) - len(shown)} more production symbols: include=[\"all\"] lists them.")
+        parts.append(f"… {_n(len(prod) - len(shown), 'more production symbol')}: {all_of_it}")
 
     if test_files:
-        listed = ", ".join(test_files[:_MAX_TEST_FILES])
-        more = f" (+{len(test_files) - _MAX_TEST_FILES} more)" if len(test_files) > _MAX_TEST_FILES else ""
-        parts.append(f"\nTests to run ({_n(len(test_files), 'file')}): {listed}{more}")
+        listed = test_files if everything else test_files[:_DEFAULT_TEST_FILES]
+        parts.append(f"\nTests to run ({_n(len(test_files), 'file')}): {', '.join(listed)}")
+        if everything:
+            parts += _by_file(sorted(tests, key=lambda s: (order[s["file_path"]], stable_key(s))), {s["id"] for s in cases})
+        else:
+            left = [_n(len(test_files) - len(listed), "more test file")] if len(test_files) > len(listed) else []
+            left += [f"{_n(len(cases), 'test')} by file and line"] if cases else []
+            parts += [f"… {', and '.join(left)}: {all_of_it}"] if left else []
 
     # Code that builds the object is "direct" but was found one hop further, so at 2 hops its callers were not searched.
     last = (1, 2) if max_depth == 2 else (max_depth,)
     deepest = [s["id"] for s in affected if s["depth"] in last]
     searched = {node_id, *_seed_members(adapter, node_id), *(s["id"] for s in affected)}
     if _more_callers_beyond(adapter, deepest, searched):
-        parts.append(f"\nLower bound: the search stopped at {max_depth} hops and there are callers beyond; "
-                     f"max_depth={max_depth + 2} goes further.")
+        parts.append(
+            f"\nLower bound: the search stopped at {max_depth} hops and there are callers beyond; "
+            f'`impact(symbol="{node_id}", max_depth={max_depth + 2})` goes further.'
+        )
     return "\n".join(parts)
 
 

@@ -24,7 +24,8 @@ logger = logging.getLogger(__name__)
 Row = list[Any]
 _T = TypeVar("_T")
 _ID, _NAME, _KIND, _PATH, _LINE = range(5)
-_TEST, _REPO, _META = 13, 15, 16
+_TEST, _REPO, METADATA = 13, 15, 16
+DECORATORS = 10
 
 
 class _ImpactSymbol(NamedTuple):
@@ -192,7 +193,7 @@ class ServingGraph:
     def seed_info(self, sid):
         """``(is_test, file_path, metadata)`` of a node the graph has (KeyError for any other id)."""
         row = self._row(self.index[sid])
-        return row[_TEST], row[_PATH], row[_META]
+        return row[_TEST], row[_PATH], row[METADATA]
 
     def calls(self, sid, *, incoming: bool, scope: ScopeType = None):
         """The node's callers (``incoming``) or callees as ``(row, confidence)``; when ``scope`` is one of SCOPE_VALUES,
@@ -228,7 +229,7 @@ class ServingGraph:
         for n, kind, _ in sorted(self._edges(sid, self.outgoing, project=self._row), key=lambda x: (x[1], *_location(x[0]))):
             if kind != "CALLS" and (scope not in SCOPE_VALUES or n[_REPO] == scope):
                 result.setdefault(kind, []).append(
-                    {"id": n[0], "name": n[1], "kind": n[2], "file_path": n[3], "rel_type": kind, "metadata": n[_META]}
+                    {"id": n[0], "name": n[1], "kind": n[2], "file_path": n[3], "rel_type": kind, "metadata": n[METADATA]}
                 )
         return result
 

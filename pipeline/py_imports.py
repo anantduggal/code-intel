@@ -75,11 +75,12 @@ def bound_names(file_node: Node | None) -> dict[str, str]:
     out: dict[str, str] = {}
     for rec in records(file_node):
         if not rec.get("is_star"):
-            out.update(_bound_by(rec))
+            out.update(bound_by(rec))
     return out
 
 
-def _bound_by(rec: PyImport) -> dict[str, str]:
+def bound_by(rec: PyImport) -> dict[str, str]:
+    """``bound_names`` of one import statement."""
     module = "." * int(rec.get("dot_count") or 0) + (rec.get("module_path") or "")
     names = rec.get("names") or []
     if rec.get("style") == "import":
