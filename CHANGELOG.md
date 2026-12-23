@@ -537,6 +537,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel review` says in one line what is true of many names.** A large change got a line in NOTES for each new public
+  function without a caller, more than a thousand of them, and what mattered stood in between. Up to five have a line each as before;
+  more have one together, with the first three, the number, and the options that show each one with its place.
 - **`code-intel review` goes to Claude where your Codex login no longer works.** Until now it sent the change to Codex and
   stopped with the error of its service, although a Claude was there. It now asks Codex for its account first; no model is
   asked for that, and nothing of the change is in it. Where the login is refused, Claude reviews and checks, and a line says why and how to
