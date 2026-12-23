@@ -395,7 +395,7 @@ class PythonView:
 def _string_and_comment_spans(text: str) -> dict[int, list[tuple[int, int, str]]]:
     """Per line, the columns covered by string and comment tokens. A tokenize error ends the scan; the spans found
     before it stand (a partial answer beats none for a file that still parses)."""
-    text_tokens = {tokenize.STRING, tokenize.COMMENT, getattr(tokenize, "FSTRING_MIDDLE", -1)}
+    text_tokens = {tokenize.STRING, tokenize.COMMENT, *(getattr(tokenize, t, -1) for t in ("FSTRING_START", "FSTRING_MIDDLE"))}
     spans: dict[int, list[tuple[int, int, str]]] = defaultdict(list)
     try:
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
