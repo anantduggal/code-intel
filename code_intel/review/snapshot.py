@@ -32,7 +32,7 @@ from code_intel.freshness.revisions import LinkedState, refuse_links
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
 from code_intel.review.cache_versions import compatible_versions
-from code_intel.review.scratch import ScratchDir
+from code_intel.review.scratch import ScratchDir, stop_waits
 from code_intel.review.sources import WORKTREE, Snapshot
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
@@ -278,13 +278,15 @@ class SnapshotBuilder:
         procs: list[tuple[str, subprocess.Popen[bytes], Path]] = []
         try:
             for sha in shas:
-                procs.append(self._start_side(sha))
+                with stop_waits():  # else one that runs and is not noted yet outlives the review
+                    procs.append(self._start_side(sha))
             (bgraph, bfiles, bsecs), (hgraph, hfiles, hsecs) = (self._finish_side(*p) for p in procs)
         except BaseException:  # stopped (SIGTERM's SystemExit) or a side failed: no side outlives the review's scratch
-            for _sha, proc, _work in procs:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
+            with stop_waits():  # another stop would leave the sides that are still to be ended
+                for _sha, proc, _work in procs:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
             raise
         return (Snapshot(base, shas[0], self._scratch.path / shas[0], bgraph, bfiles, repo=self.repo),
                 Snapshot(head, shas[1], self._scratch.path / shas[1], hgraph, hfiles, repo=self.repo),
