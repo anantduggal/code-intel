@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from code_intel.agent.setup import _write, leads_out
+
 MARKER = "<!-- managed by `code-intel setup --review`; rewritten on every run -->"
 
 #: what ``setup --review`` serves unless ``--tools`` says otherwise. The pack's skills and agents call tools beyond the
@@ -52,7 +54,13 @@ def pack_files() -> list[tuple[Path, str]]:
 
 
 def install_review_pack(repo: Path, *, dry_run: bool = False, remove: bool = False) -> list[Change]:
-    claude_dir = repo.resolve() / ".claude"
+    """Write the pack's files into *repo*, or with *remove* delete them. ValueError, before the first of them, when a link
+    takes a folder of theirs out of the repository."""
+    root = repo.resolve()
+    claude_dir = root / ".claude"
+    for folder in sorted({(Path(".claude") / rel).parent.as_posix() for _, rel in pack_files()}):
+        if away := leads_out(root, folder):
+            raise ValueError(f"{folder} leads out of the repository through a link, to {away}: remove that link first")
     changes: list[Change] = []
     for src, rel in pack_files():
         dest = claude_dir / rel
@@ -72,8 +80,5 @@ def install_review_pack(repo: Path, *, dry_run: bool = False, remove: bool = Fal
             continue
         changes.append(Change("write", dest))
         if not dry_run:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_suffix(dest.suffix + ".tmp")
-            tmp.write_text(text, encoding="utf-8")
-            tmp.replace(dest)
+            _write(dest, text, dry_run=False, encoding="utf-8")
     return changes

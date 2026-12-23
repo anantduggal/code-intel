@@ -109,7 +109,8 @@ code-intel setup            # Claude Code, Codex and Cursor; --agents claude to 
 `setup` registers the stdio MCP server in `.mcp.json`, `.codex/config.toml` (Codex reads it for trusted projects)
 and `.cursor/mcp.json`. It also writes a short managed block of trigger rules into `CLAUDE.md`, `AGENTS.md` and
 `.cursor/rules/code-intel.mdc`, saying when to call which tool instead of grepping. Only the managed parts are ever
-rewritten, so re-running is safe, and `code-intel setup --remove` takes it all out.
+rewritten, so re-running is safe, and `code-intel setup --remove` takes it all out. Where `.claude`, `.codex` or
+`.cursor` is a link to another folder, the entry is written there.
 
 Any other MCP client can start the server itself: `python -P -m code_intel.mcp.server --db /abs/path/.code-intel/graph.db`.
 Over HTTP, `code-intel serve --db .code-intel/graph.db` binds localhost and opens the graph read-only, and

@@ -14,7 +14,7 @@ Rules this script keeps:
 - **Never wrong about lines.** A hit is annotated from the graph only when its file still matches the indexed size
   and mtime, or else its sha1. In an edited file only the enclosing symbol is given, from a fresh parse.
 - **Fresh after rebuilds.** When the graph has been rebuilt since the index was made, a background refresh starts,
-  at most one per 10 minutes.
+  at most one per 10 minutes. None where a link would lead it out of the index's folder: the answer says so.
 - **Silent when it has nothing to add**, and silent on any error: a hook must never break the agent's Grep.
 - **Bounded output**, at about 3,000 characters.
 
@@ -277,19 +277,33 @@ def graph_pickle(db: str) -> str:
     return os.path.join(folder, "graph.pickle")
 
 
-def maybe_refresh(idx: Index, index_path: str) -> bool:
-    """Start a background refresh if the graph was rebuilt after the index was made."""
+def link_beside(index_path: str, lock: str) -> str:
+    """The first link that could lead a write beside the index elsewhere, else "": as
+    code_intel.freshness.revisions.refuse_links finds it, but without importing code_intel. In a folder of another name,
+    which the user gave with ``--db``, only our two files are asked."""
+    folder = os.path.dirname(os.path.abspath(index_path))
+    if os.path.basename(folder) != ".code-intel":
+        return next(filter(os.path.islink, (index_path, lock)), "")
+    paths = (os.path.join(at, name) for at, folders, files in os.walk(folder) for name in folders + files)
+    return folder if os.path.islink(folder) else next(filter(os.path.islink, paths), "")
+
+
+def maybe_refresh(idx: Index, index_path: str) -> str:
+    """Start a background refresh if the graph was rebuilt after the index was made; what to say about it, or ""."""
     m = idx.meta
     try:
         st = os.stat(graph_pickle(m["db"]))
     except (OSError, KeyError):
-        return False
+        return ""
     if f"{st.st_size}:{st.st_mtime_ns}" == m.get("graph_stamp"):
-        return False
+        return ""
     lock = os.path.splitext(index_path)[0] + ".refreshing"
+    if link := link_beside(index_path, lock):
+        return f"(the graph was rebuilt, but not this index, because {link} is a link: caller counts may lag)"
+    refreshing = "(the graph was rebuilt; this index is refreshing, so caller counts may lag)"
     try:
         if time.time() - os.stat(lock).st_mtime < REFRESH_EVERY_S:
-            return True
+            return refreshing
     except OSError:
         pass
     import subprocess
@@ -317,8 +331,8 @@ def maybe_refresh(idx: Index, index_path: str) -> bool:
             cwd=os.path.dirname(index_path) or ".",
         )
     except OSError:
-        return False
-    return True
+        return ""
+    return refreshing
 
 
 def annotate(data: dict, index_path: str) -> tuple[str, dict]:
@@ -335,7 +349,7 @@ def annotate(data: dict, index_path: str) -> tuple[str, dict]:
     if root != cwd and not cwd.startswith(root + os.sep):
         root = cwd
     idx = Index(index_path, root)
-    stale_graph = maybe_refresh(idx, index_path)
+    behind = maybe_refresh(idx, index_path)
     mode = tr.get("mode") or ti.get("output_mode") or "files_with_matches"
     parts: list[str] = []
     stats: dict = {"mode": mode}
@@ -355,8 +369,8 @@ def annotate(data: dict, index_path: str) -> tuple[str, dict]:
         parts.extend(il)
     if not parts:
         return "", stats
-    if stale_graph:
-        parts.append("(the graph was rebuilt; this index is refreshing, so caller counts may lag)")
+    if behind:
+        parts.append(behind)
     text = "\n".join(parts)
     if len(text) > MAX_CHARS:
         text = text[: MAX_CHARS - 40].rsplit("\n", 1)[0] + "\n(code-intel annotations truncated)"

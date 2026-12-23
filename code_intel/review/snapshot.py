@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
 
+from code_intel.freshness.revisions import LinkedState, refuse_links
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
 from code_intel.review.cache_versions import compatible_versions
@@ -391,6 +392,7 @@ def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path 
     source = seed or _nearest(repo, sha, cache_dir, version)
     graph = _derive(repo, sha, root, files, source, log)
     try:
+        refuse_links(cache_dir.parent)
         cache_dir.mkdir(parents=True, exist_ok=True)
         # Concurrent PRs can share a base. Never share a half-written temporary file.
         with tempfile.TemporaryDirectory(dir=cache_dir) as folder:
@@ -398,6 +400,8 @@ def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path 
             with tmp.open("wb") as f:
                 pickle.dump(graph, f, protocol=5)
             tmp.replace(path)
+    except LinkedState as exc:
+        logger.warning("The review's graph is not kept for the next review: %s", exc)
     except OSError as exc:
         logger.info("review cache not written (%s)", exc)
     return graph

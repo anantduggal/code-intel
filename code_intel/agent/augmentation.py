@@ -12,12 +12,14 @@ and the graph database. kuzu and pandas alone cost ~200 ms per process.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from code_intel.freshness.revisions import LinkedState, refuse_links
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.staleness import check_staleness
 
@@ -279,10 +281,12 @@ def _augment(event: dict[str, Any], project_dir: str) -> str | None:
 
 
 def _setup_prompt_once(project_dir: str) -> str | None:
-    """The one-time "run code-intel build" prompt when there is no index; None once it has been shown."""
+    """The one-time "run code-intel build" prompt when there is no index; None once it has been shown. LinkedState, so the
+    hook says nothing, where a link would lead the mark away: a build there would be refused as well."""
     marker = Path(project_dir) / ".code-intel" / ".hook_prompted"
     if marker.exists():
         return None
+    refuse_links(marker.parent)
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.touch()
     return "Code intelligence graph not found. Run `code-intel build` to enable."
@@ -319,14 +323,17 @@ def _defines_one_of(doc_id: str, wanted: set[str]) -> bool:
 
 
 def _staleness_banner(project_dir: str, db_path: Path) -> str:
-    """A warning that the graph is behind HEAD, shown once per project (a marker file remembers it); else ``""``."""
+    """A warning that the graph is behind HEAD, shown once per project (a marker file remembers it); else ``""``.
+    Where a link would lead the marker away none is made, and the warning comes each time."""
     is_stale, commits_behind = check_staleness(project_dir, db_path)
     if not is_stale:
         return ""
     warned_marker = Path(project_dir) / ".code-intel" / ".staleness_warned"
     if warned_marker.exists():
         return ""
-    warned_marker.touch()
+    with contextlib.suppress(LinkedState):
+        refuse_links(warned_marker.parent)
+        warned_marker.touch()
     advice = "" if commits_behind <= 20 else " Consider running `code-intel build` to refresh."
     return f"Warning: Graph is {commits_behind} commits behind HEAD.{advice}\n\n"
 

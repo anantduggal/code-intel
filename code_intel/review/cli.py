@@ -905,7 +905,10 @@ def _add_review_option(setup: click.Command, inner: Callable[..., Any]) -> None:
 
             repo = Path(kwargs.get("repo") or ".")
             dry = bool(kwargs.get("dry_run"))
-            changes = install_review_pack(repo, dry_run=dry, remove=bool(kwargs.get("remove")))
+            try:
+                changes = install_review_pack(repo, dry_run=dry, remove=bool(kwargs.get("remove")))
+            except ValueError as e:
+                raise click.UsageError(str(e)) from e
             for ch in changes:
                 click.echo(("[dry-run] " if dry else "") + ch.line(repo.resolve()))
             refused = any(ch.action == "refused" for ch in changes)

@@ -11,9 +11,12 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from code_intel.agent.setup import _write
 from code_intel.synthesis.frontmatter import parse_frontmatter
 
 logger = logging.getLogger(__name__)
+
+FEATURES_DIR = "docs/features"  # where the feature docs of a repository stand
 
 
 class FeatureIndex:
@@ -40,8 +43,7 @@ class FeatureIndex:
 
     def _save(self, data: dict[str, dict[str, Any]]) -> None:
         """Write the JSON index to disk."""
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(json.dumps(data, indent=2, default=str) + "\n")
+        _write(self._path, json.dumps(data, indent=2, default=str) + "\n", dry_run=False)
 
     def update(self, slug: str, entry: dict[str, Any]) -> None:
         """Add or update an entry in the index."""
@@ -119,7 +121,7 @@ class FeatureIndex:
         data = self._load()
         if not data:
             content = "# Feature Documentation Index\n\nNo features documented yet.\n"
-            (docs_dir / "_index.md").write_text(content)
+            _write(docs_dir / "_index.md", content, dry_run=False)
             return
 
         # Group by month/year
@@ -172,8 +174,7 @@ class FeatureIndex:
 
             lines.append("")
 
-        docs_dir.mkdir(parents=True, exist_ok=True)
-        (docs_dir / "_index.md").write_text("\n".join(lines))
+        _write(docs_dir / "_index.md", "\n".join(lines), dry_run=False)
         logger.info("Generated _index.md with %d features", len(data))
 
     def rebuild_from_markdown(self, docs_dir: Path) -> int:

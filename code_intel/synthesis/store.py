@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from code_intel.agent.setup import _write
 from code_intel.extras import require
 from code_intel.synthesis.assembler import AssembledContext
 from code_intel.synthesis.frontmatter import parse_frontmatter
@@ -225,9 +226,8 @@ def write_feature_doc(
     markdown = "\n".join(meta.yaml()) + "\n\n" + body.lstrip("\n")
     markdown = insert_wikilinks(markdown, meta.slug, index.items())
 
-    docs_dir.mkdir(parents=True, exist_ok=True)
     output_path = docs_dir / f"{meta.slug}.md"
-    output_path.write_text(markdown)
+    _write(output_path, markdown, dry_run=False)
     logger.info("Wrote feature doc: %s", output_path)
 
     fields = meta.as_dict()
