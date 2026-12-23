@@ -31,8 +31,8 @@ $ code-intel review main...HEAD --no-model   # what the PR shows; also A..B, A (
 ```
 
 Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, `A` (the working tree against A,
-untracked files included), or nothing (uncommitted changes against `HEAD`). Files that git ignores are not
-read, and of a file whose changes you hide from git (`git update-index --skip-worktree` or `--assume-unchanged`) a review
+untracked files included), or nothing (uncommitted changes against `HEAD`). Files of the project that git
+ignores are not read, and of a file whose changes you hide from git (`git update-index --skip-worktree` or `--assume-unchanged`) a review
 reads what git holds. Output: `--format text|markdown|json`
 (`json` is the `code-intel.review/1` report), `--fail-on blocker|major|minor|error|warning|never`, `--min-severity`,
 `--max-findings`, `--out`.
