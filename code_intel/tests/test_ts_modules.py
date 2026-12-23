@@ -272,6 +272,44 @@ def test_an_entry_that_is_compiled_stands_for_its_source(tmp_path: Path, case: s
     assert own is None or not own.guess
 
 
+_OUTPUT = {
+    "the tsconfig says where it is built from": (
+        {"p/tsconfig.json": {"include": ["src"], "compilerOptions": {"rootDir": "src", "outDir": "dist"}}},
+        {"main": "dist/index.js"},
+        False,
+    ),
+    "a bundler writes it": ({"p/tsconfig.json": {"include": ["src"]}}, {"exports": {".": {"default": "./dist/index.js"}}}, False),
+    "nothing says it": ({}, {"main": "dist/index.js"}, True),
+}
+
+
+@pytest.mark.parametrize("case", _OUTPUT)
+def test_a_path_to_the_build_stands_for_the_source(tmp_path: Path, case: str) -> None:
+    """Tests that run against the build import it by its path, and nobody commits the build."""
+    config, package, guess = _OUTPUT[case]
+    sources = {"p/src/index.ts": None, "p/src/util/query.ts": None, "p/test/node/use.test.ts": None}
+    modules = _resolver(tmp_path, {**config, "p/package.json": {"name": "p", **package}, **sources})
+    asked = ["../../dist/index.js", "../../dist", "../..", "../../dist/util/query.js", "../../dist/none.js", "../../made/index.js"]
+    folder = "p/src/index.ts" if "main" in package else None  # Node reads no ``exports`` for a path
+    expected = ["p/src/index.ts", "p/src/index.ts", folder, "p/src/util/query.ts", None, None]
+    assert _answers(modules, "p/test/node/use.test.ts", asked) == expected
+    entry = modules.resolve("../../dist/index.js", "p/test/node/use.test.ts")
+    assert entry is not None and entry.guess is guess
+
+
+def test_a_test_that_runs_against_the_build_calls_the_source(tmp_path: Path) -> None:
+    files = {
+        "package.json": '{"name": "p", "main": "dist/index.js"}',
+        "tsconfig.json": '{"include": ["src"], "compilerOptions": {"rootDir": "src", "outDir": "dist"}}',
+        "src/index.ts": 'export * from "./builder.js"\n',
+        "src/builder.ts": "export class Builder { where() { return this } }\n",
+        "test/builder.test.ts": 'import { Builder } from "../dist/index.js"\nexport function check() { new Builder().where() }\n',
+    }
+    g = build_graph(tmp_path, files)
+    links = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in g.iter_edges() if e.type == EdgeType.CALLS}
+    assert links == {("check", "Builder"), ("check", "Builder.where")}
+
+
 def test_a_guessed_entry_gives_possible_links_only(tmp_path: Path) -> None:
     files = {
         "package.json": '{"workspaces": ["p", "app"]}',
