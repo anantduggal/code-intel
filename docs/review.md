@@ -158,7 +158,8 @@ Choosing the model:
   `--fail-on`, `--draws 2` (asks twice) and others. `--checker claude` has Claude check its issues. `--checker auto` does
   so too when Claude is there; without it codex checks its own issues, which is weaker, and the review says so.
   `--checker codex` is refused for a Codex review. With `--units` both are as for Claude.
-- `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, the codex model); `--max-issues` caps
+- `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, `gpt-6.3-astra`, which thinks at `medium`
+  effort; a different codex model keeps the effort that codex has for it); `--max-issues` caps
   the answer (default 10).
 - With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.
 - A changed file the graphs lack does not stop the review. Such a file has a syntax error the Python parser drops,

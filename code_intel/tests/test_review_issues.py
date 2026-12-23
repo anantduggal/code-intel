@@ -694,6 +694,31 @@ def _files(folder: Path) -> list[str]:
     return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
 
 
+@pytest.mark.parametrize(("model", "effort"), [(backend.CODEX_MODEL, ['model_reasoning_effort="medium"']), ("gpt-6.2-sol", [])])
+@pytest.mark.parametrize("way", ["the check", "the review", "the review that runs code"])
+def test_codex_is_told_how_hard_to_think(monkeypatch, tmp_path, way, model, effort):
+    """Left to itself it thinks at "low" with an API key, and at "medium" with a login."""
+    seen: list[list[str]] = []
+
+    def fake_run(argv, **kw):
+        if argv[1] == "features":
+            return _no_shell(argv)
+        seen.append(argv)
+        Path(argv[argv.index("-o") + 1]).write_text("{}")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    if way == "the review that runs code":
+        (tmp_path / "python").write_text("")
+        (tmp_path / "python").chmod(0o755)
+        monkeypatch.setenv(backend.EXEC_ENV, str(tmp_path))
+    complete = backend.codex_complete if way == "the check" else backend.codex_review_complete(tmp_path)
+    complete("the question", model)
+    (argv,) = seen
+    assert [v for v in argv if v.startswith("model_reasoning_effort")] == effort
+    assert all(argv[argv.index(v) - 1] == "-c" for v in effort)
+
+
 def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "yes", issues: list[dict[str, Any]] | None = None):
     """Fake CLIs: codex answers the review with CALLER (written to its -o file), claude answers a check with *verdict*
     for every candidate (or, for a one-call review, with CALLER too)."""
