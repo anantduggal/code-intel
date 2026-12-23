@@ -108,6 +108,15 @@ def test_the_file_of_build_is_a_program_as_before() -> None:
     assert done.returncode == 0 and "Check graph invariants" in done.stdout, done.stderr
 
 
+def test_a_build_loads_nothing_of_servers_and_of_the_net(git_repo, tmp_path: Path) -> None:
+    """Each update after an edit starts a process, and waits for what that loads."""
+    repo = git_repo()
+    repo.write("shop.py", "def total():\n    return 1\n")
+    repo.commit("shop")
+    loaded = _loaded("build", "--repo", str(repo.path), "--db", str(tmp_path / "graph.db"))
+    assert not loaded & {"fastapi", "httpx", "mcp", "uvicorn"} and "tree_sitter" in loaded
+
+
 SHOP = {
     "pyproject.toml": '[project]\nname = "shop"\nversion = "0.1"\n',
     "shop/__init__.py": "",
