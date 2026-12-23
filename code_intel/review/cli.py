@@ -755,7 +755,7 @@ def _peers_section(report: Report) -> Section | None:
 
 
 def _peers_key(block: str | None, with_reach: bool) -> dict[str, str | None]:
-    """The JSON's ``peers`` key, beside ``reach`` (asked with --reach)."""
+    """The JSON's ``peers`` key, beside ``reach`` (asked with --reach), whose text starts with the same block."""
     return {"peers": block if with_reach else None}
 
 
@@ -853,7 +853,7 @@ def _emit(report: Report, answer: Answer, fmt: str, out_path: Path | None, secti
     """Print the review in *fmt*, ISSUES first, with the sections asked for (None: not asked), and write its JSON to
     *out_path*. The JSON leads with the answer (verdict, headline, issues) and keeps every key of the report.
 
-    The JSON carries every section asked for, even empty; text and markdown print only the non-empty ones."""
+    The JSON carries every section asked for, even empty; text and markdown print those of :data:`_SECTIONS` that are not empty."""
     from code_intel.review.render import render_answer, render_answer_markdown
 
     asked = {k: v for k, v in sections.items() if v is not None}
@@ -864,7 +864,7 @@ def _emit(report: Report, answer: Answer, fmt: str, out_path: Path | None, secti
         click.echo(json.dumps(data, indent=2))
         return
     markdown = fmt == "markdown"
-    tail = "".join(_SECTIONS[k][0 if markdown else 1] + f"{v}\n" for k, v in asked.items() if v)
+    tail = "".join(heading[0 if markdown else 1] + f"{asked[k]}\n" for k, heading in _SECTIONS.items() if asked.get(k))
     click.echo((render_answer_markdown if markdown else render_answer)(report, answer) + tail, nl=markdown)
 
 
