@@ -422,7 +422,8 @@ class GraphTools:
 
     def overrides(self, draw: int) -> list[str]:
         """The ``codex exec -c`` values that give one run the relay as its only MCP server, with the allowed tools."""
-        args = ["-m", __name__, "relay", "--socket", str(self.socket), "--log", str(self.log), "--draw", str(draw)]
+        # -P: modules come from the installation, never from the folder it starts in, which may be the one under review
+        args = ["-P", "-m", __name__, "relay", "--socket", str(self.socket), "--log", str(self.log), "--draw", str(draw)]
         package_root = str(Path(__file__).resolve().parents[2])  # so the relay imports this code-intel
         key = f"mcp_servers.{SERVER}"
         return [

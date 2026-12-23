@@ -273,7 +273,8 @@ class SnapshotBuilder:
         (work / "args.json").write_text(json.dumps(args))
         here = str(Path(__file__).resolve().parents[2])  # this code-intel, first on the worker's path
         env = os.environ | {"PYTHONPATH": os.pathsep.join(filter(None, [here, os.environ.get("PYTHONPATH", "")]))}
-        argv = [sys.executable, "-m", "code_intel.review.side", str(work / "args.json"), str(work / "side.pickle")]
+        # -P: modules come from the installation, never from the folder it starts in, which may be the one under review
+        argv = [sys.executable, "-P", "-m", "code_intel.review.side", str(work / "args.json"), str(work / "side.pickle")]
         return sha, subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE), work
 
     def _finish_side(self, sha: str, proc: subprocess.Popen[bytes], work: Path) -> tuple[KnowledgeGraph, list[str], float]:

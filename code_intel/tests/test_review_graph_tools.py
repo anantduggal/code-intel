@@ -156,7 +156,7 @@ def test_codex_gets_one_server_with_the_allow_list_and_a_draw_tag(change, tmp_pa
     assert json.loads(overrides[f"{key}.enabled_tools"]) == list(gt.TOOLS)
     assert json.loads(overrides[f"{key}.default_tools_approval_mode"]) == "approve"  # codex exec cannot ask: never rejected
     args = json.loads(overrides[f"{key}.args"])
-    assert args[:3] == ["-m", "code_intel.review.graph_tools", "relay"] and args[args.index("--draw") + 1] == "3"
+    assert args[:4] == ["-P", "-m", "code_intel.review.graph_tools", "relay"] and args[args.index("--draw") + 1] == "3"
     assert json.loads(overrides[f"{key}.command"]) == sys.executable
 
 
@@ -177,7 +177,7 @@ async def _relay_session(sock: str, log: str, draw: int, calls: list[tuple[str, 
     from mcp.client.stdio import stdio_client
     from mcp.types import TextContent
 
-    args = ["-m", "code_intel.review.graph_tools", "relay", "--socket", sock, "--log", log, "--draw", str(draw)]
+    args = ["-P", "-m", "code_intel.review.graph_tools", "relay", "--socket", sock, "--log", log, "--draw", str(draw)]
     async with stdio_client(StdioServerParameters(command=sys.executable, args=args)) as (r, w):
         async with ClientSession(r, w) as s:
             init = await s.initialize()
