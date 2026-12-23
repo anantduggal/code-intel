@@ -18,13 +18,11 @@ and keeps the exported repository's settings and hooks from running.
 
 from __future__ import annotations
 
-import io
 import itertools
 import json
 import os
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import threading
 import tomllib
@@ -232,11 +230,11 @@ def agent_complete(tree: Path) -> Complete:
 
 
 def export_tree(repo: Path, sha: str, into: Path) -> Path:
-    """The files of *repo* at *sha*, written under *into* (``git archive``: no ``.git``, nothing of the checkout's own
-    state). With uncommitted changes as the head, the checkout's files as they stand: tracked and new ones, none that git
-    ignores, none behind a link that leads out and none that cannot be read. Of a file whose changes the user hides from git
-    (``git update-index --skip-worktree``, ``--assume-unchanged``) it is what git holds. Raises on any other failure."""
-    from code_intel.review.snapshot import WORKTREE, git, tracked_worktree  # not at the top: that module loads the graph's code
+    """The files of *repo* at *sha*, written under *into* (:func:`~code_intel.review.snapshot.extract`: no ``.git``, nothing of
+    the checkout's own state, no link that leads out). With uncommitted changes as the head, the checkout's files as they stand:
+    tracked and new ones, none that git ignores, none behind a link that leads out and none that cannot be read. Of a file whose
+    changes the user hides from git (``git update-index --skip-worktree``, ``--assume-unchanged``) it is what git holds. Raises on any other failure."""
+    from code_intel.review.snapshot import WORKTREE, extract, git, tracked_worktree  # not at the top: it loads the graph's code
     from code_intel.review.sources import read_listed
 
     if sha == WORKTREE:
@@ -251,11 +249,7 @@ def export_tree(repo: Path, sha: str, into: Path) -> Path:
                 to.parent.mkdir(parents=True, exist_ok=True)
                 to.write_bytes(data)
         return into
-    proc = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", sha], capture_output=True, check=False)
-    if proc.returncode:
-        raise RuntimeError(f"git archive {sha[:12]}: {proc.stderr.decode(errors='replace').strip()[-300:]}")
-    with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tar:
-        tar.extractall(into, filter="data")
+    extract(repo, sha, into, links=True)
     return into
 
 

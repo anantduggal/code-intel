@@ -781,6 +781,22 @@ def test_the_codex_backend_reads_the_head_with_our_tools_alone_and_has_no_shell(
     assert not review["cwd"].exists() and not review["tree"].exists()  # removed once the review has its answer
 
 
+@pytest.mark.parametrize("backend_name", ["codex", "claude-agent"])
+@pytest.mark.parametrize("target", ["/etc/hosts", "../../beside", "cart.py"], ids=["an absolute path", "past the top", "inside"])
+def test_a_link_in_the_project_does_not_end_the_review_of_a_commit(shop, monkeypatch, target, backend_name):
+    """One that leads out of the project ended it before any model was asked. The model gets the project without it."""
+    (shop.path / "shop/link.py").symlink_to(target)
+    shop.commit("a link")
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls)
+    code, _out, err = run(shop, "--backend", backend_name, "--draws", "1", "--checker", "none")
+    assert code == 0, err
+    [call] = calls
+    there = call["texts"]
+    assert there["shop/cart.py"] == CART_HEAD and set(there) - {"shop/link.py"} == {"shop/api.py", "shop/cart.py"}
+    assert there.get("shop/link.py") == (CART_HEAD if target == "cart.py" else None)
+
+
 def test_a_review_by_codex_shows_every_claim_in_the_models_order_and_builds_no_graph(shop, monkeypatch):
     calls: list[dict[str, Any]] = []
     far = {"path": "shop/api.py", "line": 1, "symbol": "", "what": "The import is odd.", "evidence": [], "fix": "", "new": False}
