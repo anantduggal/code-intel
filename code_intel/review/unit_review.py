@@ -262,7 +262,8 @@ def cut_units(diff: Diff, old: Reader, new: Reader) -> Units:
             path = fd.new_path or fd.old_path or ""
             skipped.append({"path": path, "span": None, "side": None, "reason": why})
             continue
-        shares += [(fd.new_path or fd.old_path or "", s) for s in _shares(fd, old(fd.old_path or ""), new(fd.new_path or ""))]
+        sides_of = old(fd.old_path) if fd.old_path else [], new(fd.new_path) if fd.new_path else []
+        shares += [(fd.new_path or fd.old_path or "", s) for s in _shares(fd, *sides_of)]
     sides = (_Side(old), _Side(new))  # each file tokenized and parsed once, however many shares it holds
     for path, share in _join_renames(list(_join_moves(shares)), old, new):
         why = _skip_reason(share, path, sides[0], sides[1])
