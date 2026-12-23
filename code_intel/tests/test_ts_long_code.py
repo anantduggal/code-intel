@@ -26,6 +26,12 @@ LONG = {
     "a list of functions": ("export const a = [", "  (x) => x.go{i}(),", "]"),
     "a list of lists": (ROW + "export const a: Row[][] = [", "  [{{ id: {i} }}],", "]"),
     "a tuple with an open end": (ROW + "export const a: [A, ...Row[]] = [new A(),", "  {{ id: {i} }},", "]"),
+    "names of a type": ("interface Row { id: number }", "export function f{i}(x: Row, y: Row[]): Row {{ return x as Row }}", ""),
+    "types that name one another": (
+        "export interface T0 {{ a: 1 }}".replace("{{", "{").replace("}}", "}"),
+        "export interface T{i}x {{ a: T0; b: T{i}x }}",
+        "",
+    ),
     "a list of names": ("function f() {}\nexport const a = [", "  f,", "]"),
     "functions, each asked for what it gives": (ROW, "export function f{i}() {{ return new A() }}\nf{i}().go()", ""),
     "a list that is filled": (ROW + "const a = []", "a.push(new A())", "export function f() { a[0].go() }"),

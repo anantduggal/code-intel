@@ -3,10 +3,11 @@ come to."""
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import Callable, Set
 
-from tree_sitter import Node
+from tree_sitter import Language, Node, Query, QueryCursor, Tree
 
 FUNCTIONS = frozenset(
     {
@@ -19,6 +20,17 @@ FUNCTIONS = frozenset(
     }
 )
 CLASSES = frozenset({"class_declaration", "abstract_class_declaration", "class"})
+SIGNATURES = frozenset(  # of a function without its code: ``typeof x`` there can name a parameter
+    {
+        "abstract_method_signature",
+        "call_signature",
+        "construct_signature",
+        "constructor_type",
+        "function_signature",
+        "function_type",
+        "method_signature",
+    }
+)
 DECLARATIONS = frozenset(
     {
         "function_declaration",
@@ -160,10 +172,11 @@ def parameters(function: Node) -> list[Node]:
 def names_bound_by(node: Node) -> set[str]:
     """The names a function (its parameters and ``var``), a block, a loop or a catch declares for itself."""
     names: set[str] = set()
-    if node.type in FUNCTIONS:
+    if node.type in FUNCTIONS or node.type in SIGNATURES:
         for p in parameters(node):
             pattern_names(p.child_by_field_name("pattern") or p, names)
-        names |= var_names(node)
+        if node.type in FUNCTIONS:
+            names |= var_names(node)
     elif node.type in ("statement_block", "switch_body"):
         names = block_names(node)
     elif node.type == "catch_clause":
@@ -187,6 +200,47 @@ def binder(node: Node, name: str, binds: Callable[[Node], Set[str]] = names_boun
             return around
         around = around.parent
     return None
+
+
+_NAMED_TYPES = """[
+  (type_identifier) @used (nested_type_identifier) @used
+  (type_query [(identifier) (member_expression)] @used)
+  (type_query (instantiation_expression function: [(identifier) (member_expression)] @used))
+  (extends_clause value: [(identifier) (member_expression)] @used)
+]"""
+_DECLARES_A_TYPE = frozenset(
+    {
+        "class",
+        "class_declaration",
+        "abstract_class_declaration",
+        "interface_declaration",
+        "type_alias_declaration",
+        "type_parameter",
+        "mapped_type_clause",
+        "infer_type",
+    }
+)
+
+
+@functools.cache
+def _types_query(language: Language) -> Query:
+    return Query(language, _NAMED_TYPES)
+
+
+def named_types(tree: Tree) -> list[Node]:
+    """Every place of a file that names a type, or a class that another one extends, in the order of the text."""
+    found = QueryCursor(_types_query(tree.language)).captures(tree.root_node).get("used", [])
+    return sorted({n.id: n for n in found if not _is_part_of_a_name(n)}.values(), key=lambda n: n.start_byte)
+
+
+def _is_part_of_a_name(node: Node) -> bool:
+    """``Item`` in ``types.Item``, and the name that a declaration gives."""
+    around = node.parent
+    if around is None or around.type == "nested_type_identifier":
+        return around is not None
+    if around.type == "infer_type":  # ``infer Item extends Shop`` declares the first
+        return around.named_children[0] == node
+    return around.type in _DECLARES_A_TYPE and around.child_by_field_name("name") == node
 
 
 def is_rebound(name: Node) -> bool:

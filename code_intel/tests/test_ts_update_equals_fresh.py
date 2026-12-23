@@ -765,7 +765,7 @@ def test_what_a_mixin_is_given_changes(tmp_path: Path) -> None:
     results = _kept_and_fresh(tmp_path, "its own", files, [step for step, _ in steps])
     for (_, updated, fresh), (_, bases) in zip(results, steps, strict=True):
         assert updated == fresh
-        links = [row for row in fresh if "src/mix.ts:mix.class:Class" in row.split(" -> ")[0] and "EXTENDS" in row]
+        links = [row for row in fresh if row.startswith("Edge(source_id='src/mix.ts:mix.class:Class'") and "EXTENDS" in row]
         assert {base for base in ("Y", "W") if any(f"src/y.ts:{base}:Class" in row for row in links)} == bases, links
 
 
@@ -786,3 +786,26 @@ export function run(glob: string): number { new Umzug({ migrations: { glob } });
     )
     assert "Cascade: 1 additional files" in log, log
     assert updated == fresh, sorted(set(updated) ^ set(fresh))
+
+
+def test_who_names_a_type_changes(tmp_path: Path) -> None:
+    """The type, the file that passes it on and the one that names it are three. An edit of each one moves the link."""
+    cart = "export interface Cart { id: string }\n\nexport interface Other { id: string }\n"
+    files = {
+        "src/cart.ts": cart,
+        "src/all.ts": "export * from './cart'\n",
+        "src/use.ts": "import type { Cart } from './all'\n\nexport function user(x: Cart) {}\n",
+    }
+    steps: list[tuple[Callable[[Repo], object], str]] = [
+        (lambda web: web.write("src/cart.ts", "\n\n" + cart.replace("id: string }", "id: number }", 1)), "Interface"),
+        (lambda web: web.write("src/cart.ts", cart.replace("Cart", "Basket")), ""),
+        (lambda web: web.write("src/cart.ts", cart.replace("export interface Cart {", "export class Cart {")), "Class"),
+        (lambda web: web.write("src/all.ts", "export { Other as Cart } from './cart'\n"), "Other"),
+        (lambda web: web.write("src/all.ts", "export * from './cart'\nexport const more = 1\n"), "Class"),
+        (lambda web: web.write("src/use.ts", files["src/use.ts"].replace("user(", "user<Cart>(")), ""),
+    ]
+    results = _kept_and_fresh(tmp_path, "its own", files, [step for step, _ in steps])
+    for (_, updated, fresh), (_, named) in zip(results, steps, strict=True):
+        assert updated == fresh
+        links = [row for row in fresh if row.startswith("Edge(source_id='src/use.ts:user:") and "USES_TYPE" in row]
+        assert len(links) == bool(named) and all(named in row for row in links), links

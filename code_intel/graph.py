@@ -161,7 +161,8 @@ def _each_call(kept: Edge, joined: list[Edge]) -> list[list[Any]]:
     said = {key: value for key, value in kept.metadata.items() if key not in _OF_ALL}
     out: list[list[Any]] = []
     for call in joined:
-        own = {key: value for key, value in call.metadata.items() if key not in said or said[key] != value}
+        # in the order of the names: a link that an update takes apart and joins again has them in another one
+        own = {key: call.metadata[key] for key in sorted(call.metadata) if key not in said or said[key] != call.metadata[key]}
         lacks = [key for key in said if key not in call.metadata]
         out.append([call.confidence, own, lacks] if lacks else [call.confidence, own])
     return out
