@@ -32,6 +32,22 @@ def test_a_row_says_what_its_command_says(row) -> None:
     assert row.summary == make_default_short_help(command.help or "", max_length=1000)
 
 
+def test_every_row_leads_to_its_command_whatever_was_imported_before() -> None:
+    """A file of a package covers what the package's ``__init__`` calls by the same name, as soon as anybody imports the file."""
+    code = """
+import contextlib, importlib, pkgutil
+import click, code_intel
+from code_intel.commands import _ROWS, cli
+for module in pkgutil.walk_packages(code_intel.__path__, "code_intel."):
+    if ".tests" not in module.name and not module.name.endswith("__main__"):
+        with contextlib.suppress(ImportError):  # of a library that is not installed
+            importlib.import_module(module.name)
+print([row.name for row in _ROWS if getattr(cli.commands[row.name], "name", None) != row.name])
+"""
+    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, check=True)
+    assert done.stdout.splitlines()[-1] == "[]", done.stdout
+
+
 @pytest.mark.parametrize("width", [60, 80, 120])
 def test_the_list_in_help_is_the_one_that_click_writes_of_the_commands(width: int) -> None:
     def commands_of(group: click.Group) -> str:

@@ -82,8 +82,8 @@ _ROWS = (
         "code_intel.advanced.cli:overview_cmd",
         "What is TARGET? The shape of a folder, a file or a community (its id or name); with no TARGET, the repo.",
     ),
-    _Row("pack", "code_intel.contextpack:pack", "Give an agent a compact map of non-test callers of SYMBOL."),
-    _Row("plan", "code_intel.contextpack:plan", "Propose a fix order for ISSUE with functions, callers, tests and local history."),
+    _Row("pack", "code_intel.contextpack.cli:pack", "Give an agent a compact map of non-test callers of SYMBOL."),
+    _Row("plan", "code_intel.contextpack.cli:plan", "Propose a fix order for ISSUE with functions, callers, tests and local history."),
     _Row(
         "pr",
         "code_intel.pr.commands:pr",
