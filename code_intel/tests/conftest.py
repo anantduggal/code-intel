@@ -98,6 +98,12 @@ def _changed_environment(nodeid: str) -> str | None:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test asks the real codex, or its service, whether a login holds: it holds, unless the test says otherwise."""
+    monkeypatch.setattr("code_intel.review.backend._account_is_gone", lambda _env, _cwd: False)
+
+
+@pytest.fixture(autouse=True)
 def _no_forgotten_scratch_folder(request: pytest.FixtureRequest) -> Iterator[None]:
     """A test must close every review it starts (``with SnapshotBuilder(...)``).
 

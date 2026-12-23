@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
+from code_intel.freshness.revisions import DATABASE
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
@@ -272,7 +273,7 @@ def matching_revision(
         manifest = BuildManifest.load(path)
         if manifest is None or manifest.path_filter != scan.fingerprint():
             continue
-        if graph_is_current(repo_path, path / "graph.db", frontend_root, manifest, digest, scan, status.head):
+        if graph_is_current(repo_path, path / DATABASE, frontend_root, manifest, digest, scan, status.head):
             return path
     return None
 

@@ -24,6 +24,7 @@ code-intel keeps the graph current as the code changes, without blocking the age
 Why revisions and a pointer, and what lost: [decision 0040](decisions/0040-published-graph-revisions.md).
 - Each server checks CURRENT on every request, and every 50 ms on a watcher thread; each check costs one `stat` (about 5 µs). When CURRENT has moved, the server loads the new revision and swaps it in. The watcher usually does this before any request asks, so the first answer after a build does not pay the load. A request that arrives while the load runs waits for it and gets the new revision's answer. Requests already running finish on the revision they started with. No restart is needed.
 - A state directory from before revisions (files directly in `.code-intel/`) is read as it is, and the first build migrates it.
+- `--db FOLDER/graph.db` keeps its state in that folder. Any other name has a state directory of its own beside it (`one.db.code-intel/` for `one.db`), so a folder can hold the graphs of several projects.
 
 ## Incremental builds
 

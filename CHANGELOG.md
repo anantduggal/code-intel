@@ -224,6 +224,27 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Graphs of several projects can lie in one folder.** With `build --db graphs/one.db` and then `--db graphs/two.db`, a question on
+  `one.db` got the search, the project and the settings of `two.db`, and `build --incremental` built everything again. Each name
+  has a folder of its own now, `graphs/one.db.code-intel/`. `graph.db`, the default name, stays where it is.
+  - Graphs that are there are found, and the next build moves them.
+- **A symbol that live code only refers to is not reported as dead.** A constant that a function in use reads, or a function
+  that is only passed on, was reported dead, though the graph has a link from its reader. Existing graphs are rebuilt once.
+- **`code-intel review` no longer says that a Python function is gone where it only moved.** After a move, the old file often
+  imports the function back, sometimes under its old name (`from shop.prices import price_of as _price`). Every use was
+  reported as an error: "was removed but 8 reference(s) still use it". The review now looks up what each name leads to, and
+  leaves out a use for which it finds a definition. Other languages are reported as before.
+- **`code-intel review` works in every folder of a repository.** Typed below the top folder, it stopped with "is not a git
+  repository". It now reviews the whole change, as it does at the top; `review-context` and `review-blast` do so too. Where a folder
+  is in no repository, or git does not open it, the error has git's own reason.
+- **An answer that cannot be read is no longer taken for a clean review.** When the model's answer was cut off, was plain
+  prose or held no list of issues, `code-intel review` said "No issues found" and ended with 0, also with `--fail-on`.
+  Now it ends with 2 and shows how the answer ended. An empty list is still an answer: the model found nothing. The same holds
+  for the older `--llm` pass, also when the answer reached its length limit.
+- **`code-intel review` without the graph reads changes that are not committed yet as they stand.** With `--units
+  --no-graph-context` it reviewed an empty new side without a word, and with `--package-contracts` it stopped with a traceback.
+  `--plain` looked for callers in the last commit, not in your edit. Lines are now counted as git counts them there, also in a file
+  with a form feed.
 - **`"shop.cards:charge"` is linked to `charge`.** Python: a function or class that is named in a string as `module:name`, as entry
   points, plug-in tables and `pkgutil.resolve_name` take it, has its link now, as `"shop.cards.charge"` had. So `callers`, `impact`
   and `tests-for` see who names it.
@@ -507,6 +528,13 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel review` goes to Claude where your Codex login no longer works.** Until now it sent the change to Codex and
+  stopped with the error of its service, although a Claude was there. It now asks Codex for its account first; no model is
+  asked for that, and nothing of the change is in it. Where the login is refused, Claude reviews and checks, and a line says why and how to
+  log in again. Without a Claude, and where Codex is named (`--backend codex`, `--checker codex`, also with
+  `--verify`), it stops with that sentence before anything is sent.
+- Pytest now removes each passing test’s `tmp_path` directory as soon as the test finishes.
+  Failed tests keep their files for debugging. The development extra now requires pytest 7.3.1 or newer.
 - `code-intel build --incremental` starts fewer Git processes for small edits by combining file listings
   and reusing the commit history it reads to find files that change together. If a commit arrives during
   a build, the graph records the history it read. The next update picks up later changes.

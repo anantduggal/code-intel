@@ -40,7 +40,7 @@ def _status(graph, node_id: str) -> tuple[str | None, str | None]:
     return meta.get("dead_status"), meta.get("dead_reason")
 
 
-def test_value_read_keeps_the_symbol_alive_with_the_read_as_a_gap(tmp_path: Path) -> None:
+def test_a_value_read_that_has_a_link_keeps_the_symbol_alive_without_a_gap(tmp_path: Path) -> None:
     graph = build_python_graph(
         tmp_path,
         {
@@ -51,7 +51,7 @@ def test_value_read_keeps_the_symbol_alive_with_the_read_as_a_gap(tmp_path: Path
     status, _ = _status(graph, "shop/orders.py:apply_discount:Function")
     meta = _meta(graph, "shop/orders.py:apply_discount:Function")
     assert status == "alive"
-    assert "shop/registry.py:3" in meta["dead_gap"] and "shop/registry.py:3" in meta["alive_reason"]
+    assert "dead_gap" not in meta
 
 
 def test_a_name_read_only_inside_its_own_definition_stays_dead(tmp_path: Path) -> None:

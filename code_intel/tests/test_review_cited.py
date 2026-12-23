@@ -53,6 +53,20 @@ def test_both_sides_are_read_with_the_graph_and_without_it(git_repo, graphs):
     assert (lines_of("head", "a.py")[1], lines_of("base", "a.py")[1], lines_of("head", "none.py")) == ("    return 1", "    return 0", [])
 
 
+@pytest.mark.parametrize("spec", ["HEAD~1..HEAD", None], ids=["commits", "not committed"])
+def test_without_the_graph_lines_have_the_numbers_that_git_gives_them(git_repo, spec):
+    repo = git_repo("numbers")
+    repo.write("a.py", "x = 1\n")
+    repo.commit("one")
+    (repo.path / "a.py").write_bytes(b"x = 1\r\n\x0c\r\ny = '\x0c'\r\nz = 3\rw = 4\r\n")
+    (repo.path / "empty.py").write_bytes(b"")
+    if spec:
+        repo.commit("two")
+    lines_of = sides(review(repo.path, spec, graphs=False), repo.path)
+    assert lines_of("head", "a.py") == ["x = 1", "\x0c", "y = '\x0c'", "z = 3\rw = 4"]
+    assert (lines_of("base", "a.py"), lines_of("head", "empty.py"), lines_of("head", "gone.py")) == (["x = 1"], [], [])
+
+
 def test_a_line_of_the_old_file_is_shown_as_one_wherever_an_issue_is(git_repo):
     """The head has another line 2: without the mark a reader finds an empty line where the review quotes code."""
     repo = git_repo("old-line")

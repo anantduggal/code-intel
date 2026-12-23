@@ -48,7 +48,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 
 @click.command("review", epilog=_RANGE_HELP)
 @click.argument("range_spec", metavar="[RANGE]", required=False)
-@click.option("--repo", default=".", show_default=True, help="Repository root")
+@click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: the whole change is reviewed")
 @click.option("--format", "fmt", type=click.Choice(["text", "json", "markdown"]), default="text", show_default=True,
               help="Output: text for a terminal, markdown for a pull-request body, json for tools (the "
                    "code-intel.review/1 report)")
@@ -216,6 +216,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         checking,
         first_choice,
         gets_it,
+        login_out,
         ready,
         who_reads,
     )
@@ -226,8 +227,12 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     nothing_more = checker in (None, "none") and draws in (None, 1) and not given - _ASKS_NOTHING_MORE
     # codex checks what Claude wrote, not itself; and who names a model without a backend means Claude, as ever: Claude reviews
     # it, and codex checks it where it is installed
-    if backend == "auto" and checker != "codex" and not (review_model or no_model or dump_units or verify_path):
-        backend = first_choice(nothing_more or checker == "claude")
+    chosen_here = backend == "auto" and checker != "codex" and not (review_model or no_model or dump_units or verify_path)
+    codex_first = chosen_here and (nothing_more or checker == "claude")
+    if chosen_here:
+        backend = first_choice(codex_first)
+        if checker == "claude" and backend != "codex" and login_out():  # Claude was to check codex; now it reviews, and checks as it can
+            checker = None
     review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
     one_call = backend == "codex" and not units and not verify_path  # one model, asked once; both options still add to it
     draws, unnamed = (1 if one_call else 2) if draws is None else draws, checker is None
@@ -244,7 +249,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         raise click.BadParameter("needs --units", param_hint="--units-only")
     if units and (plain or graph_tools or prompt_file):
         raise click.BadParameter("unit review has its own prompt and arms (--no-graph-context for no graph)", param_hint="--units")
-    repo_path = Path(repo).resolve()
+    repo_path = _top(repo)
     if not (no_model or dump_units or verify_path):
         if backend == "codex" and os.environ.get(EXEC_ENV):
             click.echo(f"Note: {CODEX_REACH}", err=True)
@@ -290,7 +295,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
 
             _emit(report, answer(report), fmt, out_path, {})
             return
-        click.echo("Note: " + who_reads(backend, review_model, checker, llm_model if llm else ""), err=True)
+        click.echo("Note: " + who_reads(backend, review_model, checker, llm_model if llm else "", codex_first=codex_first), err=True)
     elif llm and not (dump_units or verify_path):
         click.echo("Note: " + gets_it("api", llm_model), err=True)
     report.findings = [f for f in report.findings if f.rule not in rules_off]
@@ -368,15 +373,23 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     _exit_on(fail_on, report, answer)
 
 
+def _top(folder: str) -> Path:
+    """The repository that ``--repo`` names or stands in: a review is of the whole change, wherever it is typed."""
+    from code_intel.review.snapshot import top_of
+
+    try:
+        return top_of(Path(folder).resolve())
+    except ValueError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(2)
+
+
 def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Callable[[str], None],
             note: Callable[[str], None] = lambda _m: None) -> Report:
     """The graph review of *spec* (or, with ``graphs`` False, just the diff), exiting 2 with the reason on an error.
     *note* hears each changed file the graphs will lack, before they build."""
     from code_intel.review.engine import review
 
-    if not (repo / ".git").exists():
-        click.echo(f"Error: {repo} is not a git repository.", err=True)
-        sys.exit(2)
     try:
         return review(repo, spec, cache_dir=(repo / ".code-intel" / "review-cache") if cache else None, log=log,
                       graphs=graphs, note=note)
@@ -674,7 +687,7 @@ def _checkers(name: str, model: str, backend: str) -> Any:
     other family (Claude checks an OpenAI-family finding, Codex checks the rest); ``codex`` / ``claude``: that one for
     all. A checker that is needed and missing stops the review with the reason (exit 2). Each is named on stderr when it is
     chosen, which is before any of them is asked."""
-    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, NoBackend, codex_complete, gets_it, pick
+    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, NoBackend, codex_complete, gets_it, login_out, pick
 
     told: set[str] = set()
 
@@ -685,6 +698,8 @@ def _checkers(name: str, model: str, backend: str) -> Any:
                 by = CLAUDE_MODEL if backend == "codex" else model
             elif shutil.which("codex") is None:
                 raise NoBackend("checking a finding needs the codex CLI on PATH; --checker none skips stage 4")
+            elif why := login_out():
+                raise NoBackend(f"{why}; --checker claude has Claude check it, where it is installed, and --checker none skips stage 4")
             else:
                 at, complete, by = "codex", codex_complete, CODEX_MODEL
         except NoBackend as exc:
@@ -778,6 +793,7 @@ def _context(report: Report) -> str | None:
 def _llm_pass(repo: Path, report: Report, log: Callable[[str], None], *, model: str, reach: str,
               max_findings: int | None, draws: int) -> None:
     from code_intel.extras import MissingExtraError
+    from code_intel.review.backend import UnreadAnswer
     from code_intel.review.llm import _anthropic_complete, llm_pass
     from code_intel.review.price import counted
 
@@ -786,6 +802,9 @@ def _llm_pass(repo: Path, report: Report, log: Callable[[str], None], *, model: 
                  complete=counted(_anthropic_complete, _calls(report)))
     except MissingExtraError as exc:
         click.echo(f"Warning: LLM pass skipped ({exc})", err=True)
+    except UnreadAnswer as exc:  # it was asked and it answered: without its answer the review is not what was asked for
+        click.echo(f"Error: the LLM pass failed ({type(exc).__name__}: {exc})", err=True)
+        sys.exit(2)
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: the graph review stands on its own
         click.echo(f"Warning: LLM pass failed ({type(exc).__name__}: {exc})", err=True)
 
@@ -894,7 +913,7 @@ def _exit_if_nothing_to_review(report: Report, fmt: str, out_path: Path | None) 
 
 @click.command("review-context", epilog=_RANGE_HELP + " With none given, RANGE is read from CODE_INTEL_REVIEW_RANGE.")
 @click.argument("range_spec", metavar="[RANGE]", required=False, envvar="CODE_INTEL_REVIEW_RANGE")
-@click.option("--repo", default=".", show_default=True, help="Repository root")
+@click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: the whole change is reviewed")
 @click.option("--tokens", type=int, default=12_000, show_default=True, help="Token budget for the flags and their code")
 @click.option("--flag", "flag_id", default=None, help="One flag's context alone (its id), a page at a time")
 @click.option("--page", type=int, default=1, show_default=True, help="With --flag: which page of its context")
@@ -919,7 +938,7 @@ def review_context_command(range_spec: str | None, repo: str, tokens: int, flag_
 
     if every and flag_id is not None:
         raise click.UsageError("--all writes every flag whole; it takes no --flag")
-    report = _review(Path(repo).resolve(), range_spec, cache=cache, graphs=True, log=lambda _m: None)
+    report = _review(_top(repo), range_spec, cache=cache, graphs=True, log=lambda _m: None)
     out = build(report, tokens=tokens, flag=flag_id, page=page, every=every, peers=peers)
     click.echo(json.dumps(out, indent=1) if fmt == "json" else markdown(out))
 
@@ -946,7 +965,7 @@ def review_findings_command(path: Path | None, fmt: str) -> None:
 
 @click.command("review-blast", epilog=_RANGE_HELP)
 @click.argument("range_spec", metavar="[RANGE]", required=False)
-@click.option("--repo", default=".", show_default=True, help="Repository root")
+@click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: the whole change is reviewed")
 @click.option("--findings", "path", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True,
               help="A stored review output (any top-level list of findings with a path and line), or a list of them")
 @click.option("--cache/--no-cache", default=True, show_default=True,
@@ -965,7 +984,7 @@ def review_blast_command(range_spec: str | None, repo: str, path: Path, cache: b
         click.echo(f"Error: {path} is not JSON: {exc}", err=True)
         sys.exit(2)
     lists = [data] if isinstance(data, list) else [v for v in data.values() if _findings(v)] if isinstance(data, dict) else []
-    report = _review(Path(repo).resolve(), range_spec, cache=cache, graphs=True, log=lambda _m: None)
+    report = _review(_top(repo), range_spec, cache=cache, graphs=True, log=lambda _m: None)
     every = [f for found in lists for f in found if isinstance(f, dict)]
     for finding, radius in zip(every, blast_all(report, every), strict=True):
         finding["blast"] = radius.to_dict()

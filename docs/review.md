@@ -34,6 +34,7 @@ Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, `A` (t
 untracked files included), or nothing (uncommitted changes against `HEAD`). Output: `--format text|markdown|json`
 (`json` is the `code-intel.review/1` report), `--fail-on blocker|major|minor|error|warning|never`, `--min-severity`,
 `--max-findings`, `--out`.
+Typed in a folder of the repository, it reviews the whole change, as at the top.
 
 The same findings appear in the pull-request report. `code-intel pr` (the comment) and `code-intel prepush` (the
 comment's report, read locally) run the checks by default; `--no-checks` turns them off.
@@ -142,7 +143,9 @@ issues only.
   `claude` CLI. A review that needs the graph, a severity or a second answer (`--fail-on`, `--reach`, `--draws 2`,
   `--checker auto` and others) goes to Claude first, and to Codex where there is no Claude. With `--checker claude` Codex
   reviews and Claude checks. With `--model` alone the reviewer is always Claude. When the chosen reviewer fails, the
-  review stops and says why: it never asks another company's model to review instead. Codex checks a review by Claude where it
+  review stops and says why: it never asks another company's model to review instead. Before that choice Codex is asked for
+  its account, with nothing of the change in the question: where its service takes neither the ChatGPT login nor a renewal of it, Codex is
+  not chosen, neither to review nor to check, and the line that names the readers says so. An API key cannot be asked that way. Codex checks a review by Claude where it
   is installed; `--checker none` with `--backend api` (your key) or `--backend claude` (the CLI) keeps the change with
   Claude.
 - The `claude` CLI runs in restricted mode (CLI 2.1.248 or later): it loads no settings file, neither yours nor the
@@ -505,7 +508,7 @@ code-intel review main...HEAD --llm
 The model gets the diff, the graph findings and the graph context. Each model finding is kept only when its
 `path:line` is in changed code, inside a changed symbol, or on a site the graph cited. Kept findings have rule `llm`
 and a lower confidence than firm graph evidence. Without the extra or the key, the review still runs and prints a
-warning that says why the model pass did not run.
+warning that says why the model pass did not run. When the model's answer was cut off or cannot be read, the review ends with 2.
 
 ### What the changed lines rely on (`--peers`, off by default)
 

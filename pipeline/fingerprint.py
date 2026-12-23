@@ -395,12 +395,12 @@ def resolve_repo_root(db_path: Path, explicit: str | Path | None = None) -> Path
     recorded in the build manifest next to the database when it still exists, else the folder above the database
     folder (``<repo>/.code-intel/graph.db``, or ``<repo>/.code-intel/graphs/<rev>/graph.db`` once revisions are
     published)."""
-    from code_intel.freshness.revisions import resolve_graph, state_dir_of
+    from code_intel.freshness.revisions import folder_of, graph_dir, resolve_graph, state_dir_of
 
     if explicit:
         return Path(explicit).expanduser().resolve()
     db = resolve_graph(Path(db_path))  # the manifest sits next to the published revision's database
-    manifest = BuildManifest.load(db.parent)
+    manifest = BuildManifest.load(graph_dir(db))
     if manifest is not None and manifest.repo_root and Path(manifest.repo_root).is_dir():
         return Path(manifest.repo_root)
-    return state_dir_of(db.resolve()).parent
+    return folder_of(state_dir_of(db.resolve())).parent

@@ -158,7 +158,7 @@ def tests_for_cmd(target: str, diff: str | None, db: str, repo: str | None, max_
     db_path = Path(db)
     adapter = _open(db)
     root = Path(repo) if repo else db_path.resolve().parent.parent
-    result = tests_for(adapter, target or None, diff=diff, repo=root, roots=load_source_roots(db_path.parent, root))
+    result = tests_for(adapter, target or None, diff=diff, repo=root, roots=load_source_roots(graph_dir(db), root))
     if as_json:
         click.echo(json.dumps(result.as_dict(), indent=2))
     elif command_only:  # every selected test: the safe set for CI
