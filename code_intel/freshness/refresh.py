@@ -15,7 +15,7 @@ kept older one (a switch back to a commit built before, an edit undone) only nee
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -36,6 +36,7 @@ from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
 from pipeline.dead_code import detect_dead_code
 from pipeline.entry_points import ROUTE_NODE_KINDS, detect_entry_points
+from pipeline.file_state import MIXED, is_source
 from pipeline.file_walker import walk_repo
 from pipeline.fingerprint import (
     BuildManifest,
@@ -705,7 +706,7 @@ def _resync_structure(
 ) -> None:
     log("Refreshing tracked files and folders...")
     stage("walk")
-    fresh_walk, in_scope = _root_skeleton(repo_path, scan, disabled, ts_real_paths)
+    fresh_walk, in_scope = _root_skeleton(repo_path, scan, disabled, ts_real_paths, _counted(work))
     for node in fresh_walk.iter_nodes():
         if node.file_path in changes.be_paths:
             work.graph.add_node(node)
@@ -714,12 +715,28 @@ def _resync_structure(
     log(f"File structure synced: {sync_stats}")
 
 
+def _counted(work: SourceState) -> dict[str, tuple[int, int]]:
+    """Size and number of lines of every file that still is what the stored build read. None for a review, which has not
+    compared them."""
+    now = noted().at_start
+    if not isinstance(work, _Work) or work.manifest.read_files is None or now is None:
+        return {}
+    then = work.manifest.read_files
+    return {
+        node.file_path: (node.size_bytes, node.line_count)
+        for node in work.graph.iter_nodes()
+        if node.kind == NodeKind.FILE and node.size_bytes is not None and node.line_count is not None
+        if (state := now.get(node.file_path)) is not None and is_source(state) and state != MIXED
+        if (read := then.get(node.file_path)) is not None and read.sha256 == state.sha256
+    }
+
+
 def _root_skeleton(
-    repo_path: Path, scan: ScanContext, disabled: AbstractSet[str], ts_real_paths: bool
+    repo_path: Path, scan: ScanContext, disabled: AbstractSet[str], ts_real_paths: bool, counted: Mapping[str, tuple[int, int]]
 ) -> tuple[KnowledgeGraph, Callable[[str], bool]]:
     """The root repository's File/Folder walk, and the part of the graph it covers: all but a ``--frontend`` tree, or,
     when the graph holds the root's own TS/JS at real paths, all of it (that TS/JS walked and moved there too)."""
-    walk = _root_walk(repo_path, scan, disabled)  # the enabled plug-ins' files, as a full build walks
+    walk = _root_walk(repo_path, scan, disabled, counted)  # the enabled plug-ins' files, as a full build walks
     if not ts_real_paths:
         return walk, in_backend_tree
     from pipeline.ts_real_paths import skeleton_at_real_paths
@@ -727,13 +744,13 @@ def _root_skeleton(
     return skeleton_at_real_paths(walk, repo_path, scan), lambda _path: True
 
 
-def _root_walk(repo_path: Path, scan: ScanContext, disabled: AbstractSet[str]) -> KnowledgeGraph:
+def _root_walk(repo_path: Path, scan: ScanContext, disabled: AbstractSet[str], counted: Mapping[str, tuple[int, int]]) -> KnowledgeGraph:
     """The root skeleton with the files of every enabled plug-in, as a full build walks it: a Python edit must not
     drop the files another language owns."""
     from pipeline.build import legacy_plans
 
     plan = legacy_plans(repo_path, None, load_plugins(), disabled=set(disabled), scan=scan)[0]
-    return walk_repo(repo_path, extensions=plan.walk_extensions, **scan.walk_kwargs("be", repo_path))
+    return walk_repo(repo_path, extensions=plan.walk_extensions, counted=counted, **scan.walk_kwargs("be", repo_path))
 
 
 def _frontend_reprocess(changes: _Changes, cascade: set[str]) -> set[str]:

@@ -34,7 +34,6 @@ from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
-from pipeline.scan import files_named
 from pipeline.source import read_source_text
 from pipeline.unused_imports import mark_dead_imports
 
@@ -937,7 +936,7 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
         Mapping of directory (relative to repo_path) to intent paragraph text.
     """
     intents: dict[str, str] = {}
-    guides = files_named("AGENTS.md", repo_path)
+    guides = repo_files.named(repo_path, "AGENTS.md")
     repo_files.look_for_listed(repo_path, "AGENTS.md")
     for agents_file in guides:
         try:

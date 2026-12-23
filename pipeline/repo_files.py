@@ -10,6 +10,7 @@ is not opened. The build names it (:func:`refused`).
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import functools
 import hashlib
@@ -25,7 +26,7 @@ from pathlib import Path
 from typing import ParamSpec, TypeVar
 
 from pipeline.file_state import MIXED, UNREAD, FileState, file_state
-from pipeline.scan import Scanner, leads_out
+from pipeline.scan import Scanner, files_named, leads_out
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -149,6 +150,15 @@ def look_for(*names: str, endings: Iterable[str] = ()) -> None:
     notes = _notes()
     notes.names.update(map(folded, names))
     notes.endings.update(endings)
+
+
+def named(root: Path, name: str) -> list[Path]:
+    """The files called *name* anywhere under *root*, without those that git ignores: from the build's own list of files."""
+    scanner = noted().scanner
+    if scanner is not None:
+        with contextlib.suppress(subprocess.CalledProcessError, OSError):  # no repository
+            return [root / path for path in scanner.files(root) if path.rpartition("/")[2] == name]
+    return files_named(name, root)
 
 
 def look_for_listed(root: Path, *names: str) -> None:
