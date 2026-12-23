@@ -33,7 +33,7 @@ from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.pack import pack_context
 from code_intel.review.snapshot import WORKTREE, git, tracked_worktree
 from code_intel.review.sources import read_listed
-from code_intel.review.whole import Whole, room, split
+from code_intel.review.whole import Whole, lines_in, room, split
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
@@ -189,7 +189,8 @@ def verify(raw: list[dict[str, Any]], report: Report) -> list[Finding]:
 def diff_text(repo: Path, base_sha: str, head_sha: str) -> str:
     """The change as a model reads it. ``git diff`` leaves out a file that was never added, so for uncommitted changes the new
     ones follow it, the small ones first."""
-    args = ["diff", "--no-color", "--no-ext-diff", "-U3", "-M", "--end-of-options", base_sha]
+    # what a hunk holds is counted by its lines, so no setting may change how git writes a blank one
+    args = ["-c", "diff.suppressBlankEmpty=false", "diff", "--no-color", "--no-ext-diff", "-U3", "-M", "--end-of-options", base_sha]
     if head_sha != WORKTREE:
         return str(git(repo, *args, head_sha))
     files = frozenset(tracked_worktree(repo))
@@ -278,7 +279,9 @@ def _say_unread(report: Report, whole: Whole, answers: list[list[str | Exception
     for n, paths in enumerate(whole.paths):
         if not any(isinstance(draw[n], str) for draw in answers):
             why = next(draw[n] for draw in answers)
-            report.problems.append(f"not read: {', '.join(paths)} (the model could not answer for this part: {type(why).__name__}: {why})")
+            cut = {path for k, others in enumerate(whole.paths) if k != n for path in others}  # its other lines are in another part
+            names = [f"{path} lines {lines_in(whole.parts[n], path)}" if path in cut else path for path in paths]
+            report.problems.append(f"not read: {', '.join(names)} (the model could not answer for this part: {type(why).__name__}: {why})")
     if whole.unread:
         names = ", ".join(f"{path} ({why})" for path, why in whole.unread.items())
         report.notes.append(f"Not read, or not to the end: {names}")
@@ -645,6 +648,7 @@ def issues_pass(
     log: Callable[[str], None] = lambda _m: None,
     graph_tools: bool = False,
     short: bool = False,
+    opens_files: bool = False,
     say: Callable[[str], None] = lambda _m: None,
 ) -> Drafts:
     """The model's issues over the diff and code-intel's facts (``facts=False``: the diff alone, the plain-model
@@ -654,7 +658,8 @@ def issues_pass(
     (:data:`code_intel.review.graph_tools.GRAPH_NOTE`) gives it the steps of :data:`USE_CODE_INTEL`, so the prompt
     leaves them out: one set of steps. *short*: with ``facts=False``, the answer names places and copies no code
     (:func:`issues_prompt`); the code is put beside them here (:mod:`code_intel.review.cited`). Grounding and severity come after (:mod:`code_intel.review.issues`).
-    A change that is longer than the model holds is asked about in parts (:mod:`code_intel.review.whole`); *say* tells the user."""
+    A change that is longer than the model holds is asked about in parts (:mod:`code_intel.review.whole`); *say* tells the user, and
+    *opens_files* is for a model that can read the repository: a part tells it so."""
     from code_intel.review.design import parse_design
 
     if facts and report.context is None:
@@ -668,7 +673,7 @@ def issues_pass(
         )
     else:
         diff, context = diff_text(repo, report.base_sha, report.head_sha), None
-    whole = split(repo, report.head_sha, diff, room(model))
+    whole = split(repo, report.head_sha, diff, room(model), opens_files)
     if not whole.parts:
         _say_unread(report, whole, [])
         return Drafts(asked=False)

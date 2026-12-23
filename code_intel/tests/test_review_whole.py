@@ -89,6 +89,97 @@ def test_one_file_longer_than_a_part_is_cut_before_a_definition_with_the_right_l
     assert all(line.startswith("+def big_") for line in first)
 
 
+@pytest.mark.parametrize("size", [400, 401, 407, 413, 900])
+def test_the_place_that_git_writes_beside_a_hunk_costs_no_line(git_repo, size):
+    """git names the function round a hunk in up to 80 bytes; room was kept for less, and the last lines of a part were cut."""
+    repo = git_repo("named")
+    head = f"def {'a_function_with_a_name_that_is_as_long_as_git_shows_it_' * 2}(x):\n"
+    row = "    x += {}  # {}\n"
+    repo.write("a.py", head + "".join(row.format(n, "o" * (n % 7)) for n in range(200)))
+    repo.commit("before")
+    repo.write("a.py", head + "".join(row.format(n, "o" * (n % 7)) if n < 4 else row.format(-n, "n" * (n % 11)) for n in range(200)))
+    repo.commit("after")
+    diff = _diff(repo)
+    got = split(repo.path, "HEAD", diff, size)
+    assert len(got.parts) > 1 and all(len(p) <= size for p in got.parts) and not got.unread
+    assert _changed(got.parts) == _changed([diff])
+
+
+def test_a_setting_of_git_does_not_move_the_line_numbers(git_repo):
+    """With diff.suppressBlankEmpty git writes an empty line for a blank one that did not change."""
+    repo = git_repo("blank")
+    text = "".join(f"a_{n} = {n}\n\n" for n in range(120))
+    repo.write("a.py", text)
+    repo.commit("before")
+    repo.write("a.py", text.replace("0\n", "0  # new\n"))
+    repo.commit("after")
+    plain = _diff(repo)
+    repo.git("config", "diff.suppressBlankEmpty", "true")
+    assert _diff(repo) == plain
+    whole_file = str(repo.git("-c", "diff.suppressBlankEmpty=false", "diff", "-U500", "HEAD~1", "HEAD"))
+    assert _changed(split(repo.path, "HEAD", whole_file, 700).parts) == _changed([whole_file])
+
+
+def test_each_piece_of_a_long_file_is_told_which_lines_the_others_hold(git_repo, monkeypatch):
+    repo = git_repo("pieces")
+    repo.write("a.py", "x = 1\n")
+    repo.write("b.py", "x = 1\n")
+    repo.commit("before")
+    repo.write("a.py", _module("a", 400))
+    repo.write("b.py", "x = 2\n")
+    repo.commit("after")
+    got = split(repo.path, "HEAD", _diff(repo), SIZE)
+    held = got.paths
+    assert sum("a.py" in paths for paths in held) > 2
+    for n, (paths, others) in enumerate(zip(held, got.others, strict=True)):
+        if "a.py" not in paths:
+            continue
+        told = next(line for line in others.splitlines() if line.startswith("- a.py"))
+        mine = {line for hunk in parse_unified(got.parts[n]).files[0].hunks for line in hunk.added}
+        ranges = [range(int(a), int(b) + 1) for a, b in re.findall(r"(\d+)-(\d+)", told)]
+        rest = {
+            line
+            for other, text in enumerate(got.parts)
+            if other != n and "a.py" in held[other]
+            for f in parse_unified(text).files
+            if f.new_path == "a.py"
+            for h in f.hunks
+            for line in h.added
+        }
+        assert "goes on in" in told and ranges and rest <= {line for r in ranges for line in r}
+        assert not mine & {line for r in ranges for line in r}
+
+
+def test_a_piece_that_nobody_read_is_named_with_its_lines(git_repo, monkeypatch):
+    repo = git_repo("piece")
+    repo.write("a.py", "x = 1\n")
+    repo.commit("before")
+    repo.write("a.py", _module("a", 150))
+    repo.commit("after")
+    monkeypatch.setattr(llm, "room", lambda _model: SIZE)
+    report = _report(repo)
+
+    def reads(prompt: str, _model: str) -> str:
+        if "def a_0(" in prompt:
+            raise RuntimeError("usage limit")
+        return '{"issues": []}'
+
+    issues_pass(repo.path, report, reads, facts=False)
+    [problem] = report.problems
+    first, last = re.match(r"not read: a\.py lines (\d+)-(\d+) \(", problem).groups()  # type: ignore[union-attr]
+    assert int(first) == 1 and 5 < int(last) < 100
+
+
+def test_only_a_model_that_can_open_files_is_told_to(long_change, monkeypatch):
+    monkeypatch.setattr(llm, "room", lambda _model: SIZE)
+    asked: list[str] = []
+    for opens in (True, False):
+        issues_pass(
+            long_change.path, _report(long_change), lambda p, _m: asked.append(p) or '{"issues": []}', facts=False, opens_files=opens
+        )
+    assert ["you can open them" in p for p in asked] == [True] * 5 + [False] * 5
+
+
 def test_of_a_line_longer_than_a_question_the_beginning_is_read_and_what_follows_it_too(git_repo):
     repo = git_repo("wide")
     repo.write("app.min.js", "a()\n")

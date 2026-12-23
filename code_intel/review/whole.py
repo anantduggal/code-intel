@@ -35,6 +35,7 @@ SAMPLE = 50  # the first lines of a file of data that alone is longer than a par
 SHARE = 4
 CHARS_PER_TOKEN = 3  # code has more tokens than prose: a part must fit, so the count is on the safe side
 _HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$")
+_HUNK_LINES = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@")
 _START = re.compile(r"[\w@#/<]")  # how a definition starts, with its decorators, attributes and comment; a closing bracket does not
 
 
@@ -92,8 +93,8 @@ def written_by_tools(repo: Path, head_sha: str, paths: list[str]) -> dict[str, s
     return out
 
 
-def split(repo: Path, head_sha: str, diff: str, size: int) -> Whole:
-    """*diff* in parts of at most *size* characters."""
+def split(repo: Path, head_sha: str, diff: str, size: int, opens_files: bool = False) -> Whole:
+    """*diff* in parts of at most *size* characters. *opens_files*: the model that gets them can read the repository."""
     files = patches(diff)
     tools = written_by_tools(repo, head_sha, [f.path for f in files])
     out = Whole()
@@ -125,7 +126,9 @@ def split(repo: Path, head_sha: str, diff: str, size: int) -> Whole:
             last += len(file.text)
         else:
             out.unread[file.path] = tools[file.path]
-    out.others = [_others(files, tools, out.paths, n) for n in range(len(out.parts))] if len(out.parts) > 1 else [""] * len(out.parts)
+    out.others = (
+        [_others(files, tools, out, n, opens_files) for n in range(len(out.parts))] if len(out.parts) > 1 else [""] * len(out.parts)
+    )
     return out
 
 
@@ -145,15 +148,29 @@ def about(diff: str, paths: set[str], size: int) -> str:
     return "".join(out) + "".join(f"# not shown here, or not all of it: {path}\n" for path in missing)
 
 
-def _others(files: list[Patch], tools: dict[str, str], paths: list[list[str]], n: int) -> str:
-    """What part *n* is told of the rest: every other file, how much of it changes, and at which definitions."""
+def lines_in(part: str, path: str) -> str:
+    """The lines of the changed file *path* that *part* shows, first to last."""
+    hunks = [m for file in patches(part) if file.path == path for row in file.text.splitlines() if (m := _HUNK_LINES.match(row))]
+    ends = [int(m[1]) + max(int(m[2] or 1), 1) - 1 for m in hunks]
+    return f"{hunks[0][1]}-{ends[-1]}" if hunks else ""
+
+
+def _others(files: list[Patch], tools: dict[str, str], whole: Whole, n: int, opens_files: bool) -> str:
+    """What part *n* is told of the rest: every other file, how much of it changes, and at which definitions; and of a file
+    that is cut, which of its lines the other parts hold."""
+    paths = whole.paths
     lines = [
         f"## The other parts of this change\nThis is part {n + 1} of {len(paths)} of one change. The parts are reviewed at the same "
-        "time, each by itself. The other ones change the files below, at the places named; you can open them as they are after the "
-        "change. A problem between this part and another one is yours to report."
+        "time, each by itself. The other ones change the files below, at the places named"
+        + ("; you can open them as they are after the change" if opens_files else "")
+        + ". A problem between this part and another one is yours to report."
     ]
     for file in files:
-        if file.path in tools or file.path in paths[n]:
+        if file.path in tools:
+            continue
+        if file.path in paths[n]:
+            rest = [lines_in(part, file.path) for k, part in enumerate(whole.parts) if k != n and file.path in paths[k]]
+            lines += [f"- {file.path} goes on in the other parts, at its lines {', '.join(rest)}"] if rest else []
             continue
         rows = file.text.splitlines()
         hunks = [m for row in rows if (m := _HUNK.match(row))]
@@ -204,9 +221,10 @@ def _cut(hunk: str, size: int) -> list[str]:
         return [hunk]
     old, new, out = int(m[1]), int(m[2]), []
     while rows:
-        n = _best_cut(rows, size - 60)  # the room of a hunk's own first line
+        place = "" if out else m[3]
+        n = _best_cut(rows, size - len(f"@@ -{old},{len(rows)} +{new},{len(rows)} @@{place}\n"))  # as long as its first line can be
         taken, rows = rows[:n], rows[n:]
-        out.append(_as_hunk(old, new, "" if out else m[3], taken))
+        out.append(_as_hunk(old, new, place, taken))
         old += sum(row[:1] in ("-", " ") for row in taken)
         new += sum(row[:1] in ("+", " ") for row in taken)
     return out
