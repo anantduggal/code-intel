@@ -304,7 +304,7 @@ def refresh(
     stage("read_cache")
     scan = scan or ScanContext()
     noted().scanner = scan.scanner
-    manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan)
+    manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan, disabled)
     if isinstance(manifest, Fallback):
         return manifest
     if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan):
@@ -328,7 +328,7 @@ def refresh(
     _recompute_global(work, changes, repo_path, log)
     delta_files = changes.paths
     checksum, delta = _write_graph_and_database(work, delta_files, db_path, log)
-    _write_search_and_manifest(work, delta, output_dir, repo_path, frontend_root, scan, digest, checksum, log, ts_real_paths)
+    _write_search_and_manifest(work, delta, output_dir, repo_path, frontend_root, scan, digest, checksum, log, disabled, ts_real_paths)
     log("Incremental build complete")
     return None
 
@@ -371,6 +371,7 @@ def _usable_manifest(
     repo_path: Path,
     frontend_root: Path | None,
     scan: ScanContext,
+    disabled: AbstractSet[str],
 ) -> BuildManifest | Fallback:
     """The stored build's manifest, if a refresh can start from it."""
     from pipeline import GRAPH_FORMAT  # read at call time, as inputs_digest does
@@ -384,6 +385,8 @@ def _usable_manifest(
         return Fallback("The stored graph has no recorded format")
     if manifest.graph_format != GRAPH_FORMAT:  # the files that did not change would keep the old shape
         return Fallback("The stored graph uses a different format")
+    if manifest.languages_off != sorted(disabled):  # an update parses changed files only
+        return Fallback("The stored build had other languages, or did not record them")
     if not _git_sha_exists(repo_path, manifest.be_commit_sha):
         return Fallback(f"BE SHA {manifest.be_commit_sha} not found")
     if frontend_root and frontend_root.exists():
@@ -881,6 +884,7 @@ def _write_search_and_manifest(
     digest: str | None,
     checksum: str,
     log: Log,
+    disabled: AbstractSet[str],
     ts_real_paths: bool = False,
 ) -> None:
     """Search indexes, embeddings and the build manifest, in the order a full build writes them."""
@@ -914,6 +918,7 @@ def _write_search_and_manifest(
     )
     manifest.pickle_checksum = checksum
     manifest.path_filter = scan.fingerprint()
+    manifest.languages_off = sorted(disabled)
     manifest.inputs_digest = digest
     manifest.looked_for = noted().merge(work.manifest.looked_for)
     manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, work.manifest.read_files)
