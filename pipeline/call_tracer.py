@@ -38,7 +38,7 @@ from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
 from pipeline.py_declared_types import holds_class as _is_type_of
-from pipeline.py_declared_types import module_type_aliases, type_statements
+from pipeline.py_declared_types import module_type_aliases, name_text, type_statements
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
 from pipeline.py_imports import ImportChoice, import_bindings
 from pipeline.source import read_source
@@ -1225,7 +1225,7 @@ def _names_in_type(annotation: SyntaxNode) -> list[tuple[str, tuple[tuple[str, s
     while stack:
         node, unless = stack.pop()
         if node.type in ("identifier", "attribute", "string"):
-            found[_node_text(node).strip("'\""), unless] = None
+            found[name_text(node).strip("'\""), unless] = None
         elif node.type in ("generic_type", "subscript"):
             head, *arguments = node.named_children
             if head.type in ("identifier", "attribute"):
@@ -1234,7 +1234,7 @@ def _names_in_type(annotation: SyntaxNode) -> list[tuple[str, tuple[tuple[str, s
                 arguments = arguments[0].named_children
             for number, argument in enumerate(arguments):
                 special = ("Annotated", "Literal") if number else ("Literal",)
-                stack.append((argument, (*unless, *((name, _node_text(head)) for name in special))))
+                stack.append((argument, (*unless, *((name, name_text(head)) for name in special))))
         elif node.type != "call":
             stack.extend((child, unless) for child in node.named_children)
     return [(name, unless) for name, unless in found if all(part.isidentifier() for part in name.split("."))]
@@ -1273,7 +1273,7 @@ def _header_parts(defn: SyntaxNode) -> Iterator[tuple[SyntaxNode, bool]]:
 def _postpones_annotations(module: SyntaxNode) -> bool:
     """Whether a file has ``from __future__ import annotations``, which leaves its annotations unevaluated."""
     futures = (c for c in module.named_children if c.type == "future_import_statement")
-    return any(_node_text(n.child_by_field_name("name") or n) == "annotations" for f in futures for n in f.named_children)
+    return any(name_text(n.child_by_field_name("name") or n) == "annotations" for f in futures for n in f.named_children)
 
 
 def _bound_by(statement: SyntaxNode) -> set[str]:
@@ -1283,7 +1283,7 @@ def _bound_by(statement: SyntaxNode) -> set[str]:
         inner = inner.named_children[0]
     field = {"function_definition": "name", "class_definition": "name", "assignment": "left"}.get(inner.type) if inner is not None else None
     name = inner.child_by_field_name(field) if inner is not None and field is not None else None
-    return {_node_text(name)} if name is not None and name.type == "identifier" else set()
+    return {name_text(name)} if name is not None and name.type == "identifier" else set()
 
 
 def _apply_closure(raws: list[RawCall], closure: _Closure) -> None:
@@ -1311,11 +1311,11 @@ def _own_object(method: Any) -> str:
     around = method.parent
     decorators = [d for d in around.named_children if d.type == "decorator"] if around is not None and around.type == "decorated_definition" else []
     for written in (d.named_children[0] for d in decorators):
-        if written.type != "identifier" or _node_text(written) not in ("property", "classmethod"):
+        if written.type != "identifier" or name_text(written) not in ("property", "classmethod"):
             return ""
-        if not _is_builtin(_module_of(around), _node_text(written)):
+        if not _is_builtin(_module_of(around), name_text(written)):
             return ""
-    return name if _bound_once_in_class(method, _node_text(method.child_by_field_name("name"))) else ""
+    return name if _bound_once_in_class(method, name_text(method.child_by_field_name("name"))) else ""
 
 
 def _module_of(node: Any) -> Any:
@@ -1339,10 +1339,6 @@ def _only_read(node: Any) -> bool:
     return part is None or (part != "" and parent.child_by_field_name(part) == node)
 
 
-def _node_text(node: Any) -> str:
-    return node.text.decode("utf-8", errors="replace")
-
-
 def _bound_once_in_class(method: Any, name: str) -> bool:
     body = method.parent
     while body is not None and body.type != "class_definition":
@@ -1359,7 +1355,7 @@ def _held_in_class(body: Any) -> frozenset[str]:
     while todo:
         node = todo.pop()
         if node.type == "identifier":
-            names.add(_node_text(node))
+            names.add(name_text(node))
         elif node.type in ("function_definition", "lambda"):  # what it does runs in a scope of its own
             params = node.child_by_field_name("parameters")
             todo += [v for p in (params.named_children if params is not None else ()) if (v := p.child_by_field_name("value")) is not None]
@@ -1568,7 +1564,7 @@ def _path_in(string: Any) -> str | None:
     parts = string.named_children
     if len(parts) != 3 or parts[1].type != "string_content" or parts[1].named_child_count:
         return None
-    text = _node_text(parts[1])
+    text = name_text(parts[1])
     parts = text.replace(":", ".", 1).split(".")
     return text if all(part.isidentifier() for part in parts) else None
 
@@ -1579,7 +1575,7 @@ def _told(string: Any) -> str | None:
     call = holder.parent if holder is not None and holder.type == "argument_list" else None
     function = call.child_by_field_name("function") if call is not None and call.type == "call" else None
     owner = function.child_by_field_name("object") if function is not None and function.type == "attribute" else None
-    return _node_text(owner) if owner is not None and owner.type == "identifier" else None
+    return name_text(owner) if owner is not None and owner.type == "identifier" else None
 
 
 _STORES = {"assignment": "left", "for_statement": "left", "for_in_clause": "left", "as_pattern": "alias"}
@@ -1636,7 +1632,7 @@ def _decorator_result_hint(expr: Any | None) -> tuple[str, str] | None:
     if expr.type == "call":
         inner = _chain_value_hint(expr)
         return ("applied", _pack(inner)) if inner is not None else None
-    name = expr.text.decode("utf-8", errors="replace")
+    name = name_text(expr)
     if expr.type == "identifier":
         return ("constructor", name)
     obj = expr.child_by_field_name("object") if expr.type == "attribute" else None
@@ -1794,7 +1790,7 @@ def _bound_inside(comp: Any) -> frozenset[str]:
     """The names a comprehension's ``for`` clauses or a lambda's parameters bind."""
     if comp.type == "lambda":
         return frozenset(_param_names(comp.child_by_field_name("parameters")))
-    return frozenset(_node_text(n) for c in comp.named_children if c.type == "for_in_clause" for n, _ in _loop_bindings(c))
+    return frozenset(name_text(n) for c in comp.named_children if c.type == "for_in_clause" for n, _ in _loop_bindings(c))
 
 
 def _comprehension_scope(
@@ -2017,8 +2013,7 @@ def _collect_receiver_hints(
     declared: dict[str, tuple[str, str]] = {}
     seen: dict[str, set[tuple[str, str] | None]] = {}
 
-    def text(n: Any) -> str:
-        return n.text.decode("utf-8", errors="replace")
+    text = name_text
 
     def annotated(n: Any, *, inside: bool = True) -> tuple[str, str]:
         return "annotation", text(n) if scope is None else names_in_full(scope[0], text(n), scope[1], inside=inside)
@@ -3765,7 +3760,7 @@ def _except_guard(clause: Any, child: Any, expr: bytes) -> tuple[str, str] | Non
     if pattern is None or alias is None or not alias.named_children or alias.named_children[0].text != expr:
         return None
     value = pattern.named_children[0]
-    return ("annotation", value.text.decode("utf-8", errors="replace")) if value.type in ("identifier", "attribute") else _NO_TYPE
+    return ("annotation", name_text(value)) if value.type in ("identifier", "attribute") else _NO_TYPE
 
 
 def _branch_guard(stmt: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
@@ -3860,7 +3855,7 @@ def _isinstance_class(cond: Any | None, expr: bytes) -> str | None:
     subject, cls = args.named_children
     if subject.text != expr or cls.type not in ("identifier", "attribute"):
         return None
-    return cls.text.decode("utf-8", errors="replace")
+    return name_text(cls)
 
 
 def _rebinds(block: Any, expr: bytes) -> bool:
@@ -3892,7 +3887,7 @@ def _parse_callee(
     name = func_node.child_by_field_name("attribute") if func_node.type == "attribute" else func_node
     if raw is None and func_node.type == "attribute" and name is not None:
         raw = RawCall(
-            caller_node_id=source_node_id, caller_file=file_path, call_name=_node_text(name), call_line=call_line, call_type="attribute",
+            caller_node_id=source_node_id, caller_file=file_path, call_name=name_text(name), call_line=call_line, call_type="attribute",
             arg_count=arg_count, receiver="<expr>", attr_chain=None, enclosing_class_id=enclosing_class_id, unread=True,
         )
     if raw is not None and name is not None:
