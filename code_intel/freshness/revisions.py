@@ -53,15 +53,13 @@ _STAGING_NAME = re.compile(re.escape(STAGING_PREFIX) + r"[0-9]+-[0-9a-f]{8}")  #
 # search sidecars, embedding and enrichment caches) seeds the next build. The entries
 # of a state directory are never seeded: ``--db`` can name a folder that is both.
 _NOT_SEEDED = ("graph.db", "graph.db.wal", "graph.db.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR)
-_DB_FILES = ("graph.db", "graph.db.wal")  # seeded together, or the copy is not the database the pickle describes
 
 
 def clone_or_copy(src: Path, dst: Path) -> str:
     """Copy ``src`` to the new path ``dst``; a copy-on-write clone where the file system has one.
 
-    Every build starts by copying the published revision into staging: the database for an incremental build (which
-    patches it, KuzuAdapter.apply_delta; 83 MB on Django) and the sidecars it reads or extends (pickle, search indexes,
-    embedding arrays and caches). APFS ``clonefile`` and Linux ``FICLONE`` (btrfs, XFS, bcachefs) share the blocks
+    Every build starts by copying the published revision's files that it reads or extends into staging (pickle, search
+    indexes, embedding arrays and caches). APFS ``clonefile`` and Linux ``FICLONE`` (btrfs, XFS, bcachefs) share the blocks
     until they change: on APFS a clone took 0.1-0.3 ms for 1-80 MB, where ``shutil.copy2`` took 150 ms for 80 MB.
     Elsewhere it is a plain copy. A symlink is followed, as by ``shutil.copy2``. Returns "clone" or "copy".
     """
@@ -89,8 +87,9 @@ def clone_or_copy(src: Path, dst: Path) -> str:
     return "copy"
 
 
-def _seed(source: Path, staging: Path, with_db: bool) -> None:
-    """Copy the previous state's files into staging, as clones where the file system has them."""
+def _seed(source: Path, staging: Path) -> None:
+    """Copy the previous state's files into staging, as clones where the file system has them. Not the database: every build
+    writes a new one."""
     for item in source.iterdir():
         if item.name in _NOT_SEEDED or item.name.startswith(STAGING_PREFIX):
             continue
@@ -98,10 +97,6 @@ def _seed(source: Path, staging: Path, with_db: bool) -> None:
             shutil.copytree(item, staging / item.name, copy_function=_clone_or_copy_names)
         else:
             clone_or_copy(item, staging / item.name)
-    if with_db:
-        for name in _DB_FILES:
-            if (source / name).is_file():
-                clone_or_copy(source / name, staging / name)
 
 
 def _clone_or_copy_names(src: str, dst: str) -> None:
@@ -203,16 +198,13 @@ class RevisionStore:
 
     # -- writing ------------------------------------------------------------
 
-    def stage(self, seed_from: Path | None = None, seed_db: bool = False) -> Path:
-        """Create a staging directory, seeded with the previous state's files.
-
-        The database is copied only with ``seed_db`` (incremental builds patch it; a full build writes a new one).
-        """
+    def stage(self, seed_from: Path | None = None) -> Path:
+        """Create a staging directory, seeded with the previous state's files."""
         self.graphs.mkdir(parents=True, exist_ok=True)
         staging = self.graphs / f"{STAGING_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
         staging.mkdir()
         if seed_from is not None and seed_from.is_dir():
-            _seed(seed_from, staging, seed_db)
+            _seed(seed_from, staging)
         return staging
 
     def publish(self, staging: Path, sha: str = "") -> Revision:

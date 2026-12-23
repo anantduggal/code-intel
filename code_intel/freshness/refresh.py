@@ -2,8 +2,8 @@
 
 ``refresh()`` starts from the graph a build stored in the staging revision (a copy of the published one), finds the
 files that changed since (commits and uncommitted edits), re-parses them and the files that depend on them, recomputes
-the graph-global stages exactly as a full build does, and writes the result back: pickle, database (patched with the
-exact row delta), search indexes and manifest. The result equals a full build of the same tree on every stored column
+the graph-global stages exactly as a full build does, and writes the result: pickle, database (a new file), search
+indexes and manifest. The result equals a full build of the same tree on every stored column
 (decision 0041). When the change is too broad for this to pay, or a stored input is missing, it returns a `Fallback`
 naming why, and the caller runs a full build into the same staging directory.
 
@@ -18,6 +18,7 @@ import hashlib
 import subprocess
 from collections.abc import Callable, Iterable, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import closing
 from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import chain
@@ -104,10 +105,10 @@ class SourceState:
 
 @dataclass
 class _Work(SourceState):
-    """Only a persisted build has an old manifest and database rows to patch."""
+    """Only a persisted build has an old manifest and stored rows to compare with."""
 
     manifest: BuildManifest
-    base_rows: StorageFingerprint | None
+    base_rows: StorageFingerprint
 
 
 @dataclass(frozen=True)
@@ -316,7 +317,7 @@ def refresh(
     ts_real_paths = ts is not None and ts.real_paths
     if manifest.ts_at_real_paths != ts_real_paths:
         return Fallback("The repository's own TS/JS was built or left out last time, and is not now")
-    work = _load_stored_graph(output_dir, db_path, manifest)
+    work = _load_stored_graph(output_dir, manifest)
     if isinstance(work, Fallback):
         return work
     changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths)
@@ -397,7 +398,7 @@ def _usable_manifest(
     return manifest
 
 
-def _load_stored_graph(output_dir: Path, db_path: Path, manifest: BuildManifest) -> _Work | Fallback:
+def _load_stored_graph(output_dir: Path, manifest: BuildManifest) -> _Work | Fallback:
     """Unpickle the stored graph, checking it is the one the manifest describes."""
     pickle_path = output_dir / "graph.pickle"
     if not pickle_path.exists():
@@ -412,11 +413,9 @@ def _load_stored_graph(output_dir: Path, db_path: Path, manifest: BuildManifest)
     graph, symbols = KnowledgeGraph.deserialize(pickle_path)
     if not graph.sources_kept:  # it cannot tell which unchanged files read a changed one
         return Fallback("The stored graph was built before its files' sources were kept")
-    # The stored rows of the base, taken before anything changes: the database in staging is a copy of exactly
-    # this graph (the pickle and the DB are written from the same normalised graph), so the diff against the final
-    # graph is what the database needs. About 0.3 s on Django (52k nodes, 135k edges), against ~19 s for a rewrite.
-    base_rows = storage_fingerprint(graph, normalized=True) if db_path.exists() else None
-    return _Work(graph, symbols, manifest, base_rows)
+    # The stored rows of the base, taken before anything changes. The search indexes in staging belong to exactly this
+    # graph, so what differs from it in the end is what they need. About 0.3 s on Django (52k nodes, 135k edges).
+    return _Work(graph, symbols, manifest, storage_fingerprint(graph, normalized=True))
 
 
 def _find_changes(
@@ -847,7 +846,7 @@ def _write_graph_and_database(
     changed: set[str],
     db_path: Path,
     log: Log,
-) -> tuple[str, StorageDelta | None]:
+) -> tuple[str, StorageDelta]:
     """Persist the graph: the pickle and the database hold the same, normalised graph. Return (checksum, delta)."""
     from code_intel.db import KuzuAdapter
 
@@ -856,27 +855,23 @@ def _write_graph_and_database(
     log("Serializing pickle...")
     stage("serialize")
     checksum = KnowledgeGraph.serialize(work.graph, work.symbols, db_path.parent / "graph.pickle")
-    # Patch the private copy of the base with the exact row delta (StorageDelta). apply_delta falls back to drop +
-    # bulk_load itself when the delta is broad (COPY into empty tables is ~10x faster per batch than many deletes),
-    # and a None delta (no seeded copy) always rewrites.
-    stage("delta")
-    delta = None
-    if work.base_rows is not None:
-        delta = consume_normalized_delta(work.base_rows, work.graph, files_changed=changed)
-        work.base_rows = None
-        log(f"Storage delta: {delta.summary()}")
+    stage("delta")  # which rows changed: for the search indexes
+    delta = consume_normalized_delta(work.base_rows, work.graph, files_changed=changed)
+    work.base_rows = StorageFingerprint()  # its memory is free before the database is written
+    log(f"Storage delta: {delta.summary()}")
     stage("database")
     log("Writing KuzuDB...")
-    adapter = KuzuAdapter(db_path)
-    adapter.init_db()
-    adapter.apply_delta(work.graph, delta)
-    log(f"Database: {'patched' if getattr(adapter, '_patched', False) else 'rewritten'}")  # which path it took
+    # Always a new file. Rows changed in a copy of the last one made it grow with each update, to 2.2 GB where a new file
+    # has 66 MB, and in some of these files Kuzu 0.11.3 crashed when it deleted links.
+    with closing(KuzuAdapter(db_path)) as adapter:
+        adapter.drop_and_recreate()
+        adapter.bulk_load(work.graph)
     return checksum, delta
 
 
 def _write_search_and_manifest(
     work: _Work,
-    delta: StorageDelta | None,
+    delta: StorageDelta,
     output_dir: Path,
     repo_path: Path,
     frontend_root: Path | None,

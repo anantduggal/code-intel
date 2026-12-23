@@ -79,9 +79,9 @@ def test_staging_clones_every_seeded_file_including_those_in_segment_folders(tmp
         return clone(src, dst)
 
     monkeypatch.setattr(revisions, "clone_or_copy", spy)
-    staging = RevisionStore(state).stage(seed_from=before, seed_db=True)
+    staging = RevisionStore(state).stage(seed_from=before)
 
-    assert sorted(cloned) == ["bm25_index.parts/seg-0001.json", "graph.db", "graph.pickle"]
+    assert sorted(cloned) == ["bm25_index.parts/seg-0001.json", "graph.pickle"]  # each build writes its own database
     assert (staging / "bm25_index.parts" / "seg-0001.json").read_text() == "{}"
 
 

@@ -6,7 +6,8 @@ now stable under small edits, so the storage delta of a small edit is small.
 ## Context
 
 [0041](0041-incremental-equals-full-on-every-stored-column.md) makes an incremental build equal a full build on every
-stored column, Layer 2 included, and patches the database with the exact storage delta when that delta is small.
+stored column, Layer 2 included, and patched the database with the exact storage delta when that delta was small
+(until 2026-12-22, [0009](0009-arrow-and-private-graph-writes.md)).
 Community ids were positional: `community:<index>:Community`, numbered in the order Leiden returned the partitions.
 On Django 5.1.4, a one-function edit to `django/utils/text.py` left the partition unchanged (9557 of 9557 member
 sets) but shifted the index of every community after the first new one by one. That edit's storage delta was:
