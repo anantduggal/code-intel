@@ -14,8 +14,14 @@ before publish leaves CURRENT unchanged. Readers resolve CURRENT whenever they
 open the graph.
 
 A legacy state directory (graph files directly in it, no CURRENT) is still
-read as-is. The first build seeds from it and publishes a revision; the legacy
-files are left in place, unused.
+read as-is. The first build publishes a revision; the legacy files are left in
+place, unused.
+
+What lies in ``graphs/`` need not be ours: ``--db`` may name any folder, and a
+repository may bring a ``.code-intel`` of its own. A folder there is a revision,
+or a build in progress, only with a name that a build gives. No other folder is
+read, copied or deleted. A graph is read through a link (worktrees can share
+one), but nothing is written where a link leads: :func:`refuse_links`.
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import sys
 import uuid
@@ -34,12 +41,17 @@ from pathlib import Path
 CURRENT_FILE = "CURRENT"
 GRAPHS_DIR = "graphs"
 LOCK_FILE = "build.lock"
+UPDATES_FILE = "freshness.jsonl"
 STAGING_PREFIX = ".staging-"
+STATE_DIR = ".code-intel"
 DEFAULT_KEEP = 3
 
+_REVISION_NAME = re.compile(r"[0-9]{8}T[0-9]{12}Z-[^/\\]{1,12}")  # as ``publish`` gives it
+_STAGING_NAME = re.compile(re.escape(STAGING_PREFIX) + r"[0-9]+-[0-9a-f]{8}")  # as ``stage`` gives it
+
 # The database itself is rebuilt by every build; everything else (pickle, manifest,
-# search sidecars, embedding and enrichment caches) seeds the next build. The state
-# directory's own entries are never seeded: a legacy layout uses it as the input.
+# search sidecars, embedding and enrichment caches) seeds the next build. The entries
+# of a state directory are never seeded: ``--db`` can name a folder that is both.
 _NOT_SEEDED = ("graph.db", "graph.db.wal", "graph.db.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR)
 _DB_FILES = ("graph.db", "graph.db.wal")  # seeded together, or the copy is not the database the pickle describes
 
@@ -101,6 +113,45 @@ class BuildLocked(RuntimeError):
     """Another build holds the state directory's build lock."""
 
 
+class LinkedState(OSError):
+    """A link lies in the state directory, or is the state directory: nothing may be written there."""
+
+
+def _link_in(place: Path) -> Path | None:
+    """The first link in ``place``, itself included."""
+    if place.is_symlink():
+        return place
+    folders = [place] if place.is_dir() else []
+    while folders:
+        with os.scandir(folders.pop()) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    return Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    folders.append(Path(entry.path))
+    return None
+
+
+def refuse_links(state_dir: Path) -> None:
+    """LinkedState when a link could lead a write out of ``state_dir``. Ask before anything is written there.
+
+    We never make a link in it, but git keeps links, so a repository can bring a ``.code-intel`` that has some. In a
+    folder of another name, which the user gave with ``--db``, only what bears our names is asked: the rest is the
+    user's own, and so is the folder, which may itself be a link (``/tmp`` is one on macOS).
+    """
+    places = [state_dir]
+    if state_dir.name != STATE_DIR:
+        graphs = state_dir / GRAPHS_DIR
+        places = [state_dir / name for name in (CURRENT_FILE, LOCK_FILE, UPDATES_FILE)]
+        if graphs.is_symlink():
+            places = [graphs]
+        elif graphs.is_dir():
+            places += [p for p in graphs.iterdir() if _REVISION_NAME.fullmatch(p.name) or _STAGING_NAME.fullmatch(p.name)]
+    for place in places:
+        if link := _link_in(place):
+            raise LinkedState(f"{link} is a link, and code-intel writes nothing where a link leads")
+
+
 @dataclass(frozen=True)
 class Revision:
     rev: str
@@ -119,35 +170,27 @@ class RevisionStore:
     # -- reading ------------------------------------------------------------
 
     def current(self) -> Revision | None:
-        """The published revision, or None (no CURRENT, unreadable, or its directory is gone)."""
+        """The published revision, or None (no CURRENT, unreadable, or it names no revision that is there)."""
         try:
             data = json.loads((self.state_dir / CURRENT_FILE).read_text())
             rev = str(data["rev"])
         except (OSError, ValueError, KeyError, TypeError):
             return None
         path = self.graphs / rev
-        if not path.is_dir():
+        if not _REVISION_NAME.fullmatch(rev) or not path.is_dir():
             return None
         return Revision(rev=rev, path=path, sha=str(data.get("sha", "")), published_at=str(data.get("published_at", "")))
-
-    def legacy_dir(self) -> Path | None:
-        """The state directory itself, if it holds a pre-revision build."""
-        if (self.state_dir / CURRENT_FILE).exists():
-            return None
-        if (self.state_dir / "manifest.json").exists() or (self.state_dir / "graph.pickle").exists():
-            return self.state_dir
-        return None
 
     def input_dir(self) -> Path | None:
         """Where the next build reads its previous state from."""
         cur = self.current()
-        return cur.path if cur else self.legacy_dir()
+        return cur.path if cur else None
 
     def revisions(self) -> list[str]:
         """Published revision names, oldest first."""
         if not self.graphs.is_dir():
             return []
-        names = [p.name for p in self.graphs.iterdir() if p.is_dir() and not p.name.startswith(STAGING_PREFIX)]
+        names = [p.name for p in self.graphs.iterdir() if p.is_dir() and _REVISION_NAME.fullmatch(p.name)]
         return sorted(names, key=_published_key)
 
     def reuse_order(self) -> list[Path]:
@@ -208,7 +251,7 @@ class RevisionStore:
         shutil.rmtree(staging, ignore_errors=True)
 
     def gc(self, keep: int = DEFAULT_KEEP) -> list[str]:
-        """Delete all but the newest ``keep`` revisions (never CURRENT) and leftover staging dirs.
+        """Delete all but the newest ``keep`` revisions (never CURRENT) and leftover staging dirs, and nothing else.
 
         Call it while holding the build lock, so any staging directory is from a
         crashed build. A revision that cannot be deleted (e.g. a reader has it open
@@ -219,7 +262,7 @@ class RevisionStore:
         names = self.revisions()
         doomed = [n for n in names[: max(0, len(names) - keep)] if not cur or n != cur.rev]
         if self.graphs.is_dir():
-            doomed += [p.name for p in self.graphs.iterdir() if p.name.startswith(STAGING_PREFIX)]
+            doomed += [p.name for p in self.graphs.iterdir() if _STAGING_NAME.fullmatch(p.name)]
         for name in doomed:
             try:
                 shutil.rmtree(self.graphs / name)
@@ -230,7 +273,9 @@ class RevisionStore:
 
     @contextlib.contextmanager
     def lock(self) -> Iterator[None]:
-        """Hold the build lock (non-blocking); raise BuildLocked if another build has it."""
+        """Hold the build lock (non-blocking); raise BuildLocked if another build has it, LinkedState
+        (:func:`refuse_links`) before anything is written."""
+        refuse_links(self.state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         f = open(self.state_dir / LOCK_FILE, "a+")
         try:

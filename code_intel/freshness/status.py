@@ -18,11 +18,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from code_intel.freshness.revisions import BuildLocked, RevisionStore
+from code_intel.freshness.revisions import UPDATES_FILE, BuildLocked, RevisionStore
 from code_intel.gitref import NO_COMMIT
 from pipeline.git_head import no_commit_yet
 
-UPDATES_FILE = "freshness.jsonl"
 KEEP_UPDATES = 500
 
 
