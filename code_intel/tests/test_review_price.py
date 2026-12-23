@@ -12,6 +12,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.review import backend
+from code_intel.review.folder_tools import Head
 from code_intel.review.price import Reply, Use, api_price, counted, load_prices, price_line
 
 ASTRA, OPUS = backend.CODEX_MODEL, backend.CLAUDE_MODEL
@@ -156,4 +157,4 @@ def test_a_codex_that_fails_says_why_in_its_own_words(tmp_path, monkeypatch):
     monkeypatch.setattr(backend.subprocess, "run", lambda argv, **_kw: _said(argv) if "features" in argv else failed)
     monkeypatch.setenv("CODEX_API_KEY", "none")
     with pytest.raises(RuntimeError, match="You have hit your usage limit"):
-        backend.codex_review_complete(tmp_path)("review", ASTRA)
+        backend.codex_review_complete(Head(tmp_path, "HEAD"))("review", ASTRA)
