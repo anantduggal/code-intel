@@ -79,6 +79,16 @@
   build again.
 
 ### Added
+- `eval/oracle/ts_calls_oracle.mjs --sites` names the package that a call leads to when its function is not in the
+  repository.
+- **Frontend requests lead to the backend, in any TypeScript project.** Until now they were found in one folder layout only
+  (`packages/app/src/api`), for a client named `request` and for `fetchEventSource`. Now a request is known by where its function comes from: `fetch` and the
+  other requests of the platform and of node, or a known client through its import (axios, ky, got, ofetch, undici, node-fetch,
+  cross-fetch, superagent, fetch-event-source). Constants and the base address of `axios.create` are followed through files.
+  The function that sends a request `CALLS` the route's handler, so `callers`, `impact` and `trace` of a handler show the
+  frontend that depends on it. What cannot be read gives a possible link at 0.6. `api_surface` takes any file as `module`,
+  and names the packages that are given an address but are not known as clients.
+  The settings `[api_clients]`, `[typescript]`, `[community]` and `[coupling]` of `.code-intel.toml` did nothing and are gone.
 - **`code-intel review` ends with what its model calls cost at the maker's API price,** for example `Estimated API price: 0.43
   to 0.49 dollars (141,000 tokens in, 110,000 of them cached, 3,400 out)`. Every call is in it, a second answer, a retry and the
   check by another model too. It is there also when you use a login on a plan, where these calls have no bill of their own.
@@ -214,6 +224,32 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`"shop.cards:charge"` is linked to `charge`.** Python: a function or class that is named in a string as `module:name`, as entry
+  points, plug-in tables and `pkgutil.resolve_name` take it, has its link now, as `"shop.cards.charge"` had. So `callers`, `impact`
+  and `tests-for` see who names it.
+- **A definition that is named only by its path in a string is not called dead any more.** Python: `{"card": "shop.cards.charge"}`,
+  as settings, plug-in tables and lazy imports write it, had its link to `charge`, but the dead-code check did not count it.
+- **A review by Codex thinks equally hard for everybody.** `code-intel review` did not say how hard `gpt-6.3-astra` is to
+  think, and codex then chose: `medium` with a ChatGPT login, `low` with an API key or when its list of models came late.
+  Now the review and the check ask for `medium` by name. A different Codex model keeps its own effort.
+- **`code-intel review` no longer reports a call as broken when it takes a method from its class.** After
+  `add = Till.add`, the call `add(till, 1, 2)` gives `self` itself, the usual way to wrap a method in a test. The review
+  left `self` out of the count and said, as an error, that the call would raise `TypeError`. The same went for a class
+  under another name (`from shop import Till as Desk`), one read from its module (`shop.Till.add`), a subclass, and `cls`.
+  A class with a decorator of your own is read the same way: the review looks at what the decorator returns.
+- The commands print a path with brackets, such as `app/[slug]/page.ts`, as it is. The part in brackets was read as a text
+  style and left out, so the path named no file.
+- **Python: a change names the function that uses a dependency, not only its file.** `def read(db=Depends(get_db))`,
+  `db: Annotated[Session, Depends(get_db)]` and an alias of it, `db: SessionDep`, gave `get_db` no caller and no user, so
+  `impact get_db` named no route of a FastAPI project. What a decorator is handed, as in
+  `@router.get("/", dependencies=[Depends(get_db)])`, was credited to the file alone. A function or class now depends on
+  what its defaults, annotations, bases and decorators call and are handed.
+- **A `require` inside a function links the file it loads.** Only `const x = require('./m')` at the top of a file was read.
+  Now every `require` and `import()` with a fixed path counts, also in backticks, and so do the names taken from it, as in
+  `require('./m').a`. In Yarn's own repository, 208 more
+  calls have a certain link, nearly all of them in its tests. Existing graphs are rebuilt once.
+- The `tests-for` guide and benchmark notes now distinguish file selection for JavaScript and TypeScript from
+  the coverage measurements for Python.
 - **Every build and every update writes a new database file.** An update changed rows in a copy of the last `graph.db`, and a
   full build could empty such a copy and fill it again. What was deleted stayed in the file, so it grew: ours had 2.2 GB
   where a new one has 66 MB. In some of these files an update could end with a segmentation fault. There is nothing to do:
@@ -471,6 +507,26 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- `code-intel build --incremental` starts fewer Git processes for small edits by combining file listings
+  and reusing the commit history it reads to find files that change together. If a commit arrives during
+  a build, the graph records the history it read. The next update picks up later changes.
+- **Small commands start faster.** `code-intel` loaded the libraries of all its commands for each of them, also for `--help`. Now
+  a command loads only what it needs.
+- **`code-intel review` without `--backend` goes to Codex where you are logged in there.** Until now it went to Claude,
+  and without Claude it stopped. If you have both logins, your changes now go to OpenAI instead of Anthropic.
+  `--backend api` (with a key) or `--backend claude` (the CLI) has Claude review them and, as before, Codex check the issues where
+  it is installed; with `--checker none` too, only Claude gets them. Before anything is sent, a line on stderr names
+  each model that gets the change and its company, the ones that check the issues too. A review with an option that
+  needs the graph, a severity or a second answer, such as `--fail-on`, goes to Claude as before, and to Codex only where
+  there is no Claude; one with `--model` alone is reviewed by Claude, as before. If your Codex login no longer works,
+  the review stops and says so; `--backend claude` or `--backend api` runs it as before. A `--checker` that cannot
+  check the review is refused before anything is sent, also with `--units-only`.
+
+  A model that opens files itself now also reviews changes that are not committed yet: `--backend codex` and
+  `--backend claude-agent` stopped there with "git archive WORKTREE: not a valid object name". It gets your files as they
+  stand, the new ones too, and none that git ignores or that cannot be read; of a file whose changes you hide from git
+  (`git update-index --skip-worktree`) it gets what git holds. For every model, a new file that you have not added yet
+  is part of the change, with all that is in it; until now the diff in the question left it out.
 - After a change of TypeScript or JavaScript files, `build --incremental` makes the links again only for those files and for the
   files that import them, directly or through others. Files that these import may be read to resolve a call. Until now one
   changed file built the whole graph again.
