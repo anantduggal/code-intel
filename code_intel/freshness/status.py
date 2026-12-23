@@ -121,7 +121,7 @@ def freshness_status(repo: Path, state_dir: Path, window: int = 20) -> dict[str,
         status.update(revision=cur.rev, graph_sha=cur.sha, published_at=record.get("published_at"))
     else:  # legacy layout or nothing built
         with contextlib.suppress(OSError, ValueError):
-            manifest = json.loads((state_dir / "manifest.json").read_text())
+            manifest = json.loads(((store.input_dir() or state_dir) / "manifest.json").read_text())
             graph_sha = manifest.get("be_commit_sha", "")
             layer2 = manifest.get("layer2")
             status.update(revision="legacy", graph_sha=graph_sha)

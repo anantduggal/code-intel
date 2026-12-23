@@ -35,7 +35,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.explorer.changes import changes_payload
 from code_intel.extras import MissingExtraError, has_module
-from code_intel.freshness.revisions import resolve_graph
+from code_intel.freshness.revisions import graph_dir, is_a_copy, resolve_graph
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
     CONTEXT_DESCRIPTION,
@@ -71,7 +71,7 @@ from code_intel.mcp.tools.query_intent import register_query_intent_tool
 from search.bm25 import BM25Index
 from search.build import BODY_INDEX_FILE, load_source_roots
 from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
-from search.engine import SearchEngine, load_engine_neighbours, load_search_engine, looks_like_identifier
+from search.engine import SearchEngine, load_engine_neighbours, load_search_engine, looks_like_identifier, search_of
 from search.hybrid import SearchResult
 from search.literal import LiteralIndex, looks_like_literal
 from search.local_embed import load_local_semantic
@@ -142,10 +142,11 @@ def register_tools(
         repo_path: Path to the git repository root (for staleness detection).
         db_path: Path to the KuzuDB database directory (for index loading).
     """
-    if db_path:
+    files = graph_dir(db_path) if db_path else None  # of this graph, which need not lie beside its database
+    if files:
         from code_intel.mcp.hubs import load_hubs
 
-        adapter.impact_hubs, adapter.process_names = load_hubs(db_path.parent)
+        adapter.impact_hubs, adapter.process_names = load_hubs(files)
     # Each revision registers fresh closures, so an in-flight request keeps
     # its own graph and symbol index even when the next server is ready.
     graph = serving_graph(adapter)
@@ -157,8 +158,8 @@ def register_tools(
 
     # -- Load BM25 index (graceful degradation if not found) --
     bm25_index: BM25Index | None = None
-    if db_path:
-        bm25_path = db_path.parent / "bm25_index.json"
+    if files:
+        bm25_path = files / "bm25_index.json"
         if bm25_path.exists():
             try:
                 bm25_index = BM25Index.load(bm25_path)
@@ -170,8 +171,8 @@ def register_tools(
 
     # -- Load text representations for snippets --
     text_reprs: dict[str, str] = {}
-    if db_path:
-        text_repr_path = db_path.parent / "text_representations.json"
+    if files:
+        text_repr_path = files / "text_representations.json"
         if text_repr_path.exists():
             try:
                 with open(text_repr_path) as f:
@@ -182,8 +183,8 @@ def register_tools(
 
     # -- Load embedding index (graceful degradation if not found) --
     embedding_index: EmbeddingIndex | None = None
-    if db_path:
-        emb_path = db_path.parent / "embedding_index"
+    if files:
+        emb_path = files / "embedding_index"
         if Path(f"{emb_path}.npy").exists() and Path(f"{emb_path}_doc_ids.json").exists():
             try:
                 embedding_index = EmbeddingIndex.load(emb_path)
@@ -192,7 +193,7 @@ def register_tools(
                 logger.warning("Failed to load embedding index", exc_info=True)
 
     # -- Local embeddings first (search.local_embed): no API key, no network; the Gemini index is then not used --
-    local = load_local_semantic(db_path.parent) if db_path else None
+    local = load_local_semantic(files) if files else None
     if local is not None:
         embedding_index = None
         logger.info("Semantic search: local model %s", local[1].name)
@@ -215,7 +216,7 @@ def register_tools(
     # -- One search engine: exact-name pinning + BM25 (+ semantic when embeddings are available) --
     embeddings_available = (embedding_index is not None and genai_client is not None) or local is not None
     search_engine: SearchEngine | None = None
-    roots = load_source_roots(db_path.parent, repo_path) if db_path else {}
+    roots = load_source_roots(files, repo_path) if files else {}
     if bm25_index is not None:
         semantic = local[0] if local is not None else None
         if embeddings_available and embedding_index is not None and cached_embed is not None:
@@ -225,13 +226,13 @@ def register_tools(
                 return _emb_index.search(_embed(q), top_k=k)
 
         body_index: BM25Index | None = None
-        body_path = db_path.parent / BODY_INDEX_FILE if db_path else None
+        body_path = files / BODY_INDEX_FILE if files else None
         if body_path is not None and body_path.exists():
             try:
                 body_index = BM25Index.load(body_path)
             except Exception:
                 logger.warning("Failed to load body index from %s", body_path, exc_info=True)
-        symbols = load_symbol_index(db_path.parent) if db_path else None
+        symbols = load_symbol_index(files) if files else None
         search_engine = SearchEngine(
             meta=bm25_index,
             text_reprs=text_reprs,
@@ -239,11 +240,14 @@ def register_tools(
             semantic=semantic,
             body=body_index,
             literal=LiteralIndex(symbols, roots) if symbols is not None and roots else None,
-            neighbours=load_engine_neighbours(db_path.parent, symbols) if db_path else None,
+            neighbours=load_engine_neighbours(files, symbols) if files else None,
         )
         if local is not None:
             search_engine.semantic_weight = local[1].semantic_weight
         logger.info("Search engine ready (%s)", "BM25 + semantic" if semantic else "BM25 only")
+    elif db_path and is_a_copy(db_path):
+        search_engine = search_of(adapter.nodes())
+        bm25_index = search_engine.meta
 
     # -- The change under review, when the server is given its review context: the places its checks flagged go first
     # in every reply that names them, and review_context answers from it (code_intel.mcp.flagged); without it, replies
@@ -848,11 +852,14 @@ def create_serve_app(
         return {"status": "ok", "db": str(state.db_path), "revision": state.rev or ""}
 
     def _bridge_engine(state: GraphState) -> Any:
-        index_dir = state.db_path.parent
-        return state.cached(
-            "engine",
-            lambda: load_search_engine(index_dir, repo_root) if (index_dir / "bm25_index.json").exists() else None,
-        )
+        index_dir = graph_dir(state.db_path)
+
+        def engine() -> SearchEngine | None:
+            if is_a_copy(state.db_path):
+                return search_of(state.adapter.nodes())
+            return load_search_engine(index_dir, repo_root) if (index_dir / "bm25_index.json").exists() else None
+
+        return state.cached("engine", engine)
 
     # REST bridge for the frontend explorer — translates JSON-RPC tool calls
     # into direct adapter calls so the frontend doesn't need MCP session setup.

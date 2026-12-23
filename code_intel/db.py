@@ -6,12 +6,13 @@ import logging
 import os
 import random
 from collections.abc import Iterable
+from dataclasses import fields
 from pathlib import Path
 from typing import Any, cast
 
 import kuzu
 
-from code_intel.constants import EdgeType
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.cypher_conditions import with_safe_conditions
 from code_intel.graph import KnowledgeGraph, outranks
 from code_intel.models import Edge, GraphDelta, Node
@@ -93,6 +94,10 @@ def open_database(path: str | Path, read_only: bool = False) -> kuzu.Database:
         # instead of shrinking its buffer pool, which can make a broad refresh fail.
         max_num_threads=0 if read_only else min(2, os.cpu_count() or 1),
     )
+
+
+#: What a node says, in the columns of the table; ``repo`` is derived from it.
+_NODE_COLUMNS = tuple(column.name for column in fields(Node))
 
 
 class KuzuAdapter:
@@ -179,6 +184,16 @@ class KuzuAdapter:
         """Load nodes before relations, skipping unresolved endpoints."""
         self._copy_nodes(graph.nodes())
         self._copy_edges(graph.iter_edges(), graph.node_ids())
+
+    def nodes(self) -> KnowledgeGraph:
+        """The stored nodes without their links: enough to make a search of a graph beside which no index lies."""
+        graph = KnowledgeGraph()
+        columns = ", ".join(f"n.{name}" for name in _NODE_COLUMNS)
+        for row in self.query(f"MATCH (n:CodeNode) RETURN {columns} ORDER BY n.id"):
+            stored = dict(zip(_NODE_COLUMNS, row, strict=True))
+            read = {name: json.loads(text) if (text := stored[name]) is not None else None for name in ("decorators", "metadata")}
+            graph.add_node(Node(**{**stored, **read, "kind": NodeKind(stored["kind"])}))
+        return graph
 
     def _copy_nodes(self, nodes: list[Node]) -> None:
         """Use typed Arrow arrays even when an entire column is null."""
