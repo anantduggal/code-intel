@@ -8,6 +8,7 @@ of this file or another, and the base address a client was made with. What is co
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, overload
 
@@ -52,7 +53,8 @@ class Requests:
     """What the walk over the files finds: the requests, and the packages that are given an address but are not known."""
 
     def __init__(self, tracer: TsCallTracer) -> None:
-        self.tr = tracer
+        # Its owner, and not kept by it: the two would hold each other, and with them every parsed file, until the next full collection.
+        self.tr: TsCallTracer = weakref.proxy(tracer)
         self.found: list[Request] = []
         self.unlisted: dict[str, dict[str, int]] = {}  # file -> package -> calls
         self.bases: dict[str, list[str]] = {}  # file -> clients whose base address it sets later

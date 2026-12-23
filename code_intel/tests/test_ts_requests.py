@@ -5,7 +5,9 @@ One project with a FastAPI backend; each row is a file of the frontend and what 
 
 from __future__ import annotations
 
+import gc
 import json
+import weakref
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.api_surface import _unlisted_clients
 from code_intel.tests.differential import Repo, load
 from pipeline.languages.http_clients import PACKAGES
+from pipeline.languages.ts_calls import TsCallTracer
 
 ROUTES = """from fastapi import FastAPI
 
@@ -414,3 +417,27 @@ def test_an_update_gives_what_a_build_gives(tmp_path: Path, beside: bool) -> Non
         named = _unlisted(tmp_path / "kept" / "graph.db")
         assert named == _unlisted(tmp_path / f"fresh{number}" / "graph.db"), number
         assert set(named) == ({"some-router"} if text == push else set()), number
+
+
+def test_the_parsed_files_are_free_when_the_walk_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tracer holds the syntax tree of every file. The build frees them before its large steps, and it collects cycles
+    rarely, so nothing may point back at the tracer."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("web/package.json", json.dumps({"name": "web", "dependencies": DEPENDENCIES}))
+    repo.write("web/send.ts", CALL_MADE)
+    repo.write("web/made.ts", MADE)
+    repo.commit("base")
+    tracers: list[weakref.ref[TsCallTracer]] = []
+    run = TsCallTracer.run
+
+    def watched(self: TsCallTracer, files: set[str] | None = None) -> int:
+        tracers.append(weakref.ref(self))
+        return run(self, files)
+
+    monkeypatch.setattr(TsCallTracer, "run", watched)
+    gc.disable()
+    try:
+        _build(repo, tmp_path / "graph.db")
+        assert [tracer() for tracer in tracers] == [None]
+    finally:
+        gc.enable()
