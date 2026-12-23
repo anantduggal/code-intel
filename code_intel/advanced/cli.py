@@ -14,17 +14,23 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 import click
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET
 from code_intel.freshness.revisions import graph_dir
+from code_intel.mcp.staleness import staleness_note
+from pipeline.fingerprint import resolve_repo_root
 
 _DEFAULT_DB = ".code-intel/graph.db"
+_STALENESS = "code_intel.staleness"
 
 
-def _open(db: str):
+def _open(db: str, repo: str | None = None, as_json: bool = False):
+    """The published graph, after a line on stderr when it is behind the repository: what is asked for may be newer. With
+    ``--json`` the line is part of the answer (:func:`_emit_json`)."""
     from code_intel.db import KuzuAdapter
     from code_intel.freshness.revisions import resolve_graph
 
@@ -32,9 +38,19 @@ def _open(db: str):
     if not path.exists():
         click.echo(f"Error: no graph at '{db}'. Run `code-intel build` first (or pass --db).", err=True)
         sys.exit(1)
+    if note := staleness_note(db, resolve_repo_root(Path(db), repo)):
+        if as_json:
+            click.get_current_context().meta[_STALENESS] = note
+        else:
+            click.echo(note, err=True)
     adapter = KuzuAdapter(path)
     adapter.init_db(read_only=True)
     return adapter
+
+
+def _emit_json(answer: Mapping[str, object]) -> None:
+    note = click.get_current_context().meta.get(_STALENESS)
+    click.echo(json.dumps({**answer, "staleness": note} if note else answer, indent=2))
 
 
 @click.command("trace")
@@ -45,20 +61,21 @@ def _open(db: str):
 @click.option("--paths", "max_paths", default=5, show_default=True, help="Most paths listed")
 @click.option("--edges", "edges", multiple=True, metavar="TYPE",
               help="Edge type to follow (repeatable; default CALLS), e.g. --edges CALLS --edges IMPORTS")
+@click.option("--repo", default=None, help="Repository root the graph was built from (default: the root the build recorded)")
 @click.option("--budget", "token_budget", default=DEFAULT_TOKEN_BUDGET, show_default=True,
               help="Answer size cap in tokens")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
 def trace_cmd(source: str, target: str, db: str, max_hops: int, max_paths: int, edges: tuple[str, ...],
-              token_budget: int, as_json: bool) -> None:
+              repo: str | None, token_budget: int, as_json: bool) -> None:
     """How does SOURCE reach TARGET? Call paths between two symbols, shortest first, with path:line per hop.
 
     SOURCE and TARGET are names (checkout), Class.method, path/file.py:name, file paths or node ids.
     """
     from code_intel.advanced.trace import format_trace, trace
 
-    result = trace(_open(db), source, target, max_hops=max_hops, max_paths=max_paths, edge_types=list(edges) or None)
+    result = trace(_open(db, repo, as_json), source, target, max_hops=max_hops, max_paths=max_paths, edge_types=list(edges) or None)
     if as_json:
-        click.echo(json.dumps(result.as_dict(), indent=2))
+        _emit_json(result.as_dict())
     else:
         click.echo(format_trace(result, token_budget=token_budget))
     if result.error or not (result.source.found and result.target.found):
@@ -83,12 +100,12 @@ def span_cmd(name: str, db: str, repo: str | None, max_sites: int, token_budget:
     from search.build import load_source_roots
 
     db_path = Path(db)
-    adapter = _open(db)
+    adapter = _open(db, repo, as_json)
     # graph_dir: the published revision holds search_manifest.json (the recorded source roots), not <state>/.
     roots = load_source_roots(graph_dir(db), repo or db_path.resolve().parent.parent)
     result = find_span(adapter, name, roots, max_sites=max_sites)
     if as_json:
-        click.echo(json.dumps(result.as_dict(), indent=2))
+        _emit_json(result.as_dict())
     else:
         click.echo(format_span(result, token_budget=token_budget))
     if name and not result.matches:
@@ -117,12 +134,12 @@ def why_cmd(symbol: str, db: str, repo: str | None, max_commits: int, timeout_s:
     from search.build import load_source_roots
 
     db_path = Path(db)
-    adapter = _open(db)
+    adapter = _open(db, repo, as_json)
     # graph_dir: the published revision holds search_manifest.json (the recorded source roots), not <state>/.
     roots = load_source_roots(graph_dir(db), repo or db_path.resolve().parent.parent)
     result = why(adapter, symbol, roots, max_commits=max_commits, timeout_s=timeout_s, history=not blame_only)
     if as_json:
-        click.echo(json.dumps(result.as_dict(), indent=2))
+        _emit_json(result.as_dict())
     else:
         click.echo(format_why(result, token_budget=token_budget, max_commits=max_commits))
     if result.node is None:
@@ -156,11 +173,11 @@ def tests_for_cmd(target: str, diff: str | None, db: str, repo: str | None, max_
     if not target and diff is None:
         raise click.UsageError("give a TARGET or --diff REF")
     db_path = Path(db)
-    adapter = _open(db)
+    adapter = _open(db, repo, as_json)
     root = Path(repo) if repo else db_path.resolve().parent.parent
     result = tests_for(adapter, target or None, diff=diff, repo=root, roots=load_source_roots(db_path.parent, root))
     if as_json:
-        click.echo(json.dumps(result.as_dict(), indent=2))
+        _emit_json(result.as_dict())
     elif command_only:  # every selected test: the safe set for CI
         for command in result.commands:
             click.echo(command)
@@ -185,9 +202,9 @@ def overview_cmd(target: str, db: str, limit: int, token_budget: int, as_json: b
     """
     from code_intel.advanced.overview import format_overview, overview
 
-    result = overview(_open(db), target, limit=limit)
+    result = overview(_open(db, None, as_json), target, limit=limit)
     if as_json:
-        click.echo(json.dumps(result.as_dict(), indent=2))
+        _emit_json(result.as_dict())
     else:
         click.echo(format_overview(result, token_budget=token_budget))
     if result.error:
@@ -214,9 +231,9 @@ def changes_cmd(target: str, since: str, db: str, repo: str | None, max_commits:
     from code_intel.advanced.changes import changes, format_changes
 
     root = Path(repo) if repo else Path(db).resolve().parent.parent
-    result = changes(_open(db), target, since, repo=root, max_commits=max_commits)
+    result = changes(_open(db, repo, as_json), target, since, repo=root, max_commits=max_commits)
     if as_json:
-        click.echo(json.dumps(result.as_dict(), indent=2))
+        _emit_json(result.as_dict())
     else:
         click.echo(format_changes(result, token_budget=token_budget, max_commits=max_commits))
     if result.error:

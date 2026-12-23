@@ -43,7 +43,7 @@ def project(tmp_path: Path) -> Path:
 @pytest.fixture()
 def engines(monkeypatch: pytest.MonkeyPatch, calls: Calls) -> dict[str, Any]:
     """Stand-ins for BM25, staleness, the database and the formatter; tests change ``hits``, ``stale``, ``context``."""
-    knobs: dict[str, Any] = {"hits": [], "stale": (False, 0), "context": "CONTEXT"}
+    knobs: dict[str, Any] = {"hits": [], "stale": "", "context": "CONTEXT"}
 
     class Index:
         def search(self, query: str, top_k: int) -> list[tuple[str, float]]:
@@ -63,7 +63,7 @@ def engines(monkeypatch: pytest.MonkeyPatch, calls: Calls) -> dict[str, Any]:
         def init_db(self, read_only: bool = False) -> None:
             calls.append(("init_db", read_only))
 
-    def staleness(project_dir: str, db_path: Path) -> tuple[bool, int]:
+    def staleness(db_path: Path, project_dir: str) -> str:
         calls.append(("staleness", Path(db_path).name))
         if isinstance(knobs["stale"], Exception):
             raise knobs["stale"]
@@ -79,7 +79,7 @@ def engines(monkeypatch: pytest.MonkeyPatch, calls: Calls) -> dict[str, Any]:
 
     monkeypatch.setattr(search.bm25, "BM25Index", BM25)
     monkeypatch.setattr(code_intel.db, "KuzuAdapter", Adapter)
-    monkeypatch.setattr(aug, "check_staleness", staleness)
+    monkeypatch.setattr(aug, "staleness_note", staleness)
     monkeypatch.setattr(aug, "enrich_symbols", enrich)
     monkeypatch.setattr(aug, "format_augmented_context", fmt)
     return knobs
@@ -296,37 +296,32 @@ def test_without_names_no_hit_is_preferred(project: Path, engines, calls: Calls)
 # ---------------------------------------------------------------------------------------------------- staleness
 
 
-@pytest.mark.parametrize(
-    ("behind", "banner"),
-    [
-        (3, "Warning: Graph is 3 commits behind HEAD.\n\n"),
-        (20, "Warning: Graph is 20 commits behind HEAD.\n\n"),
-        (21, "Warning: Graph is 21 commits behind HEAD. Consider running `code-intel build` to refresh.\n\n"),
-    ],
-)
-def test_a_stale_graph_is_announced_once(project: Path, engines, behind: int, banner: str) -> None:
-    engines["hits"], engines["stale"] = ids(1), (True, behind)
-    assert hook(project, pattern="apply_discount") == banner + "CONTEXT"
+NOTE = "Note: the graph is 3 commits behind HEAD."
+
+
+def test_a_stale_graph_is_announced_once(project: Path, engines) -> None:
+    engines["hits"], engines["stale"] = ids(1), NOTE
+    assert hook(project, pattern="apply_discount") == f"{NOTE}\n\nCONTEXT"
     assert (project / ".code-intel" / ".staleness_warned").exists()
     assert hook(project, pattern="apply_discount") == "CONTEXT"
 
 
 def test_a_fresh_graph_has_no_banner(project: Path, engines) -> None:
-    engines["hits"], engines["stale"] = ids(1), (False, 50)
+    engines["hits"], engines["stale"] = ids(1), ""
     assert hook(project, pattern="apply_discount") == "CONTEXT"
     assert not (project / ".code-intel" / ".staleness_warned").exists()
 
 
 def test_the_banner_is_spent_even_when_there_is_no_context(project: Path, engines, calls: Calls) -> None:
-    engines["hits"], engines["stale"], engines["context"] = ids(1), (True, 2), ""
+    engines["hits"], engines["stale"], engines["context"] = ids(1), NOTE, ""
     assert hook(project, pattern="apply_discount") is None
     assert (project / ".code-intel" / ".staleness_warned").exists()
 
 
 def test_the_staleness_marker_lives_in_the_state_folder_not_the_revision(project: Path, engines, monkeypatch) -> None:
     rev = publish(project, monkeypatch)
-    engines["hits"], engines["stale"] = ids(1), (True, 3)
-    assert (hook(project, pattern="apply_discount") or "").startswith("Warning")
+    engines["hits"], engines["stale"] = ids(1), NOTE
+    assert (hook(project, pattern="apply_discount") or "").startswith(NOTE)
     assert (project / ".code-intel" / ".staleness_warned").exists()
     assert not (rev / ".staleness_warned").exists()
 
@@ -385,15 +380,10 @@ class _UnreadableIndex:
         raise OSError("unreadable index")
 
 
-@pytest.mark.parametrize("where", ["index", "behind_unknown"])
-def test_other_failures_are_swallowed_too(project: Path, engines, monkeypatch, where: str) -> None:
+def test_an_unreadable_index_is_swallowed_too(project: Path, engines, monkeypatch) -> None:
     engines["hits"] = ids(1)
-    if where == "index":
-        monkeypatch.setattr(search.bm25, "BM25Index", _UnreadableIndex)
-    else:
-        engines["stale"] = (True, None)  # fails on the comparison, after the marker is written
+    monkeypatch.setattr(search.bm25, "BM25Index", _UnreadableIndex)
     assert hook(project, pattern="apply_discount") is None
-    assert (project / ".code-intel" / ".staleness_warned").exists() == (where == "behind_unknown")
 
 
 def test_a_failure_is_logged_once_at_debug_with_its_traceback(project: Path, engines, caplog) -> None:
@@ -408,9 +398,9 @@ def test_a_failure_is_logged_once_at_debug_with_its_traceback(project: Path, eng
 def test_an_interrupt_is_not_swallowed(project: Path, engines, monkeypatch) -> None:
     engines["hits"] = ids(1)
 
-    def interrupted(project_dir: str, db_path: Path) -> tuple[bool, int]:
+    def interrupted(db_path: Path, project_dir: str) -> str:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(aug, "check_staleness", interrupted)
+    monkeypatch.setattr(aug, "staleness_note", interrupted)
     with pytest.raises(KeyboardInterrupt):
         hook(project, pattern="apply_discount")

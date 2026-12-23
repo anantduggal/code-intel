@@ -15,6 +15,7 @@ Phase 44 (v1.3 Self-Healing Graph): Foundation for incremental builds.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -66,6 +67,8 @@ class BuildManifest:
     # Absolute roots of the repositories the graph was built from; the MCP tools run git there.
     repo_root: str | None = None
     frontend_root: str | None = None
+    # A graph of several repositories: the commit each was at, by its folder ("" before its first commit).
+    repo_commits: dict[str, str] = field(default_factory=dict)
     # What the build read of each source file, by graph path (:func:`source_states`): the next incremental build
     # compares the files on disk with it. None when the build did not record it (an older one, several repositories).
     read_files: dict[str, FileState] | None = None
@@ -385,6 +388,16 @@ def create_manifest(
         repo_root=str(be_repo.resolve()),
         frontend_root=str(fe_repo.resolve()) if fe_repo and fe_repo.exists() else None,
     )
+
+
+def commits_of(repos: Iterable[Path]) -> dict[str, str]:
+    """The commit each repository is at, by its folder. One whose branch git cannot read is left out: it is still built,
+    and how old it is nobody can tell."""
+    commits: dict[str, str] = {}
+    for repo in repos:
+        with contextlib.suppress(RuntimeError):
+            commits[str(repo.resolve())] = _git_rev_parse(repo)
+    return commits
 
 
 def resolve_repo_root(db_path: Path, explicit: str | Path | None = None) -> Path:

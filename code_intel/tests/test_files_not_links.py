@@ -89,7 +89,7 @@ def test_the_reviews_cache_is_read_through_a_link_and_not_written(git_repo, tmp_
 
 @pytest.mark.parametrize("where", ["itself", "graphs/old/more"])
 def test_a_hook_leaves_no_mark_where_a_link_leads(tmp_path, monkeypatch, where):
-    monkeypatch.setattr(augmentation, "check_staleness", lambda *_args: (True, 3))
+    monkeypatch.setattr(augmentation, "staleness_note", lambda *_args: "Note: the graph is 3 commits behind HEAD.")
     repo, away = tmp_path / "repo", tmp_path / "away"
     repo.mkdir()
     _link(repo, where, away)

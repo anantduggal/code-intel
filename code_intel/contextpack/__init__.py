@@ -15,16 +15,16 @@ def pack(symbol: str, depth: int, budget: int, db: str, repo: str) -> None:
     Use a function, Class.method, path:name or full node id. Each numbered
     caller points to an earlier row. Check the cited lines in source.
     """
-    from code_intel.cli_graph.commands import open_graph, staleness_note
+    from code_intel.cli_graph.commands import _source_root, open_graph, staleness_note
     from code_intel.contextpack.callers import caller_pack
 
+    if note := staleness_note(db, _source_root(db, repo)):  # before the answer: the symbol may be newer than the graph
+        click.echo(note, err=True)
     with open_graph(db) as adapter:
         try:
             text = caller_pack(adapter, symbol, depth=depth, budget=budget)
         except ValueError as exc:
             raise click.UsageError(str(exc)) from exc
-    if note := staleness_note(db, repo):
-        click.echo(note, err=True)
     click.echo(text)
 
 

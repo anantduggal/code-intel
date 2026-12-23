@@ -10,16 +10,16 @@ Provides five resources exposing graph metadata:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-import subprocess
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
-from code_intel.mcp.staleness import check_staleness
+from code_intel.mcp.staleness import Built, built_from, changed_since, commits_behind, deadline, note_for
 
 logger = logging.getLogger(__name__)
 
@@ -270,63 +270,37 @@ def register_resources(
             lines.append("")
         return "\n".join(lines)
 
+    builds = built_from(db_path, repo_path, deadline()) if db_path else []
+
     @mcp.resource("repo://staleness")
     async def staleness_resource() -> str:
         """Index freshness: commits behind, changed files since last index."""
         if not db_path:
             return "# Staleness\n\nNo database path configured."
 
-        is_stale, commits_behind = check_staleness(repo_path, db_path)
-
-        lines = ["# Index Staleness", ""]
-        lines.append(f"- **Commits behind HEAD:** {commits_behind}")
-        lines.append(f"- **Stale:** {'Yes' if is_stale else 'No'}")
-
-        # Read last indexed commit from metadata
-        from code_intel.freshness.revisions import graph_dir
-
-        metadata_path = graph_dir(db_path) / "metadata.json"
-        if metadata_path.exists():
-            try:
-                with open(metadata_path) as f:
-                    metadata = json.load(f)
-                last_sha = metadata.get("last_indexed_commit", "unknown")
-                lines.append(f"- **Last indexed commit:** {last_sha}")
-            except (json.JSONDecodeError, OSError):
-                lines.append("- **Last indexed commit:** (error reading metadata)")
-        else:
-            lines.append("- **Last indexed commit:** (no metadata file)")
-
-        # List changed files since last index
-        if commits_behind > 0 and metadata_path.exists():
-            try:
-                with open(metadata_path) as f:
-                    metadata = json.load(f)
-                last_sha = metadata.get("last_indexed_commit")
-                if last_sha:
-                    result = subprocess.run(
-                        ["git", "diff", "--name-only", f"{last_sha}..HEAD"],
-                        cwd=repo_path,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                    if result.returncode == 0:
-                        changed = [f for f in result.stdout.strip().splitlines() if f]
-                        if changed:
-                            lines.append("")
-                            lines.append(f"### Changed Files ({len(changed)})")
-                            for fpath in changed[:50]:
-                                lines.append(f"- {fpath}")
-                            if len(changed) > 50:
-                                lines.append(f"- ...and {len(changed) - 50} more")
-            except (json.JSONDecodeError, OSError, subprocess.SubprocessError):
-                pass
-
-        return "\n".join(lines)
+        return await asyncio.to_thread(_staleness_markdown, builds)
 
     @mcp.resource("repo://context")
     async def context_resource() -> str:
         """Repository overview: repo name (counts moved to repo://schema)."""
         repo_name = Path(repo_path).name if repo_path else "unknown"
         return _build_context_markdown(adapter, repo_name)
+
+
+def _staleness_markdown(builds: list[Built]) -> str:
+    lines, until = ["# Index Staleness", ""], deadline()
+    if note := note_for(builds, until):
+        lines.append(f"- {note}")
+    if not builds:
+        lines += ["- **Built from commit:** not recorded", "- **Commits behind HEAD:** unknown"]
+    for built in builds:
+        behind, changed = commits_behind(built, until), changed_since(built, until)
+        if len(builds) > 1:
+            lines += ["", f"## {built.folder}", ""]
+        lines.append(f"- **Built from commit:** {built.commit or 'none yet'}")
+        lines.append(f"- **Commits behind HEAD:** {'unknown' if behind is None else behind}")
+        if changed:
+            lines += ["", f"### Changed Files ({len(changed)})", *(f"- {path}" for path in changed[:50])]
+            if len(changed) > 50:
+                lines.append(f"- ...and {len(changed) - 50} more")
+    return "\n".join(lines)

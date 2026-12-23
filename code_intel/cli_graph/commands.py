@@ -9,11 +9,12 @@ Each command opens the graph read-only, answers from the same cores as the MCP t
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 from typing import Any
 
 import click
+
+from code_intel.mcp.staleness import staleness_note
 
 _DEFAULT_DB = ".code-intel/graph.db"
 EXIT_AMBIGUOUS = 2
@@ -32,65 +33,59 @@ def open_graph(db: str) -> Any:
     return adapter
 
 
-def staleness_note(db: str, repo: str) -> str:
-    """'' when the graph was built at HEAD, else a one-line note."""
-    try:
-        from code_intel.freshness.revisions import graph_dir
-
-        manifest = json.loads((graph_dir(db) / "manifest.json").read_text())
-        built = manifest.get("be_commit_sha")
-        answer = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=repo, capture_output=True, text=True, timeout=10,
-                                check=False)
-        head, head_names_none = answer.stdout.strip(), answer.returncode == 1
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return ""
-    if built and head_names_none:
-        return f"Note: the graph is built at {built[:8]}, and HEAD names no commit; run `code-intel build --incremental` for current answers."
-    if built is None or not head or built == head:
-        return ""
-    if not built:
-        return "Note: the graph was built before the first commit; run `code-intel build --incremental` for current answers."
-    try:
-        n = subprocess.run(["git", "rev-list", "--count", f"{built}..{head}"], cwd=repo, capture_output=True,
-                           text=True, timeout=10, check=False).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        n = ""
-    behind = f"{n} commits behind HEAD" if n and n != "0" else f"built at {built[:8]}, HEAD is {head[:8]}"
-    return f"Note: the graph is {behind}; run `code-intel build --incremental` for current answers."
-
-
 def _emit_json(data: Any) -> None:
     click.echo(json.dumps(data, indent=2, default=str))
 
 
-def _resolve_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool) -> str:
+def _resolve_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool, db: str, repo: str) -> str:
     from code_intel.cli_graph.render import Out, render_candidates
     from code_intel.cli_graph.resolve import resolve
 
     res = resolve(adapter, symbol, pick=pick)
     if res.node_id:
         return res.node_id
-    if as_json:
-        _emit_json({"error": res.message, "candidates": res.candidates})
+    if as_json:  # with the note: the symbol may be newer than the graph
+        _emit_json(_with_note({"error": res.message, "candidates": res.candidates}, db, repo))
     elif res.candidates:
         render_candidates(Out(), res.message, res.candidates)
     else:
         click.echo(res.message, err=True)
+    if not as_json:
+        _note(db, repo)
     sys.exit(EXIT_AMBIGUOUS if res.candidates else 1)
 
 
 def _common(f: Any) -> Any:
     f = click.option("--db", default=_DEFAULT_DB, show_default=True, help="Graph database path")(f)
-    f = click.option("--repo", default=".", show_default=True, help="Repository root (for git and staleness)")(f)
+    f = click.option("--repo", default=".", show_default=True, help="Repository root, for git and the age of the graph; with --db, by default the one the build recorded")(f)
     f = click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")(f)
     return f
 
 
-def _note(db: str, repo: str, as_json: bool) -> None:
-    if not as_json:
-        note = staleness_note(db, repo)
-        if note:
-            click.echo(note, err=True)
+def _source_root(db: str, repo: str) -> str:
+    """The folder to check the graph against: ``--repo``; without it, for a graph given with ``--db``, the root the
+    build recorded, as the current folder can be any other."""
+    from pathlib import Path
+
+    from click.core import ParameterSource
+
+    from pipeline.fingerprint import resolve_repo_root
+
+    given = click.get_current_context().get_parameter_source
+    if given("repo") is ParameterSource.DEFAULT and given("db") is not ParameterSource.DEFAULT:
+        return str(resolve_repo_root(Path(db)))
+    return repo
+
+
+def _note(db: str, repo: str) -> None:
+    if note := staleness_note(db, repo):
+        click.echo(note, err=True)
+
+
+def _with_note(data: dict[str, object], db: str, repo: str) -> dict[str, object]:
+    """The answer as data, with the line about an old graph when there is one."""
+    note = staleness_note(db, repo)
+    return {**data, "staleness": note} if note else data
 
 
 @click.command()
@@ -108,12 +103,13 @@ def impact(symbol: str, depth: int | None, limit: int, pick: int | None, db: str
     from code_intel.cli_graph.render import Out, render_impact
 
     adapter = open_graph(db)
-    node_id = _resolve_or_exit(adapter, symbol, pick, as_json)
+    repo = _source_root(db, repo)
+    node_id = _resolve_or_exit(adapter, symbol, pick, as_json, db, repo)
     data = impact_data(adapter, node_id, depth=depth)
     if as_json:
-        _emit_json(data)
+        _emit_json(_with_note(data, db, repo))
         return
-    _note(db, repo, as_json)
+    _note(db, repo)
     render_impact(Out(), data, limit)
 
 
@@ -128,12 +124,13 @@ def callers(symbol: str, limit: int, pick: int | None, db: str, repo: str, as_js
     from code_intel.cli_graph.render import Out, render_callers
 
     adapter = open_graph(db)
-    node_id = _resolve_or_exit(adapter, symbol, pick, as_json)
+    repo = _source_root(db, repo)
+    node_id = _resolve_or_exit(adapter, symbol, pick, as_json, db, repo)
     data = callers_data(adapter, node_id)
     if as_json:
-        _emit_json(data)
+        _emit_json(_with_note(data, db, repo))
         return
-    _note(db, repo, as_json)
+    _note(db, repo)
     render_callers(Out(), data, limit)
 
 
@@ -148,10 +145,11 @@ def where(name: str, limit: int, db: str, repo: str, as_json: bool) -> None:
 
     adapter = open_graph(db)
     data = where_data(adapter, name, limit=limit)
+    repo = _source_root(db, repo)
     if as_json:
-        _emit_json(data)
+        _emit_json(_with_note(data, db, repo))
         return
-    _note(db, repo, as_json)
+    _note(db, repo)
     render_where(Out(), data)
     if not data["definitions"]:
         sys.exit(1)
@@ -179,10 +177,11 @@ def dead(path: str | None, possibly: bool, include_tests: bool, limit: int, lang
                          include_tests=include_tests, language=language, kind=kind)
     except BadArgument as exc:
         raise click.BadParameter(str(exc), param_hint="--language") from exc
+    repo = _source_root(db, repo)
     if as_json:
-        _emit_json(data)
+        _emit_json(_with_note(data, db, repo))
         return
-    _note(db, repo, as_json)
+    _note(db, repo)
     render_dead(Out(), data, limit, show_possibly=possibly)
 
 
@@ -208,9 +207,9 @@ def diff_impact(spec: str | None, depth: int, limit: int, db: str, repo: str, as
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
     if as_json:
-        _emit_json(report)
+        _emit_json(_with_note(report, db, repo))
         return
-    _note(db, repo, as_json)
+    _note(db, repo)
     render_report(Out(), report, limit)
 
 
