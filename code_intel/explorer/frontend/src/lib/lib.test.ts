@@ -3,12 +3,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { decodeHash, encodeHash, nameFromId, overlayKey } from "./hash.ts";
 import { computeLayout, extendLayout, fibonacciShell, targetRadius } from "./layout.ts";
+import { deadByStar } from "./dead.ts";
 import { whyEmpty } from "./empty.ts";
 import { lightenTowardWhite, regionsFor, stellarColor } from "./colors.ts";
 import { cypherForIds, cypherString, ID_CHUNK } from "../api/rpc.ts";
 import { firstShown, pathEdgeKeys, pathHops, pathTint, pickPath } from "./path.ts";
 import { PATH_COLORS } from "./colors.ts";
-import type { GraphData, GraphNode, TracePath, TraceResult, TraceStep } from "./types";
+import type { DeadSymbol, GraphData, GraphNode, TracePath, TraceResult, TraceStep } from "./types";
 
 test("hash routing round-trips galaxy, community and selected node", () => {
   assert.deepEqual(decodeHash(""), { view: { kind: "galaxy" }, nodeId: null, overlay: null });
@@ -169,4 +170,14 @@ test("a graph without a definition says why, whatever the cause", () => {
 test("a handful of nodes stands close together, and more nodes never get less room", () => {
   assert.ok(targetRadius(3) < 60);
   for (let n = 1; n < 300; n++) assert.ok(targetRadius(n + 1) >= targetRadius(n), String(n));
+});
+
+test("the dead-code list and its number are one: each flagged one is counted in its star or stands there by name", () => {
+  const one = (name: string, status: DeadSymbol["status"], communityId: string | null) => ({ id: name, name, kind: "Function", file_path: "a.py", start_line: 1, status, reason: "", communityId });
+  const flagged = [one("a", "dead", "star"), one("b", "suspected", "star"), one("c", "dead", "alone"), one("d", "deprecated", null), one("e", "dead", "other")];
+  const { counts, others } = deadByStar(flagged, new Set(["star", "other"]));
+  assert.deepEqual(counts, [{ id: "star", dead: 1, possibly: 1 }, { id: "other", dead: 1, possibly: 0 }]);
+  assert.deepEqual(others.map((d) => d.name), ["c", "d"]);
+  const stars = Array.from({ length: 450 }, (_, i) => `star ${i}`);
+  assert.equal(deadByStar(stars.map((s) => one(s, "dead", s)), new Set(stars)).counts.length, 450);
 });

@@ -5,6 +5,7 @@ Needs Chrome or Chromium. Where there is none the tests are skipped, except in C
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import socket
@@ -20,6 +21,7 @@ import uvicorn
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.db import KuzuAdapter
 from code_intel.explorer.app import create_serve_app
 from code_intel.tests import browser
 from code_intel.tests.browser import Browser, Page
@@ -67,10 +69,10 @@ def _served(db: Path) -> Iterator[str]:
 
 
 @contextmanager
-def _first_view(chrome: Browser, db: Path) -> Iterator[Page]:
+def _first_view(chrome: Browser, db: Path, address: str = "") -> Iterator[Page]:
     """The page of this graph once its first view is drawn."""
     with _served(db) as url:
-        page = chrome.open(url)
+        page = chrome.open(url + address)
         try:
             page.until("document.querySelector('[data-testid=hud]') && !document.body.innerText.includes('Mapping the galaxy')")
             assert "Could not load the graph" not in page.text(), page.text()
@@ -176,3 +178,49 @@ def test_a_browser_that_nobody_can_talk_to_is_ended(tmp_path: Path, monkeypatch:
     with pytest.raises(ConnectionRefusedError), one:
         pass
     assert one._process.poll() is not None
+
+
+def _flagged(db: Path) -> list[tuple[str, str]]:
+    """Name and status of what the build flagged, counted node by node."""
+    adapter = KuzuAdapter(db)
+    adapter.init_db(read_only=True)
+    try:
+        rows = adapter.query("MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Class', 'Method'] RETURN n.name, n.metadata")
+    finally:
+        adapter.close()
+    known = [(name, json.loads(metadata or "{}")) for name, metadata in rows]
+    return [
+        (name, at["dead_status"])
+        for name, at in known
+        if at.get("dead_reason") and at["dead_status"] in ("dead", "suspected", "deprecated")
+    ]
+
+
+def _dead_code_is_named(chrome: Browser, db: Path, names: set[str]) -> None:
+    """The number on top of the list is what the build flagged; each of *names* stands in it with its place, and a click selects it."""
+    flagged = _flagged(db)
+    assert names <= {name for name, _ in flagged}, flagged
+    with _first_view(chrome, db, "#/?dead") as page:
+        page.until("document.querySelector('[data-testid=dead-panel]')?.innerText.includes('confirmed dead')")
+        page.until("!document.querySelector('[data-testid=dead-panel]').innerText.includes('Finding dead code')")
+        said = page.text("[data-testid=dead-panel]")
+        sure = sum(status == "dead" for _, status in flagged)
+        assert f"{sure} confirmed dead {len(flagged) - sure} possibly dead" in said
+        assert not [name for name in names if not re.search(rf"\b{name} \w+\.py:\d+ ", said)], said
+        one = min(names)
+        page.click(one, "[data-testid=dead-panel] button span")
+        page.until(f"decodeURIComponent(location.hash).includes(':{one}:Function')")
+
+
+def test_dead_code_is_named_where_the_project_has_no_star(chrome: Browser, tmp_path: Path) -> None:
+    _dead_code_is_named(chrome, _project(tmp_path, {"shop.py": SHOP}), {"price", "total"})
+
+
+def test_dead_code_beside_a_star_is_named_also_after_an_update(chrome: Browser, tmp_path: Path) -> None:
+    used = SHOP + "\n\ndef receipt(cart):\n    return total(cart), price(cart[0])\n\n\nprint(receipt([]))\n"
+    db = _project(tmp_path, {"cart.py": used, "util.py": "def forgotten():\n    return 1\n"})
+    _dead_code_is_named(chrome, db, {"forgotten"})
+    (tmp_path / "util.py").write_text("def forgotten():\n    return 2\n\n\ndef also_forgotten():\n    return 3\n", encoding="utf-8")
+    updated = CliRunner().invoke(cli, ["build", "--incremental", "--repo", str(tmp_path), "--db", str(db)])
+    assert updated.exit_code == 0, updated.output
+    _dead_code_is_named(chrome, db, {"forgotten", "also_forgotten"})

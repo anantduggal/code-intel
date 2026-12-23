@@ -48,7 +48,8 @@ nothing to build time or to the MCP tools.
   the diff touches. In a community, its changed and at-risk members are pulled in and listed, each with the changes
   that reach it. It is the `diff_impact` tool's answer, drawn.
 - **Dead code.** Press `d` (or "Dead code" in the top bar). In the galaxy, stars light up by the share of their
-  members the build flagged as dead, and the side panel ranks the communities. In a community, confirmed-dead
+  members the build flagged as dead, and the side panel ranks the communities and lists by name what is in none of
+  them. In a community, confirmed-dead
   (red) and possibly-dead (amber) members light up, flagged ones that are off screen are pulled in, and the panel
   lists each with the reason the build gave. It selects exactly what the `dead_code` tool reports.
 - **Search.** Press `/` or Cmd/Ctrl+K for the header search. It resolves a name through the server's search engine
@@ -75,9 +76,10 @@ nothing to build time or to the MCP tools.
   as JSON (ranked, at most 2000 symbols, counts always complete): 110-200 ms for a hub on django.
 - What stands beside the stars comes from the bridge's `outside_groups` branch, once for each build of the graph: the
   choice between names, files and folders needs all definitions at once.
-- The dead-code overlay is two cypher queries using the `dead_code` tool's own filter (Function / Class / Method
-  nodes with a `dead_reason` and a dead, suspected or deprecated status): 48 ms for the galaxy counts and 19 ms for a
-  community on django, matching the tool's 225 confirmed and 5,457 possibly dead.
+- The dead-code overlay is one cypher query for all flagged definitions, using the `dead_code` tool's own filter (Function /
+  Class / Method nodes with a `dead_reason` and a dead, suspected or deprecated status), so its number and its list are one. With
+  6,000 of them (a made-up project) the list over the whole graph stands after 1.3 s and that of one community after 0.5 s; with
+  the 345 of umami or fewer the time is not felt (one Mac, headless Chrome).
 - The path overlay uses the bridge's `trace` branch: the `trace` tool's own search and ranking, returned as JSON
   whether or not that opt-in MCP tool is enabled (it only reads).
 - The changes overlay uses the bridge's `changes` branch. It runs `diff_impact`'s own pieces (the symbols the
