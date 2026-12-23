@@ -946,8 +946,9 @@ def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
     own_require = replaces_require(tree.root_node)
 
     for child in tree.root_node.children:
-        if child.type in ("lexical_declaration", "variable_declaration"):
-            imports.extend([] if own_require else _extract_require(child))
+        declaration = child.child_by_field_name("declaration") if child.type == "export_statement" else child
+        if declaration is not None and declaration.type in ("lexical_declaration", "variable_declaration"):
+            imports.extend([] if own_require else _extract_require(declaration))
             continue
         if child.type == "export_statement" and (reexport := _extract_reexport(child)) is not None:
             imports.append(reexport)
@@ -1036,7 +1037,7 @@ def _extract_dynamic_imports(tree: Tree) -> list[dict[str, Any]]:
     calls = QueryCursor(_import_query(tree.language)).captures(tree.root_node).get("call", [])
     for node in sorted(calls, key=lambda n: n.start_byte):
         parent, arguments = node.parent, node.child_by_field_name("arguments")
-        module = next(iter(arguments.named_children), None) if arguments is not None else None
+        module = next((a for a in arguments.named_children if a.type != "comment"), None) if arguments is not None else None
         if parent is None or module is None or module.type not in ("string", "template_string") or any(c.type == "template_substitution" for c in module.children):
             continue
         holder = parent.parent if parent.type == "await_expression" else None

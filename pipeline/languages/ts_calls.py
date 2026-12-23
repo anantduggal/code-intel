@@ -228,8 +228,10 @@ class TsCallTracer:
         for n in graph.iter_nodes():
             if n.file_path.startswith("frontend/"):
                 self.nodes_by_file[n.file_path].append(n)
-        self.built: dict[tuple[str, str], dict[Any, float]] = defaultdict(dict)  # (file, name) -> what its value is made with
+        # (file, name) -> what its value is made with: symbols, and names that are none
+        self.built: dict[tuple[str, str], dict[str | tuple[str, str], float]] = defaultdict(dict)
         self.reads: list[tuple[int, str, tuple[str, str]]] = []  # (line, user, (file, name)) of module-level names
+        self.walked: set[str] = set()
         self.pairs: set[tuple[str, str]] = set()
         for e in graph.iter_edges():
             if e.type in (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK) and e.source_id.startswith("frontend/"):
@@ -1115,8 +1117,6 @@ class TsCallTracer:
         every file is parsed and before any call is traced."""
         from pipeline.ts_parser import declared_method
 
-        # What an update keeps of the build before it: its members, without the edges of the files it reads again.
-        defined = None if files is None else {e.target_id for e in self.graph.get_edges(EdgeType.DEFINES)}
         for path in sorted(self.nodes_by_file):
             m = self.module(path) if files is None or path in files else None
             if m is None:
@@ -1127,11 +1127,7 @@ class TsCallTracer:
                 if owner is None:
                     continue
                 for name, member in info.typed.items():
-                    if name in info.methods and (defined is None or info.methods[name] in defined):
-                        continue
-                    if self.typed_signatures(info, name) is None:
-                        if (stale := info.methods.pop(name, None)) is not None:  # from the build before this update
-                            self.graph.remove_nodes({stale})
+                    if name in info.methods or self.typed_signatures(info, name) is None:
                         continue
                     node = declared_method(member, m.tree.root_node.text, owner)
                     self.graph.add_node(node)
@@ -1150,8 +1146,7 @@ class TsCallTracer:
             m = self.module(path)
             if m is None:
                 continue
-            w = _Walker(self, m)
-            w.run()
+            w = self._walk(m)
             w.link_possible()
             for e in w.edges:
                 self.graph.add_edge(e)
@@ -1159,6 +1154,22 @@ class TsCallTracer:
         added += self._link_module_values()
         self._link_constructors()
         return added
+
+    def _walk(self, m: Module) -> _Walker:
+        self.walked.add(m.path)
+        walker = _Walker(self, m)
+        walker.run()
+        return walker
+
+    def _built(self, key: tuple[str, str]) -> dict[str | tuple[str, str], float]:
+        """What the value of a module-level name is made with. The graph keeps that for symbols only, so a file that an
+        update leaves as it is gets walked for its other names; its own links are in the graph already."""
+        m = self.module(key[0]) if key[0] not in self.walked else None
+        if m is not None:
+            reads, self.reads = self.reads, []
+            self._walk(m)
+            self.reads = reads
+        return self.built.get(key, {})
 
     def _link_module_values(self) -> int:
         """``const api = make()`` runs when the module loads, so the file calls ``make``. The value depends on ``make``
@@ -1196,7 +1207,7 @@ class TsCallTracer:
         """The symbols the value of a module-level name is made with, through names that are no symbols."""
         seen.add(key)
         out: dict[str, float] = {}
-        for used, confidence in self.built.get(key, {}).items():
+        for used, confidence in self._built(key).items():
             if isinstance(used, str):
                 out[used] = confidence
             elif (constant := self.constant(used)) is not None:

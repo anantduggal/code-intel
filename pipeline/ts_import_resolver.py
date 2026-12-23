@@ -120,6 +120,22 @@ def _link_imports(
     node.metadata = {**kept, "dead_code_refs": sorted(used)} if used else kept  # an import is no call, but what it names is not dead
 
 
+def imports_that_move(graph: KnowledgeGraph, before: list[Node], now: list[Node], frontend_root: Path) -> set[str]:
+    """The files of *graph* with an import that leads elsewhere among the files *now* than among those *before*. A file that
+    comes or goes can do that to any import: it is its target, wins over its target, or makes the answer ambiguous. No
+    source is opened: the graph keeps what a file imports."""
+    was, new = (ModuleResolver(frontend_root, [n.file_path.removeprefix("frontend/") for n in files]) for files in (before, now))
+    moved: set[str] = set()
+    for node in frontend_files(graph, None):
+        importing = node.file_path.removeprefix("frontend/")
+        for item in (node.metadata or {}).get("imports", []):
+            asked = item["source"], importing, item.get("loaded_by")
+            if was.resolve(*asked) != new.resolve(*asked):
+                moved.add(node.file_path)
+                break
+    return moved
+
+
 # Node kinds to probe when looking up a symbol in a file
 _SYMBOL_KINDS = [
     NodeKind.FUNCTION,
