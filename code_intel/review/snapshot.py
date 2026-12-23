@@ -89,6 +89,9 @@ def tree_id(repo: Path, sha: str) -> str:
 
 
 def tracked_at(repo: Path, sha: str) -> list[str]:
+    """The files of one side of a change: a commit's, or those of the working tree."""
+    if sha == WORKTREE:
+        return tracked_worktree(repo)
     out = str(git(repo, "ls-tree", "-r", "-z", "--name-only", sha))
     return [f for f in out.split("\x00") if f]
 

@@ -732,12 +732,12 @@ def _depends(repo: Path, report: Report, diff: str) -> str:
 def _grep(repo: Path, head: str, name: str) -> list[str]:
     """``- path:line: text`` for each line at *head* that names *name* and does not define it."""
     try:
-        out = git(repo, "grep", "-n", "-w", "-I", name, head if head != WORKTREE else "HEAD", "--", "*.py")
+        out = git(repo, "grep", "-n", "-w", "-I", *(["--untracked", name] if head == WORKTREE else [name, head]), "--", "*.py")
     except RuntimeError:
         return []  # git grep exits 1 when nothing matches
     rows = []
     for hit in str(out).splitlines():
-        _, path, line, text = [*hit.split(":", 3), "", "", ""][:4]
+        path, line, text = [*hit.removeprefix(f"{head}:").split(":", 2), "", ""][:3]
         if not re.match(rf"\s*(async\s+)?def\s+{re.escape(name)}\b", text):
             rows.append(f"- {path}:{line}: {text.strip()[:160]}")
     return rows

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from code_intel.review.cited import sides
 from code_intel.review.latency import in_order
 
 if TYPE_CHECKING:
@@ -489,13 +490,7 @@ def _around(repo: Path, report: Report, path: str, line: int | None, side: str =
     if line is None:
         return ""
     base = side == "LEFT"
-    if report.context is not None:
-        lines = (report.context.base if base else report.context.head).lines(path)
-    else:
-        from code_intel.review.snapshot import git
-
-        sha = report.base_sha if base else report.head_sha
-        lines = str(git(repo, "show", f"{sha}:{path}", check=False)).splitlines()
+    lines = sides(report, repo)("base" if base else "head", path)
     lo, hi = max(1, line - VERIFY_LINES), min(len(lines), line + VERIFY_LINES)
     if base:
         rows = [f"{'b' + str(n):>5}  {lines[n - 1]}" for n in range(lo, hi + 1)]
