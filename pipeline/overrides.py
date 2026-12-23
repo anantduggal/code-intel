@@ -16,13 +16,17 @@ from __future__ import annotations
 import builtins
 import functools
 import importlib
+import importlib.util
 import logging
+import os
 import re
 import sys
+import sysconfig
 import warnings
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, NamedTuple
+from types import ModuleType
+from typing import NamedTuple
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -36,13 +40,10 @@ _NO_INTROSPECT = frozenset(
     {
         "antigravity",
         "this",
-        "__hello__",
-        "__phello__",
         "idlelib",
         "turtle",
         "turtledemo",
         "tkinter",
-        "__main__",
     }
 )
 
@@ -218,13 +219,37 @@ def _stdlib_methods(dotted: str) -> frozenset[str] | None:
     The names come from the namespaces along the class's MRO, not dir(): a metaclass may narrow dir(), as Enum's does
     to the members, which hid the hooks the base calls (``_generate_next_value_``, ``_missing_``)."""
     parts = dotted.split(".")
-    if parts[0] != "builtins" and (parts[0] not in sys.stdlib_module_names or parts[0] in _NO_INTROSPECT):
-        return None
     for cut in range(len(parts) - 1, 0, -1):  # the longest importable module prefix, then attributes
+        if not _importable(parts[:cut]):
+            continue
         obj = _import_attribute(".".join(parts[:cut]), parts[cut:])
         if obj is not None:
             return _class_attributes(obj) if isinstance(obj, type) else None
     return None
+
+
+def _importable(module: list[str]) -> bool:
+    """Whether the dotted name is that of a public stdlib module, so that importing it only defines things. The code that
+    is read chooses the name. A name with a leading underscore, in any part, is an internal one (PEP 8): a ``__main__``
+    is a program that starts when it is imported, others load a library of the system."""
+    public = not any(part.startswith("_") for part in module)
+    return public and module[0] in sys.stdlib_module_names and module[0] not in _NO_INTROSPECT and _comes_with_python(module[0])
+
+
+@functools.cache
+def _comes_with_python(name: str) -> bool:
+    """Whether the top module *name* is found, and it is not run for that, in the interpreter or in its own folders. A name
+    of the stdlib that this machine lacks (winreg) can be a file of the repository, where that is on the import path."""
+    try:
+        spec = importlib.util.find_spec(name)
+    except (ImportError, ValueError):
+        return False
+    if spec is None or spec.origin in ("built-in", "frozen"):
+        return spec is not None
+    compiled = sysconfig.get_path("platstdlib", vars={"platbase": sys.base_exec_prefix})  # not that of a virtualenv
+    folders = (sysconfig.get_path("stdlib"), compiled, os.path.join(compiled, "lib-dynload"))
+    at = [*(spec.submodule_search_locations or ()), spec.origin or ""][0]  # the folder of a package, else the file
+    return os.path.realpath(os.path.dirname(at)) in {os.path.realpath(folder) for folder in folders}
 
 
 def _class_attributes(cls: type) -> frozenset[str]:
@@ -233,14 +258,25 @@ def _class_attributes(cls: type) -> frozenset[str]:
     return frozenset(n for n in names if not (n.startswith("__") and n.endswith("__")))
 
 
-def _import_attribute(module: str, attrs: list[str]) -> Any:
+def _import_attribute(module: str, attrs: list[str]) -> object:
+    """What *attrs* name in the stdlib module, None when they name nothing."""
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # deprecated stdlib modules warn on import
-            obj: Any = importlib.import_module(module)
-        for attr in attrs:
-            obj = getattr(obj, attr)
-    except Exception:  # noqa: BLE001 - unimportable, or no such attribute: the caller tries a shorter module prefix
-        logger.debug("no %s in stdlib module %s", ".".join(attrs) or "module", module, exc_info=True)
+            obj: object = importlib.import_module(module)
+            for attr in attrs:
+                obj = _named(obj, attr)
+    except (Exception, SystemExit):  # noqa: BLE001 - unimportable: the caller tries a shorter module prefix
+        logger.debug("cannot read %s of stdlib module %s", ".".join(attrs) or "it", module, exc_info=True)
         return None
     return obj
+
+
+def _named(obj: object, name: str) -> object:
+    """What *name* is in a module or a class, None for any other object. It is looked up and not asked for with getattr,
+    which runs code: the code that is read chooses the name, and ctypes.cdll loads the library of any name it is asked for.
+    Only a name that a module itself lists is asked for, since some load a class no sooner (concurrent.futures)."""
+    if isinstance(obj, ModuleType) and name in getattr(obj, "__all__", ()):
+        return getattr(obj, name)
+    spaces = obj.__mro__ if isinstance(obj, type) else (obj,) if isinstance(obj, ModuleType) else ()
+    return next((vars(space)[name] for space in spaces if name in vars(space)), None)
