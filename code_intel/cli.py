@@ -79,7 +79,7 @@ from search.build import default_source_roots, write_embedding_index, write_sear
 from search.local_embed import DEFAULT_MODEL as DEFAULT_EMBED_MODEL
 from search.local_embed import MODEL_ENV as EMBED_MODEL_ENV
 from search.local_embed import MODELS as EMBED_MODELS
-from search.local_embed import load_local_embedder
+from search.local_embed import load_local_embedder, turned_off
 from search.text_repr import generate_text_representations
 
 DEFAULT_DB_PATH = ".code-intel/graph.db"
@@ -166,9 +166,9 @@ def _semantic_search_off_note() -> str:
     Empty when the user turned local embeddings off (CODE_INTEL_EMBED_MODEL=off): they chose it, so no note.
     The checks are the ones ``load_local_embedder`` makes, without loading anything.
     """
-    name = os.environ.get(EMBED_MODEL_ENV, DEFAULT_EMBED_MODEL)
-    if name.lower() in ("", "none", "off"):
+    if turned_off(os.environ):
         return ""
+    name = os.environ.get(EMBED_MODEL_ENV, DEFAULT_EMBED_MODEL)
     if name not in EMBED_MODELS:
         why, step = f"{EMBED_MODEL_ENV}={name!r} is not a supported model", "code-intel models list"
     elif importlib.util.find_spec("fastembed") is None:

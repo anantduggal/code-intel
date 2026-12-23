@@ -20,7 +20,7 @@ code-intel serve                           # `search` is now hybrid: exact names
 
 | variable | default | meaning |
 |---|---|---|
-| `CODE_INTEL_EMBED_MODEL` | `ibm-granite/granite-embedding-small-english-r2` | model to use; `off` disables local embeddings |
+| `CODE_INTEL_EMBED_MODEL` | `ibm-granite/granite-embedding-small-english-r2` | model to use; `off` disables local embeddings, for builds and for searches. A graph that has a Gemini index is then searched with Gemini, where the `embeddings` extra is installed and its credentials are set |
 | `CODE_INTEL_MODEL_DIR` | `~/.cache/code-intel/models` | where model files live (fastembed cache layout) |
 | `CODE_INTEL_MODEL_DOWNLOAD` | unset | `1` lets `build` download a missing model; otherwise only `models pull` does |
 | `CODE_INTEL_EMBED_THREADS` | all cores | onnxruntime threads |
