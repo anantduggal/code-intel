@@ -603,6 +603,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The explorer's page is checked with every change to it.** The page lies in the repository as it was built, and nothing compared it
+  with its source or ran its tests. GitHub now does both, so a page that nobody built again cannot be released.
 - **Every command works in any folder of a repository, on the graph of the repository it is about.** Typed below the top, `code-intel build`
   said that this is no git repository, and every question found no graph. Now the repository is the nearest `.code-intel.toml` that lists
   some, else git's, and a file that is typed is the one that lies there: `dead routes.py`, `impact ../cart.py`. And `--repo OTHER` without
