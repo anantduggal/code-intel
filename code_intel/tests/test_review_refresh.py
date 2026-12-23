@@ -102,7 +102,10 @@ def test_worktree_adds_untracked_sources_without_publishing_a_dirty_graph(git_re
     assert len(list(cache.glob("*.pickle"))) == 1
 
 
-@pytest.mark.parametrize(("path", "reason"), [(".gitattributes", "export rules"), ("new.ts", "changed language")])
+@pytest.mark.parametrize(
+    ("path", "reason"),
+    [(".gitattributes", "export rules"), ("main.go", "changed language"), ("new.ts", "the first or the last TypeScript")],
+)
 def test_unsupported_edits_explain_the_full_build(git_repo, path, reason):
     repo, _, _, base = _history(git_repo)
     repo.write(path, "")
@@ -344,3 +347,185 @@ def test_the_head_edit_follows_a_module_that_binds_an_imported_name_elsewhere(gi
     calls = {e.target_id for e in after.graph.iter_edges() if e.type == EdgeType.CALLS and e.source_id == "probe/c.py:go:Function"}
     assert calls == {"probe/other.py:n:Function"}
     assert _shape(after.graph) == _clean(repo, head)
+
+
+_WEB = {
+    "tsconfig.json": '{"compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/lib/*"]}}}\n',
+    "src/lib/price.ts": "export function price() {\n  return 1\n}\n",
+    "src/cart.ts": "import { price } from '@lib/price'\n\nexport class Cart {\n  total() {\n    return price() + price()\n  }\n}\n",
+    "src/page.tsx": "import { Cart } from './cart'\n\nexport function Page() {\n  return new Cart().total()\n}\n",
+    "src/other.ts": "export const other = () => 1\n",
+    "shop/cart.py": "def total():\n    return price()\n\n\ndef price():\n    return 1\n",
+}
+# What a component is wrapped in is called where the file is parsed, before the tracer comes to any call: here to those of aisle.ts
+_WRAPPED = {
+    "src/aisle.ts": "import { price } from '@lib/price'\n\nexport function aisle() {\n  return price()\n}\n",
+    "src/view.tsx": "import { memo } from 'react'\n\nfunction Row() {\n  return <i />\n}\n\nexport const View = memo(Row)\n\nexport const Next = memo(Row)\n",
+}
+
+
+def _renamed(repo):
+    repo.write("src/lib/price.ts", "export function cost() {\n  return 2\n}\n\nexport function price() {\n  return cost()\n}\n")
+
+
+def _import_moves(repo):
+    repo.write("src/lib/tax.ts", "export function price() {\n  return 3\n}\n")
+    repo.write("src/cart.ts", _WEB["src/cart.ts"].replace("@lib/price", "@lib/tax"))
+
+
+def _file_goes(repo):
+    repo.remove("src/lib/price.ts")
+
+
+def _file_moves(repo):
+    repo.move("src/lib/price.ts", "src/lib/money.ts")
+    repo.write("src/cart.ts", _WEB["src/cart.ts"].replace("@lib/price", "@lib/money"))
+
+
+def _both_languages(repo):
+    repo.write("shop/cart.py", "def total():\n    return price() + price()\n\n\ndef price():\n    return 2\n")
+    repo.write("src/other.ts", "import { price } from '@lib/price'\n\nexport const other = () => price()\n")
+
+
+def _first_user(repo):
+    """``other`` is used by nobody before: what dead code said of its file goes without a trace."""
+    repo.write(
+        "src/page.tsx",
+        _WEB["src/page.tsx"].replace("return new", "other()\n  return new").replace("import", "import { other } from './other'\nimport", 1),
+    )
+
+
+@pytest.mark.parametrize("change", [_renamed, _import_moves, _file_goes, _file_moves, _both_languages, _first_user])
+def test_a_typescript_change_gives_the_graph_of_a_full_build(git_repo, tmp_path, change):
+    repo = git_repo()
+    for path, text in (_WEB | _WRAPPED).items():
+        repo.write(path, text)
+    base = repo.commit("shop")
+    change(repo)
+    head = repo.commit("change")
+    events = []
+    with SnapshotBuilder(repo.path, tmp_path / "cache", events.append) as builder:
+        before, after, _ = builder.pair(base, head)
+    assert f"Review graph refreshed from {base[:12]} to {head[:12]}" in events, events
+    assert _shape(before.graph) == _clean(repo, base)  # the base is not touched
+    assert _shape(after.graph) == _clean(repo, head)
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        ("tsconfig.json", '{"compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["src/*"]}}}\n'),
+        ("src/tsconfig.json", "{}\n"),
+        ("config/base.json", '{"compilerOptions": {"strict": false}}\n'),  # what web/tsconfig.json extends
+        ("package.json", '{"name": "shop", "imports": {"#price": "./src/lib/price.ts"}}\n'),
+    ],
+)
+def test_a_project_file_that_decides_imports_asks_for_a_full_build(git_repo, tmp_path, path, text):
+    """Known from what the base's build looked for, also when the base came out of the cache."""
+    repo = git_repo()
+    more = {
+        "config/base.json": "{}\n",
+        "web/tsconfig.json": '{"extends": "../config/base.json"}\n',
+        "web/a.ts": "import { b } from 'b'\n\nexport const a = () => b()\n",
+        "web/b.ts": "export const b = () => 1\n",
+    }
+    for file, code in (_WEB | more).items():
+        repo.write(file, code)
+    base = repo.commit("shop")
+    repo.write(path, text)
+    head = repo.commit("change")
+    with SnapshotBuilder(repo.path, tmp_path / "cache") as builder:
+        builder.at(base)
+    events = []
+    with SnapshotBuilder(repo.path, tmp_path / "cache", events.append) as builder:
+        _, after, _ = builder.pair(base, head)
+    assert events[0].startswith("Review graph cache hit") and f"({path} changed, which decides links" in events[1]
+    assert _shape(after.graph) == _clean(repo, head)
+
+
+_CONSTRUCTED = {
+    "shop/cart.py": "class Cart:\n    def __init__(self):\n        self.lines = []\n\n\ndef new():\n    return Cart()\n",
+    "shop/order.py": "from shop.cart import new\n\n\ndef order():\n    return new()\n",
+    "src/cart.ts": "export class Cart {\n  constructor(readonly lines: string[]) {}\n}\n\nexport const make = () => new Cart([])\n",
+    "src/page.ts": "import { make } from './cart'\n\nexport function page() {\n  return make()\n}\n",
+    "a/first.ts": "import { make } from '../src/cart'\n\nexport const first = () => make()\n",
+}
+
+
+@pytest.mark.parametrize("path", ["shop/order.py", "src/page.ts"])
+def test_the_links_to_constructors_come_after_the_calls_as_in_a_full_build(git_repo, path):
+    repo = git_repo()
+    for file, code in _CONSTRUCTED.items():
+        repo.write(file, code)
+    base = repo.commit("shop")
+    repo.write(path, _CONSTRUCTED[path] + "\n")
+    head = repo.commit("a line")
+    events = []
+    with SnapshotBuilder(repo.path, log=events.append) as builder:
+        _, after, _ = builder.pair(base, head)
+    assert f"Review graph refreshed from {base[:12]} to {head[:12]}" in events
+    assert _shape(after.graph) == _clean(repo, head)
+
+
+_OPEN = {
+    "shop/app.py": "class Client:\n    pass\n\n\nclass App:\n    client_class = Client\n\n    def client(self):\n        return self.client_class()\n",
+    "shop/store.py": "class Store:\n    def load(self):\n        return self.read()\n\n    def read(self):\n        return 1\n",
+    "shop/till.py": "from shop.store import Store\n\n\nclass Till(Store):\n    def read(self):\n        return 2\n",
+    "shop/other.py": "def other():\n    return 1\n",
+}
+
+
+@pytest.mark.parametrize("path", _OPEN)
+def test_what_an_open_call_may_run_comes_after_the_overrides_as_in_a_full_build(git_repo, path):
+    repo = git_repo()
+    for file, code in _OPEN.items():
+        repo.write(file, code)
+    base = repo.commit("shop")
+    repo.write(path, _OPEN[path] + "\n")
+    head, events = repo.commit("a line"), []
+    with SnapshotBuilder(repo.path, log=events.append) as builder:
+        _, after, _ = builder.pair(base, head)
+    assert f"Review graph refreshed from {base[:12]} to {head[:12]}" in events
+    kinds = ["dispatch_of" in e.metadata for e in after.graph.iter_edges() if e.metadata.get("resolution_tier") == "override_dispatch"]
+    assert kinds == [True, False]  # the file of the open call comes first by name
+    assert _shape(after.graph) == _clean(repo, head)
+
+
+_ASKED = {
+    "shop/api.py": "from flask import Flask\n\napp = Flask(__name__)\n\n\n@app.get('/api/price')\ndef price():\n    return '1'\n",
+    "shop/report.py": "from shop.api import price\n\n\ndef report():\n    return price()\n",
+    "tests/test_api.py": "from shop.api import app\n\n\ndef test_price():\n    assert app.test_client().get('/api/price').data == b'1'\n",
+    "a/first.ts": "export const first = () => fetch('/api/price')\n",
+    "web/page.ts": "import { first } from '../a/first'\n\nexport async function page() {\n  await first()\n  return fetch('/api/price')\n}\n",
+}
+
+
+@pytest.mark.parametrize("path", ["shop/report.py", "tests/test_api.py", "a/first.ts", "web/page.ts"])
+def test_the_requests_of_a_frontend_come_after_the_routes_as_in_a_full_build(git_repo, path):
+    repo = git_repo()
+    for file, code in _ASKED.items():
+        repo.write(file, code)
+    base = repo.commit("shop")
+    repo.write(path, _ASKED[path] + "\n")
+    head = repo.commit("a line")
+    events = []
+    with SnapshotBuilder(repo.path, log=events.append) as builder:
+        _, after, _ = builder.pair(base, head)
+    assert f"Review graph refreshed from {base[:12]} to {head[:12]}" in events
+    asked = {e.metadata.get("resolution_tier") for e in after.graph.iter_edges() if e.target_id == "shop/api.py:price:Function"}
+    assert {"test_client", "request"} <= asked
+    assert _shape(after.graph) == _clean(repo, head)
+
+
+@pytest.mark.parametrize("folder", ["shop", "src/lib"])
+def test_the_worktree_holds_files_that_git_archive_leaves_out(git_repo, folder):
+    """The base is read from an archive, the worktree as it is: a file can be new to the graph and in no diff."""
+    repo = git_repo()
+    for file, code in _WEB.items():
+        repo.write(file, code)
+    repo.write(".gitattributes", f"{folder}/** export-ignore\n")
+    base = repo.commit("shop")
+    repo.write("src/other.ts", "export const other = () => 2\n")
+    with SnapshotBuilder(repo.path) as builder:
+        _, dirty, _ = builder.pair(base, WORKTREE)
+    assert _shape(dirty.graph) == _clean(repo, WORKTREE)

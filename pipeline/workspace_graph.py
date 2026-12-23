@@ -174,7 +174,7 @@ class _Move:
         metadata = node.metadata
         if not self.fold_frontend or not metadata or "repo" not in metadata:
             return metadata
-        return {key: value for key, value in metadata.items() if key != "repo"}
+        return {key: value for key, value in metadata.items() if key != "repo"} or None  # none, as dead code leaves it
 
     def edge(self, edge: Edge) -> tuple[str, str] | None:
         """The moved (source, target), or None when an end has no node or the move folded two nodes into one.

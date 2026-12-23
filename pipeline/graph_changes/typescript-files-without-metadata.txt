@@ -1,0 +1,1 @@
+A TypeScript file about which nothing is noted has no metadata. It had an empty one in a full build and none after an update.

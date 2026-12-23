@@ -26,19 +26,18 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, NamedTuple, Self
 
 from code_intel.freshness.revisions import LinkedState, refuse_links
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
-from code_intel.review.cache_versions import compatible_versions
 from code_intel.review.scratch import ScratchDir, stop_waits
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_listed, stored
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
 from pipeline.build_memory import build_collection_interval
 from pipeline.parse_cache import release_build_trees, with_parse_session
-from pipeline.repo_files import noted, noting_reads
+from pipeline.repo_files import LookedFor, noted, noting_reads
 from pipeline.scan import leads_out
 
 if TYPE_CHECKING:
@@ -236,10 +235,24 @@ def _code_version() -> str:
     return h.hexdigest()[:12]
 
 
+#: A graph, and what its build asked for besides source files (:class:`pipeline.repo_files.RepoReads`, ``links``).
+_Built = tuple[KnowledgeGraph, LookedFor]
+
+
 @dataclass(frozen=True)
 class _Seed:
     sha: str
     graph: KnowledgeGraph
+    asked: LookedFor
+
+
+class Side(NamedTuple):
+    """One commit of a review. ``asked``: the files besides its source whose text or presence decided links (``tsconfig.json``)."""
+
+    graph: KnowledgeGraph
+    files: list[str]
+    seconds: float
+    asked: dict[str, list[str]]
 
 
 class SnapshotBuilder:
@@ -262,17 +275,17 @@ class SnapshotBuilder:
         self.close()
 
     def at(self, ref: str, *, seed: Snapshot | None = None) -> Snapshot:
-        source = _Seed(seed.sha, seed.graph) if seed is not None and seed.sha != WORKTREE else None
+        source = _Seed(seed.sha, seed.graph, seed.asked) if seed is not None and seed.sha != WORKTREE else None
         if ref == WORKTREE:
             files = sorted(set(tracked_worktree(self.repo)))
             hidden = hidden_files(self.repo)
             root = lay_out(self.repo, self._scratch.path / "working-files") if hidden else self.repo  # the parsers read the folder
-            graph = _derive(self.repo, WORKTREE, root, files, source, self.log)
-            return Snapshot(ref, WORKTREE, root, graph, files, copied=self.repo if hidden else None, hidden=hidden)
+            graph, asked = _derive(self.repo, WORKTREE, root, files, source, self.log)
+            return Snapshot(ref, WORKTREE, root, graph, files, copied=self.repo if hidden else None, hidden=hidden, asked=asked)
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
-        graph, files, _ = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, source)
-        return Snapshot(ref, sha, root, graph, files, repo=self.repo)
+        side = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, source)
+        return Snapshot(ref, sha, root, side.graph, side.files, repo=self.repo, asked=LookedFor.from_json(side.asked))
 
     def pair(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         """Both sides of a review, and each side's build seconds (``graphs_at_once`` 1 when they built in parallel).
@@ -289,7 +302,7 @@ class SnapshotBuilder:
             for sha in shas:
                 with stop_waits():  # else one that runs and is not noted yet outlives the review
                     procs.append(self._start_side(sha))
-            (bgraph, bfiles, bsecs), (hgraph, hfiles, hsecs) = (self._finish_side(*p) for p in procs)
+            before, after = (self._finish_side(*p) for p in procs)
         except BaseException:  # stopped (SIGTERM's SystemExit) or a side failed: no side outlives the review's scratch
             with stop_waits():  # another stop would leave the sides that are still to be ended
                 for _sha, proc, _work in procs:
@@ -297,9 +310,9 @@ class SnapshotBuilder:
                         proc.kill()
                         proc.wait()
             raise
-        return (Snapshot(base, shas[0], self._scratch.path / shas[0], bgraph, bfiles, repo=self.repo),
-                Snapshot(head, shas[1], self._scratch.path / shas[1], hgraph, hfiles, repo=self.repo),
-                {"base_graph_s": bsecs, "head_graph_s": hsecs, "graphs_at_once": 1})
+        return (Snapshot(base, shas[0], self._scratch.path / shas[0], before.graph, before.files, repo=self.repo),
+                Snapshot(head, shas[1], self._scratch.path / shas[1], after.graph, after.files, repo=self.repo),
+                {"base_graph_s": before.seconds, "head_graph_s": after.seconds, "graphs_at_once": 1})
 
     def _start_side(self, sha: str) -> tuple[str, subprocess.Popen[bytes], Path]:
         work = self._scratch.path / f"side-{sha}"
@@ -313,13 +326,13 @@ class SnapshotBuilder:
         argv = [sys.executable, "-P", "-m", "code_intel.review.side", str(work / "args.json"), str(work / "side.pickle")]
         return sha, subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE), work
 
-    def _finish_side(self, sha: str, proc: subprocess.Popen[bytes], work: Path) -> tuple[KnowledgeGraph, list[str], float]:
+    def _finish_side(self, sha: str, proc: subprocess.Popen[bytes], work: Path) -> Side:
         _, err = proc.communicate()
         if proc.returncode != 0:
             raise RuntimeError(f"building the graph of {sha[:12]} failed (rc {proc.returncode}): "
                                f"{err.decode(errors='replace').strip()[-400:]}")
         with open(work / "side.pickle", "rb") as f:
-            return GraphReader(f).load()
+            return Side(*GraphReader(f).load())
 
     def _in_turn(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         sides: list[Snapshot] = []
@@ -344,7 +357,7 @@ def _quiet(_message: str) -> None:
 
 
 def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, version: str,
-                log: Callable[[str], None] = _quiet, seed: _Seed | None = None) -> tuple[KnowledgeGraph, list[str], float]:
+                log: Callable[[str], None] = _quiet, seed: _Seed | None = None) -> Side:
     """One commit of *repo*, extracted into *root*: its files, its graph (built, or read from *cache_dir*) and the
     seconds that took. A module function, so a worker process can run it for one side of a review."""
     t = time.perf_counter()
@@ -352,15 +365,16 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         root.mkdir(parents=True)
         extract(repo, sha, root)
     files = [f for f in tracked_at(repo, sha) if (root / f).is_file()]  # export-ignore'd files are absent
-    return _cached(repo, sha, root, files, cache_dir, version, log, seed), files, round(time.perf_counter() - t, 3)
+    graph, asked = _cached(repo, sha, root, files, cache_dir, version, log, seed)
+    return Side(graph, files, round(time.perf_counter() - t, 3), asked.to_json())
 
 
-def _load(path: Path) -> KnowledgeGraph | None:
+def _load(path: Path) -> _Built | None:
     try:
         with path.open("rb") as f:
-            graph = GraphReader(f).load()
+            graph, asked = GraphReader(f).load()
         if isinstance(graph, KnowledgeGraph):
-            return graph
+            return graph, LookedFor.from_json(asked)
     except FileNotFoundError:
         return None
     except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, TypeError, ValueError) as exc:
@@ -389,43 +403,42 @@ def _nearest(repo: Path, sha: str, cache: Path, version: str) -> _Seed | None:
     cached = {p.name.split("-", 1)[0]: p for p in cache.glob(f"*-{version}.pickle")}
     if cached:
         for commit, tree in _ancestors(repo, sha):
-            if tree in cached and (graph := _load(cached.pop(tree))) is not None:
-                return _Seed(commit, graph)
+            if tree in cached and (built := _load(cached.pop(tree))) is not None:
+                return _Seed(commit, *built)
     return None
 
 
+@noting_reads
 def _derive(repo: Path, sha: str, root: Path, files: list[str], seed: _Seed | None,
-            log: Callable[[str], None]) -> KnowledgeGraph:
+            log: Callable[[str], None]) -> _Built:
     reason = "no compatible cached ancestor"
     if seed is not None:
         if seed.sha == sha:
-            return seed.graph
+            return seed.graph, seed.asked
         from code_intel.review.refresh import update
 
-        result = update(repo, seed.sha, sha, seed.graph, root, files, log)
+        result = update(repo, seed.sha, sha, seed.graph, seed.asked, root, files, log)
         if isinstance(result, KnowledgeGraph):
             log(f"Review graph refreshed from {seed.sha[:12]} to {sha[:12]}")
-            return result
+            return result, noted().links.merge(seed.asked)
         reason = result.reason
     message = f"Full review build for {sha[:12]} ({reason})"
     logger.info(message)
     log(message)
-    return build_graph(root, files, log)
+    return build_graph(root, files, log), noted().links
 
 
 def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path | None, version: str,
-            log: Callable[[str], None], seed: _Seed | None) -> KnowledgeGraph:
+            log: Callable[[str], None], seed: _Seed | None) -> _Built:
     if cache_dir is None:
         return _derive(repo, sha, root, files, seed, log)
     tree = tree_id(repo, sha)
     path = cache_dir / f"{tree}-{version}.pickle"
-    for candidate in compatible_versions(version, root):
-        graph = _load(cache_dir / f"{tree}-{candidate}.pickle")
-        if graph is not None:
-            log(f"Review graph cache hit for {sha[:12]}")
-            return graph
+    if (built := _load(path)) is not None:
+        log(f"Review graph cache hit for {sha[:12]}")
+        return built
     source = seed or _nearest(repo, sha, cache_dir, version)
-    graph = _derive(repo, sha, root, files, source, log)
+    graph, asked = _derive(repo, sha, root, files, source, log)
     try:
         refuse_links(cache_dir.parent)
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -433,13 +446,13 @@ def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path 
         with tempfile.TemporaryDirectory(dir=cache_dir) as folder:
             tmp = Path(folder) / "graph"
             with tmp.open("wb") as f:
-                pickle.dump(graph, f, protocol=5)
+                pickle.dump((graph, asked.to_json()), f, protocol=5)
             tmp.replace(path)
     except LinkedState as exc:
         logger.warning("The review's graph is not kept for the next review: %s", exc)
     except OSError as exc:
         logger.info("review cache not written (%s)", exc)
-    return graph
+    return graph, asked
 
 
 def tracked_worktree(repo: Path) -> list[str]:
