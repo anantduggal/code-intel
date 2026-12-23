@@ -429,7 +429,7 @@ def show(params: list[Param]):
 def test_a_call_to_a_base_method_is_a_likely_direct_caller_of_a_changed_override(tmp_path):
     report = _report(tmp_path, {"app.py": PARAMS}, {"app.py": PARAMS.replace('"option"', '"an option"')})
     assert [c["name"] for c in report["changed"]] == ["text"]
-    assert [(r["name"], r["depth"], r["via"], r["tier"]) for r in report["outside_callers"]] == [("show", 1, "OVERRIDE", "likely_affected")]
+    assert [(r["name"], r["depth"], r["via"], r["tier"]) for r in report["outside_callers"]] == [("show", 1, "CALLS", "likely_affected")]
 
 
 def test_a_call_to_a_base_constructor_does_not_reach_a_subclass_constructor(tmp_path):

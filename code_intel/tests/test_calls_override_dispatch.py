@@ -6,6 +6,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import alive_reason, build_python_graph, dead_status
 
 WIDGETS = (
@@ -130,7 +133,6 @@ def test_an_override_in_a_never_built_subclass_is_dead_though_dispatch_reaches_i
 
 def test_incremental_adds_dispatch_to_an_override_in_another_file(tmp_path: Path) -> None:
     """The override lands in a file that the caller's file never references: a whole-graph pass is needed."""
-    from code_intel.tests.differential import run_replay
 
     def add_base(repo) -> None:
         repo.write("shop/widgets.py", WIDGETS)
@@ -173,3 +175,199 @@ def test_a_subscripted_generic_base_is_the_in_repo_class(tmp_path: Path) -> None
     extends = {(e.source_id, e.target_id) for e in g.iter_edges() if e.type == "EXTENDS"}
     assert ("shop/forms.py:QuantityField:Class", "shop/forms.py:Field:Class") in extends
     assert "shop/forms.py:QuantityField.parse:Method" in _edges(g, "shop/forms.py:Field.clean:Method")
+
+
+STORES = """from abc import ABC, abstractmethod
+
+
+class Store(ABC):
+    @abstractmethod
+    def save(self): ...
+
+    def me(self) -> "Store":
+        return self
+
+    @classmethod
+    def new(cls):
+        return cls()
+
+    def same(self):
+        return self
+
+    def again(self):
+        return self.same()
+
+    @classmethod
+    def disk(cls):
+        return Disk()
+
+    @classmethod
+    def loaded(cls):
+        return load()
+
+    @staticmethod
+    def plain():
+        return Store()
+
+
+class Disk(Store):
+    def save(self):
+        return 1
+
+
+class Factory:
+    def __init__(self):
+        self.store = Store()
+        self.kept = Store()
+
+    def get(self):
+        return Store()
+
+    def fresh(self):
+        return Store()
+
+    def use_get(self):
+        self.get().save()
+
+    def use_fresh(self):
+        self.fresh().save()
+
+    def use_store(self):
+        self.store.save()
+
+    def use_kept(self):
+        self.kept.save()
+
+
+class Special(Factory):
+    def __init__(self):
+        super().__init__()
+        self.store = Disk()
+
+    def get(self):
+        return Disk()
+
+
+class Shop:
+    store: Store
+
+    def __init__(self, given: Store):
+        self.given = given
+        self.made = Store()
+        self.loaded = load()
+
+    @property
+    def other(self) -> Store: ...
+
+
+def load() -> Store: ...
+
+
+def made():
+    return Store()
+
+
+def passed_on():
+    return load()
+
+
+STORE: Store = load()
+MADE = Store()
+"""
+DECLARED = {
+    "a parameter": "def use(s: Store): s.save()",
+    "a result": "def use(): load().save()",
+    "a result with a name": "def use():\n    s = load()\n    s.save()",
+    "a result handed on": "def use(): passed_on().save()",
+    "one of two results": "def use(x):\n    s = load() if x else made()\n    s.save()",
+    "a field": "def use(shop: Shop): shop.store.save()",
+    "a field set from a parameter": "def use(shop: Shop): shop.given.save()",
+    "a field set from a result": "def use(shop: Shop): shop.loaded.save()",
+    "a property": "def use(shop: Shop): shop.other.save()",
+    "an item": "def use(all: list[Store]): all[0].save()",
+    "each of a list": "def use(all: list[Store]):\n    for s in all: s.save()",
+    "each in a comprehension": "def use(all: dict[str, Store]): return [s.save() for s in all.values()]",
+    "a chain": "def use(s: Store): s.me().save()",
+    "what a method gives back of itself": "def use(): load().same().again().save()",
+    "of a method that a subclass has its own of": "def use(f: Factory): f.get().save()",
+    "of a field that a subclass sets anew": "def use(f: Factory): f.store.save()",
+    "of a class method that hands on a declared one": "def use(): Store.loaded().save()",
+    "a value of the module": "def use(): STORE.save()",
+    "a value checked for its class": "def use(x):\n    if isinstance(x, Store): x.save()",
+    "a context": "def use():\n    with load() as s: s.save()",
+}
+EXACT = {
+    "made here": "def use(): Store().save()",
+    "made here, with a name": "def use():\n    s = Store()\n    s.save()",
+    "made by a function": "def use(): made().save()",
+    "made by a class method": "def use(): Store.new().save()",
+    "made here, handed on by its own methods": "def use(): Store().same().again().save()",
+    "made with a name, handed on": "def use():\n    s = Store.new().same()\n    s.again().save()",
+    "of a method that no subclass has": "def use(f: Factory): f.fresh().save()",
+    "of a field that no subclass sets": "def use(f: Factory): f.kept.save()",
+    "of a static method on a declared one": "def use(): load().plain().save()",
+    "of a method of an object made here": "def use(): Factory().get().save()",
+    "made in a field": "def use(shop: Shop): shop.made.save()",
+    "a value of the module": "def use(): MADE.save()",
+}
+FORMS = [*((use, {"Store.save", "Disk.save"}) for use in DECLARED.values()), *((use, {"Store.save"}) for use in EXACT.values())]
+
+
+@pytest.mark.parametrize(("use", "called"), FORMS, ids=[*(f"declared: {n}" for n in DECLARED), *(f"exact: {n}" for n in EXACT)])
+def test_a_value_of_a_declared_class_may_be_of_one_below_it(tmp_path: Path, use: str, called: set[str]) -> None:
+    app = f"from shop.stores import MADE, STORE, Factory, Shop, Store, load, made, passed_on\n\n\n{use}\n"
+    graph = build_python_graph(tmp_path, {"shop/stores.py": STORES, "shop/app.py": app}, dead_code=False)
+    assert {t.split(":")[1] for t in _edges(graph, "shop/app.py:use:Function") if ".save:" in t} == called
+
+
+def test_an_update_that_declares_what_a_function_gives(tmp_path: Path) -> None:
+    """``use`` stands in a file that does not change: only what ``get`` says of its result does."""
+
+    def get(text: str):
+        return lambda repo: repo.write("shop/get.py", f"from shop.stores import Store, load\n\n\ndef get(){text}\n")
+
+    def first(repo: Repo) -> None:
+        repo.write("shop/stores.py", STORES)
+        repo.write("shop/app.py", "from shop.get import get\n\n\ndef use(): get().save()\n")
+        get(": return Store()")(repo)
+
+    steps = [
+        ("made", first),
+        ("declared", get(" -> Store: return Store()")),
+        ("made again", get(": return Store()")),
+        ("handed on", get(": return load()")),
+    ]
+    for step, called in zip(run_replay(tmp_path, steps), (1, 2, 1, 2), strict=True):
+        for graph in (step.full, step.incremental) if step.incremental is not None else (step.full,):
+            assert sum(".save:" in t for t in _edges(graph, "shop/app.py:use:Function")) == called, step.name
+
+
+def test_a_class_method_gives_what_its_body_returns(tmp_path: Path) -> None:
+    app = "from shop.stores import Store\n\n\ndef use(): Store.disk().save()\n"
+    graph = build_python_graph(tmp_path, {"shop/stores.py": STORES, "shop/app.py": app}, dead_code=False)
+    assert {t.split(":")[1] for t in _edges(graph, "shop/app.py:use:Function") if ".save:" in t} == {"Disk.save"}
+
+
+@pytest.mark.parametrize(("method", "also"), [("get", True), ("fresh", False), ("store", True), ("kept", False)])
+def test_what_an_object_gives_of_itself_can_be_a_subclass_s_own(tmp_path: Path, method: str, also: bool) -> None:
+    graph = build_python_graph(tmp_path, {"shop/stores.py": STORES}, dead_code=False)
+    saves = {t.split(":")[1] for t in _edges(graph, f"shop/stores.py:Factory.use_{method}:Method") if ".save:" in t}
+    assert saves == {"Store.save", *(["Disk.save"] if also else [])}
+
+
+def test_an_update_when_a_subclass_far_away_gets_its_own_factory(tmp_path: Path) -> None:
+    """Neither the call nor what it calls changes, nor any file that they name."""
+
+    def first(repo: Repo) -> None:
+        repo.write("shop/stores.py", STORES)
+        repo.write("shop/app.py", "from shop.stores import Factory\n\n\ndef use(f: Factory): f.fresh().save()\n")
+
+    own = "from shop.stores import Disk, Factory\n\n\nclass Far(Factory):\n    def fresh(self): return Disk()\n"
+    steps = [
+        ("none", first),
+        ("one", lambda repo: repo.write("far/own.py", own)),
+        ("gone", lambda repo: (repo.path / "far/own.py").unlink()),
+    ]
+    for step, called in zip(run_replay(tmp_path, steps), (1, 2, 1), strict=True):
+        for graph in (step.full, step.incremental) if step.incremental is not None else (step.full,):
+            assert sum(".save:" in t for t in _edges(graph, "shop/app.py:use:Function")) == called, step.name
