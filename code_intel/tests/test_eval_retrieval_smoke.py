@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
+from code_intel.cli import cli
 from code_intel.tests.shop_fixture import build_shop_repo
 
 _EVAL_DIR = Path(__file__).resolve().parents[2] / "eval" / "retrieval"
@@ -67,3 +73,44 @@ def test_metrics_counts_hits_and_reciprocal_rank():
     run = _load("run")
     m = run._metrics([["a", "b"], ["x", "y", "b"], []], [{"a"}, {"b"}, {"z"}])
     assert m == {"n": 3, "hit@1": 0.333, "recall@10": 0.667, "mrr@10": round((1 + 1 / 3) / 3, 3)}
+
+
+@pytest.mark.parametrize("index", ["", ".code-intel"], ids=["the default", "the state folder"])
+@pytest.mark.parametrize("retriever", ["legacy", "engine"])
+def test_run_reads_the_graph_that_its_usage_line_builds(tmp_path, monkeypatch, capsys, retriever, index):
+    """A build puts its files into .code-intel/graphs/<revision>/, never into .code-intel itself. The build is the one that
+    the usage names, typed in another folder than the repository, as the usage says."""
+    repo, index_dir, _ = build_shop_repo(tmp_path / "source")
+    shutil.rmtree(index_dir)  # the fixture's own index lies in the old place, where the old default found it
+    who = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+    for words in (["init", "-q"], ["add", "."], [*who, "commit", "-qm", "x"]):
+        subprocess.run(["git", *words], cwd=repo, check=True, capture_output=True)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    monkeypatch.chdir(checkout)
+    run = _load("run")
+    usage = re.search(r"after ``code-intel (build [^`]+)``", run.__doc__ or "")
+    assert usage, run.__doc__
+    built = CliRunner().invoke(cli, re.sub(r"\bR\b", str(repo), usage[1]).split())
+    assert built.exit_code == 0, built.output
+    more = ["--index", str(repo / index)] if index else []
+    monkeypatch.setattr(sys, "argv", ["run.py", "--repo", str(repo), "--retriever", retriever, *more])
+    run.main()
+    assert "| exact" in capsys.readouterr().out
+    assert not list(checkout.iterdir())  # nothing of the project's graph lands in the folder one stands in
+
+
+def test_fetch_builds_each_project_at_every_call(tmp_path):
+    """An index that is there already may come from another code-intel than the one that is measured."""
+    builder = tmp_path / "bin" / "code-intel"
+    builder.parent.mkdir()
+    builder.write_text(f'#!/bin/sh\necho "$3" >> {tmp_path}/built\n')
+    builder.chmod(0o755)
+    for name in ("click", "rich", "django"):
+        (tmp_path / "cache" / name / ".git").mkdir(parents=True)
+        (tmp_path / "cache" / name / ".code-intel").mkdir()
+    (tmp_path / "cache" / "click" / ".code-intel" / "bm25_index.json").write_text("{}")  # where old versions put it
+    (tmp_path / "cache" / "rich" / ".code-intel" / "CURRENT").write_text("a revision\n")
+    env = {**os.environ, "PATH": f"{builder.parent}:/usr/bin:/bin"}
+    subprocess.run(["bash", str(_EVAL_DIR / "fetch_repos.sh"), str(tmp_path / "cache")], env=env, check=True, capture_output=True)
+    assert [Path(line).name for line in (tmp_path / "built").read_text().split()] == ["click", "rich", "django"]
