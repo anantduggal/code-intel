@@ -214,7 +214,8 @@ def issue_comment(issue: Issue) -> str:
 
 
 def _header(report: Report, answer: Answer) -> str:
-    who = answer.model if "plain" in answer.model else f"{answer.model} + code-intel" if answer.model else "code-intel checks only (no model)"
+    with_graph = " + code-intel" if report.context is not None else ""  # else the model reviewed without its facts
+    who = answer.model + with_graph if answer.model else "code-intel checks only (no model)"
     return (f"code-intel review {report.base} ({_short(report.base_sha)}) → {report.head} ({_short(report.head_sha)})"
             f"    {len(report.files)} file(s) · " + (f"{len(report.changed)} changed symbol(s) · " if report.context is not None else "") + who)
 

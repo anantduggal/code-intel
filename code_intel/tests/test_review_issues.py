@@ -768,6 +768,7 @@ def test_a_review_by_codex_shows_every_claim_in_the_models_order_and_builds_no_g
     text = run(shop, "--backend", "codex")[1]
     assert "3 issues, in the order the model gave them" in text and "note       It was so before this change." in text
     assert "another run can say other things" in text and "NOTES" not in text and "MINOR" not in text
+    assert text.splitlines()[0].endswith("gpt-6.3-astra via codex")  # code-intel's graph had no part in it
     markdown = run(shop, "--backend", "codex", "--format", "markdown")[1]
     assert (
         "| # | where | what |" in markdown and "_It was so before this change._" in markdown and "unranked" not in markdown.split("<!--")[0]
@@ -780,6 +781,7 @@ def test_an_option_that_needs_the_graph_gives_codex_its_facts_and_grades_what_it
     _codex_and_claude(monkeypatch, calls)
     out = run(shop, "--backend", "codex", *option, "--format", "json")[1]
     assert "## Code graph" in calls[0]["prompt"] and [i["severity"] for i in json.loads(out)["issues"]] == ["major"]
+    assert run(shop, "--backend", "codex", *option)[1].splitlines()[0].endswith("gpt-6.3-astra via codex + code-intel")
     calls.clear()
     run(shop, "--backend", "codex", "--max-issues", "3", "--verbose")
     assert "## Code graph" not in calls[0]["prompt"] and "code-intel's facts" not in calls[0]["prompt"]
