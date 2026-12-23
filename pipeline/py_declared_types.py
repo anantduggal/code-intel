@@ -129,6 +129,42 @@ def _nested_classes(body: Any | None) -> dict[str, int]:
     return found
 
 
+# Compound statements whose blocks define names of the scope they stand in, a module or the body of a class (``if sys.platform ...:
+# def getchar()``, ``try: ... except ImportError: def fallback()``). Their defs are ordinary functions, methods and classes. Without
+# them they had no node, and their calls were credited to the file (click: getchar) or the class (urllib3: HTTPConnection._tunnel).
+_BRANCHES = frozenset(
+    {
+        "if_statement",
+        "elif_clause",
+        "else_clause",
+        "try_statement",
+        "except_clause",
+        "except_group_clause",
+        "finally_clause",
+        "with_statement",
+        "for_statement",
+        "while_statement",
+        "match_statement",
+        "case_clause",
+        "block",
+    }
+)
+
+
+def scope_statements(scope: Any) -> list[tuple[Any, bool]]:
+    """(statement, whether it stands directly there) for the statements of a module or of a class body, including those inside
+    its if/try/with blocks, never those inside a def or class of it. Constants are only taken directly at module level."""
+    out: list[tuple[Any, bool]] = []
+    stack = [(c, True) for c in reversed(scope.children)]
+    while stack:
+        node, top = stack.pop()
+        if node.type in _BRANCHES:
+            stack.extend((c, False) for c in reversed(node.children))
+        else:
+            out.append((node, top))
+    return out
+
+
 def class_attr_types(cls_node: Any, qualified: str) -> dict[str, list[str]]:
     """Attribute name -> hint for one class (its own body and methods; bases are the tracer's job). ``qualified`` is
     the class's name in full."""
@@ -152,7 +188,7 @@ def class_attr_types(cls_node: Any, qualified: str) -> dict[str, list[str]]:
         names = {name for name, line in nested.items() if before is None or line < before}
         return [[how, with_names(text, lambda n: f"{qualified}.{n}" if n in names else n)] for how, text in hints]
 
-    for stmt in body.named_children if body is not None else ():
+    for stmt, _ in scope_statements(body) if body is not None else ():
         inner = stmt.child_by_field_name("definition") if stmt.type == "decorated_definition" else stmt
         if inner is None:
             continue

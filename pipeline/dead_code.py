@@ -24,6 +24,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 
 from code_intel.constants import DUNDER_METHODS, EdgeType, NodeKind
@@ -34,7 +35,6 @@ from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
-from pipeline.scan import files_named
 from pipeline.source import read_source, read_source_text
 from pipeline.unused_imports import mark_dead_imports
 
@@ -937,7 +937,7 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
         Mapping of directory (relative to repo_path) to intent paragraph text.
     """
     intents: dict[str, str] = {}
-    guides = files_named("AGENTS.md", repo_path)
+    guides = repo_files.named(repo_path, "AGENTS.md")
     repo_files.look_for_listed(repo_path, "AGENTS.md")
     for agents_file in guides:
         try:
@@ -1866,8 +1866,8 @@ def detect_dead_code(
     for user, used, confidence in _implied_uses(graph):
         callers_of[used].add(user)
         caller_confidence.setdefault((user, used), confidence)
-    # A symbol passed on, or a constant read, is used by whoever does so.
-    for edge in graph.get_edges(edge_type=EdgeType.REFERENCES):
+    # A symbol passed on, a constant read, or a class named as a type, is used by whoever does so.
+    for edge in chain(graph.get_edges(edge_type=EdgeType.REFERENCES), graph.get_edges(edge_type=EdgeType.USES_TYPE)):
         if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
             continue
         callers_of[edge.target_id].add(edge.source_id)

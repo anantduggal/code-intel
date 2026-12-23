@@ -30,7 +30,7 @@ it costs, and what is done about it:
 
 - **Every branch of `#if` / `#ifdef` / `#else` is read**, and its condition is kept on each definition in
   `metadata["cfg"]` (`["defined(_WIN32)"]`, `["!(defined(_WIN32))"]`). The same name defined in two branches gets
-  two nodes; the second id carries its line (`sep#81`). A header's include guard is not a condition.
+  two nodes. The second ID carries its position among those definitions (`sep#2`). A header's include guard is not a condition.
   `__cplusplus` is known per file: a C header's `#ifdef __cplusplus` branch is never compiled as C, so it is
   skipped, and its `#else` branch always is.
 - **A `.h` file's language**: C in a repository without C++ sources, C++ in one without C sources. In a mixed one, a

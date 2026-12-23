@@ -27,7 +27,6 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
-from pipeline.scan import files_named
 
 logger = logging.getLogger(__name__)
 
@@ -378,7 +377,7 @@ def _load_agents_intents(repo_path: Path) -> dict[str, str]:
         Mapping of directory (relative to repo_path) to intent paragraph text.
     """
     intents: dict[str, str] = {}
-    guides = files_named("AGENTS.md", repo_path)
+    guides = repo_files.named(repo_path, "AGENTS.md")
     repo_files.look_for_listed(repo_path, "AGENTS.md")
     for agents_file in guides:
         try:

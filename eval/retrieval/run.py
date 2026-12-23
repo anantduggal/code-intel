@@ -29,6 +29,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from queries import QuerySet, build_query_sets, is_test_node, load_graph
 
+from code_intel.freshness.revisions import graph_dir
+
 Retriever = Callable[[str, int, bool], list[str]]
 
 
@@ -138,7 +140,7 @@ def _table(result: dict, baseline: dict | None) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", required=True, type=Path)
-    ap.add_argument("--index", type=Path, default=None, help="default: <repo>/.code-intel")
+    ap.add_argument("--index", type=Path, default=None, help="a state folder or a revision's folder; default: <repo>/.code-intel")
     ap.add_argument("--retriever", choices=["legacy", "engine"], default="legacy")
     ap.add_argument("--concept", type=Path, default=None)
     ap.add_argument("--top-k", type=int, default=10)
@@ -148,7 +150,7 @@ def main() -> None:
     args = ap.parse_args()
 
     repo = args.repo.resolve()
-    index_dir = (args.index or repo / ".code-intel").resolve()
+    index_dir = graph_dir((args.index or repo / ".code-intel").resolve() / "graph.db")  # the published revision
     sets = build_query_sets(index_dir, repo, args.concept)
     t0 = time.perf_counter()
     if args.retriever == "legacy":

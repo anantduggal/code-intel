@@ -10,6 +10,7 @@ is not opened. The build names it (:func:`refused`).
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import functools
 import hashlib
@@ -25,7 +26,7 @@ from pathlib import Path
 from typing import ParamSpec, TypeVar
 
 from pipeline.file_state import MIXED, UNREAD, FileState, file_state
-from pipeline.scan import Scanner, leads_out
+from pipeline.scan import Scanner, files_named, leads_out
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -151,6 +152,15 @@ def look_for(*names: str, endings: Iterable[str] = ()) -> None:
     notes.endings.update(endings)
 
 
+def named(root: Path, name: str) -> list[Path]:
+    """The files called *name* anywhere under *root*, without those that git ignores: from the build's own list of files."""
+    scanner = noted().scanner
+    if scanner is not None:
+        with contextlib.suppress(subprocess.CalledProcessError, OSError):  # no repository
+            return [root / path for path in scanner.files(root) if path.rpartition("/")[2] == name]
+    return files_named(name, root)
+
+
 def look_for_listed(root: Path, *names: str) -> None:
     """As :func:`look_for`, by a stage that has just listed the folders on disk. A file that an earlier stage read, or that
     was there when the build began, may be gone by now: the list does not say so, and the stage works without it."""
@@ -159,7 +169,7 @@ def look_for_listed(root: Path, *names: str) -> None:
     known = {path for path, state in reads.states.items() if state is not None and path.name in names and path.is_relative_to(root)}
     if reads.scanner is not None:
         try:
-            listed = [*reads.scanner.files(root), *reads.scanner.untracked(root)]
+            listed = [*reads.scanner.files(root), *reads.scanner.ignored(root)]
         except (subprocess.CalledProcessError, OSError):  # no repository
             listed = []
         known.update(root / name for name in listed if name.rsplit("/", 1)[-1] in names)

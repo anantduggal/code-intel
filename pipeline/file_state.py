@@ -25,7 +25,7 @@ class FileState(NamedTuple):
 
 
 MISSING = FileState(0, 0, 0, 0, "missing")  # looked for where git would not show it coming
-FOLDER = FileState(0, 0, 0, 0, "folder")  # one that git ignores, at a path looked for
+FOLDER = FileState(0, 0, 0, 0, "folder")  # one at a path looked for that git does not list: ignored, or empty
 UNREAD = FileState(0, 0, 0, 0, "unread")  # there, and never opened: behind a link not to follow, or asked for only whether it is there
 MIXED = FileState(0, 0, 0, 0, "mixed")  # it changed while the build ran, and stages may have seen different texts: equal to no file
 _ASIDE = "aside: "

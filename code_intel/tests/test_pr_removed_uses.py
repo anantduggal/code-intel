@@ -18,7 +18,7 @@ from code_intel.pr.removed import removed_impact
 from code_intel.review import removed_uses as removed_uses_module
 from code_intel.review.findings import _mark_covered
 from code_intel.review.linemap import Diff
-from code_intel.review.removed_uses import Verdict, _grep, named_in_code, removed_uses
+from code_intel.review.removed_uses import Verdict, lines_naming, named_in_code, removed_uses
 from code_intel.review.touched import range_diff, touched_symbols
 from code_intel.tests.graph_fixture import write_repo
 from code_intel.tests.review_fixture import git
@@ -306,7 +306,9 @@ def test_the_repository_is_searched_once_for_all_variables_that_may_be_set(tmp_p
         }
         asked: list[list[str]] = []
         with monkeypatch.context() as patch:
-            patch.setattr(removed_uses_module, "_grep", lambda *a, asked=asked: asked.extend([a[2]] if a[2] else []) or _grep(*a))
+            patch.setattr(
+                removed_uses_module, "lines_naming", lambda *a, asked=asked: asked.extend([a[2]] if a[2] else []) or lines_naming(*a)
+            )
             assert len(_broken(_impact(tmp_path / str(n), base, {}))) == n
         searches[n] = len(asked)
     assert searches[2] == searches[6]

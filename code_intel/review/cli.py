@@ -74,7 +74,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "command: one model, asked once, unless --draws or --checker say more")
 @click.option("--model", "review_model", default=None,
               help="Model for the review [default: claude-opus-5-5, or the codex model with codex]")
-@click.option("--max-issues", type=int, default=10, show_default=True, help="Most issues the model reports")
+@click.option("--max-issues", type=click.IntRange(min=1), default=None, help="Most issues the model reports [default: every one it finds]")
 @click.option("--graph-tools", "graph_tools", is_flag=True, default=False,
               help="With --backend codex: give the model code-intel's graph of the change's head as read-only tools it "
                    "calls while it reviews (review_context first, then context, callers, impact, coupling, why), "
@@ -192,7 +192,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--verbose", is_flag=True, default=False,
               help="Print progress on stderr: the graph snapshots as they build, and each model call")
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
-                   no_model: bool, plain: bool, backend: str, review_model: str | None, max_issues: int, draws: int | None, checker: str | None,
+                   no_model: bool, plain: bool, backend: str, review_model: str | None, max_issues: int | None, draws: int | None, checker: str | None,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
                    with_context: bool, with_reach: bool, reach_tokens: int, reach_order: str,
                    reach_sections: tuple[str, ...], verify_path: str | None,
@@ -375,7 +375,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
 
 def _top(folder: str) -> Path:
     """The repository that ``--repo`` names or stands in: a review is of the whole change, wherever it is typed."""
-    from code_intel.review.snapshot import top_of
+    from code_intel.repo_top import top_of
 
     try:
         return top_of(Path(folder).resolve())
@@ -461,7 +461,7 @@ def _describe(repo: Path, report: Report, description: str | None) -> None:
     report.findings = _merge(report.findings + check_description(report, desc, repo=repo))
 
 
-def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int, draws: int,
+def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int | None, draws: int,
             plain: bool, design: bool, log: Callable[[str], None], checks: str = "", template: str | None = None,
             description: str = "", graph_tools: bool = False, extra: Callable[[], Any] | None = None, alone: bool = False) -> Answer:
     """The review's answer; *backend* None: code-intel's checks alone. *extra*: waits for the unit review, which runs
@@ -755,7 +755,7 @@ def _peers_section(report: Report) -> Section | None:
 
 
 def _peers_key(block: str | None, with_reach: bool) -> dict[str, str | None]:
-    """The JSON's ``peers`` key, beside ``reach`` (asked with --reach)."""
+    """The JSON's ``peers`` key, beside ``reach`` (asked with --reach), whose text starts with the same block."""
     return {"peers": block if with_reach else None}
 
 
@@ -853,7 +853,7 @@ def _emit(report: Report, answer: Answer, fmt: str, out_path: Path | None, secti
     """Print the review in *fmt*, ISSUES first, with the sections asked for (None: not asked), and write its JSON to
     *out_path*. The JSON leads with the answer (verdict, headline, issues) and keeps every key of the report.
 
-    The JSON carries every section asked for, even empty; text and markdown print only the non-empty ones."""
+    The JSON carries every section asked for, even empty; text and markdown print those of :data:`_SECTIONS` that are not empty."""
     from code_intel.review.render import render_answer, render_answer_markdown
 
     asked = {k: v for k, v in sections.items() if v is not None}
@@ -864,7 +864,7 @@ def _emit(report: Report, answer: Answer, fmt: str, out_path: Path | None, secti
         click.echo(json.dumps(data, indent=2))
         return
     markdown = fmt == "markdown"
-    tail = "".join(_SECTIONS[k][0 if markdown else 1] + f"{v}\n" for k, v in asked.items() if v)
+    tail = "".join(heading[0 if markdown else 1] + f"{asked[k]}\n" for k, heading in _SECTIONS.items() if asked.get(k))
     click.echo((render_answer_markdown if markdown else render_answer)(report, answer) + tail, nl=markdown)
 
 

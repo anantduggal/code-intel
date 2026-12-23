@@ -7,6 +7,8 @@ from pathlib import Path
 
 import click
 
+from code_intel.repo_top import how_to_build
+
 DEFAULT_DB_PATH = ".code-intel/graph.db"  # the same default as `code-intel build`
 
 
@@ -74,11 +76,13 @@ def setup(
     except ValueError as e:
         raise click.UsageError(str(e)) from e
     root = repo.resolve()
+    if root != Path.cwd():
+        click.echo(f"In {root}:")
     for ch in changes:
         click.echo(("[dry-run] " if dry_run else "") + ch.line(root))
     db_path = Path(db) if Path(db).is_absolute() else root / db
     if not remove and not resolve_graph(db_path).exists():  # <state>/graph.db is graphs/<CURRENT rev>/graph.db
-        click.echo(f"note: no graph at {db_path} yet; build it with: code-intel build --repo {root} --db {db}")
+        click.echo(f"note: no graph at {db_path} yet; build it with: {how_to_build(db_path, root)}")
     if show_rules and block:
         click.echo("\n" + block, nl=False)
     if any(ch.action == "refused" for ch in changes):
