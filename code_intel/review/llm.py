@@ -384,7 +384,7 @@ nothing>"}}], "issues": [{{"path": "<file>", "line": <line in the new file, or t
 Confidence: 9-10 = you traced it in the code shown, with a concrete trigger; 7-8 = it needs one reasonable assumption \
 about code not shown; 5-6 = plausible but unverified; below 5 = a suspicion the code shown cannot settle (report it; \
 it is listed last). {how} List the issues most severe and most \
-certain first, at most {n}.{design_ask} If nothing is wrong, "issues" is []."""
+certain first{most}.{design_ask} If nothing is wrong, "issues" is []."""
 
 #: How the evidence is written: the code copied, or (*short*, for a model that opens the files itself) its place alone,
 #: in an answer without line breaks. Both spare the model words that the program does not need.
@@ -437,15 +437,19 @@ USE_CODE_INTEL = (
 )
 
 
-def issues_prompt(max_issues: int, facts: bool = True, design: bool = False, *, steps: bool = True, short: bool = False) -> str:
+def issues_prompt(
+    max_issues: int | None = None, facts: bool = True, design: bool = False, *, steps: bool = True, short: bool = False
+) -> str:
     """The review's question; ``design``: also the design decisions the change makes (:mod:`code_intel.review.design`),
     in the same answer. With code-intel (*facts*), :data:`USE_CODE_INTEL` closes it, unless *steps* is False (the
-    graph tools' note says the same steps). *short*: without facts, the answer in as few words as the program needs."""
+    graph tools' note says the same steps). *short*: without facts, the answer in as few words as the program needs.
+    *max_issues*: only who asks for a limit gets one; a model that is told one leaves out what does not fit, unsaid."""
     from code_intel.review import design as notes
 
     asked = {"design_schema": notes.SCHEMA, "design_ask": notes.ASK.format(n=notes.MAX_NOTES)}
     parts = _WITH[facts] | (_SHORT if short else _COPIED) | (asked if design else _NO_DESIGN)
-    text = ISSUES.format(n=max_issues, fill=min(FILL_TO, max_issues), walk=WALK_MAX, **parts)
+    most = "" if max_issues is None else f", at most {max_issues}"
+    text = ISSUES.format(most=most, fill=min(FILL_TO, max_issues or FILL_TO), walk=WALK_MAX, **parts)
     if anchoring():
         text = text.replace(_LINE_SPEC, _ANCHORED_LINE_SPEC, 1)
     return text + USE_CODE_INTEL if facts and steps else text
@@ -638,7 +642,7 @@ def issues_pass(
     *,
     model: str = REVIEW_MODEL,
     reach: str = "",
-    max_issues: int = 10,
+    max_issues: int | None = None,
     draws: int = 1,
     facts: bool = True,
     design: bool = False,

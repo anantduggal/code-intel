@@ -169,12 +169,12 @@ issues only.
   so too when Claude is there; without it codex checks its own issues, which is weaker, and the review says so.
   `--checker codex` is refused for a Codex review. With `--units` both are as for Claude.
 - `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, `gpt-6.3-astra`, which thinks at `medium`
-  effort; a different codex model keeps the effort that codex has for it); `--max-issues` caps
-  the answer (default 10).
+  effort; a different codex model keeps the effort that codex has for it); a review
+  tells every issue that the model finds, and `--max-issues N` asks for N at most.
 - With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.
 - A long change is read whole. What a model holds decides how much of a change one question carries (about 200,000 characters
   for `gpt-6.3-astra`, 750,000 for a Claude model). A longer change is read in parts of whole files, four at a time, and a
-  line on stderr says how many: each part is a call of its own, with its own price and up to `--max-issues` issues. Each part
+  line on stderr says how many: each part is a call of its own, with its own price; `--max-issues` counts for each. Each part
   is told which files the others change, and at which definitions. Lock files, and what `.gitattributes` marks
   `linguist-generated`, come last: where there is no room beside the rest, the notes name them as not read. Any other file is
   read whole, whatever its format; where one file takes several parts, stderr names it before the model is asked. Of a single line
