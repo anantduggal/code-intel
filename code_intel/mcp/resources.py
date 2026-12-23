@@ -58,7 +58,8 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
         "A function or method used as a value, not called there: passed, stored, assigned or returned "
         "(Thread(target=f), {'GET': handler}, register(callback=f)); metadata call_line is where. A property "
         "read runs its getter: it is not one. In TypeScript also a read of a module-level constant, and from the "
-        "constant to the function that built its value (const api = make(); metadata built_by)",
+        "constant to the function that built its value (const api = make(); metadata built_by). In Python also from a def "
+        "or class to what its header or decorators call, which the code that runs the statement calls (metadata built_by)",
         "Created by call_tracer, resolved as a call to the name would be, never by a fuzzy name match",
         "1.0 same-file/import-resolved | 0.8 receiver method",
     ),

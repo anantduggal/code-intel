@@ -1,0 +1,3 @@
+A Python function or class has links to what its defaults, annotations, bases and decorators call and are handed, a type
+alias in an annotation followed to its value. The calls in a default, an annotation or a base class at module level or in
+a class had no link before.

@@ -23,6 +23,8 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from tree_sitter import Node as SyntaxNode
+
 _BARE_NAME = re.compile(r"(?<![\w.])[^\W\d]\w*")
 _SCOPES = frozenset({"function_definition", "class_definition", "lambda"})
 
@@ -231,17 +233,30 @@ def module_type_aliases(root: Any) -> dict[str, str]:
     return out
 
 
-def _type_alias(node: Any) -> tuple[str, str] | None:
+def type_statements(root: SyntaxNode) -> list[tuple[str, SyntaxNode]]:
+    """(name, value) of each module-level statement whose value can be a type written with brackets, ``|`` or another
+    alias's name: ``X = Annotated[T, f(y)]``, ``X = A | None``, ``X = Y``, ``X: TypeAlias = ...``, ``type X = ...``."""
+    written = ("subscript", "generic_type", "union_type", "binary_operator", "identifier", "attribute")
+    statements = (s.named_children[0] if s.type == "expression_statement" and s.named_children else s for s in root.named_children)
+    found = (_named_type(node) for node in statements if node.type in ("assignment", "type_alias_statement"))
+    return [(name, value) for name, value in filter(None, found) if value.type in written]
+
+
+def _type_alias(node: SyntaxNode) -> tuple[str, str] | None:
     """(name, type text) when an assignment or ``type`` statement makes a union type alias, else None."""
+    found = _named_type(node)
+    return (found[0], _text(found[1])) if found is not None and _is_union(found[1]) else None
+
+
+def _named_type(node: SyntaxNode) -> tuple[str, SyntaxNode] | None:
+    """(name, value) of ``X = ...``, ``X: TypeAlias = ...`` or ``type X = ...``; None for any other target or annotation."""
     left, right, ann = (_unwrap_type(node.child_by_field_name(f)) for f in ("left", "right", "type"))
-    if ann is not None and not _text(ann).endswith("TypeAlias"):
+    if left is None or left.type != "identifier" or right is None or (ann is not None and not _text(ann).endswith("TypeAlias")):
         return None
-    if left is None or left.type != "identifier" or right is None or not _is_union(right):
-        return None
-    return _text(left), _text(right)
+    return _text(left), right
 
 
-def _unwrap_type(node: Any | None) -> Any | None:
+def _unwrap_type(node: SyntaxNode | None) -> SyntaxNode | None:
     """The expression inside a ``type`` node (``type X = ...``, ``x: T = ...``), else the node itself."""
     return node.named_children[0] if node is not None and node.type == "type" and node.named_children else node
 
