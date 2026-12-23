@@ -227,6 +227,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A stopped review leaves no process behind.** With `CODE_INTEL_REVIEW_AT_ONCE=1` a review builds its two graphs in two processes. When
+  the review was stopped in the moment in which one of them started, or twice in a row, one could run on by itself. Both now end with
+  the review.
 - **`code-intel review` no longer calls a true description untrue because the word "removed" is in it.** "The description says `X` is
   removed, but it is still there" now needs a sentence in which the change itself removes `X`, such as "Remove `X`" or "This change
   drops `X` and `Y`". A sentence about what a command deletes, what a message said or what was so before is no such promise.
