@@ -262,5 +262,5 @@ def test_instructions_list_intent_tools_only_when_registered() -> None:
     assert "query_intent" in instructions(everything)
     assert "GCP_CREDENTIALS_JSON" not in instructions(everything)
     # core tools (cypher among them) are named by their own descriptions, not the instructions
-    for always in ("list_features", "feature_context", "feature_flag", "api_surface"):
+    for always in ("list_features", "feature_context", "api_surface"):
         assert always in instructions(without_intent)

@@ -163,11 +163,6 @@ def test_an_api_call_id_carries_its_mount(built: Built) -> None:
     assert calls == ["apicall:GET:/v1/orders:web/packages/app/src/api/orders.ts:4"]
 
 
-def test_feature_flags_are_skipped_with_a_note(built: Built) -> None:
-    assert "Feature flags are not detected" in built.output
-    assert not any(n.kind == NodeKind.FEATURE_FLAG for n in built.graph.iter_nodes())
-
-
 def test_every_file_and_function_is_stamped_with_its_repository(built: Built) -> None:
     owner = {"api/": "api", "web/": "web", "svc/orders/": "orders"}
     for n in built.graph.iter_nodes():
@@ -212,7 +207,6 @@ def test_db_repo_column_of_a_single_build_keeps_fe_and_be() -> None:
     assert _derive_repo("frontend/src/a.ts:f:Function", "Function", None) == "fe"
     assert _derive_repo("shop/x.py:f:Function", "Function", None) == "be"
     assert _derive_repo("frontend/src/a.ts:a.ts:File", "File", json.dumps({"repo": "fe"})) == "fe"
-    assert _derive_repo("flag:dark-mode:FeatureFlag", "FeatureFlag", json.dumps({"repo": "cross"})) == "cross"
 
 
 def test_incremental_with_several_repos_runs_a_full_build(tmp_path: Path) -> None:
@@ -265,7 +259,7 @@ def test_coupling_paths_are_relative_to_a_sub_folder_repository(tmp_path: Path) 
 
 
 def _ts_repo() -> tuple[KnowledgeGraph, SymbolTable]:
-    """A TS repository as a single build lays it out: everything under frontend/, plus a flag and an external call."""
+    """A TS repository as a single build lays it out: everything under frontend/, plus a route and an external call."""
     g, st = KnowledgeGraph(), SymbolTable()
     for path in ("frontend", "frontend/src"):
         g.add_node(Node(id=f"{path}:{Path(path).name}:Folder", name=Path(path).name, kind=NodeKind.FOLDER, file_path=path))
@@ -279,12 +273,12 @@ def _ts_repo() -> tuple[KnowledgeGraph, SymbolTable]:
     )
     g.add_node(fn)
     st.add(fn)
-    g.add_node(Node(id="flag:dark-mode:FeatureFlag", name="dark-mode", kind=NodeKind.FEATURE_FLAG, file_path=""))
+    g.add_node(Node(id="endpoint:GET:/health", name="GET /health", kind=NodeKind.ENDPOINT, file_path=""))
     g.add_edge(Edge("frontend:frontend:Folder", "frontend/src:src:Folder", EdgeType.CONTAINS))
     g.add_edge(Edge("frontend/src:src:Folder", "frontend/src/a.ts:a.ts:File", EdgeType.CONTAINS))
     g.add_edge(Edge("frontend/src/a.ts:a.ts:File", fn.id, EdgeType.DEFINES))
     g.add_edge(Edge(fn.id, "<external>:fetch", EdgeType.CALLS))
-    g.add_edge(Edge(fn.id, "flag:dark-mode:FeatureFlag", EdgeType.GATES))
+    g.add_edge(Edge(fn.id, "endpoint:GET:/health", EdgeType.CALLS_ENDPOINT))
     return g, st
 
 
@@ -310,9 +304,9 @@ def test_paths_and_path_ids_move_to_the_mount(two_ts_repos: WorkspaceGraph) -> N
 
 
 def test_a_scheme_id_two_repositories_have_is_one_node_marked_shared(two_ts_repos: WorkspaceGraph) -> None:
-    flag = two_ts_repos.graph.get_node("flag:dark-mode:FeatureFlag")
-    assert flag is not None and _repo(flag) == "shared"
-    assert sum(1 for e in two_ts_repos.graph.iter_edges() if e.type == EdgeType.GATES) == 2
+    route = two_ts_repos.graph.get_node("endpoint:GET:/health")
+    assert route is not None and _repo(route) == "shared"
+    assert sum(1 for e in two_ts_repos.graph.iter_edges() if e.type == EdgeType.CALLS_ENDPOINT) == 2
 
 
 def test_an_edge_to_a_scheme_id_keeps_its_target(two_ts_repos: WorkspaceGraph) -> None:

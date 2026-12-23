@@ -107,16 +107,6 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
         "Created by ts_parser from hook call expression analysis (Phase 37)",
         "Always 1.0",
     ),
-    "GATES": (
-        "Feature flag gates a component/hook/function (controls what code runs when flag is on/off)",
-        "Created by feature_flag_detector from useFeatureFlag/FlagExperiment call analysis (Phase 39)",
-        "Always 1.0",
-    ),
-    "SAME_FLAG": (
-        "Cross-repo link between FeatureFlag node and BE FlagExperiment enum class",
-        "Created by feature_flag_detector when same flag key exists on both FE and BE (Phase 39)",
-        "Always 1.0",
-    ),
     "CALLS_ENDPOINT": (
         "FE API call targets a BE endpoint (request.get/post -> FastAPI/Flask route handler)",
         "Created by api_client_mapper from FE request.* call analysis matched to BE Endpoint nodes (Phase 40)",

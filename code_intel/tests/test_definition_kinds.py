@@ -15,7 +15,7 @@ from code_intel.models import Edge, Node
 
 NO_DEFINITION = {
     NodeKind.FILE, NodeKind.FOLDER, NodeKind.EXTERNAL_MODULE, NodeKind.ENDPOINT, NodeKind.WORKFLOW, NodeKind.ACTIVITY,
-    NodeKind.COMMUNITY, NodeKind.PROCESS, NodeKind.RAYSERVE_DEPLOYMENT, NodeKind.FEATURE_FLAG, NodeKind.API_CALL,
+    NodeKind.COMMUNITY, NodeKind.PROCESS, NodeKind.RAYSERVE_DEPLOYMENT, NodeKind.API_CALL,
 }  # fmt: skip
 
 

@@ -190,25 +190,16 @@ def test_a_stub_beside_a_module_is_not_read_through_a_link(tmp_path):
     assert "outside_name" in repr(use.metadata["unbound_imports"]) and "inside_name" not in repr(use.metadata["unbound_imports"])
 
 
-def test_the_api_and_flag_files_of_a_frontend_are_not_read_through_a_link(tmp_path):
+def test_an_api_file_of_a_frontend_is_not_read_through_a_link(tmp_path):
     from pipeline.api_client_mapper import _extract_api_calls
-    from pipeline.feature_flag_detector import _BE_SCHEMA_FILE, _FE_FLAG_FILE, _extract_be_flags, _extract_fe_flags
 
-    repo = GitRepo(tmp_path / "repo")
-    texts = {
-        "packages/app/src/api/x.ts": 'export const get = () => request.get("/v1/outside")\n',
-        _FE_FLAG_FILE: "export const FeatureFlagSchemas = { outside_flag: z.boolean() }\n",
-        _BE_SCHEMA_FILE: 'class FlagExperiment(str, Enum):\n    OUTSIDE = "outside_flag"\n',
-    }
-    read = (_extract_api_calls, _extract_fe_flags, _extract_be_flags)
-    for path, text in texts.items():
-        repo.write(path, text)
+    repo, path = GitRepo(tmp_path / "repo"), "packages/app/src/api/x.ts"
+    repo.write(path, 'export const get = () => request.get("/v1/outside")\n')
     repo.commit("base")
-    assert all(extract(repo.path) for extract in read)  # each reads its file when it is one
-    for i, path in enumerate(texts):
-        (repo.path / path).rename(tmp_path / f"out{i}")
-        (repo.path / path).symlink_to(tmp_path / f"out{i}")
-    assert not any(extract(repo.path) for extract in read)
+    assert _extract_api_calls(repo.path)  # it is read when it is a file
+    (repo.path / path).rename(tmp_path / "out")
+    (repo.path / path).symlink_to(tmp_path / "out")
+    assert not _extract_api_calls(repo.path)
 
 
 def test_a_frontend_beside_the_repository_is_held_to_its_own_root(tmp_path):
@@ -630,17 +621,13 @@ def test_a_file_is_read_only_when_git_said_that_it_is_not_ignored(tmp_path, monk
 
 
 def test_a_build_takes_source_only_from_files_that_git_holds(tmp_path):
-    """The API modules, the flag files, a text that C code includes and a stub are found by a look at the disk."""
-    from pipeline.feature_flag_detector import _BE_SCHEMA_FILE, _FE_FLAG_FILE
-
+    """The API modules, a text that C code includes and a stub are found by a look at the disk."""
     front, back = GitRepo(tmp_path / "front"), GitRepo(tmp_path / "back")
     found = {
         front: {
             "packages/app/src/api/x.ts": 'export const getHidden = () => request.get("/v1/hidden")\n',
-            _FE_FLAG_FILE: "export const FeatureFlagSchemas = { hidden_flag: z.boolean() }\n",
         },
         back: {
-            _BE_SCHEMA_FILE: 'class FlagExperiment(str, Enum):\n    HIDDEN = "hidden_flag"\n',
             "c/cmds.def": "CMD(first)\n",
             "p/m.pyi": "declared: int\n",
         },

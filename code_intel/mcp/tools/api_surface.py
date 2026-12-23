@@ -158,7 +158,7 @@ def register_api_surface_tool(
     async def api_surface(
         path: str | None = None,
         module: str | None = None,
-        scope: str | None = "cross",
+        scope: str | None = None,
         include_hints: bool = True,
     ) -> str:
         """Map FE API callers to BE endpoint handlers with orphan detection.
@@ -166,12 +166,12 @@ def register_api_surface_tool(
         Args:
             path: URL path or wildcard (e.g. "/v1/invoices", "/v1/invoice*").
             module: FE API module name (e.g. "invoice", "draft") -- maps to src/api/modules/{module}.ts.
-            scope: Repo filter -- "fe", "be", "cross" (default), or null (all repos).
+            scope: Repo filter for the endpoints -- "fe", "be", or null (all repos, default).
             include_hints: Set false to suppress Next Steps section.
 
         Output: Matched FE-BE endpoint pairs, unmatched FE calls, uncalled BE endpoints.
 
-        Related: context (explore a handler) | feature_flag (check endpoint feature gates) | query (find endpoints)
+        Related: context (explore a handler) | query (find endpoints)
         """
         try:
             if path:
@@ -186,8 +186,8 @@ def register_api_surface_tool(
 
 
 def _as_scope(value: str | None) -> ScopeType:
-    """The tool's free-text scope as ScopeType, by the test build_scope_clause makes: anything but fe, be or cross is
-    no filter."""
+    """The tool's free-text scope as ScopeType, by the test build_scope_clause makes: anything but fe or be is no
+    filter."""
     return cast("ScopeType", value) if value in SCOPE_VALUES else None
 
 

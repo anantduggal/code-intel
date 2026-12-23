@@ -33,7 +33,6 @@ class NodeKind(_Stored):
     COMMUNITY = "Community"
     PROCESS = "Process"
     RAYSERVE_DEPLOYMENT = "RayServeDeployment"
-    FEATURE_FLAG = "FeatureFlag"
     API_CALL = "APICall"
 
 
@@ -76,8 +75,6 @@ class EdgeType(_Stored):
     ROUTES_TO = "ROUTES_TO"
     RENDERS = "RENDERS"
     USES_HOOK = "USES_HOOK"
-    GATES = "GATES"
-    SAME_FLAG = "SAME_FLAG"
     CALLS_ENDPOINT = "CALLS_ENDPOINT"
 
 

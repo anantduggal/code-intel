@@ -1,62 +1,39 @@
 """End-to-end integration tests for cross-repo code intelligence graph.
 
-Tests use a synthetic fixture graph (~20 nodes) covering all cross-repo
-intelligence scenarios: feature flag tracing, API surface bidirectional
-mapping, TS dead code detection, dead flags, orphan API calls, and scope
-filtering. Each test queries KuzuDB directly using the same Cypher
+Tests use a synthetic fixture graph (~15 nodes) covering all cross-repo
+intelligence scenarios: API surface bidirectional mapping, TS dead code
+detection, orphan API calls, and scope filtering. Each test queries KuzuDB directly using the same Cypher
 patterns the MCP tools use.
 """
 
 from __future__ import annotations
 
-import json
+import asyncio
 
 import pytest
+from mcp.server.fastmcp import FastMCP
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.scope import build_scope_clause
+from code_intel.mcp.tools.api_surface import register_api_surface_tool
 from code_intel.models import Edge, Node
 
 
 def _build_fixture_graph(db_path) -> KuzuAdapter:
-    """Build a synthetic cross-repo fixture graph with ~20 nodes.
+    """Build a synthetic cross-repo fixture graph with ~15 nodes.
 
     Graph covers:
-    - 3 FeatureFlag nodes (cross, fe-only, be-only)
-    - 3 FE Component nodes (gated, rendered child, dead)
+    - 3 FE Component nodes (page, rendered child, dead)
     - 1 FE Hook node (dead)
     - 2 FE APICall nodes (matched and orphan)
     - 1 BE Endpoint node
-    - 2 BE Function nodes (gated handler, endpoint handler)
+    - 2 BE Function nodes (a function, endpoint handler)
     - 4 File nodes (FE + BE)
-    - Edges: GATES, RENDERS, CALLS_ENDPOINT, DEFINES
+    - Edges: RENDERS, CALLS_ENDPOINT, DEFINES
     """
     graph = KnowledgeGraph()
-
-    # -- FeatureFlag nodes (3) --
-    graph.add_node(Node(
-        id="flag:test-flag:FeatureFlag",
-        name="test-flag",
-        kind=NodeKind.FEATURE_FLAG,
-        file_path="flags",
-        metadata={"repo": "cross", "schema_type": "variant", "possible_values": ["control", "treatment"]},
-    ))
-    graph.add_node(Node(
-        id="flag:fe-only-flag:FeatureFlag",
-        name="fe-only-flag",
-        kind=NodeKind.FEATURE_FLAG,
-        file_path="flags",
-        metadata={"repo": "fe", "be_missing": True, "schema_type": "toggle"},
-    ))
-    graph.add_node(Node(
-        id="flag:be-only-flag:FeatureFlag",
-        name="be-only-flag",
-        kind=NodeKind.FEATURE_FLAG,
-        file_path="flags",
-        metadata={"repo": "be", "fe_missing": True, "schema_type": "toggle"},
-    ))
 
     # -- FE Component nodes (3) --
     graph.add_node(Node(
@@ -162,20 +139,6 @@ def _build_fixture_graph(db_path) -> KuzuAdapter:
     ))
 
     # -- Edges --
-    # GATES: test-flag -> TestPage (FE)
-    graph.add_edge(Edge(
-        source_id="flag:test-flag:FeatureFlag",
-        target_id="frontend/packages/app/src/TestPage.tsx:TestPage:Component",
-        type=EdgeType.GATES,
-        metadata={"gate_type": "enabled"},
-    ))
-    # GATES: test-flag -> handle_test (BE)
-    graph.add_edge(Edge(
-        source_id="flag:test-flag:FeatureFlag",
-        target_id="example/services/test/handler.py:handle_test:Function",
-        type=EdgeType.GATES,
-        metadata={"gate_type": "enabled"},
-    ))
     # RENDERS: TestPage -> TestChild
     graph.add_edge(Edge(
         source_id="frontend/packages/app/src/TestPage.tsx:TestPage:Component",
@@ -237,57 +200,6 @@ def adapter(tmp_path_factory):
 class TestIntegrationE2E:
     """End-to-end integration tests for cross-repo code intelligence features."""
 
-    def test_flag_trace_cross_repo(self, adapter: KuzuAdapter):
-        """Query flag 'test-flag' -> GATES edges reach FE Component + BE Function.
-
-        Follow RENDERS from gated FE component to child component.
-        Validates full cross-repo trace in one graph.
-        """
-        # Find the flag
-        flag_rows = adapter.query(
-            "MATCH (flag:CodeNode) WHERE flag.kind = $kind AND flag.name = $name "
-            "RETURN flag.id, flag.name",
-            {"kind": NodeKind.FEATURE_FLAG.value, "name": "test-flag"},
-        )
-        assert len(flag_rows) == 1
-        assert flag_rows[0][1] == "test-flag"
-
-        flag_id = flag_rows[0][0]
-
-        # Query GATES edges from flag
-        gates_rows = adapter.query(
-            "MATCH (flag:CodeNode)-[g:CodeRelation]->(gated:CodeNode) "
-            "WHERE flag.id = $fid AND g.type = $gate_type "
-            "RETURN gated.id, gated.name, gated.kind, gated.repo",
-            {"fid": flag_id, "gate_type": EdgeType.GATES.value},
-        )
-        assert len(gates_rows) == 2
-
-        gated_by_repo = {}
-        for row in gates_rows:
-            gated_by_repo[row[3]] = {"id": row[0], "name": row[1], "kind": row[2]}
-
-        # FE gate: TestPage Component
-        assert "fe" in gated_by_repo
-        assert gated_by_repo["fe"]["name"] == "TestPage"
-        assert gated_by_repo["fe"]["kind"] == NodeKind.COMPONENT.value
-
-        # BE gate: handle_test Function
-        assert "be" in gated_by_repo
-        assert gated_by_repo["be"]["name"] == "handle_test"
-        assert gated_by_repo["be"]["kind"] == NodeKind.FUNCTION.value
-
-        # Follow RENDERS from gated FE component
-        renders_rows = adapter.query(
-            "MATCH (parent:CodeNode)-[r:CodeRelation]->(child:CodeNode) "
-            "WHERE parent.id = $pid AND r.type = $rtype "
-            "RETURN child.name, child.kind",
-            {"pid": gated_by_repo["fe"]["id"], "rtype": EdgeType.RENDERS.value},
-        )
-        assert len(renders_rows) == 1
-        assert renders_rows[0][0] == "TestChild"
-        assert renders_rows[0][1] == NodeKind.COMPONENT.value
-
     def test_api_surface_bidirectional(self, adapter: KuzuAdapter):
         """Query CALLS_ENDPOINT edges FE->BE and reverse BE->FE.
 
@@ -316,6 +228,15 @@ class TestIntegrationE2E:
         assert reverse_rows[0][1] == "GET /v1/test"
         assert reverse_rows[0][2] == NodeKind.API_CALL.value
 
+    def test_api_surface_finds_the_endpoint_without_a_scope(self, adapter: KuzuAdapter):
+        """The tool's default scope was "cross", which no endpoint has, so it always answered that there is none."""
+        mcp = FastMCP("test")
+        register_api_surface_tool(mcp, adapter, "")
+        for question in ({"path": "/v1/test"}, {"module": "test"}):
+            result = asyncio.run(mcp.call_tool("api_surface", question))
+            assert "### Matched endpoints (1)" in str(result), question
+            assert "(no FE callers)" not in str(result), question
+
     def test_ts_dead_code(self, adapter: KuzuAdapter):
         """Query nodes with dead_status='dead' where kind is Component or Hook.
 
@@ -337,63 +258,6 @@ class TestIntegrationE2E:
         dead_kinds = {row[2] for row in dead_rows}
         assert NodeKind.COMPONENT.value in dead_kinds
         assert NodeKind.HOOK.value in dead_kinds
-
-    def test_cross_repo_dead_flags(self, adapter: KuzuAdapter):
-        """Query FeatureFlag nodes for cross-repo dead flag detection.
-
-        'fe-only-flag' has be_missing=true in metadata.
-        'be-only-flag' has fe_missing=true in metadata.
-        """
-        flag_rows = adapter.query(
-            "MATCH (f:CodeNode) WHERE f.kind = $kind "
-            "RETURN f.name, f.metadata",
-            {"kind": NodeKind.FEATURE_FLAG.value},
-        )
-        assert len(flag_rows) == 3
-
-        flags_by_name = {}
-        for name, meta_str in flag_rows:
-            flags_by_name[name] = json.loads(meta_str) if meta_str else {}
-
-        # fe-only-flag has be_missing=true
-        assert "fe-only-flag" in flags_by_name
-        assert flags_by_name["fe-only-flag"].get("be_missing") is True
-
-        # be-only-flag has fe_missing=true
-        assert "be-only-flag" in flags_by_name
-        assert flags_by_name["be-only-flag"].get("fe_missing") is True
-
-        # test-flag has neither missing
-        assert "test-flag" in flags_by_name
-        assert flags_by_name["test-flag"].get("fe_missing") is None or flags_by_name["test-flag"].get("fe_missing") is False
-        assert flags_by_name["test-flag"].get("be_missing") is None or flags_by_name["test-flag"].get("be_missing") is False
-
-    def test_one_sided_flag_metadata(self, adapter: KuzuAdapter):
-        """Explicitly verify metadata fields: fe_missing and be_missing booleans.
-
-        Same data as dead flags but focuses on exact metadata field verification.
-        """
-        # fe-only-flag: exists in FE but not BE
-        fe_only_rows = adapter.query(
-            "MATCH (f:CodeNode) WHERE f.kind = $kind AND f.name = $name "
-            "RETURN f.metadata",
-            {"kind": NodeKind.FEATURE_FLAG.value, "name": "fe-only-flag"},
-        )
-        assert len(fe_only_rows) == 1
-        fe_only_meta = json.loads(fe_only_rows[0][0])
-        assert fe_only_meta["be_missing"] is True
-        assert "fe_missing" not in fe_only_meta or fe_only_meta.get("fe_missing") is not True
-
-        # be-only-flag: exists in BE but not FE
-        be_only_rows = adapter.query(
-            "MATCH (f:CodeNode) WHERE f.kind = $kind AND f.name = $name "
-            "RETURN f.metadata",
-            {"kind": NodeKind.FEATURE_FLAG.value, "name": "be-only-flag"},
-        )
-        assert len(be_only_rows) == 1
-        be_only_meta = json.loads(be_only_rows[0][0])
-        assert be_only_meta["fe_missing"] is True
-        assert "be_missing" not in be_only_meta or be_only_meta.get("be_missing") is not True
 
     def test_orphan_api_call(self, adapter: KuzuAdapter):
         """Query APICall node with matched=false metadata.
@@ -426,7 +290,7 @@ class TestIntegrationE2E:
 
         Uses build_scope_clause from code_intel.mcp.scope, same as production code.
         """
-        # scope=fe -> only nodes with repo="fe" (frontend/ nodes + FE-only flags)
+        # scope=fe -> only nodes with repo="fe" (frontend/ nodes)
         fe_clause, fe_params = build_scope_clause("n", "fe")
         fe_rows = adapter.query(
             f"MATCH (n:CodeNode) WHERE n.kind <> 'File'{fe_clause} RETURN n.id, n.repo",

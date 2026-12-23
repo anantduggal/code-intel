@@ -362,8 +362,6 @@ NOT_HELD = {
     "scratch/setup.py": "KEY = 'MARK'\n",  # a name that a stage looks for, at a place where none does
     "scratch/next.config.js": "module.exports = { key: 'MARK' }\n",
     "packages/app/src/api/new.ts": "export function MARK() {\n  return request.get('/v1/MARK')\n}\n",
-    "packages/app/src/featureflags/useFeatureFlag.ts": "export const FeatureFlagSchemas = {\n  'MARK': z.boolean(),\n}\n",
-    "example/core/models/flags/flag_schema.py": "class FlagExperiment(str, Enum):\n    MARK = 'MARK'\n",
 }
 
 

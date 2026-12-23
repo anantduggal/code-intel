@@ -35,7 +35,7 @@ def _derive_repo(node_id: str, kind_value: str, metadata_json: str | None) -> st
 
     Rules:
     - metadata.repo when set: the repository name in a [[repos]] build ("shared" for a node two repositories
-      have); in a legacy build "fe"/"be"/"cross", as before
+      have); in a legacy build "fe"/"be", as before
     - frontend/ prefix -> "fe"
     - Everything else -> "be"
     """

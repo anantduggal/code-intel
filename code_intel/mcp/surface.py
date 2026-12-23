@@ -35,7 +35,6 @@ OPTIONAL_TOOLS: tuple[str, ...] = (
     "coupling",
     "list_features",
     "feature_context",
-    "feature_flag",
     "api_surface",
     "query_intent",
     "link_doc",
@@ -147,5 +146,5 @@ def instructions(enabled: Iterable[str]) -> str:
         text += f" {REVIEW_TOOL}: every flag code-intel's checks raise on the change under review, with its code."
     if extra:
         text += " Also: " + ", ".join(extra) + "."
-        text += " Their scope argument takes 'fe' (frontend), 'be' (backend), 'cross' (shared flags) or null (all)."
+        text += " Their scope argument takes 'fe' (frontend), 'be' (backend) or null (all)."
     return text

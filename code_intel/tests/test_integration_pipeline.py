@@ -2,7 +2,6 @@
 
 Tests cover:
 - Synthetic TSX parsed into Component nodes with RENDERS edges
-- Feature flag detection from useFeatureFlag call creates FeatureFlag node + GATES edge
 - API client mapping with manually-added Endpoint creates CALLS_ENDPOINT edge
 - Full pipeline output loads into KuzuDB and is queryable via Cypher
 - All pipeline stages compose without error into a single KnowledgeGraph
@@ -26,11 +25,8 @@ from code_intel.models import Node
 
 SAMPLE_TSX_COMPONENT = textwrap.dedent("""\
     import React from 'react';
-    import { useFeatureFlag } from '../featureflags/useFeatureFlag';
 
     export function TestPage() {
-      const flag = useFeatureFlag('pipeline-test-flag');
-      if (!flag.enabled) return null;
       return (
         <div>
           <ChildComponent />
@@ -49,17 +45,6 @@ SAMPLE_TS_API_MODULE = textwrap.dedent("""\
     export function getTest() {
         return request.get('/v1/pipeline-test');
     }
-""")
-
-# Minimal FeatureFlagSchemas source for _extract_fe_flags
-SAMPLE_FE_FLAG_SCHEMA = textwrap.dedent("""\
-    import { z } from 'zod';
-
-    const TOGGLE = z.boolean();
-
-    const FeatureFlagSchemas = {
-      'pipeline-test-flag': TOGGLE,
-    } as const satisfies Record<string, any>;
 """)
 
 # Minimal tsconfig.json
@@ -84,7 +69,6 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
     Returns (adapter, graph) for tests to query.
     """
     from pipeline.api_client_mapper import map_api_clients
-    from pipeline.feature_flag_detector import detect_feature_flags
     from pipeline.ts_file_walker import walk_ts_repo
     from pipeline.ts_import_resolver import resolve_ts_imports
     from pipeline.ts_parser import parse_ts_repo
@@ -97,13 +81,10 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
     comp_dir.mkdir(parents=True)
     api_dir = frontend / "packages" / "app" / "src" / "api" / "modules"
     api_dir.mkdir(parents=True)
-    flag_dir = frontend / "packages" / "app" / "src" / "featureflags"
-    flag_dir.mkdir(parents=True)
 
     # Write synthetic source files
     (comp_dir / "TestPage.tsx").write_text(SAMPLE_TSX_COMPONENT)
     (api_dir / "test.ts").write_text(SAMPLE_TS_API_MODULE)
-    (flag_dir / "useFeatureFlag.ts").write_text(SAMPLE_FE_FLAG_SCHEMA)
 
     # Write config files
     (frontend / "packages" / "app" / "tsconfig.json").write_text(SAMPLE_TSCONFIG)
@@ -122,13 +103,7 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
     # Stage 3: Resolve imports (patches __unresolved__ targets in RENDERS/CALLS edges)
     graph = resolve_ts_imports(graph, symbol_table, frontend)
 
-    # Stage 4: Detect feature flags (needs FE schema + parsed symbols for GATES)
-    # Use base as dummy BE root (no BE flags needed for this test)
-    be_root = base / "be"
-    be_root.mkdir(exist_ok=True)
-    graph = detect_feature_flags(graph, frontend, be_root)
-
-    # Stage 5: Manually add Endpoint node, then run map_api_clients
+    # Stage 4: Manually add Endpoint node, then run map_api_clients
     graph.add_node(
         Node(
             id="endpoint:GET:/v1/pipeline-test",
@@ -140,7 +115,7 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
     )
     graph = map_api_clients(graph, frontend)
 
-    # Stage 6: Prune unresolved edges before KuzuDB load
+    # Stage 5: Prune unresolved edges before KuzuDB load
     # In production, additional pipeline stages resolve most targets.
     # In the minimal synthetic tree, some remain dangling. KuzuDB requires
     # referential integrity, so we drop edges whose targets have no matching node.
@@ -150,7 +125,7 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
         if e.source_id in valid_node_ids and e.target_id in valid_node_ids
     ]
 
-    # Stage 7: Load into KuzuDB
+    # Stage 6: Load into KuzuDB
     db_path = base / "test_pipeline.db"
     adapter = KuzuAdapter(db_path)
     adapter.init_db()
@@ -200,37 +175,6 @@ def test_pipeline_produces_renders_edges(
         f"No RENDERS edge from TestPage to ChildComponent. "
         f"All RENDERS edges: {[(e.source_id, e.target_id) for e in renders_edges]}"
     )
-
-
-# ---------------------------------------------------------------------------
-# Tests: Feature flag detection
-# ---------------------------------------------------------------------------
-
-
-def test_pipeline_feature_flag_detection(
-    pipeline_result: tuple[KuzuAdapter, KnowledgeGraph],
-) -> None:
-    """After detect_feature_flags, FeatureFlag node exists for 'pipeline-test-flag' with GATES edge."""
-    _adapter, graph = pipeline_result
-
-    # Check FeatureFlag node exists
-    flag_nodes = [n for n in graph.nodes() if n.kind == NodeKind.FEATURE_FLAG]
-    flag_keys = {n.name for n in flag_nodes}
-    assert "pipeline-test-flag" in flag_keys, f"pipeline-test-flag not found in flags: {flag_keys}"
-
-    # Check GATES edge exists from flag to enclosing component
-    gates_edges = [e for e in graph.edges() if e.type == EdgeType.GATES]
-    flag_node_id = "flag:pipeline-test-flag:FeatureFlag"
-    flag_gates = [e for e in gates_edges if e.source_id == flag_node_id]
-    assert len(flag_gates) >= 1, (
-        f"No GATES edge from {flag_node_id}. "
-        f"All GATES edges: {[(e.source_id, e.target_id) for e in gates_edges]}"
-    )
-
-    # The GATES edge should point to the TestPage component (which contains the useFeatureFlag call)
-    gate_target_ids = {e.target_id for e in flag_gates}
-    testpage_targeted = any("TestPage" in tid for tid in gate_target_ids)
-    assert testpage_targeted, f"GATES edge does not target TestPage. Targets: {gate_target_ids}"
 
 
 # ---------------------------------------------------------------------------
@@ -304,22 +248,6 @@ def test_pipeline_loads_into_kuzu(
         {"edge_type": EdgeType.RENDERS.value},
     )
     assert len(kuzu_renders) >= 1, "No RENDERS edges found in KuzuDB"
-
-    # Query FeatureFlag node from KuzuDB
-    kuzu_flags = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.kind = $kind RETURN n.name",
-        {"kind": NodeKind.FEATURE_FLAG.value},
-    )
-    kuzu_flag_names = {row[0] for row in kuzu_flags}
-    assert "pipeline-test-flag" in kuzu_flag_names
-
-    # Query GATES edges from KuzuDB
-    kuzu_gates = adapter.query(
-        "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
-        "WHERE r.type = $edge_type RETURN a.id, b.id",
-        {"edge_type": EdgeType.GATES.value},
-    )
-    assert len(kuzu_gates) >= 1, "No GATES edges found in KuzuDB"
 
     # Query CALLS_ENDPOINT edges from KuzuDB
     kuzu_ce = adapter.query(

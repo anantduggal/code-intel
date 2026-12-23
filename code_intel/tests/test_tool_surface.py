@@ -66,7 +66,14 @@ def test_extras_are_opt_in(db, monkeypatch):
     names = {t.name for t in asyncio.run(_server(db, monkeypatch, "core,dead_code").list_tools())}
     assert names == set(CORE_TOOLS) | {"dead_code"}
     names = {t.name for t in asyncio.run(_server(db, monkeypatch, "all").list_tools())}
-    assert {"query", "detect_changes", "diff_impact", "dead_code", "coupling", "feature_flag"} <= names
+    assert {"query", "detect_changes", "diff_impact", "dead_code", "coupling", "api_surface"} <= names
+
+
+@pytest.mark.parametrize("setting", ["core,feature_flag", "feature_flag,search,callers,impact,context,cypher"])
+def test_a_setting_that_still_names_the_removed_flag_tool_does_no_harm(db, monkeypatch, setting):
+    mcp = _server(db, monkeypatch, setting)
+    assert {t.name for t in asyncio.run(mcp.list_tools())} == set(CORE_TOOLS)
+    assert _call(mcp, "search", query="cart")
 
 
 def test_unknown_tool_names_are_ignored():

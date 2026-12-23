@@ -156,13 +156,12 @@ class TestApiSurfaceHints:
     """Tests for api_surface_hints function."""
 
     def test_basic_hints_with_matches(self) -> None:
-        """Hints for matched endpoints suggest context and feature_flag."""
+        """Hints for matched endpoints suggest context."""
         from code_intel.mcp.hints import api_surface_hints
 
         output = api_surface_hints(match_count=3, unmatched_fe_count=0, uncalled_be_count=0)
         assert "## Next Steps" in output
         assert "context" in output.lower()
-        assert "feature_flag" in output.lower()
 
     def test_unmatched_fe_hint(self) -> None:
         """Unmatched FE calls trigger specific hint."""

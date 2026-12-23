@@ -1,0 +1,2 @@
+The graph holds no FeatureFlag nodes and no GATES and SAME_FLAG links any more. A graph that has them names kinds that
+this version does not know, so it cannot be read or updated and is built new.

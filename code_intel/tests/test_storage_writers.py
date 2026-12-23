@@ -160,8 +160,8 @@ def test_small_edit_preserves_incoming_edges_and_nullable_fields(tmp_path):
         graph.add_edge(Edge("caller", "callee", EdgeType.CALLS))
         graph.add_edge(Edge("callee", "callee", EdgeType.CALLS, 0.5 if graph is old else 0.9))
     new.add_node(Node("callee", "renamed", NodeKind.FUNCTION, "b.py", parameters="()", decorators=["test"]))
-    new.add_node(Node("flag", "flag", NodeKind.FEATURE_FLAG, "b.py", metadata={"repo": "cross"}))
-    new.add_edge(Edge("callee", "flag", EdgeType.CALLS, metadata={"line": 4}))
+    new.add_node(Node("size", "size", NodeKind.CONSTANT, "b.py", metadata={"repo": "shop"}))
+    new.add_edge(Edge("callee", "size", EdgeType.CALLS, metadata={"line": 4}))
     delta: Any = SimpleNamespace(
         full=False, files_changed=(), nodes_delete=(), edges_delete=(),
         nodes_upsert=new.nodes()[1:], edges_upsert=new.edges()[1:],

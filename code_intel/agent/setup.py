@@ -54,7 +54,7 @@ AGENTS = ("claude", "codex", "cursor")
 
 # The tools served before the surface became selectable (code_intel.mcp.surface), for installs without it.
 LEGACY_TOOLS = ("query", "context", "impact", "detect_changes", "diff_impact", "dead_code", "coupling", "cypher",
-                "list_features", "feature_context", "feature_flag", "api_surface")
+                "list_features", "feature_context", "api_surface")
 
 # One rule per question type: (candidate tool names, best first; the rule, with {tool} for the chosen name).
 # A rule is written only when one of its tools is served, so the block never names a tool the agent cannot call.

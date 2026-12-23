@@ -38,11 +38,8 @@ def _is_graph_file(file_path: str) -> bool:
 
 
 def _in_scope(graph_files: list[str], scope: ScopeType) -> list[str]:
-    """The changed graph files a scope keeps. "be" and "fe" keep their language's files, and "cross" keeps none,
-    because no changed file is cross-repo (flags are not files). Without a scope, or with any other value, every
-    file is kept."""
-    if scope == "cross":
-        return []
+    """The changed graph files a scope keeps. "be" and "fe" keep their language's files. Without a scope, or with
+    any other value, every file is kept."""
     if isinstance(scope, str) and scope in _SCOPE_LANGUAGE:
         extensions = _scope_extensions(scope)
         return [f for f in graph_files if f.endswith(extensions)]
@@ -183,7 +180,7 @@ def format_detect_changes(
         staleness_header: Pre-formatted staleness warning (may be empty).
         include_hints: Include the Next Steps hint section (default True).
         scope: Repo filter. "fe" keeps the TypeScript plug-in's files (.ts, .tsx, .js and the
-            rest), "be" keeps .py files, "cross" keeps nothing, None shows all partitioned by repo.
+            rest), "be" keeps .py files, None shows all partitioned by repo.
 
     Returns:
         Structured markdown with changed symbols grouped by file, plus

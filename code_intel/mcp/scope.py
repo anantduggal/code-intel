@@ -10,18 +10,17 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 # Type alias for the scope parameter accepted by all MCP tools.
-ScopeType = Literal["fe", "be", "cross"] | None
+ScopeType = Literal["fe", "be"] | None
 
 # Valid scope values for validation.
-SCOPE_VALUES = ("fe", "be", "cross")
+SCOPE_VALUES = ("fe", "be")
 
-# Display labels and ordering for repo sections (be, fe, cross per CONTEXT.md).
+# Display labels and ordering for repo sections (be, fe per CONTEXT.md).
 _REPO_LABELS: dict[str, str] = {
     "be": "Backend",
     "fe": "Frontend",
-    "cross": "Cross-repo",
 }
-_REPO_ORDER: list[str] = ["be", "fe", "cross"]
+_REPO_ORDER: list[str] = ["be", "fe"]
 
 
 def build_scope_clause(
@@ -73,7 +72,7 @@ def format_repo_sections(
 ) -> str:
     """Format items as markdown sections grouped by repo.
 
-    Sections appear in order: Backend, Frontend, Cross-repo.
+    Sections appear in order: Backend, Frontend.
     Empty sections are omitted.
 
     Args:
@@ -110,9 +109,8 @@ def filter_results_by_scope(
     For BM25 search results that aren't Cypher-based. Uses node_id
     prefix conventions:
     - "fe": keep items where node_id starts with "frontend/"
-    - "be": keep items where node_id does NOT start with "frontend/" and NOT "flag:"
-    - "cross": keep items where node_id starts with "flag:"
-    - None: return all results unchanged
+    - "be": keep items where node_id does NOT start with "frontend/"
+    - None, or any other word: return all results unchanged, as :func:`build_scope_clause` filters nothing then
 
     Args:
         results: List of result dicts (or objects with node_id_attr).
@@ -122,7 +120,7 @@ def filter_results_by_scope(
     Returns:
         Filtered list of results.
     """
-    if scope is None:
+    if scope not in SCOPE_VALUES:
         return results
 
     filtered: list[Any] = []
@@ -133,10 +131,7 @@ def filter_results_by_scope(
             if node_id.startswith("frontend/"):
                 filtered.append(item)
         elif scope == "be":
-            if not node_id.startswith("frontend/") and not node_id.startswith("flag:"):
-                filtered.append(item)
-        elif scope == "cross":
-            if node_id.startswith("flag:"):
+            if not node_id.startswith("frontend/"):
                 filtered.append(item)
 
     return filtered
