@@ -244,6 +244,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A chain of Python calls has the same links however its lines are broken.** With `q` on one line and `.keep(1)` and `.keep(2)` on
+  the next ones, or a comment between them, the second call was in no answer: not in `callers`, not in `impact`, not in the review.
 - **`code-intel review` checks a call when any of its lines changes.** Take one argument out of a call that is written over several
   lines, and nothing was said, since only the line on which the call begins was looked at. Now the whole text of the call counts. What
   changes on the inner lines of an argument that is itself written over several is that argument's own.
