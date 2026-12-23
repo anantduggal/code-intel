@@ -227,6 +227,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel review` no longer calls a right Python call broken because another call of that name is on its line.** In
+  `goods.price(2) + shipping.price(2, 3)` a change to one `price` was held against both calls. Each link of a call in Python code now
+  has the place of its own call, and the review looks up that one. The first build after the update reads the repository anew.
 - **`CODE_INTEL_EMBED_MODEL=off` turns the local model off for searches, too.** It kept a build from embedding, but a graph
   that had been built with the model was still searched with it: the server took the model's name from the graph and never
   asked the setting. Without `off` the same graph is searched by meaning again. With `off`, a graph that also holds a Gemini
