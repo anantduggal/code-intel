@@ -414,7 +414,8 @@ class CallTracer:
 
     # -- driver ------------------------------------------------------------------------------------------------------
     def run(self) -> None:
-        for path in sorted({p for p, _b in self.macro_at} - self.st.bodies.keys()):
+        macro_files = {p for p, _b in self.macro_at} | {p for p, _b in self.st.item_macros}
+        for path in sorted(macro_files - self.st.bodies.keys()):
             self.st.bodies[path] = []  # a file of macros only: its macro bodies are walked too
         for path, bodies in self.st.bodies.items():
             rf = self.st.files.get(path)
@@ -446,6 +447,14 @@ class CallTracer:
                 self.on_macro_def(node, src, line0, spans)
             elif w.frame is not None:
                 self._on_capture(name, node, src, line0, w, w.frame, on_use)
+            elif name == "macro" and spans is not None:
+                # A generated body already has its own frame. Other item invocations belong to the file.
+                site = self.st.item_macros.get((self.path, start))
+                mac = node.child_by_field_name("macro")
+                if site and mac is not None:
+                    file_id, module = site
+                    owner = Frame(file_id, None, module, Scope(module), [], {}, -neg_end, None)
+                    self._macro_edge(mac, src, line0 + node.start_point[0] + 1, owner)
         for _end, let, fr in w.pending:
             self.bind_let(let, src, fr, w.cache)
         for _end, fr, saved in reversed(w.scoped):
@@ -935,12 +944,15 @@ class CallTracer:
         return None
 
     def _macro_of_dep(self, text: str, frame: Frame):
-        """A dependency's `#[macro_export]`."""
-        for dep in frame.module.crate.deps.values():
-            lib = self.res.lib_of_package.get(dep)
-            root = self.res.root_of.get(lib.root) if lib is not None else None
-            if root is not None and root.items.get(text + "!"):
-                return root.items[text + "!"][0]
+        """Rust Reference, macro_use prelude. Later imports shadow earlier ones."""
+        for dep, selected in reversed(frame.module.crate.macro_imports):
+            if selected is not None and text not in selected:
+                continue
+            target = self.res.extern(frame.module, dep)
+            if target is not None and target[0] == "module":
+                item = target[1].crate.macro_exports.get(text)
+                if item is not None:
+                    return item
         return None
 
     # -- types -------------------------------------------------------------------------------------------------------

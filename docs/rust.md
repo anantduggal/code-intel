@@ -57,6 +57,12 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.
 
+Macro invocations in modules, traits and impls have a CALLS edge from the file to the resolved
+macro. A generated function with its own node owns its invocation instead. Only the macro itself
+is called at an item site. Its arguments may be declarations or data.
+An unqualified macro from a dependency needs an import, including a matching `#[macro_use]`.
+Rust keeps imports and exports inside `cfg_attr` across build configurations.
+
 ## How dead code decides
 
 A Rust function is alive when an alive function calls it, or when it is a root
