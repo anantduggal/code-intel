@@ -227,6 +227,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A link that leads out of the project no longer ends a review.** Where git holds a symbolic link to an absolute path, or
+  past the top of the project, `code-intel review main...HEAD` with Codex (the default) or `--backend claude-agent` ended with
+  "the model review failed" before any model was asked. The model now gets the project without such links. Files in Git LFS
+  are given as git stores them, their pointers: they were fetched before, and the review failed where that was not possible.
 - **Python: a method that stands in an `if`, `try` or `with` of a class body is a method.** It had no symbol, so nothing could be asked
   about it and its calls were the class's. The same for a nested class and an attribute's type, for example under `if TYPE_CHECKING:`.
 - **A TypeScript import of the project's own build leads to the source.** Tests that run against the build
