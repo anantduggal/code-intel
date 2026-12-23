@@ -40,6 +40,7 @@ from pipeline.py_declared_types import call_hint as _declared_call_hint
 from pipeline.py_declared_types import holds_class as _is_type_of
 from pipeline.py_declared_types import module_type_aliases, type_statements
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
+from pipeline.py_fixtures import Fixtures, may_ask
 from pipeline.py_imports import ImportChoice, import_bindings
 from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
@@ -1113,6 +1114,7 @@ def _trace_def_scope(
     scope = {k: v for k, v in outer.hints.items() if k not in local_names}
     place = Node(id=f"{file_path}:{caller_qual}:{NodeKind.FUNCTION}", name="", kind=NodeKind.FUNCTION, file_path=file_path)
     scope.update(_collect_receiver_hints(func_ts, outer=outer.hints, found=found, scope=(graph, place) if caller_qual else None))
+    scope = _given_by_pytest(func_ts, graph.get_node(caller_id) if caller_qual else None) | scope
     scope.update({name: ("local_class", nid) for name, nid in inner_ids.items() if nid.endswith(f":{NodeKind.CLASS}")})
     closure = _Closure(
         scope, outer.names | local_names, (outer.imports - local_names) | local_imports, aliases,
@@ -1638,21 +1640,44 @@ def _value_alternatives(value: Any | None) -> list[Any]:
     return [v for branch in branches for v in _value_alternatives(branch)]
 
 
-def _returned_values(func: Any) -> list[Any] | None:
+def _returned_values(func: Any, *, yields: bool = False) -> list[Any] | None:
     """The values a def's own ``return`` statements give (each branch of ``a if c else b``; ``return`` and ``None``
-    aside, as ``x = None`` is). None for a generator: calling it gives no returned value."""
+    aside, as ``x = None`` is). None for a generator: calling it gives no returned value. ``yields``: what it yields counts as
+    returned, as pytest takes it from a fixture."""
     values: list[Any] = []
     stack = [func.child_by_field_name("body")]
     while stack:
         node = stack.pop()
         if node is None or node.type in _SCOPE_NODES:
             continue
-        if node.type == "yield":
+        if node.type == "yield" and not yields:
             return None
-        if node.type == "return_statement" and node.named_children:
+        if node.type in ("return_statement", "yield") and node.named_children:
             values.extend(_value_alternatives(node.named_children[0]))
         stack.extend(node.named_children)
     return values
+
+
+def _given_by_pytest(func: Any, node: Node | None) -> dict[str, tuple[str, str]]:
+    """The hints of the parameters without a type and a default that a test or a fixture has: what the fixture of that name gives. Whether it
+    is one, and pytest looks for that name, is asked when a call needs it (``Fixtures.given``)."""
+    if node is None or not may_ask(node):
+        return {}
+    params = func.child_by_field_name("parameters")
+    names = [p.text.decode("utf-8", errors="replace") for p in params.named_children if p.type == "identifier"] if params is not None else []
+    is_bound = _in_class_body(func) and "@staticmethod" not in (node.decorators or ())  # the first is its own object
+    return {name: ("fixture", f"{name}|{node.id}") for name in names[is_bound:]}
+
+
+def _yields(func: Any | None) -> bool:
+    """Whether a function is a generator."""
+    stack = [func.child_by_field_name("body")] if func is not None else []
+    while stack:
+        node = stack.pop()
+        if node is not None and node.type == "yield":
+            return True
+        stack.extend(node.named_children if node is not None and node.type not in _SCOPE_NODES else ())
+    return False
 
 
 def _returned_hint(value: Any, scope: dict[str, tuple[str, str]]) -> tuple[str, str] | None:
@@ -2660,6 +2685,9 @@ class _ClassResolver:
         again = functools.partial(self.exact, file_path=file_path, ctx_class=ctx_class, scope=scope, depth=depth + 1, own=own)
         if how in ("classref", "local_class"):
             return _SURELY
+        if how == "fixture":
+            fixture = self._fixture(hint)
+            return self._returns_exactly(fixture, self._class_around(fixture), None) if fixture is not None else None
         if how in ("name", "constructor") and text in ("self", "cls"):
             return own
         if how == "one_of":
@@ -2705,6 +2733,30 @@ class _ClassResolver:
         if not hints:
             return own if "@classmethod" in (fn.decorators or []) else None
         return _all_exact(self.exact(h, fn.file_path, owner, scope, depth=1, own=own) if h else None for h in hints)
+
+    def _fixture_rule(self, hint: tuple[str, str], *_: Any) -> str | None:
+        """``fixture`` ``<name>|<function>``: the class of what the fixture that pytest finds for the function gives."""
+        fixture = self._fixture(hint)
+        if fixture is None:
+            return None
+        ret, owner = self._return_type(fixture), self._class_around(fixture)
+        given = _element_type(ret) if ret and _yields(self._defs(fixture.file_path).get(fixture.start_line or 0)) else None
+        return self.class_ref(given, fixture.file_path) if given else self._returns(fixture, owner)
+
+    def _fixture(self, hint: tuple[str, str]) -> Node | None:
+        name, _, asking = hint[1].partition("|")
+        node = self.graph.get_node(asking)
+        if node is None:
+            return None
+        return self.fixtures.given(node, name, self._lineage, lambda path, there: self.imports.get((path, there)) or self.star_member(path, there), self._note)
+
+    def _class_around(self, method: Node) -> str | None:
+        around = f"{method.id.rsplit(':', 1)[0].rpartition('.')[0]}:{NodeKind.CLASS}"
+        return around if method.kind == NodeKind.METHOD and self.graph.get_node(around) is not None else None
+
+    @functools.cached_property
+    def fixtures(self) -> Fixtures:
+        return Fixtures(self.graph, self._source)
 
     def _annotation_rule(self, hint: tuple[str, str], file_path: str, ctx_class: str | None, *_: Any) -> str | None:
         """``x: T``: T, the enclosing class for ``Self``."""
@@ -3167,10 +3219,11 @@ class _ClassResolver:
         if fn.id.rsplit(":", 2)[1].count(".") > (fn.kind == NodeKind.METHOD):
             return [], {}
         func = self._defs(fn.file_path).get(fn.start_line) if fn.start_line is not None else None
-        values = _returned_values(func) if func is not None else None
+        values = _returned_values(func, yields=self.fixtures.is_one(fn)) if func is not None else None
         if not values:
             return [], {}
         scope = _collect_receiver_hints(func, outer=self._module_hints(fn.file_path), scope=(self.graph, fn))
+        scope = _given_by_pytest(func, fn) | scope
         return [_returned_hint(value, scope) for value in values], scope
 
     def _defs(self, file_path: str) -> dict[int, Any]:
@@ -3462,6 +3515,7 @@ class _ClassResolver:
 
     _HINT_RULES: ClassVar[dict[str, Callable[..., str | None]]] = {
         "annotation": _annotation_rule,
+        "fixture": _fixture_rule,
         "classref": _classref_rule,
         "local_class": _local_class_rule,
         "constructor": _call_rule,
