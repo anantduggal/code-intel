@@ -8,7 +8,7 @@ plug-in's edges stay. Never a replacement:
 - even a complete index misses some sites the plug-in links. Of the receiver edges humans labelled correct, scip-python
   found 9 of rich's 13, where the plug-in found 12.
 
-Per call site (caller, line) of the index:
+Per call of the index (caller, line and column of the called name):
 - **confirmed**: the plug-in already has that edge. It becomes tier ``scip``, confidence 1.0, and keeps the tier the
   plug-in gave it in ``tree_sitter_tier``.
 - **added**: the plug-in has no such edge, so one is written with tier ``scip``.
@@ -19,9 +19,7 @@ Per call site (caller, line) of the index:
   conditional import, an import shadowed by a later ``def``), where scip-python follows the first binding and Python
   the last. On the PyCG micro-benchmark that rule decided 2 sites, and the plug-in was right on both.
 
-Java (decision 0056): the Java plug-in writes one edge per (caller, callee) with a ``sites`` count. Such an edge
-stands for every call of its pair: any call confirms it, an added pair gets one edge too, and a rival goes only if the
-index never makes its call. A constructor (``<init>``) maps to the constructor node the graph names after its class; a
+Java (decision 0056): a constructor (``<init>``) maps to the constructor node the graph names after its class; a
 call in a constant's initializer belongs to the constant; a type's occurrence is never a call.
 
 Callers follow the plug-ins' convention: a call belongs to the innermost function or class around it that is a graph
@@ -115,10 +113,9 @@ class _Language:
     defines: tuple[str, ...] = ("method", "type")
     # the edge types the plug-in writes for a call: TS's links a JSX tag with RENDERS and a hook with USES_HOOK
     call_edges: tuple[EdgeType, ...] = (EdgeType.CALLS,)
-    # the plug-in writes one edge per (caller, callee), at its first call: Java's with a `sites` count, TS's across
-    # its call edge types. Such an edge stands for every call of its pair (`_Merge`)
+    # the plug-in writes one edge per (caller, callee), at its first call, as TS's does across its call edge types. Such
+    # an edge stands for every call of its pair (`_Merge`)
     one_edge_per_pair: bool = False
-    counts_sites: bool = False
     constructors: _Constructors | None = None
     # `@name` applies a callable; Java and Kotlin annotations are not calls
     decorators_call: bool = False
@@ -159,8 +156,6 @@ _LANGUAGES: dict[str, _Language] = {
     ".pyi": _PYTHON,
     ".java": _Language(
         covers=(".java",),
-        one_edge_per_pair=True,
-        counts_sites=True,
         type_call_after=None,
         constructors=_Constructors("<init>", implicit=True),
         extra_callers=(NodeKind.INTERFACE, NodeKind.ENUM, NodeKind.CONSTANT),
@@ -527,15 +522,25 @@ def _implicit_constructors(doc: Document) -> set[str]:
     return {o.symbol for o in doc.occurrences if o.is_definition and (o.line, o.col) in types and constructors.is_constructor(o.symbol)}
 
 
+#: One call of the index: what is called, and the column of its name in characters, None where that is not known
+_Call = tuple[str, int | None]
+_Place = tuple[int | None, int | None]
+
+
 def _call_sites(
     sources: list[_Source], symbols: _GraphSymbols, definitions: _IndexDefinitions, stats: OverlayStats
-) -> dict[tuple[str, int], set[str]]:
-    """The index's calls between graph symbols: (caller, line) -> callees."""
-    sites: dict[tuple[str, int], set[str]] = defaultdict(set)
+) -> dict[tuple[str, int], set[_Call]]:
+    """The index's calls between graph symbols, by (caller, line)."""
+    sites: dict[tuple[str, int], set[_Call]] = defaultdict(set)
     for doc, lines in sources:
         language = _language(doc.path)
         for occ in doc.occurrences:
-            if occ.is_definition or not occ.symbol or is_local(occ.symbol) or not _is_call(occ, lines, language):
+            if occ.is_definition or not occ.symbol or is_local(occ.symbol):
+                continue
+            written = doc.columns(occ, lines[occ.line]) if occ.line < len(lines) else None
+            if written is not None and written != (occ.col, occ.end_col):
+                occ = replace(occ, col=written[0], end_col=written[1])
+            if not _is_call(occ, lines, language):
                 continue
             callee = definitions.node_of.get(occ.symbol)
             if callee is None:
@@ -549,7 +554,7 @@ def _call_sites(
             # decorated definition, where it runs. A call in a nested function belongs to the function around it.
             caller = _innermost((*definitions.bodies[doc.path], *symbols.spans.get(doc.path, ())), line) or symbols.files[doc.path]
             if caller != callee:  # recursion: the plug-ins do not link a symbol to itself either
-                sites[(caller, line)].add(callee)
+                sites[(caller, line)].add((callee, written[0] if written is not None else None))
     return sites
 
 
@@ -571,49 +576,51 @@ def _is_call(occ: Occurrence, lines: list[str], language: _Language) -> bool:
 class _Merge:
     """Settles each index call against the plug-in's edges: confirmed, added, replaced or kept (module docstring).
 
-    Most plug-ins write one edge per call site. The Java and TS plug-ins write one per (caller, callee), at its first
-    call (Java's with a `sites` count). Such an edge stands for every call of its pair: any call of the pair confirms
-    it, wherever the plug-in placed it (TS puts a chained call on the line its expression starts), an added pair
-    follows the same convention, and a rival goes only if the index never makes its call."""
+    Most plug-ins write one edge per call, and a call is found where the name of what it calls is written: by line and
+    column (`call_at`), so two calls on one line are two. By its line alone where the plug-in or the index has no column, or
+    where the index has no call at the plug-in's.
 
-    def __init__(self, graph: KnowledgeGraph, sites: dict[tuple[str, int], set[str]], stats: OverlayStats) -> None:
+    The TS plug-in writes one edge per (caller, callee), at its first call. Such an edge stands for every call of its pair:
+    any call of the pair confirms it, wherever the plug-in placed it (TS puts a chained call on the line its expression
+    starts), an added pair follows the same convention, and a rival goes only if the index never makes its call."""
+
+    def __init__(self, graph: KnowledgeGraph, sites: dict[tuple[str, int], set[_Call]], stats: OverlayStats) -> None:
         self.graph, self.sites, self.stats = graph, sites, stats
         self.at_site: dict[tuple[str, int], list[Edge]] = defaultdict(list)  # the plug-in's edges by (caller, line)
         self.of_pair: dict[tuple[str, str], Edge] = {}  # its edges that stand for every call of their pair
         for e in _call_edges(graph):
-            line = (e.metadata or {}).get("call_line")
+            line, _ = _written(e)
             if line is not None:
                 self.at_site[(e.source_id, line)].append(e)
             if _language_of(graph, e.source_id).one_edge_per_pair:
                 self.of_pair.setdefault((e.source_id, e.target_id), e)
-        self.index_pairs = {(caller, callee) for (caller, _line), callees in sites.items() for callee in callees}
-        self.added_pairs: dict[tuple[str, str], Edge] = {}
+        self.index_pairs = {(caller, callee) for (caller, _line), calls in sites.items() for callee, _ in calls}
+        self.added_pairs: set[tuple[str, str]] = set()
         self.drop: dict[int, Edge] = {}  # by identity: two calls to one callee are two edges
 
     def run(self) -> None:
         """Settle every call site, in a fixed order, then remove the replaced edges at once."""
-        for (caller, line), callees in sorted(self.sites.items()):
-            self.stats.call_sites += len(callees)
-            for callee in sorted(callees):
-                self._settle(caller, line, callee, callees)
+        for (caller, line), calls in sorted(self.sites.items()):
+            self.stats.call_sites += len(calls)
+            for callee, column in sorted(calls, key=lambda call: (call[0], -1 if call[1] is None else call[1])):
+                self._settle(caller, line, (callee, column), calls)
         self.stats.replaced = self.graph.remove_edges(list(self.drop.values()))
 
-    def _settle(self, caller: str, line: int, callee: str, callees: set[str]) -> None:
-        here = self.at_site.get((caller, line), [])
-        match = next((e for e in here if e.target_id == callee), None) or self.of_pair.get((caller, callee))
+    def _settle(self, caller: str, line: int, call: _Call, calls: set[_Call]) -> None:
+        callee = call[0]
+        here = [e for e in self.at_site.get((caller, line), []) if call in _calls_at(e, calls)]
+        same = [e for e in here if e.target_id == callee]
+        match = next((e for e in same if _written(e)[1] == call[1]), same[0] if same else self.of_pair.get((caller, callee)))
         if match is not None:
             _confirm(match)
             self.stats.confirmed += 1
         elif (caller, callee) in self.added_pairs:  # another site of a pair added above
-            meta = self.added_pairs[(caller, callee)].metadata
-            if "sites" in meta:
-                meta["sites"] += 1
             self.stats.added += 1
         else:
-            self._add_or_keep(caller, line, callee, self._rivals(here, callee, callees))
+            self._add_or_keep(caller, line, call, self._rivals(here, callee, calls))
 
-    def _rivals(self, here: list[Edge], callee: str, callees: set[str]) -> list[Edge]:
-        """The plug-in's edges at this site to another symbol of the callee's name: its answer where the index's
+    def _rivals(self, here: list[Edge], callee: str, calls: set[_Call]) -> list[Edge]:
+        """The plug-in's edges for this call to another symbol of the callee's name: its answer where the index's
         differs."""
         callee_node = self.graph.get_node(callee)
         if callee_node is None:
@@ -621,34 +628,50 @@ class _Merge:
         return [
             e
             for e in here
-            if e.target_id not in callees and (t := self.graph.get_node(e.target_id)) is not None and t.name == callee_node.name
+            if all(e.target_id != named for named, _ in _calls_at(e, calls))
+            and (t := self.graph.get_node(e.target_id)) is not None
+            and t.name == callee_node.name
         ]
 
-    def _add_or_keep(self, caller: str, line: int, callee: str, rivals: list[Edge]) -> None:
+    def _add_or_keep(self, caller: str, line: int, call: _Call, rivals: list[Edge]) -> None:
         caller_node = self.graph.get_node(caller)
         language = _language(caller_node.file_path) if caller_node is not None else _OTHER
         if language.names_rebind and any((e.metadata or {}).get("resolution_tier") in _BOUND_TIERS for e in rivals):
             self.stats.kept += 1
             return
-        self._add(caller_node, caller, language, line, callee)
+        self._add(caller_node, caller, language, line, call)
         for e in rivals:
             if not language.one_edge_per_pair or (caller, e.target_id) not in self.index_pairs:
                 self.drop.setdefault(id(e), e)
 
-    def _add(self, caller_node: Node | None, caller: str, language: _Language, line: int, callee: str) -> None:
+    def _add(self, caller_node: Node | None, caller: str, language: _Language, line: int, call: _Call) -> None:
         """A CALLS edge in the caller's plug-in's convention (the TS plug-in's own edge for a call it cannot tell is
         a hook's or a component's is CALLS too)."""
+        callee, column = call
         meta = {"call_line": line, "source_line": line, "resolution_tier": TIER, "via": "scip"}
+        if column is not None:
+            meta["call_at"] = [line, column]
         scope = _CALLER_SCOPE.get(caller_node.kind) if caller_node is not None else None
         if scope is not None:
             meta["caller_scope"] = scope
-        if language.counts_sites:
-            meta["sites"] = 1
-        edge = Edge(caller, callee, EdgeType.CALLS, 1.0, meta)
-        self.graph.add_edge(edge)
+        self.graph.add_edge(Edge(caller, callee, EdgeType.CALLS, 1.0, meta))
         if language.one_edge_per_pair:
-            self.added_pairs[(caller, callee)] = edge
+            self.added_pairs.add((caller, callee))
         self.stats.added += 1
+
+
+def _written(edge: Edge) -> _Place:
+    """Line and column of the name that an edge's call has, as far as the plug-in says it. A call may begin on another line
+    (`call_line`), as a chained one does."""
+    meta = edge.metadata or {}
+    line, column = (*meta.get("call_at", ()), None, None)[:2]
+    return (line, column) if line is not None else (meta.get("call_line"), None)
+
+
+def _calls_at(edge: Edge, calls: set[_Call]) -> set[_Call]:
+    """Which of the index's *calls* on its line an edge can stand for: those at its column, else all."""
+    column = _written(edge)[1]
+    return (column is not None and {call for call in calls if call[1] == column}) or calls
 
 
 def _call_edges(graph: KnowledgeGraph) -> Iterator[Edge]:
