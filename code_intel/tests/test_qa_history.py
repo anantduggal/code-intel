@@ -13,7 +13,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.qa.history import RULE, check_undoes_recent_fix
 from code_intel.review.checks import ALL_CHECKS
-from code_intel.review.describe import check_description, parse
+from code_intel.review.describe import check_description, parse, why_of_lines
 from code_intel.review.engine import review, review_snapshots
 from code_intel.review.linemap import diff_texts
 from code_intel.review.snapshot import SnapshotBuilder
@@ -205,6 +205,34 @@ def test_the_first_commit_of_a_whole_history_can_be_the_fix(git_repo):
     line = next(ln for ln in base.PRICING.splitlines(keepends=True) if ln.startswith("    return "))
     _change(repo, "shop/pricing.py", line, "    return 0\n")
     assert _said(repo.path) == ([fix], [])
+
+
+def test_a_clone_as_deep_as_the_history_is_not_cut(git_repo):
+    """git lists the first commit as the place of the cut then, though nothing is missing before it."""
+    repo = git_repo("young")
+    repo.write("shop/pricing.py", base.PRICING)
+    fix = repo.commit("Fix crash on None prices")
+    line = next(ln for ln in base.PRICING.splitlines(keepends=True) if ln.startswith("    return "))
+    _change(repo, "shop/pricing.py", line, "    return 0\n")
+    assert _said(_shallow(repo, 2)) == ([fix], [])
+
+
+def test_a_line_that_was_formatted_after_the_cut_has_no_known_author_either(shop):
+    _add_guard(shop, "Default missing prices to 0")
+    shop.write("shop/mail.py", "def send(to):\n    return to.strip()\n")
+    shop.commit("Fix crash on an address with a space")
+    text = (shop.path / "shop/pricing.py").read_text()
+    spaced = GUARD.replace(" or ", "  or  ")
+    shop.write("shop/pricing.py", text.replace(GUARD, spaced))
+    formatted = shop.commit("style: run black")
+    shop.write("shop/pricing.py", text.replace(GUARD, ""))
+    shop.commit("Drop the guard")
+    cut = _shallow(shop, 3)
+    found, notes = _said(cut)
+    assert found == [] and len(notes) == 1
+    line = 1 + text.replace(GUARD, spaced).splitlines(keepends=True).index(spaced)
+    assert [r.sha for r in why_of_lines(shop.path, formatted, "shop/pricing.py", [line])] != [formatted]
+    assert why_of_lines(cut, formatted, "shop/pricing.py", [line]) == []
 
 
 def test_a_change_that_only_reformats_is_not_called_unchecked(shop):
