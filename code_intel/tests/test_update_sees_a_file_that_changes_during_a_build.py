@@ -122,13 +122,10 @@ IN_TIME = {
         for name in ("a guide changes", "a guide goes before it is listed", "a launch script goes")
         for run in (AN_UPDATE, A_FULL_BUILD)
     ),
-    # an update with a frontend file in it resolves the imports of all of them, by the aliases that it reads once
-    *(
-        (name, run)
-        for name in WHILE_IT_RUNS
-        if name.startswith(("a tsconfig c", "its folder", "a link", "what it"))
-        for run in (AN_UPDATE, A_FULL_BUILD)
-    ),
+    # a full build resolves the imports of all files, by the aliases that it reads once. An update does so for the files it
+    # reads again only: the others get the new aliases from the next one
+    *((name, A_FULL_BUILD) for name in WHILE_IT_RUNS if name.startswith(("a tsconfig c", "its folder", "a link", "what it"))),
+    ("a package goes after the walk", AN_UPDATE + BACK),  # the file that imports it was not read again
     *((name, AN_UPDATE + BACK) for name in ("an imported file changes", "an imported file goes")),
     # an update reads the edited file before it parses, to compare its names, and every later stage gets that same text
     *((name, AN_UPDATE + BACK) for name in ("a source file changes", "a source file goes")),

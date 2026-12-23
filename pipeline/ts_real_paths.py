@@ -18,7 +18,7 @@ from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from pipeline.build import LanguageBuild, RepoPlan, apply_post_calls, build_languages, language_phases, select_plugins
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_file_walker import SourceFiles, source_files
+from pipeline.ts_file_walker import SourceFiles, is_ts_path, source_files
 from pipeline.workspace_graph import FRONTEND, RepoGraph, WorkspaceGraph
 
 if TYPE_CHECKING:
@@ -131,6 +131,41 @@ def _join(rest: KnowledgeGraph, ts: KnowledgeGraph, ts_symtab: SymbolTable) -> t
     joined.graph._import_digests = rest._import_digests.copy()
     joined.graph._sources_kept = rest.sources_kept
     return joined.graph, joined.symtab
+
+
+def ts_alone(graph: KnowledgeGraph) -> KnowledgeGraph:
+    """The repository's own TS/JS in ``graph`` as the TS stages build it: alone, under ``frontend/``. For an update, which
+    gives it back with ``put_ts_back``. A link to something else (an endpoint) keeps the id it has."""
+    part = KnowledgeGraph()
+    for node in _ts_nodes(graph):
+        part.add_node(node)
+    for edge in graph.iter_edges():
+        if part.get_node(edge.source_id) is not None:
+            part.add_edge(edge)
+    alone = WorkspaceGraph(stamp_repo=False)
+    alone.add(RepoGraph("", FRONTEND + "/", part, SymbolTable()))
+    return alone.graph
+
+
+def put_ts_back(graph: KnowledgeGraph, symbols: SymbolTable, ts: KnowledgeGraph, ts_symbols: SymbolTable, files: set[str]) -> None:
+    """Take the files that an update did again, and all links of the TS/JS, from ``ts`` (``ts_alone``) into ``graph``. Every
+    other file keeps the nodes it has, which ``symbols`` holds too."""
+    moved = WorkspaceGraph(stamp_repo=False)
+    moved.add(RepoGraph("", "", ts, ts_symbols, ts_under_frontend=True))
+    before = _ts_nodes(graph)
+    graph.remove_edges_for_sources({node.id for node in before})
+    graph.remove_nodes({node.id for node in before if node.file_path in files})
+    for node in moved.graph.iter_nodes():
+        if node.file_path in files:
+            graph.add_node(node)
+    for edge in moved.graph.iter_edges():
+        graph.add_edge(edge)
+    symbols.merge(moved.symtab)
+
+
+def _ts_nodes(graph: KnowledgeGraph) -> list[Node]:
+    """The files and symbols of the TS/JS. What a later stage found in it (an endpoint, an API call) has an id of its own."""
+    return [n for n in graph.iter_nodes() if n.kind != NodeKind.FOLDER and is_ts_path(n.file_path) and n.id.startswith(f"{n.file_path}:")]
 
 
 def map_api_clients_at_real_paths(graph: KnowledgeGraph, root: Path, endpoints: Iterable[Node] | None = None) -> None:

@@ -163,7 +163,7 @@ def test_frontend_is_deprecated_and_keeps_its_layout(tmp_path: Path) -> None:
     assert "frontend/src/cart.ts:addToCart:Function" in _ids(g, NodeKind.FUNCTION)
 
 
-def test_incremental_keeps_an_unchanged_graph_and_rebuilds_a_ts_change_in_full(tmp_path: Path) -> None:
+def test_incremental_keeps_an_unchanged_graph_and_a_ts_change_equals_a_full_build(tmp_path: Path) -> None:
     repo = _git_repo(tmp_path / "widgets", _WIDGETS)
     db = tmp_path / "out" / "graph.db"
     _build(repo, db)
@@ -171,8 +171,10 @@ def test_incremental_keeps_an_unchanged_graph_and_rebuilds_a_ts_change_in_full(t
     assert "Nothing changed since the last build" in output
     _commit(repo, "src/cart.ts", _WIDGETS["src/cart.ts"] + "\nexport function emptyCart(): void {}\n")
     g, output = _build(repo, db, "--incremental", "--verbose")
-    assert "without incremental support (e.g. src/cart.ts)" in output
+    assert "Incremental build complete" in output
     assert "src/cart.ts:emptyCart:Function" in _ids(g, NodeKind.FUNCTION)
+    full, _ = _build(repo, tmp_path / "full" / "graph.db")
+    assert _nodes_and_edges(g) == _nodes_and_edges(full)
 
 
 def test_a_python_change_beside_ts_stays_incremental_and_equals_a_full_build(tmp_path: Path) -> None:

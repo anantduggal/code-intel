@@ -68,6 +68,8 @@ before.
   skeleton at real paths. A changed TS/JS file rebuilds in full, as Go, Rust and Java changes do, because the
   incremental TS steps still read `frontend/`. The manifest records the layout (`ts_at_real_paths`), so a build that
   leaves TS/JS out never reuses a graph that has it.
+  *Amended 2026-12-22:* a changed TS/JS file is incremental too. The update takes the TS/JS out of the graph, puts it under
+  `frontend/`, parses and links the changed files and those that import them, and puts the result back at the real paths.
 - Finding whether a repository tracks TS/JS lists its files. An incremental build with nothing to do never asks: the
   same commit and a clean worktree mean the same files. It stays as fast as before (one `git ls-files` less, 18 ms).
 - Paths under `frontend/` belong to the `--frontend` repository only when a build has one. That includes the

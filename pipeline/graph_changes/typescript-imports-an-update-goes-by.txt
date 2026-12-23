@@ -1,0 +1,2 @@
+`export const x = require("./m")` and `import(/* comment */ "./m")` are imports in the graph. An update finds the files to
+read again by the imports of the graph, so a graph without these two would miss files.

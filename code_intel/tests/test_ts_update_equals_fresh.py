@@ -1,14 +1,17 @@
 """An update gives the graph a fresh build gives, whichever file or declaration goes away or comes back."""
 
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, load
 from pipeline.invariants import diff_layer1
+from pipeline.languages.ts_calls import Module, TsCallTracer
 
 # Declarations are separated by an empty line.
 FILES = {
@@ -76,6 +79,18 @@ function legacy() { return construct() + useCount.useCount() }
 
 module.exports = { legacy }
 """,
+    "src/kit.ts": """import { make } from "./index"
+
+export const { id: first, ...others } = make as any
+
+export const made = require("./use")
+""",
+    "src/reads.ts": """import { first, made } from "./kit"
+
+export function read() { return [first, made.late()] }
+
+export function unread() { return 0 }
+""",
     "shop/cart.py": """class Cart:
     def __init__(self):
         self.items = []
@@ -87,9 +102,12 @@ def cart():
 }
 
 
-def _build(repo: Repo, db: Path, *mode: str) -> KnowledgeGraph:
-    args = ["build", "--repo", str(repo.path), "--frontend", str(repo.path), "--db", str(db), *mode]
-    result = CliRunner().invoke(cli, args, catch_exceptions=False)
+LAYOUTS = ("its own", "--frontend")  # a repository's TypeScript at its real paths, or a second tree under frontend/
+
+
+def _build(repo: Repo, layout: str, db: Path, *mode: str) -> KnowledgeGraph:
+    side = ["--frontend", str(repo.path)] if layout == "--frontend" else []
+    result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), *side, "--db", str(db), *mode], catch_exceptions=False)
     assert result.exit_code == 0, result.output
     return load(db)
 
@@ -100,22 +118,23 @@ def _without_each(text: str) -> list[str | None]:
     return [None, *("\n\n".join(parts[:i] + parts[i + 1 :]) + "\n" for i in range(len(parts)) if len(parts) > 1)]
 
 
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("name", FILES)
-def test_an_update_equals_a_fresh_build(tmp_path: Path, name: str) -> None:
+def test_an_update_equals_a_fresh_build(tmp_path: Path, name: str, layout: str) -> None:
     repo = Repo(tmp_path / "repo")
     for path, text in FILES.items():
         repo.write(path, text)
     repo.commit("start")
     updated = tmp_path / "updated" / "graph.db"
-    start = _build(repo, updated)
+    start = _build(repo, layout, updated)
     for i, text in enumerate([*_without_each(FILES[name]), FILES[name]]):
         if text is None:
             repo.git("rm", "-q", name)
         else:
             repo.write(name, text)
         repo.commit(f"version {i}")
-        fresh = start if text == FILES[name] else _build(repo, tmp_path / f"fresh{i}" / "graph.db")
-        diff = diff_layer1(_build(repo, updated, "--incremental"), fresh)
+        fresh = start if text == FILES[name] else _build(repo, layout, tmp_path / f"fresh{i}" / "graph.db")
+        diff = diff_layer1(_build(repo, layout, updated, "--incremental"), fresh)
         assert diff.empty, f"{name} as\n{text}\n{diff}"
 
 
@@ -153,3 +172,257 @@ def test_an_import_whose_file_goes_and_comes_back(tmp_path: Path) -> None:
         web.git("add", "-A")
         updated, fresh = rows("kept", "--incremental"), rows(f"fresh{number}")
         assert updated == fresh, sorted(set(updated) ^ set(fresh))
+
+
+VALUES = {
+    "src/make.ts": "export function make() { return { a: 1, b: 2 } }\n",
+    "src/parts.ts": 'import { make } from "./make"\n\nexport const { a, b } = make()\n',
+    "src/more.ts": 'import { a } from "./parts"\n\nexport const [first] = [a]\n',
+}
+
+
+def _kept_and_fresh(
+    tmp_path: Path, layout: str, files: dict[str, str], steps: list[Callable[[Repo], object]]
+) -> Iterator[tuple[str, list[str], list[str]]]:
+    """After each step: what the update logged, and the rows of the updated graph and of a fresh one."""
+    web = Repo(tmp_path / "web")
+    for path, text in {**files, **{f"src/pad{n}.ts": f"export function pad{n}() {{ return {n} }}\n" for n in range(12)}}.items():
+        web.write(path, text)
+    web.commit("base")
+
+    def rows(name: str, *mode: str) -> tuple[str, list[str]]:
+        db = tmp_path / name / "graph.db"
+        side = ["--frontend", str(web.path)] if layout == "--frontend" else []
+        result = CliRunner().invoke(cli, ["build", "--repo", str(web.path), *side, "--db", str(db), "--verbose", *mode])
+        assert result.exit_code == 0 and "falling back" not in result.output, result.output
+        assert not mode or "Incremental:" in result.output, "a graph of an earlier build was taken, so this proves nothing"
+        graph = load(db)
+        return result.output, sorted(map(repr, [*graph.iter_nodes(), *graph.iter_edges()]))
+
+    known = rows("kept")[1]
+    for number, step in enumerate(steps):
+        step(web)
+        web.git("add", "-A")
+        (log, updated), (_, fresh) = rows("kept", "--incremental"), rows(f"fresh{number}")
+        assert fresh != known, "the step changes nothing, so this proves nothing"
+        known = fresh
+        yield log, updated, fresh
+
+
+HISTORIES: dict[str, tuple[dict[str, str], list[Callable[[Repo], object]]]] = {
+    "the reader of a value that is no symbol": (
+        {**VALUES, "src/reads.ts": 'import { a } from "./parts"\n\nexport function read() { return a }\n'},
+        [lambda web: web.write("src/reads.ts", 'import { a } from "./parts"\n\nexport function again() { return a }\n')],
+    ),
+    "the reader of one made with another": (
+        {**VALUES, "src/reads.ts": 'import { first } from "./more"\n\nexport function read() { return first }\n'},
+        [lambda web: web.write("src/reads.ts", 'import { first } from "./more"\n\nexport function again() { return first }\n')],
+    ),
+    "a new file comes before the one an import led to": (
+        {
+            "src/price/index.ts": "export function bill() { return 1 }\n",
+            "src/pass.ts": 'export * from "./price"\n',
+            "src/entry.ts": 'import { bill } from "./pass"\n\nexport function pay() { return bill() }\n',
+        },
+        [
+            lambda web: web.write("src/price.ts", "export function bill() { return 2 }\n"),
+            lambda web: (web.git("rm", "-q", "-f", "src/price.ts"), web.write("src/pad0.ts", "export const pad0 = 0\n")),
+        ],
+    ),
+    "a module loaded behind a comment": (
+        {
+            "src/late.ts": "export const other = 1\n",
+            "src/entry.ts": 'export async function pay() {\n  const late = await import(/* webpackChunkName: "late" */ "./late")\n  return late.bill()\n}\n',
+        },
+        [lambda web: web.write("src/late.ts", "export function bill() { return 1 }\n")],
+    ),
+    "a minified file becomes readable": (
+        {
+            "src/lib.js": "export function bill(){return 1}" + "".join(f"var a{n}=function(b){{return b+{n}}};" for n in range(40)) + "\n",
+            "src/entry.ts": 'import { bill } from "./lib.js"\n\nexport function pay() { return bill() }\n',
+        },
+        [lambda web: web.write("src/lib.js", "export function bill() {\n  return 1\n}\n")],
+    ),
+    "several symbols on one line of a file that did not change": (
+        {
+            "src/make.ts": "export function make() { return 1 }\n\nexport function on(run: () => number) { return run }\n",
+            "src/zed.ts": 'import { make } from "./make"\n\nexport class Zed { x = make(); m() { return 1 } }\n',
+            "src/both.ts": 'import { make, on } from "./make"\n\nexport const zeta = on(() => make()), alpha = on(() => 2)\n',
+        },
+        [
+            lambda web: web.write(
+                "src/make.ts", "export function make() { return 2 }\n\nexport function on(run: () => number) { return run }\n"
+            )
+        ],
+    ),
+    "a module imported by a path of tsconfig.json": (
+        {
+            "tsconfig.json": '{"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}\n',
+            "src/shop/price.ts": "export function bill() { return 1 }\n",
+            "src/entry.ts": 'import { bill } from "@/shop/price"\nimport { tax } from "@/shop/tax"\n\nexport function pay() { return bill() + tax() }\n',
+        },
+        [
+            lambda web: web.write("src/shop/price.ts", "export function bill() { return 2 }\n\nexport const more = 1\n"),
+            lambda web: web.write("src/shop/tax.ts", "export function tax() { return 1 }\n"),
+            lambda web: web.git("mv", "src/shop/price.ts", "src/shop/cost.ts"),
+        ],
+    ),
+    "a package of the workspace": (
+        {
+            "package.json": '{"name": "root", "private": true, "workspaces": ["packages/*"]}\n',
+            "packages/core/package.json": '{"name": "@shop/core", "version": "1.0.0", "main": "./dist/index.js"}\n',
+            "packages/core/src/index.ts": 'export { bill } from "./price"\n',
+            "packages/core/src/price.ts": "export function bill() { return 1 }\n",
+            "packages/core/lib/notes.ts": "export const notes = 1\n",
+            "packages/web/package.json": '{"name": "web", "dependencies": {"@shop/core": "1.0.0"}}\n',
+            "packages/web/src/entry.ts": 'import { bill } from "@shop/core"\n\nexport function pay() { return bill() }\n',
+        },
+        [
+            lambda web: web.write("packages/core/src/price.ts", "export const other = 1\n"),
+            lambda web: web.write("packages/core/src/price.ts", "export function bill() { return 3 }\n"),
+            lambda web: web.write("packages/core/lib/index.ts", "export const old = 1\n"),
+        ],
+    ),
+    "several files at once": (
+        {
+            "src/price.ts": "export function bill() { return 1 }\n",
+            "src/tax.ts": "export function tax() { return 1 }\n",
+            "src/entry.ts": 'import { bill } from "./price"\n\nexport function pay() { return bill() }\n',
+            "src/shop.ts": 'import { pay } from "./entry"\n\nexport function shop() { return pay() }\n',
+        },
+        [
+            lambda web: (
+                web.write("src/price.ts", "export function cost() { return 1 }\n"),
+                web.write(
+                    "src/entry.ts",
+                    'import { cost } from "./price"\nimport { tax } from "./tax"\n\nexport function pay() { return cost() + tax() }\n',
+                ),
+                web.write("src/tax.ts", "export function tax() { return 2 }\n"),
+            )
+        ],
+    ),
+    "a second component and a second hook of one name come and go": (
+        {
+            "src/b/Row.tsx": "export function Row() { return <b>x</b> }\n",
+            "src/b/useCount.ts": "export function useCount() { return 1 }\n",
+            "src/Page.tsx": 'import { Row } from "./b/Row"\nimport { useCount } from "./b/useCount"\n\n'
+            "export function Page() {\n  const n = useCount()\n  return n && <Row />\n}\n",
+        },
+        [
+            lambda web: web.write("src/a/Row.tsx", "export function Row() { return <i>y</i> }\n"),
+            lambda web: web.write("src/a/useCount.ts", "export function useCount() { return 2 }\n"),
+            lambda web: (web.git("rm", "-q", "-f", "src/a/Row.tsx"), web.write("src/pad0.ts", "export const pad0 = 0\n")),
+            lambda web: (web.git("rm", "-q", "-f", "src/a/useCount.ts"), web.write("src/pad0.ts", "export const pad0 = 1\n")),
+        ],
+    ),
+    "a module loaded by an exported require": (
+        {
+            "src/price.ts": "export function bill() { return 1 }\n",
+            "src/load.ts": 'export const price = require("./price")\n',
+            "src/entry.ts": 'import { price } from "./load"\n\nexport function pay() { return price.bill() }\n',
+        },
+        [
+            lambda web: web.write("src/price.ts", "export const other = 1\n"),
+            lambda web: web.write("src/price.ts", "export function bill() { return 2 }\n"),
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("name", HISTORIES)
+def test_files_that_an_update_leaves_as_they_are(tmp_path: Path, name: str, layout: str) -> None:
+    for _log, updated, fresh in _kept_and_fresh(tmp_path, layout, *HISTORIES[name]):
+        assert updated == fresh, sorted(set(updated) ^ set(fresh))
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_an_update_reads_the_changed_file_and_those_that_import_it(tmp_path: Path, layout: str) -> None:
+    files = {
+        "src/price.ts": "export function bill() { return 1 }\n",
+        "src/pass.ts": 'export * from "./price"\n',
+        "src/entry.ts": 'import { bill } from "./pass"\n\nexport function pay() { return bill() }\n',
+    }
+    [(log, updated, fresh)] = _kept_and_fresh(
+        tmp_path,
+        layout,
+        files,
+        [lambda web: web.write("src/price.ts", "export function bill() { return 1 + 1 }\n\nexport const tax = 1\n")],
+    )
+    assert updated == fresh, sorted(set(updated) ^ set(fresh))
+    assert "Cascade: 2 additional files" in log, log
+
+
+def test_python_and_typescript_of_one_repository(tmp_path: Path) -> None:
+    """Both languages in one folder called frontend, and a client whose route comes, moves and goes."""
+    route = 'from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get("/v1/{}")\ndef listed():\n    return []\n'
+    client = 'import request from "./request"\n\nexport function list() {{\n  return request.get("/v1/{}")\n}}\n'
+    files = {
+        "frontend/tools.py": "def bill():\n    return 1\n",
+        "frontend/price.ts": "export function bill() { return 1 }\n",
+        "frontend/pay.ts": 'import { bill } from "./price"\n\nexport class Pay { run() { return bill() } }\n\nexport const pay = new Pay()\n',
+        "shop/__init__.py": "",
+        "shop/routes.py": route.format("orders"),
+        "shop/use.py": "from shop.routes import listed\n\n\ndef use():\n    return listed()\n",
+        "packages/app/src/api/orders.ts": client.format("orders"),
+        "server/app.ts": 'import express from "express"\n\nconst app = express()\n\napp.get("/v1/bills", function bills(req, res) { res.end() })\n',
+    }
+    steps = [
+        lambda repo: repo.write("frontend/price.ts", "export function bill() { return 2 }\n\nexport function late() { return 3 }\n"),
+        lambda repo: repo.write("frontend/tools.py", "def bill():\n    return 2\n\n\ndef late():\n    return bill()\n"),
+        lambda repo: repo.write("packages/app/src/api/orders.ts", client.format("bills")),
+        lambda repo: repo.write("shop/routes.py", route.format("items")),
+        lambda repo: repo.write("packages/app/src/api/orders.ts", client.format("items")),
+        lambda repo: repo.write("shop/routes.py", route.format("things")),
+        lambda repo: repo.write("frontend/late/new.ts", 'import { late } from "../price"\n\nexport function newer() { return late() }\n'),
+        lambda repo: repo.git("rm", "-q", "-f", "frontend/price.ts"),
+        lambda repo: repo.git("rm", "-q", "-r", "-f", "frontend/late"),
+    ]
+    for number, (_log, updated, fresh) in enumerate(_kept_and_fresh(tmp_path, "its own", files, steps)):
+        assert updated == fresh, (number, sorted(set(updated) ^ set(fresh)))
+
+
+def test_the_graph_holds_every_module_that_the_tracer_follows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An update finds the files to read again by the imports of the graph, so one that only the tracer sees would be missed."""
+    forms = {
+        "named": 'import { f } from "./m{}"\nexport const x = f()\n',
+        "default": 'import f from "./m{}"\nexport const x = f()\n',
+        "namespace": 'import * as m from "./m{}"\nexport const x = m.f()\n',
+        "type": 'import type { T } from "./m{}"\nexport function x(t: T) { return t.run() }\n',
+        "inline type": 'import { type T } from "./m{}"\nexport function x(t: T) { return t.run() }\n',
+        "re-export": 'export { f } from "./m{}"\n',
+        "renamed": 'export { f as g } from "./m{}"\n',
+        "star": 'export * from "./m{}"\n',
+        "star as": 'export * as m from "./m{}"\n',
+        "import()": 'export async function x() { const m = await import("./m{}"); return m.f() }\n',
+        "import() behind a comment": 'export async function x() { const m = await import(/* c */ "./m{}"); return m.f() }\n',
+        "import() of a template": "export async function x() { const m = await import(`./m{}`); return m.f() }\n",
+        "require": 'const m = require("./m{}")\nexport const x = m.f()\n',
+        "require behind a comment": 'const m = require(/* c */ "./m{}")\nexport const x = m.f()\n',
+        "destructured require": 'const { f } = require("./m{}")\nexport const x = f()\n',
+        "exported require": 'export const m = require("./m{}")\n',
+        "typeof import": 'export function x(m: typeof import("./m{}")) { return m.f() }\n',
+        "import type of": 'export function x(t: import("./m{}").T) { return t.run() }\n',
+    }
+    repo = Repo(tmp_path / "repo")
+    for number, text in enumerate(forms.values()):
+        repo.write(f"src/m{number}.ts", "export function f() { return 1 }\nexport default f\nexport class T { run() { return 1 } }\n")
+        repo.write(f"src/use{number}.ts", text.replace("{}", str(number)))
+        repo.write(
+            f"src/reads{number}.ts", f'import * as all from "./use{number}"\nexport const y = all.x ?? all.f ?? all.g ?? all.m.f()\n'
+        )
+    repo.commit("base")
+    followed: list[tuple[str, str]] = []
+    target = TsCallTracer.target
+
+    def noted(self: TsCallTracer, m: Module, spec: str, loaded_by: str | None = None) -> Module | None:
+        found = target(self, m, spec, loaded_by)
+        if found is not None and found is not m:
+            followed.append((m.path.removeprefix("frontend/"), found.path.removeprefix("frontend/")))
+        return found
+
+    monkeypatch.setattr(TsCallTracer, "target", noted)
+    graph = _build(repo, "its own", tmp_path / "out" / "graph.db")
+    imports = {(e.source_id.split(":")[0], e.target_id.split(":")[0]) for e in graph.get_edges(EdgeType.IMPORTS)}
+    assert len(set(followed)) > len(forms)
+    assert set(followed) <= imports, sorted(set(followed) - imports)
