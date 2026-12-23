@@ -34,11 +34,11 @@ from code_intel.review.decorated import Decorators, Home, Stands
 from code_intel.review.linemap import Diff
 from code_intel.review.listed import DEFS
 from code_intel.review.py_names import Bindings, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
-from code_intel.review.snapshot import git
-from code_intel.review.sources import WORKTREE, read_blob
+from code_intel.review.snapshot import working_files
+from code_intel.review.sources import WORKTREE, WorkingFiles, read_blob, read_listed
 from code_intel.review.ts_names import TsFiles
+from code_intel.review.word_search import lines_naming
 from pipeline.languages import load_plugins
-from pipeline.scan import read_file
 
 #: Standard modules whose classes are asked what they define when a class of the repository extends one.
 _ASKED = {"builtins": builtins, "abc": abc, "enum": enum, "typing": typing, "collections.abc": collections.abc}
@@ -119,14 +119,19 @@ class _Stored:
 
     def text(self, path: str) -> str:
         head = self.diff.head
-        return ((read_file(self.repo, path) if head == WORKTREE else read_blob(self.repo, head, path)) or b"").decode("utf-8", "replace")
+        source = read_listed(self.repo, path, self._open_edits) if head == WORKTREE else read_blob(self.repo, head, path)
+        return (source or b"").decode("utf-8", "replace")
+
+    @cached_property
+    def _open_edits(self) -> WorkingFiles:
+        return working_files(self.repo)
 
     def before(self, path: str) -> str | None:
         source = read_blob(self.repo, self.diff.base, path)
         return source.decode("utf-8", "replace") if source is not None else None
 
     def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
-        return _grep(self.repo, self.diff.head, names)
+        return lines_naming(self.repo, self.diff.head, names)
 
 
 @dataclass
@@ -152,9 +157,9 @@ class _InMemory:
     def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
         snap = self.head.snap
         return (
-            _grep(snap.repo, snap.sha, names)
+            lines_naming(snap.repo, snap.sha, names)
             if snap.repo is not None
-            else _grep(snap.root, snap.sha if snap.sha == WORKTREE else None, names)
+            else lines_naming(snap.home, snap.sha if snap.sha == WORKTREE else None, names)
         )
 
 
@@ -181,26 +186,7 @@ def is_dunder(name: str) -> bool:
 def named_in_code(adapter: Queryable, repo: Path, head: str, names: set[str]) -> set[str]:
     """Those of *names* that a file of the graph still has as a word (in a comment or a string too)."""
     files = {r[0] for r in adapter.query("MATCH (f:CodeNode) WHERE f.kind = 'File' RETURN f.file_path")}
-    return {name for name, by_path in _grep(repo, head, sorted(names)).items() if files & by_path.keys()}
-
-
-def _grep(folder: Path, head: str | None, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
-    """:meth:`_Side.lines_with` in a repository, at the commit *head* or in its working tree, or in a *folder* that is none."""
-    at = ["--no-index"] if head is None else ["--untracked"] if head == WORKTREE else []
-    rev = [head] if head is not None and head != WORKTREE else []
-    out: defaultdict[str, defaultdict[str, dict[int, str]]] = defaultdict(lambda: defaultdict(dict))
-    if not names:
-        return {}
-    args = ("grep", "-z", "-n", "-I", "-w", "-F", *at, *(a for n in names for a in ("-e", n)), *rev, "--")
-    rows = str(git(folder, *args, ok=(0, 1)))  # 1: nothing matches
-    known = set(names)
-    for row in rows.split("\n"):
-        path, _, rest = row.partition("\0")
-        line, _, text = rest.partition("\0")
-        if line.isdigit():
-            for name in known.intersection(re.findall(r"[\w$]+", text)):
-                out[name][path.removeprefix(f"{head}:")][int(line)] = text
-    return {name: dict(by_path) for name, by_path in out.items()}
+    return {name for name, by_path in lines_naming(repo, head, sorted(names)).items() if files & by_path.keys()}
 
 
 def _related(by_path: dict[str, dict[int, str]], home: str) -> dict[str, dict[int, str]]:

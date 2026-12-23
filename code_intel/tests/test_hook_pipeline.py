@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -221,6 +222,17 @@ def test_hits_below_the_minimum_score_are_dropped(project: Path, engines, calls:
 def test_no_hit_above_the_minimum_ends_before_staleness_and_the_graph(project: Path, engines, calls: Calls) -> None:
     engines["hits"] = [("a.py:low:Function", 0.5)]
     assert hook(project, pattern="apply_discount") is None
+    assert [c[0] for c in calls] == ["load", "search"]
+
+
+def test_the_graph_of_another_repository_is_as_none(project: Path, engines, calls: Calls, git_repo) -> None:
+    for name in ("mine", "other"):
+        git_repo(name).commit(name)
+    mine, other = project / "mine", project / "other"
+    shutil.copytree(project / ".code-intel", mine / ".code-intel")
+    (mine / ".code-intel" / "manifest.json").write_text(json.dumps({"repo_root": str(other), "be_commit_sha": ""}))
+    engines["hits"] = [("a.py:low:Function", 9.0)]
+    assert hook(mine, pattern="apply_discount") == PROMPT
     assert [c[0] for c in calls] == ["load", "search"]
 
 

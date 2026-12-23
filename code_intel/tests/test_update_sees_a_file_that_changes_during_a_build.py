@@ -123,8 +123,10 @@ IN_TIME = {
         for run in (AN_UPDATE, A_FULL_BUILD)
     ),
     # a full build resolves the imports of all files, by the aliases that it reads once. An update does so for the files it
-    # reads again only: the others get the new aliases from the next one
-    *((name, A_FULL_BUILD) for name in WHILE_IT_RUNS if name.startswith(("a tsconfig c", "its folder", "a link", "what it"))),
+    # reads again only: the others get the new aliases from the next one. One that comes, and that git does not ignore, is a
+    # file of the graph itself: from the next one on, as the files were listed before
+    *((name, A_FULL_BUILD) for name in ("a tsconfig changes", "a tsconfig changes after the walk", "its folder is replaced")),
+    *((name, A_FULL_BUILD) for name in WHILE_IT_RUNS if name.startswith(("a link", "what it"))),
     ("a package goes after the walk", AN_UPDATE + BACK),  # the file that imports it was not read again
     *((name, AN_UPDATE + BACK) for name in ("an imported file changes", "an imported file goes")),
     # an update reads the edited file before it parses, to compare its names, and every later stage gets that same text

@@ -53,6 +53,59 @@ jobs:
       - name: basedpyright
         run: uvx basedpyright@1.40.2
 
+  page:
+    # The explorer's page lies in the repository as it was built, so that code-intel needs no Node to be installed. Whoever
+    # changes its source builds it again and commits both; this job makes the same files or says that they are missing.
+    # A change without the page ends after the first question. The question is a step and no `if:` on the job: GitHub calls
+    # a job that it leaves out "skipped", and a release counts a run only when each of its jobs ended with "success".
+    name: explorer page (tests, built from its source)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: code_intel/explorer/frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Is the page in this change?
+        id: page
+        # A push is main itself, which has nothing to be compared with: the page is always built there.
+        run: |
+          files=(:/code_intel/explorer/frontend :/code_intel/explorer/static :/.github/workflows/test.yml)
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            changed="a push to main"
+          else
+            git fetch --quiet --depth=1 origin main
+            changed=$(git diff --name-only FETCH_HEAD HEAD -- "${files[@]}")
+          fi
+          echo "${changed:-The page is not in this change: nothing to test or build.}"
+          echo "changed=$([ -z "$changed" ] || echo yes)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.page.outputs.changed
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: code_intel/explorer/frontend/package-lock.json
+
+      - name: Install (locked)
+        if: steps.page.outputs.changed
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Run tests
+        if: steps.page.outputs.changed
+        run: npm test
+
+      - name: Build
+        if: steps.page.outputs.changed
+        run: npm run build
+
+      - name: The committed page is the built one
+        if: steps.page.outputs.changed
+        run: |
+          changed=$(git status --porcelain -- ../static)
+          [ -z "$changed" ] || { echo "::error::code_intel/explorer/static is not what its source builds. Run npm ci && npm run build in code_intel/explorer/frontend and commit it:"; echo "$changed"; exit 1; }
+
   pytest:
     name: pytest (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}

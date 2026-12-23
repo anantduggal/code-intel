@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import time
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.freshness.revisions import graph_dir
+from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import INITIAL_FILES, Repo
 
 FAST = "Nothing changed since the last build"
@@ -152,11 +154,67 @@ def test_a_graph_whose_manifest_has_no_format_rebuilds_in_full(built) -> None:
     repo.commit("add discount")
     assert "The stored graph has no recorded format -- falling back to full build" in _assert_rebuilds(repo, db)
 
-def test_a_dirty_worktree_rebuilds(built) -> None:
+def test_an_uncommitted_edit_is_built_once(built) -> None:
     repo, db = built
     path = repo.path / "shop" / "cart" / "cart.py"
     path.write_text(path.read_text() + "\n# edited, not committed\n")
     _assert_rebuilds(repo, db)
+    before = _digests(db.parent)
+    assert FAST in _build(repo, db, "--incremental").output
+    assert _digests(db.parent) == before
+    path.write_text(path.read_text() + "\n# and once more\n")
+    _assert_rebuilds(repo, db)
+
+
+def test_an_edit_undone_finds_the_graph_from_before_it(built) -> None:
+    """Also when another edit, which that graph holds, is still not committed."""
+    repo, db = built
+    repo.write("shop/cart/discount.py", "def apply_discount(total):\n    return total\n")
+    path = repo.path / "shop" / "cart" / "cart.py"
+    text = path.read_text() + "\n\ndef kept_helper():\n    return 1\n"
+    path.write_text(text)
+    _assert_rebuilds(repo, db)
+    first = graph_dir(db)
+    path.write_text(text + "\n\ndef undone_helper():\n    return 1\n")
+    _assert_rebuilds(repo, db)
+    assert graph_dir(db) != first
+    path.write_text(text)
+    assert "nothing to build" in _build(repo, db, "--incremental").output
+    assert graph_dir(db) == first
+
+
+def test_a_new_file_is_seen_once_whether_git_holds_it_or_not(built) -> None:
+    repo, db = built
+    new = repo.path / "shop" / "new.py"
+    new.write_text("def new():\n    return 1\n")
+    _assert_rebuilds(repo, db)
+    for command in (("add", "shop/new.py"), ("rm", "-q", "--cached", "shop/new.py")):  # every file on disk as it was
+        subprocess.run(["git", *command], cwd=repo.path, check=True)
+        assert FAST in _build(repo, db, "--incremental").output
+    graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+    assert graph.get_node("shop/new.py:new:Function") is not None
+    new.unlink()
+    _assert_rebuilds(repo, db)
+
+
+@pytest.mark.parametrize("name", ["web/package-lock.json", ".github/workflows/ci.yml", "Makefile", "vendor/x/x.go"])
+def test_an_uncommitted_edit_of_a_file_that_only_has_its_lines_counted(tmp_path: Path, name: str) -> None:
+    repo = _shop(tmp_path)
+    repo.write(name, "one\n")
+    repo.commit("a file no language reads")
+    db = tmp_path / ".code-intel" / "graph.db"
+    _build(repo, db)
+    assert FAST in _build(repo, db, "--incremental").output
+    repo.write(name, "one\ntwo\n")
+    out = _assert_rebuilds(repo, db)
+    assert "falling back to full build" not in out
+    graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+    node = graph.get_node(f"{name}:{Path(name).name}:File")
+    assert node is not None and node.line_count == 2
+    (repo.path / name).unlink()
+    _assert_rebuilds(repo, db)
+    graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+    assert graph.get_node(f"{name}:{Path(name).name}:File") is None
 
 
 def test_a_graph_built_from_a_dirty_tree_is_never_a_noop_base(built) -> None:

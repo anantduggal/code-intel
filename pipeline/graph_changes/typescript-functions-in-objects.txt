@@ -1,0 +1,4 @@
+In TypeScript and JavaScript, a function written in an object literal that a variable holds is a symbol, named by the way to it
+(`book.seal`, `book.inner.seal`), and calls of it, also through a name it was taken out to or through `this` in the same object,
+lead to it. `this` in a plain function inside a class is the class only where the code
+says so, as with `.bind(this)`.

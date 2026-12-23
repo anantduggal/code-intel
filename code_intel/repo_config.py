@@ -31,11 +31,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from code_intel.repo_top import CONFIG_FILENAME
 from pipeline.scan import leads_out
 
 logger = logging.getLogger(__name__)
 
-CONFIG_FILENAME = ".code-intel.toml"
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 # Sections later commits give typed accessors to; their keys are validated here.
