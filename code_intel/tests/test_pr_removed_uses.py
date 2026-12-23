@@ -246,17 +246,54 @@ def test_the_removed_section_lists_what_is_gone_everywhere_or_still_used_most_us
     assert [(x["name"], x["old_line"]) for x in report["removed"]] == [("fetch_rate", 5), ("apply_rule", 10), ("unused", 22)]
 
 
-@pytest.mark.parametrize(
-    ("name", "user"),
-    [("fetch_rate", FUNCTION_USERS["from import"]), ("apply_rule", UNSETTLED["an object of unknown class"][1])],
-)
-def test_a_use_in_a_file_past_the_limit_is_unclear(tmp_path, monkeypatch, name, user):
-    monkeypatch.setattr("code_intel.review.removed_uses.MAX_FILES", 1)
-    report = _impact(tmp_path, {**TWIN, "app/a.py": user, "app/b.py": user + f"# {name}\n"}, {})
-    (gone,) = (x for x in report["removed"] if x["name"] == name)
-    lines = [i for i, text in enumerate(user.splitlines(), 1) if name in text]
-    assert {"file_path": "app/b.py", "lines": lines} in gone["unclear"]
-    assert "app/b.py" not in {ref["file_path"] for ref in gone["referenced_by"]}
+def test_every_file_that_has_the_name_is_read(tmp_path):
+    """Past 200 files a use was called unclear from its text alone, also one of another class, written right beside it."""
+    lib = (
+        LIB
+        + "\n\nclass Plan:\n    @classmethod\n    def of(cls):\n        return cls()\n\n\nclass Other:\n    @classmethod\n    def of(cls):\n        return cls()\n"
+    )
+    head = lib.replace("class Plan:\n    @classmethod\n    def of(cls):\n        return cls()\n", "class Plan:\n    size = 1\n")
+    base = {
+        "lib/core.py": lib,
+        **{f"app/a{i:03}.py": f"# one of {i}\n" for i in range(120)},
+        **{f"app/b{i:03}.py": "from lib.core import Other\n\nOther.of()\n" for i in range(120)},
+        "app/z.py": "from lib.core import Plan\n\nPlan.of()\nPlan.\\\n    of()\n",
+    }
+    (gone,) = (x for x in _impact(tmp_path, base, {"lib/core.py": head})["removed"] if x["name"] == "of")
+    assert (gone["referenced_by"], gone["unclear"]) == ([{"file_path": "app/z.py", "lines": [3, 5]}], [])
+
+
+OPTIONS = {
+    "a variable": ("import argparse", "    parser = argparse.ArgumentParser()\n    args = parser.parse_args(argv)\n", True),
+    "in one line": ("from argparse import ArgumentParser", "    args = ArgumentParser(prog='x').parse_args()\n", True),
+    "into an object given": ("import argparse", "    args = argparse.ArgumentParser().parse_args(argv, make())\n", False),
+    "into an object given by name": ("import argparse", "    args = argparse.ArgumentParser().parse_args(argv, namespace=make())\n", False),
+    "another parser": ("import argparse, own", "    parser = own.Parser()\n    args = parser.parse_args(argv)\n", False),
+    "a parser that may be another": (
+        "import argparse, own",
+        "    parser = argparse.ArgumentParser()\n    if argv:\n        parser = own.Parser()\n    args = parser.parse_args()\n",
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize(("head", "made", "known"), OPTIONS.values(), ids=OPTIONS)
+def test_an_option_of_a_script_is_no_method_of_a_class(tmp_path, head, made, known):
+    script = f"{head}\n\n\ndef main(argv, make):\n{made}    return args.apply_rule\n"
+    report = _impact(tmp_path, {**TWIN, "app/run.py": script}, {})
+    assert _unclear(report) == ([] if known else [("apply_rule", "app/run.py", script.count("\n"))])
+    assert _broken(report) == {}
+
+
+@pytest.mark.parametrize("base", ["", "(argparse.Namespace)"], ids=["a class of its own", "a class of options"])
+def test_a_parameter_that_holds_a_scripts_options(tmp_path, base):
+    lib = "import argparse\n\n\n" + LIB.replace("class Rule:", f"class Rule{base}:")
+    gone_from = "import argparse\n\n\n" + GONE.replace("class Rule:", f"class Rule{base}:")
+    assert lib != "import argparse\n\n\n" + LIB or not base
+    run = "import argparse\n\n\ndef run(args: argparse.Namespace):\n    return args.apply_rule\n"
+    report = _impact(tmp_path, {**TWIN, "lib/core.py": lib, "app/run.py": run}, {"lib/core.py": gone_from})
+    assert _unclear(report) == ([("apply_rule", "app/run.py", 5)] if base else [])
+    assert _broken(report) == {}
 
 
 def test_the_repository_is_searched_once_for_all_variables_that_may_be_set(tmp_path, monkeypatch):
