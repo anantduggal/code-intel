@@ -66,7 +66,7 @@ class RawCall:
     caller_file: str  # file_path of source file
     call_name: str  # Resolved callable name
     call_line: int  # 1-indexed source line
-    call_type: str  # "simple", "self_method", "self_attr_method", "attribute", "path" (``"shop.cart.total"``, as text)
+    call_type: str  # "simple", "self_method", "self_attr_method", "attribute", "path" (``"shop.cart.total"``, as text; whole in receiver)
     arg_count: int  # Number of arguments at the call site
     receiver: str | None  # For attribute calls: object name
     attr_chain: list[str] | None  # For self.client.method: ["client", "method"]
@@ -1297,7 +1297,7 @@ def _walk_for_calls(
 
 
 #: The nodes a value reference can be: a name, or ``a.b`` (``self.work``, ``jobs.nightly``).
-#: Or a path written as text (``"shop.cart.total"``).
+#: Or a path written as text (``"shop.cart.total"``, ``"shop.cart:total"``).
 _VALUE_NODES = frozenset({"identifier", "attribute", "string"})
 #: Parents in which any child is a value: an argument, an element, a returned or yielded value, an operand of
 #: ``and``/``or`` or of ``a if c else b``.
@@ -1322,10 +1322,10 @@ def _add_value_ref(node: Any, out: list[RawCall], source_node_id: str, file_path
     if node.type == "string":
         path = _path_in(node) if value else None
         if path is not None:
-            owner, _, name = path.rpartition(".")
+            name = path.replace(":", ".").rpartition(".")[2]
             out.append(RawCall(
                 caller_node_id=source_node_id, caller_file=file_path, call_name=name, call_line=node.start_point[0] + 1,
-                call_type="path", arg_count=0, receiver=owner, attr_chain=None, enclosing_class_id=enclosing_class_id, as_value=True,
+                call_type="path", arg_count=0, receiver=path, attr_chain=None, enclosing_class_id=enclosing_class_id, as_value=True,
             ))
         return
     if not value and not (node.type == "attribute" and _is_load(node)):
@@ -1337,12 +1337,14 @@ def _add_value_ref(node: Any, out: list[RawCall], source_node_id: str, file_path
 
 
 def _path_in(string: Any) -> str | None:
-    """The dotted path that a string is, whole: ``"shop.cart.total"``."""
+    """The path that a string is, whole, in one of the two forms that ``pkgutil.resolve_name`` reads: ``"shop.cart.total"``, or
+    ``"shop.cart:total"`` with a colon after the module."""
     parts = string.named_children
     if len(parts) != 3 or parts[1].type != "string_content" or parts[1].named_child_count:
         return None
     text = _node_text(parts[1])
-    return text if "." in text and all(part.isidentifier() for part in text.split(".")) else None
+    parts = text.replace(":", ".", 1).split(".")
+    return text if len(parts) > 1 and all(part.isidentifier() for part in parts) else None
 
 
 _STORES = {"assignment": "left", "for_statement": "left", "for_in_clause": "left", "as_pattern": "alias"}
@@ -2551,11 +2553,13 @@ class _ClassResolver:
         return _module_member(module_id, name, self.same_file, self.imports) or self.star_member(module_file, name)
 
     def at_path(self, path: str) -> str | None:
-        """The definition at a dotted path, found as ``pkgutil.resolve_name`` finds it: the modules as far as there are any,
-        then attributes. Every place where a module of the path may stand is a file read: one that appears there decides."""
-        parts = path.split(".")
+        """The definition at a path, found as ``pkgutil.resolve_name`` finds it: the modules as far as there are any, or exactly
+        the one before a colon, then attributes. Every place where a module of the path may stand is a file read: one that
+        appears there decides."""
+        before, colon, _ = path.partition(":")
+        parts = path.replace(":", ".").split(".")
         module = None
-        for n in range(1, len(parts)):
+        for n in [before.count(".") + 1] if colon else range(1, len(parts)):
             places = self._module_files.places(".".join(parts[:n]))
             for place in places:
                 self._note(place)
@@ -3736,7 +3740,7 @@ def _resolve_call(
 
 def _resolve_path(call: RawCall, classes: _ClassResolver | None, stats: _ResolutionStats) -> Edge | None:
     """What a path written as text names. It only may be used as one: nothing here says what is done with the text."""
-    target = classes.at_path(f"{call.receiver}.{call.call_name}") if classes is not None else None
+    target = classes.at_path(call.receiver) if call.receiver and classes is not None else None
     if target is None or target == call.caller_node_id:
         stats.skipped += 1
         return None

@@ -1,0 +1,1 @@
+In Python, a string "module:name" links to the definition that it names, as "module.name" did.
