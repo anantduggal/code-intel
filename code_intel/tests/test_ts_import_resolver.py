@@ -19,7 +19,7 @@ from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Edge, Node
+from code_intel.models import Node
 from pipeline.symbol_table import SymbolTable
 
 # ---------------------------------------------------------------------------
@@ -361,20 +361,6 @@ def _build_test_graph() -> KnowledgeGraph:
 class TestResolutionCore:
     """Tests for ts_import_resolver.py resolution functions."""
 
-    def test_build_suffix_index(self) -> None:
-        """_build_suffix_index maps basename and stem to full file paths."""
-        from pipeline.ts_import_resolver import _build_suffix_index
-
-        graph = _build_test_graph()
-        idx = _build_suffix_index(graph)
-        # basename key
-        assert "Foo.tsx" in idx
-        assert "frontend/packages/app/src/components/Foo.tsx" in idx["Foo.tsx"]
-        # stem key (sans extension)
-        assert "Foo" in idx
-        # "index" stems should be skipped
-        assert "index" not in idx
-
     # --- Public API signature ---
 
     def test_resolve_ts_imports_signature(self) -> None:
@@ -632,94 +618,6 @@ class TestEdgeCreation:
         assert "resolution_method" in meta, f"Expected resolution_method in metadata, got: {meta}"
         assert "import_style" in meta
         assert meta["import_style"] == "named"
-
-    def test_patch_unresolved_renders_target(self, tmp_path: Path) -> None:
-        """__unresolved__:Foo target on RENDERS edge is patched to real node ID."""
-        from pipeline.ts_import_resolver import resolve_ts_imports
-
-        frontend = _make_frontend_fixture(tmp_path)
-        graph, st = _build_edge_test_graph()
-
-        # Add a RENDERS edge with __unresolved__ target
-        graph.add_edge(Edge(
-            source_id="frontend/packages/app/src/pages/Home.tsx:Home:Component",
-            target_id="__unresolved__:Foo",
-            type=EdgeType.RENDERS,
-        ))
-
-        graph = resolve_ts_imports(graph, st, frontend)
-
-        renders = graph.get_edges(edge_type=EdgeType.RENDERS)
-        assert len(renders) >= 1
-        for e in renders:
-            assert not e.target_id.startswith("__unresolved__"), f"RENDERS target still unresolved: {e.target_id}"
-
-    def test_patch_unresolved_uses_hook_target(self, tmp_path: Path) -> None:
-        """__unresolved__:useAuth target on USES_HOOK edge is patched to Hook node ID."""
-        from pipeline.ts_import_resolver import resolve_ts_imports
-
-        frontend = _make_frontend_fixture(tmp_path)
-        graph, st = _build_edge_test_graph()
-
-        # Add USES_HOOK edge with __unresolved__ target
-        graph.add_edge(Edge(
-            source_id="frontend/packages/app/src/pages/Home.tsx:Home:Component",
-            target_id="__unresolved__:useAuth",
-            type=EdgeType.USES_HOOK,
-        ))
-
-        graph = resolve_ts_imports(graph, st, frontend)
-
-        hooks = graph.get_edges(edge_type=EdgeType.USES_HOOK)
-        assert len(hooks) >= 1
-        for e in hooks:
-            assert not e.target_id.startswith("__unresolved__"), f"USES_HOOK target still unresolved: {e.target_id}"
-            assert "useAuth" in e.target_id
-
-    def test_unresolved_third_party_stays_dangling(self, tmp_path: Path) -> None:
-        """__unresolved__:memo target stays dangling (third-party, no node exists)."""
-        from pipeline.ts_import_resolver import resolve_ts_imports
-
-        frontend = _make_frontend_fixture(tmp_path)
-        graph, st = _build_edge_test_graph()
-
-        # Add CALLS edge with __unresolved__:memo target (React builtin)
-        graph.add_edge(Edge(
-            source_id="frontend/packages/app/src/components/Foo.tsx:Foo:Component",
-            target_id="__unresolved__:memo",
-            type=EdgeType.CALLS,
-        ))
-
-        graph = resolve_ts_imports(graph, st, frontend)
-
-        calls_to_memo = [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if "memo" in e.target_id]
-        assert len(calls_to_memo) >= 1
-        # memo has no corresponding graph node, so it stays unresolved
-        assert calls_to_memo[0].target_id == "__unresolved__:memo"
-
-    def test_patch_unresolved_returns_stats(self, tmp_path: Path) -> None:
-        """_patch_unresolved_targets returns (resolved_count, total_count)."""
-        from pipeline.ts_import_resolver import _patch_unresolved_targets
-
-        _make_frontend_fixture(tmp_path)
-        graph, st = _build_edge_test_graph()
-        suffix_index = {"Foo": ["frontend/packages/app/src/components/Foo.tsx"]}
-
-        # Add one resolvable and one unresolvable __unresolved__ target
-        graph.add_edge(Edge(
-            source_id="s1",
-            target_id="__unresolved__:Foo",
-            type=EdgeType.RENDERS,
-        ))
-        graph.add_edge(Edge(
-            source_id="s2",
-            target_id="__unresolved__:memo",
-            type=EdgeType.CALLS,
-        ))
-
-        resolved, total = _patch_unresolved_targets(graph, suffix_index)
-        assert total == 2
-        assert resolved == 1
 
     def test_multi_file_chain_produces_connected_path(self, tmp_path: Path) -> None:
         """Import chain A -> B -> C produces connected CALLS path."""

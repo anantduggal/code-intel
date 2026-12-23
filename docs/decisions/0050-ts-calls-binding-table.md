@@ -32,8 +32,8 @@ TS code leans on re-exports (barrel `index.ts` files), aliased imports and metho
   the method of the declared type (or its nearest base), not to every override.
 - **Error tolerance per statement.** A tree-sitter ERROR node drops only its top-level statement. The File node is
   flagged `metadata.parse_error`.
-- Old name-only placeholder edges (`__unresolved__` RENDERS / USES_HOOK / CALLS) are dropped when the binding table
-  disagrees or resolves nothing.
+- JSX tags (RENDERS) and hooks (USES_HOOK) resolve through the same table. Until December 2026 the parser linked them
+  by bare name first, and only the wrong picks were dropped: a right one had no line and no tier.
 
 ## Alternatives
 

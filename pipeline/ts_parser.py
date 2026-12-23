@@ -162,7 +162,7 @@ def _scan_for_jsx_return(node: Any) -> bool:
     return False
 
 
-def _is_hook_name(name: str) -> bool:
+def is_hook_name(name: str) -> bool:
     """Check if a name matches the React hook naming convention (use[A-Z]...)."""
     return bool(_HOOK_NAME_RE.match(name))
 
@@ -217,239 +217,6 @@ def _add_layer_metadata(metadata: dict[str, Any], file_path: str) -> None:
     layer = _derive_layer(file_path)
     if layer is not None:
         metadata["layer"] = layer
-
-
-# ---------------------------------------------------------------------------
-# Phase 37 Plan 02: RENDERS edge extraction from JSX tree walk
-# ---------------------------------------------------------------------------
-
-
-def _get_jsx_component_name(node: Any) -> str | None:
-    """Extract component name from jsx_opening_element or jsx_self_closing_element.
-
-    Returns PascalCase identifier, member expression (e.g. Motion.div), or None
-    if the element is a lowercase HTML tag or a fragment (no identifier child).
-    """
-    for child in node.children:
-        if child.type == "identifier":
-            name = child.text.decode("utf-8", errors="replace")
-            # Lowercase first char = HTML element, skip
-            if name[0].islower():
-                return None
-            return name
-        if child.type == "member_expression":
-            return child.text.decode("utf-8", errors="replace")
-    return None
-
-
-def _walk_jsx(
-    node: Any,
-    edges: list[Edge],
-    parent_id: str,
-    file_path: str,
-    in_conditional: bool = False,
-    in_iterated: bool = False,
-) -> None:
-    """Recursively walk JSX tree and extract RENDERS edges for component references.
-
-    Tracks conditional context (&&, ternary) and iterated context (.map()).
-    """
-    ntype = node.type
-
-    # Self-closing component: <Header />
-    if ntype == "jsx_self_closing_element":
-        name = _get_jsx_component_name(node)
-        if name is not None:
-            meta: dict[str, Any] = {}
-            if in_conditional:
-                meta["conditional"] = True
-            if in_iterated:
-                meta["iterated"] = True
-            edges.append(
-                Edge(
-                    source_id=parent_id,
-                    target_id=f"__unresolved__:{name}",
-                    type=EdgeType.RENDERS,
-                    metadata=meta,
-                )
-            )
-        return
-
-    # Opening element of a jsx_element: <Wrapper>...</Wrapper>
-    if ntype == "jsx_opening_element":
-        name = _get_jsx_component_name(node)
-        if name is not None:
-            meta = {}
-            if in_conditional:
-                meta["conditional"] = True
-            if in_iterated:
-                meta["iterated"] = True
-            edges.append(
-                Edge(
-                    source_id=parent_id,
-                    target_id=f"__unresolved__:{name}",
-                    type=EdgeType.RENDERS,
-                    metadata=meta,
-                )
-            )
-        return
-
-    # Binary expression: flag && <Panel /> — left side is condition, right side is conditional
-    if ntype == "binary_expression":
-        # Check if operator is &&
-        for child in node.children:
-            if child.type == "&&":
-                # Recurse all children with conditional=True
-                for child2 in node.children:
-                    _walk_jsx(child2, edges, parent_id, file_path, in_conditional=True, in_iterated=in_iterated)
-                return
-
-    # Ternary expression: flag ? <A /> : <B />
-    if ntype == "ternary_expression":
-        for child in node.children:
-            _walk_jsx(child, edges, parent_id, file_path, in_conditional=True, in_iterated=in_iterated)
-        return
-
-    # Call expression: items.map(i => <Card />) — detect .map() calls
-    if ntype == "call_expression":
-        callee = node.child_by_field_name("function")
-        if callee and callee.type == "member_expression":
-            prop = callee.child_by_field_name("property")
-            if prop and prop.text.decode("utf-8", errors="replace") == "map":
-                # Recurse into arguments with iterated=True
-                args = node.child_by_field_name("arguments")
-                if args:
-                    for child in args.children:
-                        _walk_jsx(
-                            child, edges, parent_id, file_path, in_conditional=in_conditional, in_iterated=True
-                        )
-                return
-
-    # Default: recurse all children, propagating current context
-    for child in node.children:
-        _walk_jsx(child, edges, parent_id, file_path, in_conditional=in_conditional, in_iterated=in_iterated)
-
-
-def _extract_renders_edges(body_node: Any, parent_id: str, file_path: str) -> list[Edge]:
-    """Extract RENDERS edges from a Component's function body by walking its JSX tree."""
-    edges: list[Edge] = []
-    if body_node is None:
-        return edges
-    _walk_jsx(body_node, edges, parent_id, file_path)
-    return edges
-
-
-# ---------------------------------------------------------------------------
-# Phase 37 Plan 02: USES_HOOK and data-fetch CALLS edge extraction
-# ---------------------------------------------------------------------------
-
-_DATA_FETCH_HOOKS = frozenset({"useSWR", "useQuery", "useMutation"})
-
-_REACT_BUILTIN_HOOKS = frozenset({
-    "useState",
-    "useEffect",
-    "useRef",
-    "useMemo",
-    "useCallback",
-    "useContext",
-    "useReducer",
-    "useLayoutEffect",
-    "useImperativeHandle",
-    "useDebugValue",
-    "useDeferredValue",
-    "useTransition",
-    "useId",
-    "useSyncExternalStore",
-    "useInsertionEffect",
-})
-
-
-def _extract_data_fetch_url(call_node: Any) -> str | None:
-    """Extract URL from the first argument of a data-fetch hook call.
-
-    Returns the URL string if the first arg is a string literal or template string,
-    otherwise None.
-    """
-    args_node = call_node.child_by_field_name("arguments")
-    if args_node is None:
-        return None
-
-    # Find first non-punctuation argument
-    for child in args_node.children:
-        if child.type in ("(", ")", ","):
-            continue
-        if child.type == "string":
-            # Strip quotes
-            return child.text.decode("utf-8", errors="replace").strip("'\"")
-        if child.type == "template_string":
-            # Extract string_fragment or template_content from template literal
-            for tc in child.children:
-                if tc.type in ("string_fragment", "template_content"):
-                    return tc.text.decode("utf-8", errors="replace")
-            return None
-        # Non-string first argument (variable, array, etc.)
-        return None
-
-    return None
-
-
-def _extract_hook_calls(body_node: Any, parent_id: str, file_path: str) -> list[Edge]:
-    """Extract USES_HOOK and data-fetch CALLS edges from hook call expressions.
-
-    Walks the function body for call_expression nodes where the callee matches
-    the use[A-Z]* pattern. Classifies into:
-    1. React builtins (useState, etc.) -> skipped
-    2. Data-fetch hooks (useSWR, etc.) -> CALLS edge with hook_category metadata
-    3. Local custom hooks -> USES_HOOK edge
-    """
-    edges: list[Edge] = []
-    if body_node is None:
-        return edges
-    _walk_hook_calls(body_node, edges, parent_id, file_path)
-    return edges
-
-
-def _walk_hook_calls(
-    node: Any,
-    edges: list[Edge],
-    parent_id: str,
-    file_path: str,
-) -> None:
-    """Walk AST tree to find hook call expressions. Stops at function boundaries."""
-    if node.type in _FUNC_BOUNDARY_TYPES:
-        return
-
-    if node.type == "call_expression":
-        callee = node.child_by_field_name("function")
-        if callee and callee.type == "identifier":
-            name = callee.text.decode("utf-8", errors="replace")
-            if _HOOK_NAME_RE.match(name):
-                if name in _REACT_BUILTIN_HOOKS:
-                    pass  # Skip builtins
-                elif name in _DATA_FETCH_HOOKS:
-                    url = _extract_data_fetch_url(node)
-                    edges.append(
-                        Edge(
-                            source_id=parent_id,
-                            target_id=f"__unresolved__:{name}",
-                            type=EdgeType.CALLS,
-                            # Resolved later by bare name across the repo: the global tier, as for Python.
-                            confidence=0.5,
-                            metadata={"hook_category": "data_fetch", "fetch_url": url, "resolution_tier": "global_fuzzy"},
-                        )
-                    )
-                else:
-                    # Local custom hook
-                    edges.append(
-                        Edge(
-                            source_id=parent_id,
-                            target_id=f"__unresolved__:{name}",
-                            type=EdgeType.USES_HOOK,
-                        )
-                    )
-
-    for child in node.children:
-        _walk_hook_calls(child, edges, parent_id, file_path)
 
 
 # ---------------------------------------------------------------------------
@@ -567,13 +334,6 @@ def _extract_ts_symbols(
             if func_node:
                 nodes.append(func_node)
                 edges.append(Edge(source_id=file_node_id, target_id=func_node.id, type=EdgeType.DEFINES))
-                body = actual.child_by_field_name("body")
-                # RENDERS edges for Component nodes
-                if func_node.kind == NodeKind.COMPONENT:
-                    edges.extend(_extract_renders_edges(body, func_node.id, file_path))
-                # Hook call edges for Component and Hook nodes
-                if func_node.kind in (NodeKind.COMPONENT, NodeKind.HOOK):
-                    edges.extend(_extract_hook_calls(body, func_node.id, file_path))
 
         elif actual.type in ("class_declaration", "abstract_class_declaration"):
             cls_node, methods, method_edges = _build_class_node(actual, source, file_path, meta_base)
@@ -755,7 +515,7 @@ def _build_function_node(
 
     # Determine kind: Hook > Component > Function
     body = func_node.child_by_field_name("body")
-    if _is_hook_name(name):
+    if is_hook_name(name):
         kind = NodeKind.HOOK
     elif _has_jsx_return(body):
         kind = NodeKind.COMPONENT
@@ -1026,7 +786,7 @@ def _handle_lexical_declaration(
 
             # Determine kind: Hook > Component > Function
             body = value_node.child_by_field_name("body")
-            if _is_hook_name(name):
+            if is_hook_name(name):
                 kind = NodeKind.HOOK
             elif _has_jsx_return(body):
                 kind = NodeKind.COMPONENT
@@ -1051,12 +811,6 @@ def _handle_lexical_declaration(
             )
             nodes.append(func_node)
             edges.append(Edge(source_id=file_node_id, target_id=func_node.id, type=EdgeType.DEFINES))
-            # RENDERS edges for Component nodes (arrow functions)
-            if kind == NodeKind.COMPONENT:
-                edges.extend(_extract_renders_edges(body, func_node.id, file_path))
-            # Hook call edges for Component and Hook nodes
-            if kind in (NodeKind.COMPONENT, NodeKind.HOOK):
-                edges.extend(_extract_hook_calls(body, func_node.id, file_path))
 
         elif (
             value_node
@@ -1073,7 +827,7 @@ def _handle_lexical_declaration(
                 # Determine kind based on inner function
                 if inner_func and _has_jsx_return(inner_func.child_by_field_name("body")):
                     kind = NodeKind.COMPONENT
-                elif _is_hook_name(name):
+                elif is_hook_name(name):
                     kind = NodeKind.HOOK
                 else:
                     kind = NodeKind.FUNCTION
@@ -1119,12 +873,6 @@ def _handle_lexical_declaration(
                         metadata={"wrapper": wrapper_name, "resolution_tier": "same_file"},
                     )
                 )
-                # RENDERS and hook call edges for Component/Hook nodes (memo/forwardRef wrappers)
-                if inner_func and kind in (NodeKind.COMPONENT, NodeKind.HOOK):
-                    inner_body = inner_func.child_by_field_name("body")
-                    if kind == NodeKind.COMPONENT:
-                        edges.extend(_extract_renders_edges(inner_body, new_node.id, file_path))
-                    edges.extend(_extract_hook_calls(inner_body, new_node.id, file_path))
 
         elif name_node and name_node.type == "identifier" and (_CONSTANT_RE.match(name) or meta_base.get("exported")):
             # ALL_CAPS or exported const -> Constant node

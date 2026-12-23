@@ -2,9 +2,8 @@
 
 A repository is built alone, with its paths inside it (TS/JS at its real paths: ``pipeline.ts_real_paths``). Merging
 moves every graph path to ``<mount><path inside the repository>``. Ids that carry a path (``path:name:Kind``,
-``apicall:...:path:line``) move with it. Scheme ids (``endpoint:``, ``<external>:``, ``__unresolved__:``)
-stay as they are, so the same one in two repositories is one node, stamped ``shared``: that node is the link between
-repositories.
+``apicall:...:path:line``) move with it. Scheme ids (``endpoint:``, ``<external>:``) stay as they are, so the same one
+in two repositories is one node, stamped ``shared``: that node is the link between repositories.
 
 The same move takes TS/JS that the TS stages built under ``frontend/`` to its real paths (``ts_under_frontend``).
 """
@@ -126,7 +125,7 @@ class _Move:
         self.dropped: set[str] = set()  # ids with no node at the mount (the TS root folder at the root mount)
 
     def path(self, path: str) -> str:
-        if not path or path.startswith(("<", "__unresolved__")):
+        if not path or path.startswith("<"):
             return path
         if self.fold_frontend and (path == FRONTEND or path.startswith(FRONTEND + "/")):
             path = path[len(FRONTEND) + 1 :]

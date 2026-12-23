@@ -48,7 +48,7 @@ def _ts_graph() -> KnowledgeGraph:
     """The TS plug-in's graph of web/src/cart.ts, mounted at frontend/.
 
     It writes one edge per (caller, callee) of its call edge types, at the line its first call's expression starts:
-    checkout()'s hook call is the parser's USES_HOOK edge, which has no line, and its two `reset()` one edge at line
+    checkout()'s hook call is a USES_HOOK edge, and its two `reset()` one edge at line
     13, where the chained call starts. It missed both `new Receipt()`."""
     nodes = [
         Node(f"{TF}:{TF}:File", TF, NodeKind.FILE, TF),
@@ -68,7 +68,13 @@ def _ts_graph() -> KnowledgeGraph:
     for e in (
         _plugin_edge(T_CONSTRUCTOR, T_RESET, 3),
         _plugin_edge(T_USE_CART, T_CART, 9, call_kind="new"),
-        Edge(T_CHECKOUT, T_USE_CART, EdgeType.USES_HOOK, 1.0, {"placeholder_name": "useCart"}),
+        Edge(
+            T_CHECKOUT,
+            T_USE_CART,
+            EdgeType.USES_HOOK,
+            1.0,
+            {"resolution_tier": "same_file", "call_line": 12, "call_kind": "call", "language": "typescript"},
+        ),
         _plugin_edge(T_CHECKOUT, T_RESET, 13),
         _plugin_edge(T_CHECKOUT, T_TOTAL, 18),
     ):
@@ -167,7 +173,7 @@ def test_ts_new_reaches_the_class_where_the_plugin_links_it(ts_checkout: _Overla
 
 
 def test_ts_any_call_of_a_pair_confirms_its_one_edge_of_any_call_type(ts_checkout: _Overlaid) -> None:
-    """The hook call confirms the parser's USES_HOOK edge; both `reset()` confirm the edge at line 13, where the
+    """The hook call confirms the USES_HOOK edge; both `reset()` confirm the edge at line 13, where the
     chained call's expression starts, though the index finds the name on line 14."""
     (hook,) = ts_checkout.graph.get_edges(edge_type=EdgeType.USES_HOOK)
     assert hook.metadata["resolution_tier"] == "scip" and (T_CHECKOUT, T_USE_CART) not in ts_checkout.after

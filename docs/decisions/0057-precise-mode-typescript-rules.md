@@ -13,7 +13,7 @@ With the paths lined up by hand, the overlay of 0055 and 0056 damaged the TS gra
 (v5.62.0, scip-typescript 0.6.2), because the TS plug-in writes its graph differently from both the Python and the
 Java plug-ins ([decision 0050](0050-ts-calls-binding-table.md)):
 - **One edge per pair, across three edge types.** It writes one edge per (caller, callee) across `CALLS`, `RENDERS`
-  (a JSX tag) and `USES_HOOK` (a hook, from the parser, with no line). The edge sits where the first call's expression
+  (a JSX tag) and `USES_HOOK` (a hook; at that time from the parser, with no line). The edge sits where the first call's expression
   starts, which for a chained call is a line above the callee's name. So 41 of the 44 edges the overlay added repeated
   a pair the plug-in had already linked.
 - **Constructors.** `new C()` links to the class. scip-typescript names C's constructor, when C declares one, so 8

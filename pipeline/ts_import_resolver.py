@@ -1,7 +1,6 @@
 """Resolve TypeScript imports into graph edges with confidence scoring.
 
-Ordinary imports use direct file probes. Only JSX and hook placeholders
-require a name search across the frontend graph.
+Each import is looked up in the files it can name; no name is searched for across the project.
 """
 
 from __future__ import annotations
@@ -41,10 +40,6 @@ def resolve_ts_imports(
 ) -> KnowledgeGraph:
     """Resolve TS imports and create IMPORTS/CALLS/USES_TYPE edges.
 
-    Two passes:
-    1. Resolve each File node's import metadata to edges
-    2. Patch ``__unresolved__`` targets from Phase 37
-
     Args:
         graph: KnowledgeGraph with File/Folder + symbol nodes.
         symbol_table: SymbolTable mapping qualified_name -> Node.
@@ -64,11 +59,6 @@ def resolve_ts_imports(
         if node.metadata and "imports" in node.metadata:
             _link_imports(graph, node, node.metadata["imports"], modules)
     logger.info("TS import resolver created %d edges", graph.edge_count - before)
-
-    resolved_count, total_count = _patch_unresolved_targets(graph)
-    if total_count > 0:
-        pct = (resolved_count / total_count) * 100
-        logger.info("Resolved %d of %d unresolved targets (%.0f%%)", resolved_count, total_count, pct)
 
     return graph
 
@@ -126,33 +116,6 @@ def _link_imports(
     node.metadata = {**kept, "dead_code_refs": sorted(used)} if used else kept  # an import is no call, but what it names is not dead
 
 
-# ---------------------------------------------------------------------------
-# Index builders (Pass 1)
-# ---------------------------------------------------------------------------
-
-
-def _build_suffix_index(graph: KnowledgeGraph) -> dict[str, list[str]]:
-    """Build basename/stem -> [full file paths] index for O(1) suffix lookup.
-
-    Indexes all frontend/ File nodes by both their full filename (e.g., ``Button.tsx``)
-    and their stem (e.g., ``Button``). Stems named ``index`` are skipped (too common).
-
-    Returns:
-        Dict mapping suffix keys to lists of full ``frontend/`` file paths.
-    """
-    index: dict[str, list[str]] = {}
-    for node in graph.iter_nodes():
-        if node.kind != NodeKind.FILE or not node.file_path.startswith("frontend/"):
-            continue
-        basename = Path(node.file_path).name
-        index.setdefault(basename, []).append(node.file_path)
-        # Also index without extension for extensionless imports
-        stem = Path(node.file_path).stem
-        if stem != "index":
-            index.setdefault(stem, []).append(node.file_path)
-    return index
-
-
 # Node kinds to probe when looking up a symbol in a file
 _SYMBOL_KINDS = [
     NodeKind.FUNCTION,
@@ -179,76 +142,4 @@ def _find_symbol_in_file(symbol_name: str, target_file: str, graph: KnowledgeGra
         candidate_id = f"{target_file}:{symbol_name}:{kind.value}"
         if graph.get_node(candidate_id):
             return candidate_id
-    return None
-
-
-def _build_name_index(graph: KnowledgeGraph) -> dict[str, list[str]]:
-    """Build symbol name -> [node IDs] index for O(1) name lookup.
-
-    Indexes all frontend/ non-File nodes by their name. Replaces the O(n) full
-    graph scan in the old ``_resolve_symbol_by_name`` fallback.
-    """
-    index: dict[str, list[str]] = {}
-    for node in graph.iter_nodes():
-        if node.kind == NodeKind.FILE or not node.file_path.startswith("frontend/"):
-            continue
-        index.setdefault(node.name, []).append(node.id)
-    return index
-
-
-def _patch_unresolved_targets(
-    graph: KnowledgeGraph,
-    suffix_index: dict[str, list[str]] | None = None,
-) -> tuple[int, int]:
-    """Return the number of placeholder edges resolved and the number examined."""
-    prefix = "__unresolved__:"
-    pending = [edge for edge in graph.iter_edges() if edge.target_id.startswith(prefix)]
-    if not pending:
-        return 0, 0
-
-    # Direct module imports probe file IDs and never need a symbol-name index.
-    # Only a parser placeholder justifies scanning the full frontend graph.
-    if suffix_index is None:
-        suffix_index = _build_suffix_index(graph)
-    name_index = _build_name_index(graph)
-    resolved = 0
-    for edge in pending:
-        symbol_name = edge.target_id.removeprefix(prefix)
-        resolved_id = _resolve_symbol_by_name(symbol_name, suffix_index, name_index, graph)
-        # The TS call tracer re-resolves these sites through the file's imports and drops a name match it disagrees
-        # with (pipeline/languages/ts_calls.py).
-        edge.metadata = {**(edge.metadata or {}), "placeholder_name": symbol_name}
-        if resolved_id:
-            edge.target_id = resolved_id
-            resolved += 1
-        else:
-            logger.debug("Unresolved target stays dangling: __unresolved__:%s", symbol_name)
-
-    return resolved, len(pending)
-
-
-def _resolve_symbol_by_name(
-    symbol_name: str,
-    suffix_index: dict[str, list[str]],
-    name_index: dict[str, list[str]],
-    graph: KnowledgeGraph,
-) -> str | None:
-    """Resolve a symbol name to a node ID using suffix index, then name index.
-
-    Two-tier lookup:
-    1. Suffix index: find files whose stem matches, then probe for the symbol in those files
-    2. Name index: O(1) lookup by symbol name across all frontend nodes (replaces O(n) scan)
-    """
-    # Tier 1: suffix index (file stem -> file path -> symbol probe)
-    candidate_files = suffix_index.get(symbol_name, [])
-    for file_path in candidate_files:
-        found = _find_symbol_in_file(symbol_name, file_path, graph)
-        if found:
-            return found
-
-    # Tier 2: name index (O(1) lookup by symbol name)
-    candidates = name_index.get(symbol_name)
-    if candidates:
-        return candidates[0]
-
     return None

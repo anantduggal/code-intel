@@ -69,6 +69,7 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
     Returns (adapter, graph) for tests to query.
     """
     from pipeline.api_client_mapper import map_api_clients
+    from pipeline.languages.ts_calls import trace_ts_calls
     from pipeline.ts_file_walker import walk_ts_repo
     from pipeline.ts_import_resolver import resolve_ts_imports
     from pipeline.ts_parser import parse_ts_repo
@@ -100,8 +101,9 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
     # Stage 2: Parse TS/TSX to extract symbols
     graph, symbol_table = parse_ts_repo(graph, frontend)
 
-    # Stage 3: Resolve imports (patches __unresolved__ targets in RENDERS/CALLS edges)
+    # Stage 3: Resolve imports and link the calls, tags and hooks
     graph = resolve_ts_imports(graph, symbol_table, frontend)
+    trace_ts_calls(graph, frontend)
 
     # Stage 4: Manually add Endpoint node, then run map_api_clients
     graph.add_node(
@@ -160,7 +162,7 @@ def test_pipeline_produces_component_nodes(
 def test_pipeline_produces_renders_edges(
     pipeline_result: tuple[KuzuAdapter, KnowledgeGraph],
 ) -> None:
-    """After running ts_parser, RENDERS edges connect TestPage -> ChildComponent."""
+    """RENDERS edges connect TestPage -> ChildComponent."""
     _adapter, graph = pipeline_result
 
     renders_edges = [e for e in graph.edges() if e.type == EdgeType.RENDERS]

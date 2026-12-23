@@ -242,18 +242,16 @@ def test_check_passes_on_a_js_site_full_and_incremental(tmp_path: Path) -> None:
     assert res.exit_code == 0, res.output
 
 
-def test_wrapper_and_data_fetch_calls_have_tiers() -> None:
+def test_a_wrapper_call_has_a_tier() -> None:
     from pipeline.ts_parser import _extract_ts_symbols
 
     source = textwrap.dedent(
         """
         const Inner = () => <div />;
         export const Card = memo(Inner);
-        export function Orders() { useSWR('/v1/orders'); return <Card />; }
         """
     ).encode()
     tree = Parser(TSX_LANGUAGE).parse(source)
     _nodes, edges = _extract_ts_symbols(tree, source, "frontend/js/orders.jsx")
     calls = [e for e in edges if e.type == EdgeType.CALLS]
-    tiers = {(e.metadata.get("wrapper"), e.metadata.get("hook_category")): (e.metadata["resolution_tier"], e.confidence) for e in calls}
-    assert tiers == {("memo", None): ("same_file", 1.0), (None, "data_fetch"): ("global_fuzzy", 0.5)}
+    assert [(e.metadata.get("wrapper"), e.metadata["resolution_tier"], e.confidence) for e in calls] == [("memo", "same_file", 1.0)]

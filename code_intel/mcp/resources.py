@@ -99,13 +99,13 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
     ),
     "RENDERS": (
         "React component renders a child component in JSX",
-        "Created by ts_parser from JSX tree analysis (Phase 37)",
-        "Always 1.0",
+        "Created by the TypeScript call tracer from the JSX tags that lead to a component of the project",
+        "As a call's: 1.0 through names and imports, less where the target is not certain",
     ),
     "USES_HOOK": (
         "React component or hook calls a custom hook",
-        "Created by ts_parser from hook call expression analysis (Phase 37)",
-        "Always 1.0",
+        "Created by the TypeScript call tracer from the calls of useX() in a component or a hook",
+        "As a call's: 1.0 through names and imports, less where the target is not certain",
     ),
     "CALLS_ENDPOINT": (
         "FE API call targets a BE endpoint (request.get/post -> FastAPI/Flask route handler)",
