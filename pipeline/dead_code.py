@@ -651,8 +651,31 @@ def _framework_roots(
     return roots, claimed
 
 
+#: Stands for a symbol's whole path in a string, among the names that are read.
+_PATH_IN_TEXT = '"'
+
+
+def _paths_in_text(graph: KnowledgeGraph) -> dict[str, list[tuple[str, int]]]:
+    """Where a string holds the path of a symbol (``HANDLERS = {"add": "shop.cart.add"}``), and so of the class of a method:
+    whoever holds the text can load it."""
+    links = [edge for edge in graph.get_edges(edge_type=EdgeType.REFERENCES) if edge.metadata.get("call_type") == "path"]
+    class_of = _method_classes(graph) if links else {}
+    found: dict[str, set[tuple[str, int]]] = defaultdict(set)
+    for edge in links:
+        user = graph.get_node(edge.source_id)
+        if user is None:
+            continue
+        for used in (edge.target_id, class_of.get(edge.target_id)):
+            if used is not None:
+                found[used].add((user.file_path, edge.metadata["call_line"]))
+    return {used: sorted(places) for used, places in found.items()}
+
+
 def _read_reason(key: str, bare: str, where: str) -> str:
-    """Why a read at *where* keeps a symbol named *bare* alive: its name, a getattr prefix, or a computed dispatch."""
+    """Why a read at *where* keeps a symbol named *bare* alive: its path in a string, its name, a getattr prefix, or a
+    computed dispatch."""
+    if key == _PATH_IN_TEXT:
+        return f"its path is in a string at {where}"
     if key == bare:
         return f"name '{bare}' is read at {where} (unresolved)"
     prefix = key.removeprefix("self.")[:-1]
@@ -674,14 +697,16 @@ def _name_read_demotions(
     symbol_by_id: dict[str, Node],
     dead_candidates: set[str],
     callers_of: dict[str, set[str]],
-) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    in_text: dict[str, list[tuple[str, int]]],
+) -> tuple[dict[str, str], dict[str, str], set[str], set[str]]:
     """Dead candidates whose bare name is read outside their own definition -> reason; for every candidate that
-    stays dead, what the name-read check found (its evidence must say why reads did not count, not "0 reads"); and
-    the candidates that stay dead although their name is read outside them (only dead code refers to them).
+    stays dead, what the name-read check found (its evidence must say why reads did not count, not "0 reads");
+    the candidates that stay dead although their name is read outside them (only dead code refers to them); and every symbol
+    whose path is in a string outside of itself and of the tests, in code that can run.
 
     Uses the ``name_reads`` that pipeline/references.py stores on File nodes (no-op
     without them). A dead ``foo`` stays confirmed only if no ``foo`` / ``x.foo`` /
-    ``getattr(x, "foo")`` / ``__all__`` entry exists outside its own span in live code:
+    ``getattr(x, "foo")`` / ``__all__`` entry, and no string that is its path, exists outside its own span in live code:
     self-recursion and reads from other dead symbols do not count. Callees of a kept
     symbol are kept too: if the caller may be alive, so may they.
     """
@@ -698,8 +723,8 @@ def _name_read_demotions(
                 if len(lines) >= MAX_LINES_PER_NAME:
                     capped.add((node.file_path, name))
     not_collected = "name reads not collected for this language"
-    if not reads:
-        return {}, {nid: not_collected for nid in dead_candidates if symbol_by_id[nid].file_path not in files_with_reads}, set()
+    if not reads and not in_text:
+        return {}, {nid: not_collected for nid in dead_candidates if symbol_by_id[nid].file_path not in files_with_reads}, set(), set()
 
     # A read inside dead code keeps nothing alive. The read is charged to its innermost enclosing function, method or
     # class, and that reader is dead when it is a dead candidate, or a method of a dead class: nothing can run a
@@ -725,6 +750,7 @@ def _name_read_demotions(
     # getattr(x, "do_" + cmd) is stored as "do_*", getattr(self, "do_" + cmd) as "self.do_*"
     prefix_keys = sorted(k for k in reads if k.endswith("*"))
     owner = {(f, ln): enclosing(f, ln) for name in (wanted & reads.keys()) | set(prefix_keys) for f, ln in reads[name]}
+    owner |= {place: enclosing(*place) for places in in_text.values() for place in places}
 
     # getattr on self reaches the reader's class, its bases and its subclasses, not a same-prefix method of any class:
     # unscoped, one `getattr(self, "_get_%s_permissions" % x)` kept 29 unrelated `_get_*` methods alive on Django
@@ -766,7 +792,7 @@ def _name_read_demotions(
         return None
 
     def sites(nid: str, bare: str) -> list[tuple[str, int, str]]:
-        """Reads that may reach *nid*: of its name, then of every getattr prefix its name starts with."""
+        """Reads that may reach *nid*: of its name, of every getattr prefix its name starts with, then of its path."""
         out = [(f, ln, bare) for f, ln in sorted(reads.get(bare, ()))]
         for key in prefix_keys:
             scoped = key.startswith("self.")
@@ -777,12 +803,16 @@ def _name_read_demotions(
                 if scoped and not _self_reaches(reader_class(owner[(f, ln)]), class_of.get(nid), family):
                     continue
                 out.append((f, ln, key))
-        return out
+        return out + [(f, ln, _PATH_IN_TEXT) for f, ln in in_text.get(nid, ())]
 
     demoted: dict[str, str] = {}
 
     def is_dead(sid: str | None) -> bool:
         return sid is not None and sid in dead_candidates and sid not in demoted
+
+    def can_run(place: tuple[str, int]) -> bool:
+        reader = owner[place]
+        return not (is_dead(reader) or is_dead(class_of.get(reader or "")))
 
     changed = True
     while changed:  # fixed point: a symbol kept alive here makes the reads inside it count on the next pass
@@ -796,8 +826,7 @@ def _name_read_demotions(
             for file_path, line, key in sites(nid, bare):
                 if file_path == node.file_path and start <= line <= end:
                     continue
-                reader = owner[(file_path, line)]
-                if (file_path, key) not in capped and (is_dead(reader) or is_dead(class_of.get(reader or ""))):
+                if (file_path, key) not in capped and not can_run((file_path, line)):
                     continue
                 demoted[nid] = _read_reason(key, bare, f"{file_path}:{line}")
                 changed = True
@@ -823,7 +852,12 @@ def _name_read_demotions(
         if note:
             notes[nid] = note
     logger.info("Name-read rule: %d dead symbols kept alive by a read of their name", len(demoted))
-    return demoted, notes, referenced
+    text_sites = {nid: [(*place, _PATH_IN_TEXT) for place in places if can_run(place)] for nid, places in in_text.items()}
+    in_live_text = {
+        nid for nid in text_sites.keys() & symbol_by_id.keys()
+        if any(not is_test_path(path) for path, _ in _reads_outside(symbol_by_id[nid], text_sites[nid]))
+    }
+    return demoted, notes, referenced, in_live_text
 
 
 def _reads_outside(node: Node, sites: list[tuple[str, int, str]]) -> list[tuple[str, int]]:
@@ -855,12 +889,14 @@ def _detect_suspected(
     callers_of: dict[str, set[str]],
     caller_confidence: dict[tuple[str, str], float],
     test_node_ids: set[str],
+    in_live_text: set[str],
 ) -> dict[str, str]:
-    """Find suspected-dead symbols (test-only callers or single low-confidence caller)."""
+    """Find suspected-dead symbols (test-only callers or single low-confidence caller). None of *in_live_text*: other code than
+    the tests holds their path in a string."""
     suspected: dict[str, str] = {}
 
     for nid in symbol_ids - dead_candidates:
-        if nid in alive_reasons:
+        if nid in alive_reasons or nid in in_live_text:
             continue
         callers = callers_of.get(nid, set())
         if not callers:
@@ -1006,8 +1042,8 @@ def _dead_evidence(
 ) -> str:
     """Why this symbol is dead, as the checks that came back empty, so a reader can audit the verdict.
 
-    Every dead symbol has passed the same gates: no CALLS edge from live code, no read of its name outside its
-    own definition (the name-read rule), and none of the liveness roots (exports, public API, entry points,
+    Every dead symbol has passed the same gates: no CALLS edge from live code, no string there that is its path, no read of
+    its name outside its own definition (the name-read rule), and none of the liveness roots (exports, public API, entry points,
     framework decorators, protocol methods, configured whitelists). The text names them, plus the dead callers
     of a transitively dead symbol, because "dead" without a reason is not something a developer deletes on.
     """
@@ -1941,7 +1977,10 @@ def detect_dead_code(
     # call the resolver missed), not evidence of death. On click 8.1.8 the old "possibly dead" tier listed 51
     # such symbols and nearly all were alive (convert/_clamp overrides, Config, the Windows console classes).
     # The read is kept as ``dead_gap`` so the gaps can be reported to the call-graph owners and counted.
-    name_read_gaps, read_notes, read_in_dead = _name_read_demotions(graph, symbol_by_id, dead_candidates, callers_of)
+    in_text = _paths_in_text(graph)
+    name_read_gaps, read_notes, read_in_dead, in_live_text = _name_read_demotions(
+        graph, symbol_by_id, dead_candidates, callers_of, in_text
+    )
     dead_candidates -= name_read_gaps.keys()
 
     # 6. Suspected detection
@@ -1950,7 +1989,7 @@ def detect_dead_code(
         if _is_test_site(node):
             test_node_ids.add(node.id)
 
-    suspected = _detect_suspected(symbol_ids, dead_candidates, alive_reasons, callers_of, caller_confidence, test_node_ids)
+    suspected = _detect_suspected(symbol_ids, dead_candidates, alive_reasons, callers_of, caller_confidence, test_node_ids, in_live_text)
 
     # 7. Deprecated detection
     deprecated = _detect_deprecated(symbol_ids, symbol_by_id, repo_path)
