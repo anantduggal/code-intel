@@ -57,6 +57,10 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.
 
+Each raw Rust call records the called name in `metadata.call_at` as a one-based line and a zero-based
+character column. Repeated calls keep separate positions in review. Storage keeps one representative
+call per caller and target, with its original `call_line`.
+
 ## How dead code decides
 
 A Rust function is alive when an alive function calls it, or when it is a root

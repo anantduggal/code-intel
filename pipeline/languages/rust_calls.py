@@ -397,7 +397,7 @@ class CallTracer:
         self.query = Query(plugin._grammar.language, _QUERY)
         self.QueryCursor = QueryCursor
         self.stats: dict[str, int] = defaultdict(int)
-        self.seen: set[tuple[str, str, int]] = set()
+        self.seen: set[tuple[str, str, tuple[int, int]]] = set()
         self.ty_cache: dict[tuple, Ty | None] = {}
         self.macros_of_crate: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
         for item in st.items.values():
@@ -429,9 +429,9 @@ class CallTracer:
                 spans.setdefault((a, b), node_id)
             self.path = path
             tree = self.p._grammar.parse(src)
-            self.walk(tree.root_node, src, 0, spans, None)
+            self.walk(tree.root_node, src, (0, 0), spans, None)
 
-    def walk(self, root, src: bytes, line0: int, spans, frame: Frame | None) -> None:
+    def walk(self, root, src: bytes, origin: tuple[int, int], spans, frame: Frame | None) -> None:
         """Each call, macro and reference of a file, in source order, resolved in the frame of the function holding
         it, with the bindings in scope there: a `let` once its initializer has been walked; an `if let`, `for`, match
         arm or closure binding until its end."""
@@ -443,9 +443,9 @@ class CallTracer:
             if caller is not None and (name == "body" or name == "macro"):
                 w.frame = self.push(caller, -neg_end, w.frame)
             if name == "mdef":
-                self.on_macro_def(node, src, line0, spans)
+                self.on_macro_def(node, src, spans)
             elif w.frame is not None:
-                self._on_capture(name, node, src, line0, w, w.frame, on_use)
+                self._on_capture(name, node, src, origin, w, w.frame, on_use)
         for _end, let, fr in w.pending:
             self.bind_let(let, src, fr, w.cache)
         for _end, fr, saved in reversed(w.scoped):
@@ -474,10 +474,10 @@ class CallTracer:
         while w.frame is not w.base and w.frame is not None and w.frame.end <= start:
             w.frame = w.frame.parent
 
-    def _on_capture(self, name: str, node, src: bytes, line0: int, w: _Walk, frame: Frame, on_use: dict) -> None:
+    def _on_capture(self, name: str, node, src: bytes, origin: tuple[int, int], w: _Walk, frame: Frame, on_use: dict) -> None:
         handler = on_use.get(name)
         if handler is not None:
-            handler(node, src, line0, frame, w.cache)
+            handler(node, src, origin, frame, w.cache)
         elif name == "let":
             w.pending.append((node.end_byte, node, frame))
         else:
@@ -562,34 +562,39 @@ class CallTracer:
         return Ty("item", owner, args=tuple(self.resolve_ast(a, scope) for a in ast[2]))
 
     # -- calls -------------------------------------------------------------------------------------------------------
-    def on_call(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
+    def on_call(self, node, src: bytes, origin: tuple[int, int], frame: Frame, cache) -> None:
         self.fill_empty(node, src, frame, cache)
         callee, tier, extra = self.resolve_call(node, src, frame, cache)
         if callee is not None and callee.kind in _CALLABLE and callee.node_id:
-            self.edge(frame.caller, callee, tier, line0 + _callee_line(node) + 1, extra)
+            at = _place(_callee_name(node.child_by_field_name("function") or node), src, origin)
+            self.edge(frame.caller, callee, tier, at[0], at, extra)
 
-    def on_macro(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
+    def on_macro(self, node, src: bytes, origin: tuple[int, int], frame: Frame, cache) -> None:
         """A macro call: an edge to the macro, then the calls in its arguments, re-parsed as a body."""
         mac = node.child_by_field_name("macro")
         if mac is not None:
-            self._macro_edge(mac, src, line0 + node.start_point[0] + 1, frame)
+            self._macro_edge(mac, src, origin, frame)
         tt = next((c for c in node.named_children if c.type == "token_tree"), None)
         if tt is None or tt.end_byte - tt.start_byte < 4:
             return
         name = _t(mac, src).rsplit("::", 1)[-1].strip() if mac is not None else ""
         if name in self.table_macros:  # rows like `byte_plus: ("+1b", ..)` are data: re-parsed they read as calls
             return
-        synthetic = _macro_body(src, tt)
-        if synthetic is None:
+        body = _macro_body(src, tt)
+        if body is None:
             return
+        synthetic, prefix = body
         self.stats["macro_reparsed"] += 1
         tree = self.p._grammar.parse(synthetic)
-        self.walk(tree.root_node, synthetic, line0 + tt.start_point[0], None, frame)
+        line, column = _place(tt, src, origin)
+        self.walk(tree.root_node, synthetic, (line - 1, column + 1 - prefix), None, frame)
 
-    def _macro_edge(self, mac, src: bytes, line: int, frame: Frame) -> None:
+    def _macro_edge(self, mac, src: bytes, origin: tuple[int, int], frame: Frame) -> None:
         target = self.resolve_macro(_t(mac, src), frame)
         if target is not None and target.node_id:
-            self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True})
+            line = origin[0] + mac.start_point[0] + 1
+            at = _place(_callee_name(mac), src, origin)
+            self.edge(frame.caller, target, self.tier(frame, target), line, at, {"macro": True})
 
     def fill_empty(self, node, src: bytes, frame: Frame, cache) -> None:
         """``v.push(x)``, ``m.insert(k, x)``, ``m.entry(k)`` on a binding whose container type lacks its parameters:
@@ -608,7 +613,7 @@ class CallTracer:
         if filled is not None:
             frame.env[name] = filled
 
-    def on_ref(self, node, src: bytes, _line0: int, frame: Frame, _cache) -> None:
+    def on_ref(self, node, src: bytes, _origin: tuple[int, int], frame: Frame, _cache) -> None:
         """A function named as a value (`.map(Error::regex)`, `.or_else(default_fn)`): used, not called here."""
         if node.type == "identifier":
             name = _t(node, src)
@@ -623,7 +628,7 @@ class CallTracer:
             if target.node_id and target.node_id != caller:
                 self.refs[caller].add(target.node_id)
 
-    def on_macro_def(self, node, src: bytes, line0: int, spans) -> None:
+    def on_macro_def(self, node, src: bytes, spans) -> None:
         """Each rule's transcriber of a `macro_rules!`, walked as a body of the macro. ripgrep's `message!` calls
         `crate::messages::messages()`: nothing else does. Its calls are recorded as uses (dead_code_refs), not
         CALLS edges: rust-analyzer indexes no reference in a macro definition, and the expansion sites are where
@@ -641,8 +646,7 @@ class CallTracer:
             frame = self.push(caller, len(synthetic) + 1, None)
             saved, self.ref_only = self.ref_only, True
             try:
-                self.walk(self.p._grammar.parse(synthetic).root_node, synthetic, line0 + right.start_point[0], None,
-                          frame)
+                self.walk(self.p._grammar.parse(synthetic).root_node, synthetic, (0, 0), None, frame)
             finally:
                 self.ref_only = saved
             self.stats["macro_bodies"] += 1
@@ -753,17 +757,18 @@ class CallTracer:
     def tier(self, frame: Frame, item) -> str:
         return "same_file" if self.file_of.get(id(item)) == self.path else "import_resolved"
 
-    def edge(self, caller: str, callee, tier: str, line: int, extra: dict) -> None:
+    def edge(self, caller: str, callee, tier: str, line: int, at: tuple[int, int], extra: dict) -> None:
         if self.ref_only:
             self.ref(caller, callee)
             return
         for target in self.twins.get(id(callee), (callee,)):
-            key = (caller, target.node_id, line)
+            key = (caller, target.node_id, at)
             if key in self.seen or not target.node_id:
                 continue
             self.seen.add(key)
             self.stats[tier] += 1
-            meta = {"resolution_tier": tier, "call_line": line, "source_line": line, "language": "rust", **extra}
+            meta = {"resolution_tier": tier, "call_line": line, "call_at": list(at), "source_line": line,
+                    "language": "rust", **extra}
             if target is not callee or id(callee) in self.twins:
                 meta["cfg_twin"] = True
             self.graph.add_edge(Edge(source_id=caller, target_id=target.node_id, type=EdgeType.CALLS,
@@ -1994,14 +1999,15 @@ def _impl_params(ast, args: tuple) -> dict:
     return {name: arg for name, arg in pairs if name is not None and arg is not None}
 
 
-def _macro_body(src: bytes, tt) -> bytes | None:
+def _macro_body(src: bytes, tt) -> tuple[bytes, int] | None:
     """A macro call's token tree as a function to parse: ``m! { .. }`` as statements, ``m!(..)`` and ``m![..]`` as
-    a call's arguments; None when it holds no call."""
+    expressions. Return the length of the ASCII prefix for the first line's columns."""
     inner = src[tt.start_byte + 1: tt.end_byte - 1]
     if b"(" not in inner:
         return None
     brace = src[tt.start_byte:tt.start_byte + 1] == b"{"
-    return (b"fn __ci_m(){" + inner + b"}") if brace else (b"fn __ci_m(){__ci_a(" + inner + b");}")
+    prefix, suffix = (b"fn __ci_m(){", b"}") if brace else (b"fn __ci_m(){(", b");}")
+    return prefix + inner + suffix, len(prefix)
 
 
 def _closures_to_typed_params(kids: list, params) -> Iterator[tuple]:
@@ -2084,15 +2090,18 @@ def _twins(st) -> dict[int, list]:
 _CALLEE_NAME = {"field_expression": "field", "scoped_identifier": "name", "generic_function": "function"}
 
 
-def _callee_line(call) -> int:
-    """The 0-based line where a call's callee is named: in a chain written over several lines
-    (``Builder::new()`` then ``.line_number(true)`` on the next) each call is on its method's line, not the chain's
-    first line. So the line is the same as the Java plug-in's and the indexers' (rust-analyzer records the method
-    name), and precise mode reads plug-in and index sites as the same site."""
-    node = call.child_by_field_name("function") or call
+def _callee_name(node):
+    """The name rust-analyzer records for each call in a chain or qualified path."""
     while (field := _CALLEE_NAME.get(node.type)) and (inner := node.child_by_field_name(field)) is not None:
         node = inner
-    return node.start_point[0]
+    return node
+
+
+def _place(node, src: bytes, origin: tuple[int, int]) -> tuple[int, int]:
+    """The file line and character column. Only the first line has a synthetic macro prefix."""
+    row, byte_column = node.start_point
+    column = len(src[node.start_byte - byte_column:node.start_byte].decode("utf-8", "replace"))
+    return origin[0] + row + 1, column + (origin[1] if row == 0 else 0)
 
 
 def _t(node, src: bytes) -> str:
