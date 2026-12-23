@@ -183,16 +183,18 @@ def test_an_edit_undone_finds_the_graph_from_before_it(built) -> None:
     assert graph_dir(db) == first
 
 
-def test_a_file_staged_or_taken_out_of_git_is_seen(built) -> None:
-    """At the same commit, with every file on disk as it was."""
+def test_a_new_file_is_seen_once_whether_git_holds_it_or_not(built) -> None:
     repo, db = built
-    (repo.path / "shop" / "new.py").write_text("def new():\n    return 1\n")
-    assert FAST in _build(repo, db, "--incremental").output  # git does not hold it
-    for *command, there in (("add", "shop/new.py", True), ("rm", "-q", "--cached", "shop/new.py", False)):
+    new = repo.path / "shop" / "new.py"
+    new.write_text("def new():\n    return 1\n")
+    _assert_rebuilds(repo, db)
+    for command in (("add", "shop/new.py"), ("rm", "-q", "--cached", "shop/new.py")):  # every file on disk as it was
         subprocess.run(["git", *command], cwd=repo.path, check=True)
-        _build(repo, db, "--incremental")
-        graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
-        assert (graph.get_node("shop/new.py:new:Function") is not None) == there
+        assert FAST in _build(repo, db, "--incremental").output
+    graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+    assert graph.get_node("shop/new.py:new:Function") is not None
+    new.unlink()
+    _assert_rebuilds(repo, db)
 
 
 @pytest.mark.parametrize("name", ["web/package-lock.json", ".github/workflows/ci.yml", "Makefile", "vendor/x/x.go"])

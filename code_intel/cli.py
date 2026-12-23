@@ -21,7 +21,6 @@ import importlib.util
 import json
 import logging
 import os
-import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -288,10 +287,10 @@ def build(
 
 
 def _require_git_repo(repo_path: Path) -> WorktreeStatus | None:
-    """Stop with the next step when *repo_path* is not a git checkout: the walker indexes the files git tracks."""
+    """Stop with the next step when *repo_path* is not a git checkout: git says which files are its own."""
     if not (repo_path / ".git").exists():
-        _fail(f"{repo_path} is not a git repository (code-intel indexes the files git tracks).",
-              "pass --repo <path to a git checkout>, or run `git init && git add -A` there first")
+        _fail(f"{repo_path} is not a git repository (code-intel asks git which files are the project's).",
+              "pass --repo <path to a git checkout>, or run `git init` there first")
     status = worktree_status(repo_path)
     if not status or not status.head:
         _require_readable_branch(repo_path)
@@ -304,9 +303,9 @@ def _require_readable_branch(repo_path: Path) -> None:
 
 
 def require_files(repo_path: Path) -> None:
-    """Stop when git holds nothing to index yet in a repository without a commit."""
+    """Stop when there is no file to index yet in a repository without a commit."""
     if no_commit_yet(repo_path) and not tracked_files(repo_path):
-        _fail(f"git tracks no file in {repo_path} yet (code-intel indexes the files git tracks).", "run `git add -A` there first")
+        _fail(f"there is no file in {repo_path} yet that git does not ignore.", "write one, or see its .gitignore")
 
 
 def _publish_build(
@@ -960,11 +959,9 @@ def check(
     base = _load(baseline) if baseline else None
     tracked = None
     if repo:
-        out = subprocess.run(["git", "ls-files"], cwd=repo, capture_output=True, text=True, check=True).stdout
-        tracked = set(out.splitlines())
+        tracked = set(tracked_files(Path(repo)))
         if frontend:
-            out = subprocess.run(["git", "ls-files"], cwd=frontend, capture_output=True, text=True, check=True).stdout
-            tracked |= {f"frontend/{p}" for p in out.splitlines()}
+            tracked |= {f"frontend/{p}" for p in tracked_files(Path(frontend))}
     violations = check_invariants(graph, baseline=base, tracked_files=tracked, tolerance=tolerance)
     ghosts = search_ghosts(graph, graph_dir(db))
     if ghosts:
