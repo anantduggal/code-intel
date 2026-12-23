@@ -20,6 +20,7 @@ import click
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET
 from code_intel.freshness.revisions import graph_dir
+from code_intel.repo_top import CODE, CODE_OR_FOLDER, how_to_build
 
 _DEFAULT_DB = ".code-intel/graph.db"
 
@@ -30,7 +31,7 @@ def _open(db: str):
 
     path = resolve_graph(db)  # the published revision (or the legacy layout)
     if not path.exists():
-        click.echo(f"Error: no graph at '{db}'. Run `code-intel build` first (or pass --db).", err=True)
+        click.echo(f"Error: no graph at '{db}'. Run `{how_to_build(db)}` first (or pass --db).", err=True)
         sys.exit(1)
     adapter = KuzuAdapter(path)
     adapter.init_db(read_only=True)
@@ -38,8 +39,8 @@ def _open(db: str):
 
 
 @click.command("trace")
-@click.argument("source")
-@click.argument("target")
+@click.argument("source", type=CODE)
+@click.argument("target", type=CODE)
 @click.option("--db", default=_DEFAULT_DB, show_default=True, help="Path to the graph database")
 @click.option("--max-hops", default=6, show_default=True, help="Longest path searched")
 @click.option("--paths", "max_paths", default=5, show_default=True, help="Most paths listed")
@@ -96,7 +97,7 @@ def span_cmd(name: str, db: str, repo: str | None, max_sites: int, token_budget:
 
 
 @click.command("why")
-@click.argument("symbol")
+@click.argument("symbol", type=CODE)
 @click.option("--db", default=_DEFAULT_DB, show_default=True, help="Path to the graph database")
 @click.option("--repo", default=None, help="Repository root the graph was built from (default: the folder above .code-intel)")
 @click.option("--commits", "max_commits", default=8, show_default=True, help="Most commits listed")
@@ -130,7 +131,7 @@ def why_cmd(symbol: str, db: str, repo: str | None, max_commits: int, timeout_s:
 
 
 @click.command("tests-for")
-@click.argument("target", required=False, default="")
+@click.argument("target", required=False, default="", type=CODE)
 @click.option("--diff", "diff", default=None, metavar="RANGE",
               help="Select for the code a diff touches, read as `review` reads RANGE: HEAD (uncommitted changes), "
                    "A (A against the working tree), A..B, or A...B (from the merge base, as a PR shows it)")
@@ -158,7 +159,7 @@ def tests_for_cmd(target: str, diff: str | None, db: str, repo: str | None, max_
     db_path = Path(db)
     adapter = _open(db)
     root = Path(repo) if repo else db_path.resolve().parent.parent
-    result = tests_for(adapter, target or None, diff=diff, repo=root, roots=load_source_roots(db_path.parent, root))
+    result = tests_for(adapter, target or None, diff=diff, repo=root, roots=load_source_roots(graph_dir(db), root))
     if as_json:
         click.echo(json.dumps(result.as_dict(), indent=2))
     elif command_only:  # every selected test: the safe set for CI
@@ -171,7 +172,7 @@ def tests_for_cmd(target: str, diff: str | None, db: str, repo: str | None, max_
 
 
 @click.command("overview")
-@click.argument("target", required=False, default="")
+@click.argument("target", required=False, default="", type=CODE_OR_FOLDER)
 @click.option("--db", default=_DEFAULT_DB, show_default=True, help="Path to the graph database")
 @click.option("--limit", default=6, show_default=True, help="Most items per section")
 @click.option("--budget", "token_budget", default=DEFAULT_TOKEN_BUDGET, show_default=True,
@@ -195,7 +196,7 @@ def overview_cmd(target: str, db: str, limit: int, token_budget: int, as_json: b
 
 
 @click.command("changes")
-@click.argument("target", required=False, default="")
+@click.argument("target", required=False, default="", type=CODE_OR_FOLDER)
 @click.option("--since", default="30 days ago", show_default=True,
               help="Where the window starts: a ref (v2.1.0, main~20, a sha) or a date ('30 days ago', 2026-11-01)")
 @click.option("--db", default=_DEFAULT_DB, show_default=True, help="Path to the graph database")

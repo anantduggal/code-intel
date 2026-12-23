@@ -81,7 +81,9 @@ def _said(argv, **_kw):
         Path(argv[argv.index("-o") + 1]).write_text(json.dumps({"issues": [ISSUE]}))
         return SimpleNamespace(returncode=0, stdout=json.dumps({"type": "turn.completed", "usage": usage}), stderr="")
     tokens = {"input_tokens": 10, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 70, "output_tokens": 5}
-    return SimpleNamespace(returncode=0, stdout=json.dumps({"result": "{}", "usage": tokens, "total_cost_usd": 0.25}), stderr="")
+    return SimpleNamespace(
+        returncode=0, stdout=json.dumps({"result": '{"issues": []}', "usage": tokens, "total_cost_usd": 0.25}), stderr=""
+    )
 
 
 @pytest.fixture

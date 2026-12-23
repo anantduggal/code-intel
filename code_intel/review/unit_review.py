@@ -45,6 +45,7 @@ import tokenize
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -52,10 +53,10 @@ from code_intel.advanced.budget import estimate_tokens
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Node
 from code_intel.review.checks import Context, Index, entry_point, is_test_path, qual_of, span
+from code_intel.review.cited import sides
 from code_intel.review.linemap import Diff, FileDiff, git_diff
 from code_intel.review.model import Report
 from code_intel.review.package_contracts import Packages, called
-from code_intel.review.snapshot import git
 
 if TYPE_CHECKING:
     from code_intel.review.peers import Peers
@@ -180,8 +181,9 @@ def review_units(
         new: Reader = ctx.head.lines
         units = cut_units(ctx.diff, ctx.base.lines, new)
     elif repo is not None:
-        new = _git_reader(repo, report.head_sha)
-        units = cut_units(git_diff(repo, report.base_sha, report.head_sha), _git_reader(repo, report.base_sha), new)
+        lines_of = sides(report, repo)
+        new = partial(lines_of, "head")
+        units = cut_units(git_diff(repo, report.base_sha, report.head_sha), partial(lines_of, "base"), new)
     else:
         return Units()
     ids = {u.id for u in units}
@@ -202,18 +204,6 @@ def _contracts(unit: ReviewUnit, packages: Packages, new: Reader) -> str:
         return ""
     added = {n for path, a, b, part in unit.shown if part == "diff" and path == unit.path for n in range(a, b + 1)}
     return packages.text((name, f"{unit.path}:{line}") for name, line in called(new(unit.path), added, packages.local))
-
-
-def _git_reader(repo: Path, sha: str) -> Reader:
-    """A side's file lines read from git, as :meth:`Snapshot.lines` splits them."""
-    memo: dict[str, list[str]] = {}
-
-    def read(path: str) -> list[str]:
-        if path not in memo:
-            memo[path] = str(git(repo, "show", f"{sha}:{path}", check=False)).splitlines()
-        return memo[path]
-
-    return read
 
 
 # --- the boundaries: the diff and the syntax trees --------------------------------------------------------------------

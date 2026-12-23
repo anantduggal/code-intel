@@ -35,3 +35,9 @@ ONLY_READ = frozenset({
     "structuredClone",
 })  # fmt: skip
 GIVE_WHAT_IT_HOLDS = frozenset({"Object.entries", "Object.freeze", "Object.values"})
+
+# Functions that write members of the object given as their first argument.
+WRITES_FIRST_ARGUMENT = frozenset(
+    {"Object.assign", "Object.defineProperties", "Object.defineProperty", "Object.setPrototypeOf", "Reflect.defineProperty",
+     "Reflect.set", "Reflect.setPrototypeOf"}
+)  # fmt: skip

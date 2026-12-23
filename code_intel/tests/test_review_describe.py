@@ -113,6 +113,37 @@ def test_rename_and_remove_claims_that_the_diff_does_not_carry_out(shop):
     assert any("`Cart.total` is removed" in t for t in titles)
 
 
+PROMISED = {
+    "Remove `legacy_total`.": ["legacy_total"],
+    "This change removes `_price`.": ["_price"],
+    "refactor(cart)!: drop the unused helper `legacy_total`": ["legacy_total"],
+    "We also delete `Cart.total`, `Cart.tax()` and the class `Till`.": ["Cart.total", "Cart.tax", "Till"],
+    "Removed `legacy_total` because nobody calls it": ["legacy_total"],
+    "Removes the unused `legacy_total` helper and `_RATE` constant.": ["legacy_total", "_RATE"],
+    # said of something else than the change, or of something else than the code that is named: five of these stood in our own pull requests
+    "So a removed method with a common name, such as `of` or `get`, was said to be used at calls of other classes.": [],
+    "When a function or method is removed, `diff-impact` looks for the places that still use it.": [],
+    "`code-intel docs` deletes the pages that a former run listed in docs.json and this one does not make.": [],
+    'The review reported every use there as an error: "`_price` was removed but 8 reference(s) still use `_price`".': [],
+    "It asks that, with the reader that tells who still uses a removed name; `test_self_is_an_argument` holds each of them.": [],
+    "Before, `price_of` failed when a file was deleted.": [],
+    "Remove `legacy_total` from `__all__`.": [],  # the name goes there, and the function stays
+    "Remove `legacy_total` and `Cart.tax` from `__all__`.": [],
+    "Remove `legacy_total` in the examples.": [],
+    "Remove `legacy_total` (docs only).": [],
+    "Remove the `strict` option.": [],
+    "Drop support for `legacy_total`.": [],
+    "Remove the check that `legacy_total` is called.": [],
+    "Delete each local after `round_price` is copied.": [],
+}
+
+
+@pytest.mark.parametrize("sentence", PROMISED)
+def test_a_removal_is_promised_where_the_change_removes_what_is_named(sentence):
+    claims = [c for c in parse(sentence, "pull request").claims if c.kind == "remove"]
+    assert [name for c in claims for name in c.targets] == PROMISED[sentence]
+
+
 def test_tests_claims(shop):
     report = _break_round_price(shop)
     found = _desc(report, "`round_price` takes digits. Adds tests. Covered by test_round_digits.")

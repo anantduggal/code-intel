@@ -110,12 +110,17 @@ def quiet_onnxruntime() -> None:
     os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 
 
+def turned_off(env: Mapping[str, str]) -> bool:
+    """Whether the user has turned local embeddings off, for builds and for searches alike."""
+    return env.get(MODEL_ENV, DEFAULT_MODEL).lower() in ("", "none", "off")
+
+
 def load_local_embedder(env: Mapping[str, str] | None = None) -> LocalEmbedder | None:
     """The configured local model, or None (with the reason logged) when the extra or the model files are missing."""
     env = os.environ if env is None else env
-    name = env.get(MODEL_ENV, DEFAULT_MODEL)
-    if name.lower() in ("", "none", "off"):
+    if turned_off(env):
         return None
+    name = env.get(MODEL_ENV, DEFAULT_MODEL)
     spec = MODELS.get(name)
     if spec is None:
         logger.warning("%s=%r is not a known local model (%s)", MODEL_ENV, name, ", ".join(MODELS))
@@ -279,7 +284,8 @@ def load_local_semantic(
 ) -> tuple[Callable[[str, int], list[tuple[str, float]]], ModelSpec] | None:
     """The semantic retriever over a local embedding index, or None when there is none or its model is missing.
 
-    The query must be embedded by the model that built the index; a different configured model is not used."""
+    The query must be embedded by the model that built the index; a different configured model is not used. The index names
+    the model, it does not turn it on: ``off`` stays off."""
     from search.embeddings import EmbeddingIndex
 
     manifest = read_manifest(index_dir)
@@ -287,6 +293,8 @@ def load_local_semantic(
         return None
     if embedder is None:
         env = dict(os.environ if env is None else env)
+        if turned_off(env):
+            return None
         env[MODEL_ENV] = manifest["model"]
         embedder = load_local_embedder(env)
     if embedder is None or embedder.key != manifest.get("key"):

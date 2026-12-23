@@ -28,10 +28,11 @@ from code_intel.graph import KnowledgeGraph
 # "request": a frontend's HTTP request to the handler of the route it reaches (pipeline/api_client_mapper.py).
 # "unwrap": a call past a decorator, through __wrapped__ or inspect.unwrap (pipeline/frameworks/wrapped_calls.py).
 # "constructor_init": a constructed class to the __init__ it runs (pipeline/call_tracer.py, _add_constructor_inits).
+# "checker": what the language's own type checker says (pipeline/checker.py).
 # A step that adds a new tier registers it here, or `code-intel check` fails every graph that has one.
 CALL_RESOLUTION_TIERS = frozenset(
     {"same_file", "import_resolved", "receiver_method", "override_dispatch", "global_fuzzy", "scip", "test_client",
-     "request", "unwrap", "constructor_init"}
+     "request", "unwrap", "constructor_init", "checker"}
 )
 
 # Node kinds that are not tied to a source file.

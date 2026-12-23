@@ -211,7 +211,7 @@ def test_of_a_macro_s_definitions_in_if_branches_the_one_a_default_build_compile
     """A default build passes no option (`ORDER_DEBUG` is in the repository's namespace, never defined) on a
     little-endian host: `order_check` is the `#else` one, `swap32` the first, and neither calls a function."""
     assert {callee for caller, callee in calls if caller == "src/order.c:place"} == {
-        "src/order.h:order_check!#4",
+        "src/order.h:order_check!#2",
         "src/order.h:swap32!",
     }
 

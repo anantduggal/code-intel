@@ -13,6 +13,12 @@ database): servers keep serving the old revision until they reopen. A crash
 before publish leaves CURRENT unchanged. Readers resolve CURRENT whenever they
 open the graph.
 
+``--db X/graph.db`` has its state in the folder ``X``. Any other name has a state
+directory of its own beside it, ``X/one.db.code-intel/`` (:func:`state_of`), so
+one folder can hold the graphs of several projects. All names in a folder shared
+one state before: such a revision is of the database that its build wrote, and
+the first build of that name starts from it.
+
 A legacy state directory (graph files directly in it, no CURRENT) is still
 read as-is. The first build publishes a revision; the legacy files are left in
 place, unused.
@@ -44,6 +50,7 @@ LOCK_FILE = "build.lock"
 UPDATES_FILE = "freshness.jsonl"
 STAGING_PREFIX = ".staging-"
 STATE_DIR = ".code-intel"
+DATABASE = "graph.db"  # in every revision, whatever name ``--db`` gives
 DEFAULT_KEEP = 3
 
 _REVISION_NAME = re.compile(r"[0-9]{8}T[0-9]{12}Z-[^/\\]{1,12}")  # as ``publish`` gives it
@@ -52,7 +59,7 @@ _STAGING_NAME = re.compile(re.escape(STAGING_PREFIX) + r"[0-9]+-[0-9a-f]{8}")  #
 # The database itself is rebuilt by every build; everything else (pickle, manifest,
 # search sidecars, embedding and enrichment caches) seeds the next build. The entries
 # of a state directory are never seeded: ``--db`` can name a folder that is both.
-_NOT_SEEDED = ("graph.db", "graph.db.wal", "graph.db.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR)
+_NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR)
 
 
 def clone_or_copy(src: Path, dst: Path) -> str:
@@ -91,7 +98,7 @@ def _seed(source: Path, staging: Path) -> None:
     """Copy the previous state's files into staging, as clones where the file system has them. Not the database: every build
     writes a new one."""
     for item in source.iterdir():
-        if item.name in _NOT_SEEDED or item.name.startswith(STAGING_PREFIX):
+        if item.name in _NOT_SEEDED or item.name.startswith(STAGING_PREFIX) or _is_named(item):
             continue
         if item.is_dir():  # search segments (*.parts)
             shutil.copytree(item, staging / item.name, copy_function=_clone_or_copy_names)
@@ -102,6 +109,30 @@ def _seed(source: Path, staging: Path) -> None:
 def _clone_or_copy_names(src: str, dst: str) -> None:
     """clone_or_copy for ``shutil.copytree``, which passes paths as strings."""
     clone_or_copy(Path(src), Path(dst))
+
+
+def _is_named(file: Path) -> bool:
+    """Whether the file is a database under a name that ``--db`` gave, from when all names in a folder shared one state."""
+    try:
+        with open(file, "rb") as f:
+            return file.name != DATABASE and f.read(4) == b"KUZU"
+    except OSError:  # a folder, or gone
+        return False
+
+
+def _database_in(revision: Path) -> str | None:
+    """What the database that the build of this revision wrote is called; None when it holds none. A build carried those of
+    other names along, which are older."""
+    if (revision / DATABASE).exists():
+        return DATABASE
+    found = [file for file in revision.iterdir() if _is_named(file)]
+    return max(found, key=lambda file: file.stat().st_mtime_ns).name if found else None
+
+
+def _waits_for_its_own(revision: Path) -> bool:
+    """Whether a revision from when all names shared one state holds a database whose name has no state of its own yet."""
+    folder = revision.parent.parent
+    return any(RevisionStore(state_of(folder / file.name)).current() is None for file in revision.iterdir() if _is_named(file))
 
 
 class BuildLocked(RuntimeError):
@@ -131,11 +162,11 @@ def refuse_links(state_dir: Path) -> None:
     """LinkedState when a link could lead a write out of ``state_dir``. Ask before anything is written there.
 
     We never make a link in it, but git keeps links, so a repository can bring a ``.code-intel`` that has some. In a
-    folder of another name, which the user gave with ``--db``, only what bears our names is asked: the rest is the
+    folder that is not ours, which the user gave with ``--db``, only what bears our names is asked: the rest is the
     user's own, and so is the folder, which may itself be a link (``/tmp`` is one on macOS).
     """
     places = [state_dir]
-    if state_dir.name != STATE_DIR:
+    if not state_dir.name.endswith(STATE_DIR):
         graphs = state_dir / GRAPHS_DIR
         places = [state_dir / name for name in (CURRENT_FILE, LOCK_FILE, UPDATES_FILE)]
         if graphs.is_symlink():
@@ -156,37 +187,58 @@ class Revision:
 
 
 class RevisionStore:
-    """Revisions of one state directory."""
+    """Revisions of one state directory (:func:`state_of`)."""
 
     def __init__(self, state_dir: str | Path) -> None:
         self.state_dir = Path(state_dir)
         self.graphs = self.state_dir / GRAPHS_DIR
+        self._name = self.state_dir.name.removesuffix(STATE_DIR) if self.state_dir.name.endswith(STATE_DIR) else ""
 
     # -- reading ------------------------------------------------------------
 
     def current(self) -> Revision | None:
-        """The published revision, or None (no CURRENT, unreadable, or it names no revision that is there)."""
+        """The published revision, or None (no CURRENT, or unreadable). When it names one that is gone, or one of another name
+        from when they shared this state, the newest that is ours."""
         try:
             data = json.loads((self.state_dir / CURRENT_FILE).read_text())
             rev = str(data["rev"])
         except (OSError, ValueError, KeyError, TypeError):
             return None
         path = self.graphs / rev
-        if not _REVISION_NAME.fullmatch(rev) or not path.is_dir():
+        if not _REVISION_NAME.fullmatch(rev):
             return None
-        return Revision(rev=rev, path=path, sha=str(data.get("sha", "")), published_at=str(data.get("published_at", "")))
+        if path.is_dir() and _database_in(path) in (DATABASE, None):
+            return Revision(rev=rev, path=path, sha=str(data.get("sha", "")), published_at=str(data.get("published_at", "")))
+        kept = self.revisions()
+        return Revision(rev=kept[-1], path=self.graphs / kept[-1], sha="", published_at="") if kept else None
 
     def input_dir(self) -> Path | None:
         """Where the next build reads its previous state from."""
         cur = self.current()
-        return cur.path if cur else None
+        return cur.path if cur else next((path for path in self._shared() if _database_in(path) == self._name), None)
+
+    def database(self) -> Path | None:
+        """The database of the published revision. For a name that has no state of its own yet, that of its last build, or the
+        copy that a build of another name carried along, beside which nothing else is of this graph."""
+        if cur := self.current():
+            return cur.path / DATABASE
+        found = self.input_dir() or next((path for path in self._shared() if _is_named(path / self._name)), None)
+        return found / self._name if found else None
+
+    def _shared(self) -> list[Path]:
+        """The revisions from when all names in this folder shared one state, newest first."""
+        return RevisionStore(self.state_dir.parent)._published()[::-1] if self._name else []
+
+    def _published(self) -> list[Path]:
+        """The revisions that are here, oldest first, of whatever name."""
+        if not self.graphs.is_dir():
+            return []
+        found = [p for p in self.graphs.iterdir() if p.is_dir() and _REVISION_NAME.fullmatch(p.name)]
+        return sorted(found, key=lambda p: _published_key(p.name))
 
     def revisions(self) -> list[str]:
         """Published revision names, oldest first."""
-        if not self.graphs.is_dir():
-            return []
-        names = [p.name for p in self.graphs.iterdir() if p.is_dir() and _REVISION_NAME.fullmatch(p.name)]
-        return sorted(names, key=_published_key)
+        return [path.name for path in self._published() if _database_in(path) in (DATABASE, None)]
 
     def reuse_order(self) -> list[Path]:
         """Where a build may find its result already made: the current state, then the other kept revisions, newest
@@ -201,6 +253,9 @@ class RevisionStore:
     def stage(self, seed_from: Path | None = None) -> Path:
         """Create a staging directory, seeded with the previous state's files."""
         self.graphs.mkdir(parents=True, exist_ok=True)
+        ours = self.state_dir if self.state_dir.name.endswith(STATE_DIR) else self.graphs  # --db can name a folder of the user's
+        if not (ours / ".gitignore").exists():
+            (ours / ".gitignore").write_text("*\n")  # a build reads what git does not ignore, and this is no source
         staging = self.graphs / f"{STAGING_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
         staging.mkdir()
         if seed_from is not None and seed_from.is_dir():
@@ -252,13 +307,18 @@ class RevisionStore:
         removed: list[str] = []
         cur = self.current()
         names = self.revisions()
-        doomed = [n for n in names[: max(0, len(names) - keep)] if not cur or n != cur.rev]
+        doomed = [n for n in names[: max(0, len(names) - keep)] if not (cur and n == cur.rev) and not _waits_for_its_own(self.graphs / n)]
         if self.graphs.is_dir():
             doomed += [p.name for p in self.graphs.iterdir() if _STAGING_NAME.fullmatch(p.name)]
-        for name in doomed:
+        folders = [self.graphs / name for name in doomed]
+        if shared := [path for path in self._shared() if _database_in(path) not in (DATABASE, None) and not _waits_for_its_own(path)]:
+            with contextlib.suppress(LinkedState):
+                refuse_links(self.state_dir.parent)
+                folders += shared
+        for folder in folders:
             try:
-                shutil.rmtree(self.graphs / name)
-                removed.append(name)
+                shutil.rmtree(folder)
+                removed.append(folder.name)
             except OSError:
                 continue
         return removed
@@ -311,25 +371,46 @@ def _unlock(f) -> None:
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
+def state_of(db: str | Path) -> Path:
+    """The state directory of the graph that a ``--db`` argument names. Nobody else may derive it from the path: a folder
+    can hold several graphs, each of a project of its own."""
+    db = Path(db)
+    return db.parent if db.name == DATABASE else db.with_name(db.name + STATE_DIR)
+
+
+def folder_of(state_dir: Path) -> Path:
+    """The folder that the user named with ``--db``: that of ``one.db``, for ``one.db.code-intel/``."""
+    return state_dir.parent if state_dir.name.endswith(STATE_DIR) and state_dir.name != STATE_DIR else state_dir
+
+
 def resolve_graph(db: str | Path) -> Path:
     """The database file to read for a ``--db`` argument.
 
-    ``<state>/graph.db`` resolves to ``<state>/graphs/<CURRENT rev>/graph.db`` when
-    the state directory has a published revision, and to itself otherwise (legacy
-    layout, or a path inside a revision).
+    It is in ``<state>/graphs/<CURRENT rev>/`` when the state directory (:func:`state_of`) has a published revision, and
+    ``db`` itself otherwise (legacy layout, or a path inside a revision).
     """
     db = Path(db)
-    cur = RevisionStore(db.parent).current()
-    return cur.path / db.name if cur else db
+    return RevisionStore(state_of(db)).database() or db
+
+
+def is_a_copy(db: str | Path) -> bool:
+    """Whether all that is left of a graph is a copy of its database, which a build of another name carried along when all
+    names in a folder shared one state. What lies beside it is of that other graph."""
+    database = resolve_graph(db)
+    revision = database.parent
+    return database.name != DATABASE and _REVISION_NAME.fullmatch(revision.name) is not None and _database_in(revision) != database.name
 
 
 def graph_dir(db: str | Path) -> Path:
-    """The directory holding the graph's files (pickle, manifest, search indexes) for a ``--db`` argument.
+    """The directory holding the graph's files (pickle, manifest, search indexes) for a ``--db`` argument, or for the
+    database that :func:`resolve_graph` gave.
 
     Readers must not use ``Path(db).parent``: with published revisions, ``<state>/`` holds only
-    CURRENT and ``graphs/``, and the files live in ``graphs/<rev>/``.
+    CURRENT and ``graphs/``, and the files live in ``graphs/<rev>/``. A copy (:func:`is_a_copy`) has no files: this
+    is its own state directory then, where none are before its first build.
     """
-    return resolve_graph(db).parent
+    database = resolve_graph(db)
+    return state_of(database.parents[2] / database.name) if is_a_copy(database) else database.parent
 
 
 def state_dir_of(db_path: str | Path) -> Path:
@@ -338,4 +419,4 @@ def state_dir_of(db_path: str | Path) -> Path:
     rev_dir = db_path.parent
     if rev_dir.parent.name == GRAPHS_DIR and (rev_dir.parent.parent / CURRENT_FILE).exists():
         return rev_dir.parent.parent
-    return rev_dir
+    return state_of(db_path)

@@ -13,6 +13,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
     from code_intel.advanced.tests_for import SelectedTest, Selector
     from code_intel.review.drift import SiblingIndex
+    from code_intel.review.removed_uses import _Head
 
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
                           NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM})
@@ -382,6 +384,13 @@ class Context:
     hub_min: int
     unknown_authors: set[tuple[str, int]] = field(default_factory=set)  # removed lines that the history check looked at and
     # that are older than a shallow clone's history: (base path, line)
+
+    @cached_property
+    def names(self) -> _Head:
+        """What the names in the head's code lead to."""
+        from code_intel.review.removed_uses import head_of  # here: that module reads this one
+
+        return head_of(self.hix, self.bix, self.diff, self.removed_ids)
 
     def in_diff(self, path: str, line: int | None, side: str = "RIGHT") -> bool:
         lines = self.added_by_file.get(path) if side == "RIGHT" else self.removed_by_file.get(path)
@@ -747,7 +756,13 @@ def check_removed_overrides(ctx: Context) -> list[Finding]:
 
 
 def check_removed_references(ctx: Context) -> list[Finding]:
+    """What the head still names although it is gone. In Python a name is looked up where it is used: one that an import, a
+    re-export or an alias leads to a definition is not gone. Other languages go by the links of the graph, which know their line
+    and not which use on it is theirs: a link that stands there is no sign that this use has found something."""
+    from code_intel.review.removed_uses import Verdict, uses_left  # here: that module reads this one
+
     findings: list[Finding] = []
+    left = uses_left(ctx.names, [ctx.bix.symbols[sid] for sid in sorted(ctx.removed_ids) if ctx.bix.symbols[sid].file_path.endswith(".py")])
     for sid in sorted(ctx.removed_ids):
         bn = ctx.bix.symbols[sid]
         if ctx.bix.is_test(bn) or (bn.name.startswith("__") and bn.name.endswith("__")):
@@ -758,9 +773,14 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             continue  # its class is gone too: a use of the class has its own finding, and its bare name is someone else's
         new_id = ctx.moved.get(sid) or ctx.renamed.get(sid)
         new_name = ctx.hix.symbols[new_id].name if new_id else None
-        sites: list[Evidence] = []
-        site_conf: list[float] = []
-        seen_sites: set[tuple[str, int]] = set()
+        said: dict[tuple[str, int], set[Verdict]] = defaultdict(set)
+        for u in left.get(sid, []):
+            said[u.path, u.line].add(u.verdict)
+        broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts}
+        found = {at for at, verdicts in said.items() if verdicts == {Verdict.FOUND}}  # not REBOUND: what takes the use over may not fit
+        sites = [_broken_use(ctx, bn, path, line) for path, line in sorted(broken)]
+        site_conf = [0.95] * len(sites)
+        seen_sites = {(s.path, s.line or 0) for s in sites}
         for e in ctx.bix.incoming.get(sid, []):
             if e.source_id == sid or e.source_id.startswith(sid.rsplit(":", 1)[0] + "."):
                 continue  # a symbol's own members
@@ -787,7 +807,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             else:
                 conf = 0.95
             text = ctx.head.line(hpath, hline)
-            if not _word(bn.name).search(text):
+            if not _word(bn.name).search(text) or (hpath, hline) in found:
                 continue
             hline_owner = src_h_id
             if _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None, bn):
@@ -806,7 +826,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`"
             sites.append(Evidence(hpath, hline, note, text.strip()[:160], "RIGHT",
                                   f"base {_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(hpath, hline)))
-        sites.extend(_text_references(ctx, bn, seen_sites))
+        sites += [s for s in _text_references(ctx, bn, seen_sites) if (s.path, s.line or 0) not in found]
         if not sites:
             continue
         graph_sites = [s for s in sites if not s.fact.startswith("text")]
@@ -837,6 +857,13 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         )
         findings.append(f)
     return findings
+
+
+def _broken_use(ctx: Context, bn: Node, path: str, line: int) -> Evidence:
+    text = ctx.head.line(path, line).strip()
+    imported = _FROM_IMPORT.match(text)
+    note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`"
+    return Evidence(path, line, note, text[:160], "RIGHT", f"`{bn.name}` leads to no definition there", ctx.in_diff(path, line))
 
 
 def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list[Evidence]:
@@ -951,10 +978,7 @@ def _target_signature(ctx: Context, tgt: Node) -> tuple[Signature | None, Node |
 def check_call_bindings(ctx: Context) -> list[Finding]:
     """Bind every call that might have changed: calls of a symbol whose signature changed, and calls on changed
     lines. One finding per called symbol, listing every site that would raise ``TypeError``."""
-    from code_intel.review.removed_uses import head_of  # here: that module reads this one
-
     ix = ctx.hix
-    names = head_of(ix, ctx.bix, ctx.diff)
     sig_changed: set[str] = set()
     for sid in ctx.modified_ids:
         hn, bn = ix.symbols[sid], ctx.bix.symbols[sid]
@@ -987,20 +1011,25 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
         if sig is None or def_node is None:
             continue
         bad: list[Evidence] = []
-        seen: set[tuple[str, int]] = set()
+        seen: set[tuple[str, tuple[int, int]]] = set()
         for e in edges:
-            line = (e.metadata or {}).get("call_line")
-            path = ix.file_of(e.source_id)
-            if not line or not path.endswith(".py") or (path, line) in seen:
+            said = e.metadata or {}
+            line, path = said.get("call_line"), ix.file_of(e.source_id)
+            if not line or not path.endswith(".py") or not said.get("call_at"):
+                continue  # nothing is written there that calls it (a route that a test client asks for)
+            at = (said["call_at"][0], said["call_at"][1])
+            if (path, at) in seen:
                 continue
-            seen.add((path, line))
+            seen.add((path, at))
+            # an import can give it another name there; what a variable or `cls` stands for at that point is not certain
+            by_name = None if said.get("resolution_tier") == "import_resolved" and not said.get("via_alias") else tgt.name
             cix = ix.calls_index(path)
             if not getattr(cix, "ok", False):
                 continue
-            for site, node in call_sites(cix, line, tgt.name, ctx.head.lines(path)):
+            for site, node in call_sites(cix, line, by_name, ctx.head.lines(path), at):
                 if mode == "instance":
-                    cls = ix.nodes.get(class_id_of(def_node) or "")
-                    from_class = names.from_class(path, node, cls.name if cls is not None else "")
+                    by_an_object = (e.metadata or {}).get("resolution_tier") in _RECEIVER_TIERS
+                    from_class = ctx.names.from_class(path, node, by_an_object=by_an_object)
                     problems = bind(sig if from_class else sig.drop_first(), site)
                     if from_class is None and not bind(sig, site):  # it may be either: told when neither fits
                         problems = []

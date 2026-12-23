@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -20,8 +21,8 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.review import backend, folder_tools, linemap, llm, snapshot
 from code_intel.review.backend import Checking
-from code_intel.review.issues import Answer, Cite, Issue
-from code_intel.review.model import Report
+from code_intel.review.issues import Answer, Cite, Issue, from_graph
+from code_intel.review.model import Finding, Report
 from code_intel.review.render import issue_comment, render_answer, render_answer_markdown
 
 CART = "def total(items):\n    return sum(items)\n"
@@ -216,6 +217,30 @@ def test_the_prompt_lists_what_depends_on_the_change_from_the_graph_and_the_cont
     assert "[caller:shop/api.py:5] caller, 1 hop, outside the diff: return total(items) + 1" in ours
     assert "## CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE (git grep" in plain
     assert "- shop/api.py:5: return total(items) + 1" in plain and "code-intel" not in plain
+
+
+def test_the_callers_in_the_question_come_from_one_search_however_many_functions_change(shop, monkeypatch):
+    """It was one search a changed function, each through every Python file, for the first forty lines alone."""
+    from code_intel.review import word_search
+
+    shop.write("shop/cart.py", "".join(f"def f_{n}(x):\n    return x\n\n\n" for n in range(60)))
+    shop.write("shop/use.py", "from shop.cart import f_1, f_7\n\n\ndef both():\n    return f_1(1) + f_7(f_1(2))\n")
+    shop.commit("many")
+    shop.write("shop/cart.py", "".join(f"def f_{n}(x, y=0):\n    return x\n\n\n" for n in range(60)))
+    shop.write("shop/use.py", "\nfrom shop.cart import f_1, f_7\n\n\ndef both():\n    return f_1(1) + f_7(f_1(2))\n")  # not committed
+    word_search._knows_perl()  # asked before, once for all searches
+    searches, real = [], word_search.git
+    monkeypatch.setattr(word_search, "git", lambda repo, *args, **kw: searches.append(args[0]) or real(repo, *args, **kw))
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls)
+    done = CliRunner().invoke(cli, ["review", "--repo", str(shop.path), "--backend", "codex"])
+    assert done.exit_code == 0, done.stderr
+    told = calls[0]["prompt"].partition("(git grep")[2]
+    rows = [line for line in told.splitlines() if line.startswith("- ")]
+    use = "return f_1(1) + f_7(f_1(2))"
+    names = "from shop.cart import f_1, f_7"
+    assert rows[:4] == [f"- shop/use.py:2: {names}", f"- shop/use.py:6: {use}"] * 2  # as they stand in the folder
+    assert searches.count("grep") == 1
 
 
 def test_codex_names_places_and_the_review_puts_the_code_beside_them(shop, monkeypatch):
@@ -736,12 +761,13 @@ def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "
         if argv[1] == "features":
             return _no_shell(argv)
         cwd = Path(kw["cwd"])
-        calls.append({"cli": argv[0], "argv": argv, "cwd": cwd, "prompt": kw["input"], "files": _files(cwd), "texts": _texts(cwd)})
+        call = {"cli": argv[0], "argv": argv, "cwd": cwd, "prompt": kw["input"], "files": _files(cwd), "texts": _texts(cwd)}
+        calls.append(call)  # the parts of a long change are asked at the same time: each writes to its own
         if argv[0] == "codex":
-            calls[-1]["settings"] = _codex_settings(kw["env"])
-            for server in calls[-1]["settings"].get("mcp_servers", {}).values():
+            call["settings"] = _codex_settings(kw["env"])
+            for server in call["settings"].get("mcp_servers", {}).values():
                 tree = Path(server["args"][-1])
-                calls[-1] |= {"tree": tree, "read": _files(tree), "texts": _texts(tree)}
+                call |= {"tree": tree, "read": _files(tree), "texts": _texts(tree)}
             Path(argv[argv.index("-o") + 1]).write_text(json.dumps({"issues": issues or [CALLER]}))
             return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
         n = kw["input"].count("### candidate ")
@@ -779,6 +805,22 @@ def test_the_codex_backend_reads_the_head_with_our_tools_alone_and_has_no_shell(
     assert review["files"] == [] and not review["cwd"].is_relative_to(review["tree"])  # codex itself starts in an empty folder
     assert not Path(argv[argv.index("-o") + 1]).is_relative_to(review["tree"])  # its answer is written outside them
     assert not review["cwd"].exists() and not review["tree"].exists()  # removed once the review has its answer
+
+
+@pytest.mark.parametrize("backend_name", ["codex", "claude-agent"])
+@pytest.mark.parametrize("target", ["/etc/hosts", "../../beside", "cart.py"], ids=["an absolute path", "past the top", "inside"])
+def test_a_link_in_the_project_does_not_end_the_review_of_a_commit(shop, monkeypatch, target, backend_name):
+    """One that leads out of the project ended it before any model was asked. The model gets the project without it."""
+    (shop.path / "shop/link.py").symlink_to(target)
+    shop.commit("a link")
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls)
+    code, _out, err = run(shop, "--backend", backend_name, "--draws", "1", "--checker", "none")
+    assert code == 0, err
+    [call] = calls
+    there = call["texts"]
+    assert there["shop/cart.py"] == CART_HEAD and set(there) - {"shop/link.py"} == {"shop/api.py", "shop/cart.py"}
+    assert there.get("shop/link.py") == (CART_HEAD if target == "cart.py" else None)
 
 
 def test_a_review_by_codex_shows_every_claim_in_the_models_order_and_builds_no_graph(shop, monkeypatch):
@@ -868,6 +910,95 @@ def test_an_option_that_needs_the_graph_gives_codex_its_facts_and_grades_what_it
     calls.clear()
     run(shop, "--backend", "codex", "--max-issues", "3", "--verbose")
     assert "## Code graph" not in calls[0]["prompt"] and "code-intel's facts" not in calls[0]["prompt"]
+
+
+NOT_READ = {
+    "cut off": '{"walk": [{"symbol": "total", "breaks": "nothing"}], "issues": [{"path": "shop/cart.py", "line": 3, "what": "An empty cart',
+    "prose": "I looked at the change. The new branch looks fine to me.",
+    "no list": '{"issues": "none"}',
+    "no issue in the list": '{"issues": ["An empty cart gives None."]}',
+    "another object": '{"error": "I cannot help with that."}',
+    "nothing": "",
+}
+READ = {
+    "an empty list": '{"walk": [], "issues": []}',
+    "text round it": 'Here is the review: {"issues": []} Nothing else to say.',
+    "a prompt of the user's own": '{"findings": []}',
+    "a list in a fence": "Nothing found.\n```json\n[]\n```",
+    "a list alone": "[]",
+}
+
+
+def _said_by_codex(monkeypatch, *answers: str) -> None:
+    """Codex answers with *answers*, one after the other."""
+    monkeypatch.setattr(backend.shutil, "which", lambda name: "/bin/codex" if name == "codex" else None)
+    monkeypatch.setenv("CODEX_API_KEY", "made-up")
+    left = list(answers)
+    monkeypatch.setattr(backend, "pick_codex", lambda *_a, **_k: ("codex", lambda _prompt, _model: left.pop(0)))
+
+
+@pytest.mark.parametrize("options", [[], ["--fail-on", "minor"], ["--format", "json"]])
+@pytest.mark.parametrize("answer", NOT_READ.values(), ids=NOT_READ.keys())
+def test_an_answer_that_cannot_be_read_is_no_review(shop, monkeypatch, answer, options):
+    """It was read as an empty list: "No issues found", exit 0, for a change that has one."""
+    _said_by_codex(monkeypatch, answer)
+    code, out, err = run(shop, "--backend", "codex", *options)
+    assert code == 2 and "No issues found" not in out and "no-issues" not in out, out
+    assert "the model's answer cannot be read" in err and (answer[-20:] in err if answer else "it is empty" in err)
+
+
+@pytest.mark.parametrize("answer", READ.values(), ids=READ.keys())
+def test_an_answer_with_an_empty_list_is_a_review_that_found_nothing(shop, monkeypatch, answer):
+    _said_by_codex(monkeypatch, answer)
+    code, out, err = run(shop, "--backend", "codex", "--format", "json")
+    assert (code, json.loads(out)["verdict"]) == (0, "no-issues"), err
+
+
+def test_of_two_answers_the_one_that_can_be_read_is_the_review(shop, monkeypatch):
+    _said_by_codex(monkeypatch, NOT_READ["cut off"], json.dumps({"issues": [CALLER]}))
+    code, out, err = run(shop, "--backend", "codex", "--draws", "2", "--format", "json")
+    assert code == 0 and [i["path"] for i in json.loads(out)["issues"]] == ["shop/api.py"], err
+    _said_by_codex(monkeypatch, NOT_READ["cut off"], NOT_READ["prose"])
+    assert run(shop, "--backend", "codex", "--draws", "2")[0] == 2
+
+
+@pytest.mark.parametrize("options", [[], ["--fail-on", "error"], ["--format", "json"]])
+@pytest.mark.parametrize("answer", [NOT_READ["cut off"], NOT_READ["prose"], '{"findings": "none"}', '{"findings": ["broken"]}', ""])
+def test_the_older_pass_does_not_take_an_unreadable_answer_for_an_empty_one(shop, monkeypatch, answer, options):
+    """The command took the error for a model that is not there, warned, and ended with 0."""
+    monkeypatch.setattr(llm, "_anthropic_complete", lambda _prompt, _model: answer)
+    code, out, err = run(shop, "--no-model", "--llm", "--llm-draws", "1", *options)
+    assert (code, out) == (2, "") and "Error: the LLM pass failed (UnreadAnswer: the model's answer cannot be read" in err
+
+
+def test_the_older_pass_ends_an_answer_that_reached_its_limit_and_goes_on_without_a_key(shop, monkeypatch):
+    """The docs say it: without the extra or the key the review runs, with a warning."""
+    monkeypatch.setattr(llm, "_anthropic_complete", lambda _prompt, _model: '{"findings": []}')
+    assert run(shop, "--no-model", "--llm", "--llm-draws", "1")[0] == 0
+    for error, ends in ((backend.UnreadAnswer("the review reached its output token limit"), 2), (TypeError("no key"), 0)):
+        monkeypatch.setattr(llm, "_anthropic_complete", lambda _prompt, _model, error=error: (_ for _ in ()).throw(error))
+        code, _out, err = run(shop, "--no-model", "--llm", "--llm-draws", "1")
+        assert code == ends and ("Error: " if ends else "Warning: ") + "LLM pass failed" in err.replace("the LLM", "LLM")
+
+
+def test_a_review_tells_every_problem_that_the_model_found(shop, monkeypatch):
+    """The question named ten as the most, so a change with more real problems than that lost the others without a word."""
+    calls: list[dict[str, Any]] = []
+    many = [ON_CHANGE | {"line": line, "what": f"Problem {n} at this line."} for n, line in enumerate([1, 2, 3, 4] * 6)]
+    _codex_and_claude(monkeypatch, calls, issues=many)
+    code, out, err = run(shop, "--backend", "codex", "--format", "json")
+    assert code == 0, err
+    assert "at most 8," in calls[0]["prompt"] and calls[0]["prompt"].count("at most") == 1  # the functions it walks, no more
+    assert "List the issues most severe and most certain first. If nothing is wrong" in calls[0]["prompt"]
+    assert {i["what"] for i in json.loads(out)["issues"]} == {i["what"] for i in many}
+    run(shop, "--backend", "codex", "--max-issues", "3")
+    assert "most certain first, at most 3. If nothing is wrong" in calls[1]["prompt"]  # who wants a limit sets one
+    assert "until you have 3, each with" in calls[1]["prompt"]
+
+
+def test_a_limit_of_no_issues_is_refused(shop):
+    code, _out, err = run(shop, "--backend", "codex", "--max-issues", "0")
+    assert code == 2 and "--max-issues" in err
 
 
 def test_a_codex_review_is_checked_by_claude_and_never_by_codex(shop, monkeypatch):
@@ -1112,9 +1243,12 @@ def _an_edit_beside_new_links(repo):
     (repo.path / "in.txt").symlink_to("secret.txt")  # git ignores where it leads
 
 
+LONG = 200_000
+
+
 def _an_edit_beside_a_long_new_file(repo):
     _an_open_edit(repo)
-    (repo.path / "a data.csv").write_text("1,2,3\n" * 200_000)
+    (repo.path / "a data.csv").write_text("1,2,3\n" * LONG)
 
 
 def _an_edit_beside_hidden_changes(repo):
@@ -1193,16 +1327,81 @@ def test_the_plain_command_reviews_the_folder_as_it_is(git_repo, monkeypatch, tm
     how = [] if backend_name == "codex" else ["--backend", backend_name, "--draws", "1", "--checker", "none"]
     res = CliRunner().invoke(cli, ["review", *spec, "--repo", str(repo.path), "--no-cache", *how])
     assert res.exit_code == 0, res.stderr
-    (call,) = calls
-    assert call["cli"] == backend_name.partition("-")[0] and shown in call["prompt"]
-    assert not any(word in call["prompt"] for word in ("nobody else may read this", "my own diary", "secret.txt"))
-    assert not any("nobody else may read this" in text for text in call["texts"].values())
+    (call,) = [c for c in calls if f"\n{shown}" in c["prompt"]]  # a long change is read in parts: the edit is in the diff of one
+    long = "a data.csv" in held
+    assert (len(calls) > 1) == long and (not long or sum(c["prompt"].count("\n+1,2,3") for c in calls) == LONG)
+    for c in calls:
+        assert c["cli"] == backend_name.partition("-")[0]
+        assert not any(word in c["prompt"] for word in ("nobody else may read this", "my own diary", "secret.txt"))
+        assert not any("nobody else may read this" in text for text in c["texts"].values())
     if backend_name != "claude":  # it reads the folder, too
         there = call["texts"]
         assert {path: path in there and (text is None or text in there[path]) for path, text in held.items()} == {
             path: text is not None for path, text in held.items()
         }
     assert repo.git("status", "--porcelain") == before  # nothing of the user's is touched, the index neither
+
+
+@pytest.mark.parametrize("how", [["--backend", "codex"], ["--backend", "claude", "--draws", "1", "--checker", "none"], ["--no-model"]])
+@pytest.mark.parametrize("linked", [False, True], ids=["repository", "worktree of git"])
+def test_typed_in_a_folder_of_the_repository_it_reviews_the_whole_change(git_repo, monkeypatch, tmp_path, linked, how):
+    repo = git_repo("notes")
+    repo.write("shop/deep/__init__.py", "")
+    repo.write("shop/notes.py", NOTES)
+    repo.write("top.py", "x = 1\n")
+    repo.commit("notes")
+    if linked:
+        repo.git("worktree", "add", "-q", str(tmp_path / "linked"))
+        repo = type(repo)(tmp_path / "linked")
+    _an_open_edit(repo)
+    repo.write("top.py", "x = 2\n")  # beside the folder it is typed in
+    calls: list[dict[str, object]] = []
+    _codex_and_claude(monkeypatch, calls)
+    _machine(monkeypatch, tmp_path, codex=True, claude=True)
+
+    def typed(folder: str) -> tuple[int, dict[str, object], list[str]]:
+        calls.clear()
+        monkeypatch.chdir(repo.path / folder)
+        res = CliRunner().invoke(cli, ["review", *how, "--format", "json"])
+        data = json.loads(res.stdout)
+        return res.exit_code, {k: data[k] for k in ("issues", "counts", "findings", "files")}, [str(c["prompt"]) for c in calls]
+
+    at_the_top = typed(".")
+    assert typed("shop") == typed("shop/deep") == at_the_top
+    assert "--no-model" in how or "+x = 2" in at_the_top[2][0]
+    assert not (repo.path / "shop/.code-intel").exists() and not (repo.path / "shop/deep/.code-intel").exists()
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["repository", "worktree of git"])
+def test_a_commit_hook_that_goes_into_a_folder_first_reviews_the_whole_change(git_repo, tmp_path, linked):
+    """git gives a hook in a worktree ``GIT_DIR``, and with that it takes the folder one stands in for the top."""
+    repo = git_repo("notes")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/price.py", "def price(x):\n    return x\n")
+    repo.write("app.py", "from shop.price import price\n\n\ndef use(x):\n    return price(x)\n")
+    repo.commit("notes")
+    said = tmp_path / "said.json"
+    hook = repo.path / ".git/hooks/pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(
+        f"#!/bin/sh\ncd shop && '{sys.executable}' -P -m code_intel.cli review --no-model --no-cache --format json --out '{said}'\n"
+    )
+    hook.chmod(0o755)
+    if linked:
+        repo.git("worktree", "add", "-q", str(tmp_path / "linked"))
+        repo = type(repo)(tmp_path / "linked")
+    repo.write("shop/price.py", "def price(x, y):\n    return x + y\n")
+    repo.git("add", "-A")
+    repo.git("commit", "-q", "-m", "the call in app.py now lacks an argument")
+    found = json.loads(said.read_text())["findings"]
+    assert [f["rule"] for f in found if any(e["path"] == "app.py" for e in f["evidence"])] == ["broken-call"]
+
+
+@pytest.mark.parametrize("command", [["review", "--no-model"], ["review-context"]])
+def test_a_folder_that_is_in_no_repository_is_told_in_gits_words(tmp_path, command):
+    for folder, why in ((tmp_path, "not a git repository"), (tmp_path / "gone", "there is no such folder")):
+        res = CliRunner().invoke(cli, [*command, "--repo", str(folder)])
+        assert (res.exit_code, res.stdout) == (2, "") and res.stderr.startswith(f"Error: {folder}: {why}")
 
 
 def test_new_files_stand_in_the_change_as_git_would_write_them(git_repo):
@@ -1250,8 +1449,7 @@ def test_a_file_that_goes_away_while_the_review_starts_stops_nothing(git_repo, m
     repo.write("notes.py", NOTES.replace("return x\n", "return x + 1\n", 1))
     repo.write("fresh.py", "def fresh():\n    return 1\n")
     listed = snapshot.tracked_worktree(repo.path), linemap.new_files(repo.path)
-    for module in (snapshot, llm):
-        monkeypatch.setattr(module, "tracked_worktree", lambda _repo: [*listed[0], ".notes.py.swp"])
+    monkeypatch.setattr(snapshot, "tracked_worktree", lambda _repo: [*listed[0], ".notes.py.swp"])
     monkeypatch.setattr(llm, "new_files", lambda _repo: [*listed[1], ".notes.py.swp"])
     assert "+def fresh():" in llm.diff_text(repo.path, repo.head(), snapshot.WORKTREE)
     assert _files(backend.export_tree(repo.path, snapshot.WORKTREE, tmp_path / "out")) == ["fresh.py", "notes.py"]
@@ -1889,3 +2087,36 @@ def test_unit_review_verifies_with_the_same_family_when_the_other_is_missing(sho
     data = json.loads(res.stdout)
     assert verified and data["unchecked"] == "" and data["checked_by"].startswith("claude-x (same family")
     assert data["stats"]["checker"]["calls"]["same"] == len(verified) == data["stats"]["unit_review"]["verify_calls"]
+
+
+@pytest.mark.parametrize("new", [5, 60])
+def test_what_is_said_alike_of_many_names_is_one_note(shop, monkeypatch, new):
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls, issues=[])
+    shop.write("pyproject.toml", '[project]\nname = "shop"\nversion = "0.1"\n')
+    shop.write("shop/__init__.py", "")
+    shop.commit("a package")
+    shop.write("shop/more.py", "\n\n".join(f"def more_{n}(x):\n    return x + {n}\n" for n in range(new)))
+    shop.commit("more")
+    how, what = (
+        ["--backend", "claude", "--draws", "1", "--checker", "none"],
+        "is new public API with no caller and no test in this repository",
+    )
+    code, out, err = run(shop, *how)
+    assert code == 0, err
+    notes = [line.strip(" -") for line in out.splitlines() if what in line]
+    if new == 5:
+        assert len(notes) == 5 and f"`more_1` {what} (shop/more.py:5)" in notes
+        return
+    [note] = notes
+    assert note.startswith(f"each of 60 names {what}: `more_0` (shop/more.py:1), ")
+    said = re.search(r" and 57 more \(all of them: (--format json --max-findings \d+)\)$", note)
+    assert said, note
+    found = json.loads(run(shop, *how, *said[1].split())[1])["findings"]
+    assert len({f["symbol"] for f in found if what in f["title"]}) == 60  # what the note says to type has each
+
+
+def test_notes_that_begin_with_no_name_are_not_joined():
+    alike = [Finding("swallowed-exception", "info", 0.5, "a bare except hides the error", "", f"shop/p{n}.py", 1) for n in range(8)]
+    _, notes = from_graph(Report("a", "b", "a" * 40, "b" * 40, findings=alike), with_model=True)
+    assert len(notes) == 8 and notes[0] == "a bare except hides the error (shop/p0.py:1)"

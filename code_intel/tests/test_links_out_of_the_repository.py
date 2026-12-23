@@ -106,7 +106,7 @@ def test_a_root_below_the_top_of_the_repository_may_link_beside_itself(tmp_path)
 
 
 def test_a_build_reads_no_file_outside_the_repository_and_names_what_it_left_out(linked):
-    said, graph = _build(linked)
+    said, graph = _build(linked, "--verbose")
     assert _outside(graph) == []
     assert any(n.name == "inside" for n in graph.iter_nodes())
     assert "leads out of the repository" in said and "app/file.py" in said

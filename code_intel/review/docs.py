@@ -29,7 +29,9 @@ from code_intel.advanced.why import _DOC_GLOBS
 from code_intel.review.checks import qual_of
 from code_intel.review.facts import Fact
 from code_intel.review.model import Report
-from code_intel.review.snapshot import WORKTREE, git, read_file
+from code_intel.review.snapshot import WORKTREE, NamedFiles, git, working_files
+from code_intel.review.sources import read_listed
+from code_intel.review.word_search import lines_with
 
 MAX_DOCS = 10  # doc facts kept; the block shows the first few (facts.DOC_ENTRIES)
 CAP_CHARS = 6_000  # all passages together: about 1,500 tokens
@@ -74,30 +76,24 @@ def search_terms(report: Report) -> list[str]:
 
 def _repo_passages(repo: Path, rev: str, terms: list[str], rx: re.Pattern[str]) -> Iterator[Ranked]:
     """Passages of the repository's docs at *rev* (the working tree when empty) that name a term."""
-    args = ["grep", "-n", "-I", "-F", "-w", *(a for t in terms for a in ("-e", t)), *([rev] if rev else []), "--", *_DOC_GLOBS]
-    try:
-        out = str(git(repo, *args))
-    except RuntimeError:
-        return  # git grep exits 1 when nothing matches
     hits: dict[str, list[int]] = {}
-    for row in out.splitlines():
-        path, _, rest = row.removeprefix(f"{rev}:").partition(":")
-        line = rest.split(":", 1)[0]
-        if line.isdigit():
-            hits.setdefault(path, []).append(int(line))
+    for path, line, _ in lines_with(repo, rev or WORKTREE, terms, *_DOC_GLOBS):
+        hits.setdefault(path, []).append(line)
+    files = working_files(repo) if hits and not rev else frozenset[str]()
     for path, found in hits.items():
-        text = str(git(repo, "show", f"{rev}:{path}")) if rev else (read_file(repo, path) or b"").decode(errors="replace")
+        text = str(git(repo, "show", f"{rev}:{path}")) if rev else (read_listed(repo, path, files) or b"").decode(errors="replace")
         lines = text.splitlines()  # none of a file a link leads out to, though git searched it
         yield from _passages(path, lines, [n for n in found if n <= len(lines)], rx)
 
 
 def _root_passages(root: Path, rx: re.Pattern[str]) -> Iterator[Ranked]:
-    """Passages of the docs under a docs root, named ``<root folder>/<relative path>``; hidden paths are skipped."""
+    """Passages of the docs under a docs root, named ``<root folder>/<relative path>``; paths with a dot in front are skipped."""
+    named = NamedFiles()
     for f in sorted(root.rglob("*")):
         rel = f.relative_to(root)
         if not f.is_file() or f.suffix not in _SUFFIXES or any(p.startswith(".") for p in rel.parts) or f.stat().st_size > MAX_DOC_BYTES:
             continue
-        lines = f.read_text(errors="replace").splitlines()
+        lines = (named.read(f) or b"").decode(errors="replace").splitlines()
         hits = [n for n, line in enumerate(lines, 1) if rx.search(line)]
         yield from _passages(f"{root.name}/{rel.as_posix()}", lines, hits, rx)
 

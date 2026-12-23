@@ -118,6 +118,29 @@ def test_these_functions_write_nothing_on_what_they_are_given() -> None:
     )
 
 
+@pytest.mark.skipif(not TYPESCRIPT, reason="needs TS_ORACLE_TYPESCRIPT")
+def test_the_functions_that_write_into_their_first_argument_are_the_librarys() -> None:
+    """Of ``Object``: those that take an object and something to put there, and give the object back. Of ``Reflect``: those that take a
+    target and more and say whether it worked; two of these put nothing there."""
+    found: set[str] = set()
+    for path in sorted((Path(TYPESCRIPT or "") / "lib").glob("lib.es*.d.ts")):
+        todo = [(Parser(TS_LANGUAGE).parse(path.read_bytes()).root_node, "")]
+        while todo:
+            node, within = todo.pop()
+            if node.type in ("interface_declaration", "internal_module"):
+                within = {"ObjectConstructor": "Object", "Reflect": "Reflect"}.get(_text(node.child_by_field_name("name")), "")
+            todo += [(c, within) for c in node.named_children]
+            if not within or node.type not in ("method_signature", "function_signature"):
+                continue
+            parameters = node.child_by_field_name("parameters")
+            takes = [_type(p) for p in parameters.named_children] if parameters is not None else []
+            gives = _returns(node)
+            back = gives == "boolean" if within == "Reflect" else gives == "any" or gives.startswith("T")
+            if len(takes) > 1 and takes[0] in ("T", "any", "object") and back:
+                found.add(f"{within}.{_text(node.child_by_field_name('name'))}")
+    assert found - {"Reflect.has", "Reflect.deleteProperty"} == known.WRITES_FIRST_ARGUMENT
+
+
 def test_a_name_the_file_declares_or_imports_is_not_the_built_in(tmp_path: Path) -> None:
     files = {
         "own.ts": """export class Item { go() {} }

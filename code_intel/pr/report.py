@@ -34,6 +34,7 @@ from code_intel.cli_graph.queries import (
     _slim,
     sort_affected,
 )
+from code_intel.freshness.revisions import graph_dir
 from code_intel.graph_diff import load_graph
 from code_intel.mcp.tools.impact import _TIER_ORDER, _is_test_path
 from code_intel.pr.change_impact import Change, dependents, read_change
@@ -102,10 +103,10 @@ def _selection_graph(adapter: Any) -> Any:
     The selection takes a few hundred graph reads per changed symbol. From memory each is a dict lookup, not a Cypher
     query, so the report is 2-7x faster (median 3.3x over 9 changes), with the same tests: the two views answer every
     read alike (test_advanced_tests_for). The build writes the pickle and the database into the same revision, and
-    the adapter's path is that revision's, resolved once. A pickle that cannot be read (another version's, a damaged
-    one) leaves the database to answer."""
+    the adapter's path is that revision's, resolved once. A mere copy of a graph has none (``graph_dir``). Then, and
+    where a pickle cannot be read (another version's, a damaged one), the database answers."""
     path = getattr(adapter, "path", None)
-    pickled = Path(path).parent / "graph.pickle" if path else None
+    pickled = graph_dir(path) / "graph.pickle" if path else None
     if pickled is None or not pickled.is_file():
         return adapter
     try:

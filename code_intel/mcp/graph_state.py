@@ -32,7 +32,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from code_intel.db import KuzuAdapter
-from code_intel.freshness.revisions import CURRENT_FILE, RevisionStore, resolve_graph
+from code_intel.freshness.revisions import CURRENT_FILE, RevisionStore, resolve_graph, state_of
 
 logger = logging.getLogger(__name__)
 
@@ -59,8 +59,8 @@ class GraphFollower:
 
     def __init__(self, db: str | Path, load: Callable[[Path, str | None], GraphState]) -> None:
         self.db = Path(db)
-        self._store = RevisionStore(self.db.parent)
-        self._current_file = self.db.parent / CURRENT_FILE
+        self._store = RevisionStore(state_of(self.db))
+        self._current_file = self._store.state_dir / CURRENT_FILE
         self._load = load
         self._lock = threading.Lock()
         self._key: tuple[int, int, int] | None = None
@@ -116,7 +116,7 @@ class GraphFollower:
                 follower.get()
                 del follower  # hold the follower only while checking
 
-        threading.Thread(target=run, name=f"graph-watch {self.db.parent}", daemon=True).start()
+        threading.Thread(target=run, name=f"graph-watch {self.db}", daemon=True).start()
         return stop
 
 

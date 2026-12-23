@@ -10,9 +10,10 @@ import atexit
 import os
 import subprocess
 import threading
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Self
 
 from code_intel.graph import KnowledgeGraph
 from pipeline.scan import read_file
@@ -20,13 +21,57 @@ from pipeline.scan import read_file
 WORKTREE = "WORKTREE"
 
 
+class WorkingFiles(frozenset[str]):
+    """The files of a working tree that a review reads. ``hidden``: those whose changes the user hides from git
+    (:func:`code_intel.review.snapshot.hidden_files`)."""
+
+    hidden: frozenset[str]
+    _which: dict[tuple[int, int], str] | None
+
+    def __new__(cls, files: Iterable[str], hidden: Iterable[str] = ()) -> Self:
+        made = super().__new__(cls, files)
+        made.hidden, made._which = frozenset(hidden), None
+        return made
+
+    def is_hidden(self, root: Path, name: str) -> str | None:
+        """Which of the hidden files is read by *name*, None where that is none of them. A link leads to one, and a disk that takes ``VEND``
+        for ``vend`` knows it by a name that git does not list: there the file itself says it. What git lists as a file of its own is one."""
+        if name in self.hidden or not self.hidden:
+            return name if name in self.hidden else None
+        if name in self and not (root / name).is_symlink():
+            return None
+        if self._which is None:  # not by a hidden link: what it leads to is another file, which can be an open one
+            own = (hidden for hidden in self.hidden if not (root / hidden).is_symlink())
+            self._which = {it: hidden for hidden in own if (it := _identity(root / hidden)) is not None}
+        it = _identity(root / name)
+        return self._which.get(it) if it is not None else None
+
+
+def _identity(path: Path) -> tuple[int, int] | None:
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    return found.st_dev, found.st_ino
+
+
+def stored(repo: Path, rel_path: str) -> bytes | None:
+    """The bytes that git holds of a file of the working tree, without the changes of the disk."""
+    said = subprocess.run(["git", "cat-file", "blob", f":./{rel_path}"], cwd=repo, capture_output=True, check=False)
+    return said.stdout if said.returncode == 0 else None
+
+
 def read_listed(root: Path, rel_path: str, files: Collection[str]) -> bytes | None:
     """*rel_path*'s bytes in the working tree at *root*; None unless it is one of *files*, what git holds there or would
     take (:func:`code_intel.review.snapshot.tracked_worktree`), however the path is written. A model, a file of findings
     or a line of the change can name any file, and what is read is shown to a model: one that git ignores may hold a
-    password."""
+    password. So may a change that the user hides from git: of such a file it is what git holds."""
     name = os.path.relpath(os.path.join(root, rel_path), root)
-    return read_file(root, name) if name in files else None
+    if name not in files:
+        return None
+    if isinstance(files, WorkingFiles) and (hidden := files.is_hidden(root, name)) is not None:
+        return stored(root, hidden)
+    return read_file(root, name)
 
 
 @dataclass
@@ -35,25 +80,32 @@ class Snapshot:
 
     ref: str
     sha: str  # commit sha, or WORKTREE
-    root: Path  # folder holding the files of this side (scratch for a ref, the repo for WORKTREE)
+    root: Path  # folder holding the files of this side (scratch for a ref, the repo for WORKTREE, or a copy of its files)
     graph: KnowledgeGraph
     files: list[str] = field(default_factory=list)
     repo: Path | None = None  # the git repository, to read a file back once the scratch copy is gone
+    copied: Path | None = None  # for WORKTREE: the repository, where the root is a copy, since the user hides changes from git
+    hidden: frozenset[str] = frozenset()  # ... in these files
     _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
     _known: frozenset[str] | None = field(default=None, repr=False, compare=False)  # self.files, to test membership
 
     def lines(self, rel_path: str) -> list[str]:
         """Source lines of a file of this side ([] when it is absent or unreadable)."""
         if rel_path not in self._lines:
-            data = read_listed(self.root, rel_path, self._held()) if self.sha == WORKTREE else read_file(self.root, rel_path)
+            data = read_listed(self.home, rel_path, self._held()) if self.sha == WORKTREE else read_file(self.root, rel_path)
             lines = self._from_git(rel_path) if data is None else data.decode("utf-8", errors="replace").splitlines()
             self._lines[rel_path] = lines
         return self._lines[rel_path]
 
+    @property
+    def home(self) -> Path:
+        """The folder of a working tree itself."""
+        return self.copied or self.root
+
     def _held(self) -> frozenset[str]:
         known = getattr(self, "_known", None)  # a snapshot pickled before the field has none
         if known is None:
-            known = self._known = frozenset(self.files)
+            known = self._known = WorkingFiles(self.files, self.hidden)
         return known
 
     def _from_git(self, rel_path: str) -> list[str]:

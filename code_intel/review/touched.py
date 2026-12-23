@@ -23,8 +23,8 @@ from code_intel.review.linemap import Diff, LineIndex, git_diff
 from code_intel.review.own_code import Definition, dropped_attributes, module_level_lines, python_code, quiet_lines
 from code_intel.review.removed_uses import is_dunder
 from code_intel.review.scratch import ScratchDir
-from code_intel.review.snapshot import _plans, git, resolve_ref
-from code_intel.review.sources import WORKTREE, Snapshot, read_blob
+from code_intel.review.snapshot import _plans, git, hidden_files, resolve_ref
+from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_blob, read_listed
 from pipeline.languages import all_extensions
 from pipeline.languages.base import LanguagePlugin
 from pipeline.parse_cache import with_parse_session
@@ -208,21 +208,26 @@ def _place(n: Node) -> str:
 
 
 def _side(repo: Path, sha: str, paths: list[str], root: Path) -> Index:
-    """One side of the changed files, parsed: the working tree where it is, a commit's files copied under *root*."""
+    """One side of the changed files, parsed: the working tree where it is, and copied under *root* a commit's files, or those of a
+    working tree where the user hides changes from git."""
+    listed = WorkingFiles(())
     if sha == WORKTREE:
         gone = leads_out(repo, paths)
         files = [p for p in paths if (repo / p).is_file() and p not in gone]
-        return Index.of(Snapshot(sha, sha, repo, _parsed(repo, files), files))
+        listed = WorkingFiles(files, hidden_files(repo))
+        if listed.hidden.isdisjoint(files):
+            return Index.of(Snapshot(sha, sha, repo, _parsed(repo, files), files))
     files = []
     root.mkdir()
     for path in paths:
-        source = read_blob(repo, sha, path)
+        source = read_listed(repo, path, listed) if sha == WORKTREE else read_blob(repo, sha, path)
         if source is not None:  # None: a submodule
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(source)
             files.append(path)
-    return Index.of(Snapshot(sha, sha, root, _parsed(root, files), files))
+    copied = repo if sha == WORKTREE else None
+    return Index.of(Snapshot(sha, sha, root, _parsed(root, files), files, copied=copied, hidden=listed.hidden))
 
 
 @with_parse_session

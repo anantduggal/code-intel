@@ -43,6 +43,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from code_intel.repo_top import DEFAULT_DB
+
 ENV_TOOLS = "CODE_INTEL_TOOLS"  # the server reads its tool groups from this variable
 SERVER_NAME = "codeintel"  # Claude Code shows the tools as mcp__codeintel__<tool>
 BLOCK_START = "<!-- code-intel:start -->"
@@ -103,6 +105,7 @@ def served_tools(env: dict[str, str] | None = None) -> list[str]:
 def rules_block(tools: Iterable[str], db: str, grep_hook: bool = False) -> str:
     """The managed rules block (markers included) for the tools that are served."""
     on = set(tools)
+    where = "" if db == DEFAULT_DB else f" --repo . --db {shlex.quote(db)}"
     lines = [
         BLOCK_START,
         "## Code navigation: use the code-intel graph",
@@ -123,7 +126,7 @@ def rules_block(tools: Iterable[str], db: str, grep_hook: bool = False) -> str:
         "Grep or Read.",
         "- For literal text (an error message, a string constant, a config key, a file name), plain Grep is right: "
         "the graph adds nothing there.",
-        f"- If the server reports that the graph is stale, rebuild it: `code-intel build --repo . --db {db}`.",
+        f"- If the server reports that the graph is stale, rebuild it: `code-intel build{where}`.",
         BLOCK_END,
     ]
     block = "\n".join(lines) + "\n"
@@ -346,7 +349,7 @@ CURSOR_HEADER = ("---\ndescription: When to use the code-intel graph tools inste
 
 def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -> list[Change]:
     from code_intel.agent.grep_index import build_index, default_index, graph_pickle, index_is_fresh
-    from code_intel.freshness.revisions import LinkedState, refuse_links
+    from code_intel.freshness.revisions import LinkedState, refuse_links, state_of
     from code_intel.graph import UnreadableGraph
 
     named = Path(db) if Path(db).is_absolute() else repo / db
@@ -354,7 +357,7 @@ def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -
     index = default_index(db_abs)
     linked = ""
     try:
-        refuse_links(named.parent)
+        refuse_links(state_of(named))
     except LinkedState as exc:
         linked = str(exc)
     settings = repo / HOOK_SETTINGS

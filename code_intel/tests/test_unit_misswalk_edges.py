@@ -7,13 +7,12 @@ model never saw. Its premise comes from the review's own code, named in the test
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
-from typing import Any
 
 import pytest
 
 from code_intel.review import issues as review_issues
 from code_intel.review.linemap import parse_unified
+from code_intel.review.model import Report
 from eval.review import unit_misswalk as uw
 
 CART = "shop/cart.py"
@@ -151,7 +150,7 @@ _DIFF = """diff --git a/shop/cart.py b/shop/cart.py
 def test_premise_the_no_graph_answer_drops_off_diff_claims_and_records_no_gate():
     """Guard on the review (issues._plain_answer, the --units --no-graph arm): a claim far from the diff is dropped
     and counted, and stats.pre_gate_issues is never written."""
-    report: Any = SimpleNamespace(notes=[], stats={}, context=None)  # the fields the no-graph answer reads
+    report = Report("base", "head", "a" * 40, "b" * 40)
     claim = {"path": CART, "line": 41, "what": "x", "severity": "major", "confidence": 8}
     out = review_issues.answer(report, [claim], model="m", plain=True, diff=parse_unified(_DIFF))
     assert out.issues == [] and dict(out.dropped) == {"not on or near a changed line": 1}

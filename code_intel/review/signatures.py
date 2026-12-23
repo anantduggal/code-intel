@@ -182,6 +182,15 @@ def breaking_changes(old: Signature, new: Signature) -> list[str]:
 class _FileCalls:
     calls: dict[int, list[tuple[ast.Call, str]]] = field(default_factory=dict)  # line -> [(call, callee name)]
     ok: bool = True
+    lines: list[bytes] | None = None  # the file's lines, where a column in bytes is not one in characters
+
+    def name_at(self, call: ast.Call, name: str) -> tuple[int, int]:
+        """Where the called name begins, as a link of the graph says it (``call_at``)."""
+        func = call.func
+        line, column = func.lineno, func.col_offset
+        if isinstance(func, ast.Attribute):  # the name ends the expression
+            line, column = func.end_lineno or line, (func.end_col_offset or 0) - len(name.encode())
+        return line, column if self.lines is None else len(self.lines[line - 1][:column].decode("utf-8", errors="replace"))
 
 
 def _callee_name(func: ast.expr) -> str | None:
@@ -200,6 +209,7 @@ def index_calls(source: str) -> _FileCalls:
     except (SyntaxError, ValueError):
         out.ok = False
         return out
+    out.lines = None if source.isascii() else source.encode("utf-8", errors="replace").split(b"\n")
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             name = _callee_name(node.func)
@@ -208,11 +218,13 @@ def index_calls(source: str) -> _FileCalls:
     return out
 
 
-def call_sites(index: _FileCalls, line: int, name: str, lines: list[str]) -> list[tuple[CallSite, ast.Call]]:
-    """The calls of *name* that start on *line* (one line can hold several)."""
+def call_sites(
+    index: _FileCalls, line: int, name: str | None, lines: list[str], at: tuple[int, int]
+) -> list[tuple[CallSite, ast.Call]]:
+    """The call that starts on *line* and has its name *at* that place: *name*, or any where that is None."""
     out = []
     for node, callee in index.calls.get(line, []):
-        if callee != name:
+        if name not in (None, callee) or index.name_at(node, callee) != at:
             continue
         star = any(isinstance(a, ast.Starred) for a in node.args)
         n_pos = sum(1 for a in node.args if not isinstance(a, ast.Starred))

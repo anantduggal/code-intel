@@ -1,0 +1,3 @@
+A Python function has USES_TYPE links to every class that the types of its parameters and its result name: also in quotes, inside
+t.Optional and other types written with their module, and in a Callable's list. The wrappers of typing have no link of their own. Dead
+code follows these links: a class that live code names as a type is in use.

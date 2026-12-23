@@ -8,6 +8,7 @@ and returns a populated :class:`~code_intel.graph.KnowledgeGraph`.
 from __future__ import annotations
 
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
@@ -36,6 +37,18 @@ DEFAULT_NAMES: frozenset[str] = frozenset(
         ".env.example",
     }
 )
+
+
+def suffix(path: str) -> str:
+    """``PurePath(path).suffix``, for a list of every file: without an object for each one."""
+    name = path.rpartition("/")[2]
+    dot = name.rfind(".")
+    return name[dot:] if 0 < dot < len(name) - 1 else ""
+
+
+def is_walked(path: str, extensions: AbstractSet[str], names: AbstractSet[str] = DEFAULT_NAMES) -> bool:
+    """Whether the walk makes a File node for a tracked file with this path."""
+    return suffix(path) in extensions or path.rpartition("/")[2] in names
 
 
 def count_lines(path: Path) -> int:
@@ -88,7 +101,7 @@ def walk_repo(
     all_tracked = files if path_filter is None else [f for f in files if path_filter(f)]
 
     # 2. Filter by extension or exact name
-    matched_files = [f for f in all_tracked if Path(f).suffix in extensions or Path(f).name in names]
+    matched_files = [f for f in all_tracked if is_walked(f, extensions, names)]
 
     # 3. Build pruned folder set (only folders containing matched files)
     folders: set[str] = set()
