@@ -22,7 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from code_intel.freshness.revisions import LinkedState, graph_dir, refuse_links
+from code_intel.freshness.revisions import DATABASE, LinkedState, graph_dir, refuse_links, state_of
 
 FORMAT = "1"
 INDEX_NAME = "grep_hook.sqlite"
@@ -45,7 +45,7 @@ CREATE INDEX names_name ON names (name);
 
 
 def default_index(db: Path) -> Path:
-    return Path(db).parent / INDEX_NAME
+    return state_of(db) / INDEX_NAME
 
 
 def graph_pickle(db: Path) -> Path:
@@ -141,7 +141,7 @@ def build_index(db: Path, repo: Path, out: Path | None = None) -> dict:
         meta = {
             "format": FORMAT,
             "root": str(repo),
-            "db": str(db),
+            "db": str(state_of(db) / DATABASE),  # where grep_hook.graph_pickle looks
             "graph_stamp": stamp,
             "built_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "n_files": str(len(file_rows)),

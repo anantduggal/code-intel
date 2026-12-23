@@ -40,7 +40,7 @@ import uvicorn
 from code_intel.commands import cli
 from code_intel.extras import has_extra
 from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh, worktrees_clean
-from code_intel.freshness.revisions import BuildLocked, LinkedState, Revision, RevisionStore, resolve_graph
+from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, resolve_graph, state_of
 from code_intel.freshness.status import record_update
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
@@ -268,7 +268,7 @@ def build(
             require_files(repo_path)
     else:
         initial = worktree_status(repo_path) if incremental else None
-    store = RevisionStore(Path(db).parent)
+    store = RevisionStore(state_of(db))
     started = time.perf_counter()
     # With --json, stdout carries only the summary: every progress line the build prints goes to stderr.
     with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
@@ -317,7 +317,7 @@ def _publish_build(
             staging = store.stage(seed_from=store.input_dir())
             try:
                 went_incremental, history = _build_into(
-                    repo, str(staging / Path(db).name), verbose, enrich, full_enrichment, incremental, frontend,
+                    repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
                     exclude, exclude_file, config, no_language,
                 )
                 manifest = BuildManifest.load(staging)

@@ -11,16 +11,20 @@ import pytest
 from code_intel.db import KuzuAdapter
 from code_intel.freshness.revisions import (
     CURRENT_FILE,
+    GRAPHS_DIR,
     BuildLocked,
     LinkedState,
     RevisionStore,
+    graph_dir,
     refuse_links,
     resolve_graph,
     state_dir_of,
+    state_of,
 )
 from code_intel.graph_diff import diff_graphs, load_graph
-from code_intel.tests.differential import INITIAL_FILES, Repo
+from code_intel.tests.differential import INITIAL_FILES, Repo, as_it_was
 from code_intel.tests.test_cli_touches import _runner  # keeps stderr apart from stdout on every supported click
+from pipeline.fingerprint import BuildManifest
 
 
 def _publish(store: RevisionStore, sha: str, marker: str) -> Path:
@@ -423,3 +427,97 @@ def test_a_kept_revision_is_not_reused_for_other_inputs_or_a_dirty_tree(tmp_path
     dirty = _build(repo, db, "--incremental")
     assert dirty.exit_code == 0 and "again" not in dirty.output, dirty.output
     assert any("amount * 5" in (n.source or "") for n in load_graph(db.parent).iter_nodes())
+
+
+# -- several graphs in one folder ---------------------------------------------------
+
+
+def _project(folder: Path, name: str, files: int = 6) -> Repo:
+    repo = Repo(folder / name)
+    for i in range(files):
+        repo.write(f"m{i}.py", f"def {name}_{i}():\n    return {i}\n")
+    repo.commit(name)
+    return repo
+
+
+def _grows(repo: Repo, what: str) -> None:
+    repo.write(f"{what}.py", f"def {what}():\n    return 1\n")
+    repo.commit(what)
+
+
+def _seen(db: Path) -> tuple[str, set[str]]:
+    """The project that a graph is of, and the functions that the search beside it knows: the graph has the same."""
+    manifest = BuildManifest.load(graph_dir(db))
+    assert manifest is not None and manifest.repo_root is not None
+    found = {name for _, _, name, kind, *_ in json.loads((graph_dir(db) / "symbols.json").read_text())["entries"] if kind == "Function"}
+    with KuzuAdapter(db) as adapter:
+        adapter.init_db(read_only=True)
+        assert found == {row[0] for row in adapter.query("MATCH (n:CodeNode) WHERE n.kind = 'Function' RETURN n.name")}
+    return Path(manifest.repo_root).name, found
+
+
+def test_two_projects_have_their_graphs_in_one_folder(tmp_path: Path) -> None:
+    """Each name answers with its own project, whoever built last, and is updated from its own last build."""
+    one, two = _project(tmp_path, "one"), _project(tmp_path, "two")
+    dbs = {repo: tmp_path / "graphs" / f"{repo.path.name}.db" for repo in (one, two)}
+    names = {repo: {f"{repo.path.name}_{i}" for i in range(6)} for repo in (one, two)}
+    for repo, db in dbs.items():
+        assert _build(repo, db).exit_code == 0
+    for turn, repo in enumerate((two, one, two)):
+        _grows(repo, f"{repo.path.name}_more{turn}")
+        names[repo].add(f"{repo.path.name}_more{turn}")
+        with RevisionStore(state_of(dbs[one if repo is two else two])).lock():  # the other one is building
+            built = _build(repo, dbs[repo], "--incremental", "--verbose")
+        assert built.exit_code == 0 and "Incremental build complete" in built.output and "falling back" not in built.output, built.output
+        for each, db in dbs.items():
+            assert _seen(db) == (each.path.name, names[each])
+    assert "nothing to build" in _build(one, dbs[one], "--incremental").output
+
+
+def test_graphs_from_when_all_names_shared_one_state(tmp_path: Path) -> None:
+    one, two = _project(tmp_path, "one"), _project(tmp_path, "two")
+    folder = tmp_path / "graphs"
+    dbs = {repo: folder / f"{repo.path.name}.db" for repo in (one, two)}
+    for repo, db in dbs.items():
+        assert _build(repo, db).exit_code == 0
+    before = {repo: _seen(db) for repo, db in dbs.items()}
+    as_it_was(folder, "one.db", "two.db")
+    assert {repo: _seen(db) for repo, db in dbs.items()} == before  # one.db by its own last build, not by the copy in the other
+    for repo, db in dbs.items():
+        _grows(repo, "more")
+        built = _build(repo, db, "--incremental", "--verbose")
+        assert "Incremental build complete" in built.output and "falling back" not in built.output, built.output
+        assert {each: (_seen(at)[0], _seen(at)[1] - {"more"}) for each, at in dbs.items()} == before
+    assert list((folder / GRAPHS_DIR).iterdir()) == []  # both have a state of their own, so nothing waits here
+
+
+def test_a_graph_of_which_only_a_copy_is_left(tmp_path: Path) -> None:
+    """Three builds of another name had removed its own revision. It is read, and goes only when the name has a new one."""
+    one, two = _project(tmp_path, "one"), _project(tmp_path, "two")
+    folder = tmp_path / "graphs"
+    for repo in (one, two):
+        assert _build(repo, folder / f"{repo.path.name}.db").exit_code == 0
+    functions = _seen(folder / "one.db")[1]
+    own, other = as_it_was(folder, "one.db", "two.db")
+    shutil.rmtree(own)
+    assert resolve_graph(folder / "one.db") == other / "one.db"
+    assert functions <= _symbols(resolve_graph(folder / "one.db"))
+    assert RevisionStore(state_of(folder / "one.db")).input_dir() is None  # what lies beside the copy is of the other one
+    assert _build(two, folder / "two.db").exit_code == 0 and (other / "one.db").exists()
+    assert _build(one, folder / "one.db").exit_code == 0 and not other.exists()
+
+
+def test_the_default_name_among_others_that_shared_its_state(tmp_path: Path) -> None:
+    repo = _project(tmp_path, "one")
+    folder = repo.path / ".code-intel"
+    assert _build(repo, folder / "graph.db").exit_code == _build(repo, folder / "shop.db").exit_code == 0
+    kept = RevisionStore(folder).current()
+    assert kept is not None and state_of(folder / "graph.db") == folder and resolve_graph(folder / "graph.db") == kept.path / "graph.db"
+    [other] = as_it_was(folder, "shop.db")  # the last build was one of the other name: CURRENT names that one
+    assert resolve_graph(folder / "graph.db") == kept.path / "graph.db" and resolve_graph(folder / "shop.db") == other / "shop.db"
+    assert "nothing to build" in _build(repo, folder / "graph.db", "--incremental").output
+    assert _build(repo, folder / "shop.db").exit_code == 0 and not other.exists()  # CURRENT names one that is gone now
+    assert (
+        resolve_graph(folder / "graph.db") == kept.path / "graph.db"
+        and "nothing to build" in _build(repo, folder / "graph.db", "--incremental").output
+    )
