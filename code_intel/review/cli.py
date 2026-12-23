@@ -778,6 +778,7 @@ def _context(report: Report) -> str | None:
 def _llm_pass(repo: Path, report: Report, log: Callable[[str], None], *, model: str, reach: str,
               max_findings: int | None, draws: int) -> None:
     from code_intel.extras import MissingExtraError
+    from code_intel.review.backend import UnreadAnswer
     from code_intel.review.llm import _anthropic_complete, llm_pass
     from code_intel.review.price import counted
 
@@ -786,6 +787,9 @@ def _llm_pass(repo: Path, report: Report, log: Callable[[str], None], *, model: 
                  complete=counted(_anthropic_complete, _calls(report)))
     except MissingExtraError as exc:
         click.echo(f"Warning: LLM pass skipped ({exc})", err=True)
+    except UnreadAnswer as exc:  # it was asked and it answered: without its answer the review is not what was asked for
+        click.echo(f"Error: the LLM pass failed ({type(exc).__name__}: {exc})", err=True)
+        sys.exit(2)
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: the graph review stands on its own
         click.echo(f"Warning: LLM pass failed ({type(exc).__name__}: {exc})", err=True)
 

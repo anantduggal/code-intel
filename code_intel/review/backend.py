@@ -56,6 +56,10 @@ ISOLATION_ENV = {
 CLI_TIMEOUT = 900  # seconds for one answer
 
 
+class UnreadAnswer(RuntimeError):
+    """The model answered, and nobody knows what it found: the answer was cut off, or holds no list. Never a clean review."""
+
+
 class NoBackend(RuntimeError):
     """No model can answer: the reason says how to get one, or to pass ``--no-model``."""
 
@@ -192,7 +196,7 @@ def api_complete(prompt: str, model: str) -> str:
         msg = stream.get_final_message()
     # Partial JSON must never look like a clean review.
     if msg.stop_reason == "max_tokens":
-        raise RuntimeError("the review reached its output token limit")
+        raise UnreadAnswer("the review reached its output token limit")
     return Reply("".join(getattr(b, "text", "") for b in msg.content), _claude_use(msg.usage.model_dump(), model))
 
 

@@ -870,6 +870,75 @@ def test_an_option_that_needs_the_graph_gives_codex_its_facts_and_grades_what_it
     assert "## Code graph" not in calls[0]["prompt"] and "code-intel's facts" not in calls[0]["prompt"]
 
 
+NOT_READ = {
+    "cut off": '{"walk": [{"symbol": "total", "breaks": "nothing"}], "issues": [{"path": "shop/cart.py", "line": 3, "what": "An empty cart',
+    "prose": "I looked at the change. The new branch looks fine to me.",
+    "no list": '{"issues": "none"}',
+    "no issue in the list": '{"issues": ["An empty cart gives None."]}',
+    "another object": '{"error": "I cannot help with that."}',
+    "nothing": "",
+}
+READ = {
+    "an empty list": '{"walk": [], "issues": []}',
+    "text round it": 'Here is the review: {"issues": []} Nothing else to say.',
+    "a prompt of the user's own": '{"findings": []}',
+    "a list in a fence": "Nothing found.\n```json\n[]\n```",
+    "a list alone": "[]",
+}
+
+
+def _said_by_codex(monkeypatch, *answers: str) -> None:
+    """Codex answers with *answers*, one after the other."""
+    monkeypatch.setattr(backend.shutil, "which", lambda name: "/bin/codex" if name == "codex" else None)
+    monkeypatch.setenv("CODEX_API_KEY", "made-up")
+    left = list(answers)
+    monkeypatch.setattr(backend, "pick_codex", lambda *_a, **_k: ("codex", lambda _prompt, _model: left.pop(0)))
+
+
+@pytest.mark.parametrize("options", [[], ["--fail-on", "minor"], ["--format", "json"]])
+@pytest.mark.parametrize("answer", NOT_READ.values(), ids=NOT_READ.keys())
+def test_an_answer_that_cannot_be_read_is_no_review(shop, monkeypatch, answer, options):
+    """It was read as an empty list: "No issues found", exit 0, for a change that has one."""
+    _said_by_codex(monkeypatch, answer)
+    code, out, err = run(shop, "--backend", "codex", *options)
+    assert code == 2 and "No issues found" not in out and "no-issues" not in out, out
+    assert "the model's answer cannot be read" in err and (answer[-20:] in err if answer else "it is empty" in err)
+
+
+@pytest.mark.parametrize("answer", READ.values(), ids=READ.keys())
+def test_an_answer_with_an_empty_list_is_a_review_that_found_nothing(shop, monkeypatch, answer):
+    _said_by_codex(monkeypatch, answer)
+    code, out, err = run(shop, "--backend", "codex", "--format", "json")
+    assert (code, json.loads(out)["verdict"]) == (0, "no-issues"), err
+
+
+def test_of_two_answers_the_one_that_can_be_read_is_the_review(shop, monkeypatch):
+    _said_by_codex(monkeypatch, NOT_READ["cut off"], json.dumps({"issues": [CALLER]}))
+    code, out, err = run(shop, "--backend", "codex", "--draws", "2", "--format", "json")
+    assert code == 0 and [i["path"] for i in json.loads(out)["issues"]] == ["shop/api.py"], err
+    _said_by_codex(monkeypatch, NOT_READ["cut off"], NOT_READ["prose"])
+    assert run(shop, "--backend", "codex", "--draws", "2")[0] == 2
+
+
+@pytest.mark.parametrize("options", [[], ["--fail-on", "error"], ["--format", "json"]])
+@pytest.mark.parametrize("answer", [NOT_READ["cut off"], NOT_READ["prose"], '{"findings": "none"}', '{"findings": ["broken"]}', ""])
+def test_the_older_pass_does_not_take_an_unreadable_answer_for_an_empty_one(shop, monkeypatch, answer, options):
+    """The command took the error for a model that is not there, warned, and ended with 0."""
+    monkeypatch.setattr(llm, "_anthropic_complete", lambda _prompt, _model: answer)
+    code, out, err = run(shop, "--no-model", "--llm", "--llm-draws", "1", *options)
+    assert (code, out) == (2, "") and "Error: the LLM pass failed (UnreadAnswer: the model's answer cannot be read" in err
+
+
+def test_the_older_pass_ends_an_answer_that_reached_its_limit_and_goes_on_without_a_key(shop, monkeypatch):
+    """The docs say it: without the extra or the key the review runs, with a warning."""
+    monkeypatch.setattr(llm, "_anthropic_complete", lambda _prompt, _model: '{"findings": []}')
+    assert run(shop, "--no-model", "--llm", "--llm-draws", "1")[0] == 0
+    for error, ends in ((backend.UnreadAnswer("the review reached its output token limit"), 2), (TypeError("no key"), 0)):
+        monkeypatch.setattr(llm, "_anthropic_complete", lambda _prompt, _model, error=error: (_ for _ in ()).throw(error))
+        code, _out, err = run(shop, "--no-model", "--llm", "--llm-draws", "1")
+        assert code == ends and ("Error: " if ends else "Warning: ") + "LLM pass failed" in err.replace("the LLM", "LLM")
+
+
 def test_a_codex_review_is_checked_by_claude_and_never_by_codex(shop, monkeypatch):
     calls: list[dict[str, Any]] = []
     _codex_and_claude(monkeypatch, calls, verdict="no")

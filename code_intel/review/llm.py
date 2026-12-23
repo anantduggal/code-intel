@@ -13,6 +13,7 @@ model's own order is kept, so "most likely first" survives into the report's ran
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from code_intel.review import cited
+from code_intel.review.backend import UnreadAnswer
 from code_intel.review.latency import together
 from code_intel.review.linemap import new_file_text, new_files
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
@@ -107,23 +109,25 @@ def build_prompt(
     return "\n".join(parts)
 
 
+def _objects(rows: object) -> list[dict[str, object]] | None:
+    """The objects in a list of an answer, empty for an empty list: the model found nothing. None for what is no list, or a list
+    of something else: then nobody knows what the model found."""
+    if not isinstance(rows, list):
+        return None
+    kept = [r for r in rows if isinstance(r, dict)]
+    return kept if kept or not rows else None
+
+
+def _finding_rows(text: str) -> list[dict[str, object]] | None:
+    """The ``findings`` of an answer (:func:`_answer_object`), read by :func:`_objects`."""
+    return _objects(_answer_object(text).get("findings"))
+
+
 def parse_findings(text: str) -> list[dict[str, Any]]:
     """The ``findings`` list of the first JSON object in *text* (tolerant of prose around it)."""
-    m = re.search(r"\{.*\}", text or "", re.DOTALL)
-    if not m:
-        return []
-    try:
-        data = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return []
     out = []
-    for f in data.get("findings", []) if isinstance(data, dict) else []:
-        if not isinstance(f, dict):
-            continue
-        try:
-            line = int(f["line"]) if f.get("line") is not None else None
-        except (TypeError, ValueError):
-            line = None
+    for f in _finding_rows(text) or []:
+        line = _int(f.get("line"))
         sev = str(f.get("severity", "info")).lower()
         out.append(
             {
@@ -222,7 +226,7 @@ def llm_pass(
         max_findings=max_findings,
     )
     log(f"LLM pass: {len(prompt)} chars to {model}, {draws} draw(s)")
-    answers = _ask(complete or _anthropic_complete, prompt, model, draws)
+    answers = _ask(_readable(complete or _anthropic_complete, _finding_rows), prompt, model, draws)
     raw = [parse_findings(a) for a in answers]
     kept = union([verify(r, report) for r in raw])
     asked = f"{model}, {len(answers)} of {draws} draws" if draws > 1 else model
@@ -232,6 +236,21 @@ def llm_pass(
     )
     report.findings = _merge(report.findings + kept)
     return kept
+
+
+def _readable(complete: Callable[[str, str], str], read: Callable[[str], object | None]) -> Callable[[str, str], str]:
+    """*complete*, where an answer that *read* makes nothing of (None) is a call that failed: it was cut off, or it is no answer to
+    the question. An empty list is an answer: the model found nothing."""
+
+    def call(prompt: str, model: str) -> str:
+        text = complete(prompt, model)
+        if read(text) is None:
+            said = text.strip()
+            what = f"{len(said)} characters without the list that was asked for, ending in {said[-120:]!r}" if said else "it is empty"
+            raise UnreadAnswer(f"the model's answer cannot be read: {what}")
+        return text
+
+    return call
 
 
 def _ask(complete: Callable[[str, str], str], prompt: str, model: str, draws: int) -> list[str]:
@@ -482,24 +501,21 @@ def parse_issues(text: str) -> list[dict[str, Any]]:
     """The issues of an answer, in its order: the ``issues`` list of the first JSON object in *text* (tolerant of prose
     around it), or, for a prompt of the user's own (``--prompt-file``), a ``findings`` list or a fenced JSON list whose
     items give ``path``/``file``, ``line``/``start_line`` and ``title`` and ``body`` instead of ``what``."""
-    return [_issue_row(r) for r in _answer_rows(text) if isinstance(r, dict)]
+    return [_issue_row(r) for r in _answer_rows(text) or []]
 
 
-def _answer_rows(text: str) -> list[Any]:
-    obj = _answer_object(text)
-    for key in _LISTS:
-        if isinstance(obj.get(key), list):
-            return obj[key]
-    for block in re.findall(r"```(?:json)?\s*(.*?)```", text or "", re.DOTALL):
-        try:
-            data = json.loads(block)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict) and (rows := next((data[k] for k in _LISTS if isinstance(data.get(k), list)), None)):
-            return rows
-    return []
+def _answer_rows(text: str) -> list[dict[str, object]] | None:
+    """The first list of problems in an answer, read by :func:`_objects`."""
+    text = text or ""
+    answers: list[object] = [_answer_object(text)]
+    for block in (text, *re.findall(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)):
+        with contextlib.suppress(json.JSONDecodeError):
+            answers.append(json.loads(block))
+    for data in answers:
+        for rows in [data.get(key) for key in _LISTS] if isinstance(data, dict) else [data]:
+            if isinstance(rows, list):
+                return _objects(rows)
+    return None
 
 
 def _issue_row(r: dict[str, Any]) -> dict[str, Any]:
@@ -689,7 +705,7 @@ def issues_pass(
     timings["prompt_s"] = time.perf_counter() - start
     start = time.perf_counter()
     try:
-        answers = _ask(complete, prompt, model, draws)
+        answers = _ask(_readable(complete, _answer_rows), prompt, model, draws)
     finally:
         timings["model_s"] = time.perf_counter() - start
     for answer in answers:
