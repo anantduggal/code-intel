@@ -1,0 +1,2 @@
+A Python definition named by its path in a string of live code is not dead, nor is the class of a method named so. The link was
+there before.

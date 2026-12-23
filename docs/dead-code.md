@@ -23,6 +23,7 @@ for the verdict:
 
 A symbol is confirmed dead only when every gate came back empty:
 - no call from live code;
+- no string in live code that is its path (`"shop.cart.total"`), Python;
 - no read of its name in live code outside its own definition;
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
   decorators, protocol and dunder methods, configured whitelists.
@@ -82,6 +83,8 @@ passed.
 Some live code is reached by no call and no plain read of its name. code-intel keeps these alive:
 - functions registered by an in-repo decorator that stores what it decorates (`REGISTRY[name] = fn`,
   `HOOKS.append(fn)`);
+- Python definitions named by their path in a string (`BACKENDS = {"card": "shop.cards.charge"}`): a function, a class, a
+  constant, or a method and its class;
 - names read inside f-string interpolations (`f"{PREFIX}-tag"`);
 - handlers a framework calls (routes, hooks, tasks, Django conventions): see [frameworks](frameworks.md). Dead code
   adds pluggy markers bound to any name (`impl = pluggy.HookimplMarker("shop")`, then `@impl`);
