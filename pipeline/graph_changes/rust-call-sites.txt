@@ -1,0 +1,1 @@
+Rust calls record the location of the called name and keep repeated calls on a line distinct.
