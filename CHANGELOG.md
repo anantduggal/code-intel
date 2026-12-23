@@ -227,6 +227,19 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A link that leads out of the project no longer ends a review.** Where git holds a symbolic link to an absolute path, or
+  past the top of the project, `code-intel review main...HEAD` with Codex (the default) or `--backend claude-agent` ended with
+  "the model review failed" before any model was asked. The model now gets the project without such links. Files in Git LFS
+  are given as git stores them, their pointers: they were fetched before, and the review failed where that was not possible.
+- **Python: a method that stands in an `if`, `try` or `with` of a class body is a method.** It had no symbol, so nothing could be asked
+  about it and its calls were the class's. The same for a nested class and an attribute's type, for example under `if TYPE_CHECKING:`.
+- **A TypeScript import of the project's own build leads to the source.** Tests that run against the build
+  (`import { run } from "../dist/index.js"`) had no link to the code they test, because nobody commits `dist`. The output folder
+  is read from the package's `tsconfig.json` or `package.json`. Existing graphs are rebuilt once.
+- **A TypeScript or JavaScript variable that is set again stands for what it holds where it is read.** After `let x = new Shop();
+  x = new Order()`, `x.save()` was linked to `Shop.save`, for certain; now it leads to `Order.save`. Where only some runs set it
+  again, in a branch, a loop or a function that something else calls, both are possible links. A variable that is declared first
+  and set later, `let app; app = new App()`, had no link and has one. Existing graphs are rebuilt once.
 - **Python: a call on a value declared as a base class reaches the methods of its subclasses, wherever the type stands.** For
   `load() -> Store`, `load().save()` led to `Store.save` only, so nobody seemed to call `Disk.save`. The same held for a field, a
   property, an item of a list, a loop and a chain; only a parameter had both links.
@@ -553,6 +566,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`build --incremental` has nothing to do when the uncommitted edits are in the graph already.** It went by "git says clean", so
+  with any uncommitted edit each run built an update again. It compares the files with what the graph was built from now. An edit
+  undone finds the graph from before it, without a build.
 - **`code-intel review` says in one line what is true of many names.** A large change got a line in NOTES for each new public
   function without a caller, more than a thousand of them, and what mattered stood in between. Up to five have a line each as before;
   more have one together, with the first three, the number, and the options that show each one with its place.
