@@ -227,6 +227,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a call on a value declared as a base class reaches the methods of its subclasses, wherever the type stands.** For
+  `load() -> Store`, `load().save()` led to `Store.save` only, so nobody seemed to call `Disk.save`. The same held for a field, a
+  property, an item of a list, a loop and a chain; only a parameter had both links.
 - **A line added above a TypeScript function no longer renames it.** Where a name stands more than once in a file, the id of each
   further symbol held its line, `run#75`; it holds its turn now, `run#2`. So a comment at the top of a file changes no symbol below it, and an update
   leaves their links alone. Existing graphs are rebuilt once.
