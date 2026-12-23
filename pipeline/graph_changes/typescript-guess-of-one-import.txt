@@ -1,0 +1,2 @@
+Whether a TypeScript link into a package of the repository is only possible, because nothing says which source its compiled
+entry has, is said of the import that goes through that entry. It was said of every link into the package.

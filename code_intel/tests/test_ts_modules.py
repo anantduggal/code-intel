@@ -264,8 +264,10 @@ def test_an_entry_that_is_compiled_stands_for_its_source(tmp_path: Path, case: s
     }
     modules = _resolver(tmp_path, files)
     assert _answers(modules, "app/use.ts", ["p", "p/a"]) == expected
-    assert modules.is_guess("app/use.ts", expected[0]) is guess
-    assert not modules.is_guess("p/src/other.ts", expected[0])
+    entry = modules.resolve("p", "app/use.ts")
+    assert entry is not None and entry.guess is guess
+    own = modules.resolve("p", "p/src/other.ts")
+    assert own is None or not own.guess
 
 
 def test_a_guessed_entry_gives_possible_links_only(tmp_path: Path) -> None:
@@ -281,6 +283,35 @@ def test_a_guessed_entry_gives_possible_links_only(tmp_path: Path) -> None:
         g = build_graph(tmp_path / str(sure), {**files, **told})
         links = {(e.source_id.split(":")[1], e.target_id.split(":")[1]): e.confidence for e in g.iter_edges() if e.type == EdgeType.CALLS}
         assert links == {("run", "helper"): 1.0, ("main", "run"): 1.0 if sure else 0.5}
+
+
+@pytest.mark.parametrize("first", ["by_name", "by_path"])
+def test_an_import_is_a_guess_only_where_it_goes_through_the_entry(tmp_path: Path, first: str) -> None:
+    """The same function by the package's name, by the path of its file, and through a file that has it by the name."""
+    imports = {"by_name": '"p"', "by_path": '"../p/src/index"', "passed_on": '"./by_name"'}
+    order = sorted(imports, key=lambda name: name != first)
+    both = ['import { run } from "p"', 'import { help } from "../p/src/index"']  # the second says nothing about the first
+    files = {
+        "package.json": '{"workspaces": ["p", "app"]}',
+        "p/package.json": '{"name": "p", "main": "./dist/index.js"}',
+        "p/src/index.ts": "export function run() { return 1 }\nexport function help() { return 1 }\n",
+        "app/package.json": '{"name": "app", "dependencies": {"p": "*"}}',
+        "app/both.ts": "\n".join([*(both if first == "by_name" else both[::-1]), "export function both() { return run() }\n"]),
+        **{
+            f"app/{n}{name}.ts": f"import {{ run }} from {imports[name]}\nexport {{ run }}\nexport function {name}() {{ return run() }}\n"
+            for n, name in enumerate(order)
+        },
+    }
+    files = {path: text.replace("./by_name", f"./{order.index('by_name')}by_name") for path, text in files.items()}
+    edges = list(build_graph(tmp_path, files).iter_edges())
+    calls = {e.source_id.split(":")[1]: e.confidence for e in edges if e.type == EdgeType.CALLS}
+    assert calls == {"by_name": 0.5, "by_path": 1.0, "passed_on": 0.5, "both": 0.5}
+    entry = {
+        e.source_id.split(":")[1]: e.confidence
+        for e in edges
+        if e.type == EdgeType.IMPORTS and e.target_id == "p/src/index.ts:index.ts:File"
+    }
+    assert entry == {f"{order.index('by_name')}by_name.ts": 0.5, f"{order.index('by_path')}by_path.ts": 0.95, "both.ts": 0.95}
 
 
 _QUOTA = "export function used() { return 1 }\n"

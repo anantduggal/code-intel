@@ -35,6 +35,7 @@ from code_intel.models import Edge
 from pipeline.languages import ts_builtins as builtin
 from pipeline.source import read_source
 from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS
+from pipeline.ts_modules import below
 from pipeline.ts_parser import is_hook_name
 from pipeline.ts_recover import POSTFIX, parse_ts, prefixed
 from pipeline.ts_recover import called as _called
@@ -233,6 +234,7 @@ class TsCallTracer:
         for e in graph.iter_edges():
             if e.type in (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK) and e.source_id.startswith("frontend/"):
                 self.pairs.add((e.source_id, e.target_id))
+        self.guessed_ways = self._guessed_ways()
         self.stats: Counter = Counter()
 
     # -- modules ---------------------------------------------------------------------------------------------------
@@ -547,9 +549,32 @@ class TsCallTracer:
         self._targets[key] = result
         return result
 
+    def _guessed_ways(self) -> dict[str, set[str]]:
+        """Package -> the files from which a guessed import leads into it, their own or one of a file they reach. Taken from
+        the stored imports, so that it does not depend on which files this run reads."""
+        files = {n.id: n.file_path for nodes in self.nodes_by_file.values() for n in nodes if n.kind == NodeKind.FILE}
+        imports = [e for e in self.graph.get_edges(EdgeType.IMPORTS) if e.source_id in files and e.target_id in files]
+        ways: dict[str, set[str]] = defaultdict(set)
+        guessed = [e for e in imports if (e.metadata or {}).get("guess")]
+        importers: dict[str, set[str]] = defaultdict(set)
+        for e in imports if guessed else ():
+            importers[files[e.target_id]].add(files[e.source_id])
+        for e in guessed:
+            home, todo = self.resolver.package_around(files[e.target_id].removeprefix("frontend/")), [files[e.source_id]]
+            while todo:
+                path = todo.pop()
+                if path not in ways[home]:
+                    ways[home].add(path)
+                    todo += importers[path]
+        return ways
+
     def is_guess(self, m: Module, target: str) -> bool:
+        """Whether a link into another package may go through an entry of which the source is only a guess."""
         node = self.graph.get_node(target)
-        return node is not None and self.resolver.is_guess(m.path.removeprefix("frontend/"), node.file_path.removeprefix("frontend/"))
+        if node is None or not self.guessed_ways:
+            return False
+        ends = m.path.removeprefix("frontend/"), node.file_path.removeprefix("frontend/")
+        return any(m.path in files and below(ends[1], home) and not below(ends[0], home) for home, files in self.guessed_ways.items())
 
     def resolve_export(self, m: Module, name: str) -> tuple | None:
         """What ``name`` exported by module ``m`` is: ("local", module, local name) or ("ns", module); None also where two
@@ -1564,7 +1589,7 @@ class _Walker:
             return
         self.tr.pairs.add((caller, target))
         conf = 0.8 if tier == "receiver_method" else 1.0
-        if self.tr.resolver.guessed and self.tr.is_guess(self.m, target):
+        if self.tr.is_guess(self.m, target):
             conf, kind = 0.5, "possible"
         self.edges.append(
             Edge(
