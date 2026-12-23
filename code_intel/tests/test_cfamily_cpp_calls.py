@@ -174,7 +174,7 @@ def calls(tmp_path_factory) -> set[tuple[str, str]]:
 
     def written(node_id: str) -> str:
         n = nodes[node_id]
-        return f"{(n.qualified_name or n.name).split('#')[0]}{' '.join((n.parameters or '').split())}"  # an overload's id has #line
+        return f"{(n.qualified_name or n.name).split('#')[0]}{' '.join((n.parameters or '').split())}"  # strip the overload number
 
     return {(written(e.source_id), written(e.target_id)) for e in graph.get_edges(edge_type=EdgeType.CALLS)}
 
