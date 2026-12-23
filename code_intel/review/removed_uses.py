@@ -34,9 +34,9 @@ from code_intel.review.decorated import Decorators, Home, Stands
 from code_intel.review.linemap import Diff
 from code_intel.review.listed import DEFS
 from code_intel.review.py_names import Bindings, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
-from code_intel.review.snapshot import git
 from code_intel.review.sources import WORKTREE, read_blob
 from code_intel.review.ts_names import TsFiles
+from code_intel.review.word_search import lines_naming
 from pipeline.languages import load_plugins
 from pipeline.scan import read_file
 
@@ -126,7 +126,7 @@ class _Stored:
         return source.decode("utf-8", "replace") if source is not None else None
 
     def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
-        return _grep(self.repo, self.diff.head, names)
+        return lines_naming(self.repo, self.diff.head, names)
 
 
 @dataclass
@@ -152,9 +152,9 @@ class _InMemory:
     def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
         snap = self.head.snap
         return (
-            _grep(snap.repo, snap.sha, names)
+            lines_naming(snap.repo, snap.sha, names)
             if snap.repo is not None
-            else _grep(snap.root, snap.sha if snap.sha == WORKTREE else None, names)
+            else lines_naming(snap.root, snap.sha if snap.sha == WORKTREE else None, names)
         )
 
 
@@ -181,26 +181,7 @@ def is_dunder(name: str) -> bool:
 def named_in_code(adapter: Queryable, repo: Path, head: str, names: set[str]) -> set[str]:
     """Those of *names* that a file of the graph still has as a word (in a comment or a string too)."""
     files = {r[0] for r in adapter.query("MATCH (f:CodeNode) WHERE f.kind = 'File' RETURN f.file_path")}
-    return {name for name, by_path in _grep(repo, head, sorted(names)).items() if files & by_path.keys()}
-
-
-def _grep(folder: Path, head: str | None, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
-    """:meth:`_Side.lines_with` in a repository, at the commit *head* or in its working tree, or in a *folder* that is none."""
-    at = ["--no-index"] if head is None else ["--untracked"] if head == WORKTREE else []
-    rev = [head] if head is not None and head != WORKTREE else []
-    out: defaultdict[str, defaultdict[str, dict[int, str]]] = defaultdict(lambda: defaultdict(dict))
-    if not names:
-        return {}
-    args = ("grep", "-z", "-n", "-I", "-w", "-F", *at, *(a for n in names for a in ("-e", n)), *rev, "--")
-    rows = str(git(folder, *args, ok=(0, 1)))  # 1: nothing matches
-    known = set(names)
-    for row in rows.split("\n"):
-        path, _, rest = row.partition("\0")
-        line, _, text = rest.partition("\0")
-        if line.isdigit():
-            for name in known.intersection(re.findall(r"[\w$]+", text)):
-                out[name][path.removeprefix(f"{head}:")][int(line)] = text
-    return {name: dict(by_path) for name, by_path in out.items()}
+    return {name for name, by_path in lines_naming(repo, head, sorted(names)).items() if files & by_path.keys()}
 
 
 def _related(by_path: dict[str, dict[int, str]], home: str) -> dict[str, dict[int, str]]:

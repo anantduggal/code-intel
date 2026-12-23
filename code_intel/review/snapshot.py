@@ -23,7 +23,7 @@ import tarfile
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
@@ -51,25 +51,35 @@ OWN_DIR = ".code-intel/"  # code-intel's own output folder: never part of a revi
 _CACHE_VERSION = "review-snapshot-1"
 
 
-#: Options that keep a user's git settings (colours, path prefixes, columns, hunk context, external tools) out of
-#: output that is parsed.
+#: Options that keep a user's git settings (colours, path prefixes, columns, hunk context, external tools, a search of
+#: the submodules, which git refuses beside ``--untracked``) out of output that is parsed.
 PLAIN_GIT = {
     "diff": ("--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
              "--inter-hunk-context=0", "--submodule=short", "--diff-algorithm=default"),
-    "grep": ("--no-color", "--no-column", "--no-heading", "--no-break", "--full-name"),
+    "grep": ("--no-color", "--no-column", "--no-heading", "--no-break", "--full-name", "--no-recurse-submodules"),
 }
 #: The same for a setting that has no option: with this one, git writes a blank line of the context without its sign.
 PLAIN_SETTINGS = {"diff": ("-c", "diff.suppressBlankEmpty=false")}
 
 
+class GitTooSlow(subprocess.TimeoutExpired, RuntimeError):
+    """A git call that ran over its time: a failure of git like any other, for who asks for either."""
+
+    def __str__(self) -> str:
+        return f"git {self.cmd} ran longer than {self.timeout:g} seconds"
+
+
 def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin: str | None = None,
-        timeout: float = 120, ok: tuple[int, ...] = (0,)) -> str | bytes:
+        timeout: float = 120, ok: tuple[int, ...] = (0,), env: Mapping[str, str] | None = None) -> str | bytes:
     """Run git in *repo*; ``--`` guards are the caller's job for paths, refs are validated by rev-parse first. Text
     output replaces the bytes it cannot decode, as worktree reads do: a file in another encoding must not stop a
     review. *ok*: the exit codes that are no failure."""
     plain = [*PLAIN_SETTINGS.get(args[0], ()), args[0], *PLAIN_GIT.get(args[0], ())]
-    res = subprocess.run(["git", *plain, *args[1:]], cwd=repo, capture_output=True, check=False, text=not binary,
-                         errors=None if binary else "replace", input=stdin, timeout=timeout)
+    try:
+        res = subprocess.run(["git", *plain, *args[1:]], cwd=repo, capture_output=True, check=False, text=not binary,
+                             errors=None if binary else "replace", input=stdin, timeout=timeout, env=os.environ | dict(env) if env else None)
+    except subprocess.TimeoutExpired:
+        raise GitTooSlow(args[0], timeout) from None
     if check and res.returncode not in ok:
         err = res.stderr if isinstance(res.stderr, str) else res.stderr.decode(errors="replace")
         raise RuntimeError(f"git {' '.join(args[:3])} failed: {err.strip()[:300]}")
@@ -120,9 +130,18 @@ def tracked_at(repo: Path, sha: str) -> list[str]:
 LFS_AS_STORED = ("-c", "filter.lfs.required=false", "-c", "filter.lfs.smudge=cat", "-c", "filter.lfs.process=")
 
 
-def extract(repo: Path, sha: str, dest: Path) -> None:
-    """Write the files of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks,
-    nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's own reason."""
+def _inside(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
+    """*member* as Python's own rule for archives takes it, or None, which leaves it out, where it leads out of *dest*."""
+    try:
+        return tarfile.data_filter(member, dest)
+    except tarfile.FilterError:
+        return None
+
+
+def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> None:
+    """Write the files of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks, or with
+    *links* those that stay inside; nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's
+    own reason."""
     errors = tempfile.TemporaryFile()  # not a pipe: git's stderr is read after the archive, so it can never block
     proc = subprocess.Popen(["git", *LFS_AS_STORED, "archive", "--format=tar", sha], cwd=repo, stdout=subprocess.PIPE,
                             stderr=errors, env=os.environ | {"GIT_LFS_SKIP_SMUDGE": "1"})
@@ -131,6 +150,8 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
             for m in tar:
+                if links and m.issym():
+                    tar.extract(m, root, filter=_inside)
                 if not m.isfile():
                     continue
                 target = (root / m.name).resolve()
@@ -142,6 +163,8 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with open(target, "wb") as out:
                     shutil.copyfileobj(src, out)
+                if m.mode & 0o100:  # git holds of a file's mode only whether it can be run
+                    target.chmod(0o755)
         while proc.stdout.read(1 << 16):  # git pads past tar's end marker; closing early kills it with SIGPIPE
             pass
     except Exception as exc:  # noqa: BLE001 -- held, then re-raised as it is unless git's own reason says why

@@ -1,0 +1,2 @@
+A Python class has the methods, nested classes, attribute types and fields that stand in a branch of its body (if, try, with, for, while,
+match). They had no node, and the calls in such a method were the class's. A branch of a match at module level counts as well.

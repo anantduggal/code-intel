@@ -50,3 +50,5 @@ reuses.
   newest three by name, so a reused revision stays until it is neither current nor among the three newest.
 - A reuse relies on the same assumption as the no-op: equal commits, inputs and a clean tree mean an equal graph
   (decision 0041). Untracked files are not scanned in either case.
+- **Since 2026-12-23** the files are compared by content, so the tree need not be clean: uncommitted edits that a kept revision
+  was built from find it again, and other ones never do.

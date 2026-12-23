@@ -972,8 +972,89 @@ export function useTop() { return top.go() }
     }
     calls = _calls(tmp_path, files, "two.ts")
     assert {k: v & {"A.go", "B.go"} for k, v in calls.items() if v & {"A.go", "B.go"}} == {
-        k: {"B.go"} for k in ("same", "maybe", "once", "shadowed")
+        k: {"B.go"} for k in ("same", "maybe", "once", "shadowed", "plain", "list")
     }
+
+
+_SET_AGAIN = """class Shop { save() { return "Shop" } }
+class Order { save() { return "Order" } next() { return this } }
+function plain() { let x = new Shop(); x = new Order(); return x.save() }
+function before() { let x = new Shop(); const was = x.save(); x = new Order(); return was }
+function empty() { let x; x = new Order(); return x.save() }
+function none() { let x = null; x = new Order(); return x.save() }
+function given(x) { x = new Order(); return x.save() }
+function both(f) { let x = new Shop(); if (f) { x = new Order() } else { x = new Order() } return x.save() }
+function other() { let x = new Shop(); { let x = new Order(); x.next() } return x.save() }
+function gone(f) { let x = new Shop(); if (f) { x = new Order(); return x.next() } return x.save() }
+function late() { let x; const go = () => { x = new Order() }; go(); return x.save() }
+function swapped() { let x = new Shop(), y = new Order(); [x, y] = [y, x]; return x.save() }
+function round(n) { let x = new Order(), y; while (n--) { y = x; x = y } return x.save() }
+function unless() { let x; x ??= new Order(); return x.save() }
+function some(f) { let x = new Shop(); if (f) x = new Order(); return x.save() }
+function loop(n) { let x = new Shop(); for (let i = 0; i < n; i++) x = new Order(); return x.save() }
+function again(n) { let x = new Shop(); while (n--) { x.save(); x = new Order() } }
+function and(f) { let x = new Shop(); f && (x = new Order()); return x.save() }
+function caught(f) { let x = new Shop(); try { f(); x = new Order(); f() } catch {} return x.save() }
+function chosen(k) { let x = new Shop(); switch (k) { case 1: x = new Order(); break; case 2: k() } return x.save() }
+function called(f) { let x = new Shop(); const go = () => { x = new Order() }; f(go); return x.save() }
+let top = new Shop()
+function swap() { top = new Order() }
+function ofFile() { return top.save() }
+let shared
+function open() { shared = new Order() }
+function use() { return shared.save() }
+"""
+
+
+@pytest.mark.parametrize("name", ["a.js", "a.ts"])
+def test_a_variable_that_is_set_again_is_what_it_holds_where_it_is_read(tmp_path: Path, name: str) -> None:
+    sure, possible = (
+        {k: {u for u in v if u.endswith(".save")} for k, v in _calls(tmp_path / str(s), {name: _SET_AGAIN}, name, sure=s).items()}
+        for s in (True, False)
+    )
+    order = {"plain", "empty", "none", "given", "both", "late", "swapped", "round", "unless", "use"}
+    assert {k: v for k, v in sure.items() if v} == {
+        **{k: {"Order.save"} for k in order},
+        **{k: {"Shop.save"} for k in ("before", "other", "gone")},
+    }
+    several = ("some", "loop", "again", "and", "caught", "chosen", "called", "ofFile")
+    assert possible == {k: {"Shop.save", "Order.save"} for k in several}
+
+
+def test_a_function_that_the_code_puts_in_place_of_another_may_run(tmp_path: Path) -> None:
+    """``attach = other`` inside of ``attach`` itself, as Emscripten writes it: a call runs the first one or the other."""
+    code = """const Module = (() => {
+  function attach(h) { attach = (x) => x; return attach(h) }
+  function clone(h) { return attach(h) }
+  attach({})
+  return { clone }
+})()
+export function load() { return Module }
+"""
+    links = {
+        (e.source_id.split(":")[1].split("#")[0], e.confidence >= 0.7)
+        for e in build_graph(tmp_path, {"a.js": code}).iter_edges()
+        if e.type == EdgeType.CALLS and e.target_id.split(":")[1].startswith("attach")
+    }
+    assert ("clone", False) in links and ("clone", True) not in links
+
+
+def test_a_value_that_nothing_is_known_of_can_be_another_class(tmp_path: Path) -> None:
+    """TypeScript lets only what fits the first value take its place, unless it checks nothing of it; JavaScript lets anything."""
+    code = """class Shop { save() {} next() { return unknown() } }
+function some() { let x = new Shop(); x = x.next(); x.save() }
+"""
+    typed = code + """function any(o: any) { let x = new Shop(); x = o; x.save() }
+function cast(o: any) { let x = new Shop(); x = o as any; x.save() }
+function part(o: any) { let x = new Shop(); ({ x } = o); x.save() }
+function lib(o: Lib) { let x: Lib = new Shop(); x = o; x.save() }
+"""
+    assert _calls(tmp_path / "js", {"a.js": code}, "a.js") == {"some": {"Shop", "Shop.next"}}
+    assert _calls(tmp_path / "ts", {"a.ts": typed}, "a.ts") == {
+        "some": {"Shop", "Shop.next", "Shop.save"},
+        **{k: {"Shop"} for k in ("any", "cast", "part", "lib")},
+    }
+    assert _calls(tmp_path / "maybe", {"a.ts": typed}, "a.ts", sure=False) == {k: {"Shop.save"} for k in ("any", "cast", "part")}
 
 
 def test_two_inner_functions_of_one_name_stay_two(tmp_path: Path) -> None:
