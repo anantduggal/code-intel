@@ -27,7 +27,7 @@ import logging
 import re
 import tomllib
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -112,6 +112,15 @@ class Use:
     line: int
     target: tuple | None = None  # resolved: ("module", Module) | ("item", Item) | ("variant", Item, name) | ("external", segs)
     public: bool = False  # `pub use`: a re-export (a library's public API, dead-code roots)
+    scope: tuple[str, ...] | None = None  # restricted visibility, relative to the crate root
+
+    def visible_from(self, requester: Module) -> bool:
+        # Rust Reference, items.use.visibility and vis.access: a private binding is visible in the
+        # defining module and its descendants. pub(in ...) moves that boundary to an ancestor.
+        if self.public:
+            return True
+        scope = self.scope if self.scope is not None else self.module.path
+        return requester.crate is self.module.crate and requester.path[:len(scope)] == scope
 
 
 @dataclass
@@ -819,12 +828,17 @@ def _flatten_use(node, src: bytes, prefix: tuple[str, ...]) -> list[tuple[str, t
     return [(segs[-1], segs, False)] if segs and segs[-1] else []
 
 
+# Each step asks what a module binds, as seen from the module that wrote the path.
+_Lookup = tuple[Module, str, Module, bool, str]
+_Steps = Generator[_Lookup, tuple | None, tuple | None]
+
+
 class Resolver:
     """Rust path resolution over the workspace's module tree.
 
     Targets: ("module", Module) | ("item", Item) | ("variant", enum Item, name) | ("external", segments). A path
     starts at ``crate``/``$crate``, ``self``, ``super``, a global ``::name``, a name in the module's scope (items,
-    child modules, ``use`` bindings, glob imports; visibility is not checked), a dependency of the crate (a
+    child modules, visible ``use`` bindings, glob imports), a dependency of the crate (a
     workspace crate by package name, else external) or std/core/alloc.
     """
 
@@ -833,6 +847,7 @@ class Resolver:
         self.lib_of_package = {c.package: c for c in st.crates if c.kind == "lib"}
         self.root_of = {c.root: st.modules[c.root] for c in st.crates if c.root in st.modules}
         self.stats: dict[str, int] = defaultdict(int)
+        self._answers: dict[tuple, tuple | None] = {}
 
     def crate_root(self, module: Module) -> Module:
         while module.parent is not None:
@@ -850,13 +865,48 @@ class Resolver:
             return ("external", (name,))
         return None
 
-    def resolve(self, module: Module, segs: tuple[str, ...], seen: set | None = None, *, macro: bool = False,
-                ns: str = "any"):
+    def _run(self, path: _Steps) -> tuple | None:
+        """Visit each binding once per lookup, even when glob imports form diamonds or cycles.
+
+        As in import_resolver._module_binding, an open question has no answer yet. A nested miss
+        may only mean its route back through an open module was cut. Keep only completed path
+        segments across lookups, including misses. The module tables live for this build.
+        """
+        visited: dict[tuple, tuple | None] = {}
+        stack: list[tuple[tuple | None, _Steps]] = [(None, path)]
+        answer = None
+        while stack:
+            key, steps = stack[-1]
+            try:
+                module, name, requester, macro, ns = steps.send(answer)
+            except StopIteration as done:
+                answer = done.value
+                stack.pop()
+                if key is not None:
+                    if len(stack) == 1:
+                        self._answers[key] = answer
+                        visited.clear()
+                    else:
+                        visited[key] = answer
+                continue
+            key = (id(module), name, id(requester), macro, ns)
+            if key in self._answers:
+                answer = self._answers[key]
+            elif key in visited:
+                answer = visited[key]
+            else:
+                visited[key] = answer = None
+                stack.append((key, self._in_module(module, name, requester, macro=macro, ns=ns)))
+        return answer
+
+    def resolve(self, module: Module, segs: tuple[str, ...], *, macro: bool = False, ns: str = "any"):
+        return self._run(self._path(module, segs, macro=macro, ns=ns))
+
+    def _path(self, module: Module, segs: tuple[str, ...], *, macro: bool = False, ns: str = "any") -> _Steps:
         """Resolve a path. ``ns`` is the namespace of the last segment: "type", "value" or "any" (a ``use``); every
         earlier segment names a module or a type (``search::run()`` is the module ``search``, not ``fn search``)."""
         if not segs:
             return None
-        seen = set() if seen is None else seen
         first, rest = segs[0], segs[1:]
         if first == "":
             if not rest:
@@ -869,8 +919,7 @@ class Resolver:
         elif first == "super":
             cur = ("module", module.parent or module)
         else:
-            cur = (self.in_module(module, first, seen, macro=macro and not rest, ns=ns if not rest else "type")
-                   or self.extern(module, first))
+            cur = (yield module, first, module, macro and not rest, ns if not rest else "type") or self.extern(module, first)
         for i, seg in enumerate(rest):
             if cur is None:
                 return None
@@ -880,13 +929,16 @@ class Resolver:
             if seg == "self":
                 continue
             last = i == len(rest) - 1
-            cur = self.member(cur, seg, seen, macro=macro and last, ns=ns if last else "type")
+            cur = yield from self._member(cur, seg, module, macro=macro and last, ns=ns if last else "type")
         return cur
 
-    def member(self, target, seg: str, seen: set, *, macro: bool = False, ns: str = "any"):
+    def member(self, target, seg: str, requester: Module, *, macro: bool = False, ns: str = "any"):
+        return self._run(self._member(target, seg, requester, macro=macro, ns=ns))
+
+    def _member(self, target, seg: str, requester: Module, *, macro: bool, ns: str) -> _Steps:
         kind = target[0]
         if kind == "module":
-            return self.in_module(target[1], seg, seen, macro=macro, ns=ns)
+            return (yield target[1], seg, requester, macro, ns)
         if kind == "external":
             return ("external", (*target[1], seg))
         if kind == "item":
@@ -903,16 +955,8 @@ class Resolver:
                     return ("variant", it, seg)
         return None
 
-    def in_module(self, module: Module, name: str, seen: set, *, macro: bool = False, ns: str = "any"):
-        """``seen`` holds the lookups on the current resolution stack (a re-export cycle ends there)."""
-        key = (id(module), name, macro, ns)
-        if key in seen or len(seen) > 48:
-            return None
-        seen.add(key)
-        try:
-            return self._in_module(module, name, seen, macro=macro, ns=ns)
-        finally:
-            seen.discard(key)
+    def in_module(self, module: Module, name: str, *, macro: bool = False, ns: str = "any"):
+        return self.member(("module", module), name, module, macro=macro, ns=ns)
 
     @staticmethod
     def _pick(items: list[Item], ns: str) -> Item | None:
@@ -922,7 +966,7 @@ class Resolver:
             return next((i for i in items if i.kind not in _TYPE_KINDS), None) or (items[0] if items else None)
         return items[0] if items else None
 
-    def _in_module(self, module: Module, name: str, seen: set, *, macro: bool = False, ns: str = "any"):
+    def _in_module(self, module: Module, name: str, requester: Module, *, macro: bool, ns: str) -> _Steps:
         if macro:
             items = module.items.get(name + "!")
             if items:
@@ -934,8 +978,8 @@ class Resolver:
             if ns != "value" and name in module.children:
                 return ("module", module.children[name])
         for use in module.uses:
-            if not use.glob and use.name == name:
-                t = self.resolve(use.module, use.path, seen, macro=macro, ns=ns)
+            if not use.glob and use.name == name and use.visible_from(requester):
+                t = yield from self._path(use.module, use.path, macro=macro, ns=ns)
                 if t is not None:
                     return t
         if not macro and ns == "any":
@@ -943,10 +987,10 @@ class Resolver:
             if items:
                 return ("item", items[0])
         for use in module.uses:
-            if use.glob:
-                t = self.resolve(use.module, use.path, seen, ns="type")
+            if use.glob and use.visible_from(requester):
+                t = yield from self._path(use.module, use.path, ns="type")
                 if t is not None and t[0] == "module":
-                    found = self.in_module(t[1], name, seen, macro=macro, ns=ns)
+                    found = yield t[1], name, requester, macro, ns
                     if found is not None:
                         return found
                 elif t is not None and t[0] == "item" and t[1].kind == "enum" and ns != "type":
@@ -1289,12 +1333,26 @@ class _Emitter:
             alias = decl.child_by_field_name("alias")
             if name is None or self.t(name) == "self":
                 return []
-            return [Use(self.t(alias or name), ("", self.t(name)), False, module, self.rf.path, line)]
-        arg = decl.child_by_field_name("argument")
-        if arg is None:
-            return []
-        public = self._vis(decl) == "pub"
-        return [Use(n, p, g, module, self.rf.path, line, public=public) for n, p, g in _flatten_use(arg, self.src, ())]
+            bindings = [(self.t(alias or name), ("", self.t(name)), False)]
+        else:
+            arg = decl.child_by_field_name("argument")
+            if arg is None:
+                return []
+            bindings = _flatten_use(arg, self.src, ())
+        visibility = next((c for c in decl.named_children if c.type == "visibility_modifier"), None)
+        public = visibility is not None and self.t(visibility) == "pub"
+        scope = module.path
+        if visibility is not None and not public:
+            # Rust Reference vis.scoped: the restriction names the module itself or an ancestor.
+            path = next((c for c in visibility.named_children if not c.is_extra), None)
+            for segment in _segs(path, self.src):
+                if segment == "crate":
+                    scope = ()
+                elif segment == "super":
+                    scope = scope[:-1]
+                elif segment != "self":
+                    scope = (*scope, segment)
+        return [Use(n, p, g, module, self.rf.path, line, public=public, scope=scope) for n, p, g in bindings]
 
     def _type_path(self, ty) -> tuple[str, ...] | None:
         """Path segments of a (self or trait) type: ``&mut foo::Bar<T>`` -> (foo, Bar); None for non-path types."""

@@ -26,6 +26,11 @@ Qualified names are Rust paths with the crate name: `mini_redis::db::Db::get`, `
 - **Paths resolve over that tree:** `crate`, `self`, `super`, items, child modules, `use` bindings, globs, enum
   variants, then the crate's Cargo dependencies and `std`/`core`/`alloc`. Types and values are separate
   namespaces, so `search::run` names the module `search` even next to a `fn search`.
+- **Glob imports** follow Rust's [import visibility](https://doc.rust-lang.org/reference/items/use-declarations.html#use-visibility)
+  and [module access rules](https://doc.rust-lang.org/reference/visibility-and-privacy.html#vis.access).
+  A private import is visible to the module and its descendants. A restricted import such as `pub(super) use`
+  widens that scope to the named ancestor and its descendants. Lookup follows a shared route once and
+  remembers the answer for this build, including when the name is absent.
 
 ## How method calls are resolved
 

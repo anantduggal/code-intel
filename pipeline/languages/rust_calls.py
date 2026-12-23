@@ -776,7 +776,7 @@ class CallTracer:
             return item
         t = self.via_uses(name, frame, "value")
         if t is None:
-            t = self.res.in_module(frame.module, name, set(), ns="value")
+            t = self.res.in_module(frame.module, name, ns="value")
         return t[1] if t is not None and t[0] == "item" else None
 
     def via_uses(self, name: str, frame: Frame, ns: str):
@@ -789,7 +789,7 @@ class CallTracer:
             if use.glob:
                 t = self.res.resolve(use.module, use.path, ns="type")
                 if t is not None and t[0] == "module":
-                    found = self.res.in_module(t[1], name, set(), ns=ns)
+                    found = self.res.member(t, name, frame.module, ns=ns)
                     if found is not None:
                         return found
         return None
@@ -872,7 +872,7 @@ class CallTracer:
         rest = tuple(segs[1:])
         cur = t
         for i, seg in enumerate(rest):
-            cur = self.res.member(cur, seg, set(), ns="value" if i == len(rest) - 1 else "type")
+            cur = self.res.member(cur, seg, frame.module, ns="value" if i == len(rest) - 1 else "type")
             if cur is None:
                 break
         return cur
@@ -915,7 +915,7 @@ class CallTracer:
         return None
 
     def _macro_by_use(self, text: str, frame: Frame):
-        t = self.via_uses(text, frame, "any") or self.res.in_module(frame.module, text, set(), macro=True)
+        t = self.via_uses(text, frame, "any") or self.res.in_module(frame.module, text, macro=True)
         return t[1] if t is not None and t[0] == "item" and t[1].kind == "macro" else None
 
     def _macro_use_mod(self, text: str, frame: Frame):
@@ -1541,7 +1541,7 @@ class CallTracer:
         """The struct a call of ``name`` constructs, when ``name`` is a tuple struct's."""
         item = frame.locals.get(name) or (callee if callee is not None else None)
         if item is None:
-            t = self.res.in_module(frame.module, name, set(), ns="value")
+            t = self.res.in_module(frame.module, name, ns="value")
             item = t[1] if t is not None and t[0] == "item" else None
         if item is not None and item.kind in ("struct", "union"):  # tuple struct constructor
             return Ty("item", item)
@@ -1811,7 +1811,7 @@ class CallTracer:
         item = frame.locals.get(name)
         if item is not None:
             return ("item", item)
-        return self.via_uses(name, frame, "value") or self.res.in_module(frame.module, name, set(), ns="value")
+        return self.via_uses(name, frame, "value") or self.res.in_module(frame.module, name, ns="value")
 
     def match_value(self, match, src: bytes, frame: Frame, cache) -> Ty | None:
         if match is None or match.type != "match_expression":

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import subprocess
 import textwrap
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
-from pipeline.languages.rust import RustPlugin, _args, _norm, discover_crates
+from pipeline.languages.rust import Crate, Item, Module, Resolver, RustPlugin, Use, _args, _norm, _RepoState, discover_crates
 
 FILES = {
     "Cargo.toml": """
@@ -1110,6 +1111,196 @@ def test_no_language_rust_and_incremental_falls_back_on_rust_changes(tmp_path: P
     assert res.exit_code == 0, res.output
     assert "without incremental support" in res.output
     assert "crates/cart/src/pricing/rules.rs:markup:Function" in load_graph(db.parent).node_ids()
+
+
+def _lookup_modules(names: list[str]) -> tuple[_RepoState, dict[str, Module]]:
+    crate = Crate("lib", "lib", "lib", "lib.rs", "", {})
+    root = Module(crate, (), crate.root)
+    root.children = {name: Module(crate, (name,), crate.root, root) for name in names}
+    return _RepoState(crates=[crate], modules={crate.root: root}), root.children
+
+
+def _glob(source: Module, target: Module) -> None:
+    source.uses.append(Use("*", ("crate", *target.path), True, source, source.file, 1, public=True))
+
+
+def test_glob_lookup_visits_modules_once_and_keeps_missing_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two choices per layer double the number of routes while adding just two modules."""
+    layers = [[f"left{i}", f"right{i}"] for i in range(8)]
+    state, modules = _lookup_modules(["start", *(name for layer in layers for name in layer)])
+    previous = ["start"]
+    for layer in layers:
+        for src in previous:
+            for dst in layer:
+                _glob(modules[src], modules[dst])
+        previous = layer
+    resolver = Resolver(state)
+    visits = []
+    lookup = resolver._in_module
+
+    def count(module, name, *args, **kwargs):
+        if name == "Default":
+            visits.append(module.path)
+        return lookup(module, name, *args, **kwargs)
+
+    monkeypatch.setattr(resolver, "_in_module", count)
+    for _ in range(2):
+        assert resolver.resolve(modules["start"], ("Default",), ns="type") is None
+        assert len(visits) == len(modules)
+        assert set(visits) == {m.path for m in modules.values()}
+
+
+def test_glob_lookup_does_not_cache_a_partial_answer_from_a_cycle() -> None:
+    state, modules = _lookup_modules(["a", "b", "source"])
+    a, b, source = modules.values()
+    _glob(a, b)
+    _glob(b, a)
+    _glob(a, source)
+    item = Item("Widget", "struct", "widget", source)
+    source.items[item.name].append(item)
+    resolver = Resolver(state)
+    # Looking from a reaches b before the exit. A partial miss for b must not escape that search.
+    assert resolver.resolve(a, ("Widget",), ns="type") == ("item", item)
+    assert resolver.resolve(a, ("crate", "b", "Widget"), ns="type") == ("item", item)
+    assert resolver.resolve(b, ("Widget",), ns="type") == ("item", item)
+
+
+def test_glob_lookup_revisits_a_cycle_exit_through_a_second_import(tmp_path: Path) -> None:
+    """From a, looking for foo through b cuts off c -> a before finding source::foo.
+
+    The next glob needs that same c::foo to find gadget. Resolving imports before tracing
+    calls gives it a complete answer instead of the partial miss from the first route.
+    """
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    repo = _repo(tmp_path, {
+        "Cargo.toml": '[package]\nname = "cycle"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": """
+            pub mod a {
+                pub use crate::b::*;
+                pub use crate::source::*;
+                use foo::*;
+                use crate::c::foo::inner::*;
+                pub fn run() { gadget(); }
+            }
+            pub mod b { pub use crate::c::*; }
+            pub mod c { pub use crate::a::*; }
+            pub mod source { pub mod foo { pub mod inner { pub fn gadget() {} } } }
+        """,
+    })
+    db = tmp_path / "out" / "graph.db"
+    result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
+    assert result.exit_code == 0, result.output
+    assert ("src/lib.rs:a.run:Function", "src/lib.rs:source.foo.inner.gadget:Function") in _calls(load_graph(db.parent))
+
+
+def test_glob_lookup_separates_requesters_and_namespaces() -> None:
+    state, modules = _lookup_modules(["parent", "other", "origin"])
+    parent, other, origin = modules.values()
+    child = Module(parent.crate, ("parent", "child"), parent.file, parent)
+    parent.uses.append(Use("*", ("crate", "origin"), True, parent, parent.file, 1))
+    item = Item("run", "fn", "run", origin)
+    origin.items["run"].append(item)
+    path = ("crate", "parent", "run")
+    resolver = Resolver(state)
+    for _ in range(2):
+        assert resolver.resolve(other, path, ns="value") is None
+        assert resolver.resolve(child, path, ns="type") is None
+        assert resolver.resolve(child, path, macro=True) is None
+        assert resolver.resolve(child, path, ns="value") == ("item", item)
+
+
+def test_glob_lookup_follows_a_long_reexport_chain() -> None:
+    state, modules = _lookup_modules([f"m{i}" for i in range(1100)])
+    chain = list(modules.values())
+    for src, dst in pairwise(chain):
+        _glob(src, dst)
+    item = Item("emit", "fn", "emit", chain[-1])
+    chain[-1].items[item.name].append(item)
+    assert Resolver(state).resolve(chain[0], ("emit",), ns="value") == ("item", item)
+
+
+@pytest.mark.parametrize("restriction", ["super", "in crate::group"])
+def test_glob_visibility_depends_on_the_requesting_module(tmp_path: Path, restriction: str) -> None:
+    """Siblings cannot import private names through a glob. Children can use their parent's private imports."""
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    repo = _repo(tmp_path, {
+        "Cargo.toml": '[package]\nname = "paths"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": """
+            mod hidden { pub fn select() {} }
+            mod exposed { pub fn select() {} }
+            pub mod parent {
+                use crate::hidden::*;
+                pub mod child {
+                    use super::*;
+                    pub fn inside() { select(); }
+                    pub fn qualified() { super::select(); }
+                }
+            }
+            mod consumer {
+                use crate::parent::*;
+                use crate::exposed::*;
+                fn outside() { select(); }
+                fn local() { use crate::parent::*; use crate::exposed::*; select(); }
+            }
+            mod group {
+                pub mod api { pub(super) use crate::hidden::*; }
+                mod sibling { use super::api::*; fn within() { select(); } }
+            }
+            mod client {
+                use crate::group::api::*;
+                use crate::exposed::*;
+                fn beyond() { select(); }
+            }
+        """.replace("pub(super)", f"pub({restriction})"),
+    })
+    db = tmp_path / "out" / "graph.db"
+    result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
+    assert result.exit_code == 0, result.output
+    calls = {(a.split(":")[1], b.split(":")[1]) for a, b in _calls(load_graph(db.parent))}
+    assert calls == {
+        ("parent.child.inside", "hidden.select"),
+        ("parent.child.qualified", "hidden.select"),
+        ("consumer.outside", "exposed.select"),
+        ("consumer.local", "exposed.select"),
+        ("group.sibling.within", "hidden.select"),
+        ("client.beyond", "exposed.select"),
+    }
+
+
+def test_glob_lookup_keeps_public_extern_crate_aliases(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    repo = _repo(tmp_path, {
+        "Cargo.toml": '[workspace]\nmembers = ["source", "facade", "client"]\n',
+        "source/Cargo.toml": '[package]\nname = "source"\nversion = "0.1.0"\n',
+        "source/src/lib.rs": "pub fn run() {}",
+        "facade/Cargo.toml": """
+            [package]
+            name = "facade"
+            version = "0.1.0"
+            [dependencies]
+            source = { path = "../source" }
+        """,
+        "facade/src/lib.rs": "pub extern crate source as api;",
+        "client/Cargo.toml": """
+            [package]
+            name = "client"
+            version = "0.1.0"
+            edition = "2021"
+            [dependencies]
+            facade = { path = "../facade" }
+        """,
+        "client/src/lib.rs": "use facade::*; pub fn call() { api::run(); }",
+    })
+    db = tmp_path / "out" / "graph.db"
+    result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
+    assert result.exit_code == 0, result.output
+    assert ("client/src/lib.rs:call:Function", "source/src/lib.rs:run:Function") in _calls(load_graph(db.parent))
 
 
 def test_discover_crates() -> None:
