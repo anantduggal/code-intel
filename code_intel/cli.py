@@ -46,7 +46,7 @@ from code_intel.freshness.status import record_update
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
 from code_intel.repo_config import find_config
-from code_intel.repo_top import repository_of
+from code_intel.repo_top import CODE_OR_FOLDER, how_to_build, repository_of
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
 from code_intel.synthesis.frontmatter import parse_frontmatter
 from code_intel.synthesis.index import FeatureIndex
@@ -98,7 +98,7 @@ def _validate_db(db: str) -> Path:
     """Resolve ``--db`` to the published revision and check it exists, exit with a helpful message if not."""
     db_path = resolve_graph(db)
     if not db_path.exists():
-        _fail(f"no graph at '{db_path}'.", f"build it first: code-intel build --repo <repo> --db {db}")
+        _fail(f"no graph at '{db_path}'.", f"build it first: {how_to_build(db)}")
     return db_path
 
 
@@ -262,7 +262,7 @@ def build(
 
     asked = Path(repo).resolve()
     repo_path = asked if config else repository_of(asked)
-    if click.get_current_context().get_parameter_source("repo") is ParameterSource.DEFAULT_MAP:
+    if click.get_current_context().get_parameter_source("repo") is ParameterSource.DEFAULT:
         asked = Path.cwd()
     if repo_path != asked:
         click.echo(f"{asked} is a folder of the repository {repo_path}: all of it is built", err=True)
@@ -949,11 +949,11 @@ def check(
     def _load(path: str) -> KnowledgeGraph:
         pickle_path = resolve_graph(path).parent / "graph.pickle"
         if not pickle_path.exists():
-            _fail(f"{pickle_path} not found.", f"build the graph first: code-intel build --repo <repo> --db {path}", code=2)
+            _fail(f"{pickle_path} not found.", f"build the graph first: {how_to_build(path)}", code=2)
         try:
             graph, _ = KnowledgeGraph.deserialize(pickle_path)
         except UnreadableGraph as exc:
-            _fail(f"{pickle_path} cannot be read: {exc}.", f"build the graph again: code-intel build --repo <repo> --db {path}", code=2)
+            _fail(f"{pickle_path} cannot be read: {exc}.", f"build the graph again: {how_to_build(path)}", code=2)
         return graph
 
     graph = _load(db)
@@ -999,7 +999,7 @@ def _report_check(
 @click.option("--repo", default=".", show_default=True, help="Repository root the graph was built from")
 @click.option("--db", default=None, help="Graph to document (default: <repo>/.code-intel/graph.db)")
 @click.option("--out", default="docs/code-intel", show_default=True, help="Output folder, relative to --repo unless absolute")
-@click.option("--module", "modules", multiple=True, metavar="PATH", help="Only this folder and its subfolders (repeatable)")
+@click.option("--module", "modules", multiple=True, metavar="PATH", type=CODE_OR_FOLDER, help="Only this folder and its subfolders (repeatable)")
 @click.option("--include-tests", is_flag=True, default=False, help="Also write pages for test folders")
 @click.option("--no-git", is_flag=True, default=False, help="Leave out owners and recent changes (no git log)")
 @click.option("--frontend", default="", help="Frontend repo root the graph mounted at frontend/ (for its docstrings and history)")
@@ -1023,9 +1023,10 @@ def docs(
     from code_intel.synthesis.module_docs import DocsOptions, LinkedFolder, generate_docs, load_graph
 
     repo_path = Path(repo).resolve()
-    db_path = resolve_graph(Path(db) if db else repo_path / DEFAULT_DB_PATH)
+    asked = Path(db) if db else repo_path / DEFAULT_DB_PATH
+    db_path = resolve_graph(asked)
     if not (db_path.parent / "graph.pickle").exists():
-        _fail(f"no graph at {db_path.parent / 'graph.pickle'}.", f"build it first: code-intel build --repo {repo} --db {db_path}")
+        _fail(f"no graph at {db_path.parent / 'graph.pickle'}.", f"build it first: {how_to_build(asked, repo_path)}")
     out_dir = (Path(out) if Path(out).is_absolute() else repo_path / out).resolve()
     if leads_out(repo_path, out):
         _fail(f"{out} is a link that leads out of the repository, to {out_dir}.", f"code-intel docs --repo {repo} --out {out_dir}, if you want the pages there")
@@ -1036,7 +1037,7 @@ def docs(
     try:
         graph = load_graph(db_path)
     except UnreadableGraph as exc:
-        _fail(f"{db_path.parent / 'graph.pickle'} cannot be read: {exc}.", f"build it again: code-intel build --repo {repo} --db {db_path}")
+        _fail(f"{db_path.parent / 'graph.pickle'} cannot be read: {exc}.", f"build it again: {how_to_build(asked, repo_path)}")
     try:
         result = generate_docs(graph, repo_path, out_dir, opts)
     except LinkedFolder as exc:

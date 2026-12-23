@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 import click
+from click.core import ParameterSource
 
 DEFAULT_DB = ".code-intel/graph.db"
 CONFIG_FILENAME = ".code-intel.toml"
+REPO_VARIABLE = "CODE_INTEL_REPO"
 
 
 def top_of(folder: Path) -> Path:
@@ -29,14 +33,20 @@ def top_of(folder: Path) -> Path:
     return Path(res.stdout.removesuffix("\n"))
 
 
+def git_env() -> dict[str, str]:
+    """The environment without what git sets for a hook: which repository it runs for, and how to read names."""
+    place = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX")
+    return {k: v for k, v in os.environ.items() if k not in place and not k.endswith("_PATHSPECS")}
+
+
 def repository_of(folder: Path) -> Path:
-    """What a command typed in *folder* is about: the nearest folder at or above it with a ``.code-intel.toml``, else the top of its
-    repository; *folder* itself where there is none."""
+    """What a command typed in *folder* is about: the nearest folder at or above it whose ``.code-intel.toml`` lists ``[[repos]]``, else
+    the top of its repository; *folder* itself where there is none."""
     try:
         top = top_of(folder)
     except ValueError:
         return folder
-    return next((f for f in _up_to(top, folder) if _has_config(f)), top)
+    return next((f for f in _up_to(top, folder) if _lists_repositories(f)), top)
 
 
 def graph_of(folder: Path, repository: Path) -> Path:
@@ -48,43 +58,146 @@ def _up_to(top: Path, folder: Path) -> list[Path]:
     return [f for f in (folder, *folder.parents) if f.is_relative_to(top)]
 
 
-def _has_config(folder: Path) -> bool:
+def _lists_repositories(folder: Path) -> bool:
     if not (folder / CONFIG_FILENAME).is_file():
         return False
     from code_intel.repo_config import find_config  # not at the top: it loads the walk of a repository, which most commands do without
 
-    return find_config(folder) is not None
+    try:
+        return (config := find_config(folder)) is not None and "repos" in tomllib.loads(config.read_text())
+    except (OSError, ValueError):
+        return True  # the build says what is wrong with it
 
 
 def _has_graph(folder: Path) -> bool:
     return (folder / DEFAULT_DB).exists() or (folder / DEFAULT_DB).with_name("CURRENT").exists()
 
 
+def not_of(repository: Path, db: str | Path) -> str:
+    """'' when the graph at *db* can be the *repository*'s, else the one that it says it is of. A checkout that was moved, copied or cloned
+    and a second worktree are the same project: git says so, and it is asked only where the recorded path is another one."""
+    from code_intel.freshness.revisions import graph_dir  # not at the top: a command without a graph does without
+
+    try:
+        manifest = json.loads((graph_dir(db) / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    recorded, commit = manifest.get("repo_root"), manifest.get("be_commit_sha")
+    if not recorded or Path(recorded) == repository.resolve():
+        return ""
+    if not (Path(recorded) / ".git").exists():  # gone, or a folder that lists several: a copy of it lists them, too
+        return recorded if _lists_repositories(Path(recorded)) and not _lists_repositories(repository) else ""
+    if commit and _git(repository, "cat-file", "-e", f"{commit}^{{commit}}") is not None:
+        return ""
+    here, there = (_first_commits(folder) for folder in (repository, Path(recorded)))
+    return recorded if here and there and not here & there else ""
+
+
+def _first_commits(folder: Path) -> set[str]:
+    """Those of its history; none where git does not have all of it."""
+    if (_git(folder, "rev-parse", "--is-shallow-repository") or "").strip() != "false":
+        return set()
+    return set((_git(folder, "rev-list", "--max-parents=0", "HEAD") or "").split())
+
+
+def _git(folder: Path, *args: str) -> str | None:
+    try:
+        res = subprocess.run(["git", *args], cwd=folder, env=git_env(), capture_output=True, check=False, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return res.stdout if res.returncode == 0 else None
+
+
+def how_to_build(db: str | Path, repository: Path | None = None) -> str:
+    """What to type for a graph at *db*, as short as it is true: the place of a repository's own graph needs no ``--db``, and the
+    repository one stands in no ``--repo``. Without a *repository* the place says it."""
+    state = Path(db).absolute().parent
+    repository = repository or (state.parent if state.name == Path(DEFAULT_DB).parent.name else None)
+    its_own = repository is not None and state == repository.absolute() / Path(DEFAULT_DB).parent
+    repo = f" --repo {repository or '<repo>'}" if repository != Path.cwd() else ""
+    return f"code-intel build{repo}" + ("" if its_own else f" --db {db}")
+
+
+def refuse_another(repository: Path, db: str | Path, build: str) -> None:
+    """Stop where the graph at *db* says that it is of another project than the *repository*; *build*: what to type then."""
+    if other := not_of(repository, db):
+        raise click.ClickException(
+            f"the graph in {Path(db).parent} is of another repository, {other}, not of {repository}.\n"
+            f"  Next: {build}, or say that the other one is meant: --repo {other}"
+        )
+
+
+class CodeName(click.types.StringParamType):
+    """The type of a parameter that names code in the graph: a symbol, a file, a node. A file typed for it is the one that lies in the
+    folder one stands in (:func:`as_meant`). A range of commits, a name or a text has another type and stays as it is typed.
+    *folders*: a folder can be meant, too."""
+
+    def __init__(self, *, folders: bool = False) -> None:
+        self.folders = folders
+
+
+CODE, CODE_OR_FOLDER = CodeName(), CodeName(folders=True)
+
+
 @dataclass(frozen=True)
-class Here:
-    """The folder that a command is typed in, and what it stands for when neither ``--repo`` nor ``--db`` says it."""
+class Stands:
+    """What a command is, for :func:`as_meant`."""
 
-    folder: Path
-    repository: Path
+    writes: bool = False  # where one stands: CODE_INTEL_REPO, which names the repository to answer about, does not move it
+    any_graph: bool = False  # it does not answer from the graph: another repository's in its place is no obstacle
 
-    def graph(self) -> str | None:
-        """The default of ``--db``. Beside a ``--repo`` that is another repository it is what the command itself says."""
-        ctx = click.get_current_context()
-        if self.is_meant(ctx):
-            return str(graph_of(self.folder, self.repository))
-        return next((p.default for p in ctx.command.params if p.name == "db" and isinstance(p.default, str)), None)
 
-    def is_meant(self, ctx: click.Context) -> bool:
-        named = ctx.params.get("repo") or next((p.value_from_envvar(ctx) for p in ctx.command.params if p.name == "repo"), None)
-        return named is None or repository_of(Path(str(named)).resolve()) == self.repository
+ANSWERS = Stands()  # it answers from a graph
+STANDS = "code_intel.stands"  # where the command group keeps it for the command that it calls
 
-    def path(self, word: str, *, folders: bool) -> str:
-        """A file that is typed as it lies from here (``routes.py``, ``../cart.py:12``), as the graph names it: from the repository's
-        top. *folders*: a bare word can be a folder, too. What does not lie here is left as it is: a symbol, or the graph's name."""
-        name, colon, rest = word.partition(":")
-        there = Path(os.path.normpath(self.folder / name))
-        a_path = "/" in name or name in (".", "..") or ("." in name and there.is_file()) or folders
-        if not name or not a_path or not there.exists() or not there.is_relative_to(self.repository):
+
+def graph_meant(folder: Path, *, any_graph: bool = False) -> tuple[Path, Path]:
+    """The repository that *folder* is in, and the nearest graph in it. The one place that chooses them, for the commands and the MCP
+    server. A graph that says it is of another project is refused, but for *any_graph*."""
+    repository = repository_of(folder)
+    db = graph_of(folder, repository)
+    if not any_graph:
+        refuse_another(repository, db, "code-intel build" if folder == Path.cwd() else how_to_build(db, repository))
+    return repository, db
+
+
+def as_meant(ctx: click.Context) -> dict[str, object]:
+    """What the parameters of a command mean from where one stands, those that mean something else than they say. It is worked out when all
+    of them are read, so their order does not matter: the repository, then its graph, then the names that are files here."""
+    stands, given = ctx.meta.get(STANDS), ctx.params
+    if not isinstance(stands, Stands) or not given.keys() & {"repo", "db"}:
+        return {}
+    here = Path.cwd()
+    typed = given.get("repo") if ctx.get_parameter_source("repo") is ParameterSource.COMMANDLINE else None
+    named = typed or (os.environ.get(REPO_VARIABLE) if "db" in given and not stands.writes else None)
+    folder = Path(str(named)).resolve() if named else here
+    out: dict[str, object] = {}
+    if "db" in given and ctx.get_parameter_source("db") is ParameterSource.DEFAULT:
+        repository, db = graph_meant(folder, any_graph=stands.any_graph)
+        if db != here / DEFAULT_DB:
+            out["db"] = str(db)
+    else:
+        repository = repository_of(folder)
+    if not typed and str(given.get("repo")) == "." and repository != here:
+        out["repo"] = type(given["repo"])(repository)
+    if repository_of(here) == repository:
+        for param in ctx.command.params:
+            if isinstance(param.type, CodeName) and (value := given[str(param.name)]):
+                words = [_from_here(here, repository, w, param.type.folders) for w in (value if isinstance(value, tuple) else (value,))]
+                out[str(param.name)] = tuple(words) if isinstance(value, tuple) else words[0]
+    return out
+
+
+def _from_here(here: Path, repository: Path, word: str, folders: bool) -> str:
+    """A file that lies in the folder *here* (``routes.py``, ``../cart.py:12``), as the graph names it: from the top of the *repository*. What
+    does not lie there stays as it is: a symbol, or a name of the graph's. A bare word without a suffix can be a symbol (``build``)."""
+    name, colon, rest = word.partition(":")
+    there = Path(os.path.normpath(here / name))
+    try:
+        lies_here = there.exists() if folders else there.is_file() and ("/" in name or "." in name)
+        if not name or not lies_here or not there.is_relative_to(repository):
             return word
-        named = there.relative_to(self.repository).as_posix()
-        return named + colon + rest if named != "." else "" if folders else word
+    except (OSError, ValueError):  # too long for a file's name, or with a character that none can have
+        return word
+    inside = there.relative_to(repository).as_posix()
+    return inside + colon + rest if inside != "." else ""

@@ -2,9 +2,11 @@
 
 import click
 
+from code_intel.repo_top import CODE
+
 
 @click.command("pack")
-@click.argument("symbol")
+@click.argument("symbol", type=CODE)
 @click.option("--depth", type=click.IntRange(1, 4), default=2, show_default=True, help="Incoming call hops.")
 @click.option("--budget", type=click.IntRange(min=200), default=600, show_default=True, help="Estimated tokens (4 characters each).")
 @click.option("--db", default=".code-intel/graph.db", show_default=True, help="Graph database path.")

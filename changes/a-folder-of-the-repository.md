@@ -1,6 +1,9 @@
-Fixed
+Changed
 
-- **`code-intel build`, `callers`, `impact` and all the others work in any folder of the repository.** Typed below its top, `build` said
-  that this is no git repository, and every question found no graph. Both take the repository's own now, as git's commands do, and a file
-  that is typed is the one that lies there: `dead routes.py`, `impact ../cart.py`. The nearest `.code-intel.toml` or graph on the way up is
-  the one that is meant. `--repo` and `--db` are taken as they are typed, and `build` and `setup` say it when they write further up.
+- **Every command works in any folder of a repository, on the graph of the repository it is about.** Typed below the top, `code-intel build`
+  said that this is no git repository, and every question found no graph. Now the repository is the nearest `.code-intel.toml` that lists
+  some, else git's, and a file that is typed is the one that lies there: `dead routes.py`, `impact ../cart.py`. And `--repo OTHER` without
+  `--db` means OTHER's own graph, wherever you stand: `build --repo OTHER` wrote it into the folder it was typed in, over the graph of
+  another repository, which then answered with OTHER's code. A graph that was built that way has to be built once more; the commands and the
+  MCP server no longer answer from it, they name both repositories and say what to type. Everything that answers from a graph reads
+  `CODE_INTEL_REPO`, too. `--db` is taken as it is typed.

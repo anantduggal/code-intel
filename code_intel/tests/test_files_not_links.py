@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -102,8 +103,12 @@ def test_a_hook_leaves_no_mark_where_a_link_leads(tmp_path, monkeypatch, where):
 
 @pytest.mark.parametrize("where", ["itself", "graphs/old/more", "grep_hook.refreshing"])
 def test_the_search_index_is_not_made_where_a_link_leads(tmp_path, monkeypatch, capsys, where):
-    started = []
-    monkeypatch.setattr(subprocess, "Popen", lambda argv, **_kw: started.append(argv))
+    started, start = [], subprocess.Popen
+
+    def popen(argv, **kw):  # the hook's refresh alone is caught; git is asked as ever
+        return started.append(argv) if argv[0] == sys.executable else start(argv, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
     repo, db = _repo(tmp_path)
     index = Path(grep_index.build_index(db, repo)["index"])
     pickle = db.parent / "graph.pickle"

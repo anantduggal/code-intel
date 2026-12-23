@@ -21,19 +21,17 @@ from pathlib import Path
 import click
 
 from code_intel.explorer.app import create_mcp_server
-from code_intel.freshness.revisions import resolve_graph
+from code_intel.freshness.revisions import resolve_graph, state_dir_of
 from code_intel.git_settings import for_reading
-
-_DEFAULT_DB_PATH = ".code-intel/graph.db"
+from code_intel.repo_top import graph_meant, how_to_build, refuse_another, repository_of
 
 
 @click.command("mcp-stdio")
 @click.option(
     "--db",
     envvar="CODE_INTEL_DB",
-    default=_DEFAULT_DB_PATH,
-    show_default=True,
-    help="Path to KuzuDB database directory (env CODE_INTEL_DB).",
+    default=None,
+    help="Path to KuzuDB database directory (env CODE_INTEL_DB; default: the graph of --repo, else of the repository one stands in).",
 )
 @click.option(
     "--repo",
@@ -47,8 +45,10 @@ _DEFAULT_DB_PATH = ".code-intel/graph.db"
     default=False,
     help="Enable verbose (DEBUG) logging.",
 )
-def cli(db: str, repo: str | None, verbose: bool) -> None:
+def cli(db: str | None, repo: str | None, verbose: bool) -> None:
     """Start the code-intelligence MCP server over stdio transport."""
+    named = Path(repo).resolve() if repo else None
+    given, db = db, db or str(graph_meant(named or Path.cwd())[1])
     db_path = resolve_graph(db)  # the published revision (or the legacy layout)
     if not db_path.exists():
         click.echo(
@@ -56,6 +56,10 @@ def cli(db: str, repo: str | None, verbose: bool) -> None:
             err=True,
         )
         sys.exit(1)
+    state = state_dir_of(db_path.resolve())
+    if given and state.name == ".code-intel" and (state.parent / ".git").exists():  # `code-intel setup` writes the path, no person
+        meant = repository_of(named) if named else state.parent
+        refuse_another(meant, db, how_to_build(state / "graph.db"))
 
     with for_reading():
         mcp = create_mcp_server(Path(db), verbose=verbose, repo_path=repo)  # follows the published revision (hot reload)
