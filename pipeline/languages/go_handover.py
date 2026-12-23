@@ -1,0 +1,242 @@
+"""Where Go code hands a value over as an interface: `return &NotFound{}` as an `error`, `serve(store)` for a `Store`.
+
+The place stops compiling when the type no longer has the methods the interface asks for, so it depends on each of them:
+a REFERENCES link to the method, and to the interface's own, with the interface in ``via_interface``. The places are
+those where the language assigns a value to a type (Go spec, "Assignability"), asserts one or satisfies a constraint. An
+interface of another module is left out, unless it is the standard library's: its methods cannot be seen.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, ClassVar
+
+from pipeline.languages.engine import text
+from pipeline.languages.go_parse import instantiated
+from pipeline.languages.go_types import ERROR, TYPE_PARAMETER, EitherOf, FuncOf, GoType, InterfaceOf, ListOf, ParamOf, StructOf, TypeRef
+
+if TYPE_CHECKING:
+    from tree_sitter import Node
+
+    from pipeline.languages.go import _CallWalker
+
+
+class Handover:
+    """The handing over in one file, seen by the walker that visits it."""
+
+    def __init__(self, walker: _CallWalker) -> None:
+        self.w, self.p = walker, walker.p
+        self._results: list[tuple[GoType | None, ...]] = []  # of the functions being walked, innermost last
+        self._done: set[tuple[str, str]] = set()  # (user, method)
+
+    def visit(self, n, user: str) -> None:
+        look = self._PLACES.get(n.type)
+        if look is not None:
+            look(self, n, user)
+
+    def enter(self, function: GoType | None) -> None:
+        self._results.append(function.results if isinstance(function, FuncOf) else ())
+
+    def leave(self) -> None:
+        self._results.pop()
+
+    def give(self, given: GoType | None, wanted: GoType | None, user: str, n, *, twin: bool = False) -> None:
+        """A value of type ``given``, in one build (``twin``) or in all, stands where one of type ``wanted`` is expected."""
+        if isinstance(wanted, TypeRef) and wanted.pkg == TYPE_PARAMETER:  # it takes its own values only: `T(x)` asks for no method
+            return
+        given, wanted = self.p.unaliased(given), self.p.unaliased(wanted)
+        if isinstance(given, EitherOf) or isinstance(wanted, EitherOf):
+            for each in given.types if isinstance(given, EitherOf) else (given,):
+                for asks in wanted.types if isinstance(wanted, EitherOf) else (wanted,):
+                    self.give(each, asks, user, n, twin=True)
+            return
+        named, wanted = wanted, self.p.underlying(wanted) if self._asks(wanted) else None
+        if not isinstance(given, TypeRef) or given == wanted or not isinstance(wanted, (TypeRef, InterfaceOf)):
+            return
+        via = named.written.lstrip(".") if isinstance(named, TypeRef) else "interface"
+        for name in self.p.method_set(wanted):
+            offered, asked = self.w.meant(given, name), self.w.meant(wanted, name)
+            for method, sure, _twin in [*offered, *asked] if offered != asked else ():
+                if (user, method) not in self._done:
+                    self._done.add((user, method))
+                    certain = 0.8 if sure and (not twin or any(method == m for m, _sure, _twin in asked)) else 0.5
+                    twin_of = {"build_twin": True} if certain < 0.8 else {}
+                    self.w.method_reference(user, method, certain, n, via_interface=via, **twin_of)
+
+    def _compared(self, a: GoType | None, b: GoType | None, user: str, n) -> None:
+        """One of two compared values must be assignable to the type of the other (Go spec, "Comparison operators")."""
+        for given, wanted in (a, b), (b, a):
+            interface = self.p.underlying(wanted) if self._asks(wanted) else None
+            if given is not None and isinstance(interface, (TypeRef, InterfaceOf)):
+                asked = self.p.method_set(interface)
+                if all(self.p.member_type(given, name, self.w.gf) is not None for name in asked):
+                    return self.give(given, wanted, user, n)
+
+    def _asks(self, t: GoType | None) -> bool:
+        """Whether a type is an interface whose methods are known, in one build at least."""
+        t = self.p.underlying(t)
+        if isinstance(t, EitherOf):
+            return any(map(self._asks, t.types))
+        return t == ERROR or self.p.is_interface(t)
+
+    def _values(self, exprs: list, wanted: Sequence[GoType | None], user: str) -> None:
+        """Values given to places of the wanted types; one call may give them all."""
+        if not any(self._asks(t) for t in wanted):
+            return
+        if len(exprs) == len(wanted):
+            for expr, t in zip(exprs, wanted, strict=True):
+                if self._asks(t):
+                    self.give(self.w.infer(expr), t, user, expr)
+        elif len(exprs) == 1:
+            for given, t in zip(self.w.infer_all(exprs[0]), wanted, strict=False):
+                self.give(given, t, user, exprs[0])
+
+    def _return(self, n, user: str) -> None:
+        if self._results:
+            self._values(_items(n.named_children[0]) if n.named_children else [], self._results[-1], user)
+
+    def _assignment(self, n, user: str) -> None:
+        self._values(_items(n.child_by_field_name("right")), [self.w.infer(e) for e in _items(n.child_by_field_name("left"))], user)
+
+    def _variable(self, n, user: str) -> None:
+        if n.child_by_field_name("type") is not None and n.child_by_field_name("value") is not None:
+            wanted = self.w.type_of(n.child_by_field_name("type"))
+            self._values(_items(n.child_by_field_name("value")), [wanted] * len(n.children_by_field_name("name")), user)
+
+    def _range(self, n, user: str) -> None:
+        if any(c.type == "=" for c in n.children):
+            for given, name in zip(self.w.ranged(n), _items(n.child_by_field_name("left")), strict=False):
+                self.give(given, self.w.infer(name), user, n)
+
+    def _received(self, n, user: str) -> None:
+        if any(c.type == "=" for c in n.children):
+            self.give(self.w.infer(n.child_by_field_name("right")), self.w.infer(_items(n.child_by_field_name("left"))[0]), user, n)
+
+    def _index(self, n, user: str) -> None:
+        over = self.p.underlying(self.w.infer(n.child_by_field_name("operand")))
+        if isinstance(over, ListOf):
+            self._values([n.child_by_field_name("index")], [over.key], user)
+
+    def _comparison(self, n, user: str) -> None:
+        if n.child_by_field_name("operator").type in ("==", "!="):
+            right = self.w.infer(n.child_by_field_name("right"))
+            if right is not None:
+                self._compared(self.w.infer(n.child_by_field_name("left")), right, user, n)
+
+    def _case(self, n, user: str) -> None:
+        switched = n.parent.child_by_field_name("value")
+        for value in _items(n.child_by_field_name("value")) if switched is not None else ():
+            self._compared(self.w.infer(value), self.w.infer(switched), user, value)
+
+    def _instance(self, n, user: str) -> None:
+        """`Cache[*Disk]`: each type argument satisfies its constraint."""
+        t = self.w.type_of(n)
+        for given, bound in zip(t.args, self.p.bounds(t), strict=False) if isinstance(t, TypeRef) else ():
+            self.give(given, bound, user, n)
+
+    def _send(self, n, user: str) -> None:
+        channel = self.p.underlying(self.w.infer(n.child_by_field_name("channel")))
+        if isinstance(channel, ListOf):
+            self._values([n.child_by_field_name("value")], [channel.elem], user)
+
+    def _assertion(self, n, user: str) -> None:
+        self.give(self.w.type_of(n.child_by_field_name("type")), self.w.infer(n.child_by_field_name("operand")), user, n)
+
+    def _literal(self, n, user: str) -> None:
+        self._elements(self.w.type_of(n.child_by_field_name("type")), n.child_by_field_name("body"), user)
+
+    def _elements(self, t: GoType | None, body, user: str) -> None:
+        """What a composite literal's braces hold; a nested one may leave its type out."""
+        shape = self.p.underlying(t)
+        fields = shape.fields if isinstance(shape, StructOf) else ()
+        if not fields and not isinstance(shape, ListOf):
+            return
+        for i, element in enumerate(_items(body)):
+            key, value = element.child_by_field_name("key"), element.child_by_field_name("value")
+            if key is not None and isinstance(shape, ListOf):
+                self._element(shape.key, key, user)
+            if fields:
+                wanted = dict(fields).get(text(key, self.w.src)) if key is not None else fields[i][1] if i < len(fields) else None
+            else:
+                wanted = shape.elem if isinstance(shape, ListOf) else None
+            self._element(wanted, value if key is not None else element, user)
+
+    def _element(self, wanted: GoType | None, element, user: str) -> None:
+        inner = element.named_children[0] if element is not None and element.named_children else None
+        if inner is not None and inner.type == "literal_value":
+            self._elements(wanted, inner, user)
+        elif inner is not None:
+            self._values([inner], [wanted], user)
+
+    def _call(self, n, user: str) -> None:
+        fn, args, written = (
+            n.child_by_field_name("function"),
+            _items(n.child_by_field_name("arguments")),
+            n.child_by_field_name("type_arguments"),
+        )
+        if fn is None or not (args or written):
+            return
+        converted = self.w.conversion(fn)
+        if converted is not None:
+            return self._values(args, converted, user)
+        if fn.type == "identifier" and self.w.is_builtin(fn):
+            name = text(fn, self.w.src)
+            first = self.p.underlying(self.w.infer(args[0])) if name in ("append", "delete") and args else None
+            if isinstance(first, ListOf):
+                self._values(args[1:], [first.elem if name == "append" else first.key] * (len(args) - 1), user)
+            return
+        types = _items(written)
+        called = self.p.underlying(self.w.infer(fn.child_by_field_name("operand") if fn.type == "index_expression" else fn))
+        if fn.type == "index_expression":
+            types = [fn.child_by_field_name("index")] if isinstance(called, FuncOf) else []
+            called = called if isinstance(called, FuncOf) else self.p.underlying(self.w.infer(fn))
+        self._arguments(called, args, types, user)
+
+    def _generic_call(self, n, user: str) -> None:
+        """`f[T](x)`, which reads as a conversion."""
+        named, written = self.w.generic_function(n), instantiated(n)
+        if named is not None and written is not None:
+            types = _items(written.child_by_field_name("type_arguments"))
+            self._arguments(self.w.declared(*named), [n.child_by_field_name("operand")], types, user)
+        else:
+            self._values([n.child_by_field_name("operand")], [self.w.type_of(n.child_by_field_name("type"))], user)
+
+    def _arguments(self, called: GoType | None, args: list, written: list, user: str) -> None:
+        if not isinstance(called, FuncOf):
+            return
+        chosen = [self.w.type_argument(node) for node in written]
+        for node, t, constraint in zip(written, chosen, called.type_params, strict=False):
+            self.give(t, constraint, user, node)
+        expected = [*chosen, *called.type_params[len(chosen) :]]
+
+        def asked(t: GoType | None) -> GoType | None:
+            return expected[t.index] if isinstance(t, ParamOf) and t.index < len(expected) else t
+
+        wanted = [asked(t) for t in called.params]
+        spread = bool(args) and args[-1].type == "variadic_argument"
+        if called.variadic and wanted and not spread:
+            last = called.params[-1]
+            given = len(self.w.infer_all(args[0])) if len(args) == 1 else len(args)  # one call may give all the values
+            wanted = [*wanted[:-1], *[asked(last.elem) if isinstance(last, ListOf) else None] * max(0, given - len(wanted) + 1)]
+        self._values(args, wanted, user)
+
+    _PLACES: ClassVar[dict[str, Callable[[Handover, Node, str], None]]] = {
+        "return_statement": _return,
+        "assignment_statement": _assignment,
+        "var_spec": _variable,
+        "send_statement": _send,
+        "type_assertion_expression": _assertion,
+        "composite_literal": _literal,
+        "call_expression": _call,
+        "type_conversion_expression": _generic_call,
+        "range_clause": _range,
+        "receive_statement": _received,
+        "index_expression": _index,
+        "binary_expression": _comparison,
+        "expression_case": _case,
+        "generic_type": _instance,
+    }
+
+
+def _items(n) -> list:
+    return [c for c in n.named_children if c.type != "comment"] if n is not None else []

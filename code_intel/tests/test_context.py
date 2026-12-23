@@ -7,6 +7,7 @@ the count header uses "Top N X" when truncated at _TOP_N, "X (N)" otherwise.
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
+from code_intel.dispatch import HeldFits
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.context import format_context
@@ -207,8 +208,11 @@ class TestContextBatching:
 class _FieldlessItems(ServingGraph):
     """A serving graph whose processes, heritage and used types are items with no fields: reading one raises."""
 
-    def __init__(self) -> None:  # no database behind it
-        pass
+    def __init__(self) -> None:  # no database behind it, and no interface
+        self.fits = HeldFits.of(KnowledgeGraph())
+
+    def callees(self, seeds: list[str]) -> list[tuple]:
+        return []
 
     def find_node(self, symbol_id: str) -> list[object]:
         row: list[object] = [None] * 17

@@ -34,6 +34,7 @@ from code_intel.review.signatures import (
     index_calls,
 )
 from code_intel.review.snapshot import Snapshot
+from pipeline.languages.go_build import build_condition, compiled_beside, head_of
 
 if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
@@ -590,9 +591,20 @@ def _reachable_from(ctx: Context, src_path: str, tgt: Node, home: Node | None) -
     if tgt.file_path in (home.file_path, src_path):
         return True
     path = PurePosixPath(tgt.file_path)
+    if path.suffix == ".go" and path.parent == PurePosixPath(home.file_path).parent:
+        # all files of a folder are one package: each build that has the file has to have one that declares the name
+        there = {n.file_path for n in ctx.hix.by_name.get(home.name, ()) if PurePosixPath(n.file_path).parent == path.parent and n.kind != NodeKind.METHOD}
+        seen = sorted(f for f in there if src_path.endswith("_test.go") or not f.endswith("_test.go"))
+        return bool(seen) and compiled_beside(_go_builds(ctx, src_path), tuple(_go_builds(ctx, f) for f in seen)) is True
     module = path.parent.name if path.stem == "__init__" else path.stem
     word = re.compile(rf"(?<![\w]){re.escape(module)}(?![\w])")
     return any(_IMPORT_LINE.match(ln) and word.search(ln) for ln in ctx.head.lines(src_path))
+
+
+def _go_builds(ctx: Context, path: str) -> str:
+    """When Go compiles a file, see build_condition."""
+    head, _package, cgo = head_of("\n".join(ctx.head.lines(path)))
+    return build_condition(path, head, cgo)
 
 
 _IMPORT_LINE = re.compile(r"^\s*(?:from\s+\S+\s+import\b|import\b)")
@@ -784,6 +796,8 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         for e in ctx.bix.incoming.get(sid, []):
             if e.source_id == sid or e.source_id.startswith(sid.rsplit(":", 1)[0] + "."):
                 continue  # a symbol's own members
+            if (e.metadata or {}).get("by_shape"):
+                continue  # its type fits by the methods it has, without a word about the interface: it needs none
             src_b = ctx.bix.nodes.get(e.source_id)
             if src_b is None or e.source_id in ctx.removed_ids:
                 continue
