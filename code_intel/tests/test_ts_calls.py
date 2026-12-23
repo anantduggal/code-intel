@@ -1287,6 +1287,82 @@ export function d(x = passed) { return x }
     assert _references(tmp_path, files) == {(user, "make", True) for user in ("inside", "a", "b", "c", "d")}
 
 
+def test_members_of_joined_types_and_of_several_bases(tmp_path: Path) -> None:
+    files = {
+        "types.ts": """import type { Far } from "far"
+export type Shown = { show: () => string } & { serial: number }
+export interface Seen { see(): void }
+export interface Held { hold(): void; see(): void }
+export type Both<T> = Seen & { show: () => T }
+export type Deep = { a: 1 } & ({ b: 2 } & Both<string>)
+export type Twice = Seen & Held
+export type Unsure = Far & { show(): void }
+export interface Many extends Seen, Held { own(): void }
+export interface Partly extends Far, Seen {}
+""",
+        "use.ts": """import type { Both, Deep, Held, Many, Partly, Seen, Shown, Twice, Unsure } from "./types"
+export function shown(x: Shown) { x.show() }
+export function both(x: Both<number>) { x.show(); x.see() }
+export function deep(x: Deep) { x.show(); x.see() }
+export function twice(x: Twice) { x.see(); x.hold() }
+export function unsure(x: Unsure) { x.show() }
+export function many(x: Many) { x.own(); x.see(); x.hold() }
+export function partly(x: Partly) { x.see() }
+export function inline(x: Seen & { more: 1 }) { x.see() }
+export function same(x: Seen & Seen) { x.see() }
+""",
+    }
+    assert _calls(tmp_path, files, "types.ts") == {
+        "shown": {"Shown.show"},
+        "both": {"Both.show", "Seen.see"},
+        "deep": {"Both.show", "Seen.see"},
+        "twice": {"Held.hold"},
+        "many": {"Many.own", "Seen.see", "Held.hold"},
+        "inline": {"Seen.see"},
+        "same": {"Seen.see"},
+    }
+    # both parts of Twice have it: two overloads, of which only the type checker can choose
+    assert _calls(tmp_path / "again", files, "types.ts", sure=False) == {"twice": {"Seen.see", "Held.see"}}
+
+
+def test_every_part_that_has_a_member_counts_however_the_types_are_joined(tmp_path: Path) -> None:
+    """TypeScript 6.0.3 takes A.load wherever a text is passed. Nobody can say what Far has, so nothing is said where C has the
+    member and Far may; Partly's own member is the one that is called, whatever Far has."""
+    files = {
+        "types.ts": """import type { Far } from "far"
+export interface A { load(id: string): void }
+export interface B { load(id: number): void }
+export interface C { load(id: boolean): void; only(): void }
+export type AB = A & B
+export type Flat = A & B & C
+export type Nested = AB & C
+export interface Named extends AB {}
+export type Deep = Named & C
+export interface Partly extends Far { mine(): void }
+export type Unsure = Partly & C
+""",
+        "use.ts": """import type { C, Deep, Flat, Named, Nested, Unsure } from "./types"
+export function flat(x: Flat) { x.load("item"); x.only() }
+export function nested(x: Nested) { x.load("item"); x.only() }
+export function named(x: Named) { x.load("item") }
+export function deep(x: Deep) { x.load("item"); x.only() }
+export function alone(x: C) { x.load(true) }
+export function unsure(x: Unsure) { x.load(true); x.only() }
+export function mine(x: Unsure) { x.mine() }
+""",
+    }
+    every = {"A.load", "B.load", "C.load"}
+    assert _calls(tmp_path, files, "types.ts") == {
+        "flat": {"C.only"},
+        "nested": {"C.only"},
+        "deep": {"C.only"},
+        "alone": {"C.load"},
+        "mine": {"Partly.mine"},
+    }
+    possible = {"flat": every, "nested": every, "named": every - {"C.load"}, "deep": every}
+    assert _calls(tmp_path / "again", files, "types.ts", sure=False) == possible
+
+
 def test_what_runs_at_load_is_used_though_nobody_reads_the_value(tmp_path: Path) -> None:
     files = {"main.ts": "function startServer() { return 1 }\nfunction unused() { return 1 }\nexport const server = startServer()\n"}
     status = {n.name: (n.metadata or {}).get("dead_status") for n in build_graph(tmp_path, files).iter_nodes()}

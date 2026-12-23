@@ -1,0 +1,2 @@
+In TypeScript, a call through a type written `A & B`, or through an interface with several bases, leads to the member of the
+part that declares it, and to a possible one in each part where several do. It had no link.

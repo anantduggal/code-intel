@@ -315,6 +315,19 @@ HISTORIES: dict[str, tuple[dict[str, str], list[Callable[[Repo], object]]]] = {
             lambda web: (web.git("rm", "-q", "-f", "src/a/useCount.ts"), web.write("src/pad0.ts", "export const pad0 = 1\n")),
         ],
     ),
+    "one part of a joined type changes in another file": (
+        {
+            "src/a.ts": "export interface A {\n  one(): number\n}\n",
+            "src/b.ts": "export interface B {\n  other(): number\n}\n",
+            "src/both.ts": 'import type { A } from "./a"\nimport type { B } from "./b"\n\nexport type Both = A & B\n',
+            "src/entry.ts": 'import type { Both } from "./both"\n\nexport function pay(it: Both) {\n  return it.two()\n}\n',
+        },
+        [
+            lambda web: web.write("src/b.ts", "export interface B {\n  two(): number\n}\n"),
+            lambda web: web.write("src/a.ts", "export interface A {\n  one(): number\n  two(): number\n}\n"),
+            lambda web: web.write("src/b.ts", "export interface B {\n  other(): string\n}\n"),
+        ],
+    ),
     "a module loaded by an exported require": (
         {
             "src/price.ts": "export function bill() { return 1 }\n",
