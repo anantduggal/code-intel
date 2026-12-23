@@ -39,7 +39,7 @@ import uvicorn
 
 from code_intel.commands import cli
 from code_intel.extras import has_extra
-from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh, worktrees_clean
+from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh
 from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, graph_dir, resolve_graph, state_of
 from code_intel.freshness.status import record_update
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
@@ -353,7 +353,7 @@ def _stored_graph_serves(
     if match == store.input_dir():
         no_op()  # --profile reports mode "noop"
         if verbose:
-            click.echo("  [  0.0s] Nothing changed since the last build (same commit, inputs and clean worktree) -- graph kept")
+            click.echo("  [  0.0s] Nothing changed since the last build (same commit, inputs and files) -- graph kept")
             click.echo("  [  0.0s] Incremental build complete")
         current = store.current()
         click.echo(f"Graph is current (revision {match.name}); nothing to build")
@@ -434,9 +434,7 @@ def _build_into(
             click.echo(f"  {not_read}")
 
     # ── Incremental build (Phase 46) ──
-    digest: str | None = inputs_digest(scan, frontend_root, no_language)
-    if not worktrees_clean(status, frontend_root):
-        digest = None  # a graph read from uncommitted edits is never the base of a no-op
+    digest = inputs_digest(scan, frontend_root, no_language) if status else None  # None where git gives no answer: never reused
 
     incremental_succeeded = False
     if incremental:

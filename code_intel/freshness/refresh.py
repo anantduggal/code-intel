@@ -7,9 +7,9 @@ indexes and manifest. The result equals a full build of the same tree on every s
 (decision 0041). When the change is too broad for this to pay, or a stored input is missing, it returns a `Fallback`
 naming why, and the caller runs a full build into the same staging directory.
 
-``matching_revision()`` is the check the build runs first: the same commit, the same inputs and a clean tree mean a
-stored graph already is what a build would produce. The published one means nothing to do; a kept older one (a switch
-back to a commit built before) only needs CURRENT pointed at it again.
+``matching_revision()`` is the check the build runs first: the same commit, the same inputs and the same files,
+committed or not, mean a stored graph already is what a build would produce. The published one means nothing to do; a
+kept older one (a switch back to a commit built before, an edit undone) only needs CURRENT pointed at it again.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ from pipeline.fingerprint import (
     create_manifest,
     source_states,
 )
-from pipeline.git_head import WorktreeStatus, worktree_status
+from pipeline.git_head import WorktreeStatus
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
 from pipeline.languages import load_plugins
@@ -196,16 +196,6 @@ def inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tu
     return h.hexdigest()[:32]
 
 
-def worktrees_clean(status: WorktreeStatus | None, frontend_root: Path | None) -> bool:
-    """Only a successful observation with no tracked edits permits reuse."""
-    if status is None or not status.clean:
-        return False
-    if frontend_root and frontend_root.exists():
-        frontend = worktree_status(frontend_root)
-        return frontend is not None and frontend.clean
-    return True
-
-
 def graph_is_current(
     repo_path: Path,
     db_path: Path,
@@ -215,11 +205,10 @@ def graph_is_current(
     scan: ScanContext,
     head: str | None = None,
 ) -> bool:
-    """True when the stored graph already is what a build would produce: same commit(s), same inputs, clean tree.
+    """True when the stored graph already is what a build would produce: same commit(s), same inputs, same files.
 
-    ``digest`` is None when the worktree is dirty now, and the manifest's is None when it was dirty at the last
-    build, so both builds must have read clean trees. Git does not report every edit (a file it was told to skip, the
-    target of a link), so the source files are compared with what the stored build read too.
+    Every file that the graph was made from is compared with what the stored build read of it (``source_states``), so
+    whether the edits are committed makes no difference. The commit counts for the history: what changed together.
     """
     if not digest or manifest.inputs_digest != digest:
         return False
@@ -237,8 +226,8 @@ def graph_is_current(
     now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
     if not changed_sources(manifest.read_files, now).is_empty or not changed_beside(manifest.read_files, now).is_empty:
         return False
-    # A hit can skip staging entirely. HEAD or the tracked files may have changed during the comparison.
-    return head is None or worktree_status(repo_path) == WorktreeStatus(head, True)
+    # HEAD may have moved during the comparison, and a hit skips staging, where it would be noticed.
+    return head is None or _git_rev_parse(repo_path) == head
 
 
 def matching_revision(
@@ -265,9 +254,9 @@ def matching_revision(
         scan = build_scan_context(repo_path, exclude, exclude_file, config)
     except ConfigError:
         return None  # the build reports it
-    frontend_root = Path(frontend) if frontend else None
-    if status is None or not worktrees_clean(status, frontend_root):
+    if status is None:  # git gives no answer: nothing is known, and the build says so
         return None
+    frontend_root = Path(frontend) if frontend else None
     digest = inputs_digest(scan, frontend_root, no_language)
     for path in candidates:
         manifest = BuildManifest.load(path)
@@ -296,7 +285,7 @@ def refresh(
 ) -> Fallback | None:
     """Bring the graph stored next to ``db_path`` up to date with the working tree; None when it is.
 
-    ``digest`` is the build's inputs digest (None when the worktree is dirty). ``disabled`` names the language
+    ``digest`` is the build's inputs digest. ``disabled`` names the language
     plug-ins switched off (--no-language, [languages]); the caller validates the names. ``ts`` is where the build
     reads TS/JS (``pipeline.ts_real_paths``). Exceptions propagate: the caller treats any of them as a fallback too.
     """
@@ -308,7 +297,7 @@ def refresh(
     if isinstance(manifest, Fallback):
         return manifest
     if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None):
-        log("Nothing changed since the last build (same commit, inputs and clean worktree) -- graph kept")
+        log("Nothing changed since the last build (same commit, inputs and files) -- graph kept")
         no_op()  # --profile reports mode "noop": no stage after read_cache ran
         log("Incremental build complete")
         return None
