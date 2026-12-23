@@ -224,6 +224,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Graphs of several projects can lie in one folder.** With `build --db graphs/one.db` and then `--db graphs/two.db`, a question on
+  `one.db` got the search, the project and the settings of `two.db`, and `build --incremental` built everything again. Each name
+  has a folder of its own now, `graphs/one.db.code-intel/`. `graph.db`, the default name, stays where it is.
+  - Graphs that are there are found, and the next build moves them.
 - **A symbol that live code only refers to is not reported as dead.** A constant that a function in use reads, or a function
   that is only passed on, was reported dead, though the graph has a link from its reader. Existing graphs are rebuilt once.
 - **`code-intel review` no longer says that a Python function is gone where it only moved.** After a move, the old file often
