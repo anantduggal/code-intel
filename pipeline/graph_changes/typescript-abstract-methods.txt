@@ -1,0 +1,2 @@
+In TypeScript, a method that an abstract class declares without a body is a symbol, as one of an interface is, and the calls
+through the class lead to it. They had no link.

@@ -642,7 +642,7 @@ def _build_method_node(
 
 def declared_method(member: Any, source: bytes, owner: Node) -> Node:
     """The Method node of a member that is a function by its declaration alone: a field with a function type
-    (``get!: Handler``) or a method of an interface."""
+    (``get!: Handler``) or a method of an interface or an abstract class."""
     meta = {k: v for k, v in (owner.metadata or {}).items() if k in ("exported", "default_export")}
     node = _build_method_node(member, source, owner.file_path, owner.name, meta)
     assert node is not None and node.metadata is not None  # a field always has a name

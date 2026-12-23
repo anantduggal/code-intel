@@ -114,6 +114,7 @@ _DECL_RANK = {
     NodeKind.TYPE_ALIAS: 5,
 }
 _UNKNOWN: tuple[Any, ...] = ("unknown",)
+_METHOD_SIGNATURES = frozenset({"method_signature", "abstract_method_signature"})
 # Subtrees no runtime call can sit in: type syntax and imports. The walk skips them (and leaves) because its cost is
 # per visited node: on TanStack query (510 files) this cut the walk's visits from 142k, with identical edges.
 _NO_CALLS = frozenset(
@@ -519,6 +520,8 @@ class TsCallTracer:
                 mname = _text(member.child_by_field_name("name"))
                 if not any(c.type in ("get", "set") for c in member.children):
                     info.functions.setdefault(mname, []).append(member)
+                    if member.type == "abstract_method_signature":
+                        info.typed.setdefault(mname, member)
                 ret = member.child_by_field_name("return_type")
                 if any(c.type == "get" for c in member.children) and ret is not None:
                     info.fields.setdefault(mname, ("ann", ret))
@@ -691,7 +694,7 @@ class TsCallTracer:
         t = ann.type
         if t in ("type_annotation", "parenthesized_type", "readonly_type"):
             return self.signatures_of(m, next(iter(ann.named_children), None), depth + 1)
-        if t in ("function_type", "method_signature"):
+        if t == "function_type" or t in _METHOD_SIGNATURES:
             return m, [ann.child_by_field_name("return_type")]
         if t == "union_type":
             found = [s for c in ann.named_children if (s := self.signatures_of(m, c, depth + 1)) is not None]
@@ -779,7 +782,7 @@ class TsCallTracer:
 
     def _functions_of(self, m: Module, ann: Any, depth: int) -> list[tuple[Module, Any]]:
         t = ann.type
-        if t in ("function_type", "method_signature", "function_signature"):
+        if t in ("function_type", "function_signature") or t in _METHOD_SIGNATURES:
             return [(m, ann)]
         if t in ("type_annotation", "parenthesized_type", "readonly_type", "union_type", "intersection_type", "constraint"):
             return self.functions_of([(m, c) for c in ann.named_children if c.type != "comment"], depth + 1)
@@ -974,7 +977,7 @@ class TsCallTracer:
         and they call members of the unchanged ones."""
         if name not in c.signatures:
             member = c.typed.get(name)
-            declared = member if member is None or member.type == "method_signature" else member.child_by_field_name("type")
+            declared = member if member is None or member.type in _METHOD_SIGNATURES else member.child_by_field_name("type")
             c.signatures[name] = self.signatures_of(c.module, declared)
         return c.signatures[name]
 
@@ -1171,8 +1174,8 @@ class TsCallTracer:
 
     def _add_typed_members(self, files: set[str] | None) -> None:
         """A field of a class, interface or object type whose declared type is a function type (``get!: Handler``) is a
-        method of it, as is a method an interface declares. The type may be declared in another file, so this runs once
-        every file is parsed and before any call is traced."""
+        method of it, as is a method that an interface or an abstract class declares. The type may be declared in another
+        file, so this runs once every file is parsed and before any call is traced."""
         from pipeline.ts_parser import declared_method
 
         for path in sorted(self.nodes_by_file):
@@ -1978,7 +1981,7 @@ class _Walker:
                 for c in self.tr._chain(ty[1], member_name) if ty and ty[0] == "class" else ():
                     member = c.typed.get(member_name)
                     if member is not None:
-                        out.append((c.module, member if member.type == "method_signature" else member.child_by_field_name("type")))
+                        out.append((c.module, member if member.type in _METHOD_SIGNATURES else member.child_by_field_name("type")))
                         break
             return out
         return []

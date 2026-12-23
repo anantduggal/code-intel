@@ -1363,6 +1363,45 @@ export function mine(x: Unsure) { x.mine() }
     assert _calls(tmp_path / "again", files, "types.ts", sure=False) == possible
 
 
+def test_a_method_an_abstract_class_declares_is_a_symbol(tmp_path: Path) -> None:
+    files = {
+        "a.ts": """export abstract class Box {
+  abstract pay(to: string): Box
+  abstract get size(): number
+  protected abstract make(): Bill
+  run(): Box { return this.pay("a") }
+  bill() { this.make().send() }
+}
+export class Bill { send() {} }
+export class Real extends Box { pay(to: string) { return this } make() { return new Bill() } get size() { return 1 } }
+export abstract class Part extends Box { run() { return super.run() } }
+""",
+        "use.ts": """import { Box, Part, Real } from "./a"
+export function base(b: Box) { b.pay("a") }
+export function real(b: Real) { b.pay("a") }
+export function part(b: Part) { b.pay("a").run() }
+""",
+        "take.ts": """import type { Bill } from "./a"
+export abstract class Taker { abstract take(bill: Bill): void }
+export const written: Taker = { take(bill) { bill.send() } }
+""",
+    }
+    graph = build_graph(tmp_path, files)
+    calls = {
+        (e.source_id.split(":")[1], e.target_id.split(":")[1])
+        for e in graph.iter_edges()
+        if e.type == EdgeType.CALLS and e.confidence >= 0.7
+    }
+    assert {
+        ("Box.run", "Box.pay"), ("Box.bill", "Box.make"), ("Box.bill", "Bill.send"), ("base", "Box.pay"), ("real", "Real.pay"),
+        ("part", "Box.pay"), ("part", "Box.run"), ("Part.run", "Box.run"),
+    } <= calls  # fmt: skip
+    assert [e for e in graph.iter_edges() if e.source_id.startswith("take.ts:") and e.target_id == "a.ts:Bill.send:Method"]
+    declared = {n.name: n for n in graph.iter_nodes() if n.id.split(":")[1] in ("Box.pay", "Box.make")}
+    assert declared["pay"].start_line == 2 and graph.get_node("a.ts:Box.size:Method") is None
+    assert not [n.id for n in declared.values() if (n.metadata or {}).get("dead_status") == "dead"]
+
+
 def test_what_runs_at_load_is_used_though_nobody_reads_the_value(tmp_path: Path) -> None:
     files = {"main.ts": "function startServer() { return 1 }\nfunction unused() { return 1 }\nexport const server = startServer()\n"}
     status = {n.name: (n.metadata or {}).get("dead_status") for n in build_graph(tmp_path, files).iter_nodes()}
