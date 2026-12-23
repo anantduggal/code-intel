@@ -243,10 +243,11 @@ def _write_manifest(
     output_dir: Path,
     pickle_checksum: str,
 ) -> None:
-    from pipeline.fingerprint import create_manifest
+    from pipeline.fingerprint import commits_of, create_manifest
 
     manifest = create_manifest(_root_repository(workspace).root, None, graph.node_count, graph.edge_count, symtab)
     manifest.repo_root = str(config_dir.resolve())  # the workspace folder: its .code-intel.toml names every repository
+    manifest.repo_commits = commits_of(r.root for r in workspace.repos)
     manifest.pickle_checksum = pickle_checksum
     manifest.path_filter = _workspace_fingerprint(workspace, scans)
     manifest.excluded = _excluded(scans)

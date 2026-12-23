@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from code_intel.freshness.revisions import LinkedState, refuse_links
 from code_intel.mcp.formatting import format_symbol_ref
-from code_intel.mcp.staleness import check_staleness
+from code_intel.mcp.staleness import staleness_note
 
 if TYPE_CHECKING:  # imported lazily: only calls that pass the gate pay for them
     from code_intel.db import KuzuAdapter
@@ -325,17 +325,13 @@ def _defines_one_of(doc_id: str, wanted: set[str]) -> bool:
 def _staleness_banner(project_dir: str, db_path: Path) -> str:
     """A warning that the graph is behind HEAD, shown once per project (a marker file remembers it); else ``""``.
     Where a link would lead the marker away none is made, and the warning comes each time."""
-    is_stale, commits_behind = check_staleness(project_dir, db_path)
-    if not is_stale:
-        return ""
     warned_marker = Path(project_dir) / ".code-intel" / ".staleness_warned"
-    if warned_marker.exists():
+    if warned_marker.exists() or not (note := staleness_note(db_path, project_dir)):
         return ""
     with contextlib.suppress(LinkedState):
         refuse_links(warned_marker.parent)
         warned_marker.touch()
-    advice = "" if commits_behind <= 20 else " Consider running `code-intel build` to refresh."
-    return f"Warning: Graph is {commits_behind} commits behind HEAD.{advice}\n\n"
+    return f"{note}\n\n"
 
 
 def _graph_context(db_path: Path, symbol_ids: list[str]) -> str:

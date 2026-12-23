@@ -45,11 +45,10 @@ from code_intel.mcp.descriptions import (
 )
 from code_intel.mcp.envelope import Status, ref_error, tool_error
 from code_intel.mcp.flagged import REVIEW_CONTEXT_DESCRIPTION, Flagged, load_review_context, review_context_reply
-from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState
+from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphMCP, GraphState, ServerSettings
 from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.resources import register_resources
 from code_intel.mcp.serving import ServingGraph, serving_graph
-from code_intel.mcp.staleness import check_staleness, format_staleness_header
 from code_intel.mcp.surface import REVIEW_TOOL, compact_tools, enabled_tools, prune_tools
 from code_intel.mcp.surface import instructions as surface_instructions
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
@@ -149,11 +148,7 @@ def register_tools(
     # Each revision registers fresh closures, so an in-flight request keeps
     # its own graph and symbol index even when the next server is ready.
     graph = serving_graph(adapter)
-    # -- Compute staleness once (cached as closure variable) --
     staleness_header = ""
-    if repo_path and db_path:
-        is_stale, commits_behind = check_staleness(repo_path, db_path)
-        staleness_header = format_staleness_header(is_stale, commits_behind)
 
     # -- Load BM25 index (graceful degradation if not found) --
     bm25_index: BM25Index | None = None
@@ -747,21 +742,22 @@ def create_mcp_server(
         served |= {REVIEW_TOOL}
     if not _intent_tools_status()[0]:
         served = served - {"query_intent", "link_doc", "query_feature"}
-    settings: dict[str, Any] = {
+    settings: ServerSettings = {
         "name": _MCP_NAME,
         "instructions": surface_instructions(served),
         "stateless_http": True,
         "transport_security": transport_security,
     }
     if adapter is not None:  # a shared adapter pins the server to that database
-        mcp = FastMCP(**settings)
-        register_tools(mcp, adapter, repo_path=repo_path, db_path=resolve_graph(db_path))
+        pinned = resolve_graph(db_path)
+        mcp = GraphMCP(pinned, repo_path, **settings)
+        register_tools(mcp, adapter, repo_path=repo_path, db_path=pinned)
         return mcp
 
     def load(path: Path, rev: str | None) -> GraphState:
         revision_adapter = KuzuAdapter(path)
         revision_adapter.init_db(read_only=True)
-        inner = FastMCP(name=_MCP_NAME)
+        inner = GraphMCP(path, repo_path, name=_MCP_NAME)
         register_tools(inner, revision_adapter, repo_path=repo_path, db_path=path)
         return GraphState(db_path=path, rev=rev, adapter=revision_adapter, mcp=inner)
 

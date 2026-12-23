@@ -17,6 +17,9 @@ from code_intel.gitref import why_git_failed
 
 DEFAULT_TIMEOUT_S = 30.0
 
+#: For the environment of a git call that asks about a commit the clone may lack: a partial clone would download it.
+NO_DOWNLOAD = {"GIT_NO_LAZY_FETCH": "1"}
+
 
 class GitError(RuntimeError):
     """git failed, is missing, or ran out of time (``timed_out``)."""
@@ -37,11 +40,13 @@ def git_env(git_dir: str | Path | None = None) -> dict[str, str]:
 
 
 def run_git(cwd: str | Path, *args: str, timeout: float = DEFAULT_TIMEOUT_S, git_dir: str | Path | None = None,
-            ok: tuple[int, ...] = (0,)) -> str:
-    """stdout of ``git <args>`` run in ``cwd``; :class:`GitError` on timeout or an exit status that is not in ``ok``."""
+            ok: tuple[int, ...] = (0,), download: bool = True) -> str:
+    """stdout of ``git <args>`` run in ``cwd``; :class:`GitError` on timeout or an exit status that is not in ``ok``.
+    Without ``download`` a partial clone does not fetch the objects it lacks."""
+    env = git_env(git_dir) if download else {**git_env(git_dir), **NO_DOWNLOAD}
     try:
         proc = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=str(cwd), capture_output=True,
-                              text=True, timeout=timeout, env=git_env(git_dir), errors="replace", check=False)
+                              text=True, timeout=timeout, env=env, errors="replace", check=False)
     except subprocess.TimeoutExpired as exc:
         raise GitError(f"git {args[0] if args else ''} took over {timeout:g} s", timed_out=True) from exc
     except (OSError, subprocess.SubprocessError) as exc:
@@ -59,3 +64,12 @@ def repo_top(path: str | Path) -> Path | None:
         return Path(run_git(start, "rev-parse", "--show-toplevel", timeout=10).strip())
     except GitError:
         return None
+
+
+def has_commit(repo: str | Path, sha: str, timeout: float = 10) -> bool:
+    """Whether the commit is in the clone ``repo`` itself: a partial clone would download what it lacks to answer."""
+    try:
+        run_git(repo, "cat-file", "-e", f"{sha}^{{commit}}", timeout=timeout, download=False)
+    except GitError:
+        return False
+    return bool(sha)

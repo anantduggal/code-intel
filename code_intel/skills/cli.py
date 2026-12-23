@@ -22,7 +22,7 @@ import click
 @click.option("--limit", default=40, show_default=True, help="Lines shown per section")
 @click.option("--pick", type=int, default=None, help="Choose candidate N when the name is ambiguous")
 @click.option("--db", default=".code-intel/graph.db", show_default=True, help="Graph database path")
-@click.option("--repo", default=".", show_default=True, help="Repository root to search")
+@click.option("--repo", default=".", show_default=True, help="Repository root to search; with --db, by default the one the build recorded")
 @click.option(
     "--name",
     "name_only",
@@ -49,18 +49,18 @@ def sites(
     graph calls with no text match. Use it for "who calls X", before renaming or removing X, and before changing X's
     signature. SYMBOL: a name, Class.method, path:line (the def holding that line) or a node id.
     """
-    from code_intel.cli_graph.commands import _emit_json, _note, _resolve_or_exit, open_graph
+    from code_intel.cli_graph.commands import _emit_json, _note, _resolve_or_exit, _source_root, _with_note, open_graph
     from code_intel.skills.report import render
     from code_intel.skills.sites import Mounts, find_sites
 
-    adapter = open_graph(db)
-    node_id = f"name:{symbol}" if name_only else _resolve_or_exit(adapter, symbol, pick, as_json)
+    adapter, repo = open_graph(db), _source_root(db, repo)
+    node_id = f"name:{symbol}" if name_only else _resolve_or_exit(adapter, symbol, pick, as_json, db, repo)
     root = Path(repo).resolve()
     result = find_sites(adapter, node_id, root, aliases=list(aliases), mounts=Mounts.of(Path(db), root))
     if as_json:
-        _emit_json(result.as_dict())
+        _emit_json(_with_note(result.as_dict(), db, repo))
         return
-    _note(db, repo, as_json)
+    _note(db, repo)
     click.echo(render(result, include_tests=include_tests, limit=limit), nl=False)
 
 
