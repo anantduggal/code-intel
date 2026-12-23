@@ -67,7 +67,7 @@ class RawCall:
     caller_file: str  # file_path of source file
     call_name: str  # Resolved callable name
     call_line: int  # 1-indexed source line
-    call_type: str  # "simple", "self_method", "self_attr_method", "attribute", "path" (``"shop.cart.total"``, as text; whole in receiver)
+    call_type: str  # "simple", "self_method", "self_attr_method", "attribute", "path" (``"shop.cart.total"``, as text; whole in receiver), "named" (``"total"``, as text)
     arg_count: int  # Number of arguments at the call site
     receiver: str | None  # For attribute calls: object name
     attr_chain: list[str] | None  # For self.client.method: ["client", "method"]
@@ -236,7 +236,7 @@ def _as_reference(edge: Edge, graph: KnowledgeGraph, read_only: bool = False, on
     meta = edge.metadata or {}
     if meta.get("resolution_tier") == _FUZZY_TIER or edge.source_id == edge.target_id:
         return None
-    if meta.get("call_type") == "path":
+    if meta.get("call_type") in ("path", "named"):
         return edge
     if not edge.target_id.endswith((f":{NodeKind.FUNCTION}", f":{NodeKind.METHOD}")):
         return None
@@ -1192,7 +1192,7 @@ def _apply_closure(raws: list[RawCall], closure: _Closure) -> None:
         raw.local_defs = closure.defs or None
         if raw.call_type == "attribute" and raw.receiver_hint is None and raw.receiver not in (None, "self", "cls"):
             raw.receiver_hint = closure.hints.get(raw.receiver)
-        raw.on_own = raw.call_type in ("attribute", "self_method") and raw.receiver == closure.own != ""
+        raw.on_own = raw.call_type in ("attribute", "self_method", "named") and raw.receiver == closure.own != ""
 
 
 def _own_object(method: Any) -> str:
@@ -1443,11 +1443,13 @@ def _add_value_ref(node: Any, out: list[RawCall], source_node_id: str, file_path
     value = _in_value_position(node)
     if node.type == "string":
         path = _path_in(node) if value else None
-        if path is not None:
-            name = path.replace(":", ".").rpartition(".")[2]
+        name = path.replace(":", ".").rpartition(".")[2] if path is not None else ""
+        told = _told(node) if name == path and enclosing_class_id is not None else None  # its own object? ``on_own`` says so
+        if path is not None and (name != path or told is not None):
             out.append(RawCall(
                 caller_node_id=source_node_id, caller_file=file_path, call_name=name, call_line=node.start_point[0] + 1,
-                call_type="path", arg_count=0, receiver=path, attr_chain=None, enclosing_class_id=enclosing_class_id, as_value=True,
+                call_type="named" if name == path else "path", arg_count=0, receiver=told or path, attr_chain=None,
+                enclosing_class_id=enclosing_class_id, as_value=True,
             ))
         return
     if not value and not (node.type == "attribute" and _is_load(node)):
@@ -1459,14 +1461,23 @@ def _add_value_ref(node: Any, out: list[RawCall], source_node_id: str, file_path
 
 
 def _path_in(string: Any) -> str | None:
-    """The path that a string is, whole, in one of the two forms that ``pkgutil.resolve_name`` reads: ``"shop.cart.total"``, or
-    ``"shop.cart:total"`` with a colon after the module."""
+    """The name that a string is, whole, or the path, in one of the two forms that ``pkgutil.resolve_name`` reads: ``"shop.cart.total"``,
+    or ``"shop.cart:total"`` with a colon after the module."""
     parts = string.named_children
     if len(parts) != 3 or parts[1].type != "string_content" or parts[1].named_child_count:
         return None
     text = _node_text(parts[1])
     parts = text.replace(":", ".", 1).split(".")
-    return text if len(parts) > 1 and all(part.isidentifier() for part in parts) else None
+    return text if all(part.isidentifier() for part in parts) else None
+
+
+def _told(string: Any) -> str | None:
+    """``shop`` for a string that is an argument of a call of a method of it: ``shop.call_method("_render", context)``."""
+    holder = string.parent if string.parent.type != "keyword_argument" else string.parent.parent
+    call = holder.parent if holder is not None and holder.type == "argument_list" else None
+    function = call.child_by_field_name("function") if call is not None and call.type == "call" else None
+    owner = function.child_by_field_name("object") if function is not None and function.type == "attribute" else None
+    return _node_text(owner) if owner is not None and owner.type == "identifier" else None
 
 
 _STORES = {"assignment": "left", "for_statement": "left", "for_in_clause": "left", "as_pattern": "alias"}
@@ -3828,7 +3839,7 @@ def _resolve_call(
 ) -> Edge | None:
     """Resolve a single call through the 4-tier cascade. First match wins."""
     stats.total += 1
-    if call.call_type == "path":
+    if call.call_type in ("path", "named"):
         return _resolve_path(call, classes, stats)
     simple = call.call_type == "simple"
     # A bare name bound in the caller's own scope is that local binding, never a
@@ -3933,8 +3944,15 @@ def _resolve_call(
 
 
 def _resolve_path(call: RawCall, classes: _ClassResolver | None, stats: _ResolutionStats) -> Edge | None:
-    """What a path written as text names. It only may be used as one: nothing here says what is done with the text."""
-    target = classes.at_path(call.receiver) if call.receiver and classes is not None else None
+    """What a path written as text names, or a name that an object's own method is given. It only may be used as one: nothing here says
+    what is done with the text."""
+    target = None
+    if call.call_type == "named":
+        if call.on_own and call.enclosing_class_id is not None and classes is not None:
+            beside = classes.same_file.get((call.caller_file, call.call_name)) or ""  # a function beside a class that has none of the name
+            target = classes.lookup(call.enclosing_class_id, call.call_name) or (beside if beside.endswith(f":{NodeKind.FUNCTION}") else None)
+    elif call.receiver and classes is not None:
+        target = classes.at_path(call.receiver)
     if target is None or target == call.caller_node_id:
         stats.skipped += 1
         return None
