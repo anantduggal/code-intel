@@ -12,8 +12,8 @@ another language changing, a configuration change or a large edit can still requ
 `CODE_INTEL_REVIEW_AT_ONCE=1` opts into independent workers for distinct commits. This can use the
 memory of two builds at once. See [the snapshot decision](decisions/0087-refresh-review-snapshots.md).
 
-By default a model reviews the change over those facts, and code-intel checks every issue it raises
-([below](#the-model-review-the-default)). `--no-model` runs the graph checks alone, offline, for CI:
+By default a model reviews the change: a Claude model over those facts, and code-intel checks every issue it raises, or,
+where you are logged in to Codex, a Codex model that reads the files itself ([below](#the-model-review-the-default)). `--no-model` runs the graph checks alone, offline, for CI:
 
 ```
 $ code-intel review main...HEAD --no-model   # what the PR shows; also A..B, A (vs the working tree), or nothing
@@ -40,8 +40,10 @@ comment's report, read locally) run the checks by default; `--no-checks` turns t
 
 ## The model review (the default)
 
-With no flag, a model reviews the change, and code-intel gives it the evidence and checks what it says. ISSUES come
-first, then NOTES and a SUMMARY:
+With no flag, a model reviews the change. Where you are logged in to Codex it is a Codex model, which reads the files
+itself and is asked once ([`--backend codex`](#choosing-the-model)). Otherwise it is a Claude model: code-intel gives it the
+evidence and checks what it says, as the steps below describe. Before anything is sent, a line on stderr says which models
+get the change and at which company, the ones that check the issues too. For Claude, ISSUES come first, then NOTES and a SUMMARY:
 
 ```
 $ code-intel review 7a81527~1...7a81527
@@ -133,8 +135,16 @@ issues only.
 
 `--fail-on blocker|major|minor` exits 1 when an issue of that severity or worse remains.
 
-Choosing the model:
-- `--backend auto` uses the Anthropic API when `ANTHROPIC_API_KEY` is set, and the `claude` CLI otherwise.
+### Choosing the model
+
+- `--backend auto` (the default) takes the first that is there: Codex, when the `codex` CLI is logged in (`auth.json`,
+  `CODEX_API_KEY`, or a service of your own in its config); the Anthropic API, when `ANTHROPIC_API_KEY` is set; the
+  `claude` CLI. A review that needs the graph, a severity or a second answer (`--fail-on`, `--reach`, `--draws 2`,
+  `--checker auto` and others) goes to Claude first, and to Codex where there is no Claude. With `--checker claude` Codex
+  reviews and Claude checks. With `--model` alone the reviewer is always Claude. When the chosen reviewer fails, the
+  review stops and says why: it never asks another company's model to review instead. Codex checks a review by Claude where it
+  is installed; `--checker none` with `--backend api` (your key) or `--backend claude` (the CLI) keeps the change with
+  Claude.
 - The `claude` CLI runs in restricted mode (CLI 2.1.248 or later): it loads no settings file, neither yours nor the
   reviewed repository's `.claude` settings and hooks, and its file tools stay inside the folder it works in.
 - `--backend claude-agent` sends the same prompt to the `claude` CLI, which may also read the repository at the
@@ -298,7 +308,7 @@ such as `findings`, `issues` or `comments`. It runs the same last two stages on 
    Kept findings keep the reviewer's order, except that disputed and unreachable ones move after the others.
 
 `--checker codex` or `--checker claude` sends every finding to that model. `--checker none` or `--no-model` stops
-after grounding. The JSON lists `kept` and `dropped`, each finding whole with its `verify` reason and its `check`
+after grounding. Before a model is asked, a line on stderr names each one that gets the change and its company. The JSON lists `kept` and `dropped`, each finding whole with its `verify` reason and its `check`
 (`verdict`, `by`, `proof`, `severity`, `new`, `reachable`). Its `counts` cover each stage: findings, grounded, rejected
 (disputed), unverified, pre_existing, unreachable, kept, dropped. A
 union of two families' findings can be passed as one file, and each side is then checked by the other family.

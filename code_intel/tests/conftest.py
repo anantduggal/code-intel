@@ -162,6 +162,16 @@ def _no_program_that_asks_a_model(tmp_path_factory: pytest.TempPathFactory) -> I
         yield
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _no_login_of_this_machine(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """A test finds no login or settings of the person's own codex, also when it puts a stand-in for the program there."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("CODEX_HOME", str(tmp_path_factory.mktemp("codex-home")))
+        for name in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+            patch.delenv(name, raising=False)
+        yield
+
+
 @pytest.fixture(autouse=True)
 def _the_programs_a_test_names(request: pytest.FixtureRequest) -> Iterator[None]:
     named = [name for mark in request.node.iter_markers("program") for name in mark.args]

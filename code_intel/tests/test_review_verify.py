@@ -211,6 +211,39 @@ def test_each_finding_is_checked_by_the_family_that_did_not_write_it_and_a_no_on
     assert "by codex" in claude and "by claude" not in claude
 
 
+@pytest.mark.parametrize(
+    ("extra", "told"),
+    [
+        ([], ["claude-opus-5-5", "gpt-6.3-astra"]),
+        (["--checker", "codex"], ["gpt-6.3-astra"]),
+        (["--checker", "claude"], ["claude-opus-5-5"]),
+        (["--checker", "none"], []),
+        (["--no-model"], []),
+    ],
+)
+def test_each_model_that_checks_findings_is_named_before_any_of_them_is_asked(shop, tmp_path, checkers, monkeypatch, extra, told):
+    import click
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+    from code_intel.review import backend
+
+    def marked(complete):
+        return lambda *a: click.echo("ASKED", err=True) or complete(*a)
+
+    codex, claude = backend.codex_complete, backend.pick("claude")[1]
+    monkeypatch.setattr(backend, "codex_complete", marked(codex))
+    monkeypatch.setattr(backend, "pick", lambda _name: ("claude", marked(claude)))
+    path = tmp_path / "findings.json"
+    path.write_text(json.dumps([BY_CLAUDE, BY_CODEX]))
+    argv = ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--verify", str(path), *extra]
+    lines = CliRunner().invoke(cli, argv).stderr.splitlines()
+    named = [i for i, line in enumerate(lines) if " gets this change, at " in line]
+    assert sorted(lines[i].split()[1] for i in named) == told and lines.count("ASKED") == len(told)
+    assert all(("OpenAI" in lines[i]) == ("gpt" in lines[i]) and ("Anthropic" in lines[i]) == ("claude" in lines[i]) for i in named)
+    assert not told or max(named) < lines.index("ASKED")
+
+
 def test_a_finding_that_quotes_a_code_intel_fact_shows_the_checker_that_code(shop, tmp_path, checkers):
     _verify(shop, tmp_path, [BY_CODEX])
     assert "code the cited facts point at" in checkers["claude"][0]

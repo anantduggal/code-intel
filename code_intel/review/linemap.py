@@ -93,6 +93,13 @@ class Diff:
         return fd.new_path, fd.map_line(old_line)
 
 
+def _quote(p: str) -> str:
+    """A path as git writes it: in quotes, byte by byte, when it has anything but plain characters."""
+    short = dict(zip(b'\a\b\t\n\v\f\r"\\', 'abtnvfr"\\', strict=True))
+    out = "".join(f"\\{short[b]}" if b in short else chr(b) if 32 <= b < 127 else f"\\{b:03o}" for b in p.encode())
+    return p if out == p else f'"{out}"'
+
+
 def _unquote(p: str) -> str:
     if p.startswith('"') and p.endswith('"'):
         p = p[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1").decode("utf-8")
@@ -166,15 +173,35 @@ def git_diff(repo: Path, base_sha: str, head: str) -> Diff:
     diff = parse_unified(str(git(repo, *args)), base_sha, head)
     if head == WORKTREE:
         known = diff.changed_paths()
-        out = str(git(repo, "ls-files", "-z", "--others", "--exclude-standard"))
-        for rel in (f for f in out.split("\x00") if f):
-            if rel in known or rel.startswith(OWN_DIR) or not (repo / rel).is_file():
+        for rel in new_files(repo):
+            if rel in known:
                 continue
             data = read_file(repo, rel)  # None: unreadable, or behind a link not to follow; it is named, not shown
             lines = data.decode("utf-8", errors="replace").splitlines() if data is not None else []
             h = Hunk(0, 0, 1, len(lines), added={i + 1: t for i, t in enumerate(lines)})
             diff.files.append(FileDiff(None, rel, [h]))
     return diff
+
+
+def new_files(repo: Path) -> list[str]:
+    """The files of the working tree that git does not hold yet and does not ignore."""
+    out = str(git(repo, "ls-files", "-z", "--others", "--exclude-standard"))
+    return [f for f in out.split("\x00") if f and not f.startswith(OWN_DIR) and (repo / f).is_file()]
+
+
+def new_file_text(name: str, data: bytes) -> str:
+    """A new file as ``git diff`` writes one, with the line ends that git's own answers are read with."""
+    to = _quote(f"b/{name}")
+    head = f"diff --git {_quote(f'a/{name}')} {to}\nnew file mode 100644\n"
+    if b"\0" in data[:8000]:  # as git tells a binary file
+        return f"{head}Binary files /dev/null and {to} differ\n"
+    if not data:
+        return head
+    *lines, last = data.decode("utf-8", errors="replace").replace("\r\n", "\n").split("\n")
+    count = len(lines) + bool(last)
+    end = "\t" if " " in name else ""
+    body = "".join(f"+{line}\n" for line in lines) + (f"+{last}\n\\ No newline at end of file\n" if last else "")
+    return f"{head}--- /dev/null\n+++ {to}{end}\n@@ -0,0 +1{f',{count}' if count > 1 else ''} @@\n{body}"
 
 
 class LineIndex:

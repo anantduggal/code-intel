@@ -33,6 +33,7 @@ from contextlib import contextmanager, suppress
 from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from code_intel.review import folder_tools
 from code_intel.review.price import Reply, Use, counted
@@ -74,6 +75,94 @@ def ready(name: str) -> None:
         pick(name)
 
 
+def first_choice(alone: bool) -> str:
+    """The backend that ``--backend auto`` stands for on this machine: ``codex``, or ``auto`` for Claude as :func:`pick`
+    finds it. A review that asks for nothing else (*alone*) goes to Codex where the user is logged in there; one that needs
+    the graph, a severity or a second model goes to Claude, and to Codex where there is no Claude. No model is asked."""
+    return "codex" if (alone or not _claude_here()) and _codex_can_review() else "auto"
+
+
+def _claude_here() -> str:
+    """The backend by which Claude can be asked on this machine, as :func:`pick` finds it; "" when by none."""
+    try:
+        return pick("auto")[0]
+    except NoBackend:
+        return ""
+
+
+def _codex_can_review() -> bool:
+    """Whether codex is here, finds a login and gives up its shell. With :data:`EXEC_ENV` it is to run commands, which nobody
+    gets who did not name codex."""
+    if shutil.which("codex") is None or os.environ.get(EXEC_ENV):
+        return False
+    try:
+        return _codex_login() and _keeps_its_shell() is False
+    except (NoBackend, OSError):
+        return False
+
+
+def _keeps_its_shell() -> bool | None:
+    """Whether this codex cannot switch its shell off, as an old one: it is not asked then (:func:`_without_a_shell`). None when
+    it does not say, such as on a busy machine: a later call may still go through."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work, codex_env(shell=False) as env:
+            return bool(_hands_left(env, work))
+    except (NoBackend, OSError, subprocess.SubprocessError):
+        return None
+
+
+def who_reads(backend: str, model: str, checker: str, also: str = "") -> str:
+    """Which models get the change and at which company, in one line for the user, before anything is sent. *checker*: as in
+    :func:`checking`; *also*: the model of ``--llm``, at the Anthropic API."""
+    who = [(model, _company(backend))]
+    said = [f"{model} reads this change, at {who[0][1]}"]
+    other, same = _checkers(checker, "codex" if backend == "codex" else "claude") if checker != "none" else (None, None)
+    if other is not None and other[0] == "codex" and _keeps_its_shell():  # one that does is not asked
+        other = None
+    for one, does in ((other, "checks what it says"), (same, "does where that fails" if other else "checks what it says")):
+        if one is not None and (reader := (one[2], _company(one[0]))) not in who:
+            who.append(reader)
+            said.append(f"{one[2]} {does}, at {reader[1]}")
+    said += [f"{also} reads it too, at {_company('api')}"] if also else []
+    to_codex = backend == "codex" or (other is not None and other[0] == "codex")
+    claude = _claude_here() if backend in ("auto", "codex") else backend
+    return "; ".join(said) + "." + (f" With --backend {claude} --checker none only Claude gets it." if to_codex and claude else "")
+
+
+def gets_it(backend: str, model: str, does: str = "reads this change") -> str:
+    """One model that gets the change outside a review by :func:`who_reads`, and at which company."""
+    return f"{model} {does}, at {_company(backend)}."
+
+
+def _company(backend: str) -> str:
+    """Whose service a backend's calls go to, as far as the user's own settings say it."""
+    if backend != "codex":
+        if backend != "api" and not (backend == "auto" and pick("auto")[0] == "api"):
+            return "Anthropic, or the service that your claude command is set up for"
+        elsewhere = _host(os.environ.get("ANTHROPIC_BASE_URL"))  # the SDK follows it
+        return f"{elsewhere}, as ANTHROPIC_BASE_URL says" if elsewhere else "Anthropic, with your ANTHROPIC_API_KEY"
+    try:
+        service = _codex_service()
+    except NoBackend:
+        service = {}
+    provider = str(service.get("model_provider", "openai"))
+    own = [provider] if provider != "openai" else []
+    own += [host] if (host := _host(service.get("openai_base_url"))) else []
+    if own or "openai_base_url" in service:  # chatgpt_base_url is for the account's data alone: the model stays at OpenAI
+        return f"the service in your Codex config{f' ({own[0]})' if own else ''}"
+    elsewhere = _host(os.environ.get("OPENAI_BASE_URL"))  # codex has the variable; whether it follows it depends on its version
+    return "OpenAI, through your codex" + (f" (or {elsewhere}, as OPENAI_BASE_URL says)" if elsewhere else "")
+
+
+def _host(address: object) -> str:
+    """The host of an address and nothing else of it: it can hold a password. "" when it names none."""
+    text = str(address or "")
+    try:
+        return urlsplit(text if "//" in text else f"//{text}").hostname or ""
+    except ValueError:
+        return ""
+
+
 def pick(name: str) -> tuple[str, Complete]:
     """``(backend name, complete)`` for ``auto``, ``api`` or ``claude``; ``claude-agent`` is :func:`pick_agent`."""
     api = bool(os.environ.get("ANTHROPIC_API_KEY")) and find_spec("anthropic") is not None
@@ -87,7 +176,7 @@ def pick(name: str) -> tuple[str, Complete]:
             raise NoBackend("the claude backend needs the claude CLI on PATH")
         return "claude", claude_complete
     raise NoBackend(
-        "no model backend: set ANTHROPIC_API_KEY, install the claude CLI, or pass --backend codex if you have a Codex login; "
+        "no model backend: run `codex login` with the Codex CLI, set ANTHROPIC_API_KEY, or install the claude CLI; "
         "--no-model runs code-intel's checks alone"
     )
 
@@ -144,7 +233,24 @@ def agent_complete(tree: Path) -> Complete:
 
 def export_tree(repo: Path, sha: str, into: Path) -> Path:
     """The files of *repo* at *sha*, written under *into* (``git archive``: no ``.git``, nothing of the checkout's own
-    state). Raises on any failure."""
+    state). With uncommitted changes as the head, the checkout's files as they stand: tracked and new ones, none that git
+    ignores, none behind a link that leads out and none that cannot be read. Of a file whose changes the user hides from git
+    (``git update-index --skip-worktree``, ``--assume-unchanged``) it is what git holds. Raises on any other failure."""
+    from code_intel.review.snapshot import WORKTREE, git, tracked_worktree  # not at the top: that module loads the graph's code
+    from code_intel.review.sources import read_listed
+
+    if sha == WORKTREE:
+        files = frozenset(tracked_worktree(repo))
+        # git ls-files, "-v": S is skip-worktree, a small letter assume unchanged
+        tags = (row.partition(" ") for row in str(git(repo, "ls-files", "-v", "-z")).split("\0") if row)
+        hidden = {name for tag, _, name in tags if tag == "S" or tag.islower()}
+        for name in files:
+            data = git(repo, "cat-file", "blob", f":./{name}", binary=True) if name in hidden else read_listed(repo, name, files)
+            if isinstance(data, bytes):  # None: it can be gone since, as an editor's own files
+                to = into / name
+                to.parent.mkdir(parents=True, exist_ok=True)
+                to.write_bytes(data)
+        return into
     proc = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", sha], capture_output=True, check=False)
     if proc.returncode:
         raise RuntimeError(f"git archive {sha[:12]}: {proc.stderr.decode(errors='replace').strip()[-300:]}")
@@ -213,9 +319,15 @@ CODEX_REACH = "codex runs commands on this machine and can see your tokens: use 
 
 def checker(name: str) -> tuple[str, Complete, str] | None:
     """``(backend, complete, model)`` of the other family for stage 4, or None when there is none (``auto`` without
-    the codex CLI, or ``none``). The review says so in that case; it never claims a check that did not run."""
+    the codex CLI, or ``none``). The review says so in that case; it never claims a check that did not run. ``claude`` is
+    the same family, so it is refused."""
     if name == "none":
         return None
+    if name == "claude":
+        raise NoBackend(
+            "a review by Claude is checked by the other family (--checker codex or auto); --checker claude is for --verify, to check "
+            "another family's findings, and for a review by Codex"
+        )
     if shutil.which("codex") is None:
         if name == "codex":
             raise NoBackend("the codex checker needs the codex CLI on PATH; --checker none skips stage 4")
@@ -249,6 +361,12 @@ def same_family(reviewer: str) -> tuple[str, Complete, str] | None:
     except NoBackend:
         return None
     return name, complete, CLAUDE_MODEL
+
+
+def _checkers(name: str, reviewer: str) -> tuple[tuple[str, Complete, str] | None, tuple[str, Complete, str] | None]:
+    """Who checks a review by *reviewer* (``claude`` or ``codex``): the other family, and the reviewer's own, which answers
+    where the other is missing or fails."""
+    return (claude_checker if reviewer == "codex" else checker)(name), same_family(reviewer)
 
 
 class Checking:
@@ -314,8 +432,7 @@ def checking(name: str, reviewer: str, calls: list[Use]) -> Checking | None:
     checks, and says so. *calls*: what each call takes is added to it (:func:`counted`)."""
     if name == "none":
         return None
-    found = (claude_checker if reviewer == "codex" else checker)(name), same_family(reviewer)
-    other, same = (one and (one[0], counted(one[1], calls), one[2]) for one in found)
+    other, same = (one and (one[0], counted(one[1], calls), one[2]) for one in _checkers(name, reviewer))
     if other is None:
         why = "the codex CLI is not on PATH" if reviewer != "codex" else "neither ANTHROPIC_API_KEY nor the claude CLI"
         return Checking(None, same, why) if same is not None else None
@@ -593,7 +710,7 @@ def _codex_login() -> bool:
     reads. Whether it still holds only the service can say. A service of the user's own may need none, or another one. Any
     other key (OPENAI_API_KEY, the ``.env`` file) is not sent."""
     service = _codex_service()
-    own = service.get("model_provider", "openai") != "openai" or "openai_base_url" in service or "chatgpt_base_url" in service
+    own = service.get("model_provider", "openai") != "openai" or "openai_base_url" in service
     return own or _holds_something(_codex_home() / "auth.json") or any(os.environ.get(k) for k in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN"))
 
 

@@ -9,7 +9,7 @@ every cell from code you read or a graph query, and report the cells that are em
 
 | lens | rows × columns | graph calls |
 |---|---|---|
-| consumers | changed symbol × every caller / importer / subclass, in and outside the diff | `callers`, `impact` (depth 2-3), `code-intel review` evidence |
+| consumers | changed symbol × every caller / importer / subclass, in and outside the diff | `callers`, `impact` (depth 2-3), `code-intel review --no-model` evidence |
 | contracts | public symbol, override, serialized or wire format × each side that must agree | `context` (types, overrides), report `public` / `override-drift` |
 | state | each default, setting, flag or persisted shape the change touches × old data / old callers that meet the new code | `context`, `callers` of readers and writers |
 | failure | each new or changed raise / early return / resource × the caller that must handle it | `callers` of the raising symbol, `impact` |

@@ -5,18 +5,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import threading
 import time
 import tomllib
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.review import backend, folder_tools
+from code_intel.review import backend, folder_tools, linemap, llm, snapshot
 from code_intel.review.backend import Checking
 from code_intel.review.issues import Answer, Cite, Issue
 from code_intel.review.model import Report
@@ -125,7 +127,7 @@ def test_no_model_is_an_error_with_what_to_do_never_a_quiet_fall_back(shop, monk
     monkeypatch.setattr("code_intel.review.engine.review", lambda *_a, **_kw: pytest.fail("built before it was said"))
     code, out, err = run(shop)
     assert (code, out) == (2, "")
-    assert "Error: no model backend: set ANTHROPIC_API_KEY, install the claude CLI, or pass --backend codex" in err
+    assert "Error: no model backend: run `codex login` with the Codex CLI, set ANTHROPIC_API_KEY, or install the claude CLI" in err
     for name in ("claude", "claude-agent", "api"):
         code, out, err = run(shop, "--backend", name)
         assert (code, out) == (2, "") and f"Error: the {name} backend needs" in err
@@ -690,6 +692,10 @@ def test_the_codex_checker_runs_read_only_with_no_shell_no_project_docs_and_no_a
     assert settings["analytics"] == {"enabled": False}  # no metrics to the vendor's analytics endpoint
 
 
+def _texts(folder: Path) -> dict[str, str]:
+    return {name: (folder / name).read_text(errors="replace") for name in _files(folder)}
+
+
 def _files(folder: Path) -> list[str]:
     return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
 
@@ -730,11 +736,12 @@ def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "
         if argv[1] == "features":
             return _no_shell(argv)
         cwd = Path(kw["cwd"])
-        calls.append({"cli": argv[0], "argv": argv, "cwd": cwd, "prompt": kw["input"], "files": _files(cwd)})
+        calls.append({"cli": argv[0], "argv": argv, "cwd": cwd, "prompt": kw["input"], "files": _files(cwd), "texts": _texts(cwd)})
         if argv[0] == "codex":
             calls[-1]["settings"] = _codex_settings(kw["env"])
             for server in calls[-1]["settings"].get("mcp_servers", {}).values():
-                calls[-1] |= {"tree": Path(server["args"][-1]), "read": _files(Path(server["args"][-1]))}
+                tree = Path(server["args"][-1])
+                calls[-1] |= {"tree": tree, "read": _files(tree), "texts": _texts(tree)}
             Path(argv[argv.index("-o") + 1]).write_text(json.dumps({"issues": issues or [CALLER]}))
             return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
         n = kw["input"].count("### candidate ")
@@ -800,6 +807,57 @@ def test_a_review_by_codex_shows_every_claim_in_the_models_order_and_builds_no_g
     )
 
 
+def _staged_only(repo) -> None:
+    repo.write("shop/api.py", API.replace("+ 1", "+ 2"))
+    repo.git("add", "-A")
+    repo.write("shop/api.py", API)  # the checkout has the old text again: a review reads the files as they stand
+    repo.write("shop/cart.py", CART + "\n\nMORE = 1\n")
+
+
+def _edited(repo) -> None:
+    repo.write("shop/api.py", API.replace("+ 1", "+ 2"))
+
+
+def _new_file(repo) -> None:
+    repo.write("shop/new.py", "def fresh():\n    return 1\n")
+
+
+def _deleted(repo) -> None:
+    (repo.path / "shop/api.py").unlink()
+
+
+def _a_way_out(repo) -> None:
+    _edited(repo)
+    (repo.path / "out.txt").symlink_to(repo.path.parent / "elsewhere.txt")
+    (repo.path.parent / "elsewhere.txt").write_text("not of this project")
+
+
+@pytest.mark.parametrize("backend_name", ["codex", "claude-agent"])
+@pytest.mark.parametrize(
+    ("change", "asked"), [(_edited, ()), (_edited, ("HEAD~1",)), (_staged_only, ()), (_new_file, ()), (_deleted, ()), (_a_way_out, ())]
+)
+def test_a_model_that_opens_files_reviews_changes_that_are_not_committed_yet(shop, monkeypatch, backend_name, change, asked):
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls)
+    seen: dict[str, str] = {}
+    export = backend.export_tree
+    monkeypatch.setattr(backend, "export_tree", lambda repo, sha, into: _noted(export(repo, sha, into), seen))
+    shop.write(".gitignore", "secret.txt\n")
+    shop.write("secret.txt", "not for a model\n")
+    change(shop)
+    argv = ["review", *asked, "--repo", str(shop.path), "--backend", backend_name, "--checker", "none", "--format", "json"]
+    result = CliRunner().invoke(cli, argv)
+    assert result.exit_code == 0 and len(calls) >= 1, result.stderr
+    there = {str(f.relative_to(shop.path)): f for f in shop.path.rglob("*") if f.is_file() and not f.is_symlink()}
+    mine = {name: f.read_text() for name, f in there.items() if not name.startswith((".git/", ".code-intel/")) and name != "secret.txt"}
+    assert seen == mine  # the files as they stand: edited and new ones, no deleted, ignored or foreign one
+
+
+def _noted(tree: Path, seen: dict[str, str]) -> Path:
+    seen |= {str(f.relative_to(tree)): f.read_text() for f in tree.rglob("*") if f.is_file()}
+    return tree
+
+
 @pytest.mark.parametrize("option", [("--fail-on", "major"), ("--reach",), ("--checker", "claude"), ("--draws", "2"), ("--rules",)])
 def test_an_option_that_needs_the_graph_gives_codex_its_facts_and_grades_what_it_says(shop, monkeypatch, option):
     calls: list[dict[str, Any]] = []
@@ -847,6 +905,394 @@ def test_the_codex_backend_without_the_codex_cli_is_an_error_with_what_to_do(sho
     monkeypatch.setattr(backend.shutil, "which", lambda _name: None)
     code, out, err = run(shop, "--backend", "codex")
     assert (code, out) == (2, "") and "Error: the codex backend needs the codex CLI on PATH" in err
+
+
+def _machine(monkeypatch, tmp_path, *, codex: bool, claude: bool, old: bool = False) -> None:
+    """A machine with these programs, each with its login."""
+    here = {name for name, there in (("codex", codex), ("claude", claude)) if there}
+    monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name in here else None)
+    for name in ("ANTHROPIC_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    (home := tmp_path / "codex-home").mkdir(exist_ok=True)
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    (home / "auth.json").write_text('{"tokens": {"access_token": "made-up"}}')
+    monkeypatch.setattr(backend, "_hands_left", lambda _env, _cwd: ["shell_tool"] if old else [])
+
+
+NEEDS_MORE = ["--fail-on", "major"]
+
+
+@pytest.mark.parametrize(
+    ("there", "asked", "who"),
+    [
+        ({"codex": True, "claude": True}, [], "codex"),
+        ({"codex": True, "claude": True}, ["--max-issues", "3", "--checker", "none", "--draws", "1"], "codex"),
+        ({"codex": True, "claude": True}, NEEDS_MORE, "claude"),  # it needs a severity: as before
+        ({"codex": True, "claude": True}, ["--draws", "2"], "claude"),
+        ({"codex": True, "claude": True}, ["--model", "claude-sonnet-5-6"], "claude"),
+        ({"codex": True, "claude": True}, ["--backend", "claude"], "claude"),
+        ({"codex": True, "claude": False}, NEEDS_MORE, "codex"),
+        ({"codex": True, "claude": True}, ["--checker", "claude"], "codex"),  # what the review itself advises
+        ({"codex": True, "claude": True}, ["--checker", "codex"], "claude"),
+        ({"codex": False, "claude": True}, [], "claude"),
+        ({"codex": True, "claude": True, "old": True}, [], "claude"),  # it cannot give up its shell
+    ],
+)
+def test_without_a_backend_a_review_goes_to_codex_where_the_user_is_logged_in(shop, monkeypatch, tmp_path, there, asked, who):
+    calls: list[dict[str, object]] = []
+    _codex_and_claude(monkeypatch, calls)
+    _machine(monkeypatch, tmp_path, **there)
+    code, _out, err = run(shop, *asked)
+    assert code in (0, 1), err
+    assert calls[0]["cli"] == who
+    said = next(line for line in err.splitlines() if " reads this change, at " in line)
+    assert said.startswith(f"Note: {backend.CODEX_MODEL if who == 'codex' else asked[-1] if '--model' in asked else backend.CLAUDE_MODEL} ")
+    assert ("at OpenAI, through your codex" in said) == any(c["cli"] == "codex" for c in calls)  # also when it only checks
+    assert ("Anthropic" in said) == any(c["cli"] == "claude" for c in calls)
+
+
+@pytest.mark.parametrize(
+    ("claude", "key", "advice"),
+    [
+        (True, "", " With --backend claude --checker none only Claude gets it."),
+        (False, "made-up", " With --backend api --checker none only Claude gets it."),
+        (True, "made-up", " With --backend api --checker none only Claude gets it."),  # what a review took before
+        (False, "", ""),
+    ],
+)
+def test_the_way_to_keep_a_change_with_claude_is_one_that_works_here(monkeypatch, tmp_path, claude, key, advice):
+    _machine(monkeypatch, tmp_path, codex=True, claude=claude)
+    monkeypatch.setattr(backend, "find_spec", lambda _name: object())
+    if key:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", key)
+    assert backend.who_reads("codex", "m", "none") == f"m reads this change, at OpenAI, through your codex.{advice}"
+    if advice:
+        assert backend.who_reads("auto", "m", "auto").endswith(advice)
+        backend.ready(advice.split()[2])
+
+
+@pytest.mark.parametrize(
+    ("codex", "asked", "line"),
+    [
+        (False, [], "claude-opus-5-5 checks what it says, at models.example.org"),
+        (True, [], "gpt-6.3-astra checks what it says, at OpenAI, through your codex; claude-opus-5-5 does where that fails, at models"),
+        (False, ["--checker", "none"], "at Anthropic, or the service that your claude command is set up for."),
+    ],
+)
+def test_the_line_names_whoever_checks_where_the_other_family_is_missing_or_fails(shop, monkeypatch, tmp_path, codex, asked, line):
+    calls: list[dict[str, object]] = []
+    _codex_and_claude(monkeypatch, calls)
+    run_cli = backend.subprocess.run
+
+    def codex_fails(argv, **kw):
+        if argv[0] == "codex" and argv[1] != "features":
+            calls.append({"cli": "codex"})
+            raise OSError("no connection")
+        return run_cli(argv, **kw)
+
+    def api(_prompt, model):
+        calls.append({"cli": f"{model} at the address"})
+        return '{"verdicts": []}'
+
+    monkeypatch.setattr(backend.subprocess, "run", codex_fails)
+    monkeypatch.setattr(backend, "api_complete", api)
+    monkeypatch.setattr(backend, "find_spec", lambda _name: object())
+    _machine(monkeypatch, tmp_path, codex=codex, claude=True)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "made-up")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://models.example.org")
+    code, _out, err = run(shop, "--backend", "claude", "--model", "claude-sonnet-5-6", *asked)
+    assert code in (0, 1), err
+    said = next(at for at in err.splitlines() if " reads this change, at " in at)
+    assert said.startswith("Note: claude-sonnet-5-6 reads this change, at Anthropic") and line in said
+    assert ("models.example.org" in said) == any(c["cli"] == "claude-opus-5-5 at the address" for c in calls)
+    assert ("OpenAI" in said) == ({"cli": "codex"} in calls)
+
+
+def test_a_codex_that_does_not_say_what_it_can_is_named_but_not_chosen(monkeypatch, tmp_path):
+    _machine(monkeypatch, tmp_path, codex=True, claude=True)
+
+    def silent(_env, _cwd):
+        raise backend.subprocess.TimeoutExpired("codex", 60)
+
+    monkeypatch.setattr(backend, "_hands_left", silent)
+    assert backend.first_choice(alone=True) == "auto"
+    assert "checks what it says, at OpenAI" in backend.who_reads("auto", "m", "auto")  # the check may still reach it
+
+
+def test_the_setting_for_the_accounts_data_is_neither_the_models_place_nor_a_login(monkeypatch, tmp_path):
+    _machine(monkeypatch, tmp_path, codex=True, claude=True)
+    home = tmp_path / "codex-home"
+    (home / "config.toml").write_text('chatgpt_base_url = "https://account.example.org/backend-api"\n')
+    said = backend.who_reads("codex", "m", "none")
+    assert said.startswith("m reads this change, at OpenAI, through your codex.") and "account.example.org" not in said
+    assert backend.first_choice(alone=True) == "codex"
+    (home / "auth.json").unlink()
+    assert backend.first_choice(alone=True) == "auto"
+
+
+@pytest.mark.parametrize(
+    ("address", "named"),
+    [
+        ("https://me:{}@models.example.org/v1", " (models.example.org)"),
+        ("models.example.org:80/v1", " (models.example.org)"),
+        ("http://[bad", ""),
+    ],
+)
+def test_the_line_names_a_service_of_the_users_own_by_its_host_alone(monkeypatch, tmp_path, address, named):
+    word = uuid4().hex
+    address = address.replace("{}", word)
+    _machine(monkeypatch, tmp_path, codex=True, claude=False)
+    monkeypatch.setenv("OPENAI_BASE_URL", address)
+    assert backend.who_reads("codex", "m", "none").startswith("m reads this change, at OpenAI, through your codex")
+    (tmp_path / "codex-home" / "config.toml").write_text(f'openai_base_url = "{address}"\n')
+    said = backend.who_reads("codex", "m", "none", also="another")
+    assert (
+        f"at the service in your Codex config{named}; another reads it too, at Anthropic" in said
+        and word not in said
+        and "OpenAI" not in said
+    )
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", address)
+    said = backend.who_reads("api", "m", "none")
+    assert word not in said and ("at models.example.org, as ANTHROPIC_BASE_URL says" in said) == bool(named)
+
+
+@pytest.mark.parametrize(
+    ("codex", "asked", "why"),
+    [
+        (False, ["--checker", "codex"], "the codex checker needs the codex CLI"),
+        (False, ["--checker", "claude"], "a review by Claude is checked by the other family"),
+        (True, ["--backend", "claude", "--checker", "claude"], "a review by Claude is checked by the other family"),
+        (True, ["--model", "claude-sonnet-5-6", "--checker", "claude"], "a review by Claude is checked by the other family"),
+        (True, ["--backend", "claude", "--units", "--units-only", "--checker", "claude"], "a review by Claude is checked"),
+    ],
+)
+def test_a_checker_that_cannot_check_this_review_is_refused_before_anything_is_sent(shop, monkeypatch, tmp_path, codex, asked, why):
+    calls: list[dict[str, object]] = []
+    _codex_and_claude(monkeypatch, calls)
+    _machine(monkeypatch, tmp_path, codex=codex, claude=True)
+    code, out, err = run(shop, *asked)
+    assert (code, out, calls) == (2, "", []) and why in err and "reads this change" not in err
+
+
+NOTES = "def old(x):\n    return x\n\n\ndef keep(x):\n    return old(x)\n"
+
+
+def _an_open_edit(repo):
+    (repo.path / "shop/notes.py").write_text(NOTES.replace("return x\n", "return x + 1\n", 1))
+
+
+def _a_staged_edit(repo):
+    _an_open_edit(repo)
+    repo.git("add", "-A")
+
+
+def _a_new_file(repo):
+    (repo.path / "shop/fresh file.py").write_text("def fresh(x):\n    return x + 1\n")
+    (repo.path / "secret.txt").write_text("nobody else may read this\n")  # git ignores it
+
+
+def _an_edit_and_a_new_file(repo):
+    _an_open_edit(repo)
+    _a_new_file(repo)
+
+
+def _an_edit_beside_a_file_nobody_may_read(repo):
+    _an_open_edit(repo)
+    (repo.path / "key.pem").write_text("not for you\n")
+    (repo.path / "key.pem").chmod(0)
+    if os.access(repo.path / "key.pem", os.R_OK):
+        pytest.skip("this user may read every file")
+
+
+def _an_edit_beside_new_links(repo):
+    _an_open_edit(repo)
+    (repo.path.parent / "my own diary.txt").write_text("nobody else may read this\n")
+    (repo.path / "out.txt").symlink_to(repo.path.parent / "my own diary.txt")
+    (repo.path / "secret.txt").write_text("nobody else may read this\n")
+    (repo.path / "in.txt").symlink_to("secret.txt")  # git ignores where it leads
+
+
+def _an_edit_beside_a_long_new_file(repo):
+    _an_open_edit(repo)
+    (repo.path / "a data.csv").write_text("1,2,3\n" * 200_000)
+
+
+def _an_edit_beside_hidden_changes(repo):
+    _an_open_edit(repo)
+    for path, how in (("pyproject.toml", "--skip-worktree"), ("shop/__init__.py", "--assume-unchanged")):
+        repo.git("update-index", how, path)
+        (repo.path / path).write_text("# nobody else may read this\n")
+
+
+def _a_deleted_file(repo):
+    (repo.path / "shop/notes.py").unlink()
+
+
+def _committed(repo):
+    _an_open_edit(repo)
+    repo.commit("edit")
+
+
+#: What was done in the folder -> the range on the command line, what the question must show, what the model's folder must hold (None:
+#: what it must not). The command without a range is the one that people type first.
+FOLDERS = {
+    "an open edit": (_an_open_edit, [], "+    return x + 1", {"shop/notes.py": "return x + 1"}),
+    "an edit that is staged": (_a_staged_edit, [], "+    return x + 1", {"shop/notes.py": "return x + 1"}),
+    "a new file alone": (_a_new_file, [], "+def fresh(x):", {"shop/fresh file.py": "def fresh", "secret.txt": None}),
+    "an edit and a new file": (_an_edit_and_a_new_file, [], "+def fresh(x):", {"shop/notes.py": "x + 1", "secret.txt": None}),
+    "an edit beside a file nobody may read": (
+        _an_edit_beside_a_file_nobody_may_read,
+        [],
+        "+    return x + 1",
+        {"shop/notes.py": "x + 1", "key.pem": None},
+    ),
+    "an edit beside new links that lead out or to an ignored file": (
+        _an_edit_beside_new_links,
+        [],
+        "+    return x + 1",
+        {"shop/notes.py": "x + 1", "out.txt": None, "in.txt": None, "secret.txt": None},
+    ),
+    "an edit beside a long new file": (
+        _an_edit_beside_a_long_new_file,
+        [],
+        "+    return x + 1",
+        {"shop/notes.py": "x + 1", "a data.csv": "1,2,3"},
+    ),
+    "an edit beside changes that are hidden from git": (
+        _an_edit_beside_hidden_changes,
+        [],
+        "+    return x + 1",
+        {"shop/notes.py": "x + 1", "pyproject.toml": 'name = "notes"', "shop/__init__.py": ""},
+    ),
+    "a deleted file": (_a_deleted_file, [], "-def keep(x):", {"shop/notes.py": None, "shop/__init__.py": ""}),
+    "against an older commit": (_an_edit_and_a_new_file, ["HEAD~1"], "+def fresh(x):", {"shop/notes.py": "x + 1", "secret.txt": None}),
+    "a range of commits": (_committed, ["HEAD~1..HEAD"], "+    return x + 1", {"shop/notes.py": "return x + 1"}),
+}
+
+
+@pytest.mark.parametrize("backend_name", ["codex", "claude", "claude-agent"])
+@pytest.mark.parametrize("linked", [False, True], ids=["repository", "worktree of git"])
+@pytest.mark.parametrize("folder", FOLDERS)
+def test_the_plain_command_reviews_the_folder_as_it_is(git_repo, monkeypatch, tmp_path, folder, linked, backend_name):
+    done, spec, shown, held = FOLDERS[folder]
+    repo = git_repo("notes")
+    repo.write("pyproject.toml", '[project]\nname = "notes"\nversion = "0.1"\n')
+    repo.write(".gitignore", "secret.txt\n")
+    repo.commit("start")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/notes.py", NOTES)
+    repo.commit("notes")
+    if linked:
+        repo.git("worktree", "add", "-q", str(tmp_path / "linked"))
+        repo = type(repo)(tmp_path / "linked")
+    done(repo)
+    before = repo.git("status", "--porcelain")
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls)
+    _machine(monkeypatch, tmp_path, codex=backend_name == "codex", claude=True)
+    how = [] if backend_name == "codex" else ["--backend", backend_name, "--draws", "1", "--checker", "none"]
+    res = CliRunner().invoke(cli, ["review", *spec, "--repo", str(repo.path), "--no-cache", *how])
+    assert res.exit_code == 0, res.stderr
+    (call,) = calls
+    assert call["cli"] == backend_name.partition("-")[0] and shown in call["prompt"]
+    assert not any(word in call["prompt"] for word in ("nobody else may read this", "my own diary", "secret.txt"))
+    assert not any("nobody else may read this" in text for text in call["texts"].values())
+    if backend_name != "claude":  # it reads the folder, too
+        there = call["texts"]
+        assert {path: path in there and (text is None or text in there[path]) for path, text in held.items()} == {
+            path: text is not None for path, text in held.items()
+        }
+    assert repo.git("status", "--porcelain") == before  # nothing of the user's is touched, the index neither
+
+
+def test_new_files_stand_in_the_change_as_git_would_write_them(git_repo):
+    repo = git_repo("notes")
+    repo.write("notes.py", NOTES)
+    repo.commit("notes")
+    repo.write("notes.py", NOTES.replace("return x\n", "return x + 1\n", 1))
+    files = {"a b.py": b"one\ntwo\n", "no end.py": b"one\ntwo", "crlf.txt": b"one\r\ntwo\r\n", "empty.py": b"", "bin.dat": b"\0\1" * 9,
+             "f\u00fcr \"dich\"\t.txt": b"\xff caf\xc3\xa9\n", "-dash.py": b"1\n", ":(top)x.py": b"2\n"}  # fmt: skip
+    for name, data in files.items():
+        (repo.path / name).write_bytes(data)
+    mine = llm.diff_text(repo.path, repo.head(), snapshot.WORKTREE)
+    assert mine.startswith(repo.git("diff", "-U3", "HEAD") + "\n")  # what git holds comes first, as git says it
+    repo.git("add", "-A")
+    told = str(snapshot.git(repo.path, "diff", "-U3", "HEAD"))
+
+    def parts(text):
+        return {re.sub(r"(?m)^index .*\n", "", part) for part in re.split(r"(?m)^(?=diff --git )", text) if part}
+
+    assert parts(mine) == parts(told)
+
+
+def test_the_question_needs_no_write_to_the_repository(git_repo):
+    repo = git_repo("notes")
+    repo.write("notes.py", "x = 1\n")
+    repo.commit("notes")
+    repo.write("notes.py", "x = 2\n")  # in the second of the commit and of the same length
+    repo.write("fresh.py", "y = 1\n")
+    folders = [p for p in (repo.path / ".git").rglob("*") if p.is_dir()] + [repo.path / ".git"]
+    for folder in folders:
+        folder.chmod(0o555)
+    try:
+        text = llm.diff_text(repo.path, repo.head(), snapshot.WORKTREE)
+    finally:
+        for folder in reversed(folders):
+            folder.chmod(0o755)
+    assert "+x = 2" in text and "+y = 1" in text
+
+
+def test_a_file_that_goes_away_while_the_review_starts_stops_nothing(git_repo, monkeypatch, tmp_path):
+    """As the files that an editor keeps beside the one it has open."""
+    repo = git_repo("notes")
+    repo.write("notes.py", NOTES)
+    repo.commit("notes")
+    repo.write("notes.py", NOTES.replace("return x\n", "return x + 1\n", 1))
+    repo.write("fresh.py", "def fresh():\n    return 1\n")
+    listed = snapshot.tracked_worktree(repo.path), linemap.new_files(repo.path)
+    for module in (snapshot, llm):
+        monkeypatch.setattr(module, "tracked_worktree", lambda _repo: [*listed[0], ".notes.py.swp"])
+    monkeypatch.setattr(llm, "new_files", lambda _repo: [*listed[1], ".notes.py.swp"])
+    assert "+def fresh():" in llm.diff_text(repo.path, repo.head(), snapshot.WORKTREE)
+    assert _files(backend.export_tree(repo.path, snapshot.WORKTREE, tmp_path / "out")) == ["fresh.py", "notes.py"]
+
+
+@pytest.mark.parametrize("backend_name", ["codex", "claude"])
+def test_the_plain_command_asks_no_model_where_nothing_changed(git_repo, monkeypatch, tmp_path, backend_name):
+    repo = git_repo("notes")
+    repo.write("notes.py", NOTES)
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls)
+    _machine(monkeypatch, tmp_path, codex=backend_name == "codex", claude=True)
+    argv = ["review", "--repo", str(repo.path), "--no-cache"]
+    res = CliRunner().invoke(cli, argv)
+    assert (res.exit_code, calls) == (2, []) and "no commit yet" in res.stderr
+    repo.commit("the only one")
+    res = CliRunner().invoke(cli, argv)
+    assert (res.exit_code, calls) == (0, []) and "no changes" in res.output
+
+
+def test_a_model_named_without_a_backend_never_takes_the_change_to_codex(shop, monkeypatch, tmp_path):
+    calls: list[dict[str, object]] = []
+    _codex_and_claude(monkeypatch, calls)
+    _machine(monkeypatch, tmp_path, codex=True, claude=False)
+    code, out, err = run(shop, "--model", "claude-sonnet-5-6")
+    assert (code, out, calls) == (2, "", []) and "--model without --backend is a Claude model" in err
+
+
+def test_codex_is_not_taken_by_itself_where_it_is_to_run_commands(shop, monkeypatch, tmp_path):
+    calls: list[dict[str, object]] = []
+    _codex_and_claude(monkeypatch, calls)
+    _machine(monkeypatch, tmp_path, codex=True, claude=True)
+    monkeypatch.setenv(backend.EXEC_ENV, str(tmp_path))
+    assert run(shop, "--checker", "none")[0] == 0 and {c["cli"] for c in calls} == {"claude"}
+
+
+def test_with_no_model_at_all_every_way_to_get_one_is_named(shop, monkeypatch, tmp_path):
+    _machine(monkeypatch, tmp_path, codex=False, claude=False)
+    code, out, err = run(shop)
+    assert (code, out) == (2, "") and all(way in err for way in ("codex login", "ANTHROPIC_API_KEY", "claude CLI", "--no-model"))
+    assert "reads this change" not in err
 
 
 def test_a_codex_without_a_login_is_told_what_to_do_before_anything_is_built_or_sent(shop, tmp_path, monkeypatch):

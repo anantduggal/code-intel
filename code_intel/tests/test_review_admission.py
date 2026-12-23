@@ -83,7 +83,7 @@ def test_cli_timed_draws_and_no_empty_checker(git_repo, monkeypatch, tmp_path, e
     repo.commit("adjust price")
     prompts = []
     monkeypatch.setattr(backend, "pick", lambda _: ("fake", lambda prompt, _: prompts.append(prompt) or '{"issues": []}'))
-    monkeypatch.setattr(backend, "checker", lambda _: pytest.fail("no findings to check"))
+    monkeypatch.setattr(backend, "checker", lambda _: ("codex", lambda *_: pytest.fail("no findings to check"), "m"))
     out = tmp_path / "answer.json"
     result = CliRunner().invoke(
         cli, ["review", "HEAD~1..HEAD", "--repo", str(repo.path), "--time-budget", "120", "--out", str(out), *extra]
