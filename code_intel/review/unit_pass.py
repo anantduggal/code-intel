@@ -321,7 +321,7 @@ def run(
     peers: bool = False,
 ) -> UnitRun:
     """Review each unit alone: one call per unit and draw, up to *workers* units at once. All that any
-    draw raised is kept, each claim marked with its ``draw``; replies are read in unit order, so the result is the same at
+    draw raised is kept; replies are read in unit order, so the result is the same at
     any *workers*. A reply with no answer (cut off, not JSON, or an object with neither a verdict nor issues) is asked
     once more, and a call that raises is made once more (:func:`_ask_unit`); a unit with no answer after that is left
     out and listed in :attr:`UnitRun.failed` with why, never read as "no issues", and the other units go on. Only when
@@ -361,18 +361,18 @@ def _answers(reply: dict[str, Any]) -> dict[str, str]:
 
 
 def _fold(out: UnitRun, unit: Any, got: _Asked) -> None:
-    """One unit's replies into the run: its claims, its record and its calls. Two that say one problem are put together with the
-    whole review's (:func:`code_intel.review.issues._as_one`)."""
+    """One unit's replies into the run: its claims, its record and its calls. Two that report one failure are shown as one by the
+    checker (:func:`code_intel.review.crosscheck.crosscheck`)."""
     from code_intel.review.llm import _answer_object, parse_issues
 
     raised: list[dict[str, Any]] = []
     verdicts: list[str] = []
     answers: list[dict[str, str]] = []
-    for n, text in enumerate(got.replies):
+    for text in got.replies:
         reply = _answer_object(text)
         verdicts.append(str(reply.get("verdict", "")).strip().lower())
         answers.append(_answers(reply))
-        raised += [_claim(claim, unit) | {"draw": (unit.id, n)} for claim in parse_issues(text)]
+        raised += [_claim(claim, unit) for claim in parse_issues(text)]
     out.calls, out.retries, out.call_errors = out.calls + got.calls, out.retries + got.retries, out.call_errors + got.errors
     if got.failed and not got.replies:  # no draw answered: the unit is left out, and said so; the others go on
         out.failed.append({"unit": unit.id, "path": getattr(unit, "path", ""), "reason": got.failed[0]})

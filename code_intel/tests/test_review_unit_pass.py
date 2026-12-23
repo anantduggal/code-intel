@@ -100,8 +100,9 @@ def test_each_unit_is_asked_alone_with_its_own_fields_and_each_answer_is_marked(
     assert len(prompts) == 4 and ran.calls == 4  # one call per unit and draw
     assert "+ changed in total" in prompts[0] and "return total(items) + 1" in prompts[0]  # code-intel's callers, in it
     assert "count (shop/cart.py" not in prompts[0] and "total (shop/cart.py" not in prompts[2]  # each unit alone
-    said = [(c["path"], c["line"], c["unit"], c["draw"]) for c in ran.issues]  # which answer it is of: the review puts repeats together
-    assert said == [("shop/cart.py", 3, "total", ("total", 0)), ("shop/cart.py", 3, "total", ("total", 1))]
+    assert [(c["path"], c["line"], c["unit"]) for c in ran.issues] == [
+        ("shop/cart.py", 3, "total")
+    ] * 2  # the checker says that they are one
     assert [(r["id"], r["verdict"], len(r["issues"])) for r in ran.records] == [("total", "bug", 2), ("count", "no bug", 0)]
     assert ran.skipped == [{"path": "README.md", "reason": "not Python"}]
 

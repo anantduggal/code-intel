@@ -84,11 +84,8 @@ SUMMARY
    next most likely up to 5, each with a 0-10 confidence (9-10 traced with a trigger, below 5 a suspicion). The
    confidence only orders issues that are as well proven as each other. It also says how severe each is (step 7). A problem the touched code already had is reported too, marked,
    and listed under BUGS ALREADY THERE.
-3. **Two draws.** The model is asked twice (`--draws`), and every place either answer reports is shown once. Two
-   issues are shown as one when they have the same file and symbol and mostly the same evidence (two places or more, and
-   three quarters of the shorter list), or when the two answers name places within two lines of each other. The graver one
-   (step 7) keeps its words and its grade. The other becomes a NOTE, with its own words and grade, and is counted, in the
-   plain control too. Where the milder of the two is better proven, both are shown.
+3. **Two draws.** The model is asked twice (`--draws`), and all that either answer reports is kept. Which of them report one
+   failure the checker says (step 5).
 4. **Grounding.** Each claim is checked against the graph. A claim whose file, line, symbol or caller the graph
    contradicts moves to NOTES as "not grounded (reason)". Only positive claims are checked:
    - a name from outside the repository, or one in a cut-off sentence, is unknown, not wrong;
@@ -99,7 +96,10 @@ SUMMARY
    the reviewer was shown (code-intel's facts about the change), the code the candidate's cited facts point at, every
    call site of the function it is about, 12 lines either side of its place at the base and the head, and the diff.
    For each candidate it answers, quoting the code: is the claim true (yes / no / unsure), how bad (major / minor), is
-   it new or did the base already have it, and can a listed call site pass the input it needs. A model's answer is
+   it new or did the base already have it, can a listed call site pass the input it needs, and does an earlier candidate
+   report the same failure with the same cause. Two that do are shown as one: the graver (step 7) keeps its words, its place and its
+   grade, and what the other says stands under it (`also`), since either can name a case that the other does not. With
+   `--checker none` nobody says it, and both are shown, unless they are the same words of the same place. A model's answer is
    not evidence, so it never removes a candidate. The prompt holds all it needs: it has no shell and is shown no file.
    Each call runs in a new home folder, which holds what a login needs and nothing else: links to the login and the
    `.env` file of your Codex folder, to `~/.aws` and to `~/.config/gcloud`, and the model provider you chose. So it has
