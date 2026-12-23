@@ -34,7 +34,7 @@ from code_intel.advanced.trace import trace as trace_paths
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.explorer.changes import changes_payload
-from code_intel.extras import MissingExtraError, has_module
+from code_intel.extras import EXTRA_PACKAGES, MissingExtraError, has_extra, has_module, how_to_add
 from code_intel.freshness.revisions import graph_dir, is_a_copy, resolve_graph
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
@@ -95,14 +95,14 @@ def _intent_tools_status() -> tuple[bool, str]:
     if not os.getenv("PINECONE_API_KEY"):
         return False, "PINECONE_API_KEY not set"
     if not has_module("pinecone"):
-        return False, "the optional 'intent' extra is not installed (pip install 'code-intel[intent]')"
+        return False, f"the optional 'intent' extra is not installed ({how_to_add(*EXTRA_PACKAGES['intent'])})"
     return True, ""
 
 
-_HYBRID_FALLBACK_WARNING = (
-    "Warning: Hybrid unavailable (embeddings not configured) -- BM25 only. "
-    "For hybrid search, install code-intel[embeddings] and set GCP_CREDENTIALS_JSON.\n\n"
-)
+def _hybrid_fallback_warning() -> str:
+    missing = "" if has_extra("embeddings") else f"the user can run {how_to_add(*EXTRA_PACKAGES['embeddings'])} and "
+    return ("Warning: Hybrid unavailable (embeddings not configured) -- BM25 only. "
+            f"For hybrid search, {missing}set GCP_CREDENTIALS_JSON.\n\n")
 
 _VALID_MODES = {"hybrid", "bm25", "semantic"}
 
@@ -331,7 +331,7 @@ def register_tools(
         process_groups = _build_process_groups(results, graph) if needs_groups else None
 
         # Build warning prefix if fallback
-        warning = _HYBRID_FALLBACK_WARNING if fallback else ""
+        warning = _hybrid_fallback_warning() if fallback else ""
 
         return warning + marked(format_query_results(
             results, process_groups, staleness_header + search_engine.notice,

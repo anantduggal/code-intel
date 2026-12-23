@@ -38,7 +38,7 @@ import click
 import uvicorn
 
 from code_intel.commands import cli
-from code_intel.extras import has_extra
+from code_intel.extras import EXTRA_PACKAGES, LOCAL_SEARCH, has_extra, how_to_add
 from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh, worktrees_clean
 from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, graph_dir, resolve_graph, state_of
 from code_intel.freshness.status import record_update
@@ -170,7 +170,7 @@ def _semantic_search_off_note() -> str:
     if name not in EMBED_MODELS:
         why, step = f"{EMBED_MODEL_ENV}={name!r} is not a supported model", "code-intel models list"
     elif importlib.util.find_spec("fastembed") is None:
-        why, step = "the local embedding library is not installed", "pip install 'fastembed>=0.10,<0.11' && code-intel models pull"
+        why, step = "the local embedding library is not installed", f"{how_to_add(LOCAL_SEARCH)} && code-intel models pull"
     else:
         why, step = f"the model {name} is not downloaded", "code-intel models pull"
     return f"  Semantic search is off: {why} (BM25 and exact-name search work without it).\n  Next: {step}"
@@ -787,7 +787,7 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
     # Validate the optional 'synthesis' extra and ANTHROPIC_API_KEY before doing any work
 
     if not has_extra("synthesis"):
-        _fail("synthesize needs the optional 'synthesis' extra.", "pip install 'code-intel[synthesis]'")
+        _fail("synthesize needs the optional 'synthesis' extra.", how_to_add(*EXTRA_PACKAGES["synthesis"]))
     if not os.getenv("ANTHROPIC_API_KEY"):
         _fail("ANTHROPIC_API_KEY not set.",
               "export ANTHROPIC_API_KEY=..., or use `code-intel docs` for module docs that need no LLM")

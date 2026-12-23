@@ -28,6 +28,8 @@ from typing import Any
 
 import numpy as np
 
+from code_intel.extras import LOCAL_SEARCH, how_to_add
+
 logger = logging.getLogger(__name__)
 
 MODEL_ENV = "CODE_INTEL_EMBED_MODEL"
@@ -125,7 +127,7 @@ def load_local_embedder(env: Mapping[str, str] | None = None) -> LocalEmbedder |
         import onnxruntime
         from fastembed import TextEmbedding
     except ImportError:
-        logger.info("Local embeddings off: pip install 'fastembed>=0.10,<0.11' (Python 3.11-3.12)")
+        logger.info("Local embeddings off: %s", how_to_add(LOCAL_SEARCH))
         return None
     if hasattr(onnxruntime, "disable_telemetry_events"):
         onnxruntime.disable_telemetry_events()  # no telemetry by default
