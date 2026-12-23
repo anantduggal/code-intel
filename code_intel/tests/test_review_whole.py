@@ -105,6 +105,20 @@ def test_the_place_that_git_writes_beside_a_hunk_costs_no_line(git_repo, size):
     assert _changed(got.parts) == _changed([diff])
 
 
+def test_a_hunk_of_kept_new_and_removed_lines_keeps_its_numbers_when_it_is_cut(git_repo):
+    repo = git_repo("mixed")
+    old = [f"row_{n} = {n}\n" for n in range(200)]
+    new = [line for n, row in enumerate(old) for line in ([] if n % 5 == 1 else [row, f"added_{n} = 1\n", "\n"] if n % 5 == 3 else [row])]
+    repo.write("a.py", "".join(old))
+    repo.commit("before")
+    repo.write("a.py", "".join(new))
+    repo.commit("after")
+    diff = _diff(repo)
+    assert diff.count("\n@@ ") == 1
+    got = split(repo.path, "HEAD", diff, 700)
+    assert len(got.parts) > 3 and _changed(got.parts) == _changed([diff])
+
+
 def test_a_setting_of_git_does_not_move_the_line_numbers(git_repo):
     """With diff.suppressBlankEmpty git writes an empty line for a blank one that did not change."""
     repo = git_repo("blank")
@@ -244,6 +258,26 @@ def test_what_the_project_says_of_a_file_goes_before_its_name(git_repo):
     }
 
 
+def test_a_git_that_reads_no_attributes_of_a_commit_reads_those_of_the_folder(git_repo, monkeypatch):
+    """`git check-attr --source` came with git 2.40."""
+    repo = git_repo("old")
+    repo.write(".gitattributes", "made.py linguist-generated\n")
+    repo.write("made.py", "x = 1\n")
+    repo.commit("before")
+    real = whole.git
+
+    def older(path: Path, *args: str, **kw: Any) -> Any:
+        if any(a.startswith("--source") for a in args):
+            raise RuntimeError("error: unknown option `source=HEAD'")
+        return real(path, *args, **kw)
+
+    monkeypatch.setattr(whole, "git", older)
+    assert whole.written_by_tools(repo.path, "HEAD", ["made.py", "uv.lock", "own.py"]) == {
+        "made.py": "generated, as the project's .gitattributes says",
+        "uv.lock": "a lock file",
+    }
+
+
 def test_what_is_data_and_what_is_a_lock_file_comes_from_the_list_that_github_goes_by():
     kinds = tomllib.loads(Path(whole.__file__).with_name("linguist.toml").read_text())
     assert kinds["source"].endswith(f"/tree/v{kinds['version']}/lib/linguist")
@@ -309,11 +343,24 @@ def test_a_fault_in_each_part_and_one_between_two_parts_are_all_named_once(long_
     assert "- pkg/e.py (+8 -8): def e_0(x):; def e_1(x):" in asked[0] or any("- pkg/e.py (+8 -8)" in a for a in asked)
 
 
+def test_two_different_faults_on_one_line_are_both_told(long_change, monkeypatch):
+    monkeypatch.setattr(llm, "room", lambda _model: SIZE)
+    shows = {"PLANTED_A": ("one", "pkg/b.py:3"), "PLANTED_B": ("another", "pkg/c.py:3"), "PLANTED_C": ("one, told again", "pkg/b.py:3")}
+
+    def reads(prompt: str, _model: str) -> str:
+        change = prompt[: prompt.index("## The other parts")]
+        return json.dumps({"issues": [_claim("pkg/a.py", 8, *said) for name, said in shows.items() if name in change]})
+
+    drafts = issues_pass(long_change.path, _report(long_change), reads, facts=False)
+    assert [c["what"] for c in drafts.issues] == ["one", "another"]
+
+
 def test_two_rounds_over_a_long_change_keep_each_place_once(long_change, monkeypatch):
     monkeypatch.setattr(llm, "room", lambda _model: SIZE)
     say = json.dumps({"issues": [_claim("pkg/a.py", 3, "the same")]})
-    drafts = issues_pass(long_change.path, _report(long_change), lambda *_a: say, facts=False, draws=2)
-    assert len(drafts.issues) == 1
+    asked: list[str] = []
+    drafts = issues_pass(long_change.path, _report(long_change), lambda p, _m: asked.append(p) or say, facts=False, draws=2)
+    assert len(drafts.issues) == 1 and sorted(asked) == sorted(2 * list(dict.fromkeys(asked))) and len(asked) == 10
 
 
 def test_a_part_that_nobody_answered_for_makes_the_review_incomplete_and_is_named(long_change, monkeypatch):
