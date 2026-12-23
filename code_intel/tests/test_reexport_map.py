@@ -33,7 +33,7 @@ def _reexports(root: Path, files: dict[str, str], monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     write_repo(root, files)
     graph, symbols = parse_repo(walk_repo(root), root)
-    return _build_reexport_map(ModuleFiles(graph), symbols, root)
+    return _build_reexport_map(ModuleFiles(graph, root), symbols, root)
 
 
 def _chain() -> dict[str, str]:

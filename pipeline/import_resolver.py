@@ -18,11 +18,12 @@ from typing import Any
 import tree_sitter_python
 from tree_sitter import Language, Parser
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.module_scope import ModuleScope, read_module_scope
+from pipeline.package_names import ProjectFolders
 from pipeline.parse_cache import cached_parse
 from pipeline.py_imports import ImportChoice, import_bindings
 from pipeline.scan import leads_out
@@ -102,7 +103,7 @@ def resolve_imports(
         The same KnowledgeGraph enriched with IMPORTS edges and ExternalModule nodes.
     """
     # Pass 1: build indexes
-    modules = ModuleFiles(graph)
+    modules = ModuleFiles(graph, repo_path)
     suffix_index = _build_suffix_index(modules.files, _first_paths(graph))
 
     # Pass 1a: build re-export map
@@ -149,24 +150,26 @@ def resolve_imports(
     module_scope_pairs: set[tuple[str, str, str | None]] = set()
     choices = _ImportChoices(graph)
     bound: dict[str, list[str]] = {path: [] for path in sources}  # file -> all that a reader of its imports can see
-    for imp in _with_star_names(sorted(all_imports, key=lambda i: i.deferred), modules, repo_path, sources):
-        module_file = modules.find(imp.source_file, imp.dot_count, imp.module_path)
+    in_order = _with_star_names(sorted(all_imports, key=lambda i: i.deferred), modules, repo_path, sources)
+    for imp in (single for each in in_order for single in modules.name_by_name(each)):
         if imp.is_star:
-            bound[imp.source_file].append(repr(("*", imp.dot_count, imp.module_path, module_file)))  # what a reader's lookup follows
+            found_in = modules.find(imp.source_file, imp.dot_count, imp.module_path)
+            bound[imp.source_file].append(repr(("*", imp.dot_count, imp.module_path, found_in)))  # what a reader's lookup follows
         if imp.is_star and not imp.imported_names:
             continue
-        edges = [] if imp.is_star and module_file is None else _resolve_import(
-            imp,
-            modules,
-            suffix_index,
-            symbol_table,
-            external_modules,
-            graph,
-            repo_path,
-            reexports,
-        )
+        edges = []
+        options, certain = modules.options(imp.source_file, imp.dot_count, imp.module_path, _only_name(imp))
+        for nth, module in enumerate(options):
+            here = module in modules.files or not imp.is_star
+            found = _resolve_import(
+                imp, module, modules, suffix_index, symbol_table, external_modules, graph, repo_path, reexports) if here else []
+            if not certain and module != imp.module_path:  # a file that has none of the names is not the one
+                found = [
+                    replace(edge, confidence=min(edge.confidence, MAY_RUN)) for edge in found if "name_without_node" not in edge.metadata
+                ]
+            choices.add(imp if nth == 0 else replace(imp, branch=True), found, modules.files.get(module), certain)
+            edges += found
         sources[imp.source_file] |= reexports.take() | modules.deciding(imp.source_file, imp.dot_count, imp.module_path)
-        choices.add(imp, edges, module_file)
         if imp.is_star:  # the names it binds are looked up when one is used (``_ClassResolver.star_member``)
             continue
         for edge in edges:
@@ -198,14 +201,18 @@ def _with_star_names(imports: list[RawImport], modules: ModuleFiles, repo_path: 
     import on the way runs there is no choice: the names are looked up when one is used."""
     star_names = _StarNames(modules, repo_path)
     stars: dict[str, list[tuple[RawImport, _Given]]] = {}
+    unsure: set[str] = set()  # the files in which one of them may not bind what its text says
     for imp in imports:
         if imp.is_star and not imp.deferred:
             given = star_names.of(modules.find(imp.source_file, imp.dot_count, imp.module_path))
             sources[imp.source_file] |= given.read
+            _, certain = modules.options(imp.source_file, imp.dot_count, imp.module_path)
+            if imp.branch or given.branched or not given.all_known or not certain:
+                unsure.add(imp.source_file)
             stars.setdefault(imp.source_file, []).append((imp, given))
     named: dict[int, list[RawImport]] = {}
     for path, found in stars.items():
-        if not any(imp.branch or given.branched or not given.all_known for imp, given in found):
+        if path not in unsure:
             continue
         scope = read_module_scope(repo_path / path)
         every = {name for _, given in found for name in given.names} - (scope.names if scope is not None else set())
@@ -275,36 +282,43 @@ class _StarNames:
 class _ImportChoices:
     """What a module-level name may be when imports in branches bind it too (``try`` / ``except ImportError``, ``if`` /
     ``else``). Which of them runs last is not told by the source, so none is picked: each is a choice. An import outside
-    any branch settles the name again, but one of a name that has choices in its own module takes them all."""
+    any branch settles the name again, but one of a name that has choices in its own module takes them all. A name that is
+    only possibly from a file has choices too, if only one."""
 
     def __init__(self, graph: KnowledgeGraph) -> None:
         self._graph = graph
         self._files = {n.file_path: n.id for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
         # (file, name) -> each import that may bind it, with the (file, name) it takes when that is in the repository
         self._bound: dict[tuple[str, str], list[tuple[ImportChoice, tuple[str, str] | None]]] = {}
+        self._unsure: set[tuple[str, str]] = set()
 
-    def add(self, imp: RawImport, edges: list[Edge], module_file: str | None) -> None:
-        """Take in one import of a file, in source order: the edges it resolved to, and the file of its module."""
-        if imp.deferred:
-            return
+    def add(self, imp: RawImport, edges: list[Edge], module_file: str | None, certain: bool) -> None:
+        """Take in one import of a file, in source order: the edges it resolved to, and the file of its module. *certain*:
+        that it is this module."""
         targets = {name: target for edge in edges for name, target in import_bindings(edge, self._files)}
         for name, alias in imp.imported_names or [(imp.module_path.split(".", 1)[0], None)]:
             target = targets.get(alias or name)
             choice = ImportChoice(target=target, module="." * imp.dot_count + imp.module_path)
             own = imp.import_style == "import" or module_file is None or (target or "").startswith(f"{module_file}:")
             taken = None if own or module_file is None else (module_file, name)
-            found = self._bound.setdefault((imp.source_file, alias or name), [])
+            key = (imp.source_file, alias or name)
+            if imp.deferred and ((key in self._bound and key not in self._unsure) or (certain and not self._open(choice, taken))):
+                continue  # the module's own import of the name is the one, or the edge says it all
+            found = self._bound.setdefault(key, [])
             if not imp.branch:
                 found.clear()
+                self._unsure.discard(key)
+            if not certain:
+                self._unsure.add(key)
             found.append((choice, taken))
 
     def record(self) -> dict[str, dict[str, list[ImportChoice]]]:
         """Keep on each File the names with several choices, and return them by file."""
         several: dict[str, dict[str, list[ImportChoice]]] = {}
         for (path, name), bound in self._bound.items():
-            found = [c for choice, taken in reversed(bound) for c in self._followed(choice, taken)]
-            distinct = {choice["target"] or choice["module"]: choice for choice in reversed(found)}
-            if len(distinct) > 1:
+            followed = [self._followed(choice, taken) for choice, taken in reversed(bound)]
+            distinct = {choice["target"] or choice["module"]: choice for found, _ in reversed(followed) for choice in reversed(found)}
+            if len(distinct) > 1 or (path, name) in self._unsure or any(unsure for _, unsure in followed):
                 several.setdefault(path, {})[name] = list(reversed(distinct.values()))
         for path, names in several.items():
             node = self._graph.get_node(self._files.get(path, ""))
@@ -312,20 +326,27 @@ class _ImportChoices:
                 node.metadata = {**(node.metadata or {}), "import_choices": names}
         return several
 
-    def _followed(self, choice: ImportChoice, taken: tuple[str, str] | None) -> list[ImportChoice]:
-        """What an import of ``taken`` may bind: followed from module to module, each looked at once."""
+    def _open(self, choice: ImportChoice, taken: tuple[str, str] | None) -> bool:
+        found, unsure = self._followed(choice, taken)
+        return unsure or len(found) > 1
+
+    def _followed(self, choice: ImportChoice, taken: tuple[str, str] | None) -> tuple[list[ImportChoice], bool]:
+        """What an import of ``taken`` may bind, followed from module to module, each looked at once; and whether one on the
+        way is only possibly the module."""
         found: dict[str, ImportChoice] = {}
+        unsure = False
         todo, seen = [(choice["target"], taken)], {taken}
         while todo:
             target, key = todo.pop()
             further = self._last(key) if key is not None else []
+            unsure = unsure or key in self._unsure or (len(further) == 1 and key not in self._bound)
             if not further:
                 found.setdefault(target or choice["module"], ImportChoice(target=target, module=choice["module"]))
             for there, after in reversed(further):
                 if after is None or after not in seen:
                     seen.add(after)
                     todo.append((there["target"] or (target if len(further) == 1 else None), after))
-        return list(found.values()) or [choice]
+        return list(found.values()) or [choice], unsure
 
     def _last(self, key: tuple[str, str]) -> list[tuple[ImportChoice, tuple[str, str] | None]]:
         """The choices of a name in its module, the last in the source first, and the (file, name) each takes."""
@@ -421,36 +442,6 @@ def _build_root_packages(graph: KnowledgeGraph) -> set[str]:
     return roots
 
 
-_SOURCE_ROOT_DIRS = ("src", "lib")
-
-
-def _build_source_root_packages(file_index: dict[str, str], root_packages: set[str]) -> dict[str, str]:
-    """Map top-level package name -> source root for the src layout.
-
-    A top-level ``src/`` or ``lib/`` folder that is not itself a package holds
-    packages imported without that prefix (``src/shop/tax.py`` is ``shop.tax``).
-    A package of the same name at the repo root wins.
-    """
-    found: dict[str, str] = {}
-    for source_root in _SOURCE_ROOT_DIRS:
-        if file_index.get(source_root, "").endswith("__init__.py"):
-            continue  # src/ is itself a package: imported as ``src.x``
-        prefix = source_root + "."
-        for module_path in file_index:
-            if module_path.startswith(prefix):
-                top = module_path[len(prefix):].split(".", 1)[0]
-                if top not in root_packages:
-                    found.setdefault(top, source_root)
-    return found
-
-
-def _under_source_root(module: str, root_packages: set[str], source_root_packages: dict[str, str]) -> str:
-    """The module as the index names it. src layout: ``shop.tax`` lives at src/shop/tax.py, indexed as
-    ``src.shop.tax``."""
-    root = module.split(".")[0]
-    return f"{source_root_packages[root]}.{module}" if root not in root_packages and root in source_root_packages else module
-
-
 def _on_own_path(module: str, importing_file: str, file_index: dict[str, str]) -> str | None:
     """The module as the index names it, when it stands in the folder that Python looks in for ``importing_file``'s own
     imports: the folder of a script, or the one that holds the outermost package the file is in. None when it does not, or
@@ -463,13 +454,43 @@ def _on_own_path(module: str, importing_file: str, file_index: dict[str, str]) -
     return f"{folder}.{module}" if found else None
 
 
-def _packages_that_decide(module: str, importing_file: str, file_index: dict[str, str], elsewhere: str) -> set[str]:
+def _python_folders(file_index: dict[str, str]) -> dict[str, str]:
+    """Each folder with Python code in it or below: its name as a module -> its path."""
+    found: dict[str, str] = {}
+    for path in file_index.values():
+        folder = path.rpartition("/")[0]
+        while folder and (name := folder.replace("/", ".")) not in found:
+            found[name] = folder
+            folder = folder.rpartition("/")[0]
+    return found
+
+
+def _package_holders(file_index: dict[str, str]) -> dict[str, list[str]]:
+    """Each package or module below the top of the repository that stands in no package -> the folders that hold one of
+    that name. A folder without ``__init__.py`` is a package too, a namespace."""
+    found: dict[str, dict[str, None]] = {}
+    for path in sorted(file_index.values()):
+        parts = path.removesuffix(".py").split("/")
+        for n in range(1, len(parts)):
+            folder = ".".join(parts[:n])
+            if file_index.get(folder, "").endswith("/__init__.py"):
+                break
+            found.setdefault(parts[n], {})[folder] = None
+    return {top: list(folders) for top, folders in found.items()}
+
+
+def _only_name(imp: RawImport) -> str:
+    """What a ``from`` import of one name takes; "" for any other import."""
+    return imp.imported_names[0][0] if imp.import_style != "import" and len(imp.imported_names) == 1 else ""
+
+
+def _packages_that_decide(module: str, importing_file: str, file_index: dict[str, str], elsewhere: list[str]) -> set[str]:
     """The folders around ``importing_file`` whose being a package or not decides whether it imports a module that stands
     in one of them (``_on_own_path``) or the one ``elsewhere``."""
     root = module.split(".")[0]
     folders = importing_file.split("/")[:-1]
     around = [".".join(folders[:n]) for n in range(len(folders), 0, -1)]
-    holding = [n for n, folder in enumerate(around) if f"{folder}.{root}" in file_index and f"{folder}.{module}" != elsewhere]
+    holding = [n for n, folder in enumerate(around) if f"{folder}.{root}" in file_index and f"{folder}.{module}" not in elsewhere]
     if not holding or root in sys.stdlib_module_names:
         return set()
     return {folder.replace(".", "/") for folder in around[: holding[-1] + 1]}
@@ -478,30 +499,112 @@ def _packages_that_decide(module: str, importing_file: str, file_index: dict[str
 class ModuleFiles:
     """Which module, and which repository file, ``from <dots><module> import ...`` in a file reads."""
 
-    def __init__(self, graph: KnowledgeGraph) -> None:
+    def __init__(self, graph: KnowledgeGraph, repo_path: Path) -> None:
         self.files = _build_file_index(graph)
         self.roots = _build_root_packages(graph)
-        self._source_roots = _build_source_root_packages(self.files, self.roots)
+        self._projects = ProjectFolders(repo_path)
+        self._folders = _python_folders(self.files)
+        self._holders = _package_holders(self.files)
 
-    def name(self, importing_file: str, dots: int, module: str) -> str:
-        """The module as the file index names it."""
+    def options(self, importing_file: str, dots: int, module: str, name: str = "") -> tuple[list[str], bool]:
+        """Each module it may be, as the file index names it, and whether it is certain that it is this one. When it may
+        be one of a library, ``module`` itself is among them. A package that is only folders may lie in several projects
+        (PEP 420): with *name*, what is imported from it, it is the folder that has the name."""
         if dots:
-            return _resolve_relative_import(importing_file, dots, module or None)
+            return [_resolve_relative_import(importing_file, dots, module or None)], True
         own = _on_own_path(module, importing_file, self.files)
-        return own or _under_source_root(module, self.roots, self._source_roots)
+        if own and not self._within_a_root(own, module, importing_file):
+            return [own], True
+        return self._installed(module, importing_file, name)
+
+    def name_by_name(self, imp: RawImport) -> list[RawImport]:
+        """The import as it is; of names from a package that is only folders, one import for each: they may lie in different
+        ones."""
+        if imp.dot_count or imp.is_star or imp.import_style == "import" or len(imp.imported_names) < 2:
+            return [imp]
+        module = self.options(imp.source_file, 0, imp.module_path)[0][0]
+        split = module in self._folders and module not in self.files
+        return [replace(imp, imported_names=[one]) for one in imp.imported_names] if split else [imp]
+
+    def _within_a_root(self, own: str, module: str, importing_file: str) -> bool:
+        """The file is in a package, and the folder above that package (where ``own`` is) is itself only a part of a name: it
+        lies below a folder that a project is installed from. Python looks in that one, never here."""
+        folder = self._folders[own.removesuffix(f".{module}")]
+        return folder != importing_file.rpartition("/")[0] and self._part_of_a_name(folder)
+
+    def _part_of_a_name(self, folder: str) -> bool:
+        """A folder that a project sets apart to be installed from (``ProjectFolders.sets_apart``) lies above this one."""
+        parts = folder.split("/")
+        return any(self._projects.sets_apart("/".join(parts[:n]), parts[n]) for n in range(1, len(parts)))
+
+    def _sure(self, top: str) -> list[str]:
+        """The folders holding ``top`` that Python surely searches: the top of the repository, and those that a project is
+        installed from."""
+        held = [h for h in self._holders.get(top, []) if self._projects.installs(self._folders[h], top)]
+        return ["", *held] if top in self._folders else held
+
+    def _loose(self, top: str) -> list[str]:
+        """The other folders holding ``top``. Any may be searched too, but not one that is itself a part of a name."""
+        return [h for h in self._holders.get(top, []) if not self._part_of_a_name(self._folders[h])]
+
+    def _installed(self, module: str, importing_file: str, name: str = "") -> tuple[list[str], bool]:
+        """A module that no folder of the importing file's own holds. Python finds it when the folder around its outermost
+        package is one it searches: the top of the repository, or a folder that a project is installed from. That is certain
+        for a folder that the project's settings give (``ProjectFolders.installs``). Any other may be searched too."""
+        top = module.split(".")[0]
+        if top in self.files or module in self.files or top in sys.stdlib_module_names:
+            return [module], True
+        home = self._projects.around(importing_file)
+        sure = self._sure(top)
+        if sure:
+            found = self._search(sure, module, name)
+            own = [m for m in found if m in self.files and self._projects.around(self.files[m]) == home]
+            return (own or found or [module]), len(own or found) < 2
+        holders = self._loose(top)
+        holders = [h for h in holders if f"{h}.{module}" in self.files] or holders
+        holders = [h for h in holders if self._projects.around(f"{self._folders[h]}/{top}/") == home] or holders
+        return [*(f"{h}.{module}" for h in holders), module], not holders
+
+    def _search(self, folders: list[str], module: str, name: str) -> list[str]:
+        """What Python's path finder comes to from these folders: for each part of the dotted name, a package with
+        ``__init__.py`` or a module file ends the search; folders without one are together one package, and the next part is
+        looked for in each. Several: more than one has the file. None: that part of the package is not in the repository."""
+        parts = module.split(".")
+        around = [f"{folder}." if folder else "" for folder in folders]
+        for n, part in enumerate(parts):
+            there = [f"{holder}{part}" for holder in around]
+            files = [m for m in there if m in self.files]
+            if files:
+                return [".".join((m, *parts[n + 1 :])) for m in files]
+            around = [f"{m}." for m in there if m in self._folders]
+        if not name:
+            return [holder[:-1] for holder in around[:1]]
+        having = [holder for holder in around if f"{holder}{name}" in self.files] or [
+            holder for holder in around if f"{holder}{name}" in self._folders
+        ][:1]
+        return [holder[:-1] for holder in having]
+
+    def name(self, importing_file: str, dots: int, module: str, name: str = "") -> str:
+        """The module as the file index names it; of several the first."""
+        return self.options(importing_file, dots, module, name)[0][0]
 
     def find(self, importing_file: str, dots: int, module: str) -> str | None:
         return self.files.get(self.name(importing_file, dots, module))
 
     def deciding(self, importing_file: str, dots: int, module: str) -> set[str]:
         """The folders whose being a package or not decides which module it is."""
-        elsewhere = _under_source_root(module, self.roots, self._source_roots)
-        return set() if dots else _packages_that_decide(module, importing_file, self.files, elsewhere)
+        if dots:
+            return set()
+        elsewhere, certain = self._installed(module, importing_file)
+        return _packages_that_decide(module, importing_file, self.files, elsewhere if certain else [])
 
-    def places(self, module: str) -> tuple[str, str]:
-        """Where the file of ``module`` stands or would stand: a package before a module of the same name."""
-        path = _under_source_root(module, self.roots, self._source_roots).replace(".", "/")
-        return f"{path}/__init__.py", f"{path}.py"
+    def places(self, module: str) -> list[str]:
+        """Where a file of ``module`` stands or would stand: a package before a module of the same name."""
+        top, inner = module.split(".")[0], module.replace(".", "/")
+        at_top = top in self.files or module in self.files or top in sys.stdlib_module_names
+        folders = [""] if at_top else self._sure(top) or [*self._loose(top), ""]
+        stems = [f"{self._folders[h]}/{inner}" if h else inner for h in folders]
+        return [place for stem in stems for place in (f"{stem}/__init__.py", f"{stem}.py")]
 
 
 # ---------------------------------------------------------------------------
@@ -571,8 +674,8 @@ def _init_from_imports(file_path: str, modules: ModuleFiles, repo_path: Path) ->
     found: list[tuple[str, RawImport]] = []
     for child in tree.root_node.children:
         raw = _parse_import_from_statement(child, file_path) if child.type == "import_from_statement" else None
-        if raw is not None:
-            found.append((modules.name(file_path, raw.dot_count, raw.module_path), raw))
+        for one in modules.name_by_name(raw) if raw is not None else ():
+            found.append((modules.name(file_path, one.dot_count, one.module_path, _only_name(one)), one))
     return found
 
 
@@ -863,6 +966,7 @@ def _extract_from_try_block(try_node: Any, file_path: str) -> list[RawImport]:
 
 def _resolve_import(
     imp: RawImport,
+    resolved_module: str,
     modules: ModuleFiles,
     suffix_index: dict[str, list[str]],
     symbol_table: SymbolTable,
@@ -876,7 +980,6 @@ def _resolve_import(
     source_node_id = f"{imp.source_file}:{Path(imp.source_file).name}:File"
 
     file_index = modules.files
-    resolved_module = modules.name(imp.source_file, imp.dot_count, imp.module_path)
     import_style = "relative" if imp.is_relative else imp.import_style
 
     # Determine if this is an internal or external import
@@ -1198,7 +1301,7 @@ def _imported_binding(
 ) -> _Binding:
     """What ``from <dots><module> import name`` in module_file binds."""
     reexports.read |= modules.deciding(module_file, dots, module)
-    source = modules.name(module_file, dots, module)
+    source = modules.name(module_file, dots, module, name)
     source_file = modules.files.get(source)
     if source_file is None:
         return True  # outside the index: bound to something not followed here

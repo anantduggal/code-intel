@@ -26,7 +26,7 @@ from typing import Any, ClassVar, TypeVar
 import tree_sitter_python
 from tree_sitter import Language, Parser
 
-from code_intel.constants import BUILTIN_BLOCKLIST, CONSTRUCTOR_INIT, PYTHON_EXTENSIONS, EdgeType, NodeKind
+from code_intel.constants import BUILTIN_BLOCKLIST, CONSTRUCTOR_INIT, MAY_RUN, PYTHON_EXTENSIONS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.class_scope import class_in_scope, names_in_full
@@ -187,7 +187,6 @@ def trace_calls(
     return graph
 
 
-MAY_RUN = 0.6  # the confidence of a link that only may be what runs: an override, one of several imports
 _DISPATCH_TIER = "override_dispatch"
 _INIT_TIER = CONSTRUCTOR_INIT
 _FUZZY_TIER = "global_fuzzy"
@@ -2151,7 +2150,7 @@ class _ClassResolver:
 
     @functools.cached_property
     def _module_files(self) -> ModuleFiles:
-        return ModuleFiles(self.graph)
+        return ModuleFiles(self.graph, self.repo_path or Path())
 
     def _note(self, path: str) -> None:
         """The declarations in ``path`` are being read: a type source of the call being resolved."""

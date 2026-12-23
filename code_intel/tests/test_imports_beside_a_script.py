@@ -50,7 +50,6 @@ def test_the_file_beside_is_the_one_imported(tmp_path: Path, user: str, imported
     [
         ("shop/cache.py", "redis", {"shop/__init__.py": "", "shop/redis.py": TOOL}),  # a package's own redis is ``shop.redis``
         ("scripts/run.py", "logging", {"scripts/logging.py": TOOL}),  # which one it is depends on how the script is started
-        ("scripts/run.py", "helper", {"other/helper.py": TOOL}),
     ],
 )
 def test_no_file_that_python_may_not_take(tmp_path: Path, user: str, module: str, files: dict[str, str]) -> None:
