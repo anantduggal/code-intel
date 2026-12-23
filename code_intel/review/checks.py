@@ -11,9 +11,9 @@ import ast
 import difflib
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -26,6 +26,7 @@ from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.model import ChangedSymbol, Evidence, Finding
 from code_intel.review.signatures import (
     SIGNATURE_KEEPING_DECORATORS,
+    CallSite,
     Signature,
     bind,
     breaking_changes,
@@ -958,9 +959,8 @@ def _in_import(toks: list, k: int) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _target_signature(ctx: Context, tgt: Node) -> tuple[Signature | None, Node | None, str]:
-    """(signature as called, the def it comes from, mode) for a CALLS target in head."""
-    ix = ctx.hix
+def _target_signature(ix: Index, tgt: Node) -> tuple[Signature | None, Node | None, str]:
+    """(signature as called, the def it comes from, mode) for a CALLS target on the side of *ix*."""
     if tgt.kind == NodeKind.CLASS:
         init = constructor_of(tgt, ix)
         if init is None or not _signature_checkable(init, ix):
@@ -975,9 +975,59 @@ def _target_signature(ctx: Context, tgt: Node) -> tuple[Signature | None, Node |
     return sig, tgt, _kind_of_method(tgt)
 
 
+def _misfit(ix: Index, names: _Head, tgt: Node, path: str, site: CallSite, call: ast.Call, by_an_object: bool) -> list[str] | None:
+    """Why the *call* cannot bind to *tgt*, of the side of *ix*; None where nobody can say how that is called. *by_an_object*: the graph
+    has linked it as a call on an object of the class."""
+    sig, def_node, mode = _target_signature(ix, tgt)
+    if sig is None or def_node is None:
+        return None
+    if mode != "instance":
+        return bind(sig.drop_first() if mode == "class" else sig, site)
+    from_class = names.from_class(path, call, by_an_object=by_an_object)
+    problems = bind(sig if from_class else sig.drop_first(), site)
+    return [] if from_class is None and not bind(sig, site) else problems  # it may be either: told when neither fits
+
+
+def _place(e: Edge) -> tuple[int, int] | None:
+    """Where the name of a link's call begins: line and column. None where the link does not say it."""
+    at = (e.metadata or {}).get("call_at")
+    return (at[0], at[1]) if at else None
+
+
+def _reached(edges: list[Edge], line_now: Callable[[int], int | None]) -> dict[tuple[int, int], set[str]]:
+    """The place of each call -> the definitions that it reaches. A link by an equal name alone (``global_fuzzy``) says nothing."""
+    out: dict[tuple[int, int], set[str]] = defaultdict(set)
+    for e in edges:
+        at = _place(e)
+        if e.type != EdgeType.CALLS or at is None or (e.metadata or {}).get("resolution_tier") == "global_fuzzy":
+            continue
+        if (line := line_now(at[0])) is not None:
+            out[line, at[1]].add(e.target_id)
+    return out
+
+
+def _handed_over(ctx: Context) -> Iterator[tuple[Edge, str]]:
+    """The calls on lines that nobody touched which reach another definition than before, with the one before: an import leads
+    elsewhere, or a method went from a class whose base has one of that name."""
+    for sid, edges in ctx.hix.outgoing.items():
+        before = ctx.bix.outgoing.get(sid, [])
+        if not ctx.hix.file_of(sid).endswith(".py") or [e.target_id for e in before] == [e.target_id for e in edges]:
+            continue
+        was = _reached(before, partial(_line_now, ctx.diff, ctx.bix.file_of(sid)))
+        now = _reached(edges, lambda line: line)
+        for e in edges:
+            at = _place(e)
+            if at in was and e.target_id in now.get(at, ()) and not now[at] & was[at]:
+                yield e, min(was[at])
+
+
+def _line_now(diff: Diff, path: str, line: int) -> int | None:
+    return diff.map_line(path, line)[1]
+
+
 def check_call_bindings(ctx: Context) -> list[Finding]:
-    """Bind every call that might have changed: calls of a symbol whose signature changed, and calls on changed
-    lines. One finding per called symbol, listing every site that would raise ``TypeError``."""
+    """Bind every call that might have changed: calls of a symbol whose signature changed, calls on changed lines, and calls that
+    reach another definition than before (:func:`_handed_over`). One finding per called symbol, listing every site that would raise ``TypeError``."""
     ix = ctx.hix
     sig_changed: set[str] = set()
     for sid in ctx.modified_ids:
@@ -1002,22 +1052,27 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
         for e in ix.outgoing.get(file_id, []):
             if e.type == EdgeType.CALLS and (e.metadata or {}).get("call_line") in lines:
                 candidates[e.target_id].append(e)
+    reached_before: dict[str, set[str]] = defaultdict(set)
+    handed_over: dict[tuple[str, tuple[int, int] | None], Node] = {}
+    for e, before in _handed_over(ctx):
+        candidates[e.target_id].append(e)
+        reached_before[e.target_id].add(before)
+        handed_over[ix.file_of(e.source_id), _place(e)] = ctx.bix.nodes[before]
     findings: list[Finding] = []
     for tid, edges in sorted(candidates.items()):
         tgt = ix.nodes.get(tid)
         if tgt is None or tgt.kind not in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS):
             continue
-        sig, def_node, mode = _target_signature(ctx, tgt)
+        sig, def_node, mode = _target_signature(ix, tgt)
         if sig is None or def_node is None:
             continue
         bad: list[Evidence] = []
         seen: set[tuple[str, tuple[int, int]]] = set()
         for e in edges:
             said = e.metadata or {}
-            line, path = said.get("call_line"), ix.file_of(e.source_id)
-            if not line or not path.endswith(".py") or not said.get("call_at"):
+            line, path, at = said.get("call_line"), ix.file_of(e.source_id), _place(e)
+            if not line or not path.endswith(".py") or at is None:
                 continue  # nothing is written there that calls it (a route that a test client asks for)
-            at = (said["call_at"][0], said["call_at"][1])
             if (path, at) in seen:
                 continue
             seen.add((path, at))
@@ -1027,14 +1082,11 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
             if not getattr(cix, "ok", False):
                 continue
             for site, node in call_sites(cix, line, by_name, ctx.head.lines(path), at):
-                if mode == "instance":
-                    by_an_object = (e.metadata or {}).get("resolution_tier") in _RECEIVER_TIERS
-                    from_class = ctx.names.from_class(path, node, by_an_object=by_an_object)
-                    problems = bind(sig if from_class else sig.drop_first(), site)
-                    if from_class is None and not bind(sig, site):  # it may be either: told when neither fits
-                        problems = []
-                else:
-                    problems = bind(sig.drop_first() if mode == "class" else sig, site)
+                by_an_object = said.get("resolution_tier") in _RECEIVER_TIERS
+                problems = _misfit(ix, ctx.names, tgt, path, site, node, by_an_object)
+                before = handed_over.get((path, at))
+                if problems and before is not None and _misfit(ctx.bix, ctx.names, before, path, site, node, by_an_object):
+                    continue  # it failed before, too
                 if problems:
                     bad.append(Evidence(path, line, "; ".join(problems), site.text, "RIGHT",
                                         f"{_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(path, line)))
@@ -1062,7 +1114,9 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
             message=(f"{what} takes `{sig.render()}`"
                      + (f" (was `{(old.drop_first() if old and mode in ('instance', 'class', 'ctor') else old).render()}`)" if old and changed_sig else "")
                      + f"; {len(bad)} call site(s) would raise TypeError"
-                     + (f", {len(outside)} in files this change does not touch." if outside else ".")),
+                     + (f", {len(outside)} in files this change does not touch." if outside else ".")
+                     + (f" Before this change such calls reached {', '.join(f'`{b}`' for b in sorted(reached_before[tid]))}."
+                        if reached_before[tid] and not changed_sig else "")),
             path=path, line=line, side="RIGHT", symbol=tid,
             evidence=bad[:20],
             facts={"callers": ix.fan_in(tid), "broken_sites": len(bad), "sites_outside_diff": len(outside),
