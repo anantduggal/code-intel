@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import json
+import re
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.intent import pull_requests
 from code_intel.review import accepted, backend
+from code_intel.review import cli as review_cli
 from code_intel.review.accepted import Accepted, leave_out
 from code_intel.review.issues import Answer, Issue
 from code_intel.review.model import Report
@@ -55,17 +61,31 @@ def shop(git_repo, monkeypatch, tmp_path):
             return real(argv, **kw)
         asked.append(kw["input"])
         failed = repo.fails and _of_the_author(kw["input"])
-        reply = json.dumps(said | {"answers": [{"id": 1, "named": repo.named, "words": ACCEPTS}]})
+        reply = json.dumps(said | {"issues": repo.problems, "answers": [{"id": 1, "named": repo.named, "words": ACCEPTS}]})
         if argv[0] == "codex":
             Path(argv[argv.index("-o") + 1]).write_text("" if failed else reply)
         out = json.dumps({"result": reply}) if argv[0] == "claude" and not failed else ""
         return type("Proc", (), {"stdout": out, "stderr": "no network" if failed else "", "returncode": int(failed)})()
 
     monkeypatch.setattr(backend.subprocess, "run", fake)
-    monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name in ("codex", "claude") else None)
+    monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name in ("codex", "claude", "gh") else None)
     monkeypatch.setattr(backend, "_hands_left", lambda _env, _cwd: [])
     monkeypatch.setenv("CODEX_API_KEY", "made-up")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+
+    def ask_gh(_folder, said) -> subprocess.Popen[bytes]:
+        """``gh`` as a program of its own: it prints what the test has it print, or hangs."""
+        answer = repo.gh()
+        hangs = isinstance(answer, float)
+        out, code = ("", 0) if hangs else (answer.stdout, answer.returncode)
+        script = f"import sys, time; time.sleep({answer if hangs else 0}); sys.stdout.write({out!r}); sys.exit({code})"
+        repo.gh_asked.append(subprocess.Popen([sys.executable, "-I", "-c", script], stdout=said))
+        return repo.gh_asked[-1]
+
+    monkeypatch.setattr(pull_requests, "_ask_gh", ask_gh)
+    repo.gh_asked, repo.problems = [], said["issues"]
+    repo.gh = lambda *_argv, **_kw: pytest.fail("gh is asked for a repository without a remote")
     repo.asked, repo.says, repo.fails, repo.named = asked, str(tmp_path / "says.md"), False, "yes"
     return repo
 
@@ -226,3 +246,133 @@ def test_nobody_is_asked_about_nothing(said, issues):
     answer = Answer(issues=[Issue("major", "a.py", 1, "x")] * issues)
     leave_out(answer, said, lambda question, _model: asked.append(question) or "", "m")
     assert not asked and len(answer.issues) == issues and not answer.notes
+
+
+@pytest.fixture
+def pull_request(shop):
+    """The shop's branch has an open pull request: ``gh`` says so, and ends in what this fixture returns."""
+    shop.git("remote", "add", "origin", "https://example.com/shop.git")
+    says = {"number": 42, "title": "Easier totals", "body": SAYS, "state": "OPEN", "headRefOid": shop.head()}
+    shop.gh = lambda: subprocess.CompletedProcess([], 0, json.dumps(says), "")
+    return says
+
+
+def _ran(shop, *more: str, change: str = "HEAD~1..HEAD") -> tuple[int, dict, str]:
+    shop.asked.clear()
+    result = CliRunner().invoke(cli, ["review", *change.split(), "--repo", str(shop.path), "--no-cache", "--format", "json", *more])
+    return result.exit_code, json.loads(result.stdout), result.stderr
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_without_a_description_the_open_pull_request_says_it(shop, pull_request, way):
+    code, out, said = _ran(shop, *WAYS[way])
+    assert (code, out["issues"], [a["words"] for a in out["accepted"]], out["pull_request"]) == (0, [], [ACCEPTS], 42)
+    assert "reads the text of #42, too" in said and "--no-description" in said
+    assert "description-claim-unmet" not in {f["rule"] for f in out["findings"]}  # what is checked against the change is what one gives
+
+
+def test_open_edits_unpushed_commits_and_github_s_merge_are_of_it(shop, pull_request):
+    shop.write("shop/other.py", "x = 1\n")
+    assert _ran(shop, change="")[1]["pull_request"] is None and not shop.gh_asked  # open edits alone: the pull request is their base
+    assert _ran(shop, change="HEAD~1")[1]["pull_request"] == 42
+    shop.commit("not pushed yet")
+    assert _ran(shop, change="HEAD~2..HEAD")[1]["pull_request"] == 42
+    shop.git("checkout", "-q", "-b", "main-moved", "HEAD~2")
+    shop.write("shop/moved.py", "y = 1\n")
+    base = shop.commit("main moved")
+    shop.git("merge", "-q", "--no-ff", "-m", "GitHub's merge", pull_request["headRefOid"])
+    assert _ran(shop, change=f"{base}..HEAD")[1]["pull_request"] == 42
+
+
+def test_the_plain_command_on_a_branch_reads_it_and_on_the_base_branch_does_not_ask(shop, pull_request):
+    """Without a range it takes in the commits since the branch that this one goes to. On that one itself, open edits are alone."""
+    base = shop.git("branch", "--show-current")
+    shop.write("shop/other.py", "x = 1\n")
+    assert _ran(shop, change="")[1]["pull_request"] is None and not shop.gh_asked
+    shop.git("checkout", "-q", "-b", "easier-totals")
+    shop.git("branch", "-f", base, "HEAD~1")
+    _, out, said = _ran(shop, change="")
+    assert (out["issues"], len(out["accepted"]), out["pull_request"]) == ([], 1, 42) and "reads the text of #42" in said
+    asked = len(shop.gh_asked)
+    assert _ran(shop, change="HEAD")[1]["pull_request"] is None and len(shop.gh_asked) == asked
+
+
+def _raises(error: BaseException):
+    def ask(*_argv, **_kw):
+        raise error
+
+    return ask
+
+
+NOBODY = {
+    "it is merged": {"state": "MERGED"},
+    "it is closed": {"state": "CLOSED"},
+    "it ends elsewhere": {"headRefOid": "0" * 40},
+    "it ends before this change": {"headRefOid": "HEAD~1"},
+    "no commit is named": {"headRefOid": ""},
+    "gh is not logged in": subprocess.CompletedProcess([], 4, "", "gh auth login"),
+    "it is no answer": subprocess.CompletedProcess([], 0, "welcome", ""),
+    "it is another answer": subprocess.CompletedProcess([], 0, "[]", ""),
+    "gh hangs": 60.0,
+    "gh cannot start": PermissionError("gh"),
+}
+
+
+@pytest.mark.parametrize("why", NOBODY)
+def test_where_nobody_says_it_the_review_is_as_without(shop, pull_request, monkeypatch, why):
+    answer = NOBODY[why]
+    if isinstance(answer, dict):
+        pull_request |= answer
+    elif isinstance(answer, subprocess.CompletedProcess):
+        shop.gh = lambda: answer
+    elif isinstance(answer, float):
+        monkeypatch.setattr(pull_requests, "_GH_TIMEOUT", 0.1)
+        shop.gh = lambda: answer
+    else:
+        shop.gh = _raises(answer)
+    code, out, said = _ran(shop)
+    assert (code, len(out["issues"]), out["accepted"], out["pull_request"]) == (0, 1, [], None)
+    assert not re.search(r"\bgh\b|#\d", said) and not any(map(_of_the_author, shop.asked))
+
+
+@pytest.mark.parametrize("how", [["--no-description"], ["--no-model"], ["--dump-units", "--units"]])
+def test_nobody_looks_for_one_where_it_is_not_wanted(shop, pull_request, how):
+    shop.gh = lambda *_argv, **_kw: pytest.fail("gh is asked")
+    assert _review(shop, *how)
+
+
+def test_the_github_run_says_it_without_gh(shop, pull_request, tmp_path, monkeypatch):
+    shop.gh = lambda *_argv, **_kw: pytest.fail("gh is asked")
+    event = {"number": 7, "title": "Easier totals", "body": SAYS, "state": "open", "head": {"sha": shop.head()}}
+    (tmp_path / "event.json").write_text(json.dumps({"pull_request": event}))
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(tmp_path / "event.json"))
+    assert _ran(shop)[1]["pull_request"] == 7
+    (tmp_path / "event.json").write_text(json.dumps({"pull_request": event | {"body": None, "title": None}}))
+    assert not any(map(_of_the_author, _ran(shop) and shop.asked))  # it has no words
+
+
+def test_a_text_that_nobody_gave_opens_no_gate(shop, pull_request):
+    code, out, said = _ran(shop, "--fail-on", "minor")
+    assert (code, out["issues"], len(out["accepted"])) == (1, [], 1)
+    assert "--fail-on minor: shop/cart.py:2 is left out, since #42 accepts it, and still counts here" in said
+    assert _ran(shop, "--fail-on", "minor", "--description", shop.says)[0] == 0
+    shop.named = "no"
+    code, out, said = _ran(shop, "--fail-on", "minor")
+    assert (code, len(out["issues"])) == (1, 1) and "still counts" not in said
+
+
+def test_a_review_that_does_not_need_the_answer_does_not_wait_for_it(shop, pull_request, monkeypatch):
+    """Where no issue is found, and where the review ends with an error."""
+    shop.gh = lambda: 60.0
+    began = time.monotonic()
+    shop.problems = []
+    assert _ran(shop)[1]["issues"] == []
+    monkeypatch.setattr(review_cli, "_answer", _raises(SystemExit(3)))
+    result = CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache"])
+    assert result.exit_code == 3 and time.monotonic() - began < 50
+    assert len(shop.gh_asked) == 2 and all(asked.poll() is not None for asked in shop.gh_asked)
+
+
+def test_a_long_text_of_a_pull_request_is_read_whole(shop, pull_request):
+    pull_request["body"] = "word " * 40_000 + SAYS
+    assert _ran(shop)[1]["pull_request"] == 42
