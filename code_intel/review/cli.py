@@ -481,7 +481,8 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
                 name, complete = pick(backend)
             drafts = issues_pass(repo, report, counted(complete, _calls(report)), model=model, reach=reach, max_issues=max_issues, draws=draws,
                                  facts=not (plain or alone), short=alone, design=design, checks=checks, template=template, description=description,
-                                 log=log, graph_tools=tools is not None)
+                                 log=log, graph_tools=tools is not None,
+                                 say=lambda m: click.echo(f"Note: {m}", err=True))
             if tools is not None:
                 report.stats.update(tools.stats())
     except NoBackend as exc:

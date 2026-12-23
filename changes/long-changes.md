@@ -1,0 +1,6 @@
+Fixed
+
+- **A long change is read whole.** The model that reviews got the first 60,000 characters of the diff, and the one that checks its
+  issues 30,000. The rest was left out without a word: behind a changed lock file, that could be your own edit. The model now gets as
+  much as it can hold, and a longer change is read in parts, all at the same time. Only lock files, files marked as
+  generated and the rest of a very long data file can stay unread, and the notes name them.

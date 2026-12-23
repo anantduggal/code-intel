@@ -1,0 +1,239 @@
+"""A long change is read whole: in one question where the model can hold it, else in parts, and nothing a person wrote is left out."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from typing import Any
+
+import pytest
+
+from code_intel.review import crosscheck, engine, llm, whole
+from code_intel.review.issues import Cite, Issue, as_said
+from code_intel.review.linemap import parse_unified
+from code_intel.review.llm import diff_text, issues_pass
+from code_intel.review.price import load_prices
+from code_intel.review.render import render_answer
+from code_intel.review.whole import about, patches, split
+
+SIZE = 1_000  # a small model, so that a small change is a long one
+
+
+def _module(name: str, lines: int = 40) -> str:
+    return "".join(f"def {name}_{n}(x):\n    y = x + {n}\n    return y * {n}\n\n\n" for n in range(lines // 5))
+
+
+@pytest.fixture
+def long_change(git_repo):
+    """Five modules, each longer than half a part, and one that calls into another."""
+    repo = git_repo("long")
+    for name in "abcde":
+        repo.write(f"pkg/{name}.py", _module(name))
+    repo.commit("before")
+    for name in "abcde":
+        repo.write(f"pkg/{name}.py", _module(name).replace("return y *", f"return PLANTED_{name.upper()} *"))
+    repo.commit("after")
+    return repo
+
+
+def _diff(repo) -> str:
+    return diff_text(repo.path, "HEAD~1", "HEAD")
+
+
+def _changed(texts: list[str]) -> dict[str, tuple[dict[int, str], dict[int, str]]]:
+    """Every changed line by file and number, over the parts: what is there twice or under a wrong number shows."""
+    out: dict[str, tuple[dict[int, str], dict[int, str]]] = defaultdict(lambda: ({}, {}))
+    for file in (f for t in texts for f in parse_unified(t).files):
+        gone, new = out[file.new_path or file.old_path or ""]
+        for hunk in file.hunks:
+            assert not (gone.keys() & hunk.removed.keys() or new.keys() & hunk.added.keys())
+            gone.update(hunk.removed)
+            new.update(hunk.added)
+    return dict(out)
+
+
+def _report(repo):
+    return engine.review(repo.path, "HEAD~1..HEAD", graphs=False)
+
+
+def test_a_change_that_the_model_holds_is_one_question_as_git_writes_it(long_change):
+    diff = _diff(long_change)
+    got = split(long_change.path, "HEAD", diff, len(diff))
+    assert (got.parts, got.others, got.unread) == ([diff], [""], {})
+
+
+def test_a_longer_one_is_read_in_parts_and_every_changed_line_is_in_one_of_them(long_change):
+    diff = _diff(long_change)
+    got = split(long_change.path, "HEAD", diff, SIZE)
+    assert len(got.parts) == 5 and all(len(p) <= SIZE for p in got.parts)
+    assert _changed(got.parts) == _changed([diff])
+    assert got.paths == [[f"pkg/{name}.py"] for name in "abcde"]
+
+
+@pytest.mark.parametrize("size", [400, 900, 2_000])
+def test_one_file_longer_than_a_part_is_cut_before_a_definition_with_the_right_line_numbers(git_repo, size):
+    repo = git_repo("one")
+    repo.write("readme.md", "x\n")
+    repo.commit("before")
+    repo.write("big.py", "import os\n\n\n" + _module("big", 200))
+    repo.commit("after")
+    diff = _diff(repo)
+    got = split(repo.path, "HEAD", diff, size)
+    assert len(got.parts) > 1 and _changed(got.parts) == _changed([diff])
+    first = [re.split(r"(?m)^@@.*\n", part)[1].splitlines()[0] for part in got.parts[1:]]
+    assert all(line.startswith("+def big_") for line in first)
+
+
+def test_of_a_line_longer_than_a_question_the_beginning_is_read_and_what_follows_it_too(git_repo):
+    repo = git_repo("wide")
+    repo.write("app.min.js", "a()\n")
+    repo.commit("before")
+    repo.write("app.min.js", "a()\n" + "b('" + "z" * 5_000 + "')\n" + "c()\n")
+    repo.commit("after")
+    got = split(repo.path, "HEAD", _diff(repo), 600)
+    assert all(len(part) <= 600 for part in got.parts) and "+b('zzz" in "".join(got.parts) and "+c()" in "".join(got.parts)
+    assert got.unread == {"app.min.js": "a line of it is longer than a question holds: only its beginning was read"}
+
+
+def test_a_long_new_file_of_data_costs_no_question_of_its_own_and_is_named(git_repo):
+    repo = git_repo("data")
+    repo.write("a.py", "x = 1\n")
+    repo.commit("before")
+    repo.write("a.py", "x = 2\n")
+    repo.write("rows.csv", "1,2,3\n" * 5_000)
+    repo.write("small.csv", "4,5,6\n" * 60)
+    repo.commit("after")
+    got = split(repo.path, "HEAD", _diff(repo), 5_000)
+    [part] = got.parts
+    assert "+x = 2" in part and part.count("+1,2,3") == whole.SAMPLE and part.count("+4,5,6") == 60
+    assert got.unread == {"rows.csv": "data longer than a question holds: only its beginning was read"}
+
+
+LOCK = "".join(f'"p{n}": "{n}.0.0",\n' for n in range(20_000))
+
+
+def test_an_edit_beside_a_lock_file_a_binary_and_a_generated_file_is_in_the_question(git_repo, monkeypatch):
+    repo = git_repo("lock")
+    repo.write(".gitattributes", "gen/* linguist-generated\n")
+    repo.write("package-lock.json", LOCK)
+    repo.write("gen/api.js", _module("gen", 4_000))
+    repo.write("shop/cart.js", "export const total = 1\n")
+    repo.commit("before")
+    repo.write("package-lock.json", LOCK.replace(".0.0", ".0.1"))
+    repo.write("gen/api.js", _module("gen", 4_000).replace("y *", "y +"))
+    (repo.path / "logo.png").write_bytes(b"\0\1" * 900)
+    repo.write("shop/cart.js", "export const total = 2\n")
+    repo.commit("after")
+    monkeypatch.setattr(llm, "room", lambda _model: 60_000)
+    asked: list[str] = []
+    report = _report(repo)
+    issues_pass(repo.path, report, lambda prompt, _model: asked.append(prompt) or '{"issues": []}', facts=False)
+    [question] = asked
+    assert "+export const total = 2" in question and "logo.png" in question and '"p1"' not in question
+    [note] = report.notes  # what nobody read is said, with the reason
+    assert "gen/api.js (generated, as the project's .gitattributes says)" in note and "package-lock.json (a lock file)" in note
+    assert note in render_answer(report, as_said(report, [], "a model"))
+
+
+def test_what_the_project_says_of_a_file_goes_before_its_name(git_repo):
+    repo = git_repo("marks")
+    repo.write(".gitattributes", "yarn.lock -linguist-generated\nschema.py linguist-generated=true\n")
+    repo.commit("before")
+    paths = ["yarn.lock", "go.sum", "sub/Cargo.lock", "schema.py", "a b.py"]
+    marked = whole.written_by_tools(repo.path, "HEAD", paths)
+    assert marked == {
+        "go.sum": "a lock file",
+        "sub/Cargo.lock": "a lock file",
+        "schema.py": "generated, as the project's .gitattributes says",
+    }
+
+
+def test_a_change_of_nothing_but_a_lock_file_is_read_where_it_fits_and_nobody_is_asked_about_nothing(git_repo, monkeypatch):
+    repo = git_repo("only")
+    repo.write("yarn.lock", "a 1\n")
+    repo.commit("before")
+    repo.write("yarn.lock", "a 2\n" * 400)
+    repo.commit("after")
+    diff = _diff(repo)
+    assert split(repo.path, "HEAD", diff, 60_000).parts == [diff]
+    monkeypatch.setattr(llm, "room", lambda _model: 500)
+    report = _report(repo)
+    drafts = issues_pass(repo.path, report, lambda *_a: pytest.fail("asked about nothing"), facts=False)
+    assert drafts.issues == [] and "yarn.lock (a lock file)" in report.notes[0]
+
+
+def _claim(path: str, line: int, what: str, *evidence: str) -> dict[str, Any]:
+    cites = [{"kind": "diff", "path": e.split(":")[0], "line": int(e.split(":")[1]), "text": ""} for e in evidence]
+    return {"path": path, "line": line, "symbol": "", "what": what, "evidence": cites, "fix": "", "confidence": 9}
+
+
+def test_a_fault_in_each_part_and_one_between_two_parts_are_all_named_once(long_change, monkeypatch):
+    monkeypatch.setattr(llm, "room", lambda _model: SIZE)
+    asked: list[str] = []
+
+    def reads(prompt: str, _model: str) -> str:
+        """A model that finds what is planted in its part, and, seeing that b changes, how a uses it."""
+        asked.append(prompt)
+        change = prompt[prompt.index("## Diff") : prompt.index("## The other parts")]
+        found = [_claim(f"pkg/{n.lower()}.py", 3, f"PLANTED_{n}") for n in re.findall(r"PLANTED_([A-E])", change)[:1]]
+        others = prompt[prompt.index("## The other parts") :]
+        if "pkg/a.py" in change or "pkg/b.py" in change:
+            assert ("pkg/b.py" if "pkg/a.py" in change else "pkg/a.py") in others
+            found.append(_claim("pkg/a.py", 8, "a passes b what b no longer takes", "pkg/b.py:3"))
+        return json.dumps({"issues": found})
+
+    said: list[str] = []
+    report = _report(long_change)
+    drafts = issues_pass(long_change.path, report, reads, facts=False, say=said.append)
+    assert len(asked) == 5 == report.stats["model_prompt"]["parts"]
+    named = sorted(c["what"] for c in drafts.issues)
+    assert named == [*(f"PLANTED_{n}" for n in "ABCDE"), "a passes b what b no longer takes"]
+    assert said == [f"this change is long: {llm.REVIEW_MODEL} reads it in 5 parts, each asked by itself"]
+    assert "- pkg/e.py (+8 -8): def e_0(x):; def e_1(x):" in asked[0] or any("- pkg/e.py (+8 -8)" in a for a in asked)
+
+
+def test_two_rounds_over_a_long_change_keep_each_place_once(long_change, monkeypatch):
+    monkeypatch.setattr(llm, "room", lambda _model: SIZE)
+    say = json.dumps({"issues": [_claim("pkg/a.py", 3, "the same")]})
+    drafts = issues_pass(long_change.path, _report(long_change), lambda *_a: say, facts=False, draws=2)
+    assert len(drafts.issues) == 1
+
+
+def test_a_part_that_nobody_answered_for_makes_the_review_incomplete_and_is_named(long_change, monkeypatch):
+    monkeypatch.setattr(llm, "room", lambda _model: SIZE)
+
+    def reads(prompt: str, _model: str) -> str:
+        if "PLANTED_C" in prompt:
+            raise RuntimeError("too many requests")
+        return json.dumps({"issues": [_claim("pkg/a.py", 3, "found")]})
+
+    report = _report(long_change)
+    drafts = issues_pass(long_change.path, report, reads, facts=False)
+    assert len(drafts.issues) == 1 and report.verdict() == "incomplete"
+    [problem] = report.problems
+    assert problem.startswith("not read: pkg/c.py (") and "too many requests" in problem
+    with pytest.raises(RuntimeError, match="no network"):
+        issues_pass(long_change.path, _report(long_change), lambda *_a: (_ for _ in ()).throw(RuntimeError("no network")), facts=False)
+
+
+def test_who_checks_a_claim_gets_the_files_it_speaks_of_whatever_their_place(long_change, monkeypatch):
+    monkeypatch.setattr(crosscheck, "room", lambda _model: SIZE)
+    asked: list[str] = []
+    issue = Issue("minor", "pkg/e.py", 3, "a claim", [Cite("diff", "", "pkg/d.py", 3)])
+    report = engine.review(long_change.path, "HEAD~1..HEAD", cache_dir=None)
+    crosscheck.crosscheck(long_change.path, report, [issue], lambda p, _m: asked.append(p) or "{}", "m", _diff(long_change))
+    assert "PLANTED_E" in asked[0] and "# not shown here, or not all of it: pkg/a.py" in asked[0]
+
+
+def test_the_whole_diff_goes_to_the_checker_where_it_fits(long_change):
+    diff = _diff(long_change)
+    assert about(diff, {"pkg/e.py"}, len(diff)) == diff
+    assert [p.path for p in patches(diff)] == [f"pkg/{n}.py" for n in "abcde"]
+
+
+def test_a_part_comes_from_what_the_model_holds_and_a_model_we_do_not_know_gets_the_smallest():
+    prices = load_prices()
+    assert all(price["context"] >= 100_000 for price in prices.values())
+    rooms = {name: whole.room(name) for name in prices}
+    assert rooms["gpt-6.2-sol"] > rooms["gpt-6.3-astra"] >= 200_000 and whole.room("a-new-model") == min(rooms.values())

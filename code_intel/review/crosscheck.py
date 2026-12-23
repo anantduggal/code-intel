@@ -41,6 +41,7 @@ from code_intel.review.preconditions import CallerView, caller_context
 from code_intel.review.python_sites import Sources
 from code_intel.review.snapshot import WORKTREE, git, tracked_worktree
 from code_intel.review.sources import read_listed
+from code_intel.review.whole import about, room
 
 if TYPE_CHECKING:
     from code_intel.models import Node
@@ -49,7 +50,6 @@ if TYPE_CHECKING:
 
 RADIUS = 12  # lines of code on each side of a candidate's place, at the base and at the head
 QUOTE_MIN = 8  # characters: a shorter "quote" would be found in almost any code
-MAX_DIFF = 30_000
 MAX_CONTEXT = 12_000  # characters of the reviewer's code-intel facts shown to the checker
 MAX_SITES = 8  # call sites of a candidate's function listed; a function with more is never "unreachable input"
 
@@ -145,7 +145,9 @@ def verdicts_for(
         views = _batch_sites(report, issues)
     files = frozenset(tracked_worktree(repo)) if report.head_sha == WORKTREE else frozenset()
     blocks = [_candidate(n, i, repo, report, view, files) for n, (i, view) in enumerate(zip(issues, views, strict=True), 1)]
-    prompt = QUESTION.format(diff=diff[:MAX_DIFF], context=_context(report), candidates="\n\n".join(blocks))
+    named = {i.path for i in issues} | {c.path for i in issues for c in i.evidence}
+    diff = about(diff, named, room(model))  # what the candidates speak of first, where a long change does not fit whole
+    prompt = QUESTION.format(diff=diff, context=_context(report), candidates="\n\n".join(blocks))
     try:
         got = _verdicts(complete(prompt, model))
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: say so, keep the candidates unverified
