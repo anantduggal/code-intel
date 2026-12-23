@@ -130,6 +130,8 @@ IN_TIME = {
         for run in (AN_UPDATE, A_FULL_BUILD)
     ),
     *((name, AN_UPDATE + BACK) for name in ("an imported file changes", "an imported file goes")),
+    # an update reads the edited file before it parses, to compare its names, and every later stage gets that same text
+    *((name, AN_UPDATE + BACK) for name in ("a source file changes", "a source file goes")),
     *(("a compiled module goes", run) for run in (AN_UPDATE, A_FULL_BUILD)),
     ("an imported file changes", A_FULL_BUILD),
 }

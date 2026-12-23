@@ -22,6 +22,8 @@ from typing import Any, TypeVar
 
 from tree_sitter import Language, Parser, Tree
 
+from pipeline.source import each_file_once
+
 F = TypeVar("F", bound=Callable[..., Any])
 
 
@@ -51,16 +53,20 @@ def parse_session() -> Iterator[_Session]:
 
 
 def with_parse_session(fn: F) -> F:
-    """Decorator: run *fn* inside a :func:`parse_session`."""
+    """Decorator: run *fn*, a build or what works like one, inside a :func:`parse_session`, reading each file once.
+
+    The texts end with *fn*, also where a caller's session goes on: a tree is found by its content, but a text by its path,
+    and between two builds of one session the file may change."""
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        if _session is not None:
-            return fn(*args, **kwargs)
-        with parse_session() as session:
-            if session is not None:
-                session.owned_by_build = True
-            return fn(*args, **kwargs)
+        with each_file_once():
+            if _session is not None:
+                return fn(*args, **kwargs)
+            with parse_session() as session:
+                if session is not None:
+                    session.owned_by_build = True
+                return fn(*args, **kwargs)
 
     return wrapper  # type: ignore[return-value]
 

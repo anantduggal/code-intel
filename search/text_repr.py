@@ -8,6 +8,7 @@ from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.scan import leads_out
+from pipeline.source import read_source_text
 
 logger = logging.getLogger(__name__)
 
@@ -319,7 +320,7 @@ def generate_body_representations(
         if node.file_path not in lines_cache:
             path = paths.get(node.file_path)
             try:
-                lines_cache[node.file_path] = path.read_text(errors="replace").splitlines() if path else []
+                lines_cache[node.file_path] = read_source_text(path, errors="replace").splitlines() if path else []
             except OSError:
                 lines_cache[node.file_path] = []
         lines = lines_cache[node.file_path]
