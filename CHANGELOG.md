@@ -611,6 +611,11 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A review of a TypeScript or JavaScript change builds the project's graph once, not twice.** The graph of the changed side is
+  made from the other side's by the files that changed and those that import them, as for Python and as `code-intel build
+  --incremental` does. A change of a project file that decides links, such as `tsconfig.json`, still builds it whole.
+  - The first review after this version builds its graphs anew.
+  - Your next build builds the graph once in full.
 - **A build reads a new file before anybody has run `git add`.** It read only what git tracks, so the calls in a file just written were
   missing from every answer. What git ignores is still left out. `.code-intel/` has a `.gitignore` of its own now, so git and the
   build leave the graph itself out.
