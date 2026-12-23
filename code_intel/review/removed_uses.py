@@ -52,12 +52,15 @@ class Verdict(StrEnum):
     BROKEN = "broken"  # nothing defines the name there any more
     REBOUND = "rebound"  # another definition of the name now takes the use: a base class's, or a builtin
     UNCLEAR = "unclear"
+    FOUND = "found"  # the name leads to a definition there
+    UNSEEN = "unseen"  # nothing in the code says that it is a use of that definition
 
 
 class _Found(StrEnum):
     """What a module's namespace says about a name."""
 
-    HERE = "here"
+    HERE = "here"  # a definition: a function, a class, a value that is set
+    OTHER = "other"  # the name is there and leads to no definition: to a module, a bare annotation, a file that is not there
     LOST = "lost"  # it was there and is gone
     NEVER = "never"
     UNKNOWN = "unknown"
@@ -154,15 +157,19 @@ class _InMemory:
 
 
 def removed_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Node]) -> dict[str, list[Use]]:
+    """Those of :func:`uses_left`, on a graph in the database, that are or can be lost or go to another definition."""
+    left = uses_left(_Head(_Stored(adapter, repo, diff), diff, {n.id for n in removed}), removed)
+    return {nid: [u for u in uses if u.verdict not in (Verdict.FOUND, Verdict.UNSEEN)] for nid, uses in left.items()}
+
+
+def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
     """The uses left of each *removed* definition, by its id. Dunder methods are used without being named, and a
     function defined in another is used only there: neither is looked for."""
     wanted = [n for n in removed if not is_dunder(n.name) and not (n.kind == NodeKind.FUNCTION and "." in qual_of(n.id))]
     if not wanted:
         return {}
-    gone = {n.id for n in removed}
-    head = _Head(_Stored(adapter, repo, diff), diff, gone)
     hits = head.side.lines_with(sorted({n.name for n in wanted}))
-    return {n.id: _uses_of(head, n, _related(hits.get(n.name, {}), n.file_path)) for n in wanted if class_id_of(n) not in gone}
+    return {n.id: _uses_of(head, n, _related(hits.get(n.name, {}), n.file_path)) for n in wanted if class_id_of(n) not in head.gone}
 
 
 def is_dunder(name: str) -> bool:
@@ -223,9 +230,10 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
             out |= _by_text(head, path, now, hits[path])
         else:
             read.append((module, list(module.references(now.name))))
+            out |= {Use(path, line, Verdict.FOUND) for line in module.given_by_an_import(now.name)}
     head.find_setters(sorted({n for module, refs in read for ref in refs for n in module.variables_in(ref.on, ref.at)}))
     for module, refs in read:
-        out |= {Use(module.path, ref.line, v, ref.at.owners) for ref in refs if (v := _verdict(head, module, ref, now))}
+        out |= {Use(module.path, ref.line, _verdict(head, module, ref, now) or Verdict.UNSEEN, ref.at.owners) for ref in refs}
     if any(v.verdict is Verdict.BROKEN for v in out) and any(head.may_set(m, now) for m, _ in read):
         out = {replace(u, verdict=Verdict.UNCLEAR) if u.verdict is Verdict.BROKEN else u for u in out}
     return sorted(out, key=lambda u: (u.path, u.line))
@@ -269,13 +277,14 @@ def _name_verdict(head: _Head, module: Module, ref: Ref, gone: Node) -> Verdict 
         return head.lost(thing.id if thing.what == "module" else None, thing.id, gone)
     bound = module.binding(ref.bare, ref.at)
     if bound is not None:
-        return _as_verdict(head.all_of(module.path, bound[0], gone))
+        at_the_top = bound[1].scopes == (module.tree,)  # else it is a name of the function's own, and no use of the removed one
+        return _as_verdict(head.all_of(module.path, bound[0], gone, defined=not at_the_top or gone.name in module.defined))
     found = _as_verdict(head.find(module.path, gone.name, gone))
     return Verdict.REBOUND if found is Verdict.BROKEN and hasattr(builtins, gone.name) else found
 
 
 def _as_verdict(found: _Found) -> Verdict | None:
-    return {_Found.LOST: Verdict.BROKEN, _Found.UNKNOWN: Verdict.UNCLEAR}.get(found)
+    return {_Found.LOST: Verdict.BROKEN, _Found.UNKNOWN: Verdict.UNCLEAR, _Found.HERE: Verdict.FOUND}.get(found)
 
 
 def _member_verdict(head: _Head, module: Module, ref: Ref, name: str, owner: str) -> Verdict | None:
@@ -441,14 +450,14 @@ class _Head:
         try:
             bound = module.bound_in(module.tree).get(name)
             if bound:
-                return self.all_of(path, bound, gone)
+                return self.all_of(path, bound, gone, defined=name in module.defined)
             if self._submodule(path, name) is not None:
-                return _Found.HERE
+                return _Found.OTHER
             found = {self._through_star(path, star, name, gone) for star in module.stars}
         finally:
             self._open.discard((path, name))
-        if _Found.HERE in found:
-            return _Found.HERE
+        if there := next((f for f in (_Found.HERE, _Found.OTHER) if f in found), None):
+            return there
         if path == gone.file_path or self._was(path, name, gone):
             found.add(_Found.LOST)
         if _Found.LOST not in found:
@@ -460,26 +469,80 @@ class _Head:
         origin = self.resolve_module(path, star.module)
         if origin is None:
             return None
-        return _Found.NEVER if origin == path or name.startswith("_") else self.find(origin, name, gone)
+        if origin == path:
+            return _Found.NEVER
+        there = self.find(origin, name, gone)
+        return _Found.UNKNOWN if there in (_Found.HERE, _Found.OTHER) and not self._star_gives(origin, name) else there
 
-    def all_of(self, path: str, bound: Bindings, gone: Node) -> _Found:
-        """What a name with these bindings in the file at *path* is. With several, one of them may still give it."""
-        found = {self._imported_from(path, by, gone) if by is not None else _Found.HERE for by in bound}
+    def _star_gives(self, path: str, name: str) -> bool:
+        """The code says that ``from module import *`` takes *name*, which the module at *path* has."""
+        module = self.module(path)
+        if module is None or module.exports is None:
+            return False
+        return name in (self._listed(module, frozenset()) or ()) if module.exports else not name.startswith("_")
+
+    def _listed(self, module: Module, around: frozenset[str]) -> frozenset[str] | None:
+        """The names in the ``__all__`` of a module, those of another module's that it takes in with them (``*sub.__all__``)."""
+        if not module.exports or module.path in around:
+            return None
+        out: set[str] = set()
+        todo = list(module.exports)
+        while todo:
+            match todo.pop():
+                case ast.List(elts=parts) | ast.Tuple(elts=parts):
+                    todo += [p.value if isinstance(p, ast.Starred) else p for p in parts]
+                case ast.BinOp(left=left, op=ast.Add(), right=right):
+                    todo += [left, right]
+                case ast.Constant(value=str() as said):
+                    out.add(said)
+                case ast.Attribute(value=on, attr="__all__"):
+                    thing = self.type_of(module, on, Place((module.tree,)))
+                    other = self.module(thing.id) if thing is not None and thing.what == "module" else None
+                    names = self._listed(other, around | {module.path}) if other is not None else None
+                    if names is None:
+                        return None
+                    out |= names
+                case _:
+                    return None
+        return frozenset(out)
+
+    def all_of(self, path: str, bound: Bindings, gone: Node, *, defined: bool) -> _Found:
+        """What a name with these bindings in the file at *path* is. With several, one of them may still give it. *defined*: the
+        file itself defines it."""
+        here = _Found.HERE if defined else _Found.OTHER
+        found = {self._imported_from(path, by, gone) if by is not None else here for by in bound}
         if len(found) == 1:
             return found.pop()
-        return _Found.UNKNOWN if found & {_Found.LOST, _Found.UNKNOWN} else _Found.HERE
+        if found & {_Found.LOST, _Found.UNKNOWN}:
+            return _Found.UNKNOWN
+        return _Found.HERE if _Found.HERE in found else _Found.OTHER
 
     def _imported_from(self, path: str, by: Import, gone: Node) -> _Found:
         if by.name is None:
-            return _Found.HERE
+            return _Found.OTHER
         found = self._candidates(path, by.module)
         if len(found) != 1:
-            return _Found.UNKNOWN if by.name == gone.name and gone.file_path in found else _Found.HERE
+            if by.name == gone.name and gone.file_path in found:
+                return _Found.UNKNOWN
+            # a library's: the import gives the name or ends the module there, unless the code around goes on without it
+            module = self.module(path)
+            sure = (
+                not found
+                and not self._of_the_project(by.module)
+                and module is not None
+                and not self._runs_without(module, by.at, ModuleNotFoundError)  # what Python raises for a library that is not there
+            )
+            return _Found.HERE if sure else _Found.OTHER
         if self._submodule(found[0], by.name) is not None:
-            return _Found.HERE
+            return _Found.OTHER
         there = self.find(found[0], by.name, gone)
         module = self.module(path)
         return _Found.UNKNOWN if there is _Found.LOST and module is not None and self._runs_without(module, by.at, ImportError) else there
+
+    def _of_the_project(self, written: str) -> bool:
+        """The import is of a package of this repository, so a file that is not here is nowhere."""
+        top = written.partition(".")[0]
+        return not top or top in self._folders or bool(self._candidates("", top))
 
     def _was(self, path: str, name: str, gone: Node) -> bool:
         """The file at *path* had *gone* under *name* before: its own definition, or one it took from elsewhere. Another
@@ -511,7 +574,7 @@ class _Head:
             if isinstance(guard, (ast.Try, ast.TryStar)):
                 caught = [h.type for h in guard.handlers]
             elif isinstance(guard, ast.ExceptHandler):  # the second choice of an import
-                caught = [guard.type] if error is ImportError else []
+                caught = [guard.type] if issubclass(error, ImportError) else []
             elif isinstance(guard, ast.If):
                 if module.origin(guard.test, at) == "typing.TYPE_CHECKING":
                     return True
@@ -892,8 +955,8 @@ class _Head:
         return hasattr(found, name) if isinstance(found, type) else None
 
     def lookup(self, cid: str, name: str, owner: str, *, above: bool = False) -> Verdict | None:
-        """What a use of *name* on the class *cid* finds now that the class *owner* lost it; None when the use was
-        never *owner*'s, or still finds what it found before. *above*: the search starts past the class itself."""
+        """What a use of *name* on the class *cid* finds now that the class *owner* lost it: FOUND when that is what it found
+        before, None when the use was never *owner*'s. *above*: the search starts past the class itself."""
         line = self._line(cid)
         if owner not in line:
             return self._through_subclasses(cid, name, owner)
@@ -901,7 +964,7 @@ class _Head:
         for i, c in enumerate(line):
             has = False if above and i == 0 else self._has(c, name)
             if has:
-                return (Verdict.UNCLEAR if unknown else Verdict.REBOUND) if i >= line.index(owner) else None
+                return (Verdict.UNCLEAR if unknown else Verdict.REBOUND) if i >= line.index(owner) else Verdict.FOUND
             unknown = unknown or has is None
         if unknown or (not above and any(self._has(d, name) for d in self._below(cid))):
             return Verdict.UNCLEAR
@@ -910,7 +973,7 @@ class _Head:
     def _through_subclasses(self, cid: str, name: str, owner: str) -> Verdict | None:
         """A mixin uses what a class beside it brings: broken when a subclass that has both no longer finds it."""
         if any(self._has(c, name) for c in self._line(cid)):
-            return None
+            return Verdict.FOUND
         found = [self.lookup(d, name, owner) for d in self._below(cid) if owner in self._line(d)]
         return next((v for v in (Verdict.BROKEN, Verdict.UNCLEAR, Verdict.REBOUND) if v in found), None)
 
@@ -922,9 +985,9 @@ class _Head:
         return not by_value and all(self._has(c, "") is not None for c in self._line(cid))
 
 
-def head_of(head: Index, base: Index, diff: Diff) -> _Head:
+def head_of(head: Index, base: Index, diff: Diff, gone: set[str]) -> _Head:
     """The new side of a review, read from its snapshots."""
-    return _Head(_InMemory(head, base), diff, set())
+    return _Head(_InMemory(head, base), diff, gone)
 
 
 def _values(module: Module, node: ast.expr, at: Place) -> list[tuple[ast.expr, Place]]:
