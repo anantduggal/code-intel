@@ -7,7 +7,7 @@ what a failure does, and how places merge. The models are fakes; the rules pinne
   empty or non-JSON one, or a call that raises;
 - a kept finding the checker says the base already had becomes pre-existing, unless it is a blocker;
 - a unit call that raises stops the whole review, loudly, never a partial result;
-- two claims within NEAR_LINES on one path are one place (the first unit's wording), as in a whole-PR review.
+- two claims near each other on one path are two; which of them say one problem is asked of all issues, as in a whole-PR review.
 """
 
 from __future__ import annotations
@@ -89,8 +89,8 @@ def shop(tmp_path_factory) -> tuple[GitRepo, Report, list[Any]]:
     return repo, report, units
 
 
-def _issue(line: int, side: str = "", severity: str = "major", path: str = "shop/m.py") -> Issue:
-    return Issue(severity, path, line, f"something goes wrong at line {line}", side=side)
+def _issue(line: int, side: str = "", proof: str = "major", path: str = "shop/m.py") -> Issue:
+    return Issue(proof, path, line, f"something goes wrong at line {line}", side=side)
 
 
 def _answers(*replies: str | Exception) -> tuple[Callable[[str, str], str], list[str]]:
@@ -196,12 +196,12 @@ def test_a_dropped_finding_stays_dropped_whatever_it_says_of_the_base(shop):
     assert kept == [] and records[0]["outcome"] == "dropped"
 
 
-@pytest.mark.parametrize(("severity", "after"), [("major", "pre-existing"), ("minor", "pre-existing"), ("blocker", "blocker")])
-def test_a_kept_finding_the_base_already_had_is_pre_existing_unless_a_blocker(shop, severity, after):
+@pytest.mark.parametrize(("proof", "after"), [("major", "pre-existing"), ("minor", "pre-existing"), ("blocker", "blocker")])
+def test_a_kept_finding_the_base_already_had_is_pre_existing_unless_a_blocker(shop, proof, after):
     repo, report, units = shop
     complete, _ = _answers(_said("no", "if x:", at_base="yes"))
-    [issue], _ = unit_pass.verify(repo.path, report, [_issue(9, severity=severity)], units, complete, "c")
-    assert issue.severity == after
+    [issue], _ = unit_pass.verify(repo.path, report, [_issue(9, proof=proof)], units, complete, "c")
+    assert issue.proof == after
 
 
 def test_a_long_proof_is_cut_in_the_record_only(shop):
@@ -250,17 +250,18 @@ def _claim(line: int, what: str) -> dict[str, Any]:
     return {"path": "shop/m.py", "line": line, "what": what, "evidence": [], "fix": "", "confidence": 7}
 
 
-def test_claims_of_two_units_within_near_lines_are_one_place_with_the_first_units_wording(shop):
+def test_claims_of_two_units_a_line_or_two_apart_are_two(shop):
     _, report, units = shop
     replies = {
         "<module>": [_claim(20, "the __main__ block prints g(1)")],
-        "Order.double": [_claim(18, "double now triples")],  # |18 - 20| <= NEAR_LINES: the module's place
+        "Order.double": [_claim(18, "double now triples")],
         "g": [_claim(9, "g(0) returns 0, not None")],
     }
     ran = unit_pass.run(report, _by_unit(replies, units), "m", repo=shop[0].path)
     assert [(c["line"], c["what"], c["unit"]) for c in ran.issues] == [
         (20, "the __main__ block prints g(1)", "shop/m.py:<module>"),
         (9, "g(0) returns 0, not None", "shop/m.py:g:Function"),
+        (18, "double now triples", "shop/m.py:Order.double:Method"),
     ]
     assert ran.calls == len(units)
 

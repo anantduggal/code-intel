@@ -36,6 +36,7 @@ CALLER = {
     "what": "`checkout()` adds 1 to `total()`, which now returns None for an empty cart, so it raises TypeError.",
     "evidence": [{"kind": "caller", "path": "shop/api.py", "line": 5, "symbol": "checkout", "text": "return total(items) + 1"}],
     "fix": "Return 0 for an empty cart.",
+    "severity": "high",
 }
 ON_CHANGE = {
     "path": "shop/cart.py",
@@ -69,11 +70,12 @@ def shop(git_repo):
 @pytest.fixture
 def model(monkeypatch):
     """A fake backend: answers with the issues set on it, and keeps every prompt it was asked."""
-    state: dict[str, Any] = {"issues": [], "design": [], "walk": [], "prompts": []}
+    state: dict[str, Any] = {"issues": [], "answers": [], "design": [], "walk": [], "prompts": []}  # answers: one for each call, first
 
     def complete(prompt, _model):
         state["prompts"].append(prompt)
-        return json.dumps({"walk": state["walk"], "issues": state["issues"], "design": state["design"]})
+        issues = state["answers"].pop() if state["answers"] else state["issues"]
+        return json.dumps({"walk": state["walk"], "issues": issues, "design": state["design"]})
 
     def check(prompt, _model):  # the other family: yes to every candidate unless told otherwise
         state["checks"].append(prompt)
@@ -102,24 +104,25 @@ def test_each_issue_shows_severity_place_sentence_evidence_and_fix_in_that_order
     model["issues"] = [CALLER]
     _, out, _ = run(shop)
     lines = out.splitlines()
-    assert lines[2] == "1 issue: 0 blocker, 1 major, 0 minor"
-    assert lines[4].split() == ["1", "MAJOR", "shop/api.py:5", "`checkout`"]
+    assert lines[2] == "1 issue: 1 high, 0 medium, 0 low"
+    assert lines[4].split() == ["1", "HIGH", "shop/api.py:5", "`checkout`"]
     assert lines[5].strip() == CALLER["what"]
     assert "caller" in lines[6] and "(code-intel: [caller:shop/api.py:5] caller, 1 hop, outside the diff)" in lines[6]
     assert lines[7].split()[:2] == ["fix", "Return"]
+    assert lines[8].split()[:3] == ["proof", "major:", "cites"]
 
 
-def test_the_evidence_not_the_model_decides_severity_and_made_up_claims_are_dropped(shop, model):
+def test_the_evidence_not_the_model_decides_the_proof_and_made_up_claims_are_dropped(shop, model):
     model["issues"] = [MADE_UP, ON_CHANGE, CALLER]
     _, out, _ = run(shop, "--format", "json")
     data = json.loads(out)
-    assert [(i["severity"], i["path"], i["line"]) for i in data["issues"]] == [
+    assert [(i["proof"], i["path"], i["line"]) for i in data["issues"]] == [
         ("major", "shop/api.py", 5),  # a caller code-intel knows breaks: cited, so major
         ("minor", "shop/cart.py", 3),  # on the change, but no code-intel fact cited
     ]
-    assert (data["claims"], sum(data["dropped"].values()), data["verdict"]) == (3, 1, "changes-requested")
-    assert any(n.startswith("not grounded (places `ghost_total` in the repository") for n in data["notes"])  # demoted
-    assert data["headline"] == "2 issues: 0 blocker, 1 major, 1 minor" and "findings" in data and "schema" in data
+    assert (data["claims"], sum(data["dropped"].values()), data["verdict"]) == (6, 2, "changes-requested")  # of both answers
+    assert sum(n.startswith("not grounded (places `ghost_total` in the repository") for n in data["notes"]) == 1  # demoted, noted once
+    assert data["headline"] == "2 issues: 1 high, 0 medium, 1 not graded, 0 low" and "findings" in data and "schema" in data
 
 
 def test_no_model_is_an_error_with_what_to_do_never_a_quiet_fall_back(shop, monkeypatch):
@@ -168,13 +171,15 @@ def test_an_issue_as_a_pull_request_comment():
         [Cite("caller", "return total(items) + 1", "shop/api.py", 5, "checkout", "caller of `total`, 1 hop")],
         "Return 0 for an empty cart.",
         why="cites code-intel: caller of `total`, 1 hop",
+        severity="high",
+        severity_why="the code raises an error",
     )
     assert issue_comment(issue) == (
-        "**MAJOR** · `checkout()` adds 1 to None.\n\n"
+        "**HIGH** · `checkout()` adds 1 to None.\n\n"
         "Evidence (code-intel)\n"
         "- caller `shop/api.py:5` `checkout`: `return total(items) + 1`  (code-intel: caller of `total`, 1 hop)\n\n"
         "**Fix:** Return 0 for an empty cart.\n\n"
-        "_Severity: cites code-intel: caller of `total`, 1 hop._"
+        "_Severity: the code raises an error. Proof: major: cites code-intel: caller of `total`, 1 hop._"
     )
 
 
@@ -188,7 +193,7 @@ def test_a_cited_hunk_or_a_pipe_in_the_sentence_never_breaks_the_layout():
     assert "   The total skips the discount | the tax." in text
     assert "   evidence  diff    shop/cart.py:7 `total`: -    if qty: …" in text
     assert not any(line.startswith(("-", "+")) for line in text)  # no line of the hunk escapes the issue
-    assert "| 1 | minor | `shop/cart.py:7` | The total skips the discount \\| the tax. |" in md
+    assert "| 1 | not graded | `shop/cart.py:7` | The total skips the discount \\| the tax. |" in md
     assert "- diff `shop/cart.py:7` `total`: `-    if qty: …`" in md
 
 
@@ -200,13 +205,19 @@ def _twice(line: int, what: str, places: tuple[int, ...]) -> dict[str, Any]:
 @pytest.mark.parametrize("arm", [[], ["--plain"]])
 def test_one_problem_worded_twice_is_one_issue_and_the_repeat_a_counted_note(shop, model, arm):
     first, again = _twice(1, "An empty cart's total is None.", (2, 3)), _twice(4, "total() returns None for [].", (3, 2))
-    model["issues"] = [first, again]
-    data = json.loads(run(shop, "--format", "json", *arm)[1])
-    assert [i["what"] for i in data["issues"]] == [first["what"]] and data["repeats"] == 1
-    assert any(n.startswith("repeats the issue at shop/cart.py:1: total() returns None") for n in data["notes"])
+
+    def said(*answers: list[dict[str, Any]]) -> dict[str, Any]:
+        model["answers"] = [list(a) for a in answers]
+        return json.loads(run(shop, "--format", "json", *arm)[1])
+
+    data = said([first], [again])
+    [one] = data["issues"]
+    assert {one["what"]} < {first["what"], again["what"]} and data["repeats"] == 1  # either answer can come first
+    [left_out] = {first["what"], again["what"]} - {one["what"]}
+    assert any(n.startswith("repeats the issue at shop/cart.py:") and left_out in n for n in data["notes"])
+    assert len(said([first, again], [])["issues"]) == 1  # also within one answer
     other = _twice(4, "The sum is taken twice.", (3, 4))  # one shared place is not the same evidence
-    model["issues"] = [first, other]
-    assert len(json.loads(run(shop, "--format", "json", *arm)[1])["issues"]) == 2
+    assert len(said([first], [other])["issues"]) == 2
 
 
 def test_the_prompt_lists_what_depends_on_the_change_from_the_graph_and_the_control_from_git_grep(shop, model):
@@ -260,8 +271,19 @@ def test_codex_names_places_and_the_review_puts_the_code_beside_them(shop, monke
 # -- review v2: the other family checks, pre-existing claims are notes, entry points are honest, text-only says so ------
 
 
+@pytest.mark.parametrize(("other", "order"), [("high", ["shop/cart.py", "shop/api.py"]), ("medium", ["shop/api.py", "shop/cart.py"])])
+def test_a_disputed_issue_stands_after_the_others_of_its_severity_and_above_the_less_severe(shop, model, other, order):
+    """The checker's no is a judgement, and severity comes first: a crash that one model denies is no smaller thing."""
+    model["issues"] = [CALLER, ON_CHANGE | {"severity": other}]  # the caller issue is high, too
+    model["real"] = lambda k: "no" if k == 1 else "yes"
+    model["proof"] = lambda k: "return total(items) + 1" if k == 1 else "return None"
+    issues = json.loads(run(shop, "--format", "json")[1])["issues"]
+    assert [i["path"] for i in issues] == order
+    assert ["DISPUTED" in i["why"] for i in issues] == [path == "shop/api.py" for path in order]
+
+
 def test_a_checkers_no_never_removes_an_issue_it_marks_it_disputed_and_ranks_it_after_the_others(shop, model):
-    model["issues"] = [CALLER, ON_CHANGE]  # ranked: the caller issue (major) is candidate 1
+    model["issues"] = [CALLER, ON_CHANGE | {"severity": "high"}]  # ranked: the caller issue (major) is candidate 1
     model["real"] = lambda k: "no" if k == 1 else "yes"
     model["proof"] = lambda k: "return total(items) + 1" if k == 1 else "return None"  # lines each was shown
     data = json.loads(run(shop, "--format", "json")[1])
@@ -280,7 +302,7 @@ def test_the_checker_can_lower_a_severity_but_never_raise_one(shop, model):
     model["issues"] = [CALLER, ON_CHANGE]
     model["severity"] = lambda k: "minor" if k == 1 else "major"
     data = json.loads(run(shop, "--format", "json")[1])
-    assert [(i["path"], i["severity"]) for i in data["issues"]] == [("shop/api.py", "minor"), ("shop/cart.py", "minor")]
+    assert [(i["path"], i["proof"]) for i in data["issues"]] == [("shop/api.py", "minor"), ("shop/cart.py", "minor")]
     assert data["issues"][0]["why"].endswith("; minor, by checker-x")
 
 
@@ -299,9 +321,10 @@ def test_a_real_defect_the_base_already_had_is_kept_among_the_bugs_already_there
     data = json.loads(run(shop, "--format", "json")[1])
     assert data["issues"] == [] and data["rejected"] == 0  # the base having it is no refutation, and no drop
     (old,) = data["pre_existing"]
-    assert (old["path"], old["severity"]) == ("shop/cart.py", "pre-existing") and "the base already had it" in old["why"]
+    assert (old["path"], old["proof"]) == ("shop/cart.py", "pre-existing") and "the base already had it" in old["why"]
     text = run(shop)[1]
-    assert "BUGS ALREADY THERE (not from this change; real, and worth fixing)\n\n1  PRE-EXISTING" in text
+    assert "BUGS ALREADY THERE (not from this change; real, and worth fixing)\n\n1  NOT GRADED shop/cart.py:3" in text
+    assert "proof      pre-existing: " in text
     asked = model["checks"][0]
     assert "is the claim TRUE" in asked and "worth fixing before merge" not in asked
 
@@ -406,7 +429,7 @@ def test_a_finding_that_cites_only_the_projects_docs_stays_minor_and_says_so(sho
     model["issues"] = [cites_doc]
     data = json.loads(run(shop, "--format", "json")[1])
     (issue,) = data["issues"]
-    assert issue["severity"] == "minor" and issue["why"].startswith(
+    assert issue["proof"] == "minor" and issue["why"].startswith(
         "cites the project's docs only (intent, not a defect): [doc:docs/cart.md:3]"
     )
     assert data["stats"]["model_prompt"]["docs"] == 1 and data["stats"]["model_prompt"]["facts"] >= 1  # counted apart
@@ -542,7 +565,7 @@ def test_the_default_review_grounds_the_input_claim_without_a_checker(git_repo, 
     data = json.loads(run(repo, "--checker", "none", "--format", "json")[1])
     assert data["unreachable"] == 1 and data["unverified"] == 1 and not model["checks"]
     (issue,) = data["issues"]
-    assert "UNREACHABLE INPUT" in issue["why"] and issue["severity"] == "minor"
+    assert "UNREACHABLE INPUT" in issue["why"] and issue["proof"] == "minor"
     assert [(e["path"], e["line"]) for e in issue["evidence"]] == [("shop/api.py", 4), ("shop/api.py", 5)]
     assert issue["input_claim"] == {"parameter": "items", "condition": "empty"}
     saved = tmp_path / "report.json"
@@ -569,7 +592,7 @@ def test_a_problem_the_touched_code_already_had_is_reported_apart_as_a_bug_alrea
     model["issues"] = [ON_CHANGE, old]
     data = json.loads(run(shop, "--format", "json")[1])
     assert [i["what"] for i in data["issues"]] == [ON_CHANGE["what"]]
-    assert [(i["what"], i["severity"]) for i in data["pre_existing"]] == [(old["what"], "pre-existing")]
+    assert [(i["what"], i["proof"]) for i in data["pre_existing"]] == [(old["what"], "pre-existing")]
     assert '"new": <true, or false when the base already had it>' in model["prompts"][0]
     assert "pre-existing problems are not reported" not in model["prompts"][0]
 
@@ -831,21 +854,23 @@ def test_a_review_by_codex_shows_every_claim_in_the_models_order_and_builds_no_g
     code, out, err = run(shop, "--backend", "codex", "--format", "json")
     assert code == 0, err
     data = json.loads(out)
-    assert [(i["path"], i["line"], i["severity"]) for i in data["issues"]] == [
-        ("shop/api.py", 1, "unranked"),
+    assert [(i["path"], i["line"], i["proof"]) for i in data["issues"]] == [
         ("shop/api.py", 5, "unranked"),
         ("shop/api.py", 99, "unranked"),
+        ("shop/api.py", 1, "unranked"),
     ]
-    assert [i["why"] for i in data["issues"]] == ["It was so before this change.", "", ""]
-    assert (data["notes"], data["pre_existing"], data["claims"], data["verdict"]) == ([], [], 3, "needs-attention")
-    assert data["counts"] == {"blocker": 0, "major": 0, "minor": 0, "unranked": 3}
+    assert [i["why"] for i in data["issues"]] == ["", "", "It was so before this change."]
+    assert (data["notes"], data["pre_existing"], data["claims"], data["verdict"]) == ([], [], 3, "changes-requested")
+    assert data["proof_counts"] == {"blocker": 0, "major": 0, "minor": 0, "unranked": 3}
     text = run(shop, "--backend", "codex")[1]
-    assert "3 issues, in the order the model gave them" in text and "note       It was so before this change." in text
+    assert "3 issues: 2 high, 0 medium, 1 not graded, 0 low" in text and "note       It was so before this change." in text
     assert "another run can say other things" in text and "NOTES" not in text and "MINOR" not in text
     assert text.splitlines()[0].endswith("gpt-6.3-astra via codex")  # code-intel's graph had no part in it
     markdown = run(shop, "--backend", "codex", "--format", "markdown")[1]
     assert (
-        "| # | where | what |" in markdown and "_It was so before this change._" in markdown and "unranked" not in markdown.split("<!--")[0]
+        "| # | severity | where | what |" in markdown
+        and "_It was so before this change._" in markdown
+        and "unranked" not in markdown.split("<!--")[0]
     )
 
 
@@ -905,7 +930,7 @@ def test_an_option_that_needs_the_graph_gives_codex_its_facts_and_grades_what_it
     calls: list[dict[str, Any]] = []
     _codex_and_claude(monkeypatch, calls)
     out = run(shop, "--backend", "codex", *option, "--format", "json")[1]
-    assert "## Code graph" in calls[0]["prompt"] and [i["severity"] for i in json.loads(out)["issues"]] == ["major"]
+    assert "## Code graph" in calls[0]["prompt"] and [i["proof"] for i in json.loads(out)["issues"]] == ["major"]
     assert run(shop, "--backend", "codex", *option)[1].splitlines()[0].endswith("gpt-6.3-astra via codex + code-intel")
     calls.clear()
     run(shop, "--backend", "codex", "--max-issues", "3", "--verbose")
@@ -989,10 +1014,10 @@ def test_a_review_tells_every_problem_that_the_model_found(shop, monkeypatch):
     code, out, err = run(shop, "--backend", "codex", "--format", "json")
     assert code == 0, err
     assert "at most 8," in calls[0]["prompt"] and calls[0]["prompt"].count("at most") == 1  # the functions it walks, no more
-    assert "List the issues most severe and most certain first. If nothing is wrong" in calls[0]["prompt"]
+    assert "List the issues worst first: high, " in calls[0]["prompt"]
     assert {i["what"] for i in json.loads(out)["issues"]} == {i["what"] for i in many}
     run(shop, "--backend", "codex", "--max-issues", "3")
-    assert "most certain first, at most 3. If nothing is wrong" in calls[1]["prompt"]  # who wants a limit sets one
+    assert "List the issues worst first, at most 3: high, " in calls[1]["prompt"]  # who wants a limit sets one
     assert "until you have 3, each with" in calls[1]["prompt"]
 
 
@@ -1058,7 +1083,8 @@ NEEDS_MORE = ["--fail-on", "major"]
     [
         ({"codex": True, "claude": True}, [], "codex"),
         ({"codex": True, "claude": True}, ["--max-issues", "3", "--checker", "none", "--draws", "1"], "codex"),
-        ({"codex": True, "claude": True}, NEEDS_MORE, "claude"),  # it needs a severity: as before
+        ({"codex": True, "claude": True}, NEEDS_MORE, "claude"),  # it goes by the proof, which needs the graph: as before
+        ({"codex": True, "claude": True}, ["--fail-on", "high"], "codex"),  # every review says how severe an issue is
         ({"codex": True, "claude": True}, ["--draws", "2"], "claude"),
         ({"codex": True, "claude": True}, ["--model", "claude-sonnet-5-6"], "claude"),
         ({"codex": True, "claude": True}, ["--backend", "claude"], "claude"),
@@ -1876,7 +1902,7 @@ def test_codex_exec_lets_the_model_run_code_in_the_callers_env_named_by_absolute
 
 # --- unit review ADDS to the whole-change review; code-intel's unproven flags rank last -------------------------------
 # --units used to replace the whole-change review with one call per unit; now the units' claims join the whole-change
-# drafts, each place once (the whole-change wording first), and go through the same grounding and cross-check.
+# drafts, and go through the same grounding and cross-check.
 # --units-only (and --no-graph-context) keep the unit review alone. --flags-last ranks code-intel's unproven check
 # findings after every model issue and keeps one of them among the ranked issues; the rest are listed apart.
 
@@ -1897,15 +1923,17 @@ def _two_reviewers(monkeypatch, whole: list[dict[str, Any]], units: list[dict[st
 
 
 def test_units_add_their_findings_to_the_whole_change_review(shop, model, monkeypatch):
-    near = ON_CHANGE | {"line": 2, "what": "A unit's wording of the same place."}  # within NEAR_LINES: one place
+    near = ON_CHANGE | {"line": 2, "what": "A unit's wording of the same place."}
     asked = _two_reviewers(monkeypatch, [ON_CHANGE], [CALLER, near])
     code, out, err = run(shop, "--units", "--draws", "1", "--format", "json")
     assert code == 0, err
     data = json.loads(out)
     assert asked["whole"] == 1 and asked["unit"] >= 1  # both reviews ran
     assert {(i["path"], i["line"]) for i in data["issues"]} == {("shop/cart.py", 3), ("shop/api.py", 5)}
-    assert not any("A unit's wording" in i["what"] for i in data["issues"])  # the shared place keeps the whole-change wording
-    assert data["stats"]["units_added"] == {"claims": 2, "added": 1, "drafts": 1}
+    assert any(
+        "A unit's wording" in note for note in data["notes"]
+    )  # the shared place keeps the whole-change wording, and the other is noted
+    assert data["stats"]["units_added"] == {"claims": 2, "drafts": 1}
     assert data["stats"]["unit_review"]["added"] is True and data["stats"]["unit_review"]["verify_calls"] == 0
     assert model["checks"] and data["model"].endswith("+ units")  # one cross-check over all of them
 
@@ -1938,7 +1966,7 @@ def test_the_unit_calls_run_while_the_whole_change_review_does(shop, model, monk
     assert code == 0, err
     data = json.loads(out)
     assert {(i["path"], i["line"]) for i in data["issues"]} == {("shop/cart.py", 3), ("shop/api.py", 5)}
-    assert data["stats"]["units_added"] == {"claims": 1, "added": 1, "drafts": 1}
+    assert data["stats"]["units_added"] == {"claims": 1, "drafts": 1}
 
 
 def test_when_the_whole_change_review_fails_the_unit_calls_end_before_the_review_does(shop, model, monkeypatch):

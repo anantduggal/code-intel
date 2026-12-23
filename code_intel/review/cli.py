@@ -20,7 +20,9 @@ import click
 
 from code_intel.qa.rules import check_rule_requirements
 from code_intel.review.engine import _merge
-from code_intel.review.model import SEVERITIES, Report
+from code_intel.review.model import ISSUES_SCHEMA, SEVERITIES, Report
+from code_intel.review.severity import SEVERITIES as HOW_BAD
+from code_intel.review.severity import UNGRADED
 
 if TYPE_CHECKING:
     from code_intel.review.context_sections import Section
@@ -55,7 +57,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--min-severity", type=click.Choice(list(SEVERITIES)), default="info", show_default=True,
               help="Leave out findings below this severity")
 @click.option("--max-findings", type=int, default=50, show_default=True, help="Most findings to report (ranked)")
-@click.option("--fail-on", type=click.Choice(["blocker", "major", "minor", "error", "warning", "never"]), default="never",
+@click.option("--fail-on", type=click.Choice(["high", "medium", "low", "blocker", "major", "minor", "error", "warning", "never"]), default="never",
               show_default=True, help="Exit 1 when an issue of this severity (or worse) remains; error / warning: when a "
                                       "graph finding of that severity remains")
 @click.option("--no-model", is_flag=True, default=False,
@@ -66,7 +68,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "(no graph, no facts, no grounding)")
 @click.option("--backend", type=click.Choice(["auto", "api", "claude", "claude-agent", "codex"]), default="auto", show_default=True,
               help="The model: auto = codex when you are logged in there, else the Anthropic API when ANTHROPIC_API_KEY is set, "
-                   "else the claude CLI; with an option that needs the graph, a severity or a second answer, Claude comes "
+                   "else the claude CLI; with an option that needs the graph or a second answer, Claude comes "
                    "first, and with --model Claude reviews it; "
                    "claude-agent = the claude CLI that may also read the repository at the change's head (read-only "
                    "tools, many turns): slower and costlier, it follows callers and callees the prompt does not show; "
@@ -84,7 +86,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "and {description} are filled in (code-intel's evidence block follows the text when it has no "
                    "{evidence}); the answer may list issues, or findings with path, line, title and body")
 @click.option("--draws", type=int, default=None, show_default="2; with codex 1",
-              help="Ask the model this many times; every place any answer reports is kept once")
+              help="Ask the model this many times; every place any answer reports is shown once")
 @click.option("--checker", type=click.Choice(["auto", "codex", "claude", "none"]), default=None,
               show_default="auto; with codex none",
               help="The other model family that checks every candidate issue against the code at base and head and "
@@ -204,9 +206,9 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                    package_contracts: bool = False, site_packages: tuple[Path, ...] = (), peers: bool = False,
                    units_only: bool = False, flags_last: bool = False) -> None:
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
-    it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
-    severity the evidence decides, its place, one sentence, code-intel's evidence and a fix. With --backend codex and no
-    option that needs the graph or a severity, codex reads the files itself, and all it says is shown, unranked."""
+    it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, the most
+    severe on top, each with its severity, its place, one sentence, code-intel's evidence, how well it is proven, and a fix.
+    With --backend codex and no option that needs the graph, codex reads the files itself, and all it says is shown."""
     from code_intel.review.backend import (
         CLAUDE_MODEL,
         CODEX_MODEL,
@@ -224,6 +226,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     started = time.perf_counter()
     ctx = click.get_current_context()
     given = {name for name in ctx.params if ctx.get_parameter_source(name) is not click.core.ParameterSource.DEFAULT}
+    if fail_on in HOW_BAD or fail_on == "never":  # every review says how severe an issue is; the other words need the graph
+        given.discard("fail_on")
     nothing_more = checker in (None, "none") and draws in (None, 1) and not given - _ASKS_NOTHING_MORE
     # codex checks what Claude wrote, not itself; and who names a model without a backend means Claude, as ever: Claude reviews
     # it, and codex checks it where it is installed
@@ -331,6 +335,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         answer = _unit_answer(repo_path, report, backend, model=review_model, draws=draws, checker=checker, log=log,
                               graph=not no_graph_context, packages=packages if package_contracts else None, peers=peers,
                               description=told)
+        answer.worst_first()
         if flags_last:
             answer.flags_last()
         _took(report, started)
@@ -364,6 +369,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                none="one model reviews with --backend codex; --checker claude has Claude check it" if unnamed else "--checker none")
         if not no_model and answer.checked_by:
             report.stats.setdefault("timings", {})["checker_s"] = time.perf_counter() - checking
+    answer.worst_first()
     if flags_last:
         answer.flags_last()
     _took(report, started)
@@ -465,8 +471,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
             plain: bool, design: bool, log: Callable[[str], None], checks: str = "", template: str | None = None,
             description: str = "", graph_tools: bool = False, extra: Callable[[], Any] | None = None, alone: bool = False) -> Answer:
     """The review's answer; *backend* None: code-intel's checks alone. *extra*: waits for the unit review, which runs
-    meanwhile; its claims are added to the drafts after the whole-change ones, each place once (a whole-change draft's
-    wording first). A model that cannot answer is an error with its
+    meanwhile; its claims are added to the drafts after the whole-change ones. A model that cannot answer is an error with its
     reason, never a quiet fall back to the checks alone. ``design``: the model also names the change's design
     decisions (the Design notes). ``graph_tools``: the codex model can call code-intel's graph while it reviews
     (:mod:`code_intel.review.graph_tools`); what each draw called goes into the report's stats. ``alone``: the question
@@ -511,12 +516,9 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
         return said
     diff = git_diff(repo, report.base_sha, report.head_sha) if plain else None  # the control's diff-only grounding
     if extra is not None:
-        from code_intel.review.llm import _near
-
         units = extra()
-        added = [c for c in units.issues if not any(_near(c, d) for d in drafts.issues)]
-        report.stats["units_added"] = {"claims": len(units.issues), "added": len(added), "drafts": len(drafts.issues)}
-        drafts.issues += added
+        report.stats["units_added"] = {"claims": len(units.issues), "drafts": len(drafts.issues)}
+        drafts.issues += units.issues
         name += "" if units.error else " + units"  # a unit review that failed as a whole added nothing
     started = time.perf_counter()
     result = answer(report, drafts.issues, model=f"{model} via {name}" + (" (plain: no code-intel)" if plain else ""),
@@ -641,8 +643,8 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
         result.unchecked = "no verify: " + ("--checker none" if checker == "none" else "no model family is available")
     else:
         kept, records = unit_pass.verify(repo, report, result.issues, ran.units, check.complete, check.model, graph=graph)
-        result.issues = [i for i in kept if i.severity != "pre-existing"]
-        result.pre_existing += [i for i in kept if i.severity == "pre-existing"]  # the bugs already there, apart
+        result.issues = [i for i in kept if i.proof != "pre-existing"]
+        result.pre_existing += [i for i in kept if i.proof == "pre-existing"]  # the bugs already there, apart
         _checked_by(report, result, check)
     unit_pass.record(report, ran, records, graph=graph, verify_calls=sum(r["outcome"] != "graph" for r in records))
     return result
@@ -719,14 +721,17 @@ def _checkers(name: str, model: str, backend: str) -> Any:
 
 
 def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
-    """Exit 1 when an issue (blocker / major / minor) or a graph finding (error / warning) at *fail_on* remains; 2 when a part
-    of the change was not read, whatever was found in the others."""
-    from code_intel.review.issues import SEVERITIES as ISSUE_SEVERITIES
+    """Exit 1 when an issue as severe (high / medium / low) or as well proven (blocker / major / minor) as *fail_on*, or a graph
+    finding (error / warning), remains; 2 when a part of the change was not read, whatever was found in the others. One that nobody
+    graded can be as severe as any, so it counts; one that is older than the change does not."""
+    from code_intel.review.issues import PROOFS
 
     _exit_if_incomplete(report)
-    if fail_on in ISSUE_SEVERITIES:
-        worst = ISSUE_SEVERITIES.index(fail_on)
-        hit = any(ISSUE_SEVERITIES.index(i.severity) <= worst for i in answer.issues if i.severity != "pre-existing")
+    mine = [i for i in answer.issues if not i.older]
+    if fail_on in HOW_BAD:
+        hit = any(i.severity == UNGRADED or HOW_BAD.index(i.severity) <= HOW_BAD.index(fail_on) for i in mine)
+    elif fail_on in PROOFS:
+        hit = any(PROOFS.index(i.proof) <= PROOFS.index(fail_on) for i in mine)
     else:
         hit = fail_on != "never" and any(SEVERITIES.index(f.severity) <= SEVERITIES.index(fail_on) for f in report.findings)
     if hit:
@@ -881,12 +886,12 @@ def _filtered(report: Report, answer: Answer, min_severity: str, max_findings: i
 
 
 def _json(report: Report, answer: Answer) -> dict[str, Any]:
-    """The answer first (verdict, headline, issues, notes), then every key of the report (``code-intel.review/1``);
+    """The answer first (verdict, headline, issues, notes), then every key of the report (together ``code-intel.review/2``);
     with ``CODE_INTEL_REVIEW_CHECK_FACTS=1``, ``check_issues``: every check finding on a changed line, as an issue."""
     from code_intel.review.facts import check_facts_on
     from code_intel.review.issues import check_issues
 
-    out = answer.to_dict() | {k: v for k, v in report.to_dict().items() if k != "notes"}
+    out = answer.to_dict() | {k: v for k, v in report.to_dict().items() if k != "notes"} | {"schema": ISSUES_SCHEMA}
     return out | ({"check_issues": [i.to_dict() for i in check_issues(report)]} if check_facts_on() else {})
 
 

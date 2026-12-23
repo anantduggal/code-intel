@@ -36,7 +36,7 @@ def _reviewer(units: list[Any], *, slow: dict[str, float] | None = None, fail: d
     headers = {u.qual: str(u.fields()["unit"]) for u in units}
     replies = {
         "<module>": [_claim(20, "the __main__ block prints g(1)")],
-        "Order.double": [_claim(18, "double now triples")],  # within NEAR_LINES of the module's place: one place
+        "Order.double": [_claim(18, "double now triples")],
         "g": [_claim(9, "g(0) returns 0, not None")],
     }
     asked: dict[str, int] = {}
@@ -67,11 +67,11 @@ def _checker(prompt: str, _model: str) -> str:
 
 def _review_at(change, workers: int) -> tuple[Any, list[Any], list[dict[str, Any]], list[tuple[str, str, str]]]:
     repo, report, _ = change
-    # the first unit answers last: folded as the calls finish, the method's wording would win its shared place
+    # the first unit answers last: put together as the calls finish, the method's would stand first
     ran = unit_pass.run(report, _reviewer(change[2], slow={"<module>": 0.3}), "m", repo=repo.path, workers=workers)
     issues = [Issue("major", c["path"], c["line"], c["what"]) for c in ran.issues]
     kept, records = unit_pass.verify(repo.path, report, issues, ran.units, _checker, "c", workers=workers)
-    return ran, [{k: v for k, v in r.items() if k != "seconds"} for r in ran.records], records, [(i.severity, i.what, i.why) for i in kept]
+    return ran, [{k: v for k, v in r.items() if k != "seconds"} for r in ran.records], records, [(i.proof, i.what, i.why) for i in kept]
 
 
 def test_units_and_verify_calls_at_once_give_what_one_at_a_time_gives(change):
@@ -81,7 +81,7 @@ def test_units_and_verify_calls_at_once_give_what_one_at_a_time_gives(change):
     assert many.issues == one.issues and many.issues[0]["what"] == "the __main__ block prints g(1)"
     assert many_records == one_records and (many.calls, many.retries) == (one.calls, one.retries) == (6, 1)
     assert many_verify == one_verify and many_kept == one_kept
-    assert [r["outcome"] for r in many_verify] == ["unsure", "unquoted-yes"]  # a failed call keeps its finding
+    assert [r["outcome"] for r in many_verify] == ["unsure", "unquoted-yes", "confirmed"]  # a failed call keeps its finding
     assert many_kept[1][0] == "pre-existing"  # the base already had it
 
 

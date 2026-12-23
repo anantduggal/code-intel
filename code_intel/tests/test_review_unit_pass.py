@@ -85,7 +85,7 @@ NONE_TOTAL = {
 }
 
 
-def test_each_unit_is_asked_alone_with_its_own_fields_and_a_place_any_draw_raised_is_kept_once(shop, units):
+def test_each_unit_is_asked_alone_with_its_own_fields_and_each_answer_is_marked(shop, units):
     from code_intel.review.engine import review
 
     prompts: list[str] = []
@@ -100,8 +100,9 @@ def test_each_unit_is_asked_alone_with_its_own_fields_and_a_place_any_draw_raise
     assert len(prompts) == 4 and ran.calls == 4  # one call per unit and draw
     assert "+ changed in total" in prompts[0] and "return total(items) + 1" in prompts[0]  # code-intel's callers, in it
     assert "count (shop/cart.py" not in prompts[0] and "total (shop/cart.py" not in prompts[2]  # each unit alone
-    assert [(c["path"], c["line"], c["unit"]) for c in ran.issues] == [("shop/cart.py", 3, "total")]  # once, over draws
-    assert [(r["id"], r["verdict"], len(r["issues"])) for r in ran.records] == [("total", "bug", 1), ("count", "no bug", 0)]
+    said = [(c["path"], c["line"], c["unit"], c["draw"]) for c in ran.issues]  # which answer it is of: the review puts repeats together
+    assert said == [("shop/cart.py", 3, "total", ("total", 0)), ("shop/cart.py", 3, "total", ("total", 1))]
+    assert [(r["id"], r["verdict"], len(r["issues"])) for r in ran.records] == [("total", "bug", 2), ("count", "no bug", 0)]
     assert ran.skipped == [{"path": "README.md", "reason": "not Python"}]
 
 
@@ -507,14 +508,14 @@ def test_a_unit_reply_with_no_answer_is_asked_once_more_and_twice_stops_the_revi
         unit_pass.run(review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: '{"note": "see above"}', "m", repo=shop.path)
 
 
-def test_one_replys_claims_a_line_apart_are_one_place(shop, units):
+def test_one_replys_claims_a_line_apart_are_two(shop, units):
     from code_intel.review.engine import review
 
-    near = NONE_TOTAL | {"line": 4, "what": "the same bug, a line lower"}
+    near = NONE_TOTAL | {"line": 4, "what": "another bug, a line lower"}
     reply = json.dumps({"verdict": "bug", "issues": [NONE_TOTAL, near]})
     ran = unit_pass.run(review(shop.path, "HEAD~1..HEAD"), lambda _p, _m: reply, "m", repo=shop.path)
     total = next(r for r in ran.records if r["id"] == "total")
-    assert len(total["issues"]) == 1 and total["issues"][0]["line"] == 3  # the first wording, once
+    assert {i["line"] for i in total["issues"]} == {3, 4}
 
 
 def test_each_unit_records_the_models_answer_to_each_question_one_short_line_per_draw(shop, units, monkeypatch):

@@ -13,7 +13,7 @@ from click.testing import CliRunner
 
 from code_intel.review.engine import parse_range, review, review_snapshots
 from code_intel.review.linemap import diff_texts, parse_unified
-from code_intel.review.model import SCHEMA
+from code_intel.review.model import ISSUES_SCHEMA, SCHEMA
 from code_intel.review.render import render_text
 from code_intel.review.signatures import CallSite, Signature, bind, breaking_changes
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, extract
@@ -1378,7 +1378,7 @@ def test_review_command_json_markdown_and_fail_on(shop):
     res = runner.invoke(cli, ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(shop.path), "--format", "json", "--no-cache"])
     assert res.exit_code == 0, res.output
     data = json.loads(res.output)
-    assert data["schema"] == SCHEMA and data["summary"]["by_severity"]["error"] == 1
+    assert data["schema"] == ISSUES_SCHEMA and data["summary"]["by_severity"]["error"] == 1
     md = runner.invoke(cli, ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(shop.path), "--format", "markdown", "--no-cache"])
     assert "broken-call" in md.output and "`shop/orders.py:5`" in md.output
     res = runner.invoke(cli, ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(shop.path), "--fail-on", "error", "--no-cache"])
