@@ -611,6 +611,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Updates are faster.** An update opens only the files that changed. It opened every file of the project to count its lines, and
+  searched the disk for `AGENTS.md` twice.
 - **A review of a TypeScript or JavaScript change builds the project's graph once, not twice.** The graph of the changed side is
   made from the other side's by the files that changed and those that import them, as for Python and as `code-intel build
   --incremental` does. A change of a project file that decides links, such as `tsconfig.json`, still builds it whole.
