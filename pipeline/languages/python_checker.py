@@ -96,11 +96,19 @@ def ask(root: Path, files: Iterable[str], project: Iterable[str] = ()) -> Python
             for run in runs:
                 run.kill()
                 run.wait()
-        if not names.exists() or not (calls / _INDEX_OF_CALLS).exists():
-            logger.warning("pyrefly gave no report (exit %s); calls are resolved without it", [run.returncode for run in runs])
+        ends = [run.returncode for run in runs]
+        if min(ends) < 0 or not names.exists() or not (calls / _INDEX_OF_CALLS).exists():  # below 0: ended from outside, by its number
+            logger.warning("pyrefly gave no report (exit %s); calls are resolved without it", ends)
             return None
-        modules = _Modules(roots, known)
-        return _read(names.read_bytes(), root, modules, _Report(calls, root).calls(set(paths)))
+        try:
+            report = _Report(calls, root)
+            answers = _read(names.read_bytes(), root, _Modules(roots, known), report.calls(set(paths)))
+            if missing := {*paths} & {*report.files.values()} - answers.digests.keys():
+                raise ValueError(f"its index of names has nothing of {len(missing)} files that its calls name")
+        except (OSError, ValueError, LookupError) as error:  # written in part: a full disk, or not enough memory
+            logger.warning("pyrefly's report is not whole (exit %s, %s); calls are resolved without it", ends, error)
+            return None
+        return answers
 
 
 def _is_text(path: str) -> bool:
@@ -202,7 +210,10 @@ def _read(
     signatures: dict[str, list[bytes]] = {}
     for document in (value for number, value in _fields(index) if number == _DOCUMENTS and isinstance(value, bytes)):
         parts = list(_fields(document))
-        path = next(value.decode() for number, value in parts if number == _PATH and isinstance(value, bytes))
+        path = dict(parts)[_PATH]
+        if not isinstance(path, bytes):
+            raise ValueError("a SCIP index with a document of no file")
+        path = path.decode()
         # what other files can see of it: each global symbol with its type, and the text that holds bases and imports
         signatures[path] = [
             value for number, value in parts if number == _SYMBOLS and isinstance(value, bytes) and b"local " not in value[:9]
@@ -442,6 +453,8 @@ def _fields(message: bytes) -> Iterator[tuple[int, int | bytes]]:
             yield key >> 3, value
         elif key & 7 == 2:
             size, at = _number(message, at)
+            if size > len(message) - at:
+                raise ValueError("a SCIP index that ends in the middle")
             yield key >> 3, message[at : at + size]
             at += size
         else:

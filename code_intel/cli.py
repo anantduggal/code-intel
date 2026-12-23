@@ -708,7 +708,7 @@ def _build_into(
     manifest_out.pickle_checksum = pickle_checksum
     manifest_out.path_filter = scan.fingerprint()
     manifest_out.languages_off = sorted(disabled)
-    manifest_out.checkers = checker.asked()
+    manifest_out.checkers = checker.answered(graph)
     manifest_out.inputs_digest = digest
     manifest_out.looked_for = noted()
     manifest_out.read_files = source_states(scan, repo_path, frontend_root, ts.real_paths, noted())

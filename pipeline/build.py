@@ -137,6 +137,7 @@ def language_phases(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], Kn
                 if phase == "trace_calls" and checker.wanted():
                     stage("checker")
                     plan.ctx.answers = plugin.ask_checker(graph, plan.ctx)
+                    checker.note_answer(graph, plugin.id, plan.ctx.answers)
                     stage(phase)
                 graph = getattr(plugin, phase)(graph, symtab, plan.ctx)
                 plan.ctx.answers = None  # one language's own, and large

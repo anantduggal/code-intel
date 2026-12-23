@@ -3,8 +3,10 @@ project is run."""
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -14,7 +16,7 @@ from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph, write_repo
 from pipeline.call_tracer import trace_calls
 from pipeline.checker import Answers, Declaration, native_program
-from pipeline.languages.python_checker import _Modules, _read, ask, ask_again, ask_project, search_path
+from pipeline.languages.python_checker import PythonAnswers, _Modules, _number, _read, ask, ask_again, ask_project, search_path
 from pipeline.symbol_table import SymbolTable
 
 LIB = "class Cart:\n    def total(self): ...\n\n\nclass Box:\n    def total(self): ...\n"
@@ -269,6 +271,92 @@ def test_the_command_line_does_not_grow_with_the_project(tmp_path, monkeypatch):
     for number in (1, 30_000):
         assert ask(tmp_path, [f"folder{n}/a_module_with_a_name.py" for n in range(number)]) is None
     assert lines[0] == lines[1]
+
+
+class _Again:
+    """In place of a run of pyrefly: it writes the reports of an earlier one, each through ``part``."""
+
+    def __init__(self, reports: dict[str, bytes], part: Callable[[str, bytes], bytes], ended: int) -> None:
+        self.reports, self.part, self.returncode = reports, part, ended
+
+    def __call__(self, command: list[str], **options: object) -> _Again:
+        flag = next(part for part in command if part in ("--report-scip", "--report-pysa"))
+        for name, report in self.reports.items():
+            if name.startswith(flag):
+                to = Path(command[command.index(flag) + 1] + name.removeprefix(flag))
+                to.parent.mkdir(parents=True, exist_ok=True)
+                to.write_bytes(self.part(name, report))
+        return self
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode
+
+    def kill(self) -> None: ...
+
+
+@pytest.fixture(scope="module")
+def reported(tmp_path_factory) -> tuple[Path, dict[str, bytes]]:
+    """A small project, and pyrefly's reports for it: ``--report-scip`` is the names, ``--report-pysa/...`` each file of the calls."""
+    root, kept = tmp_path_factory.mktemp("reported"), dict[str, bytes]()
+    (root / "lib.py").write_text(LIB)
+    (root / "app.py").write_text("from lib import Cart\n\n\ndef use():\n    return Cart().total()\n")
+    start = subprocess.Popen
+
+    def run(command: list[str], **options: Any) -> subprocess.Popen[Any]:
+        made = start(command, **options)
+        made.wait()
+        flag = next(part for part in command if part in ("--report-scip", "--report-pysa"))
+        there = Path(command[command.index(flag) + 1])
+        files = [there] if there.is_file() else [file for file in there.rglob("*") if file.is_file()]
+        kept.update({flag + str(file).removeprefix(str(there)): file.read_bytes() for file in files})
+        return made
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("pipeline.languages.python_checker.subprocess.Popen", run)
+        assert ask(root, ["app.py", "lib.py"]) is not None
+    return root, kept
+
+
+def _ask_with(root: Path, monkeypatch, again: _Again) -> PythonAnswers | None:
+    monkeypatch.setattr("pipeline.languages.python_checker.subprocess.Popen", again)
+    return ask(root, ["app.py", "lib.py"])
+
+
+@needs_pyrefly
+def test_an_index_that_ends_anywhere_is_no_index(monkeypatch, reported, caplog):
+    """A program that is ended while it writes, or a full disk, leaves a part: links would go without a word."""
+    root, reports = reported
+    index = reports["--report-scip"]
+    between, at = [0], 0  # after each document it is a whole message, with fewer files
+    while at < len(index):
+        _, at = _number(index, at)
+        size, at = _number(index, at)
+        at += size
+        between.append(at)
+    assert between.pop() == len(index) and len(between) > 2
+    for end in sorted({*between, *range(0, len(index), 1 + len(index) // 60)}):
+        caplog.clear()
+        cut = _Again({**reports, "--report-scip": index[:end]}, lambda name, report: report, 1)
+        assert _ask_with(root, monkeypatch, cut) is None, end
+        assert "is not whole" in caplog.text
+    assert _ask_with(root, monkeypatch, _Again(reports, lambda name, report: report, 1)) is not None
+
+
+@needs_pyrefly
+@pytest.mark.parametrize("which", ["/pyrefly.pysa.json", "/call_graphs/app", "/definitions/lib"])
+def test_a_part_of_the_calls_is_no_report(monkeypatch, reported, caplog, which):
+    root, reports = reported
+    assert [name for name in reports if which in name]
+    cut = _Again(reports, lambda name, report: report[: len(report) // 2] if which in name else report, 1)
+    assert _ask_with(root, monkeypatch, cut) is None
+    assert "is not whole" in caplog.text
+
+
+@needs_pyrefly
+def test_a_program_that_is_ended_from_outside_gave_no_report(monkeypatch, reported, caplog):
+    root, reports = reported
+    assert _ask_with(root, monkeypatch, _Again(reports, lambda name, report: report, -9)) is None
+    assert "gave no report" in caplog.text
 
 
 def test_without_the_program_nothing_changes(tmp_path, monkeypatch):
