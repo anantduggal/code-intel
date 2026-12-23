@@ -194,8 +194,8 @@ REPORT_SCHEMA: dict[str, Any] = {
     "base / head": "{ref, sha}; head.sha is 'WORKTREE' for uncommitted changes",
     "summary": "{findings, by_severity{error,warning,info}, changed_symbols, files, verdict}; verdict is "
                "'incomplete' whenever problems[] is not empty",
-    "problems[]": "why there is no change to review: an explicit range with no changes (a wrong base or head); the CLI "
-                  "exits 2 before any model call",
+    "problems[]": "what was not reviewed, and why: an explicit range with no changes (a wrong base or head; no model is "
+                  "asked), or the files of a part of a long change that the model gave no answer for; the CLI exits 2",
     "not_in_graph[]": "changed source files the graphs lack (a syntax error the parser drops, syntax newer than its "
                       "grammar, a grammar not installed), one line per side and cause: the review reads them from "
                       "their diff and text alone, with no graph check or context for them; stats.not_in_graph has "

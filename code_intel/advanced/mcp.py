@@ -83,9 +83,10 @@ def register_advanced_tools(
     def _roots() -> dict[str, Path]:
         # Source roots recorded at build time (graph path prefix -> directory), read once per server.
         if "roots" not in roots_cache:
+            from code_intel.freshness.revisions import graph_dir
             from search.build import load_source_roots
 
-            index_dir = Path(db_path).parent if db_path else (Path(repo_path) / ".code-intel" if repo_path else None)
+            index_dir = graph_dir(db_path) if db_path else (Path(repo_path) / ".code-intel" if repo_path else None)
             roots_cache["roots"] = load_source_roots(index_dir, repo_path) if index_dir else {}
         return roots_cache["roots"]
 

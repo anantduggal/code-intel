@@ -30,6 +30,8 @@ from tree_sitter import Node as SyntaxNode
 from code_intel.constants import BUILTIN_BLOCKLIST, CONSTRUCTOR_INIT, MAY_RUN, PYTHON_EXTENSIONS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, outranks
 from code_intel.models import Edge, Node, is_nested_def
+from pipeline.checker import TIER as CHECKER
+from pipeline.checker import Answers, Declaration, Span, symbol_at
 from pipeline.class_scope import class_in_scope, names_in_full
 from pipeline.import_resolver import ModuleFiles
 from pipeline.module_scope import ModuleScope, read_module_scope
@@ -82,6 +84,9 @@ class RawCall:
     scope_hints: dict[str, tuple[str, str]] | None = None  # Known types of names in the caller's scope
     local_defs: dict[str, str] | None = None  # Nested defs and classes visible from the caller: name -> node
     on_own: bool = False  # The receiver is proven to be the method's own object, or its class (``_own_object``)
+    at: tuple[int, int] | None = None  # The place of the called name: line from 1, column from 0 in bytes
+    span: Span | None = None  # The whole call expression, for a call
+    unread: bool = False  # Our rules cannot tell what it is called on (``(a or b).run()``): only a checker can
     for_def: str | None = None  # The def or class whose decorators or header the call is in: it runs with that statement
     no_type_if: tuple[tuple[str, str], ...] = ()  # For a name in an annotation: see ``_names_in_type``
     postponed: bool = False  # Nothing calls it here: in an annotation the file does not evaluate, or in a type alias's value
@@ -97,6 +102,7 @@ def trace_calls(
     symbol_table: SymbolTable,
     repo_path: Path,
     changed_files: set[str] | None = None,
+    answers: Answers | None = None,
 ) -> KnowledgeGraph:
     """Extract call expressions and create CALLS edges.
 
@@ -104,6 +110,7 @@ def trace_calls(
         graph: KnowledgeGraph with nodes + IMPORTS edges from Phases 2-4.
         symbol_table: SymbolTable mapping qualified_name -> Node.
         repo_path: Absolute path to the repository root.
+        answers: What a type checker says of the names, where one was asked: it decides, our rules where it is silent.
 
     Returns:
         The same KnowledgeGraph enriched with CALLS edges.
@@ -123,6 +130,7 @@ def trace_calls(
     read_stats = _ResolutionStats()  # attributes loaded under a property's name, kept apart too
     properties = _property_names(graph)
     too_deep = 0
+    symbol = symbol_at(graph, classes._source) if answers is not None else None
     for file_node in graph.iter_nodes():
         path = file_node.file_path
         if file_node.kind != NodeKind.FILE or not path.endswith(".py"):
@@ -153,16 +161,21 @@ def trace_calls(
                     return _as_reference(edge, graph, read_only=call.as_read, on_class=_on_class_object(call, classes))
                 return edge
 
-            links = _links(*classes.ways.answers(link))
+            found, unsure = classes.ways.answers(link) if not call.unread else ([], False)
+            links = _links(found, unsure)
+            is_open = not links and _is_open_self_call(call)
+            said = _said(call, answers, symbol, classes) if answers is not None and symbol is not None else None
+            if said is not None and not is_open:
+                links = _checked(call, links, said, graph, classes, sure=not unsure)
             for edge in links:
                 if not call.postponed or call.as_value:
                     graph.add_edge(edge)
                 if call.for_def is not None and call.for_def != edge.target_id:
                     built = {"call_line": call.call_line, "built_by": True}
                     graph.add_edge(replace(edge, source_id=call.for_def, type=EdgeType.REFERENCES, metadata=built))
-            if not links and _is_open_self_call(call):
+            if is_open:  # a subclass that comes later can answer, too, whatever a checker says now
                 made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
-                made.append([call.call_name, call.call_line, call.arg_count])
+                made.append([call.call_name, call.call_line, call.arg_count, *sorted((said or {}).keys() - {call.caller_node_id})])
         # Even a file that lost its last call must forget its old dependencies.
         graph.set_type_sources(path, reads)
         kept = {k: v for k, v in (file_node.metadata or {}).items() if k != _OPEN_SELF_CALLS}
@@ -218,6 +231,61 @@ def _through_aliases(calls: list[RawCall], classes: _ClassResolver) -> Iterator[
                 yield replace(used, caller_node_id=call.caller_node_id, call_line=call.call_line)
             else:
                 yield replace(used, for_def=call.caller_node_id, call_line=call.call_line, postponed=True)
+
+
+_BY_NAME = frozenset({"same_file", "import_resolved"})
+
+
+def _said(
+    call: RawCall, answers: Answers, symbol: Callable[[Declaration], str | None], classes: _ClassResolver
+) -> dict[str, bool] | None:
+    """What the checker says that a name leads to, each with whether it is that in every case; {}: nothing of the repository. None
+    where it says nothing, or names something the graph has no symbol for (a variable that holds the function)."""
+    if call.at is None:
+        return None
+    declared = answers.at(call.caller_file, *call.at)
+    if declared is None:
+        return None
+    if call.span is not None and (called := answers.called(call.caller_file, call.span)) is not None:
+        declared = called
+    targets = {node_id: all(d.everywhere for d in declared if symbol(d) == node_id) for d in declared if (node_id := symbol(d)) is not None}
+    if len(targets) < len({(d.file, d.line) for d in declared}) or any(classes.is_replaced(t, call.caller_file) for t in targets):
+        return None
+    return targets
+
+
+def _checked(
+    call: RawCall, ours: list[Edge], targets: dict[str, bool], graph: KnowledgeGraph, classes: _ClassResolver, sure: bool
+) -> list[Edge]:
+    """The links of a name after the checker was asked: to the ``targets`` it says, with what our own rules know of the same link.
+
+    What our rules follow by its name alone, with certainty, stands: a definition of the file, or what an import binds. Of a name that
+    is bound twice pyrefly takes the first import, Python the last; and a link to a library's module is ours, too.
+
+    ``sure`` is False where no type can decide: one of several imports binds a name on the way (``try``, ``if``, a folder that
+    nothing names). Then what the checker says is one more that may be meant, beside ours."""
+    if sure and len(ours) == 1 and ours[0].confidence == 1.0 and (ours[0].metadata or {}).get("resolution_tier") in _BY_NAME:
+        return ours
+    known = {edge.target_id: edge for edge in ours}
+    out = [] if sure else [edge for edge in ours if edge.target_id not in targets]
+    for target, everywhere in targets.items():
+        confidence = 1.0 if sure and len(targets) == 1 and everywhere else MAY_RUN
+        edge = known.get(target)
+        if target == call.caller_node_id and edge is None:
+            continue  # a function that calls itself
+        if edge is None:
+            meta = _build_edge_metadata(call, CHECKER)
+            if target.endswith(f":{NodeKind.METHOD}") and call.call_type not in ("simple", "super_method"):
+                path, qualified, _ = target.rsplit(":", 2)
+                meta["dispatch_from"] = f"{path}:{qualified.rpartition('.')[0]}:{NodeKind.CLASS}"
+            edge = Edge(source_id=call.caller_node_id, target_id=target, type=EdgeType.CALLS, confidence=confidence, metadata=meta)
+            if call.as_value or call.as_read:
+                edge = _as_reference(edge, graph, read_only=call.as_read, on_class=_on_class_object(call, classes))
+        elif edge.metadata is not None:
+            edge = replace(edge, confidence=confidence, metadata={**edge.metadata, "resolution_tier": CHECKER})
+        if edge is not None:
+            out.append(edge)
+    return out
 
 
 def _is_open_self_call(call: RawCall) -> bool:
@@ -365,9 +433,9 @@ def _add_override_dispatch(
                               confidence=MAY_RUN, metadata=extra))
     for file_node in graph.iter_nodes():
         open_calls = (file_node.metadata or {}).get(_OPEN_SELF_CALLS, ())
-        for caller, owner, name, line, args in ((*who, *call) for *who, made in open_calls for call in made):
-            for target in _open_targets(owner, below(owner), name, classes, name in held):
-                if (caller, target, line) in seen_edges:
+        for caller, owner, name, line, args, *said in ((*who, *call) for *who, made in open_calls for call in made):
+            for target in (*_open_targets(owner, below(owner), name, classes, name in held), *said):  # said: by the type checker
+                if (caller, target, line) in seen_edges or graph.get_node(target) is None:
                     continue
                 seen_edges.add((caller, target, line))
                 added.append(Edge(source_id=caller, target_id=target, type=EdgeType.CALLS, confidence=MAY_RUN, metadata={
@@ -2785,24 +2853,60 @@ class _ClassResolver:
         return {n.file_path for n in files if any(rec.get("is_star") for rec in (n.metadata or {}).get("py_imports") or ())}
 
     def _find_star_source(self, file_path: str, name: str) -> str | None:
-        todo, seen = [file_path], set()
+        scope = self._scope(file_path)
+        return self._from_stars(file_path, scope.stars, name) if scope is not None and not self._own_name(file_path, scope, name) else None
+
+    def _own_name(self, file_path: str, scope: ModuleScope, name: str) -> bool:
+        return name in scope.names or name in scope.imports or self.imports.is_choice((file_path, name))
+
+    def _from_stars(self, file_path: str, stars: Sequence[tuple[int, str]], name: str) -> str | None:
+        """The module whose own statement binds the ``name`` that these star imports of the file bring."""
+        todo, seen = self._giving(file_path, stars, name), {file_path}
         while todo:
             here = todo.pop()
             scope = self._scope(here)
             if here in seen or scope is None:
                 continue
             seen.add(here)
-            if name in scope.names or name in scope.imports or self.imports.is_choice((here, name)):
-                return here if here != file_path else None
-            for dots, module in scope.stars:  # the last one is looked at first
-                source = self._module_files.find(here, dots, module)
-                if source is None:
-                    continue
-                self._note(source)
-                inner = self._scope(source)
-                if inner is not None and inner.gives(name):
-                    todo.append(source)
+            if self._own_name(here, scope, name):
+                return here
+            todo += self._giving(here, scope.stars, name)
         return None
+
+    def _giving(self, file_path: str, stars: Sequence[tuple[int, str]], name: str) -> list[str]:
+        """The modules of these star imports that hand ``name`` on; the last one is the one that counts."""
+        found = []
+        for dots, module in stars:
+            source = self._module_files.find(file_path, dots, module)
+            if source is None:
+                continue
+            self._note(source)
+            inner = self._scope(source)
+            if inner is not None and inner.gives(name):
+                found.append(source)
+        return found
+
+    def is_replaced(self, target: str, asking: str) -> bool:
+        """Whether another module than ``asking`` has the definition from a star import and then binds its name to something else.
+        There pyrefly's reports name the star's still (``exports()`` puts the stars last, wherever they stand); Python takes the
+        last statement, and what that binds is found by our own rules."""
+        _, name, _ = target.rsplit(":", 2)
+        for module in self._replacing.get(name, ()):
+            scope = self._scope(module)
+            source = self._from_stars(module, scope.stars[: scope.replaced[name]], name) if scope is not None and module != asking else None
+            if source is not None and target in (self.same_file.get((source, name)), self.imports.get((source, name))):
+                self._note(module)
+                return True
+        return False
+
+    @functools.cached_property
+    def _replacing(self) -> dict[str, list[str]]:
+        """Name -> the modules that bind it after a star import."""
+        out: dict[str, list[str]] = {}
+        for file_path in sorted(self._with_stars):
+            for name in scope.replaced if (scope := self._scope(file_path)) is not None else ():
+                out.setdefault(name, []).append(file_path)
+        return out
 
     def _scope(self, file_path: str) -> ModuleScope | None:
         return read_module_scope(self.repo_path / file_path) if self.repo_path is not None else None
@@ -3501,10 +3605,14 @@ def _parse_call_node(
     func_node = call_node.child_by_field_name("function")
     if func_node is None:
         return None
-    return _parse_callee(
+    raw = _parse_callee(
         func_node, call_node.start_point[0] + 1, _count_call_args(call_node),
         source_node_id, file_path, enclosing_class_id,
     )
+    if raw is not None:
+        (line, column), (end_line, end_column) = call_node.start_point, call_node.end_point
+        raw.span = (line + 1, column, end_line + 1, end_column)
+    return raw
 
 
 _NO_TYPE = ("", "")  # a guard that decides the receiver has no known type here
@@ -3654,7 +3762,28 @@ def _parse_callee(
     file_path: str,
     enclosing_class_id: str | None,
 ) -> RawCall | None:
-    """Build a RawCall from the callee expression of a call (identifier or attribute)."""
+    """Build a RawCall from the callee expression of a call (identifier or attribute), with the place of the called name."""
+    raw = _read_callee(func_node, call_line, arg_count, source_node_id, file_path, enclosing_class_id)
+    name = func_node.child_by_field_name("attribute") if func_node.type == "attribute" else func_node
+    if raw is None and func_node.type == "attribute" and name is not None:
+        raw = RawCall(
+            caller_node_id=source_node_id, caller_file=file_path, call_name=_node_text(name), call_line=call_line, call_type="attribute",
+            arg_count=arg_count, receiver="<expr>", attr_chain=None, enclosing_class_id=enclosing_class_id, unread=True,
+        )
+    if raw is not None and name is not None:
+        raw.at = (name.start_point[0] + 1, name.start_point[1])
+    return raw
+
+
+def _read_callee(
+    func_node: Any,
+    call_line: int,
+    arg_count: int,
+    source_node_id: str,
+    file_path: str,
+    enclosing_class_id: str | None,
+) -> RawCall | None:
+    """What our own rules make of the callee expression; None when they cannot tell what a method is called on."""
     if func_node.type == "identifier":
         # Simple call: foo()
         name = func_node.text.decode("utf-8", errors="replace")

@@ -53,6 +53,7 @@ DEPTH = 2  # callers and callees this many hops from a changed symbol count as c
 # verify's reasons for a place that is about the change: on it, inside a changed symbol, in a caller or callee of it,
 # or in a test that names it. Anything else is away from the change.
 _ABOUT_CHANGE = ("on a changed line", "from a changed line", "inside changed", "of the change", "names changed")
+_EACH_NOTED = 5  # names of which a check says the same: up to so many have a note each, more have one together
 _SAME_PLACE = 2  # lines: a model claim this close to a graph issue in one file is about the same thing
 
 
@@ -124,23 +125,32 @@ class Answer:
     unreachable: int = 0  # issues no listed call site can reach (kept, minor, last)
     design: list[DesignNote] = field(default_factory=list)  # with --docs-context: the decisions the change makes
     graph_flags: list[Issue] = field(default_factory=list)  # with flags_last: code-intel's findings past the first, unranked
+    read: str = "whole"  # how much of the change was read: "part" when the report has a problem, "none" when no model was asked
 
     def counts(self) -> dict[str, int]:
         c = Counter(i.severity for i in self.issues)
         return {s: c[s] for s in (*SEVERITIES[:3], *([UNRANKED] if c[UNRANKED] else []))}
 
     def headline(self) -> str:
-        """The line a reader sees first: how many issues of each severity, or plainly that there are none."""
+        """The line a reader sees first: how many issues of each severity, or plainly that there are none. What nobody read is
+        never called free of issues."""
         c = self.counts()
         found = sum(c.values())
+        short = "; the review is incomplete" if self.read == "part" else ""
+        if not found and self.read == "none":
+            return "Nothing was reviewed"
         if not found:
-            return "No issues found"
+            return "No issues found" + (f" in what was read{short}" if short else "")
         if c.get(UNRANKED):
-            return f"{found} issue{'s' * (found != 1)}, in the order the model gave them"
-        return f"{found} issue{'s' * (found != 1)}: {c['blocker']} blocker, {c['major']} major, {c['minor']} minor"
+            return f"{found} issue{'s' * (found != 1)}, in the order the model gave them{short}"
+        return f"{found} issue{'s' * (found != 1)}: {c['blocker']} blocker, {c['major']} major, {c['minor']} minor{short}"
 
     def verdict(self) -> str:
         c = self.counts()
+        if self.read == "part":
+            return "incomplete"  # as Report.verdict: before any count
+        if self.read == "none" and not sum(c.values()):
+            return "not-reviewed"
         return "changes-requested" if c["blocker"] or c["major"] else "needs-attention" if c["minor"] or c.get(UNRANKED) else "no-issues"
 
     def checked(self, done: Checked) -> None:
@@ -201,7 +211,7 @@ def answer(
     if plain:
         return _plain_answer(report, claims or [], model, diff)
     issues, notes = from_graph(report, with_model=claims is not None)
-    out = Answer(notes=_text_only(report) + notes + list(report.notes), model=model)
+    out = Answer(notes=_text_only(report) + notes + list(report.notes), model=model, read=_read(report))
     if claims is not None and report.context is not None:
         trail: list[dict[str, Any]] = []
         found, unfound, out.dropped = ground(claims, report, trail)
@@ -224,13 +234,17 @@ def as_said(report: Report, claims: list[dict[str, object]], model: str) -> Answ
     issues = [_plain(raw) for raw in claims]
     for issue, raw in zip(issues, claims, strict=True):
         issue.severity, issue.why = UNRANKED, OLDER if raw.get("new") is False else ""
-    return Answer(issues=issues, notes=list(report.notes), model=model, claims=len(claims))
+    return Answer(issues=issues, notes=list(report.notes), model=model, claims=len(claims), read=_read(report))
+
+
+def _read(report: Report) -> str:
+    return "part" if report.problems else "whole"
 
 
 def _plain_answer(report: Report, claims: list[dict[str, Any]], model: str, diff: Diff | None) -> Answer:
     """The plain control's answer: the diff-only part of grounding (on a changed line, or near one) and nothing of the
     graph, so the two arms differ by code-intel alone. A claim away from the diff is a note, as in the review."""
-    out = Answer(notes=list(report.notes), model=model, claims=len(claims))
+    out = Answer(notes=list(report.notes), model=model, claims=len(claims), read=_read(report))
     for issue in map(_plain, claims):
         if diff is None or _on_diff(diff, issue.path, issue.line):
             out.issues.append(issue)
@@ -302,16 +316,35 @@ def _text_only(report: Report) -> list[str]:
 
 
 def from_graph(report: Report, *, with_model: bool) -> tuple[list[Issue], list[str]]:
-    """The graph findings as issues (errors; warnings too without a model) and the rest as notes."""
-    issues, notes = [], []
-    for f in report.ranked():
+    """The graph findings as issues (errors; warnings too without a model) and the rest as notes: one for each, and one for all where
+    the same is said of many names, with the options that show each."""
+    issues, rest = [], []
+    ranked = report.ranked()
+    for f in ranked:
         if f.source != "graph":
             continue
         if f.severity == "error" or (f.severity == "warning" and not with_model):
             issues.append(_graph_issue(f))
         else:
+            rest.append(f)
+    alike: dict[str, list[Finding]] = defaultdict(list)
+    for f in rest:
+        alike[_said_of_a_name(f)].append(f)
+    notes = []
+    for f in rest:
+        same = alike[said := _said_of_a_name(f)]
+        if len(same) <= _EACH_NOTED or said == f.title:
             notes.append(f"{f.title} ({f.path}:{f.line})" if f.line else f.title)
+        elif f is same[0]:
+            first = ", ".join(f"{s.title.removesuffix(said).strip()} ({s.path}:{s.line})" for s in same[:3])
+            each = f"all of them: --format json --max-findings {len(ranked)}"
+            notes.append(f"each of {len(same)} names {said}: {first} and {len(same) - 3} more ({each})")
     return issues, notes
+
+
+def _said_of_a_name(f: Finding) -> str:
+    """The title without the name that it begins with."""
+    return re.sub(r"^`[^`]*` ", "", f.title)
 
 
 def is_flag(i: Issue) -> bool:

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from collections import Counter
 from collections.abc import Callable, Iterable
@@ -32,7 +33,7 @@ from pathlib import Path
 from click.testing import CliRunner
 
 from code_intel.constants import EdgeType
-from code_intel.freshness.revisions import resolve_graph
+from code_intel.freshness.revisions import CURRENT_FILE, GRAPHS_DIR, RevisionStore, resolve_graph, state_of
 from code_intel.graph import KnowledgeGraph
 from pipeline.invariants import Layer1Diff, Violation, check_invariants, diff_layer1, strict_violations
 
@@ -344,6 +345,26 @@ def _coupling(graph: KnowledgeGraph) -> Counter:
         for e in graph.iter_edges()
         if e.type == EdgeType.COUPLED_WITH
     )
+
+
+def as_it_was(folder: Path, *names: str) -> list[Path]:
+    """The state that builds of these names, one after the other, left while they shared it: one CURRENT, each revision with
+    copies of the other names' last databases."""
+    revisions: list[Path] = []
+    for name in names:
+        own = RevisionStore(state_of(folder / name))
+        built = own.current()
+        assert built is not None
+        there = folder / GRAPHS_DIR / built.rev
+        there.parent.mkdir(exist_ok=True)
+        shutil.move(built.path, there)
+        (there / "graph.db").rename(there / name)
+        for file in revisions[-1].glob("*.db") if revisions else ():
+            shutil.copy2(file, there / file.name)
+        shutil.rmtree(own.state_dir)
+        revisions.append(there)
+    (folder / CURRENT_FILE).write_text(json.dumps({"rev": revisions[-1].name, "sha": ""}))
+    return revisions
 
 
 def build(repo: Path, db: Path, *, incremental: bool) -> str:

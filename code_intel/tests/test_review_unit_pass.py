@@ -7,7 +7,6 @@ import json
 import sys
 import types
 from dataclasses import dataclass, field
-from typing import Any
 
 import pytest
 from click.testing import CliRunner
@@ -477,14 +476,14 @@ def test_a_proof_quotes_code_rows_only_never_a_path_heading_flag_or_gap(proof, q
 
 
 def test_the_flags_a_verify_call_is_shown_are_those_on_the_findings_side():
-    from types import SimpleNamespace
-
     from code_intel.review.issues import Issue
+    from code_intel.review.model import Finding, Report
 
-    def flag(line: int, side: str, rule: str) -> Any:
-        return SimpleNamespace(path="shop/m.py", line=line, side=side, id=rule, rule=rule, title=rule)
+    def flag(line: int, side: str, rule: str) -> Finding:
+        return Finding(rule, "warning", 0.9, rule, "", "shop/m.py", line, side)
 
-    report: Any = SimpleNamespace(findings=[flag(5, "LEFT", "removed-still-referenced"), flag(5, "RIGHT", "contract-change")])
+    flags = [flag(5, "LEFT", "removed-still-referenced"), flag(5, "RIGHT", "contract-change")]
+    report = Report("base", "head", "a" * 40, "b" * 40, findings=flags)
     gone = Shown("gone", [("shop/m.py", 5, 6, "base-body")], "removed")
     gone.span = (5, 6)  # pyright: ignore[reportAttributeAccessIssue]
     at_base = unit_pass.evidence(report, gone, Issue("minor", "shop/m.py", 5, "x", side="LEFT"), graph=True) or ""

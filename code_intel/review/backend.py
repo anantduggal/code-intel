@@ -18,11 +18,13 @@ and keeps the exported repository's settings and hooks from running.
 
 from __future__ import annotations
 
+import functools
 import io
 import itertools
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -72,11 +74,18 @@ def ready(name: str) -> None:
             raise NoBackend("the codex backend needs the codex CLI on PATH")
         if not _codex_login():  # without one codex sends its question all the same, and the change in it
             raise NoBackend(f"codex has no login that a review can use: {LOG_IN}")
+        if why := login_out():
+            raise NoBackend(why)
     elif name == "claude-agent":
         if shutil.which("claude") is None:
             raise NoBackend("the claude-agent backend needs the claude CLI on PATH")
     else:
-        pick(name)
+        try:
+            pick(name)
+        except NoBackend as exc:
+            if name != "auto" or not shutil.which("codex") or not (why := login_out()):
+                raise
+            raise NoBackend(f"{why}; for a review by Claude set ANTHROPIC_API_KEY or install the claude CLI") from exc
 
 
 def first_choice(alone: bool) -> str:
@@ -100,7 +109,7 @@ def _codex_can_review() -> bool:
     if shutil.which("codex") is None or os.environ.get(EXEC_ENV):
         return False
     try:
-        return _codex_login() and _keeps_its_shell() is False
+        return _codex_login() and _keeps_its_shell() is False and not login_out()
     except (NoBackend, OSError):
         return False
 
@@ -115,9 +124,10 @@ def _keeps_its_shell() -> bool | None:
         return None
 
 
-def who_reads(backend: str, model: str, checker: str, also: str = "") -> str:
+def who_reads(backend: str, model: str, checker: str, also: str = "", *, codex_first: bool = False) -> str:
     """Which models get the change and at which company, in one line for the user, before anything is sent. *checker*: as in
-    :func:`checking`; *also*: the model of ``--llm``, at the Anthropic API."""
+    :func:`checking`; *also*: the model of ``--llm``, at the Anthropic API; *codex_first*: codex would have read it with a login that
+    works, so where another one does, the line says why."""
     who = [(model, _company(backend))]
     said = [f"{model} reads this change, at {who[0][1]}"]
     other, same = _checkers(checker, "codex" if backend == "codex" else "claude") if checker != "none" else (None, None)
@@ -130,7 +140,13 @@ def who_reads(backend: str, model: str, checker: str, also: str = "") -> str:
     said += [f"{also} reads it too, at {_company('api')}"] if also else []
     to_codex = backend == "codex" or (other is not None and other[0] == "codex")
     claude = _claude_here() if backend in ("auto", "codex") else backend
-    return "; ".join(said) + "." + (f" With --backend {claude} --checker none only Claude gets it." if to_codex and claude else "")
+    out = login_out() if backend != "codex" and (codex_first or checker != "none") and shutil.which("codex") else ""
+    return (
+        "; ".join(said)
+        + "."
+        + (f" With --backend {claude} --checker none only Claude gets it." if to_codex and claude else "")
+        + (f" It does not go to Codex: {out}." if out else "")
+    )
 
 
 def gets_it(backend: str, model: str, does: str = "reads this change") -> str:
@@ -336,6 +352,10 @@ def checker(name: str) -> tuple[str, Complete, str] | None:
         if name == "codex":
             raise NoBackend("the codex checker needs the codex CLI on PATH; --checker none skips stage 4")
         return None
+    if why := login_out():
+        if name == "codex":
+            raise NoBackend(why)
+        return None
     return "codex", codex_complete, CODEX_MODEL
 
 
@@ -438,7 +458,8 @@ def checking(name: str, reviewer: str, calls: list[Use]) -> Checking | None:
         return None
     other, same = (one and (one[0], counted(one[1], calls), one[2]) for one in _checkers(name, reviewer))
     if other is None:
-        why = "the codex CLI is not on PATH" if reviewer != "codex" else "neither ANTHROPIC_API_KEY nor the claude CLI"
+        out = login_out() if shutil.which("codex") else "the codex CLI is not on PATH"
+        why = out if reviewer != "codex" else "neither ANTHROPIC_API_KEY nor the claude CLI"
         return Checking(None, same, why) if same is not None else None
     return Checking(other, same)
 
@@ -711,11 +732,93 @@ LOG_IN = (
 
 def _codex_login() -> bool:
     """Whether a codex call finds a login to send: in the user's auth.json or in one of the two variables that ``codex exec``
-    reads. Whether it still holds only the service can say. A service of the user's own may need none, or another one. Any
+    reads. Whether it still holds only the service can say (:func:`login_out`). A service of the user's own may need none, or another one. Any
     other key (OPENAI_API_KEY, the ``.env`` file) is not sent."""
+    return _own_service() or _holds_something(_codex_home() / "auth.json") or any(os.environ.get(k) for k in _LOGIN_VARIABLES)
+
+
+_LOGIN_VARIABLES = ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
+
+
+def _own_service() -> bool:
+    """The user's Codex config sends its calls to another service than OpenAI's."""
     service = _codex_service()
-    own = service.get("model_provider", "openai") != "openai" or "openai_base_url" in service
-    return own or _holds_something(_codex_home() / "auth.json") or any(os.environ.get(k) for k in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN"))
+    return service.get("model_provider", "openai") != "openai" or "openai_base_url" in service
+
+
+def login_out() -> str:
+    """Why codex cannot use the ChatGPT login it has, as the service says it; "" when it can, or nobody can say. Of an API key, a
+    token in a variable or a service of the user's own codex cannot say it either: the call itself shows that."""
+    file = _codex_home() / "auth.json"
+    try:
+        if _own_service() or any(os.environ.get(k) for k in _LOGIN_VARIABLES):
+            return ""
+        if not _table(_table(json.loads(file.read_text(encoding="utf-8"))).get("tokens")).get("access_token"):
+            return ""
+        refused = _refused(file, file.stat().st_mtime_ns)
+    except (NoBackend, OSError, ValueError):
+        return ""
+    return "codex cannot use its login right now, and `codex login` makes a new one" if refused else ""
+
+
+@functools.lru_cache(maxsize=1)
+def _refused(_file: Path, _changed: int) -> bool:
+    """The answer for one state of the login file: it is asked once, and again when a new login or a renewed one is written."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work, codex_env(shell=False) as env:
+            return _account_is_gone(env, work)
+    except (NoBackend, OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+ACCOUNT_TIMEOUT = 15  # seconds for what codex says of its account; then the review goes on without it
+
+
+def _account_is_gone(env: dict[str, str], cwd: str) -> bool:
+    """codex has a login and no account to it: the service takes neither the login nor a renewal. It is asked of codex's own server, as
+    its editor plug-ins do, about the account alone: no model is asked, and nothing of the change is in it. The service names the
+    account only to a login that holds. Only where it does not, codex is asked once more, with a renewal of the login."""
+    argv = ["codex", "app-server"]
+    server = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+
+    def end() -> None:  # with all that it started: the codex of npm is a program that runs another one
+        if not hasattr(os, "killpg"):  # Windows has no process groups
+            return server.kill()
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(server.pid, signal.SIGKILL)
+
+    late = threading.Timer(ACCOUNT_TIMEOUT, end)
+    late.start()
+
+    def ask(n: int, method: str, params: dict[str, object]) -> dict[str, object]:
+        assert server.stdin is not None and server.stdout is not None
+        with suppress(BrokenPipeError):  # it has ended, and says nothing
+            print(json.dumps({"id": n, "method": method, "params": params}), file=server.stdin, flush=True)
+        said = (_table(json.loads(line)) for line in server.stdout)
+        return _table(next((one for one in said if one.get("id") == n), {}).get("result"))
+
+    try:
+        ask(1, "initialize", {"clientInfo": {"name": "code-intel", "title": None, "version": "0"}})
+        with suppress(BrokenPipeError):
+            print(json.dumps({"method": "initialized"}), file=server.stdin, flush=True)
+        if ask(2, "account/read", {"refreshToken": False}).get("account"):
+            return False
+        told = ask(3, "account/read", {"refreshToken": True})
+        return "account" in told and told["account"] is None and told.get("requiresOpenaiAuth") is True
+    finally:
+        late.cancel()
+        end()
+        with suppress(OSError):  # what was still to be written has no reader
+            server.communicate()
 
 
 def _holds_something(file: Path) -> bool:

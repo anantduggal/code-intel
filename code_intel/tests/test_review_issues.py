@@ -21,8 +21,8 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.review import backend, folder_tools, linemap, llm, snapshot
 from code_intel.review.backend import Checking
-from code_intel.review.issues import Answer, Cite, Issue
-from code_intel.review.model import Report
+from code_intel.review.issues import Answer, Cite, Issue, from_graph
+from code_intel.review.model import Finding, Report
 from code_intel.review.render import issue_comment, render_answer, render_answer_markdown
 
 CART = "def total(items):\n    return sum(items)\n"
@@ -737,12 +737,13 @@ def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "
         if argv[1] == "features":
             return _no_shell(argv)
         cwd = Path(kw["cwd"])
-        calls.append({"cli": argv[0], "argv": argv, "cwd": cwd, "prompt": kw["input"], "files": _files(cwd), "texts": _texts(cwd)})
+        call = {"cli": argv[0], "argv": argv, "cwd": cwd, "prompt": kw["input"], "files": _files(cwd), "texts": _texts(cwd)}
+        calls.append(call)  # the parts of a long change are asked at the same time: each writes to its own
         if argv[0] == "codex":
-            calls[-1]["settings"] = _codex_settings(kw["env"])
-            for server in calls[-1]["settings"].get("mcp_servers", {}).values():
+            call["settings"] = _codex_settings(kw["env"])
+            for server in call["settings"].get("mcp_servers", {}).values():
                 tree = Path(server["args"][-1])
-                calls[-1] |= {"tree": tree, "read": _files(tree), "texts": _texts(tree)}
+                call |= {"tree": tree, "read": _files(tree), "texts": _texts(tree)}
             Path(argv[argv.index("-o") + 1]).write_text(json.dumps({"issues": issues or [CALLER]}))
             return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
         n = kw["input"].count("### candidate ")
@@ -1182,9 +1183,12 @@ def _an_edit_beside_new_links(repo):
     (repo.path / "in.txt").symlink_to("secret.txt")  # git ignores where it leads
 
 
+LONG = 200_000
+
+
 def _an_edit_beside_a_long_new_file(repo):
     _an_open_edit(repo)
-    (repo.path / "a data.csv").write_text("1,2,3\n" * 200_000)
+    (repo.path / "a data.csv").write_text("1,2,3\n" * LONG)
 
 
 def _an_edit_beside_hidden_changes(repo):
@@ -1263,10 +1267,13 @@ def test_the_plain_command_reviews_the_folder_as_it_is(git_repo, monkeypatch, tm
     how = [] if backend_name == "codex" else ["--backend", backend_name, "--draws", "1", "--checker", "none"]
     res = CliRunner().invoke(cli, ["review", *spec, "--repo", str(repo.path), "--no-cache", *how])
     assert res.exit_code == 0, res.stderr
-    (call,) = calls
-    assert call["cli"] == backend_name.partition("-")[0] and shown in call["prompt"]
-    assert not any(word in call["prompt"] for word in ("nobody else may read this", "my own diary", "secret.txt"))
-    assert not any("nobody else may read this" in text for text in call["texts"].values())
+    (call,) = [c for c in calls if f"\n{shown}" in c["prompt"]]  # a long change is read in parts: the edit is in the diff of one
+    long = "a data.csv" in held
+    assert (len(calls) > 1) == long and (not long or sum(c["prompt"].count("\n+1,2,3") for c in calls) == LONG)
+    for c in calls:
+        assert c["cli"] == backend_name.partition("-")[0]
+        assert not any(word in c["prompt"] for word in ("nobody else may read this", "my own diary", "secret.txt"))
+        assert not any("nobody else may read this" in text for text in c["texts"].values())
     if backend_name != "claude":  # it reads the folder, too
         there = call["texts"]
         assert {path: path in there and (text is None or text in there[path]) for path, text in held.items()} == {
@@ -2021,3 +2028,36 @@ def test_unit_review_verifies_with_the_same_family_when_the_other_is_missing(sho
     data = json.loads(res.stdout)
     assert verified and data["unchecked"] == "" and data["checked_by"].startswith("claude-x (same family")
     assert data["stats"]["checker"]["calls"]["same"] == len(verified) == data["stats"]["unit_review"]["verify_calls"]
+
+
+@pytest.mark.parametrize("new", [5, 60])
+def test_what_is_said_alike_of_many_names_is_one_note(shop, monkeypatch, new):
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls, issues=[])
+    shop.write("pyproject.toml", '[project]\nname = "shop"\nversion = "0.1"\n')
+    shop.write("shop/__init__.py", "")
+    shop.commit("a package")
+    shop.write("shop/more.py", "\n\n".join(f"def more_{n}(x):\n    return x + {n}\n" for n in range(new)))
+    shop.commit("more")
+    how, what = (
+        ["--backend", "claude", "--draws", "1", "--checker", "none"],
+        "is new public API with no caller and no test in this repository",
+    )
+    code, out, err = run(shop, *how)
+    assert code == 0, err
+    notes = [line.strip(" -") for line in out.splitlines() if what in line]
+    if new == 5:
+        assert len(notes) == 5 and f"`more_1` {what} (shop/more.py:5)" in notes
+        return
+    [note] = notes
+    assert note.startswith(f"each of 60 names {what}: `more_0` (shop/more.py:1), ")
+    said = re.search(r" and 57 more \(all of them: (--format json --max-findings \d+)\)$", note)
+    assert said, note
+    found = json.loads(run(shop, *how, *said[1].split())[1])["findings"]
+    assert len({f["symbol"] for f in found if what in f["title"]}) == 60  # what the note says to type has each
+
+
+def test_notes_that_begin_with_no_name_are_not_joined():
+    alike = [Finding("swallowed-exception", "info", 0.5, "a bare except hides the error", "", f"shop/p{n}.py", 1) for n in range(8)]
+    _, notes = from_graph(Report("a", "b", "a" * 40, "b" * 40, findings=alike), with_model=True)
+    assert len(notes) == 8 and notes[0] == "a bare except hides the error (shop/p0.py:1)"

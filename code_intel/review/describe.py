@@ -77,7 +77,21 @@ _NEGATIVE = re.compile(
     re.IGNORECASE)
 _RENAME = re.compile(r"\brenam(?:e|es|ed|ing)\s+`?(?P<a>[A-Za-z_][\w.]*)`?\s+(?:to|->|→|as|into)\s+`?(?P<b>[A-Za-z_][\w.]*)`?",
                      re.IGNORECASE)
-_REMOVE = re.compile(r"\b(remove[sd]?|removing|delete[sd]?|deleting|drop(s|ped|ping)?)\b", re.IGNORECASE)
+#: A sentence in which the change itself removes something: "Remove ...", "This change drops ...", "refactor: delete ...". Any other one
+#: that has the word tells of something else: what a command does, what a message said, what was so before.
+_REMOVE = re.compile(
+    r"(?:\w+(?:\([^)]*\))?!?:\s+)?(?:(?:(?:this|the)\s+(?:change|commit|patch|pr|pull request)|this|we)\s+)?(?:(?:also|now)\s+)?"
+    r"(?:remove[sd]?|delete[sd]?|drop(?:s|ped)?)\s+",
+    re.IGNORECASE,
+)
+_KIND = r"(?:functions?|methods?|class(?:es)?|constants?|helpers?)"
+#: What it removes: a name in code form that is the object, alone or with the kind of thing it is. In "the `strict` option" and "support
+#: for `x`" something else is removed, and in "`x` from `__all__`" it goes from one place only.
+_REMOVED = re.compile(
+    rf"(?:the\s+)?(?:(?:old|unused|dead|deprecated|obsolete|private)\s+)?(?:{_KIND}\s+)?"
+    rf"(?P<name>`[^`]+`|[A-Za-z_]\w*(?:\.\w+)*(?:\(\))?)(?:\s+{_KIND})?(?:\s*,\s*(?:and\s+)?|\s+and\s+|(?P<end>\s*(?:$|[.;:])|\s+(?:because|since)\b))",
+    re.IGNORECASE,
+)
 _TESTS = re.compile(
     r"\b(adds?|added|adding|new|with|includes?|included|write|wrote|written)\s+(a\s+|an\s+|unit\s+|regression\s+|more\s+|"
     r"some\s+)?tests?\b|\btested\s+(by|in|with)\b|\bcovered\s+by\s+(a\s+)?tests?\b|\btests?\s+(added|included)\b",
@@ -143,6 +157,21 @@ def mentions(sentence: str) -> list[str]:
     return [o for o in dict.fromkeys(out) if re.fullmatch(r"[\w./:-]+", o)]
 
 
+def _removes(sentence: str) -> list[str]:
+    """The code names that the sentence says the change removes. It is read as a whole or not at all: where one thing of a list is
+    more than a name, what is said of it can be meant for all."""
+    thing, out = _REMOVE.match(sentence), []
+    while thing is not None:
+        thing = _REMOVED.match(sentence, thing.end())
+        name = mentions(thing["name"]) if thing is not None else []
+        out += name
+        if thing is None or not name:
+            return []
+        if thing["end"] is not None:
+            return out
+    return []
+
+
 def parse(text: str, source: str) -> Description:
     d = Description(text=text, source=source, words=set(_WORD.findall(_clean(text))), refs=set(_REF.findall(text)))
     for w in list(d.words):
@@ -170,10 +199,8 @@ def parse(text: str, source: str) -> Description:
                 d.claims.append(Claim("does-not-change", s, targets))
         for m in _RENAME.finditer(s):
             d.claims.append(Claim("rename", s, [m.group("a")], new_name=m.group("b")))
-        if _REMOVE.search(s) and not _RENAME.search(s):
-            targets = mentions(s)
-            if targets:
-                d.claims.append(Claim("remove", s, targets, confidence=0.7))
+        if targets := _removes(s):
+            d.claims.append(Claim("remove", s, targets, confidence=0.7))
         if _TESTS.search(s) or _TEST_NAME.search(s):
             d.claims.append(Claim("tests", s, [m.group(1) for m in _TEST_NAME.finditer(s)]))
     return d

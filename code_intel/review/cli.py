@@ -216,6 +216,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         checking,
         first_choice,
         gets_it,
+        login_out,
         ready,
         who_reads,
     )
@@ -226,8 +227,12 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     nothing_more = checker in (None, "none") and draws in (None, 1) and not given - _ASKS_NOTHING_MORE
     # codex checks what Claude wrote, not itself; and who names a model without a backend means Claude, as ever: Claude reviews
     # it, and codex checks it where it is installed
-    if backend == "auto" and checker != "codex" and not (review_model or no_model or dump_units or verify_path):
-        backend = first_choice(nothing_more or checker == "claude")
+    chosen_here = backend == "auto" and checker != "codex" and not (review_model or no_model or dump_units or verify_path)
+    codex_first = chosen_here and (nothing_more or checker == "claude")
+    if chosen_here:
+        backend = first_choice(codex_first)
+        if checker == "claude" and backend != "codex" and login_out():  # Claude was to check codex; now it reviews, and checks as it can
+            checker = None
     review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
     one_call = backend == "codex" and not units and not verify_path  # one model, asked once; both options still add to it
     draws, unnamed = (1 if one_call else 2) if draws is None else draws, checker is None
@@ -290,7 +295,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
 
             _emit(report, answer(report), fmt, out_path, {})
             return
-        click.echo("Note: " + who_reads(backend, review_model, checker, llm_model if llm else ""), err=True)
+        click.echo("Note: " + who_reads(backend, review_model, checker, llm_model if llm else "", codex_first=codex_first), err=True)
     elif llm and not (dump_units or verify_path):
         click.echo("Note: " + gets_it("api", llm_model), err=True)
     report.findings = [f for f in report.findings if f.rule not in rules_off]
@@ -489,7 +494,8 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
                 name, complete = pick(backend)
             drafts = issues_pass(repo, report, counted(complete, _calls(report)), model=model, reach=reach, max_issues=max_issues, draws=draws,
                                  facts=not (plain or alone), short=alone, design=design, checks=checks, template=template, description=description,
-                                 log=log, graph_tools=tools is not None)
+                                 log=log, graph_tools=tools is not None, opens_files=backend in ("codex", "claude-agent"),
+                                 say=lambda m: click.echo(f"Note: {m}", err=True))
             if tools is not None:
                 report.stats.update(tools.stats())
     except NoBackend as exc:
@@ -500,7 +506,9 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
                    "checks alone", err=True)
         sys.exit(2)
     if alone:
-        return as_said(report, drafts.issues, f"{model} via {name}")
+        said = as_said(report, drafts.issues, f"{model} via {name}")
+        said.read = said.read if drafts.asked else "none"
+        return said
     diff = git_diff(repo, report.base_sha, report.head_sha) if plain else None  # the control's diff-only grounding
     if extra is not None:
         from code_intel.review.llm import _near
@@ -513,6 +521,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     started = time.perf_counter()
     result = answer(report, drafts.issues, model=f"{model} via {name}" + (" (plain: no code-intel)" if plain else ""),
                   plain=plain, diff=diff, design=drafts.design if design and not plain else None)
+    result.read = result.read if drafts.asked else "none"
     report.stats.setdefault("timings", {})["ground_s"] = time.perf_counter() - started
     return result
 
@@ -682,7 +691,7 @@ def _checkers(name: str, model: str, backend: str) -> Any:
     other family (Claude checks an OpenAI-family finding, Codex checks the rest); ``codex`` / ``claude``: that one for
     all. A checker that is needed and missing stops the review with the reason (exit 2). Each is named on stderr when it is
     chosen, which is before any of them is asked."""
-    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, NoBackend, codex_complete, gets_it, pick
+    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, NoBackend, codex_complete, gets_it, login_out, pick
 
     told: set[str] = set()
 
@@ -693,6 +702,8 @@ def _checkers(name: str, model: str, backend: str) -> Any:
                 by = CLAUDE_MODEL if backend == "codex" else model
             elif shutil.which("codex") is None:
                 raise NoBackend("checking a finding needs the codex CLI on PATH; --checker none skips stage 4")
+            elif why := login_out():
+                raise NoBackend(f"{why}; --checker claude has Claude check it, where it is installed, and --checker none skips stage 4")
             else:
                 at, complete, by = "codex", codex_complete, CODEX_MODEL
         except NoBackend as exc:
@@ -708,9 +719,11 @@ def _checkers(name: str, model: str, backend: str) -> Any:
 
 
 def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
-    """Exit 1 when an issue (blocker / major / minor) or a graph finding (error / warning) at *fail_on* remains."""
+    """Exit 1 when an issue (blocker / major / minor) or a graph finding (error / warning) at *fail_on* remains; 2 when a part
+    of the change was not read, whatever was found in the others."""
     from code_intel.review.issues import SEVERITIES as ISSUE_SEVERITIES
 
+    _exit_if_incomplete(report)
     if fail_on in ISSUE_SEVERITIES:
         worst = ISSUE_SEVERITIES.index(fail_on)
         hit = any(ISSUE_SEVERITIES.index(i.severity) <= worst for i in answer.issues if i.severity != "pre-existing")
@@ -898,10 +911,17 @@ def _exit_if_nothing_to_review(report: Report, fmt: str, out_path: Path | None) 
 
     if not report.problems:
         return
-    _emit(report, answer(report), fmt, out_path, {})
+    nothing = answer(report)
+    nothing.read = "none"
+    _emit(report, nothing, fmt, out_path, {})
+    _exit_if_incomplete(report)
+
+
+def _exit_if_incomplete(report: Report) -> None:
     for problem in report.problems:
         click.echo(f"Error: incomplete review: {problem}", err=True)
-    sys.exit(2)
+    if report.problems:
+        sys.exit(2)
 
 
 @click.command("review-context", epilog=_RANGE_HELP + " With none given, RANGE is read from CODE_INTEL_REVIEW_RANGE.")

@@ -79,6 +79,9 @@
   build again.
 
 ### Added
+- **Python links from a type checker, to try out.** With `CODE_INTEL_CHECKER=1`, and `pyrefly==1.5.3` installed beside code-intel, a
+  build asks [pyrefly](https://pyrefly.org) which definition each name leads to, and goes on by its own rules where pyrefly says
+  nothing. No code and no settings of the project are used. Off by default: an update takes about a second longer with it.
 - `eval/oracle/ts_calls_oracle.mjs --sites` names the package that a call leads to when its function is not in the
   repository.
 - **Frontend requests lead to the backend, in any TypeScript project.** Until now they were found in one folder layout only
@@ -224,6 +227,25 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel review` no longer calls a true description untrue because the word "removed" is in it.** "The description says `X` is
+  removed, but it is still there" now needs a sentence in which the change itself removes `X`, such as "Remove `X`" or "This change
+  drops `X` and `Y`". A sentence about what a command deletes, what a message said or what was so before is no such promise.
+- **A long change is read whole.** The model that reviews got the first 60,000 characters of the diff, and the one that checks its
+  issues 30,000. The rest was left out without a word: behind a changed lock file, that could be your own edit. The model now gets as
+  much as it can hold, and a longer change is read in parts, four at a time. Only lock files,
+  files marked as generated and the end of a single line longer than a part can stay unread, and the notes name them. When the model gives no
+  answer for a part, the review names the files that nobody read, says `incomplete` and ends with 2: it never passes as
+  "No issues found".
+- **Graphs of several projects can lie in one folder.** With `build --db graphs/one.db` and then `--db graphs/two.db`, a question on
+  `one.db` got the search, the project and the settings of `two.db`, and `build --incremental` built everything again. Each name
+  has a folder of its own now, `graphs/one.db.code-intel/`. `graph.db`, the default name, stays where it is.
+  - Graphs that are there are found, and the next build moves them.
+- **A symbol that live code only refers to is not reported as dead.** A constant that a function in use reads, or a function
+  that is only passed on, was reported dead, though the graph has a link from its reader. Existing graphs are rebuilt once.
+- **`code-intel review` no longer says that a Python function is gone where it only moved.** After a move, the old file often
+  imports the function back, sometimes under its old name (`from shop.prices import price_of as _price`). Every use was
+  reported as an error: "was removed but 8 reference(s) still use it". The review now looks up what each name leads to, and
+  leaves out a use for which it finds a definition. Other languages are reported as before.
 - **`code-intel review` works in every folder of a repository.** Typed below the top folder, it stopped with "is not a git
   repository". It now reviews the whole change, as it does at the top; `review-context` and `review-blast` do so too. Where a folder
   is in no repository, or git does not open it, the error has git's own reason.
@@ -518,6 +540,14 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel review` says in one line what is true of many names.** A large change got a line in NOTES for each new public
+  function without a caller, more than a thousand of them, and what mattered stood in between. Up to five have a line each as before;
+  more have one together, with the first three, the number, and the options that show each one with its place.
+- **`code-intel review` goes to Claude where your Codex login no longer works.** Until now it sent the change to Codex and
+  stopped with the error of its service, although a Claude was there. It now asks Codex for its account first; no model is
+  asked for that, and nothing of the change is in it. Where the login is refused, Claude reviews and checks, and a line says why and how to
+  log in again. Without a Claude, and where Codex is named (`--backend codex`, `--checker codex`, also with
+  `--verify`), it stops with that sentence before anything is sent.
 - Pytest now removes each passing test’s `tmp_path` directory as soon as the test finishes.
   Failed tests keep their files for debugging. The development extra now requires pytest 7.3.1 or newer.
 - `code-intel build --incremental` starts fewer Git processes for small edits by combining file listings

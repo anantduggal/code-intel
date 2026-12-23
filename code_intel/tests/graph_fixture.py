@@ -58,12 +58,14 @@ def build_graph(root: Path, files: dict[str, str]) -> KnowledgeGraph:
 
 def build_python_graph(root: Path, files: dict[str, str], *, dead_code: bool = True) -> KnowledgeGraph:
     """Build the graph for a fixture repo through the real pipeline stages."""
+    from pipeline import checker
     from pipeline.call_tracer import trace_calls
     from pipeline.dead_code import detect_dead_code
     from pipeline.entry_points import detect_entry_points
     from pipeline.file_walker import walk_repo
     from pipeline.heritage import analyze_heritage
     from pipeline.import_resolver import resolve_imports
+    from pipeline.languages.python_checker import ask_project
     from pipeline.parser import parse_repo
     from pipeline.references import collect_name_reads
 
@@ -74,7 +76,8 @@ def build_python_graph(root: Path, files: dict[str, str], *, dead_code: bool = T
         graph = walk_repo(root)
         graph, symbol_table = parse_repo(graph, root)
         graph = resolve_imports(graph, symbol_table, root)
-        graph = trace_calls(graph, symbol_table, root)
+        answers = ask_project(graph, root) if checker.wanted() else None  # so every test can run with the checker, too
+        graph = trace_calls(graph, symbol_table, root, answers=answers)
         graph = collect_name_reads(graph, root)
         graph = detect_entry_points(graph, root)
         graph = analyze_heritage(graph, symbol_table, root)
