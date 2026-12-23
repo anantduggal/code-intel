@@ -33,7 +33,7 @@ from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
 from code_intel.review.cache_versions import compatible_versions
 from code_intel.review.scratch import ScratchDir, stop_waits
-from code_intel.review.sources import WORKTREE, Snapshot
+from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_listed
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
 from pipeline.build_memory import build_collection_interval
@@ -281,8 +281,10 @@ class SnapshotBuilder:
         source = _Seed(seed.sha, seed.graph) if seed is not None and seed.sha != WORKTREE else None
         if ref == WORKTREE:
             files = sorted(set(tracked_worktree(self.repo)))
-            graph = _derive(self.repo, WORKTREE, self.repo, files, source, self.log)
-            return Snapshot(ref, WORKTREE, self.repo, graph, files)
+            hidden = hidden_files(self.repo)
+            root = lay_out(self.repo, self._scratch.path / "working-files") if hidden else self.repo  # the parsers read the folder
+            graph = _derive(self.repo, WORKTREE, root, files, source, self.log)
+            return Snapshot(ref, WORKTREE, root, graph, files, copied=self.repo if hidden else None, hidden=hidden)
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
         graph, files, _ = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, source)
@@ -462,3 +464,31 @@ def tracked_worktree(repo: Path) -> list[str]:
     files = [f for f in out.split("\x00") if f and not f.startswith(OWN_DIR) and (repo / f).is_file()]
     outside = set(leads_out(repo, files))
     return [f for f in files if f not in outside]
+
+
+def hidden_files(repo: Path) -> frozenset[str]:
+    """The files whose changes the user hides from git (``git update-index --skip-worktree``, ``--assume-unchanged``), as people do with a
+    password or a setting of their own in a file of the project. No part of the change, and nobody is shown it: a review of open edits
+    takes what git holds of them. Every reader of the working tree asks here."""
+    said = git(repo, "ls-files", "-v", "-z", binary=True)  # as bytes: a name can hold a carriage return
+    rows = os.fsdecode(said if isinstance(said, bytes) else said.encode()).split("\0")
+    # S is skip-worktree, a small letter assume unchanged. One that a sparse checkout leaves out is not on the disk
+    return frozenset(row[2:] for row in rows if (row[:1] == "S" or row[:1].islower()) and (repo / row[2:]).is_file())
+
+
+def working_files(repo: Path) -> WorkingFiles:
+    """:func:`tracked_worktree`, for :func:`~code_intel.review.sources.read_listed`."""
+    return WorkingFiles(tracked_worktree(repo), hidden_files(repo))
+
+
+def lay_out(repo: Path, into: Path) -> Path:
+    """The files of the working tree as a review reads them, written under *into*: tracked and new ones, none that git ignores, none behind
+    a link that leads out and none that cannot be read; of a hidden change what git holds."""
+    files = working_files(repo)
+    for name in files:
+        data = read_listed(repo, name, files)
+        if data is not None:  # it can be gone since, as an editor's own files
+            to = into / name
+            to.parent.mkdir(parents=True, exist_ok=True)
+            to.write_bytes(data)
+    return into

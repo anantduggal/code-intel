@@ -32,7 +32,7 @@ from code_intel.review.latency import together
 from code_intel.review.linemap import new_file_text, new_files
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.pack import pack_context
-from code_intel.review.snapshot import WORKTREE, git, tracked_worktree
+from code_intel.review.snapshot import WORKTREE, git, working_files
 from code_intel.review.sources import read_listed
 from code_intel.review.whole import Whole, lines_in, room, split
 from code_intel.review.word_search import lines_naming
@@ -194,7 +194,7 @@ def diff_text(repo: Path, base_sha: str, head_sha: str) -> str:
     args = ["diff", "--no-color", "--no-ext-diff", "-U3", "-M", "--end-of-options", base_sha]
     if head_sha != WORKTREE:
         return str(git(repo, *args, head_sha))
-    files = frozenset(tracked_worktree(repo))
+    files = working_files(repo)
     new = [(name, data) for name in new_files(repo) if (data := read_listed(repo, name, files)) is not None]
     return str(git(repo, *args)) + "".join(new_file_text(*f) for f in sorted(new, key=lambda f: (len(f[1]), f[0])))
 
@@ -559,7 +559,7 @@ def unseen_files(repo: Path, report: Report) -> str:
     files aside), so the model reviews it from its diff and its text: code-intel has no graph context for it. At most
     :data:`UNSEEN_FILES` files and :data:`UNSEEN_CHARS` characters; a file past them is named, to read in the diff."""
     paths = [str(f["path"]) for f in report.stats.get("not_in_graph", []) if f.get("side") == "head" and not f.get("deliberate")]
-    files = frozenset(tracked_worktree(repo)) if paths and report.head_sha == WORKTREE else frozenset()
+    files = working_files(repo) if paths and report.head_sha == WORKTREE else frozenset()
     out: list[str] = []
     left = UNSEEN_CHARS
     for n, path in enumerate(paths):

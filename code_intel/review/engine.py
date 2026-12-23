@@ -42,7 +42,7 @@ from code_intel.review.snapshot import (
     SnapshotBuilder,
     git,
     resolve_ref,
-    tracked_worktree,
+    working_files,
 )
 from code_intel.review.sources import read_listed
 from pipeline.scan import LINKED, leads_out, some
@@ -151,7 +151,7 @@ def review(
         if not graphs:
             report.stats = {"timings": timings, "elapsed_s": round(time.perf_counter() - t0, 3)}
             return report
-        files = frozenset(tracked_worktree(repo)) if head_sha == WORKTREE else frozenset()
+        files = working_files(repo) if head_sha == WORKTREE else frozenset()
         for line in before_build(diff, lambda side, path: _blob(repo, base_sha if side == "base" else head_sha, path, files)):
             note(line)
         t = time.perf_counter()

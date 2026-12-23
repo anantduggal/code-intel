@@ -34,11 +34,11 @@ from code_intel.review.decorated import Decorators, Home, Stands
 from code_intel.review.linemap import Diff
 from code_intel.review.listed import DEFS
 from code_intel.review.py_names import Bindings, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
-from code_intel.review.sources import WORKTREE, read_blob
+from code_intel.review.snapshot import working_files
+from code_intel.review.sources import WORKTREE, WorkingFiles, read_blob, read_listed
 from code_intel.review.ts_names import TsFiles
 from code_intel.review.word_search import lines_naming
 from pipeline.languages import load_plugins
-from pipeline.scan import read_file
 
 #: Standard modules whose classes are asked what they define when a class of the repository extends one.
 _ASKED = {"builtins": builtins, "abc": abc, "enum": enum, "typing": typing, "collections.abc": collections.abc}
@@ -119,7 +119,12 @@ class _Stored:
 
     def text(self, path: str) -> str:
         head = self.diff.head
-        return ((read_file(self.repo, path) if head == WORKTREE else read_blob(self.repo, head, path)) or b"").decode("utf-8", "replace")
+        source = read_listed(self.repo, path, self._open_edits) if head == WORKTREE else read_blob(self.repo, head, path)
+        return (source or b"").decode("utf-8", "replace")
+
+    @cached_property
+    def _open_edits(self) -> WorkingFiles:
+        return working_files(self.repo)
 
     def before(self, path: str) -> str | None:
         source = read_blob(self.repo, self.diff.base, path)
@@ -154,7 +159,7 @@ class _InMemory:
         return (
             lines_naming(snap.repo, snap.sha, names)
             if snap.repo is not None
-            else lines_naming(snap.root, snap.sha if snap.sha == WORKTREE else None, names)
+            else lines_naming(snap.home, snap.sha if snap.sha == WORKTREE else None, names)
         )
 
 

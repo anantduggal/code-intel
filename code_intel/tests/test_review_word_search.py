@@ -195,3 +195,19 @@ def test_a_git_that_does_not_answer_has_not_said_that_it_knows_no_perl_patterns(
         word_search._knows_perl()
     slow_git.clear()
     assert word_search._knows_perl()
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_of_a_file_whose_changes_the_user_hides_git_s_lines_are_found(project, flag):
+    (project / "own.py").write_text("Cart = 1\n")
+    git(project, "add", "own.py")
+    git(project, "update-index", flag, "own.py")
+    (project / "own.py").write_text("\n\nCart = 'my own password'\n")
+    assert [row for row in lines_with(project, WORKTREE, ["Cart"]) if row[0] == "own.py"] == [("own.py", 1, "Cart = 1")]
+    (project / "a\nb.py").write_text("Cart = 2\n")
+    git(project, "add", "a\nb.py")
+    git(project, "update-index", flag, "a\nb.py")
+    (project / "a\nb.py").write_text("Cart = 'my own password'\n")
+    assert [row for row in lines_with(project, WORKTREE, ["Cart"]) if row[0] == "a\nb.py"] == [("a\nb.py", 1, "Cart = 2")]
+    (project / "own.py").unlink()  # as in a sparse checkout: not there, so not in the review
+    assert not [row for row in lines_with(project, WORKTREE, ["Cart"]) if row[0] == "own.py"]

@@ -13,7 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from code_intel.review.snapshot import WORKTREE, git, tracked_worktree
+from code_intel.review.snapshot import WORKTREE, git, working_files
 from code_intel.review.sources import read_listed
 
 if TYPE_CHECKING:
@@ -71,7 +71,7 @@ def sides(report: Report, repo: Path) -> Callable[[str, str], list[str]]:
     if (ctx := report.context) is not None:
         both = {"head": ctx.head, "base": ctx.base}
         return lambda side, path: both[side].lines(path)
-    tree = frozenset(tracked_worktree(repo)) if report.head_sha == WORKTREE else frozenset()
+    tree = working_files(repo) if report.head_sha == WORKTREE else frozenset()
 
     @functools.cache
     def lines_of(side: str, path: str) -> list[str]:
