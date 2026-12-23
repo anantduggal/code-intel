@@ -361,6 +361,8 @@ def create_manifest(
     graph_node_count: int,
     graph_edge_count: int,
     symbol_table: SymbolTable,
+    *,
+    be_head: str | None = None,
 ) -> BuildManifest:
     """Build a manifest from live build state.
 
@@ -370,12 +372,13 @@ def create_manifest(
         graph_node_count: Number of nodes in the built graph.
         graph_edge_count: Number of edges in the built graph.
         symbol_table: SymbolTable for extracting qualified names.
+        be_head: Commit used to read history. Later commits belong to the next update.
 
     Returns:
         A BuildManifest ready to be saved.
     """
     return BuildManifest(
-        be_commit_sha=_git_rev_parse(be_repo),
+        be_commit_sha=be_head if be_head is not None else _git_rev_parse(be_repo),
         fe_commit_sha=_git_rev_parse(fe_repo) if fe_repo and fe_repo.exists() else "",
         build_timestamp=datetime.now(UTC).isoformat(),
         node_count=graph_node_count,

@@ -327,7 +327,20 @@ def refresh(
     _recompute_global(work, changes, repo_path, log, history)
     delta_files = changes.paths
     checksum, delta = _write_graph_and_database(work, delta_files, db_path, log)
-    _write_search_and_manifest(work, delta, output_dir, repo_path, frontend_root, scan, digest, checksum, log, disabled, ts_real_paths)
+    _write_search_and_manifest(
+        work,
+        delta,
+        output_dir,
+        repo_path,
+        frontend_root,
+        scan,
+        digest,
+        checksum,
+        log,
+        disabled,
+        ts_real_paths,
+        be_head=history.head if history else None,
+    )
     log("Incremental build complete")
     return None
 
@@ -938,6 +951,8 @@ def _write_search_and_manifest(
     log: Log,
     disabled: AbstractSet[str],
     ts_real_paths: bool = False,
+    *,
+    be_head: str | None,
 ) -> None:
     """Search indexes, embeddings and the build manifest, in the order a full build writes them."""
     # Text representations come from the final graph, as a full build makes them. Merging only changed files'
@@ -967,6 +982,7 @@ def _write_search_and_manifest(
         graph_node_count=work.graph.node_count,
         graph_edge_count=work.graph.edge_count,
         symbol_table=work.symbols,
+        be_head=be_head,
     )
     manifest.pickle_checksum = checksum
     manifest.path_filter = scan.fingerprint()

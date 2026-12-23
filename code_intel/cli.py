@@ -56,6 +56,7 @@ from pipeline.dead_code import detect_dead_code
 from pipeline.entry_points import detect_entry_points
 from pipeline.fingerprint import (
     BuildManifest,
+    _git_rev_parse,
     create_manifest,
     source_states,
 )
@@ -327,32 +328,17 @@ def _publish_build(
     bootstrap = store.input_dir() is None  # nothing was queryable before this build
     try:
         with store.lock():
-            # The revision lock protects our output, not the user's checkout. Never publish an earlier
-            # history window under a new commit, even if the commits have identical trees.
-            retried = False
-            while True:
-                staging = store.stage(seed_from=store.input_dir())
-                try:
-                    went_incremental, history = _build_into(
-                        repo, str(staging / Path(db).name), verbose, enrich, full_enrichment, incremental, frontend,
-                        exclude, exclude_file, config, no_language,
-                    )
-                    manifest = BuildManifest.load(staging)
-                    sha = manifest.be_commit_sha if manifest else ""
-                    if history and history.head != sha:
-                        # Never repeat a build that may already have made external requests.
-                        from search.embeddings import embeddings_configured  # optional cloud integration
-
-                        if retried or enrich or embeddings_configured():
-                            _fail("HEAD changed during the build", "run the build on a stable checkout")
-                        retried = True
-                        store.discard(staging)
-                        continue
-                    revision = store.publish(staging, sha)
-                    break
-                except BaseException:
-                    store.discard(staging)
-                    raise
+            staging = store.stage(seed_from=store.input_dir())
+            try:
+                went_incremental, history = _build_into(
+                    repo, str(staging / Path(db).name), verbose, enrich, full_enrichment, incremental, frontend,
+                    exclude, exclude_file, config, no_language,
+                )
+                manifest = BuildManifest.load(staging)
+                revision = store.publish(staging, manifest.be_commit_sha if manifest else "")
+            except BaseException:
+                store.discard(staging)
+                raise
             record_update(store.state_dir, repo_path, revision.rev, revision.sha, time.perf_counter() - started,
                           incremental=went_incremental, update=not bootstrap, committed=history.committed if history else None)
             store.gc()
@@ -445,7 +431,7 @@ def _build_into(
     status = _require_git_repo(repo_path)
     if not status or not status.head:
         require_files(repo_path)
-    history = BuildHistory(status.head) if status and status.head else None
+    history = BuildHistory(status.head if status else _git_rev_parse(repo_path))
 
     db_path = Path(db)
     output_dir = db_path.parent
@@ -732,6 +718,7 @@ def _build_into(
         graph_node_count=graph.node_count,
         graph_edge_count=graph.edge_count,
         symbol_table=symbol_table,
+        be_head=history.head,
     )
     manifest_out.pickle_checksum = pickle_checksum
     manifest_out.path_filter = scan.fingerprint()

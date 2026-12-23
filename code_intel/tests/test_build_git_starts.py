@@ -55,7 +55,7 @@ def test_one_committed_edit_starts_git_at_most_seven_times(tmp_path: Path, monke
     _check_published(repo, db, head)
 
 
-def _check_published(repo: GitRepo, db: Path, head: str) -> None:
+def _check_revision(repo: GitRepo, db: Path, head: str) -> None:
     current = RevisionStore(db.parent).current()
     assert current and current.sha == head
     manifest = BuildManifest.load(current.path)
@@ -64,6 +64,10 @@ def _check_published(repo: GitRepo, db: Path, head: str) -> None:
     assert update["rev"] == current.rev
     assert update["sha"] == head
     assert update["commit_time"] == int(repo.git("show", "-s", "--format=%ct", head, "--"))
+
+
+def _check_published(repo: GitRepo, db: Path, head: str) -> None:
+    _check_revision(repo, db, head)
     fresh = db.parent.parent / "fresh" / "graph.db"
     build(repo.path, fresh, incremental=False)
     assert not stored_db_diff(db, fresh)
@@ -99,41 +103,55 @@ def test_a_new_head_with_the_same_files_can_change_coupling(tmp_path: Path, monk
 
     monkeypatch.setattr(module, name, advance)
     build(repo.path, db, incremental=True)
+    if during == "coupling":
+        _check_revision(repo, db, before)
+        assert not any(e.type == EdgeType.COUPLED_WITH for e in load(db).iter_edges())
+        build(repo.path, db, incremental=True)
     assert any(e.type == EdgeType.COUPLED_WITH for e in load(db).iter_edges())
     _check_published(repo, db, after)
     assert "Nothing changed" in build(repo.path, db, incremental=True)
 
 
-@pytest.mark.parametrize("mode", ["local", "enrich", "cloud"])
-def test_branch_churn_keeps_the_previous_revision_and_never_repeats_external_work(
+@pytest.mark.parametrize("mode", ["local", "enrich", "cloud", "no-status"])
+def test_each_build_publishes_the_history_it_read_when_head_keeps_moving(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     repo = _project(tmp_path)
     db = tmp_path / "state" / "graph.db"
-    build(repo.path, db, incremental=False)
-    store = RevisionStore(db.parent)
-    previous = store.current()
-    assert previous
-    repo.commit("new history")
     read = coupling._parse_git_log
+    seen: list[str] = []
+    writes: list[Path] = []
 
     def change(*args, **kwargs):
         result = read(*args, **kwargs)
-        repo.commit("another change")
+        seen.append(result[0].sha)
+        repo.write("prices.py", f"def total(x):\n    return x + {len(seen) + 1}\n")
+        repo.commit("a concurrent edit")
         return result
 
-    monkeypatch.setattr(coupling, "_parse_git_log", change)
+    def write_once(texts, folder, log):
+        writes.append(folder)
+        return False
+
     monkeypatch.delenv("PINECONE_API_KEY", raising=False)
-    monkeypatch.setattr(embeddings, "embeddings_configured", lambda: mode == "cloud")
-    monkeypatch.setattr(refresh, "write_embedding_index", lambda *args: False)
-    args = ["build", "--repo", str(repo.path), "--db", str(db), "--enrich" if mode == "enrich" else "--incremental"]
-    result = CliRunner().invoke(cli.cli, args, catch_exceptions=False)
-    assert result.exit_code == 1 and "HEAD changed" in result.output
-    # The explicit commit plus one advance per attempt. Only local work may be retried.
-    assert int(repo.git("rev-list", "--count", f"{previous.sha}..HEAD")) == (3 if mode == "local" else 2)
-    assert store.current() == previous
-    assert list(store.graphs.iterdir()) == [previous.path]
-    assert len((db.parent / "freshness.jsonl").read_text().splitlines()) == 1
+    with monkeypatch.context() as patch:
+        if mode == "no-status":
+            patch.setattr(cli, "worktree_status", lambda root: None)
+        patch.setattr(coupling, "_parse_git_log", change)
+        patch.setattr(embeddings, "embeddings_configured", lambda: mode == "cloud")
+        patch.setattr(cli, "write_embedding_index", write_once)
+        patch.setattr(refresh, "write_embedding_index", write_once)
+        args = ["build", "--repo", str(repo.path), "--db", str(db)]
+        for index, flags in enumerate((["--enrich"] if mode == "enrich" else [], ["--incremental"]), 1):
+            before = repo.head()
+            result = CliRunner().invoke(cli.cli, [*args, *flags], catch_exceptions=False)
+            assert result.exit_code == 0, result.output
+            assert len(seen) == len(writes) == index
+            assert seen[-1] == before != repo.head()
+            _check_revision(repo, db, before)
+    assert len((db.parent / "freshness.jsonl").read_text().splitlines()) == 2
+    build(repo.path, db, incremental=True)
+    _check_published(repo, db, repo.head())
 
 
 def test_a_failed_status_prevents_reuse_but_does_not_diagnose_a_broken_branch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

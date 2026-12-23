@@ -125,6 +125,9 @@ def detect_coupling(
         logger.warning("No File nodes in graph; skipping coupling detection")
         return graph
 
+    # A branch without a commit had no history at the start of this build.
+    if history is not None and not history.head:
+        return graph
     # Parse and filter git history
     if history is not None and history.records is not None and max_commits == DEFAULT_COMMITS:
         raw_commits, history.records = history.records, None
