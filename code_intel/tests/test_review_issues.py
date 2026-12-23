@@ -737,12 +737,13 @@ def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "
         if argv[1] == "features":
             return _no_shell(argv)
         cwd = Path(kw["cwd"])
-        calls.append({"cli": argv[0], "argv": argv, "cwd": cwd, "prompt": kw["input"], "files": _files(cwd), "texts": _texts(cwd)})
+        call = {"cli": argv[0], "argv": argv, "cwd": cwd, "prompt": kw["input"], "files": _files(cwd), "texts": _texts(cwd)}
+        calls.append(call)  # the parts of a long change are asked at the same time: each writes to its own
         if argv[0] == "codex":
-            calls[-1]["settings"] = _codex_settings(kw["env"])
-            for server in calls[-1]["settings"].get("mcp_servers", {}).values():
+            call["settings"] = _codex_settings(kw["env"])
+            for server in call["settings"].get("mcp_servers", {}).values():
                 tree = Path(server["args"][-1])
-                calls[-1] |= {"tree": tree, "read": _files(tree), "texts": _texts(tree)}
+                call |= {"tree": tree, "read": _files(tree), "texts": _texts(tree)}
             Path(argv[argv.index("-o") + 1]).write_text(json.dumps({"issues": issues or [CALLER]}))
             return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
         n = kw["input"].count("### candidate ")
@@ -1182,9 +1183,12 @@ def _an_edit_beside_new_links(repo):
     (repo.path / "in.txt").symlink_to("secret.txt")  # git ignores where it leads
 
 
+LONG = 200_000
+
+
 def _an_edit_beside_a_long_new_file(repo):
     _an_open_edit(repo)
-    (repo.path / "a data.csv").write_text("1,2,3\n" * 200_000)
+    (repo.path / "a data.csv").write_text("1,2,3\n" * LONG)
 
 
 def _an_edit_beside_hidden_changes(repo):
@@ -1263,10 +1267,13 @@ def test_the_plain_command_reviews_the_folder_as_it_is(git_repo, monkeypatch, tm
     how = [] if backend_name == "codex" else ["--backend", backend_name, "--draws", "1", "--checker", "none"]
     res = CliRunner().invoke(cli, ["review", *spec, "--repo", str(repo.path), "--no-cache", *how])
     assert res.exit_code == 0, res.stderr
-    (call,) = calls
-    assert call["cli"] == backend_name.partition("-")[0] and shown in call["prompt"]
-    assert not any(word in call["prompt"] for word in ("nobody else may read this", "my own diary", "secret.txt"))
-    assert not any("nobody else may read this" in text for text in call["texts"].values())
+    (call,) = [c for c in calls if f"\n{shown}" in c["prompt"]]  # a long change is read in parts: the edit is in the diff of one
+    long = "a data.csv" in held
+    assert (len(calls) > 1) == long and (not long or sum(c["prompt"].count("\n+1,2,3") for c in calls) == LONG)
+    for c in calls:
+        assert c["cli"] == backend_name.partition("-")[0]
+        assert not any(word in c["prompt"] for word in ("nobody else may read this", "my own diary", "secret.txt"))
+        assert not any("nobody else may read this" in text for text in c["texts"].values())
     if backend_name != "claude":  # it reads the folder, too
         there = call["texts"]
         assert {path: path in there and (text is None or text in there[path]) for path, text in held.items()} == {

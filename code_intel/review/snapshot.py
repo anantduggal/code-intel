@@ -58,6 +58,8 @@ PLAIN_GIT = {
              "--inter-hunk-context=0", "--submodule=short", "--diff-algorithm=default"),
     "grep": ("--no-color", "--no-column", "--no-heading", "--no-break", "--full-name"),
 }
+#: The same for a setting that has no option: with this one, git writes a blank line of the context without its sign.
+PLAIN_SETTINGS = {"diff": ("-c", "diff.suppressBlankEmpty=false")}
 
 
 def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin: str | None = None,
@@ -65,7 +67,8 @@ def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin:
     """Run git in *repo*; ``--`` guards are the caller's job for paths, refs are validated by rev-parse first. Text
     output replaces the bytes it cannot decode, as worktree reads do: a file in another encoding must not stop a
     review. *ok*: the exit codes that are no failure."""
-    res = subprocess.run(["git", args[0], *PLAIN_GIT.get(args[0], ()), *args[1:]], cwd=repo, capture_output=True, check=False, text=not binary,
+    plain = [*PLAIN_SETTINGS.get(args[0], ()), args[0], *PLAIN_GIT.get(args[0], ())]
+    res = subprocess.run(["git", *plain, *args[1:]], cwd=repo, capture_output=True, check=False, text=not binary,
                          errors=None if binary else "replace", input=stdin, timeout=timeout)
     if check and res.returncode not in ok:
         err = res.stderr if isinstance(res.stderr, str) else res.stderr.decode(errors="replace")
