@@ -447,8 +447,10 @@ def _add_override_dispatch(
             if override is None or override == target or key in seen_edges:
                 continue
             seen_edges.add(key)
-            extra = {k: v for k, v in meta.items() if k != "dispatch_from"}
+            extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places", "dispatch_places")}
             extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target)
+            if len(places := meta.get("dispatch_places") or meta.get("places") or ()) > 1:  # a stored link: several calls
+                extra["places"] = [at[:2] for at in places]
             added.append(Edge(source_id=caller, target_id=override, type=EdgeType.CALLS, confidence=MAY_RUN, metadata=extra))
 
     def has_its_own(class_id: str, member: str) -> bool:

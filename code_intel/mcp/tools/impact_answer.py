@@ -18,9 +18,17 @@ from typing import Any
 from code_intel.advanced.resolve import NodeInfo
 from code_intel.advanced.tests_for import file_id, is_fixture, is_rust_test, is_test_case
 from code_intel.dispatch import StoredFits, called_through
-from code_intel.mcp.formatting import qualified_name_of, stable_key
+from code_intel.mcp.formatting import format_places, qualified_name_of, stable_key
 from code_intel.mcp.serving import DECORATORS, METADATA, ServingGraph
-from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _seed_members, callees_by_depth, surest_first, through_text
+from code_intel.mcp.tools.impact import (
+    _TIER_ORDER,
+    _batch_bfs,
+    _seed_members,
+    callees_by_depth,
+    name_places,
+    surest_first,
+    through_text,
+)
 from search.symbols import looks_like_test_path
 from search.text_repr import resolve_source_path
 
@@ -87,6 +95,7 @@ def _by_file(symbols: list[dict[str, Any]], cases: set[str] | None = None) -> li
                 continue
             direct = "direct caller" if s["via"] == "CALLS" else "uses it directly"
             how = direct if s["depth"] == 1 else f"{s['depth']} hops"
+            how += f" at {places}" if (places := format_places(s.get("called_at", []))) else ""
             how += f", {through_text(s['through'])}" if "through" in s else ""
             line = f":{s['start_line']}" if s["start_line"] is not None else ""
             helper = ", no test itself" if cases is not None and s["id"] not in cases else ""
@@ -109,6 +118,7 @@ def format_impact_answer(
     loc = f"{row[3]}:{row[4]}" if row[4] is not None else row[3]
 
     tiers = _batch_bfs(adapter, node_id, max_depth)
+    name_places(adapter, tiers)
     affected = [dict(s, tier=t) for t in _TIER_ORDER for s in tiers[t]]
     prod = [s for s in affected if not _is_test(s, symbols)]
     tests = [s for s in affected if _is_test(s, symbols)]

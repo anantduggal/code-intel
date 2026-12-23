@@ -22,7 +22,8 @@ from typing import Any, NamedTuple, NotRequired, TypedDict
 from code_intel.constants import CONSTRUCTOR_INIT, RUNS, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.dispatch import Dependent, Dependents, Fits, StoredFits, may_run, only_possible
-from code_intel.mcp.formatting import format_symbol_ref, qualified_name_of, stable_key
+from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_of, sure_places
+from code_intel.mcp.formatting import format_places, format_symbol_ref, qualified_name_of, stable_key
 from code_intel.mcp.hints import impact_hints
 from code_intel.mcp.scope import ScopeType, filter_results_by_scope
 from code_intel.mcp.serving import ServingGraph
@@ -146,6 +147,7 @@ def format_impact(
     # -- Batch BFS traversal + process grouping --
     start = time.perf_counter()
     tiers = _batch_bfs(adapter, symbol_id, max_depth)
+    name_places(adapter, tiers)
     callees = _batch_callees(adapter, symbol_id)
 
     # Filter BFS output by scope (traverse all repos, filter display)
@@ -235,7 +237,8 @@ def format_impact(
                 ref = format_symbol_ref(sym["name"], sym["file_path"], sym["start_line"])
                 via = f", via {sym['via']}" if sym.get("via", "CALLS") != "CALLS" else ""
                 via += f", {through_text(sym['through'])}" if "through" in sym else ""
-                parts.append(f"- {ref} (depth: {sym['depth']}, path_confidence: {sym['path_confidence']:.2f}{via})")
+                at = format_places(sym.get("called_at", []))
+                parts.append(f"- {ref} (depth: {sym['depth']}, path_confidence: {sym['path_confidence']:.2f}{via})" + (f" at {at}" if at else ""))
             if len(symbols) > len(displayed):
                 parts.append(f"- ...and {len(symbols) - len(displayed)} more")
         else:
@@ -292,6 +295,16 @@ def through_text(through: str) -> str:
 def how_through(row: Mapping[str, Any]) -> str:
     """The same for a row of callers or callees, with ``possible`` where the call need not run it."""
     return f"{'possible, ' if only_possible(row) else ''}{through_text(row['through'])}"
+
+
+def how_called(row: Mapping[str, Any], called_at: list[Place]) -> str:
+    """How a line of callers or callees ends: the lines of the calls, and through which interface they go. Where that makes all
+    of them only possible, the end says it once."""
+    at = format_places([place[:2] for place in called_at] if only_possible(row) else called_at)
+    if "through" in row:
+        return f"{f' at {at}' if at else ''} ({how_through(row)})"
+    confidence = row.get("confidence")
+    return f" at {at}" if at else " (uncertain)" if confidence is not None and confidence < CONFIDENT else ""
 
 
 def fits_of(adapter: KuzuAdapter | ServingGraph) -> Fits:
@@ -360,6 +373,70 @@ def _links_into(adapter: KuzuAdapter | ServingGraph, target_ids: list[str]) -> l
     ]
 
 
+def linked_to(row: Mapping[str, Any]) -> tuple[str, float]:
+    """What the stored link of a row goes to, and how sure a place of it is at most: who calls through an interface names that
+    one's method, and a place is no surer than the step from there to the row's target."""
+    return (row["through"], row["confidence"]) if "through" in row else (row["target_id"], 1.0)
+
+
+def add_uses(uses: dict[str, float], more: Mapping[str, float]) -> None:
+    """Add to what a symbol ``uses``: what its links go to, each with how sure a place there is at most (``linked_to``)."""
+    for target, most in more.items():
+        uses[target] = max(most, uses.get(target, 0.0))
+
+
+def places_between(
+    adapter: KuzuAdapter | ServingGraph, targets: Collection[str], user: str | None = None
+) -> dict[tuple[str, str, str], list[SurePlace]]:
+    """Where and how surely a symbol calls or uses one of *targets*, by the symbol, the target and the type of the link: every
+    symbol, or *user* alone."""
+    if not targets:
+        return {}
+    if isinstance(adapter, ServingGraph):
+        rows = adapter.links_into(targets, user)
+    else:
+        rows = adapter.query(
+            f"MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE b.id IN $ids{' AND a.id = $user' if user else ''} "
+            "RETURN a.id, b.id, r.type, r.confidence, r.metadata",
+            {"ids": sorted(targets)} | ({"user": user} if user else {}),
+        )
+    return {
+        (source, target, via): sure_places(confidence, places_of(json.loads(metadata)))
+        for source, target, via, confidence, metadata in rows
+    }
+
+
+def no_surer(places: Iterable[SurePlace], most: float) -> list[SurePlace]:
+    """The same places, none of them surer than *most*."""
+    return [(line, column, min(confidence, most)) for line, column, confidence in places]
+
+
+def places_of_users(adapter: KuzuAdapter | ServingGraph, rows: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str], list[Place]]:
+    """Where the symbols in *rows* (of ``_batch_query_callers``) call or use the targets there, by symbol and type of link."""
+    linked: dict[tuple[str, str], dict[str, float]] = {}
+    for row in rows:
+        add_uses(linked.setdefault((row["id"], row["via"]), {}), dict([linked_to(row)]))
+    found: dict[tuple[str, str], list[SurePlace]] = {}
+    for (source, target, via), places in places_between(adapter, {t for uses in linked.values() for t in uses}).items():
+        if target in linked.get((source, via), {}):
+            found.setdefault((source, via), []).extend(no_surer(places, linked[source, via][target]))
+    return {key: joined_places(places) for key, places in found.items()}
+
+
+def name_places(adapter: KuzuAdapter | ServingGraph, tiers: dict[str, list[dict[str, Any]]], may_run: Mapping[str, float] | None = None) -> None:
+    """Each direct use learns where it stands in the text: ``called_at``, beside the places it has already. ``may_run``: how
+    surely a call of these reaches what was asked for (the method that a changed one overrides); a call of any other does."""
+    direct = {sym["id"]: sym for found in tiers.values() for sym in found if sym.get("uses")}
+    at = {source: sure_places(1.0, sym.get("called_at", [])) for source, sym in direct.items()}
+    for (source, target, _), places in places_between(adapter, {t for sym in direct.values() for t in sym["uses"]}).items():
+        if source in direct and target in direct[source]["uses"]:
+            reaches = (may_run or {}).get(target, 1.0)
+            at[source] += [(line, column, sure * reaches) for line, column, sure in no_surer(places, direct[source]["uses"][target])]
+    for source, found in at.items():
+        if places := joined_places(found):
+            direct[source]["called_at"] = places
+
+
 def _seed_members(adapter: KuzuAdapter | ServingGraph, symbol_id: str) -> list[str]:
     """What changing ``symbol_id`` also changes: the methods of a class, an interface or an enum; a file's symbols and their
     methods."""
@@ -395,7 +472,7 @@ def _members_of(adapter: KuzuAdapter | ServingGraph, symbol_ids: Collection[str]
 
 class _Callee(NamedTuple):
     """What some symbols call: the surest confidence and the sum of it over their calls. ``through``: the interface's method
-    that they call, when this one is only what the call may run."""
+    that they call, when this one is only what the call may run, and ``asked`` each of that kind that they call."""
 
     id: str
     name: str
@@ -405,6 +482,7 @@ class _Callee(NamedTuple):
     confidence: float
     weight: float
     through: str | None = None
+    asked: tuple[str, ...] = ()
 
 
 class CalleeEntry(TypedDict):
@@ -446,7 +524,7 @@ def callee_rows(adapter: KuzuAdapter | ServingGraph, seeds: list[str]) -> list[_
         through_each = [(min(conf, sure[asked]), method) for conf, method in calls[asked]]
         confidence, through = min(through_each, key=lambda call: (-call[0], call[1]))
         weight = sum(conf for conf, _ in through_each)
-        possible += [_Callee(*refs[x], confidence, weight, through) for x in methods]
+        possible += [_Callee(*refs[x], confidence, weight, through, tuple(method for _, method in calls[asked])) for x in methods]
     return called + sorted(possible, key=lambda c: (-c.confidence, c.id, c.through or ""))
 
 
@@ -686,6 +764,7 @@ def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[st
     ``callers_for``: the links into some symbols, the surest first; one that leads to several of them through an interface is
     needed for the first only (``Dependents.into``)."""
     uses: dict[str, Dependent] = {}  # id -> its surest direct use of a seed: the edge, with its confidence
+    linked: dict[str, dict[str, float]] = {}  # id -> what all its direct uses go to, see `add_uses`
     built: set[str] = set()  # the classes that run a seed as their constructor: who calls one uses the seed directly
     found: dict[str, dict[str, Any]] = {}
     confidence: dict[str, float] = dict.fromkeys(seeds, 1.0)
@@ -698,6 +777,7 @@ def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[st
             sure = confidence[caller["target_id"]] * caller["confidence"]
             direct = caller["target_id"] not in declared if depth == 1 else depth == 2 and caller["target_id"] in built
             if direct and (depth == 1 or caller["via"] == "CALLS"):
+                add_uses(linked.setdefault(caller["id"], {}), dict([linked_to(caller)]))
                 if caller["id"] not in uses or sure > uses[caller["id"]]["confidence"]:
                     uses[caller["id"]] = caller | {"confidence": sure}
                 if depth == 1 and caller["constructs"]:
@@ -717,17 +797,17 @@ def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[st
                 level.add(caller_id)
         if not level:
             break
-    return _label(found.values(), uses)
+    return _label(found.values(), uses, linked)
 
 
-def _label(rows: Iterable[dict[str, Any]], uses: dict[str, Dependent]) -> dict[str, list[dict[str, Any]]]:
+def _label(rows: Iterable[dict[str, Any]], uses: dict[str, Dependent], linked: dict[str, dict[str, float]]) -> dict[str, list[dict[str, Any]]]:
     """The rows under their tiers: a direct use of a seed is at depth 1 whatever longer path is surer, and only a sure one
-    is in WILL BREAK. The surest rows come first in every tier."""
+    is in WILL BREAK. The surest rows come first in every tier. A direct one has what it ``uses``, for ``name_places``."""
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
     for sym in sorted(rows, key=lambda s: _TIER_ORDER.index(_certainty(s["path_confidence"]))):
         use = uses.get(sym["id"])
-        if use and sym["depth"] > 1:
-            sym = _affected_symbol(use, 1, sym["path_confidence"])
+        if use:
+            sym = {**(sym if sym["depth"] == 1 else _affected_symbol(use, 1, sym["path_confidence"])), "uses": linked[sym["id"]]}
         out[_classify_tier(sym["path_confidence"], use["confidence"] if use else 0.0)].append(sym)
     return out
 

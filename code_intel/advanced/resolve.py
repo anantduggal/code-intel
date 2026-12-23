@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.constants import NodeKind
 from code_intel.db import KuzuAdapter
+from code_intel.graph import places_of
 from code_intel.models import is_nested_def
 
 #: Kinds a person means when they type a symbol name (not processes, communities, folders or flags).
@@ -247,16 +249,10 @@ def members(adapter: KuzuAdapter, node: NodeInfo) -> list[str]:
     return out
 
 
-def edge_line(metadata: Any) -> int | None:
-    """The call-site line recorded on a CALLS edge (``call_line`` / ``source_line``), if any."""
-    if not metadata:
-        return None
-    try:
-        meta = json.loads(metadata) if isinstance(metadata, str) else dict(metadata)
-    except (TypeError, ValueError):
-        return None
-    line = meta.get("call_line") or meta.get("source_line") or meta.get("line")
-    return int(line) if isinstance(line, (int, float)) else None
+def edge_line(metadata: str | Mapping[str, Any] | None) -> int | None:
+    """The line of the first call that a link stands for, if any."""
+    places = places_of(json.loads(metadata) if isinstance(metadata, str) else metadata)
+    return places[0][0] if places else None
 
 
 def describe_candidates(res: Resolution, limit: int = 5) -> str:
