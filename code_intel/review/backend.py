@@ -34,6 +34,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from code_intel.review import folder_tools
 from code_intel.review.price import Reply, Use, counted
 from code_intel.review.scratch import ScratchDir
 
@@ -203,7 +204,7 @@ def _claude_use(usage: dict[str, object], model: str, dollars: float | None = No
 
 CODEX_MODEL = "gpt-6.3-astra"
 CLAUDE_MODEL = "claude-opus-5-5"  # the model of a Claude review, and of the Claude check of a Codex review
-#: Said before a review by codex starts: it has a shell, and the change it reads may come from anyone.
+#: Said before a review by codex that has a shell (:data:`EXEC_ENV`): the change it reads may come from anyone.
 CODEX_REACH = "codex runs commands on this machine and can see your tokens: use it only on changes you trust"
 
 
@@ -319,18 +320,48 @@ def checking(name: str, reviewer: str, calls: list[Use]) -> Checking | None:
 
 
 def codex_complete(prompt: str, model: str) -> str:
-    """One answer from ``codex exec`` in an empty folder. The prompt holds all it needs, so it gets no shell and opens no
-    file. Raises on any failure."""
-    with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work, codex_env(shell=False) as env:
+    """One answer from ``codex exec``. The prompt holds all it needs. Raises on any failure."""
+    return _without_a_shell(prompt, model, timeout=CLI_TIMEOUT)
+
+
+def _without_a_shell(
+    prompt: str, model: str, *, timeout: int, tree: Path | None = None, mcp: list[str] | None = None, events: Path | None = None
+) -> str:
+    """One answer from ``codex exec`` in an empty folder, by a model that runs no command and opens no file. With *tree* it
+    reads that folder through :mod:`code_intel.review.folder_tools`."""
+    with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work, codex_env(shell=False, tree=tree) as env:
         if left := _hands_left(env, work):
             raise NoBackend(
-                f"this codex cannot switch off its {' and '.join(left)}, so a check could read your files and it was not asked: "
+                f"this codex cannot switch off its {' and '.join(left)}, so it could read your files and was not asked: "
                 "update codex to 0.147 or newer"
             )
-        answer = os.path.join(work, "answer.txt")
-        argv = codex_review_argv(model, answer)
-        proc = subprocess.run(argv, input=prompt, cwd=work, env=env, capture_output=True, text=True, timeout=CLI_TIMEOUT, check=False)
-        text = open(answer).read() if os.path.exists(answer) else ""
+        return _codex_exec(model, prompt, cwd=work, out=work, env=env, timeout=timeout, mcp=mcp, events=events)
+
+
+def _codex_exec(
+    model: str,
+    prompt: str,
+    *,
+    cwd: str | Path,
+    out: str,
+    env: dict[str, str],
+    timeout: int,
+    mcp: list[str] | None = None,
+    events: Path | None = None,
+    execute: bool = False,
+) -> str:
+    """Run :func:`codex_review_argv` and return the answer, which codex writes under *out*. *events*: the file that keeps
+    its event stream."""
+    answer = os.path.join(out, "answer.txt")
+    argv = codex_review_argv(model, answer, mcp, execute=execute)
+    proc = subprocess.run(argv, input=prompt, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+    text = open(answer).read() if os.path.exists(answer) else ""
+    if events is not None:
+        events.parent.mkdir(parents=True, exist_ok=True)
+        events.write_text(proc.stdout or "")
+    if not text and proc.returncode == 0:
+        # a sandbox that hides the answer file's folder: the final message is on stdout (the last one)
+        text = last_agent_message(proc.stdout)
     if not text:
         raise _no_answer(proc)
     return Reply(text, _codex_use(proc.stdout, model))
@@ -399,12 +430,6 @@ CODEX_SERVICE = (
 #: one file per call, ``<draw>-<attempt>.jsonl`` (attempt 2 is a re-prompt), so a run can be read call by call. Off by
 #: default; the files stay where the caller points.
 EVENTS_ENV = "CODE_INTEL_CODEX_EVENTS"
-CODEX_NOTE = (
-    "\n\nYour working folder holds the repository at the change's head. Read it with read-only commands (rg, cat, "
-    "sed -n) to do the walk: the callers, and the functions the changed code calls, two or three calls down, also in "
-    "files the diff does not touch. You cannot write files or reach the network. Then answer as asked above, with the "
-    "JSON object alone."
-)
 
 
 #: When set, the bin folder of an environment the change's head is installed in, with its test dependencies: the codex
@@ -448,7 +473,7 @@ def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None, *, 
 
 
 @contextmanager
-def codex_env(*, shell: bool = True) -> Iterator[dict[str, str]]:
+def codex_env(*, shell: bool = True, tree: Path | None = None) -> Iterator[dict[str, str]]:
     """The environment of one codex call: a new home folder, with a ``.codex`` that is its ``CODEX_HOME``. They hold what a
     login needs and nothing else: links to :data:`CODEX_LOGIN` and :data:`CODEX_CLOUD_LOGIN`, and a config file with the
     settings of the call and :data:`CODEX_SERVICE` of the user's. Of codex's own variables it keeps
@@ -457,10 +482,12 @@ def codex_env(*, shell: bool = True) -> Iterator[dict[str, str]]:
     sign, and no setting turns either off as a whole. A renewed login lands in the user's own file: codex follows the link.
 
     In a config file codex passes over a feature that it does not know, on the command line it refuses to start. Without
-    *shell* the model runs no command and opens no picture."""
+    *shell* the model runs no command and opens no picture. *tree*: a folder that it reads with code-intel's own tools."""
     off = (*CODEX_REVIEW_OFF, *(() if shell else CODEX_HANDS))
     service = _codex_service()
     config = CODEX_REVIEW_CONFIG | {"features": dict.fromkeys(off, False)} | service
+    if tree is not None:
+        config["mcp_servers"] = {folder_tools.SERVER: folder_tools.server(tree)}
     provider = _chosen_provider(service)  # it can name variables that hold a key or a header
     keep = {*CODEX_VARIABLES, provider.get("env_key"), *_table(provider.get("env_http_headers")).values()}
     scratch = ScratchDir.create()  # its removal never follows a link; a TemporaryDirectory can, in older Pythons
@@ -475,6 +502,8 @@ def codex_env(*, shell: bool = True) -> Iterator[dict[str, str]]:
                 (home / name).parent.mkdir(exist_ok=True)
                 (home / name).symlink_to(mine)
         (codex / "config.toml").write_text("".join(f"{key} = {_toml(value)}\n" for key, value in config.items()))
+        if not shell:  # nowhere to act: else codex's patch tool still says whether a file is there and has a certain line
+            (codex / "environments.toml").write_text('default = "none"\n')
         kept = {name: value for name, value in os.environ.items() if not name.startswith("CODEX_") or name in keep}
         yield kept | {"HOME": str(home), "CODEX_HOME": str(codex)}
     finally:
@@ -596,53 +625,34 @@ def pick_codex(tree: Path, *, note: bool = True, graph_tools: GraphTools | None 
 
 
 def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> Complete:
-    """``complete`` for ``--backend codex``: the review's prompt, plus :data:`CODEX_NOTE` (*note*; a prompt of the
-    user's own goes as it is), to ``codex exec`` working in *tree* with :func:`codex_review_argv`. The answer file is
-    written outside *tree*, so the model never sees it.
+    """``complete`` for ``--backend codex``: the review's prompt, plus :data:`folder_tools.NOTE` (*note*; a prompt of the
+    user's own goes as it is), to a ``codex exec`` that has no shell. It reads *tree* with code-intel's own tools.
 
-    With *graph_tools* (``--graph-tools``), each call is a draw with code-intel's graph as its one MCP server, and
+    With *graph_tools* (``--graph-tools``), each call is a draw that also has code-intel's graph as tools, and
     :data:`~code_intel.review.graph_tools.GRAPH_NOTE` says so, whatever the prompt, and every draw's calls are recorded.
     A draw that calls no tool is not asked again: its prompt already carries review_context's answer
     (:func:`code_intel.review.llm.review_context_block`).
 
-    With :data:`EVENTS_ENV` set, each call's event stream is kept in that folder; with :data:`EXEC_ENV`, the model can
-    run code in an environment the caller installed (:data:`CODEX_EXEC_NOTE`)."""
+    With :data:`EVENTS_ENV` set, each call's event stream is kept in that folder. With :data:`EXEC_ENV`, the model has a
+    shell in *tree*, to run code in an environment the caller installed (:data:`CODEX_EXEC_NOTE`)."""
     calls = itertools.count(1)
     bin_dir = exec_bin()
 
     def run(prompt: str, model: str, mcp: list[str] | None, tag: str) -> str:
-        events = os.environ.get(EVENTS_ENV) or ""
+        kept = os.environ.get(EVENTS_ENV)
+        events = Path(kept, f"{tag}.jsonl") if kept else None
+        if not bin_dir:
+            return _without_a_shell(prompt, model, timeout=AGENT_TIMEOUT, tree=tree, mcp=mcp, events=events)
         with tempfile.TemporaryDirectory(prefix="code-intel-review-codex-") as out, codex_env() as env:
-            if bin_dir:  # an empty ZDOTDIR: zsh reads no user profile that could put another python first
-                os.mkdir(zdotdir := os.path.join(out, "zdotdir"))
-                env |= {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "ZDOTDIR": zdotdir}
-            answer = os.path.join(out, "answer.txt")
-            proc = subprocess.run(
-                codex_review_argv(model, answer, mcp, execute=bool(bin_dir)),
-                input=prompt,
-                cwd=tree,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=AGENT_TIMEOUT,
-                check=False,
-            )
-            text = open(answer).read() if os.path.exists(answer) else ""
-        if events:
-            Path(events).mkdir(parents=True, exist_ok=True)
-            (Path(events) / f"{tag}.jsonl").write_text(proc.stdout or "")
-        if not text and proc.returncode == 0:
-            # a sandbox that hides the answer file's folder: the final message is on stdout (the last one)
-            text = last_agent_message(proc.stdout)
-        if not text:
-            raise _no_answer(proc)
-        return Reply(text, _codex_use(proc.stdout, model))
+            os.mkdir(zdotdir := os.path.join(out, "zdotdir"))  # empty: zsh reads no profile that could put another python first
+            env |= {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "ZDOTDIR": zdotdir}
+            return _codex_exec(model, prompt, cwd=tree, out=out, env=env, timeout=AGENT_TIMEOUT, mcp=mcp, events=events, execute=True)
 
     def complete(prompt: str, model: str) -> str:
         if bin_dir:  # the model is always told where the interpreter is, also with a prompt of the user's own
             prompt += (CODEX_EXEC_NOTE if note else CODEX_EXEC_PATHS).format(bin=bin_dir)
         else:
-            prompt += CODEX_NOTE if note else ""
+            prompt += folder_tools.NOTE if note else ""
         if graph_tools is None:
             return run(prompt, model, None, f"{next(calls):03d}-1")
         from code_intel.review.graph_tools import GRAPH_NOTE

@@ -97,8 +97,9 @@ SUMMARY
    Each call runs in a new home folder, which holds what a login needs and nothing else: links to the login and the
    `.env` file of your Codex folder, to `~/.aws` and to `~/.config/gcloud`, and the model provider you chose. So it has
    none of your rules, skills, MCP servers or other settings. A program of your provider's that prints a token starts
-   with your own home folder; one that an AWS profile names (`credential_process`) does not. What an administrator set
-   for Codex on the whole machine, or in your ChatGPT workspace, still holds. The verdicts:
+   with your own home folder; one that an AWS profile names (`credential_process`) does not. Of the variables named
+   `CODEX_...` such a program sees only those for the login and those that your provider's settings name. What an
+   administrator set for Codex on the whole machine, or in your ChatGPT workspace, still holds. The verdicts:
    - Confirmed: it stays an issue.
    - No, quoting code it was shown: it stays, marked DISPUTED with the quote, after the undisputed issues. A no
      without such a quote counts as unsure.
@@ -139,15 +140,17 @@ Choosing the model:
 - `--backend claude-agent` sends the same prompt to the `claude` CLI, which may also read the repository at the
   change's head. It works in an export of that commit, with read-only tools (Read, Grep, Glob) and up to 40 turns.
   It is slower and costs more. It is meant for following callers and callees the prompt does not show.
-- `--backend codex` sends the same prompt to the `codex` CLI (`codex exec`), working in an export of the change's
-  head. Its sandbox is read-only, so it writes nothing and its commands reach no network, but they can open any
-  file you can read. Each call runs in a new home folder, as the check above, so it has your login and the
-  model provider you chose, and none of your rules, skills, exec-policy files or MCP servers. Web search, apps, plugins, the browser, computer use, image
-  generation, hooks, memories, project docs, the saved session and analytics are all off. It is one model, asked
-  once, and the review says that no second one checked it. `--checker claude` has Claude check its issues.
-  `--checker auto` does so too when Claude is there; without it codex checks its own issues, which is weaker, and the review
-  says so. `--draws 2` asks twice; `--checker codex` is refused for a Codex review. With `--units` both are as for Claude.
-- **Use `--backend codex` only on changes you trust.** codex runs commands on this machine and can see your tokens.
+- `--backend codex` sends the review to the `codex` CLI (`codex exec`). It has no shell: it runs no command and opens
+  no file by itself. It reads the change's head, an export of that commit, with three read-only tools of code-intel's
+  own: `search`, `read` and `files`. They look nowhere else, also not behind a link. When they do not start, no model
+  is asked and the review ends with the reason. Each call runs in a new home folder, as the check above, so it has your
+  login and the model provider you chose, and none of your rules, skills, exec-policy files or MCP servers. It starts in
+  an empty folder, so the reviewed repository's own rules and skills do not steer it either. Web search, apps, plugins,
+  the browser, computer use, image generation, hooks, memories, project docs, the saved session and analytics are all
+  off. Like the check, it needs codex 0.147 or newer. It is one model, asked once, and the review says that no second one
+  checked it. `--checker claude` has Claude check its issues. `--checker auto` does so too when Claude is there; without
+  it codex checks its own issues, which is weaker, and the review says so. `--draws 2` asks twice; `--checker codex` is
+  refused for a Codex review. With `--units` both are as for Claude.
 - `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, the codex model); `--max-issues` caps
   the answer (default 10).
 - With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.

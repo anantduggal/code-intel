@@ -64,9 +64,8 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
               help="The model: auto = the Anthropic API when ANTHROPIC_API_KEY is set, else the claude CLI; "
                    "claude-agent = the claude CLI that may also read the repository at the change's head (read-only "
                    "tools, many turns): slower and costlier, it follows callers and callees the prompt does not show; "
-                   "codex = the codex CLI reading the change's head in a read-only sandbox with no network and no MCP "
-                   "server: one model, asked once, unless --draws or --checker say more. It runs commands on this machine and can see your "
-                   "tokens: use it only on changes you trust")
+                   "codex = the codex CLI, which reads the change's head with code-intel's own read-only tools and runs no "
+                   "command: one model, asked once, unless --draws or --checker say more")
 @click.option("--model", "review_model", default=None,
               help="Model for the review [default: claude-opus-5-5; with --backend codex, the codex model]")
 @click.option("--max-issues", type=int, default=10, show_default=True, help="Most issues the model reports")
@@ -201,7 +200,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
-    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, CODEX_REACH, NoBackend, ready
+    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, CODEX_REACH, EXEC_ENV, NoBackend, ready
 
     started = time.perf_counter()
     review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
@@ -222,7 +221,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         raise click.BadParameter("unit review has its own prompt and arms (--no-graph-context for no graph)", param_hint="--units")
     repo_path = Path(repo).resolve()
     if not (no_model or dump_units or verify_path):
-        if backend == "codex":
+        if backend == "codex" and os.environ.get(EXEC_ENV):
             click.echo(f"Note: {CODEX_REACH}", err=True)
         try:
             ready(backend)

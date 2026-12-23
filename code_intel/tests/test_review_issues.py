@@ -16,7 +16,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.review import backend
+from code_intel.review import backend, folder_tools
 from code_intel.review.backend import Checking
 from code_intel.review.issues import Answer, Cite, Issue
 from code_intel.review.model import Report
@@ -651,12 +651,17 @@ def _codex_settings(env: dict[str, str]) -> dict[str, Any]:
     return tomllib.loads((Path(env["CODEX_HOME"]) / "config.toml").read_text())
 
 
+def _no_shell(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    """What codex says before each call without a shell: both tools are off."""
+    return subprocess.CompletedProcess(argv, 0, "shell_tool  stable  false\nview_image  stable  false\n", "")
+
+
 def test_the_codex_checker_runs_read_only_with_no_shell_no_project_docs_and_no_analytics(monkeypatch):
     seen = {}
 
     def fake_run(argv, **kw):
         if argv[1] == "features":
-            return subprocess.CompletedProcess(argv, 0, "shell_tool  stable  false\nview_image  stable  false\n", "")
+            return _no_shell(argv)
         seen.update(argv=argv, cwd=kw["cwd"], settings=_codex_settings(kw["env"]))
         (Path(kw["cwd"]) / "answer.txt").write_text("ok")
         return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
@@ -671,6 +676,10 @@ def test_the_codex_checker_runs_read_only_with_no_shell_no_project_docs_and_no_a
     assert settings["analytics"] == {"enabled": False}  # no metrics to the vendor's analytics endpoint
 
 
+def _files(folder: Path) -> list[str]:
+    return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
+
+
 def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "yes"):
     """Fake CLIs: codex answers the review with CALLER (written to its -o file), claude answers a check with *verdict*
     for every candidate (or, for a one-call review, with CALLER too)."""
@@ -679,11 +688,14 @@ def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "
     def fake_run(argv, **kw):
         if argv[0] not in ("codex", "claude"):
             return real_run(argv, **kw)  # git archive
+        if argv[1] == "features":
+            return _no_shell(argv)
         cwd = Path(kw["cwd"])
-        files = sorted(p.relative_to(cwd).as_posix() for p in cwd.rglob("*") if p.is_file())
-        calls.append({"cli": argv[0], "argv": argv, "cwd": cwd, "prompt": kw["input"], "files": files})
+        calls.append({"cli": argv[0], "argv": argv, "cwd": cwd, "prompt": kw["input"], "files": _files(cwd)})
         if argv[0] == "codex":
             calls[-1]["settings"] = _codex_settings(kw["env"])
+            for server in calls[-1]["settings"].get("mcp_servers", {}).values():
+                calls[-1] |= {"tree": Path(server["args"][-1]), "read": _files(Path(server["args"][-1]))}
             Path(argv[argv.index("-o") + 1]).write_text(json.dumps({"issues": [CALLER]}))
             return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
         n = kw["input"].count("### candidate ")
@@ -697,7 +709,7 @@ def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
 
-def test_the_codex_backend_reads_the_heads_files_read_only_offline_and_with_no_mcp_server(shop, monkeypatch):
+def test_the_codex_backend_reads_the_head_with_our_tools_alone_and_has_no_shell(shop, monkeypatch):
     calls: list[dict[str, Any]] = []
     _codex_and_claude(monkeypatch, calls)
     one = run(shop, "--backend", "claude", "--checker", "none", "--draws", "1", "--format", "json")
@@ -705,7 +717,7 @@ def test_the_codex_backend_reads_the_heads_files_read_only_offline_and_with_no_m
     assert one[0] == 0 and code == 0, err
     assert [i["path"] for i in json.loads(out)["issues"]] == ["shop/api.py"]
     plain_call, review = calls
-    assert review["cli"] == "codex" and review["prompt"] == plain_call["prompt"] + backend.CODEX_NOTE  # the same review
+    assert review["cli"] == "codex" and review["prompt"] == plain_call["prompt"] + folder_tools.NOTE  # the same review
     argv = review["argv"]
     assert argv[argv.index("-m") + 1] == backend.CODEX_MODEL  # the codex model by default, not the Claude one
     assert argv[argv.index("--sandbox") + 1] == "read-only"  # no writes, and no network for its commands
@@ -714,10 +726,13 @@ def test_the_codex_backend_reads_the_heads_files_read_only_offline_and_with_no_m
     assert (settings["web_search"], settings["project_doc_max_bytes"], settings["analytics"]) == ("disabled", 0, {"enabled": False})
     off = {name for name, on in settings["features"].items() if not on}
     assert {"memories", "hooks", "apps", "plugins", "browser_use", "computer_use", "image_generation"} <= off
-    assert "mcp_servers" not in settings and not off & set(backend.CODEX_HANDS)  # it reads the folder with its shell
-    assert review["files"] == ["shop/api.py", "shop/cart.py"]  # the head's files, no .git
-    assert not Path(argv[argv.index("-o") + 1]).is_relative_to(review["cwd"])  # its answer is written outside them
-    assert not review["cwd"].exists()  # removed once the review has its answer
+    assert set(backend.CODEX_HANDS) <= off
+    [(name, server)] = settings["mcp_servers"].items()
+    assert name == folder_tools.SERVER and server["enabled_tools"] == ["files", "search", "read"]
+    assert review["read"] == ["shop/api.py", "shop/cart.py"]  # what the tools read: the head's files, no .git
+    assert review["files"] == [] and not review["cwd"].is_relative_to(review["tree"])  # codex itself starts in an empty folder
+    assert not Path(argv[argv.index("-o") + 1]).is_relative_to(review["tree"])  # its answer is written outside them
+    assert not review["cwd"].exists() and not review["tree"].exists()  # removed once the review has its answer
 
 
 def test_a_codex_review_is_checked_by_claude_and_never_by_codex(shop, monkeypatch):
@@ -783,9 +798,12 @@ def test_a_codex_without_a_login_is_told_what_to_do_before_anything_is_built_or_
     backend.ready("codex")
 
 
-def test_a_review_by_codex_first_says_what_codex_can_do_on_this_machine(shop, monkeypatch):
+def test_a_review_by_a_codex_with_a_shell_first_says_what_it_can_do_on_this_machine(shop, monkeypatch):
     monkeypatch.setattr(backend.shutil, "which", lambda _name: None)  # so no review runs: the line comes before it
     said = "Note: codex runs commands on this machine and can see your tokens: use it only on changes you trust"
+    monkeypatch.delenv(backend.EXEC_ENV, raising=False)
+    assert said not in run(shop, "--backend", "codex")[2]
+    monkeypatch.setenv(backend.EXEC_ENV, "envs/row/bin")
     assert run(shop, "--backend", "codex")[2].splitlines()[0] == said
     for asked in (("--backend", "codex", "--no-model"), ("--backend", "claude")):
         assert said not in run(shop, *asked)[2]
@@ -814,6 +832,8 @@ def test_a_prompt_file_is_filled_and_sent_as_it_is_with_the_evidence_block_after
     def findings_answer(argv, **kw):  # a findings list in a fenced block, as a prompt of one's own may ask
         if argv[0] != "codex":
             return real_run(argv, **kw)
+        if argv[1] == "features":
+            return _no_shell(argv)
         calls.append({"prompt": kw["input"]})
         row = {"file": "shop/api.py", "start_line": 5, "title": "checkout adds 1 to None", "body": "total() can return None"}
         Path(argv[argv.index("-o") + 1]).write_text("Found one.\n```json\n" + json.dumps([row]) + "\n```")
@@ -832,7 +852,7 @@ def test_a_prompt_file_is_filled_and_sent_as_it_is_with_the_evidence_block_after
         + '{"findings": [{"file"'
     ) in sent
     assert "+        return None" in sent and "CODE OUTSIDE THE DIFF THAT DEPENDS ON THIS CHANGE" in sent  # diff, then evidence
-    assert backend.CODEX_NOTE not in sent  # one's own prompt goes as it is
+    assert folder_tools.NOTE not in sent  # one's own prompt goes as it is
     data = json.loads(out)
     assert [(i["path"], i["line"]) for i in data["issues"]] == [("shop/api.py", 5)]
     assert data["issues"][0]["what"].startswith("checkout adds 1 to None. total() can return None")
@@ -1069,6 +1089,8 @@ def test_codex_events_are_kept_per_call_only_when_asked_and_the_answer_still_com
     reply = '{"type":"item.completed","item":{"type":"agent_message","text":"from the events"}}\n'
 
     def fake_run(argv, **kw):
+        if argv[1] == "features":
+            return _no_shell(argv)
         seen.append(argv)
         answer = Path(argv[argv.index("-o") + 1])
         if "hide" not in kw["input"]:
@@ -1093,6 +1115,8 @@ def test_codex_exec_lets_the_model_run_code_in_the_callers_env_named_by_absolute
     seen: list[dict[str, Any]] = []
 
     def fake_run(argv, **kw):
+        if argv[1] == "features":
+            return _no_shell(argv)
         env = kw.get("env")
         zdot = (env or {}).get("ZDOTDIR")
         seen.append({"argv": argv, "prompt": kw["input"], "env": env, "zdotdir_empty": zdot and os.listdir(zdot) == []})
@@ -1106,7 +1130,7 @@ def test_codex_exec_lets_the_model_run_code_in_the_callers_env_named_by_absolute
     off = seen[-1]
     assert off["argv"][off["argv"].index("--sandbox") + 1] == "read-only" and not off["zdotdir_empty"]  # unset: as it was
     assert off["env"]["PATH"] == os.environ["PATH"]
-    assert off["prompt"] == "review" + backend.CODEX_NOTE
+    assert off["prompt"] == "review" + folder_tools.NOTE
     bin_dir = tmp_path / "envs" / "row" / "bin"
     bin_dir.mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
@@ -1124,7 +1148,7 @@ def test_codex_exec_lets_the_model_run_code_in_the_callers_env_named_by_absolute
     assert on["env"]["PATH"].startswith(f"{bin_dir}{os.pathsep}")  # absolute, without the trailing slash
     assert on["zdotdir_empty"]  # zsh reads no user profile
     assert f"{bin_dir}/python" in on["prompt"] and f"{bin_dir}/pytest" in on["prompt"]  # a login shell may put
-    assert "You cannot write files" not in on["prompt"]  # another python first on PATH, so the note names the path
+    assert folder_tools.NOTE not in on["prompt"]  # another python first on PATH, so the note names the path
     backend.codex_review_complete(tmp_path, note=False)("my own prompt", "m")  # a prompt of the user's own
     assert seen[-1]["prompt"] == "my own prompt" + backend.CODEX_EXEC_PATHS.format(bin=str(bin_dir))
 
