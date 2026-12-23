@@ -26,7 +26,6 @@ from code_intel.models import is_nested_def
 
 _KIND_RANK = {"Method": 1, "Constant": 2, "File": 3}  # any other definition: 0
 _FILE_LINE = re.compile(r"^(?P<file>.+?):(?P<line>\d+)$")
-_CANDIDATE_LIMIT = 50
 
 
 @dataclass
@@ -69,7 +68,7 @@ def _innermost_at(adapter: Any, file_path: str, line: int) -> dict[str, Any] | N
     syms = _rows_to_dicts(rows)
     if not syms:
         return None
-    return min(syms, key=lambda s: ((s["end_line"] or s["start_line"]) - s["start_line"], -s["start_line"]))
+    return min(syms, key=lambda s: ((s["end_line"] or s["start_line"]) - s["start_line"], -s["start_line"], s["id"]))
 
 
 def caller_counts(adapter: Any, ids: list[str]) -> dict[str, int]:
@@ -85,13 +84,15 @@ def caller_counts(adapter: Any, ids: list[str]) -> dict[str, int]:
 
 
 def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
-    """Definitions named ``name`` (exact, then dotted-qualified, then case-insensitive). Returns (matches, how)."""
+    """Every definition named ``name`` (exact, then dotted-qualified, then case-insensitive). Returns (matches, how).
+
+    All of them: which one is best, and whether it is clearly best, can only be said of the whole list."""
     kinds = sorted(DEFINITION_KINDS)
     if "::" in name and not name.endswith(":"):
         # Rust qualified names are paths (`mini_redis::db::Db::get`); people type the tail (`Db::get`, `db::Db::get`).
         rows = adapter.query(
             "MATCH (n:CodeNode) WHERE n.kind IN $k AND (n.qualified_name = $q OR ends_with(n.qualified_name, $s)) "
-            + _RETURN + f" LIMIT {_CANDIDATE_LIMIT}",
+            + _RETURN,
             {"k": kinds, "q": name, "s": "::" + name},
         )
         if rows:
@@ -101,7 +102,7 @@ def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
         rows = adapter.query(
             "MATCH (n:CodeNode) WHERE n.kind IN $k AND (ends_with(n.qualified_name, $colon) "
             "OR ends_with(n.qualified_name, $dot) OR n.qualified_name = $q OR ends_with(n.qualified_name, $path)) "
-            + _RETURN + f" LIMIT {_CANDIDATE_LIMIT}",
+            + _RETURN,
             # $path: the Rust form (`Db.get` -> `..::Db::get`); Python qualified names never contain `::`
             {"k": kinds, "colon": ":" + name, "dot": "." + name, "q": name, "path": "::" + name.replace(".", "::")},
         )
@@ -117,19 +118,19 @@ def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
             split = ".".join(parts[:i]) + ":" + ".".join(parts[i:])
             rows = adapter.query(
                 "MATCH (n:CodeNode) WHERE n.kind IN $k AND (n.qualified_name = $q OR ends_with(n.qualified_name, $dq)) "
-                + _RETURN + f" LIMIT {_CANDIDATE_LIMIT}",
+                + _RETURN,
                 {"k": kinds, "q": split, "dq": "." + split},
             )
         if rows:
             return _rows_to_dicts(rows), "qualified"
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.kind IN $k AND n.name = $q " + _RETURN + f" LIMIT {_CANDIDATE_LIMIT}",
+        "MATCH (n:CodeNode) WHERE n.kind IN $k AND n.name = $q " + _RETURN,
         {"k": kinds, "q": name},
     )
     if rows:
         return _rows_to_dicts(rows), "name"
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.kind IN $k AND lower(n.name) = $q " + _RETURN + f" LIMIT {_CANDIDATE_LIMIT}",
+        "MATCH (n:CodeNode) WHERE n.kind IN $k AND lower(n.name) = $q " + _RETURN,
         {"k": kinds, "q": name.lower()},
     )
     return _rows_to_dicts(rows), "name-ci"
@@ -142,14 +143,15 @@ def _kind_rank(c: dict[str, Any]) -> float:
     return _KIND_RANK.get(c["kind"], 0)
 
 
-def rank_candidates(adapter: Any, cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Best first: non-test, then kind (class/function, method, constant), then most callers, then path."""
-    counts = caller_counts(adapter, [c["id"] for c in cands])
+def rank_candidates(adapter: Any, cands: list[dict[str, Any]], callers: dict[str, int] | None = None) -> list[dict[str, Any]]:
+    """Best first: non-test, then kind (class/function, method, constant), then most callers, then path, line and id.
+    *callers*: what :func:`caller_counts` says of them, when the caller knows it already."""
+    counts = caller_counts(adapter, [c["id"] for c in cands]) if callers is None else callers
     for c in cands:
         c["callers"] = counts.get(c["id"], 0)
     return sorted(
         cands,
-        key=lambda c: (c["is_test"], _kind_rank(c), -c["callers"], c["file_path"], c["start_line"] or 0),
+        key=lambda c: (c["is_test"], _kind_rank(c), -c["callers"], c["file_path"], c["start_line"] or 0, c["id"]),
     )
 
 

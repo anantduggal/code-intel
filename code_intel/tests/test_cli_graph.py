@@ -107,6 +107,66 @@ def test_resolve_forms(adapter):
     assert resolve(adapter, "no_such_thing").node_id is None
 
 
+RUNS = ["app/one.py:run:Function", "app/two.py:run:Function"]
+
+
+@pytest.fixture(scope="module")
+def many_runs(tmp_path_factory):
+    """160 tests named run, then the two functions of that name that are no tests, last in the database."""
+    g = KnowledgeGraph()
+    places = [(f"tests/test_{i:03}.py", True) for i in range(160)] + [("app/one.py", False), ("app/two.py", False)]
+    for path, is_test in places:
+        g.add_node(Node(id=f"{path}:run:Function", name="run", kind=NodeKind.FUNCTION, file_path=path, start_line=1, end_line=2, is_test=is_test,
+                        qualified_name=f"{path[:-3].replace('/', '.')}:run"))  # fmt: skip
+    g.add_node(Node(id="app/zero.py:runner:Function", name="runner", kind=NodeKind.FUNCTION, file_path="app/zero.py", start_line=5, end_line=6))
+    g.add_edge(Edge(source_id="app/zero.py:runner:Function", target_id=RUNS[0], type=EdgeType.CALLS, confidence=1.0))
+    db = tmp_path_factory.mktemp("runs") / "graph.db"
+    load_graph_db(g, db)
+    return db.parent, db
+
+
+def test_the_best_of_many_definitions_is_chosen_from_all_of_them(many_runs):
+    from code_intel.cli_graph.resolve import resolve
+    from code_intel.db import KuzuAdapter
+    from code_intel.mcp.resolve import resolve_symbol
+    from code_intel.mcp.serving import ServingGraph
+
+    with KuzuAdapter(many_runs[1]) as adapter:
+        adapter.init_db(read_only=True)
+        for name in ("run", "RUN"):
+            found = resolve(adapter, name)
+            assert [c["id"] for c in found.candidates[:2]] == RUNS and "names 162 symbols" in found.message
+            assert resolve(adapter, name, pick=2).node_id == RUNS[1]
+        assert resolve(adapter, "one.run").node_id == RUNS[0]
+        for graph in (adapter, ServingGraph(adapter)):  # the server without a search index
+            assert "names 162 symbols" in resolve_symbol("run", graph, None).message
+
+
+def test_a_name_that_two_classes_have_is_not_clear_however_many_methods_share_it(tmp_path):
+    from code_intel.cli_graph.resolve import resolve
+    from code_intel.db import KuzuAdapter
+
+    g = KnowledgeGraph()
+    first, second = "app/one.py:Job:Class", "app/two.py:Job:Class"
+    methods = [f"app/m{i:02}.py:Owner.Job:Method" for i in range(60)]
+    for node_id in (first, *methods, second):
+        path, _, kind = node_id.split(":")
+        g.add_node(Node(id=node_id, name="Job", kind=NodeKind(kind), file_path=path, start_line=1, end_line=2))
+    load_graph_db(g, tmp_path / "graph.db")
+    with KuzuAdapter(tmp_path / "graph.db") as adapter:
+        adapter.init_db(read_only=True)
+        found = resolve(adapter, "Job")
+    assert found.node_id is None and [c["id"] for c in found.candidates[:2]] == [first, second]
+
+
+@pytest.mark.parametrize(("name", "total"), [("run", 162), ("RUN", 162), ("ru", 163)])
+def test_where_shows_the_best_of_all_matches_and_counts_them_all(many_runs, name, total):
+    data = run_json(many_runs, "where", name, "--limit", "2")
+    assert [(d["id"], d["callers"]) for d in data["definitions"]] == [(RUNS[0], 1), (RUNS[1], 0)]
+    assert data["total"] == total
+    assert f"{data['total']} definition(s)" in run(many_runs, "where", name).output
+
+
 # -- commands ----------------------------------------------------------------------------------------------
 
 
