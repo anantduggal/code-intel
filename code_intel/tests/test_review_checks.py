@@ -1609,7 +1609,7 @@ def test_prepush_reports_graph_checks(cart_pr):
 
     root, db = cart_pr
     args = ["prepush", "--db", str(db), "--repo", str(root), "--committed"]
-    data = json.loads(CliRunner().invoke(cli, [*args, "--json"], catch_exceptions=False).output)
+    data = json.loads(CliRunner().invoke(cli, [*args, "--json"], catch_exceptions=False).stdout)
     assert data["checks"]["schema"] == SCHEMA and data["counts"]["check_errors"] == 1
     f = data["findings"][0]
     assert f["rule"] == "broken-call" and f["path"] == "shop/cart.py"

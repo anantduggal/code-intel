@@ -39,7 +39,10 @@ from click.core import ParameterSource
 
 from code_intel.commands import cli
 from code_intel.extras import has_extra
-from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh
+from code_intel.freshness.ask import up_to_date
+from code_intel.freshness.current import inputs_digest, matching_revision
+from code_intel.freshness.options import BuildOptions
+from code_intel.freshness.refresh import refresh
 from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, graph_dir, resolve_graph, state_of
 from code_intel.freshness.status import record_update
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
@@ -236,6 +239,7 @@ def _ts_source(
 @click.option("--exclude-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="File of exclude patterns, one per line")
 @click.option("--config", "config", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Config file (default: <repo>/.code-intel.toml if present)")
 @click.option("--no-language", "no_language", multiple=True, metavar="ID", help="Skip a language plug-in (repeatable); see `code-intel languages`")
+@click.option("--wait", is_flag=True, default=False, help="Wait while another build runs here, instead of ending with exit code 3")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Print a JSON summary (progress goes to stderr)")
 @profile_build  # times the whole publication: lock, stage, build, publish
 def build(
@@ -250,6 +254,7 @@ def build(
     exclude_file: Path | None = None,
     config: Path | None = None,
     no_language: tuple[str, ...] = (),
+    wait: bool = False,
     as_json: bool = False,
 ) -> None:
     """Build the code graph of a repository into .code-intel/ (or --db): parse, resolve, analyse, index.
@@ -281,7 +286,7 @@ def build(
     # With --json, stdout carries only the summary: every progress line the build prints goes to stderr.
     with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
         mode, revision = _publish_build(repo_path, store, started, repo, db, verbose, enrich, full_enrichment, incremental,
-                                        frontend, exclude, exclude_file, config, no_language, initial)
+                                        frontend, exclude, exclude_file, config, no_language, initial, wait)
     if as_json:
         click.echo(_build_json(mode, revision, time.perf_counter() - started, db, store.state_dir))
 
@@ -311,7 +316,7 @@ def require_files(repo_path: Path) -> None:
 def _publish_build(
     repo_path: Path, store: RevisionStore, started: float, repo: str, db: str, verbose: bool, enrich: bool,
     full_enrichment: bool, incremental: bool, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
-    config: Path | None, no_language: tuple[str, ...], initial: WorktreeStatus | None,
+    config: Path | None, no_language: tuple[str, ...], initial: WorktreeStatus | None, wait: bool,
 ) -> tuple[str, Revision | None]:
     """Build into a staging revision and publish it, or find a stored one that serves. Returns the build's mode
     (full, incremental, current, or reuse: a kept revision published again) and the revision now published."""
@@ -321,7 +326,7 @@ def _publish_build(
         return served
     bootstrap = store.input_dir() is None  # nothing was queryable before this build
     try:
-        with store.lock():
+        with store.lock(wait):
             staging = store.stage(seed_from=store.input_dir())
             try:
                 went_incremental, history = _build_into(
@@ -329,6 +334,7 @@ def _publish_build(
                     exclude, exclude_file, config, no_language,
                 )
                 manifest = BuildManifest.load(staging)
+                BuildOptions.given(frontend, exclude, exclude_file, config, no_language, repo_path, store.state_dir).save(staging)
                 revision = store.publish(staging, manifest.be_commit_sha if manifest else "")
             except BaseException:
                 store.discard(staging)
@@ -420,7 +426,8 @@ def _build_into(
         from code_intel.workspace_build import build_workspace
 
         build_workspace(scan, repo_path, Path(db), plugins=plugins, disabled=disabled, frontend=frontend,
-                        incremental=incremental, enrich=enrich, verbose=verbose)
+                        incremental=incremental, enrich=enrich, verbose=verbose,
+                        digest=inputs_digest(scan, None, no_language))
         return False, None  # several repositories always build in full
     status = _require_git_repo(repo_path)
     if not status or not status.head:
@@ -809,7 +816,7 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
     if not recent and not scope:
         _fail("Provide a SCOPE (PR number or commit range) or use --recent.")
 
-    db_path = _validate_db(db)
+    db_path = _validate_db(str(up_to_date(db)))
 
     scope_str = "recent" if recent else scope
     assert scope_str is not None  # guaranteed by validation above
@@ -1020,13 +1027,13 @@ def docs(
     from code_intel.synthesis.module_docs import DocsOptions, LinkedFolder, generate_docs, load_graph
 
     repo_path = Path(repo).resolve()
-    asked = Path(db) if db else repo_path / DEFAULT_DB_PATH
-    db_path = resolve_graph(asked)
-    if not (graph_dir(db_path) / "graph.pickle").exists():
-        _fail(f"no graph at {graph_dir(db_path) / 'graph.pickle'}.", f"build it first: {how_to_build(asked, repo_path)}")
     out_dir = (Path(out) if Path(out).is_absolute() else repo_path / out).resolve()
     if leads_out(repo_path, out):
         _fail(f"{out} is a link that leads out of the repository, to {out_dir}.", f"code-intel docs --repo {repo} --out {out_dir}, if you want the pages there")
+    asked = Path(db) if db else repo_path / DEFAULT_DB_PATH
+    db_path = up_to_date(asked)
+    if not (graph_dir(db_path) / "graph.pickle").exists():
+        _fail(f"no graph at {graph_dir(db_path) / 'graph.pickle'}.", f"build it first: {how_to_build(asked, repo_path)}")
     opts = DocsOptions(
         include_tests=include_tests, git=not no_git, only=modules, frontend_root=Path(frontend).resolve() if frontend else None,
         dry_run=dry_run or check,

@@ -7,15 +7,13 @@ indexes and manifest. The result equals a full build of the same tree on every s
 (decision 0041). When the change is too broad for this to pay, or a stored input is missing, it returns a `Fallback`
 naming why, and the caller runs a full build into the same staging directory.
 
-``matching_revision()`` is the check the build runs first: the same commit, the same inputs and the same files,
-committed or not, mean a stored graph already is what a build would produce. The published one means nothing to do; a
-kept older one (a switch back to a commit built before, an edit undone) only needs CURRENT pointed at it again.
+Whether a stored graph already is what a build would produce is asked first, in :mod:`code_intel.freshness.current`.
 """
 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -25,8 +23,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.freshness.current import graph_is_current
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
-from code_intel.freshness.revisions import DATABASE
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
 from pipeline import checker
@@ -51,7 +49,6 @@ from pipeline.fingerprint import (
     create_manifest,
     source_states,
 )
-from pipeline.git_head import WorktreeStatus
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
 from pipeline.languages import load_plugins
@@ -69,7 +66,7 @@ from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
 from pipeline.references import collect_name_reads
 from pipeline.repo_files import LookedFor, noted, noting_reads
-from pipeline.scan import ScanContext, build_scan_context
+from pipeline.scan import ScanContext
 from pipeline.structure_sync import sync_file_structure
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import walk_ts_repo
@@ -165,110 +162,6 @@ class _Changes:
 def in_backend_tree(path: str) -> bool:
     """True for paths of the main repo; the sibling frontend tree lives under ``frontend/``."""
     return path != "frontend" and not path.startswith("frontend/")
-
-
-# ── the no-op check ──────────────────────────────────────────────────────────────────────────────────────────────
-
-
-def inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tuple[str, ...] = ()) -> str:
-    """Digest of what a build reads besides the repo's commit: tool version, config file, patterns, options."""
-    # a change in graph shape (pipeline.GRAPH_FORMAT) is a change of input, like a new tool version
-    import code_intel
-    from pipeline import GRAPH_FORMAT
-
-    source = getattr(scan.config, "source", None) if scan.config is not None else None
-    try:
-        config_bytes = Path(source).read_bytes() if source else b""
-    except OSError:
-        config_bytes = b"unreadable"
-    # Without --frontend a build looks for the repository's own TS/JS (pipeline.ts_real_paths), known before any file
-    # is read: what it finds is fixed by the commit, and a language switched off changes --no-language or the config.
-    # A graph from before builds looked has no "ts:own", so it is never kept as current.
-    ts_part = str(frontend_root.resolve()) if frontend_root else "ts:own"
-    h = hashlib.sha256()
-    for part in (
-        code_intel.__version__,
-        f"graph-format-{GRAPH_FORMAT}",
-        scan.fingerprint() or "",
-        str(source or ""),
-        ts_part,
-        ",".join(sorted(no_language)),
-        *checker.asked(),
-    ):
-        h.update(part.encode() + b"\0")
-    h.update(config_bytes)
-    return h.hexdigest()[:32]
-
-
-def graph_is_current(
-    repo_path: Path,
-    db_path: Path,
-    frontend_root: Path | None,
-    manifest: BuildManifest,
-    digest: str | None,
-    scan: ScanContext,
-    head: str | None = None,
-) -> bool:
-    """True when the stored graph already is what a build would produce: same commit(s), same inputs, same files.
-
-    Every file that the graph was made from is compared with what the stored build read of it (``source_states``), so
-    whether the edits are committed makes no difference. The commit counts for the history: what changed together.
-    """
-    if not digest or manifest.inputs_digest != digest:
-        return False
-    if not (db_path.exists() and (db_path.parent / "graph.pickle").exists()):
-        return False
-    if (head if head is not None else _git_rev_parse(repo_path)) != manifest.be_commit_sha:
-        return False
-    if frontend_root and frontend_root.exists():
-        if not manifest.fe_commit_sha or _git_rev_parse(frontend_root) != manifest.fe_commit_sha:
-            return False
-    elif manifest.fe_commit_sha:
-        return False
-    if manifest.read_files is None:
-        return False
-    now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
-    if not changed_sources(manifest.read_files, now).is_empty or not changed_beside(manifest.read_files, now).is_empty:
-        return False
-    # HEAD may have moved during the comparison, and a hit skips staging, where it would be noticed.
-    return head is None or _git_rev_parse(repo_path) == head
-
-
-def matching_revision(
-    repo_path: Path,
-    candidates: Sequence[Path],
-    frontend: str,
-    exclude: tuple[str, ...],
-    exclude_file: Path | None,
-    config: Path | None,
-    no_language: tuple[str, ...],
-    status: WorktreeStatus | None,
-) -> Path | None:
-    """The first of ``candidates`` (stored graph directories) that already is what this build would produce, if any.
-
-    It runs before anything is locked, staged or copied. refresh() would find the published graph current too, but
-    only after staging, and the build would then publish an identical copy.
-    """
-    from code_intel.repo_config import ConfigError
-
-    stage("read_cache")
-    if not candidates:  # nothing built yet
-        return None
-    try:
-        scan = build_scan_context(repo_path, exclude, exclude_file, config)
-    except ConfigError:
-        return None  # the build reports it
-    if status is None:  # git gives no answer: nothing is known, and the build says so
-        return None
-    frontend_root = Path(frontend) if frontend else None
-    digest = inputs_digest(scan, frontend_root, no_language)
-    for path in candidates:
-        manifest = BuildManifest.load(path)
-        if manifest is None or manifest.path_filter != scan.fingerprint():
-            continue
-        if graph_is_current(repo_path, path / DATABASE, frontend_root, manifest, digest, scan, status.head):
-            return path
-    return None
 
 
 # ── the refresh ──────────────────────────────────────────────────────────────────────────────────────────────────

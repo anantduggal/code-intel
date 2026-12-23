@@ -69,8 +69,10 @@ class BuildManifest:
     # Absolute roots of the repositories the graph was built from; the MCP tools run git there.
     repo_root: str | None = None
     frontend_root: str | None = None
+    # Each repository's commit, by name, for a graph of several ([[repos]]).
+    commits: dict[str, str] = field(default_factory=dict)
     # What the build read of each source file, by graph path (:func:`source_states`): the next incremental build
-    # compares the files on disk with it. None when the build did not record it (an older one, several repositories).
+    # compares the files on disk with it. None when the build did not record it (an older one).
     read_files: dict[str, FileState] | None = None
     # The other files its stages looked for (:class:`pipeline.repo_files.RepoReads`); those found are in read_files too.
     looked_for: RepoReads = field(default_factory=RepoReads)
@@ -407,17 +409,14 @@ def create_manifest(
     )
 
 
-def resolve_repo_root(db_path: Path, explicit: str | Path | None = None) -> Path:
-    """The repository a graph belongs to: ``explicit`` (``--repo`` / ``CODE_INTEL_REPO``) when given, else the root
-    recorded in the build manifest next to the database when it still exists, else the folder above the database
-    folder (``<repo>/.code-intel/graph.db``, or ``<repo>/.code-intel/graphs/<rev>/graph.db`` once revisions are
-    published)."""
-    from code_intel.freshness.revisions import folder_of, graph_dir, resolve_graph, state_dir_of
+def resolve_repo_root(db_path: str | Path, explicit: str | Path | None = None) -> Path:
+    """The repository a graph belongs to: ``explicit`` (``--repo`` / ``CODE_INTEL_REPO``) when given, else the project that it
+    is of (:func:`code_intel.freshness.options.project_of`), else the folder above the database folder
+    (``<repo>/.code-intel/graph.db``, or ``<repo>/.code-intel/graphs/<rev>/graph.db`` once revisions are published)."""
+    from code_intel.freshness.options import project_of
+    from code_intel.freshness.revisions import folder_of, resolve_graph, state_dir_of
 
     if explicit:
         return Path(explicit).expanduser().resolve()
-    db = resolve_graph(Path(db_path))  # the manifest sits next to the published revision's database
-    manifest = BuildManifest.load(graph_dir(db))
-    if manifest is not None and manifest.repo_root and Path(manifest.repo_root).is_dir():
-        return Path(manifest.repo_root)
-    return folder_of(state_dir_of(db.resolve())).parent
+    db = resolve_graph(Path(db_path).absolute())
+    return (project_of(db) or folder_of(state_dir_of(db.resolve())).parent).resolve()

@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING, Any
 
 import click
 
-from code_intel.cli_graph.commands import _DEFAULT_DB, open_graph, staleness_note
+from code_intel.cli_graph.commands import _DEFAULT_DB, open_graph
+from code_intel.freshness.ask import from_the_code_as_it_is
 from code_intel.gitref import NO_COMMIT
 from pipeline.git_head import no_commit_yet
 
@@ -133,6 +134,7 @@ def failures(report: dict[str, Any], fail_on: tuple[str, ...]) -> list[str]:
     help="Also run the graph checks on both sides of the diff: broken calls, removed-but-used symbols, "
     "API breaks, override drift, flipped conditions, new dead code (docs/review.md)",
 )
+@from_the_code_as_it_is
 def pr(
     event_path: str | None,
     base: str | None,
@@ -415,6 +417,7 @@ def _print_review_plan(report: dict[str, Any], diffs: Any) -> None:
     help="Also run the graph checks on both sides of the diff: broken calls, removed-but-used symbols, "
     "API breaks, override drift, flipped conditions, new dead code (docs/review.md)",
 )
+@from_the_code_as_it_is
 def prepush(
     base: str | None,
     db: str,
@@ -475,7 +478,7 @@ def _attach_local_checks(report: dict[str, Any], repo: str, spec: str, merge_bas
 
 def _print_local(report: dict[str, Any], db: str, repo: str, limit: int, as_json: bool, as_markdown: bool, checks: bool) -> None:
     """JSON, the pull-request comment (--markdown), or the terminal report: the checks first (what to fix first),
-    then who depends on what changed, after a note when the graph is older than the checkout."""
+    then who depends on what changed."""
     from code_intel.cli_graph.render import Out, render_report
     from code_intel.pr.markdown import render_markdown
 
@@ -485,9 +488,6 @@ def _print_local(report: dict[str, Any], db: str, repo: str, limit: int, as_json
     if as_markdown:
         click.echo(render_markdown(report, footer=f"code-intel prepush · {report['spec']}"))
         return
-    note = staleness_note(db, repo)
-    if note:
-        click.echo(note, err=True)
     if checks:
         from code_intel.review.findings import text as checks_text
 
