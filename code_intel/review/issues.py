@@ -137,7 +137,7 @@ class Answer:
         found = sum(c.values())
         short = "; the review is incomplete" if self.read == "part" else ""
         if not found and self.read == "none":
-            return "Nothing was reviewed: no model reads the files of this change (NOTES)"
+            return "Nothing was reviewed"
         if not found:
             return "No issues found" + (f" in what was read{short}" if short else "")
         if c.get(UNRANKED):

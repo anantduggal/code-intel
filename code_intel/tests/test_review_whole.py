@@ -119,19 +119,34 @@ def test_a_hunk_of_kept_new_and_removed_lines_keeps_its_numbers_when_it_is_cut(g
     assert len(got.parts) > 3 and _changed(got.parts) == _changed([diff])
 
 
-def test_a_setting_of_git_does_not_move_the_line_numbers(git_repo):
-    """With diff.suppressBlankEmpty git writes an empty line for a blank one that did not change."""
-    repo = git_repo("blank")
-    text = "".join(f"a_{n} = {n}\n\n" for n in range(120))
-    repo.write("a.py", text)
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("diff.suppressBlankEmpty", "true"),  # an empty line for a blank one that did not change: the count went wrong
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.noprefix", "true"),
+        ("diff.context", "9"),
+        ("diff.interHunkContext", "20"),
+        ("diff.algorithm", "patience"),
+        ("diff.made.textconv", "sort"),
+        ("color.ui", "always"),
+    ],
+)
+@pytest.mark.parametrize("committed", [True, False])
+def test_no_setting_of_git_changes_what_the_model_reads(git_repo, setting, value, committed):
+    repo = git_repo("settings")
+    text = "".join(f"a_{n} = {n}\n\n" for n in range(120, 0, -1))
+    repo.write(".gitattributes", "b/c.py diff=made\n")
+    repo.write("b/c.py", text)
     repo.commit("before")
-    repo.write("a.py", text.replace("0\n", "0  # new\n"))
-    repo.commit("after")
-    plain = _diff(repo)
-    repo.git("config", "diff.suppressBlankEmpty", "true")
-    assert _diff(repo) == plain
-    whole_file = str(repo.git("-c", "diff.suppressBlankEmpty=false", "diff", "-U500", "HEAD~1", "HEAD"))
-    assert _changed(split(repo.path, "HEAD", whole_file, 700).parts) == _changed([whole_file])
+    repo.write("b/c.py", text.replace("0\n", "0  # new\n"))
+    if committed:
+        repo.commit("after")
+    ends = ("HEAD~1", "HEAD") if committed else ("HEAD", engine.WORKTREE)
+    plain = diff_text(repo.path, *ends)
+    assert "+++ b/b/c.py" in plain and "\n \n" in plain
+    repo.git("config", setting, value)
+    assert diff_text(repo.path, *ends) == plain
 
 
 def test_each_piece_of_a_long_file_is_told_which_lines_the_others_hold(git_repo, monkeypatch):
@@ -182,6 +197,37 @@ def test_a_piece_that_nobody_read_is_named_with_its_lines(git_repo, monkeypatch)
     [problem] = report.problems
     first, last = re.match(r"not read: a\.py lines (\d+)-(\d+) \(", problem).groups()  # type: ignore[union-attr]
     assert int(first) == 1 and 5 < int(last) < 100
+
+
+def test_the_pieces_of_a_long_deleted_file_are_told_its_old_lines(git_repo):
+    repo = git_repo("gone")
+    repo.write("a.py", _module("a", 400))
+    repo.write("b.py", "x = 1\n")
+    repo.commit("before")
+    (repo.path / "a.py").unlink()
+    repo.commit("after")
+    got = split(repo.path, "HEAD", _diff(repo), SIZE)
+    assert len(got.parts) > 2
+    first = next(line for line in got.others[0].splitlines() if line.startswith("- a.py"))
+    ranges = [(int(a), int(b)) for a, b in re.findall(r"(\d+)-(\d+)", first)]
+    gone = [sorted(_changed([part])["a.py"][0]) for part in got.parts[1:]]
+    assert ranges == [(rows[0], rows[-1]) for rows in gone] and "as it was before" in first
+
+
+@pytest.mark.parametrize("odd", ["\x0c", "\u2028", "\x1c", "\r"])
+def test_only_a_line_end_of_git_ends_a_line(git_repo, odd):
+    """Python also ends a line at a form feed, which old C and Python files have."""
+    repo = git_repo("feed")
+    repo.write("a.py", "x = 1\n")
+    repo.commit("before")
+    (repo.path / "a.py").write_bytes("".join(f"a_{n} = 'b{odd}c'\n" for n in range(60)).encode())
+    repo.commit("after")
+    diff = _diff(repo)
+    got = split(repo.path, "HEAD", diff, 500)
+    rows = [row for part in got.parts for row in part.split("@@\n", 1)[1].split("\n")[:-1]]
+    assert rows == diff.split("@@\n", 1)[1].split("\n")[:-1]
+    heads = [re.search(r"@@ -\S+ \+(\d+),(\d+) @@", part).groups() for part in got.parts]  # type: ignore[union-attr]
+    assert [int(a) for a, _ in heads] == [1 + sum(int(n) for _, n in heads[:k]) for k in range(len(heads))]
 
 
 def test_only_a_model_that_can_open_files_is_told_to(long_change, monkeypatch):
@@ -409,6 +455,11 @@ def test_a_review_that_did_not_read_all_never_passes(long_change, monkeypatch, o
     else:
         assert "No issues found\n" not in done.stdout and "No issues found**" not in done.stdout
         assert "incomplete" in done.stdout and all(what in done.stdout for _, _, what in found)
+
+
+def test_a_range_without_a_change_is_not_called_clean(long_change):
+    done = CliRunner().invoke(cli, ["review", "HEAD..HEAD", "--repo", str(long_change.path), "--no-model", "--format", "json"])
+    assert done.exit_code == 2 and json.loads(done.stdout)["headline"].startswith("Nothing was reviewed")
 
 
 def test_a_change_that_nobody_read_is_not_called_clean(git_repo, monkeypatch):

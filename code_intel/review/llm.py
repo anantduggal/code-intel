@@ -189,8 +189,7 @@ def verify(raw: list[dict[str, Any]], report: Report) -> list[Finding]:
 def diff_text(repo: Path, base_sha: str, head_sha: str) -> str:
     """The change as a model reads it. ``git diff`` leaves out a file that was never added, so for uncommitted changes the new
     ones follow it, the small ones first."""
-    # what a hunk holds is counted by its lines, so no setting may change how git writes a blank one
-    args = ["-c", "diff.suppressBlankEmpty=false", "diff", "--no-color", "--no-ext-diff", "-U3", "-M", "--end-of-options", base_sha]
+    args = ["diff", "--no-color", "--no-ext-diff", "-U3", "-M", "--end-of-options", base_sha]
     if head_sha != WORKTREE:
         return str(git(repo, *args, head_sha))
     files = frozenset(tracked_worktree(repo))

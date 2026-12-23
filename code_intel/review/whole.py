@@ -35,7 +35,7 @@ SAMPLE = 50  # the first lines of a file of data that alone is longer than a par
 SHARE = 4
 CHARS_PER_TOKEN = 3  # code has more tokens than prose: a part must fit, so the count is on the safe side
 _HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$")
-_HUNK_LINES = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@")
+_HUNK_LINES = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _START = re.compile(r"[\w@#/<]")  # how a definition starts, with its decorators, attributes and comment; a closing bracket does not
 
 
@@ -149,10 +149,14 @@ def about(diff: str, paths: set[str], size: int) -> str:
 
 
 def lines_in(part: str, path: str) -> str:
-    """The lines of the changed file *path* that *part* shows, first to last."""
-    hunks = [m for file in patches(part) if file.path == path for row in file.text.splitlines() if (m := _HUNK_LINES.match(row))]
-    ends = [int(m[1]) + max(int(m[2] or 1), 1) - 1 for m in hunks]
-    return f"{hunks[0][1]}-{ends[-1]}" if hunks else ""
+    """The lines of the changed file *path* that *part* shows, first to last; of a deleted file those that it had."""
+    hunks = [m for file in patches(part) if file.path == path for row in _rows(file.text) if (m := _HUNK_LINES.match(row))]
+    if not hunks:
+        return ""
+    gone = all(m[3] == "0" for m in hunks)
+    first, count = (1, 2) if gone else (3, 4)
+    last = int(hunks[-1][first]) + max(int(hunks[-1][count] or 1), 1) - 1
+    return f"{hunks[0][first]}-{last}" + (" as it was before" if gone else "")
 
 
 def _others(files: list[Patch], tools: dict[str, str], whole: Whole, n: int, opens_files: bool) -> str:
@@ -172,7 +176,7 @@ def _others(files: list[Patch], tools: dict[str, str], whole: Whole, n: int, ope
             rest = [lines_in(part, file.path) for k, part in enumerate(whole.parts) if k != n and file.path in paths[k]]
             lines += [f"- {file.path} goes on in the other parts, at its lines {', '.join(rest)}"] if rest else []
             continue
-        rows = file.text.splitlines()
+        rows = _rows(file.text)
         hunks = [m for row in rows if (m := _HUNK.match(row))]
         places = list(dict.fromkeys(place for m in hunks if (place := " ".join(m[3].split())[:80])))
         added, gone = (sum(row.startswith(sign) and not row.startswith(sign * 3) for row in rows) for sign in "+-")
@@ -195,6 +199,11 @@ def _pieces(text: str, size: int) -> list[str]:
     return [*out, piece]
 
 
+def _rows(text: str) -> list[str]:
+    """The lines of a diff with their ends. Only a line feed ends one: Python's ``splitlines`` also cuts at a form feed and others."""
+    return [row for row in re.split(r"(?<=\n)", text) if row]
+
+
 def _is_data(path: str) -> bool:
     name = PurePosixPath(path).name.lower()
     return name in _DATA_NAMES or name.endswith(_DATA)
@@ -203,7 +212,7 @@ def _is_data(path: str) -> bool:
 def _beginning(text: str) -> str:
     """The head of a file's diff and the first lines of its first hunk."""
     head, *hunks = re.split(r"(?m)^(?=@@ )", text)
-    first, *rows = hunks[0].splitlines(keepends=True)
+    first, *rows = _rows(hunks[0])
     m = _HUNK.match(first)
     return head + (_as_hunk(int(m[1]), int(m[2]), m[3], rows[:SAMPLE]) if m else "")
 
@@ -215,7 +224,7 @@ def _as_hunk(old: int, new: int, place: str, rows: list[str]) -> str:
 
 def _cut(hunk: str, size: int) -> list[str]:
     """A hunk in hunks of at most *size* characters (a single longer line stays whole), with line numbers that are right."""
-    first, *rows = hunk.splitlines(keepends=True)
+    first, *rows = _rows(hunk)
     m = _HUNK.match(first)
     if len(hunk) <= size or m is None:
         return [hunk]

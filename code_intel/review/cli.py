@@ -896,7 +896,9 @@ def _exit_if_nothing_to_review(report: Report, fmt: str, out_path: Path | None) 
 
     if not report.problems:
         return
-    _emit(report, answer(report), fmt, out_path, {})
+    nothing = answer(report)
+    nothing.read = "none"
+    _emit(report, nothing, fmt, out_path, {})
     _exit_if_incomplete(report)
 
 
