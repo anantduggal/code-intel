@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from collections.abc import Callable
 
 import pytest
@@ -10,6 +12,7 @@ from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph
+from pipeline.py_fixtures import FIXTURE
 
 SHOP = """class Cart:
     def total(self): ...
@@ -201,9 +204,177 @@ def test_an_update_gives_the_links_a_full_build_does(tmp_path):
         ("a nearer conftest", _write("tests/unit/conftest.py", TOP + CART)),
         ("that has another fixture now", _write("tests/unit/conftest.py", TOP + CART.replace("def cart", "def basket"))),
         ("and has it again", _write("tests/unit/conftest.py", TOP + CART)),
+        ("beside one for each test", _write("tests/unit/conftest.py", TOP + CART + "\n\n@pytest.fixture(autouse=True)\ndef lamp(): ...\n")),
     ]
     files = {"shop.py": SHOP, "tests/conftest.py": TOP + CART, "tests/unit/test_shop.py": TEST.lstrip(), **beside}
     done = run_replay(tmp_path, steps, initial_files=files)
     line = {"Line.total": 0.8}
-    assert [_calls(step.full) for step in done] == [line, ONE, line, ONE]
+    assert [_calls(step.full) for step in done] == [line, ONE, line, ONE, ONE]
+    near, far = "tests/unit/conftest.py:cart", "tests/conftest.py:cart"
+    assert [_runs(step.full) for step in done[:4]] == [{("test_it", each)} for each in (far, near, far, near)]
+    assert _runs(done[4].full) == {("test_it", near), ("test_it", "tests/unit/conftest.py:lamp")}
     assert [step.name for step in done if step.db_diff or not step.incremental_path_taken] == []
+
+
+def _runs(graph: KnowledgeGraph) -> set[tuple[str, str]]:
+    """(who, the fixture that pytest runs for it)."""
+    return {
+        (e.source_id.split(":")[1], e.target_id.rsplit(":", 1)[0])
+        for e in graph.get_edges(edge_type=EdgeType.CALLS)
+        if (e.metadata or {}).get("resolution_tier") == FIXTURE
+    }
+
+
+HERE = "tests/test_shop.py:"
+USERS = {
+    "a parameter": (CART + TEST, {("test_it", f"{HERE}cart")}),
+    "a parameter with a written type": (CART + TEST.replace("cart)", "cart: Cart)", 1), {("test_it", f"{HERE}cart")}),
+    "a fixture of a fixture": (
+        CART + "\n\n@pytest.fixture\ndef line(cart):\n    return cart.line()\n\n\ndef test_it(line): ...\n",
+        {("test_it", f"{HERE}line"), ("line", f"{HERE}cart")},
+    ),
+    "by a mark": (CART + '\n\n@pytest.mark.usefixtures("cart")\ndef test_it(): ...\n', {("test_it", f"{HERE}cart")}),
+    "by a mark on the class": (
+        CART + '\n\n@pytest.mark.usefixtures("cart")\nclass TestShop:\n    def test_it(self): ...\n',
+        {("TestShop.test_it", f"{HERE}cart")},
+    ),
+    "by a mark for the whole file": (
+        "pytestmark = pytest.mark.usefixtures('cart')\n\n\n" + CART + "\n\ndef test_it(): ...\n",
+        {("test_it", f"{HERE}cart")},
+    ),
+    "by a mark in a TestCase, which takes none by a parameter": (
+        CART + "\n\n@pytest.mark.usefixtures('cart')\nclass TestShop(unittest.TestCase):\n    def test_it(self): ...\n",
+        {("TestShop.test_it", f"{HERE}cart")},
+    ),
+    "a mock": (CART + "\n\n@patch('shop.make')\ndef test_it(cart): ...\n", set()),
+    "one for each test": (
+        CART.replace("fixture", "fixture(autouse=True)") + "\n\ndef test_it(): ...\n\n\ndef helper(): ...\n",
+        {("test_it", f"{HERE}cart")},
+    ),
+    "one for each test of a class": (
+        "class TestShop:\n    @pytest.fixture(autouse=True)\n    def cart(self): ...\n\n    def test_in(self): ...\n\n\ndef test_it(): ...\n",
+        {("TestShop.test_in", f"{HERE}TestShop.cart")},
+    ),
+    "one that is not for each test": (CART.replace("fixture", "fixture(autouse=False)") + "\n\ndef test_it(): ...\n", set()),
+    "a value of parametrize": (CART + TEST.replace("def test_it", '@pytest.mark.parametrize("cart", [1])\ndef test_it'), set()),
+    "a default": (CART + TEST.replace("(cart)", "(cart=None)"), set()),
+    "a helper": (CART + TEST.replace("test_it", "helper"), set()),
+}
+
+
+@pytest.mark.parametrize(("code", "users"), USERS.values(), ids=USERS)
+def test_who_uses_a_fixture(tmp_path, code, users):
+    graph = build_python_graph(tmp_path, {"shop.py": SHOP, "tests/test_shop.py": TOP + code}, dead_code=False)
+    assert _runs(graph) == users
+    assert all(
+        e.confidence == 1.0 for e in graph.get_edges(edge_type=EdgeType.CALLS) if (e.metadata or {}).get("resolution_tier") == FIXTURE
+    )
+
+
+GIVEN = """import pytest
+
+
+@pytest.fixture{autouse}
+def cart(request):
+    print("RAN", request.node.originalname)
+    return 42
+
+
+@pytest.mark.parametrize("cart", [12])
+def test_direct(cart): ...
+
+
+@pytest.mark.parametrize("cart", [12], indirect=True)
+def test_indirect(cart): ...
+
+
+def test_by_name(cart): ...
+
+
+def test_without(): ...
+
+
+@pytest.mark.usefixtures("cart")
+@pytest.mark.parametrize("cart", [12])
+def test_both(cart): ...
+
+
+@pytest.mark.parametrize("cart", [12])
+def test_asks(request, cart): request.getfixturevalue("cart")
+
+
+@pytest.mark.parametrize("cart", [12])
+class TestAll:
+    def test_in(self, cart): ...
+"""
+
+
+@pytest.mark.parametrize("autouse", ["", "(autouse=True)"])
+def test_a_value_from_parametrize_stands_in_place_of_the_fixture(tmp_path, autouse):
+    """However the test asks for it, and also where pytest runs the fixture for each test: held against pytest itself."""
+    graph = build_python_graph(tmp_path, {"test_shop.py": GIVEN.format(autouse=autouse)}, dead_code=False)
+    command = [sys.executable, "-P", "-m", "pytest", "-q", "-s", "-p", "no:cacheprovider", "test_shop.py"]
+    said = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True).stdout
+    ran = {name for line in said.splitlines() if "RAN" in line for name in [line.split("RAN ")[1].split()[0].rstrip(".")]}
+    assert "test_by_name" in ran and "passed" in said
+    assert {user.rpartition(".")[2] for user, _ in _runs(graph)} == ran
+
+
+LAMP = "\n\n@pytest.fixture\ndef lamp(): ...\n"
+CART_, LAMP_ = ("cart", 1.0), ("lamp", 1.0)
+ASKED = {
+    "written there": ("def test_it(request):\n    request.getfixturevalue('cart').total()\n", {CART_}),
+    "by the name of the argument": ("def test_it(request):\n    request.getfixturevalue(argname='cart')\n", {CART_}),
+    "in a function inside": ("def test_it(request):\n    def late(): return request.getfixturevalue('cart')\n    late()\n", {CART_}),
+    "in a fixture": ("@pytest.fixture\ndef test_it(request): return request.getfixturevalue('cart')\n", {CART_}),
+    "one of two": ("def test_it(request, big):\n    request.getfixturevalue('cart' if big else 'lamp')\n", {("cart", 0.6), ("lamp", 0.6)}),
+    "a variable": (
+        "def test_it(request, big):\n    if big:\n        name = 'cart'\n    else:\n        name = 'lamp'\n    request.getfixturevalue(name)\n",
+        {("cart", 0.6), ("lamp", 0.6)},
+    ),
+    "a variable of the file": ("NAME = 'cart'\n\n\ndef test_it(request):\n    request.getfixturevalue(NAME)\n", {CART_}),
+    "a loop": (
+        "def test_it(request):\n    for name in ('cart', 'lamp'):\n        request.getfixturevalue(name)\n",
+        {("cart", 0.6), ("lamp", 0.6)},
+    ),
+    "parametrize": (
+        "@pytest.mark.parametrize('name', ['cart', 'lamp'])\ndef test_it(request, name):\n    request.getfixturevalue(name)\n",
+        {CART_, LAMP_},
+    ),
+    "parametrize with more": (
+        "@pytest.mark.parametrize('n, name', [(1, 'cart'), pytest.param(2, 'lamp', id='x')])\ndef test_it(request, n, name):\n    request.getfixturevalue(name)\n",
+        {CART_, LAMP_},
+    ),
+    "also by a parameter: always": (
+        "def test_it(request, cart, big):\n    request.getfixturevalue('cart' if big else 'lamp')\n",
+        {CART_, ("lamp", 0.6)},
+    ),
+    "a name that no fixture has": ("def test_it(request):\n    request.getfixturevalue('nothing')\n", set()),
+    "a name made while it runs": ("def test_it(request):\n    request.getfixturevalue('ca' + 'rt')\n", set()),
+    "something else that has such a method": ("def test_it():\n    request = Cart()\n    request.getfixturevalue('cart')\n", set()),
+}
+
+
+@pytest.mark.parametrize(("code", "used"), ASKED.values(), ids=ASKED)
+def test_a_fixture_that_a_test_asks_for_while_it_runs(tmp_path, code, used):
+    graph = build_python_graph(tmp_path, {"shop.py": SHOP, "tests/test_shop.py": f"{TOP}{CART}{LAMP}\n\n{code}"}, dead_code=False)
+    found = [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if (e.metadata or {}).get("resolution_tier") == FIXTURE]
+    assert {(e.target_id.split(":")[1], e.confidence) for e in found if ":test_it:" in e.source_id} == used
+
+
+def test_the_fixture_of_a_star_import_when_another_test_imports_the_name_itself(tmp_path):
+    """pytest gives ``test_it`` the one of fixes.py, though a conftest has one, too."""
+    code = "from fixes import *\n\n\ndef test_other():\n    from shop import cart\n    cart()\n\n\ndef test_it(cart): ...\n"
+    files = {"shop.py": SHOP + "\n\ndef cart(): ...\n", "fixes.py": TOP + CART, "tests/conftest.py": TOP + CART, "tests/test_shop.py": code}
+    assert _runs(build_python_graph(tmp_path, files, dead_code=False)) == {("test_it", "fixes.py:cart")}
+
+
+def test_an_update_when_the_fixture_that_a_test_asks_for_comes(tmp_path):
+    files = {"shop.py": SHOP, "tests/test_shop.py": TOP + "def test_it(request):\n    request.getfixturevalue('cart')\n"}
+    steps = [
+        ("it comes", lambda repo: repo.write("tests/conftest.py", TOP + CART)),
+        ("it goes", lambda repo: (repo.path / "tests/conftest.py").unlink()),
+    ]
+    done = run_replay(tmp_path, steps, initial_files=files)
+    assert [_runs(step.incremental) for step in done] == [{("test_it", "tests/conftest.py:cart")}, set()]
+    assert [step.name for step in done if step.db_diff] == []

@@ -66,6 +66,17 @@ def test_links_are_judged_by_the_same_places(index: GraphIndex) -> None:
     assert judge_links(unread, index)[0]["certain: not judged"] == 1  # the call may be in the code that was left out
 
 
+@pytest.mark.parametrize("tier", ["constructor_init", "fixture"])
+def test_a_link_where_no_call_is_written_is_not_judged(tier: str) -> None:
+    graph = KnowledgeGraph()
+    graph.add_node(_node("a.py:test_sale:Function", "test_sale", NodeKind.FUNCTION, "a.py", 1, 3))
+    graph.add_node(_node("a.py:cart:Function", "cart", NodeKind.FUNCTION, "a.py", 5, 6))
+    source, target = "a.py:test_sale:Function", "a.py:cart:Function"
+    graph.add_edge(Edge(source_id=source, target_id=target, type=EdgeType.CALLS, confidence=1.0, metadata={"resolution_tier": tier}))
+    index = GraphIndex(graph)
+    assert judge_links([label({**_place(2, why="outside"), "file": "a.py"}, index)], index) == ({}, [])
+
+
 def test_rust_places_reach_into_macro_arguments() -> None:
     source = b'fn f() { a::b(1); x.m::<u8>(); LOG.m(); g().m(); eq!(h(1), c.k(), v!["s"]); (self.cb)(1); }'
     root = Parser(Language(tree_sitter_rust.language())).parse(source).root_node

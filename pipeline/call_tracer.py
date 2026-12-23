@@ -59,7 +59,7 @@ from pipeline.py_declared_types import (
 )
 from pipeline.py_declared_types import holds_class as _is_type_of
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
-from pipeline.py_fixtures import Fixtures, may_ask
+from pipeline.py_fixtures import FIXTURE, Fixtures, may_ask
 from pipeline.py_imports import (
     OWN_IMPORTS,
     ImportChoice,
@@ -169,6 +169,10 @@ def trace_calls(
     read_stats = _ResolutionStats()  # attributes loaded under a property's name, kept apart too
     properties = _property_names(graph)
     too_deep = 0
+    asking: dict[str, list[Node]] = {}  # file -> what can be a test or a fixture
+    for node in graph.iter_nodes():
+        if node.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and node.file_path.endswith(".py") and may_ask(node):
+            asking.setdefault(node.file_path, []).append(node)
     symbol = symbol_at(graph, classes._source) if answers is not None else None
     for file_node in graph.iter_nodes():
         path = file_node.file_path
@@ -242,6 +246,8 @@ def trace_calls(
                 made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
                 made.append([call.call_name, call.call_line, call.arg_count, call.call_at, *sorted((said or {}).keys() - {call.caller_node_id})])
         classes.imports.own = _NONE_OF_ITS_OWN
+        for edge in classes.fixtures_of(asking.get(path, ())):
+            graph.add_edge(edge)
         # Even a file that lost its last call must forget its old dependencies.
         graph.set_type_sources(path, reads)
         kept = {k: v for k, v in (file_node.metadata or {}).items() if k not in (_OPEN_SELF_CALLS, _MADE_UNLESS)}
@@ -753,8 +759,12 @@ class _Imports(Mapping[tuple[str, str], str]):
         ways: _Ways,
         met: Callable[[], None],
         again: Mapping[tuple[str, str], str],
+        last: frozenset[tuple[str, str]],
+        by_star: Callable[[str, str], bool],
     ) -> None:
         self._bound = bound
+        self._last = last  # of these, those that only a function's own import binds
+        self._by_star = by_star  # whether a star import of the file brings a name
         self._several = several
         self._ways = ways
         self._again = again  # the names that their module binds to something else, too, and their constants (``pipeline.parser``)
@@ -796,8 +806,9 @@ class _Imports(Mapping[tuple[str, str], str]):
 
     def imported(self, key: tuple[str, str]) -> str | None:
         """What the import alone binds the name to."""
-        choice = self.choice(key)
-        return self._bound.get(key) if choice is None else choice["target"]
+        if (choice := self.choice(key)) is not None:
+            return choice["target"]
+        return None if key in self._last and self._by_star(*key) else self._bound.get(key)
 
     def is_bound_again(self, key: tuple[str, str]) -> bool:
         return key in self._again
@@ -847,8 +858,8 @@ def _links(answers: Sequence[Edge | None], unsure: bool) -> list[Edge]:
 def class_resolver(graph: KnowledgeGraph, repo_path: Path | None) -> _ClassResolver:
     """The class resolver over ``graph``'s indexes, as call tracing builds it: heritage and type analysis name base
     classes and annotations with it too (pipeline.type_names), so all three resolve a name alike."""
-    return _ClassResolver(
-        graph, _build_import_name_index(graph), _build_same_file_index(graph), _build_class_method_index(graph), repo_path)
+    imported, last = _build_import_name_index(graph)
+    return _ClassResolver(graph, imported, _build_same_file_index(graph), _build_class_method_index(graph), repo_path, last)
 
 
 def _build_same_file_index(
@@ -882,16 +893,16 @@ def _build_same_file_index(
 
 def _build_import_name_index(
     graph: KnowledgeGraph,
-) -> dict[tuple[str, str], str]:
-    """Build (file_path, local_name) -> target_node_id from IMPORTS edges.
+) -> tuple[dict[tuple[str, str], str], frozenset[tuple[str, str]]]:
+    """Build (file_path, local_name) -> target_node_id from IMPORTS edges, and which of them are the last resort (below).
 
     For 'from X import Y': local_name is Y (or alias if aliased).
     For 'import X.Y.Z as W': local_name is W.
     For 'import X.Y.Z': X, X.Y and X.Y.Z, bound to their packages and the module (see ``_module_bindings``).
 
     A function's own (``deferred``) imports count in that function (``_OwnImports``). Elsewhere one is the last resort, for a name that
-    nothing else binds: Python would not find it either, unless the function declares it ``global``. Two that bind one name to different
-    targets are dropped as ambiguous.
+    nothing else binds, a star import neither (``_Imports.imported``): Python would not find it either, unless the function declares it
+    ``global``. Two that bind one name to different targets are dropped as ambiguous.
     """
     index: dict[tuple[str, str], str] = {}
     deferred: dict[tuple[str, str], str | None] = {}
@@ -913,10 +924,9 @@ def _build_import_name_index(
                 at = (_import_line(lines, key, edge), target)
                 if at >= bound_at.get(key, at):
                     index[key], bound_at[key] = target, at
-    for key, target in deferred.items():
-        if target is not None and not hasattr(builtins, key[1]):  # ``from rich import print`` in one function changes no other's
-            index.setdefault(key, target)
-    return index
+    # ``from rich import print`` in one function changes no other's
+    last = {k: target for k, target in deferred.items() if target is not None and k not in index and not hasattr(builtins, k[1])}
+    return index | last, frozenset(last)
 
 
 def import_edges(graph: KnowledgeGraph) -> Iterator[Edge]:
@@ -3057,13 +3067,15 @@ class _ClassResolver:
         same_file_index: dict[tuple[str, str], str],
         class_method_index: dict[tuple[str, str], str],
         repo_path: Path | None = None,
+        last_resort: frozenset[tuple[str, str]] = frozenset(),
     ) -> None:
         self.graph = graph
         self.ways = _Ways()
         self.imports = _Imports(import_name_index, {
             (n.file_path, name): found for n in graph.iter_nodes() if n.kind == NodeKind.FILE
             for name, found in ((n.metadata or {}).get("import_choices") or {}).items()}, self.ways, self._undecided, {
-            (n.file_path, n.name): n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT and (n.metadata or {}).get("imported")})
+            (n.file_path, n.name): n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT and (n.metadata or {}).get("imported")},
+            last_resort, lambda path, name: self._star_source(path, name) is not None)
         self.own_imports = _OwnImports(graph)
         self.same_file = same_file_index
         self.methods = class_method_index
@@ -3611,12 +3623,25 @@ class _ClassResolver:
         given = _element_type(ret) if ret and _yields(self._defs(fixture.file_path).get(fixture.start_line or 0)) else None
         return self.class_ref(given, fixture.file_path) if given else self._returns(fixture, owner)
 
+    def fixtures_of(self, asking: Iterable[Node]) -> Iterator[Edge]:
+        """A link from each test and fixture to the fixtures that pytest runs for it."""
+        for node in asking:
+            for name, always in self.fixtures.used_by(node, self._lineage, self._note):
+                found, unsure = self.ways.answers(lambda node=node, name=name: self.fixtures.found(node, name, *self._how_to_look))
+                for fixture in found:
+                    if fixture is not None:
+                        meta = {"call_line": node.start_line, "resolution_tier": FIXTURE, "call_type": "fixture"}
+                        yield Edge(node.id, fixture.id, EdgeType.CALLS, 1.0 if always and not unsure else MAY_RUN, meta)
+
     def _fixture(self, hint: tuple[str, str]) -> Node | None:
         name, _, asking = hint[1].partition("|")
         node = self.graph.get_node(asking)
-        if node is None:
-            return None
-        return self.fixtures.given(node, name, self._lineage, lambda path, there: self.imports.get((path, there)) or self.star_member(path, there), self._note)
+        return self.fixtures.given(node, name, *self._how_to_look) if node is not None else None
+
+    @property
+    def _how_to_look(self) -> tuple[Callable[[str], list[str]], Callable[[str, str], str | None], Callable[[str], None]]:
+        """For ``Fixtures``: the classes above one, what a name is by a file's imports, and who is told of the files that were read."""
+        return self._lineage, lambda path, there: self.imports.get((path, there)) or self.star_member(path, there), self._note
 
     def _class_around(self, method: Node) -> str | None:
         around = f"{method.id.rsplit(':', 1)[0].rpartition('.')[0]}:{NodeKind.CLASS}"
