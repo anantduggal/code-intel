@@ -131,7 +131,7 @@ issues only.
 
 `--format markdown`, the pull-request body, has:
 - a table of the issues, then each issue with its evidence;
-- the notes;
+- the notes; what a check says alike of more than five names is one note, which names the options that show each;
 - a last line for CI: `<!-- code-intel-review: {"blocker":0,"major":0,"minor":1} -->`.
 
 `--fail-on blocker|major|minor` exits 1 when an issue of that severity or worse remains.
