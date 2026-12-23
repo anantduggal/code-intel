@@ -972,8 +972,89 @@ export function useTop() { return top.go() }
     }
     calls = _calls(tmp_path, files, "two.ts")
     assert {k: v & {"A.go", "B.go"} for k, v in calls.items() if v & {"A.go", "B.go"}} == {
-        k: {"B.go"} for k in ("same", "maybe", "once", "shadowed")
+        k: {"B.go"} for k in ("same", "maybe", "once", "shadowed", "plain", "list", "object")
     }
+
+
+_SET_AGAIN = """class Shop { save() { return "Shop" } }
+class Order { save() { return "Order" } next() { return this } }
+function plain() { let x = new Shop(); x = new Order(); return x.save() }
+function before() { let x = new Shop(); const was = x.save(); x = new Order(); return was }
+function empty() { let x; x = new Order(); return x.save() }
+function none() { let x = null; x = new Order(); return x.save() }
+function given(x) { x = new Order(); return x.save() }
+function both(f) { let x = new Shop(); if (f) { x = new Order() } else { x = new Order() } return x.save() }
+function other() { let x = new Shop(); { let x = new Order(); x.next() } return x.save() }
+function gone(f) { let x = new Shop(); if (f) { x = new Order(); return x.next() } return x.save() }
+function late() { let x; const go = () => { x = new Order() }; go(); return x.save() }
+function swapped() { let x = new Shop(), y = new Order(); [x, y] = [y, x]; return x.save() }
+function round(n) { let x = new Order(), y; while (n--) { y = x; x = y } return x.save() }
+function unless() { let x; x ??= new Order(); return x.save() }
+function some(f) { let x = new Shop(); if (f) x = new Order(); return x.save() }
+function loop(n) { let x = new Shop(); for (let i = 0; i < n; i++) x = new Order(); return x.save() }
+function again(n) { let x = new Shop(); while (n--) { x.save(); x = new Order() } }
+function and(f) { let x = new Shop(); f && (x = new Order()); return x.save() }
+function caught(f) { let x = new Shop(); try { f(); x = new Order(); f() } catch {} return x.save() }
+function chosen(k) { let x = new Shop(); switch (k) { case 1: x = new Order(); break; case 2: k() } return x.save() }
+function called(f) { let x = new Shop(); const go = () => { x = new Order() }; f(go); return x.save() }
+let top = new Shop()
+function swap() { top = new Order() }
+function ofFile() { return top.save() }
+let shared
+function open() { shared = new Order() }
+function use() { return shared.save() }
+"""
+
+
+@pytest.mark.parametrize("name", ["a.js", "a.ts"])
+def test_a_variable_that_is_set_again_is_what_it_holds_where_it_is_read(tmp_path: Path, name: str) -> None:
+    sure, possible = (
+        {k: {u for u in v if u.endswith(".save")} for k, v in _calls(tmp_path / str(s), {name: _SET_AGAIN}, name, sure=s).items()}
+        for s in (True, False)
+    )
+    order = {"plain", "empty", "none", "given", "both", "late", "swapped", "round", "unless", "use"}
+    assert {k: v for k, v in sure.items() if v} == {
+        **{k: {"Order.save"} for k in order},
+        **{k: {"Shop.save"} for k in ("before", "other", "gone")},
+    }
+    several = ("some", "loop", "again", "and", "caught", "chosen", "called", "ofFile")
+    assert possible == {k: {"Shop.save", "Order.save"} for k in several}
+
+
+def test_a_function_that_the_code_puts_in_place_of_another_may_run(tmp_path: Path) -> None:
+    """``attach = other`` inside of ``attach`` itself, as Emscripten writes it: a call runs the first one or the other."""
+    code = """const Module = (() => {
+  function attach(h) { attach = (x) => x; return attach(h) }
+  function clone(h) { return attach(h) }
+  attach({})
+  return { clone }
+})()
+export function load() { return Module }
+"""
+    links = {
+        (e.source_id.split(":")[1].split("#")[0], e.confidence >= 0.7)
+        for e in build_graph(tmp_path, {"a.js": code}).iter_edges()
+        if e.type == EdgeType.CALLS and e.target_id.split(":")[1].startswith("attach")
+    }
+    assert ("clone", False) in links and ("clone", True) not in links
+
+
+def test_a_value_that_nothing_is_known_of_can_be_another_class(tmp_path: Path) -> None:
+    """TypeScript lets only what fits the first value take its place, unless it checks nothing of it; JavaScript lets anything."""
+    code = """class Shop { save() {} next() { return unknown() } }
+function some() { let x = new Shop(); x = x.next(); x.save() }
+"""
+    typed = code + """function any(o: any) { let x = new Shop(); x = o; x.save() }
+function cast(o: any) { let x = new Shop(); x = o as any; x.save() }
+function part(o: any) { let x = new Shop(); ({ x } = o); x.save() }
+function lib(o: Lib) { let x: Lib = new Shop(); x = o; x.save() }
+"""
+    assert _calls(tmp_path / "js", {"a.js": code}, "a.js") == {"some": {"Shop", "Shop.next"}}
+    assert _calls(tmp_path / "ts", {"a.ts": typed}, "a.ts") == {
+        "some": {"Shop", "Shop.next", "Shop.save"},
+        **{k: {"Shop"} for k in ("any", "cast", "part", "lib")},
+    }
+    assert _calls(tmp_path / "maybe", {"a.ts": typed}, "a.ts", sure=False) == {k: {"Shop.save"} for k in ("any", "cast", "part")}
 
 
 def test_two_inner_functions_of_one_name_stay_two(tmp_path: Path) -> None:
@@ -1110,7 +1191,9 @@ export function three() { return deep().inner.go() }
     }
     graph = build_graph(tmp_path, files)
     calls = {(e.source_id.split(":")[1], e.target_id) for e in graph.iter_edges() if e.type == EdgeType.CALLS and "use.ts" in e.source_id}
-    assert {(user, used) for user, used in calls if "." in used.split(":")[1]} == {("one", "make.ts:pick.go#2:Function")}
+    assert {(user, used) for user, used in calls if "." in used.split(":")[1]} == {
+        ("one", "make.ts:pick.go#2:Function"), ("three", "make.ts:deep.inner.go:Function"),
+    }  # fmt: skip
 
 
 def test_a_cast_decides_what_a_function_returns(tmp_path: Path) -> None:
@@ -1404,6 +1487,135 @@ export const written: Taker = { take(bill) { bill.send() } }
     assert not [n.id for n in declared.values() if (n.metadata or {}).get("dead_status") == "dead"]
 
 
+def test_a_call_on_an_object_literal_goes_to_the_function_it_holds(tmp_path: Path) -> None:
+    files = {
+        "lib.ts": """import { sign } from "./sign"
+export class Store { load() { return 1 } }
+export const book = { stamp: () => 1, seal() { return 2 }, sign, inner: { deep() { return help() } }, store: new Store() }
+export const other = { stamp: () => 3, ...book }
+export let changed = { stamp: () => 4 }
+changed = other
+export const typed: Record<string, () => number> = { stamp: () => 5 }
+function help() { return 1 }
+export function local() { const own = { go() { return help() } }; return own.go() }
+""",
+        "sign.ts": "export function sign() { return 1 }\n",
+        "use.ts": """import { book, changed, other, typed } from "./lib"
+export function one() { book.stamp(); book.seal(); book.sign() }
+export function two() { book.inner.deep(); book.store.load() }
+export function three() { other.stamp() }
+export function four() { changed.stamp() }
+export function five() { typed.stamp() }
+export function six(book: any) { book.stamp() }
+""",
+    }
+    assert _calls(tmp_path / "lib", files, "lib.ts") == {
+        "one": {"book.stamp", "book.seal"},
+        "two": {"book.inner.deep", "Store.load"},
+        "lib.ts": {"Store"},
+        "book.inner.deep": {"help"},
+        "local": {"local.own.go"},
+        "local.own.go": {"help"},
+    }
+    assert _calls(tmp_path / "sign", files, "sign.ts") == {"one": {"sign"}}
+
+
+def test_a_member_taken_out_of_an_object_is_still_that_function(tmp_path: Path) -> None:
+    files = {
+        "lib.ts": """export function other() { return 9 }
+export const book = { stamp() { return 1 }, seal: () => 2, inner: { deep() { return 3 } } }
+export class Box { go() { return 1 } static of() { return 1 } }
+export const { seal: sealed } = book
+""",
+        "use.ts": """import { book, Box, sealed, other } from "./lib"
+export function apart() { const { stamp, seal: s, inner } = book; stamp(); s(); inner.deep() }
+export function named() { const f = book.stamp; f(); const { go } = new Box(); go(); const { of } = Box; of() }
+export function module() { sealed() }
+export function changed() { let { stamp } = book; stamp = other; stamp() }
+export function either(f: boolean) { const { stamp } = f ? book : { stamp: other }; stamp() }
+export function surely() { const { stamp = other } = book; stamp() }
+interface Options { make?(): number }
+export function given({ make = () => 1 }: Options) { make() }
+export function renamed({ make: made = () => 1 }: Options) { made() }
+""",
+    }
+    graph = build_graph(tmp_path, files)
+    links: dict[tuple[str, bool], set[str]] = {}
+    for e in graph.iter_edges():
+        if e.type == EdgeType.CALLS:
+            links.setdefault((e.source_id.split(":")[1], e.confidence >= 0.7), set()).add(e.target_id.split(":")[1])
+    assert links == {
+        ("apart", True): {"book.stamp", "book.seal", "book.inner.deep"},
+        ("named", True): {"book.stamp", "Box", "Box.go", "Box.of"},
+        ("surely", True): {"book.stamp"},
+        ("given", False): {"Options.make"},
+        ("renamed", False): {"Options.make"},
+        ("module", True): {"book.seal"},
+        ("either", False): {"book.stamp", "other"},
+    }
+
+
+def test_this_is_the_object_whose_method_the_call_stands_in(tmp_path: Path) -> None:
+    files = {
+        "a.ts": """function other() { return 9 }
+export const book = { stamp() { return 1 }, seal() { return this.stamp() }, late() { return [1].map(() => this.stamp()) } }
+export const loose = { stamp() { return 1 }, free() { return function () { return this.stamp() } } }
+export const wrote = { stamp() { return 1 }, seal() { this.stamp = other; return this.stamp() } }
+export function make() { return { stamp() { return 1 }, seal: function () { return this.stamp() } } }
+export class C {
+  stamp() { return 1 }
+  inside() { return { stamp() { return 2 }, b() { return this.stamp() }, c: () => this.stamp() } }
+  free() { return function () { return this.stamp() } }
+  arrow() { return () => this.stamp() }
+}
+""",
+    }
+    graph = build_graph(tmp_path, files)
+    links = {
+        (e.source_id.split(":")[1], e.target_id.split(":")[1], e.confidence >= 0.7) for e in graph.iter_edges() if e.type == EdgeType.CALLS
+    }
+    assert links == {
+        ("book.seal", "book.stamp", True),
+        ("book.late", "book.stamp", True),
+        ("wrote.seal", "wrote.stamp", False),
+        ("make.seal", "make.stamp", True),
+        ("C.inside.b", "C.inside.stamp", True),
+        ("C.inside.c", "C.stamp", True),
+        ("C.arrow", "C.stamp", True),
+    }
+
+
+def test_a_member_that_is_written_later_is_only_a_possible_target(tmp_path: Path) -> None:
+    lib = """export const book = { stamp() { return 1 }, seal() { return 2 }, inner: { deep() { return 3 } } }
+export function other() { return 9 }
+function make() { return { go() { return 1 }, stay() { return 2 } } }
+export function local() { const own = make(); own.go = other; own.go(); own.stay() }
+"""
+    use = """import { book } from "./lib"
+export function one() { book.stamp() }
+export function two() { book.seal() }
+export function three() { book.inner.deep() }
+"""
+    writes = {
+        "member": ("book.stamp = other", {"one"}),
+        "inner": ("book.inner.deep = other", {"three"}),
+        "any": ("export function set(k: string) { (book as any)[k] = other }", {"one", "two", "three"}),
+        "assign": ("Object.assign(book, { stamp: other })", {"one", "two", "three"}),
+        "read": ("export const names = Object.keys(book); export const first = book.stamp", set()),
+    }
+    for name, (write, unsure) in writes.items():
+        graph = build_graph(tmp_path / name, {"lib.ts": lib + write + "\n", "use.ts": use})
+        sure = {
+            (e.source_id.split(":")[1], e.target_id.split(":")[1]): e.confidence >= 0.7
+            for e in graph.iter_edges()
+            if e.type == EdgeType.CALLS
+        }
+        calls = {("one", "book.stamp"), ("two", "book.seal"), ("three", "book.inner.deep")}
+        assert {pair[0] for pair in calls if pair in sure and not sure[pair]} == unsure, name
+        assert calls <= set(sure), name
+        assert (sure["local", "make.go"], sure["local", "make.stay"]) == (False, True)
+
+
 def test_what_runs_at_load_is_used_though_nobody_reads_the_value(tmp_path: Path) -> None:
     files = {"main.ts": "function startServer() { return 1 }\nfunction unused() { return 1 }\nexport const server = startServer()\n"}
     status = {n.name: (n.metadata or {}).get("dead_status") for n in build_graph(tmp_path, files).iter_nodes()}
@@ -1419,7 +1631,10 @@ def test_a_call_on_a_module_imported_on_the_spot(tmp_path: Path) -> None:
     deferred = [
         e for e in build_graph(tmp_path / "again", files).iter_edges() if e.type == EdgeType.IMPORTS and (e.metadata or {}).get("deferred")
     ]
-    assert {(e.source_id.split(":")[0], e.target_id) for e in deferred} == {("use.ts", "lib.ts:lib.ts:File"), ("use.ts", "lib.ts:left:Function")}
+    assert {(e.source_id.split(":")[0], e.target_id) for e in deferred} == {
+        ("use.ts", "lib.ts:lib.ts:File"),
+        ("use.ts", "lib.ts:left:Function"),
+    }
 
 
 def test_a_constructed_class_links_to_the_constructor_it_runs(tmp_path: Path) -> None:
@@ -1893,3 +2108,61 @@ def test_a_line_above_renames_no_symbol(tmp_path: Path) -> None:
     assert before == {"pick", "pick.run", "pick.run#2", "run#1", "run#2"}
     assert ids("after", "// one line\n// and another\n" + code) == before
     assert before - ids("less", "// one line\n" + code.replace("  function run() { return 2 }\n", "")) == {"pick.run#2"}
+
+
+def test_a_function_that_is_given_its_this_calls_the_method_of_that_object(tmp_path: Path) -> None:
+    files = {
+        "page.ts": """export class Page {
+  go() { return 1 }
+  bound() { setTimeout(function () { this.go() }.bind(this), 1) }
+  kept() { const f = (function () { this.go() }).bind(this); f() }
+  called() { return function () { return this.go() }.call(this) }
+  mapped() { return [1].map(function () { return this.go() }, this) }
+  loose() { setTimeout(function () { this.go() }, 1) }
+  other(x: Page) { return function () { return this.go() }.apply(x) }
+  own(list: List) { return list.map(function () { return this.go() }, this) }
+}
+export class List { map(f: () => void, x: unknown) { f() } }
+""",
+    }
+    calls = _calls(tmp_path, files, "page.ts")
+    assert {k for k, v in calls.items() if "Page.go" in v} == {"Page.bound", "Page.kept", "Page.called", "Page.mapped", "Page.other"}
+
+
+def test_a_member_that_the_using_file_replaces_is_a_possible_call(tmp_path: Path) -> None:
+    files = {
+        "lib.ts": "export const api = { save() { return 1 }, load: () => 2 }\n",
+        "use.ts": """import { api } from "./lib"
+export function replaced() { api.save = jest.fn(); return api.save() }
+export function same_file() { return api.save() }
+export function not_replaced() { return api.load() }
+""",
+        "calm.ts": 'import { api } from "./lib"\nexport function calm() { return api.save() }\n',
+    }
+    assert _calls(tmp_path / "sure", files, "lib.ts") == {"not_replaced": {"api.load"}, "calm": {"api.save"}}
+    assert _calls(tmp_path / "possible", files, "lib.ts", sure=False) == {"replaced": {"api.save"}, "same_file": {"api.save"}}
+
+
+def test_only_the_librarys_own_assign_writes_into_an_object(tmp_path: Path) -> None:
+    """``Object.assign`` is resolved, not compared by its spelling; and a second name at the top of a file leads to the function."""
+    lib = "export const book = { seal() { return 1 }, open() { return 2 } }\nexport function other() { return 9 }\n"
+    use = """import { book, other } from "./lib"
+%s
+export function call() { return book.seal() }
+"""
+    writes = {
+        "library": ("Object.assign(book, { seal: other })", False),
+        "global": ("globalThis.Object.assign(book, { seal: other })", False),
+        "own": ("const Object = { assign(x: unknown, y: unknown) { return [x, y] } }\nObject.assign(book, { seal: other })", True),
+        "inner": ("export function run(Object: any) { Object.assign(book, { seal: other }) }", True),
+        "reads": ("export const names = Object.keys(book)", True),
+    }
+    for name, (write, sure) in writes.items():
+        files = {"lib.ts": lib, "use.ts": use % write}
+        found = _calls(tmp_path / f"{name}-sure", files, "lib.ts").get("call", set())
+        possible = _calls(tmp_path / f"{name}-possible", files, "lib.ts", sure=False).get("call", set())
+        assert (found, possible) == (({"book.seal"}, set()) if sure else (set(), {"book.seal"})), name
+    second = {"lib.ts": lib, "use.ts": 'import { book } from "./lib"\nexport const f = book.seal\nexport function call() { return f() }\n'}
+    second["far.ts"] = 'import { f } from "./use"\nexport function far() { return f() }\n'
+    calls = _calls(tmp_path / "second", second, "lib.ts")
+    assert (calls["call"], calls["far"]) == ({"book.seal"}, {"book.seal"})

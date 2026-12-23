@@ -7,7 +7,9 @@ before it reaches GitHub.
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -63,6 +65,62 @@ def test_pytest_drops_passing_tests_scratch_directories_by_default() -> None:
     with (ROOT / "pyproject.toml").open("rb") as f:
         options = tomllib.load(f)["tool"]["pytest"]["ini_options"]
     assert options.get("tmp_path_retention_policy") == "failed"
+
+
+def test_the_explorer_page_is_tested_and_compared_with_what_its_source_builds() -> None:
+    page = _load("test.yml")["jobs"]["page"]
+    folder = Path(page["defaults"]["run"]["working-directory"])
+    runs = [step["run"] for step in page["steps"] if "run" in step][1:]
+    assert [run.split(" --")[0] for run in runs[:3]] == ["npm ci", "npm test", "npm run build"]
+    assert "git status --porcelain -- ../static" in runs[3] and "exit 1" in runs[3]
+    root = WORKFLOWS.parents[1]
+    assert (root / folder / "package-lock.json").is_file() and (root / folder.parent / "static" / "index.html").is_file()
+
+
+@pytest.mark.parametrize(
+    ("event", "changed", "built"),
+    [
+        ("pull_request", ["code_intel/db.py", "code_intel/explorer/page.py"], False),
+        ("pull_request", ["code_intel/explorer/frontend/src/App.tsx"], True),
+        ("pull_request", ["code_intel/explorer/frontend/package-lock.json"], True),
+        ("pull_request", ["code_intel/explorer/static/index.html"], True),
+        ("workflow_dispatch", [".github/workflows/test.yml"], True),
+        ("workflow_dispatch", ["code_intel/db.py"], False),
+        ("push", [], True),
+    ],
+)
+def test_the_explorer_page_is_built_where_it_is_in_the_change(tmp_path: Path, event: str, changed: list[str], built: bool) -> None:
+    """The job itself always runs and ends green: a release counts a run only when each job ended with "success"."""
+    page = _load("test.yml")["jobs"]["page"]
+    asks, *others = page["steps"][1:]
+    assert "if" not in page and "if" not in asks
+    assert {step["if"] for step in others} == {f"steps.{asks['id']}.outputs.changed"}
+
+    def git(*args: str) -> None:
+        who = ("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false")
+        subprocess.run(["git", *who, *args], cwd=work, check=True, capture_output=True)
+
+    def commit(paths: list[str], text: str) -> None:
+        for path in paths:
+            (work / path).parent.mkdir(parents=True, exist_ok=True)
+            (work / path).write_text(text)
+        git("add", "-A")
+        git("commit", "-m", text)
+
+    work = tmp_path / "work"
+    work.mkdir()
+    git("init", "-b", "main")
+    folder = page["defaults"]["run"]["working-directory"]
+    commit([f"{folder}/package-lock.json", "code_intel/explorer/static/index.html", ".github/workflows/test.yml"], "main")
+    git("clone", "--bare", str(work), str(tmp_path / "origin.git"))
+    git("remote", "add", "origin", (tmp_path / "origin.git").as_uri())
+    if changed:
+        commit(changed, "the change")
+
+    said = tmp_path / "output"
+    env = os.environ | {"GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(said)}
+    subprocess.run(["bash", "-e", "-c", asks["run"]], cwd=work / folder, env=env, check=True, capture_output=True)
+    assert said.read_text() == ("changed=yes\n" if built else "changed=\n")
 
 
 def test_hosted_macos_runs_the_same_suite_separately() -> None:

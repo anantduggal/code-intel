@@ -88,8 +88,8 @@ def _require_git(workspace: Workspace) -> None:
         inside = subprocess.run(["git", "-C", str(repo.root), "rev-parse", "--is-inside-work-tree"], capture_output=True)
         if inside.returncode != 0:
             _fail(
-                f"[[repos]] {repo.name}: {repo.root} is not inside a git repository (code-intel indexes the files git tracks)",
-                f"point the entry's root at a git checkout, or run `git init && git add -A` in {repo.root}",
+                f"[[repos]] {repo.name}: {repo.root} is not inside a git repository (code-intel asks git which files are the project's)",
+                f"point the entry's root at a git checkout, or run `git init` in {repo.root}",
             )
         require_files(repo.root)
 

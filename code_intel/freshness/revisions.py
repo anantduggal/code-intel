@@ -270,6 +270,9 @@ class RevisionStore:
     def stage(self, seed_from: Path | None = None) -> Path:
         """Create a staging directory, seeded with the previous state's files."""
         self.graphs.mkdir(parents=True, exist_ok=True)
+        ours = self.state_dir if self.state_dir.name.endswith(STATE_DIR) else self.graphs  # --db can name a folder of the user's
+        if not (ours / ".gitignore").exists():
+            (ours / ".gitignore").write_text("*\n")  # a build reads what git does not ignore, and this is no source
         staging = self.graphs / f"{STAGING_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
         staging.mkdir()
         if seed_from is not None and seed_from.is_dir():

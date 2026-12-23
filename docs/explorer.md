@@ -93,3 +93,6 @@ npm run dev      # hot reload; proxies /api/mcp to a `code-intel serve` on local
 npm test         # pure-logic unit tests (node --test)
 npm run build    # type-checks, then rewrites ../static
 ```
+
+Commit the rewritten `static/` with the source. A pull request that changes either of them runs the tests and builds the page again,
+and fails where the committed page is not what its source builds.

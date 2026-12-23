@@ -23,6 +23,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 
 from code_intel.constants import DUNDER_METHODS, EdgeType, NodeKind
@@ -1841,8 +1842,8 @@ def detect_dead_code(
     for user, used, confidence in _implied_uses(graph):
         callers_of[used].add(user)
         caller_confidence.setdefault((user, used), confidence)
-    # A symbol passed on, or a constant read, is used by whoever does so.
-    for edge in graph.get_edges(edge_type=EdgeType.REFERENCES):
+    # A symbol passed on, a constant read, or a class named as a type, is used by whoever does so.
+    for edge in chain(graph.get_edges(edge_type=EdgeType.REFERENCES), graph.get_edges(edge_type=EdgeType.USES_TYPE)):
         if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
             continue
         callers_of[edge.target_id].add(edge.source_id)

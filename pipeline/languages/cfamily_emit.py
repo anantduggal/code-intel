@@ -2,7 +2,7 @@
 
 The preprocessor. Code-intel reads files, not translation units, so it walks every ``#if`` branch. An item under a
 condition records it in ``metadata["cfg"]`` (a header's include guard is not a condition), and the same name defined in
-two branches gets two nodes, the second with a ``#line`` suffix, as Rust's cfg twins do. ``__cplusplus`` is decided by
+two branches gets two nodes, the second with a ``#2`` suffix, as Rust's cfg twins do. ``__cplusplus`` is decided by
 the file's own language: that branch is always compiled, or never.
 
 Names. C has one namespace for functions and globals: a C symbol's qualified name is its name, and a struct, union or
@@ -35,6 +35,7 @@ from pipeline.languages.cfamily_text import (
     text_namespaces,
 )
 from pipeline.languages.engine import text
+from pipeline.symbol_names import DefinitionIds
 
 _SOURCE_CAP = 4000
 # what dead code and communities may read from a symbol, per language (decision 0060; cfamily_roots.py)
@@ -148,7 +149,7 @@ class Emitter:
         self.graph, self.symtab, self.f, self.classes = graph, symtab, f, classes
         self.parse = parse  # the grammar, to read a stretch an overrun body swallowed
         self.src = f.source
-        self.seen: set[str] = set()
+        self.ids = DefinitionIds(f.path)
         self.cpp = f.language == "cpp"
         self.ns_spans = text_namespaces(f.source) if self.cpp else []
 
@@ -207,7 +208,7 @@ class Emitter:
         symbol: str | None = None,
     ) -> Node:
         """Add one definition, with DEFINES from ``parent_id`` (default: the enclosing class, else the file)."""
-        node_id, qual = self._unique_id(symbol or qual, kind, qual, decl)
+        node_id, qual = self.ids.add(symbol or qual, kind, qual)
         node = Node(
             id=node_id,
             name=name,
@@ -227,16 +228,6 @@ class Emitter:
             self.graph.add_edge(Edge(source_id=parent_id or scope.owner_id or self.f.file_id, target_id=node_id, type=EdgeType.DEFINES))
         self.symtab.add(node)
         return node
-
-    def _unique_id(self, symbol: str, kind: NodeKind, qual: str, decl) -> tuple[str, str]:
-        """The node id and qualified name; a second definition in the file (#if twins, C++ overloads, template
-        specialisations) carries its line."""
-        node_id = f"{self.f.path}:{symbol}:{kind}"
-        if node_id in self.seen:
-            line = decl.start_point[0] + 1
-            node_id, qual = f"{self.f.path}:{symbol}#{line}:{kind}", f"{qual}#{line}"
-        self.seen.add(node_id)
-        return node_id, qual
 
     def _metadata(self, scope: Scope, meta: dict) -> dict:
         out = {"language": self.f.language, **_TRACED[self.f.language], **meta}

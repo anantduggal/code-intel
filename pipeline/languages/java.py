@@ -34,6 +34,7 @@ from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.languages.java_calls import JavaIndex, erase
 from pipeline.source import read_source
+from pipeline.symbol_names import DefinitionIds
 
 SPEC = LanguageSpec(
     id="java",
@@ -380,7 +381,7 @@ class JavaPlugin(BaseLanguagePlugin):
 
         # overload sets: a name declared more than once as a method/constructor of one type
         overloads = Counter((d.owners[-1].start_byte, d.name) for d in defs if d.kind == NodeKind.METHOD)
-        seen: set[str] = set()
+        ids = DefinitionIds(path)
         defs_with_ids: list[tuple[_Def, str, dict]] = []
         for d in defs:
             words, annotations = _modifiers(d.decl, source)
@@ -398,7 +399,6 @@ class JavaPlugin(BaseLanguagePlugin):
             parameters = None
             if d.decl.type in TYPE_DECLS:
                 local = ".".join([*type_path(d.owners), d.name])
-                node_id = f"{path}:{local}:{d.kind}"
                 src = _header(d.decl, source)
                 self._type_meta(d, source, meta)
                 self.stats["types"] += 1
@@ -426,11 +426,7 @@ class JavaPlugin(BaseLanguagePlugin):
                     src = text(d.decl, source)[:4000]
                     self.stats["constants"] += 1
                 local = f"{owner_local}.{member}"
-                node_id = f"{path}:{local}:{d.kind}"
-            if node_id in seen:  # an erasure clash or a repeated name the compiler would reject: keep both
-                node_id = f"{node_id[: -len(d.kind) - 1]}#{d.decl.start_point[0] + 1}:{d.kind}"
-                local = f"{local}#{d.decl.start_point[0] + 1}"
-            seen.add(node_id)
+            node_id, local = ids.add(local, d.kind)
             node = Node(
                 id=node_id, name=d.name, kind=d.kind, file_path=path,
                 start_line=d.decl.start_point[0] + 1, end_line=d.decl.end_point[0] + 1,
