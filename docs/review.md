@@ -156,9 +156,11 @@ issues only.
   change's head. It works in an export of that commit, with read-only tools (Read, Grep, Glob) and up to 40 turns.
   It is slower and costs more. It is meant for following callers and callees the prompt does not show.
 - `--backend codex` sends the review to the `codex` CLI (`codex exec`). It has no shell: it runs no command and opens
-  no file by itself. It reads the change's head, an export of that commit, with three read-only tools of code-intel's
-  own: `search`, `read` and `files`. They look nowhere else, also not behind a link. When they do not start, no model
-  is asked and the review ends with the reason. Each call runs in a new home folder, as the check above, so it has your
+  no file by itself. It reads the change's head from git, with three read-only tools of code-intel's own: `search`, `read`
+  and `files`. No copy of the project is written, so a large one does not wait for it. The tools see what git holds in that
+  commit and nothing else: a link only where it leads to another file there, a file in Git LFS as its pointer. Of changes
+  that are not committed they see the files as they stand, new ones too, none that git ignores; nothing is written into your
+  repository. When the tools do not start, no model is asked and the review ends with the reason. Each call runs in a new home folder, as the check above, so it has your
   login and the model provider you chose, and none of your rules, skills, exec-policy files or MCP servers. It starts in
   an empty folder, so the reviewed repository's own rules and skills do not steer it either. Web search, apps, plugins,
   the browser, computer use, image generation, hooks, memories, project docs, the saved session and analytics are all

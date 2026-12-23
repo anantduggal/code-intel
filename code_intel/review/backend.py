@@ -265,6 +265,15 @@ def agent_complete(tree: Path) -> Complete:
     return complete
 
 
+def head_of(repo: Path, sha: str, into: Path) -> folder_tools.Head:
+    """What code-intel's own tools read of a change: the commit *sha* itself, or for changes that are not committed a tree of the
+    open folder, with what git does not hold yet in *into*."""
+    from code_intel.review.snapshot import WORKTREE, open_tree  # not at the top: that module loads the graph's code
+
+    repo = repo.resolve()  # codex starts the tools in a folder of its own
+    return folder_tools.Head(repo, open_tree(repo, into / "objects"), into / "objects") if sha == WORKTREE else folder_tools.Head(repo, sha)
+
+
 def export_tree(repo: Path, sha: str, into: Path) -> Path:
     """The files of *repo* at *sha*, written under *into* (:func:`~code_intel.review.snapshot.extract`: no ``.git``, nothing of
     the checkout's own state, no link that leads out). With uncommitted changes as the head, the checkout's files
@@ -468,11 +477,17 @@ def codex_complete(prompt: str, model: str) -> str:
 
 
 def _without_a_shell(
-    prompt: str, model: str, *, timeout: int, tree: Path | None = None, mcp: list[str] | None = None, events: Path | None = None
+    prompt: str,
+    model: str,
+    *,
+    timeout: int,
+    head: folder_tools.Head | None = None,
+    mcp: list[str] | None = None,
+    events: Path | None = None,
 ) -> str:
-    """One answer from ``codex exec`` in an empty folder, by a model that runs no command and opens no file. With *tree* it
-    reads that folder through :mod:`code_intel.review.folder_tools`."""
-    with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work, codex_env(shell=False, tree=tree) as env:
+    """One answer from ``codex exec`` in an empty folder, by a model that runs no command and opens no file. *head*: what it
+    reads through :mod:`code_intel.review.folder_tools`."""
+    with tempfile.TemporaryDirectory(prefix="code-intel-review-check-") as work, codex_env(shell=False, head=head) as env:
         if left := _hands_left(env, work):
             raise NoBackend(
                 f"this codex cannot switch off its {' and '.join(left)}, so it could read your files and was not asked: "
@@ -618,7 +633,7 @@ def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None, *, 
 
 
 @contextmanager
-def codex_env(*, shell: bool = True, tree: Path | None = None) -> Iterator[dict[str, str]]:
+def codex_env(*, shell: bool = True, head: folder_tools.Head | None = None) -> Iterator[dict[str, str]]:
     """The environment of one codex call: a new home folder, with a ``.codex`` that is its ``CODEX_HOME``. They hold what a
     login needs and nothing else: links to :data:`CODEX_LOGIN` and :data:`CODEX_CLOUD_LOGIN`, and a config file with the
     settings of the call and :data:`CODEX_SERVICE` of the user's. Of codex's own variables it keeps
@@ -627,12 +642,12 @@ def codex_env(*, shell: bool = True, tree: Path | None = None) -> Iterator[dict[
     sign, and no setting turns either off as a whole. A renewed login lands in the user's own file: codex follows the link.
 
     In a config file codex passes over a feature that it does not know, on the command line it refuses to start. Without
-    *shell* the model runs no command and opens no picture. *tree*: a folder that it reads with code-intel's own tools."""
+    *shell* the model runs no command and opens no picture. *head*: what it reads with code-intel's own tools."""
     off = (*CODEX_REVIEW_OFF, *(() if shell else CODEX_HANDS))
     service = _codex_service()
     config = CODEX_REVIEW_CONFIG | {"features": dict.fromkeys(off, False)} | service
-    if tree is not None:
-        config["mcp_servers"] = {folder_tools.SERVER: folder_tools.server(tree)}
+    if head is not None:
+        config["mcp_servers"] = {folder_tools.SERVER: folder_tools.server(head)}
     provider = _chosen_provider(service)  # it can name variables that hold a key or a header
     keep = {*CODEX_VARIABLES, provider.get("env_key"), *_table(provider.get("env_http_headers")).values()}
     scratch = ScratchDir.create()  # its removal never follows a link; a TemporaryDirectory can, in older Pythons
@@ -844,16 +859,17 @@ def _no_answer(proc: subprocess.CompletedProcess[str]) -> RuntimeError:
     return NoBackend(f"codex gave no answer, and there is no login in its auth.json: {LOG_IN}")
 
 
-def pick_codex(tree: Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> tuple[str, Complete]:
-    """``(backend name, complete)`` for ``codex``, reading *tree* (the change's head: :func:`export_tree`)."""
+def pick_codex(repo: Path, sha: str, into: Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> tuple[str, Complete]:
+    """``(backend name, complete)`` for ``codex``, reading *repo* at *sha* (:func:`head_of`). *into*: a folder for what that needs."""
     if shutil.which("codex") is None:
         raise NoBackend("the codex backend needs the codex CLI on PATH")
-    return "codex", codex_review_complete(tree, note=note, graph_tools=graph_tools)
+    folder = export_tree(repo, sha, into) if exec_bin() else None  # code runs in files
+    return "codex", codex_review_complete(folder or head_of(repo, sha, into), note=note, graph_tools=graph_tools)
 
 
-def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> Complete:
+def codex_review_complete(files: folder_tools.Head | Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> Complete:
     """``complete`` for ``--backend codex``: the review's prompt, plus :data:`folder_tools.NOTE` (*note*; a prompt of the
-    user's own goes as it is), to a ``codex exec`` that has no shell. It reads *tree* with code-intel's own tools.
+    user's own goes as it is), to a ``codex exec`` that has no shell. It reads *files* with code-intel's own tools.
 
     With *graph_tools* (``--graph-tools``), each call is a draw that also has code-intel's graph as tools, and
     :data:`~code_intel.review.graph_tools.GRAPH_NOTE` says so, whatever the prompt, and every draw's calls are recorded.
@@ -861,19 +877,21 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
     (:func:`code_intel.review.llm.review_context_block`).
 
     With :data:`EVENTS_ENV` set, each call's event stream is kept in that folder. With :data:`EXEC_ENV`, the model has a
-    shell in *tree*, to run code in an environment the caller installed (:data:`CODEX_EXEC_NOTE`)."""
+    shell in *files*, then a folder, to run code in an environment the caller installed (:data:`CODEX_EXEC_NOTE`)."""
     calls = itertools.count(1)
     bin_dir = exec_bin()
+    if isinstance(files, Path) != bool(bin_dir):  # never a shell by mistake
+        raise TypeError("a model that runs code gets a folder, every other one a Head")
 
     def run(prompt: str, model: str, mcp: list[str] | None, tag: str) -> str:
         kept = os.environ.get(EVENTS_ENV)
         events = Path(kept, f"{tag}.jsonl") if kept else None
-        if not bin_dir:
-            return _without_a_shell(prompt, model, timeout=AGENT_TIMEOUT, tree=tree, mcp=mcp, events=events)
+        if not isinstance(files, Path):
+            return _without_a_shell(prompt, model, timeout=AGENT_TIMEOUT, head=files, mcp=mcp, events=events)
         with tempfile.TemporaryDirectory(prefix="code-intel-review-codex-") as out, codex_env() as env:
             os.mkdir(zdotdir := os.path.join(out, "zdotdir"))  # empty: zsh reads no profile that could put another python first
             env |= {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "ZDOTDIR": zdotdir}
-            return _codex_exec(model, prompt, cwd=tree, out=out, env=env, timeout=AGENT_TIMEOUT, mcp=mcp, events=events, execute=True)
+            return _codex_exec(model, prompt, cwd=files, out=out, env=env, timeout=AGENT_TIMEOUT, mcp=mcp, events=events, execute=True)
 
     def complete(prompt: str, model: str) -> str:
         if bin_dir:  # the model is always told where the interpreter is, also with a prompt of the user's own
