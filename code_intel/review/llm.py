@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from code_intel.review import cited
 from code_intel.review.latency import together
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.pack import pack_context
@@ -327,19 +328,32 @@ the bar, each separately (one defect per issue). Then, if you have fewer than {f
 problems in this change until you have {fill}, each with its honest confidence (it may be below 5). Report fewer \
 than {fill} only if the change cannot fail in more ways.{graph}
 
-Answer with one JSON object and nothing else, "walk" first:
+Answer with one JSON object and nothing else{one_line}, "walk" first:
 {{"walk": [{{"symbol": "<function>", "path": "<file>", "callers": "<what callers pass and rely on>", \
 "now": "<what differs now, and through which callee>", "breaks": "<the caller, invariant or state it breaks, or \
 nothing>"}}], "issues": [{{"path": "<file>", "line": <line in the new file, or the old file for removed code>, \
 "symbol": "<function or class>", "what": "<ONE sentence: what goes wrong, and for which input or caller>", \
 "confidence": <0-10>, "new": <true, or false when the base already had it>, \
-"evidence": [{{"kind": "caller|callee|test|diff", "path": "<file>", "line": <line>, "symbol": "<name>", \
-"text": "<the line of code or test that shows it>", "fact": "<the [id] of a listed fact that shows it, if any>"}}], \
+"evidence": [{evidence}], \
 "fix": "<one sentence>"}}]{design_schema}}}
 Confidence: 9-10 = you traced it in the code shown, with a concrete trigger; 7-8 = it needs one reasonable assumption \
 about code not shown; 5-6 = plausible but unverified; below 5 = a suspicion the code shown cannot settle (report it; \
-it is listed last). Copy evidence from {source}, with their paths and lines. List the issues most severe and most \
+it is listed last). {how} List the issues most severe and most \
 certain first, at most {n}.{design_ask} If nothing is wrong, "issues" is []."""
+
+#: How the evidence is written: the code copied, or (*short*, for a model that opens the files itself) its place alone,
+#: in an answer without line breaks. Both spare the model words that the program does not need.
+_COPY = "Copy evidence from {source}, with their paths and lines."
+_COPIED = {
+    "one_line": "",
+    "evidence": '{"kind": "caller|callee|test|diff", "path": "<file>", "line": <line>, "symbol": "<name>", '
+    '"text": "<the line of code or test that shows it>", "fact": "<the [id] of a listed fact that shows it, if any>"}',
+}
+_SHORT = {
+    "one_line": ", all on one line without line breaks or indents",
+    "evidence": f"{cited.PLACE}, ...",
+    "how": cited.HOW.format(source="the diff above"),
+}
 
 #: The prompt's parts that name code-intel; the plain-model control of an evaluation gets the other column, so the two
 #: arms differ in code-intel alone.
@@ -349,13 +363,13 @@ _WITH = {
         "the calling lines, also in files the diff does not touch), the tests that reach it, the graph "
         "checks' findings, and the code of callers and callees outside the diff.",
         "callers": "code-intel lists",
-        "source": "code-intel's facts and the diff above",
+        "how": _COPY.format(source="code-intel's facts and the diff above"),
         "graph": " Treat the graph checks' findings as verified facts; report one only to say what it breaks, in a clearer sentence."
         " If failure requires a specific argument value at function entry, include an optional issue field "
         '"input_claim": {"parameter": "<exact name>", "condition": "none|empty|negative|zero|malformed"}. '
         "Choose one necessary condition. Omit it when uncertain.",
     },
-    False: {"intro": ".", "callers": "you can find", "source": "the diff above", "graph": ""},
+    False: {"intro": ".", "callers": "you can find", "how": _COPY.format(source="the diff above"), "graph": ""},
 }
 
 
@@ -378,14 +392,15 @@ USE_CODE_INTEL = (
 )
 
 
-def issues_prompt(max_issues: int, facts: bool = True, design: bool = False, *, steps: bool = True) -> str:
+def issues_prompt(max_issues: int, facts: bool = True, design: bool = False, *, steps: bool = True, short: bool = False) -> str:
     """The review's question; ``design``: also the design decisions the change makes (:mod:`code_intel.review.design`),
     in the same answer. With code-intel (*facts*), :data:`USE_CODE_INTEL` closes it, unless *steps* is False (the
-    graph tools' note says the same steps)."""
+    graph tools' note says the same steps). *short*: without facts, the answer in as few words as the program needs."""
     from code_intel.review import design as notes
 
     asked = {"design_schema": notes.SCHEMA, "design_ask": notes.ASK.format(n=notes.MAX_NOTES)}
-    text = ISSUES.format(n=max_issues, fill=min(FILL_TO, max_issues), walk=WALK_MAX, **_WITH[facts], **(asked if design else _NO_DESIGN))
+    parts = _WITH[facts] | (_SHORT if short else _COPIED) | (asked if design else _NO_DESIGN)
+    text = ISSUES.format(n=max_issues, fill=min(FILL_TO, max_issues), walk=WALK_MAX, **parts)
     if anchoring():
         text = text.replace(_LINE_SPEC, _ANCHORED_LINE_SPEC, 1)
     return text + USE_CODE_INTEL if facts and steps else text
@@ -589,13 +604,15 @@ def issues_pass(
     description: str = "",
     log: Callable[[str], None] = lambda _m: None,
     graph_tools: bool = False,
+    short: bool = False,
 ) -> Drafts:
     """The model's issues over the diff and code-intel's facts (``facts=False``: the diff alone, the plain-model
     control): every draw's, each place once (the first draw's wording). ``design`` (with facts): also every draw's
     design notes. *checks*: the routed review skills (:func:`code_intel.review.skills.section`); the plain control gets
     none. *graph_tools*: the model has code-intel's graph as tools, and the backend's note
     (:data:`code_intel.review.graph_tools.GRAPH_NOTE`) gives it the steps of :data:`USE_CODE_INTEL`, so the prompt
-    leaves them out: one set of steps. Grounding and severity come after (:mod:`code_intel.review.issues`)."""
+    leaves them out: one set of steps. *short*: with ``facts=False``, the answer names places and copies no code
+    (:func:`issues_prompt`); the code is put beside them here (:mod:`code_intel.review.cited`). Grounding and severity come after (:mod:`code_intel.review.issues`)."""
     from code_intel.review.design import parse_design
 
     if facts and report.context is None:
@@ -634,7 +651,7 @@ def issues_pass(
             diff,
             context,
             reach=reach if facts else "",
-            instructions=issues_prompt(max_issues, facts, design, steps=not graph_tools),
+            instructions=issues_prompt(max_issues, facts, design, steps=not graph_tools, short=short),
             depends=_depends(repo, report, diff),
             checks=checks if facts else "",
             flags=flags,
@@ -662,7 +679,7 @@ def issues_pass(
     if template is not None:  # which prompt went out, so a run can be matched to another harness's prompt
         sent["sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
     report.stats["model_prompt"] = sent
-    out = Drafts()
+    out, lines_of = Drafts(), cited.sides(report, repo) if short else None
     walked: list[list[str]] = []
     timings["prompt_s"] = time.perf_counter() - start
     start = time.perf_counter()
@@ -671,7 +688,8 @@ def issues_pass(
     finally:
         timings["model_s"] = time.perf_counter() - start
     for answer in answers:
-        out.issues += [c for c in parse_issues(answer) if not any(_near(c, d) for d in out.issues)]
+        claims = [cited.placed(c, lines_of) if lines_of else c for c in parse_issues(answer)]
+        out.issues += [c for c in claims if not any(_near(c, d) for d in out.issues)]
         out.design += parse_design(answer) if design else []
         walk = parse_walk(answer)
         out.walk += walk

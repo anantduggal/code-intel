@@ -32,6 +32,10 @@ _RANGE_HELP = """RANGE: A..B (B against A), A...B (B against its merge base with
 tree against A), or nothing (uncommitted changes against HEAD)."""
 
 
+#: What may be said beside ``--backend codex`` and still asks for the model's review alone.
+_ASKS_NOTHING_MORE = {"range_spec", "repo", "fmt", "out_path", "verbose", "cache", "backend", "review_model", "max_issues", "draws", "checker"}
+
+
 def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -> tuple[str, ...]:
     """``--reach-sections``: the names, checked (an unknown one is a usage error)."""
     from code_intel.review.context_sections import parse
@@ -199,7 +203,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                    units_only: bool = False, flags_last: bool = False) -> None:
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
-    severity the evidence decides, its place, one sentence, code-intel's evidence and a fix."""
+    severity the evidence decides, its place, one sentence, code-intel's evidence and a fix. With --backend codex and no
+    option that needs the graph or a severity, codex reads the files itself, and all it says is shown, unranked."""
     from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, CODEX_REACH, EXEC_ENV, NoBackend, ready
 
     started = time.perf_counter()
@@ -229,7 +234,12 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
             click.echo(f"Error: {exc}", err=True)
             sys.exit(2)
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
-    graphs = not plain and not no_graph_context
+    # codex opens the files of the head itself and finds as much without code-intel's facts in its question, for less. Asked
+    # with nothing else, it gets the question alone, and all it says is shown. Every other option works on the graph as before.
+    ctx = click.get_current_context()
+    given = {name for name in ctx.params if ctx.get_parameter_source(name) is not click.core.ParameterSource.DEFAULT}
+    alone = backend == "codex" and checker == "none" and draws == 1 and not given - _ASKS_NOTHING_MORE
+    graphs = not plain and not no_graph_context and not alone
     if run_tests_here:
         # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
         if os.environ.get("GITHUB_ACTIONS") == "true":
@@ -272,9 +282,9 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         _run_tests(repo_path, report, run_tests_here, test_python, test_env, test_image)
     _docs(repo_path, report, docs_roots if docs_context or docs_roots else None)
     _check_facts(report)
-    alone = units and (units_only or no_graph_context)  # the unit review alone; else units add to the whole-change review
+    units_alone = units and (units_only or no_graph_context)  # the unit review alone; else units add to the whole-change review
     reach, block = (_reach_peers(report, reach_tokens, reach_sections, reach_order, packages, peers)
-                    if with_reach or (not no_model and not alone) else (None, None))
+                    if with_reach or (not no_model and not units_alone and not alone) else (None, None))
     if llm:
         _llm_pass(repo_path, report, log, model=llm_model, reach=reach or "", max_findings=llm_findings,
                   draws=llm_draws)
@@ -282,7 +292,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     if (with_skills or time_budget is not None) and not plain and not no_model:
         routed = _plan(repo_path, report, draws, checker, time_budget, started)
     told = Path(description).read_text() if description and description != "-" else ""
-    if alone and not no_model:
+    if units_alone and not no_model:
         answer = _unit_answer(repo_path, report, backend, model=review_model, draws=draws, checker=checker, log=log,
                               graph=not no_graph_context, packages=packages if package_contracts else None, peers=peers,
                               description=told)
@@ -305,7 +315,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                          max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
                          checks=routed.checks if routed else "",
                          template=prompt_file.read_text() if prompt_file else None, graph_tools=graph_tools,
-                         description=told, extra=units_ran)
+                         description=told, extra=units_ran, alone=alone)
     except (Exception, SystemExit):
         if units_ran is not None:  # the unit calls end with the review, never after it
             with contextlib.suppress(Exception, SystemExit):
@@ -313,7 +323,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         raise
     if units_ran is not None:
         _record_units(report, units_ran())
-    if routed is None or _admit(report, answer, routed, started):
+    if not alone and (routed is None or _admit(report, answer, routed, started)):
         checking = time.perf_counter()
         _check(repo_path, report, answer, None if no_model else checker, reviewer="codex" if backend == "codex" else "claude",
                none="one model reviews with --backend codex; --checker claude has Claude check it" if unnamed else "--checker none")
@@ -410,16 +420,17 @@ def _describe(repo: Path, report: Report, description: str | None) -> None:
 
 def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int, draws: int,
             plain: bool, design: bool, log: Callable[[str], None], checks: str = "", template: str | None = None,
-            description: str = "", graph_tools: bool = False, extra: Callable[[], Any] | None = None) -> Answer:
+            description: str = "", graph_tools: bool = False, extra: Callable[[], Any] | None = None, alone: bool = False) -> Answer:
     """The review's answer; *backend* None: code-intel's checks alone. *extra*: waits for the unit review, which runs
     meanwhile; its claims are added to the drafts after the whole-change ones, each place once (a whole-change draft's
     wording first). A model that cannot answer is an error with its
     reason, never a quiet fall back to the checks alone. ``design``: the model also names the change's design
     decisions (the Design notes). ``graph_tools``: the codex model can call code-intel's graph while it reviews
-    (:mod:`code_intel.review.graph_tools`); what each draw called goes into the report's stats."""
+    (:mod:`code_intel.review.graph_tools`); what each draw called goes into the report's stats. ``alone``: the question
+    without code-intel's facts, and every claim as the model made it (:func:`code_intel.review.issues.as_said`)."""
     from code_intel.review.backend import NoBackend, export_tree, pick, pick_agent, pick_codex
     from code_intel.review.graph_tools import GraphTools
-    from code_intel.review.issues import answer
+    from code_intel.review.issues import answer, as_said
     from code_intel.review.linemap import git_diff
     from code_intel.review.llm import issues_pass
     from code_intel.review.price import counted
@@ -439,7 +450,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
             else:
                 name, complete = pick(backend)
             drafts = issues_pass(repo, report, counted(complete, _calls(report)), model=model, reach=reach, max_issues=max_issues, draws=draws,
-                                 facts=not plain, design=design, checks=checks, template=template, description=description,
+                                 facts=not (plain or alone), short=alone, design=design, checks=checks, template=template, description=description,
                                  log=log, graph_tools=tools is not None)
             if tools is not None:
                 report.stats.update(tools.stats())
@@ -450,6 +461,8 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
         click.echo(f"Error: the model review failed ({type(exc).__name__}: {exc}); --no-model runs code-intel's "
                    "checks alone", err=True)
         sys.exit(2)
+    if alone:
+        return as_said(report, drafts.issues, f"{model} via {name}")
     diff = git_diff(repo, report.base_sha, report.head_sha) if plain else None  # the control's diff-only grounding
     if extra is not None:
         from code_intel.review.llm import _near

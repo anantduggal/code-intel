@@ -41,6 +41,9 @@ if TYPE_CHECKING:
     from code_intel.review.model import Finding, Report
 
 SEVERITIES = ("blocker", "major", "minor", "pre-existing")
+#: The severity of an issue that nobody graded: the graph decides one, and this review did not ask it (:func:`as_said`).
+UNRANKED = "unranked"
+OLDER = "It was so before this change."
 
 #: Graph rules whose findings are proof, and why. A rule joins with a measured DEV precision >= 0.9 over n >= 20.
 PROVEN_RULES: dict[str, str] = {
@@ -68,6 +71,7 @@ class Cite:
     symbol: str = ""
     fact: str = ""
     proof: bool = False  # the fact is proved (a test run, a call that no longer binds): what makes an issue a blocker
+    side: str = ""  # "LEFT": the line is the base's; "" the head's, as for an issue
 
 
 @dataclass
@@ -93,6 +97,9 @@ class Issue:
             row.pop("input_claim")
         if not self.side:
             row.pop("side")  # the head's line, as every issue had before
+        for cite in row["evidence"]:
+            if not cite["side"]:
+                cite.pop("side")
         if not self.fix_at:
             row.pop("fix_at")
         return row
@@ -120,7 +127,7 @@ class Answer:
 
     def counts(self) -> dict[str, int]:
         c = Counter(i.severity for i in self.issues)
-        return {s: c[s] for s in SEVERITIES[:3]}
+        return {s: c[s] for s in (*SEVERITIES[:3], *([UNRANKED] if c[UNRANKED] else []))}
 
     def headline(self) -> str:
         """The line a reader sees first: how many issues of each severity, or plainly that there are none."""
@@ -128,11 +135,13 @@ class Answer:
         found = sum(c.values())
         if not found:
             return "No issues found"
+        if c.get(UNRANKED):
+            return f"{found} issue{'s' * (found != 1)}, in the order the model gave them"
         return f"{found} issue{'s' * (found != 1)}: {c['blocker']} blocker, {c['major']} major, {c['minor']} minor"
 
     def verdict(self) -> str:
         c = self.counts()
-        return "changes-requested" if c["blocker"] or c["major"] else "needs-attention" if c["minor"] else "no-issues"
+        return "changes-requested" if c["blocker"] or c["major"] else "needs-attention" if c["minor"] or c.get(UNRANKED) else "no-issues"
 
     def checked(self, done: Checked) -> None:
         """Stage 4's outcome: every issue kept, the disputed and the unreachable after the others, and the ones the
@@ -207,6 +216,15 @@ def answer(
         out.notes += unfound
     out.issues, out.pre_existing = _ranked(issues)
     return out
+
+
+def as_said(report: Report, claims: list[dict[str, object]], model: str) -> Answer:
+    """Every claim of a model that read the repository itself, in its own order: none graded, moved or left out. One the
+    model calls older than the change says so."""
+    issues = [_plain(raw) for raw in claims]
+    for issue, raw in zip(issues, claims, strict=True):
+        issue.severity, issue.why = UNRANKED, OLDER if raw.get("new") is False else ""
+    return Answer(issues=issues, notes=list(report.notes), model=model, claims=len(claims))
 
 
 def _plain_answer(report: Report, claims: list[dict[str, Any]], model: str, diff: Diff | None) -> Answer:
@@ -538,6 +556,7 @@ def _plain(raw: dict[str, Any]) -> Issue:
             str(e.get("path", "")),
             e.get("line") if isinstance(e.get("line"), int) else None,
             str(e.get("symbol", "")),
+            side="LEFT" if e.get("side") == "LEFT" else "",
         )
         for e in raw.get("evidence") or []
         if isinstance(e, dict)
