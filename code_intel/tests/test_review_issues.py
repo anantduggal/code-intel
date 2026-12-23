@@ -219,6 +219,30 @@ def test_the_prompt_lists_what_depends_on_the_change_from_the_graph_and_the_cont
     assert "- shop/api.py:5: return total(items) + 1" in plain and "code-intel" not in plain
 
 
+def test_the_callers_in_the_question_come_from_one_search_however_many_functions_change(shop, monkeypatch):
+    """It was one search a changed function, each through every Python file, for the first forty lines alone."""
+    from code_intel.review import word_search
+
+    shop.write("shop/cart.py", "".join(f"def f_{n}(x):\n    return x\n\n\n" for n in range(60)))
+    shop.write("shop/use.py", "from shop.cart import f_1, f_7\n\n\ndef both():\n    return f_1(1) + f_7(f_1(2))\n")
+    shop.commit("many")
+    shop.write("shop/cart.py", "".join(f"def f_{n}(x, y=0):\n    return x\n\n\n" for n in range(60)))
+    shop.write("shop/use.py", "\nfrom shop.cart import f_1, f_7\n\n\ndef both():\n    return f_1(1) + f_7(f_1(2))\n")  # not committed
+    word_search._knows_perl()  # asked before, once for all searches
+    searches, real = [], word_search.git
+    monkeypatch.setattr(word_search, "git", lambda repo, *args, **kw: searches.append(args[0]) or real(repo, *args, **kw))
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls)
+    done = CliRunner().invoke(cli, ["review", "--repo", str(shop.path), "--backend", "codex"])
+    assert done.exit_code == 0, done.stderr
+    told = calls[0]["prompt"].partition("(git grep")[2]
+    rows = [line for line in told.splitlines() if line.startswith("- ")]
+    use = "return f_1(1) + f_7(f_1(2))"
+    names = "from shop.cart import f_1, f_7"
+    assert rows[:4] == [f"- shop/use.py:2: {names}", f"- shop/use.py:6: {use}"] * 2  # as they stand in the folder
+    assert searches.count("grep") == 1
+
+
 def test_codex_names_places_and_the_review_puts_the_code_beside_them(shop, monkeypatch):
     calls: list[dict[str, Any]] = []
     _codex_and_claude(monkeypatch, calls, issues=[CALLER | {"evidence": ["caller shop/api.py:5 checkout", "diff shop/cart.py:3"]}])

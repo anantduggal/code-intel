@@ -38,7 +38,6 @@ from __future__ import annotations
 import ast
 import logging
 import re
-import subprocess
 import time
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
@@ -49,7 +48,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.review.checks import is_test_path
-from code_intel.review.snapshot import WORKTREE, git
+from code_intel.review.word_search import lines_with
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context
@@ -62,7 +61,6 @@ SITES_PER_NAME = 4
 MAX_TOKENS = 1_200  # the fields part's cap: the peers block shares the reach context's budget with the code
 MAX_FILES = 400  # files whose syntax trees are read for sites, in a fixed order: the only cap on what is read
 GUARD_SECONDS = 300.0  # a hard safety only, never a budget: past it no new file is read, and that is logged
-GIT_TIMEOUT = 20.0
 LINE_CHARS = 160
 _KEY = re.compile(r"[A-Za-z_][\w.\-]{1,63}")
 _KEY_CALLS = {"get": "read", "pop": "read", "setdefault": "write"}
@@ -71,7 +69,6 @@ _STORE_CALLS = frozenset({"dict", "create", "update", "values", "get_or_create",
 _SELECT_CALLS = frozenset({"filter", "filter_by", "exclude", "get"})
 VERBS = {"read": "reads", "write": "writes", "declare": "declares"}
 _SHOWN = {"attribute": ".{}", "key": '["{}"]', "keyword": "{}=", "field": "{}"}
-_GIT_ERRORS = (subprocess.TimeoutExpired, OSError, RuntimeError, ValueError)
 
 
 @dataclass(frozen=True)
@@ -375,28 +372,13 @@ def _way(t: Touch, u: Use, changed: frozenset[str]) -> int:
 
 
 def _grep(snap: Snapshot, names: list[str]) -> dict[str, set[int]] | None:
-    """The lines of each Python file of *snap* that hold one of *names* as a word, by path; None when git cannot
-    search it (no repository)."""
+    """The lines of each Python file of *snap* that hold one of *names* as a word, by path; None when it is
+    in no repository, so that git cannot search it."""
     if snap.repo is None or not snap.sha or snap.sha.startswith("-"):
         return None
-    if not names:
-        return {}
-    rev = [] if snap.sha == WORKTREE else [snap.sha]
-    args = ["grep", "-n", "-I", "-w", "-F", "-z", *(a for n in names for a in ("-e", n)), *rev, "--", "*.py"]
-    try:
-        out = str(git(snap.repo, *args, check=False, timeout=GIT_TIMEOUT))
-    except _GIT_ERRORS:
-        return None
-    return _hits(out, f"{snap.sha}:" if rev else "")
-
-
-def _hits(out: str, prefix: str) -> dict[str, set[int]]:
-    """``git grep -n -z`` rows (``[<rev>:]path NUL line NUL text``) as path -> line numbers."""
     hits: defaultdict[str, set[int]] = defaultdict(set)
-    for row in out.splitlines():
-        parts = row.split("\0", 2)
-        if len(parts) == 3 and parts[1].isdigit():
-            hits[parts[0].removeprefix(prefix)].add(int(parts[1]))
+    for path, line, _ in lines_with(snap.repo, snap.sha, names, "*.py"):
+        hits[path].add(line)
     return hits
 
 
