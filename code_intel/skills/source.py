@@ -62,7 +62,7 @@ _QUOTES: Mapping[str, tuple[str, ...]] = defaultdict(lambda: ('"', "'", "`"), {"
 #: Languages where ``//`` and ``/*`` start a comment anywhere on a line (in Python ``//`` divides).
 _SLASH_COMMENTS = frozenset(
     {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".go", ".java", ".rs", ".kt", ".kts", ".scala", ".c", ".h"}
-    | {".cc", ".cpp", ".hpp", ".cs", ".swift", ".php", ".dart"}
+    | {".cc", ".cpp", ".hpp", ".cs", ".swift", ".php", ".dart", ".vue", ".svelte"}
 )
 
 

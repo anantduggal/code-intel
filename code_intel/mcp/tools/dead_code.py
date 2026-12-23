@@ -40,8 +40,11 @@ LANGUAGE_OF_SUFFIX: dict[str, str] = {
     ".go": "go", ".rs": "rust", ".java": "java",
     ".c": "c", ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".c++": "cpp", ".hh": "cpp", ".hpp": "cpp", ".hxx": "cpp",
 }
-#: A `.h` header is read as C or as C++, as its repository is: either filter takes it.
-EITHER_OF_SUFFIX: dict[str, frozenset[str]] = {".h": frozenset({"c", "cpp"})}
+#: A `.h` header is read as C or as C++, as its repository is, and a component file as TypeScript or JavaScript, as its script is: either
+#: filter takes it.
+EITHER_OF_SUFFIX: dict[str, frozenset[str]] = {
+    ".h": frozenset({"c", "cpp"}), ".vue": frozenset({"typescript", "javascript"}), ".svelte": frozenset({"typescript", "javascript"}),
+}
 LANGUAGES = frozenset(LANGUAGE_OF_SUFFIX.values())
 #: The old monorepo-shaped ``scope`` values, kept working for one release: be -> Python, fe -> TS/JS.
 LEGACY_SCOPE: dict[str, frozenset[str] | None] = {

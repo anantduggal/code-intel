@@ -173,7 +173,7 @@ class Requests:
         if not _may_be_address(text):
             return
         line = walker.line_of(call)
-        place = (walker.m.path, line, call.start_point[1] + 1, walker.owner(line))
+        place = (walker.m.path, line, walker.written_at(call)[1] + 1, walker.owner(line))
         self.found.append(Request(method, Address.read(text), *place, settable, tuple(sorted(self._unsure))))
 
     def _opened(self, walker: _Walker, call: Node, arguments: list[Node]) -> tuple[str, str] | None:
