@@ -95,7 +95,7 @@ rust-analyzer index of the default features does not see. The calls phase takes 
 ## Limits
 
 - **Items behind every `cfg` gate are kept, with the gate in `metadata.cfg`.** The index does not depend on the
-  platform. Two items with one name under different gates are both kept; the second gets a `#line` id suffix.
+  platform. Items with one name under different gates keep separate IDs, numbered `#2`, `#3` and so on in file order.
 - **Only test-generating macros are expanded.** Items made by other `macro_rules!`, by proc macros or by
   `include!` of build output are not in the graph.
 - **Visibility is not checked.** Code that compiles only names items it can see.

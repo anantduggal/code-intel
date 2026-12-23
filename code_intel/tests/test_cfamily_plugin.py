@@ -357,8 +357,8 @@ def test_prototypes_and_extern_declarations_are_not_definitions(graph) -> None:
 
 def test_twins_in_two_branches_carry_their_conditions(graph) -> None:
     first = _node(graph, "src/cart.c:sep:Function")
-    else_line = _line("src/cart.c", 'return "/"')
-    second = _node(graph, f"src/cart.c:sep#{else_line}:Function")
+    second = _node(graph, "src/cart.c:sep#2:Function")
+    assert second.start_line == _line("src/cart.c", 'return "/"')
     assert first.metadata["cfg"] == ["defined(_WIN32)"]
     assert second.metadata["cfg"] == ["!(defined(_WIN32))"]
 
@@ -553,7 +553,8 @@ def test_macro_made_test_cases_are_named_by_their_arguments(graph) -> None:
 def test_an_all_caps_class_keeps_its_constructors(graph) -> None:
     # a constructor has no return type either, and a class may be named in capitals: it is still a constructor
     assert _node(graph, "tests/store_test.cc:DB::DB:Method")
-    assert _node(graph, f"tests/store_test.cc:DB::DB#{_line('tests/store_test.cc', 'DB(const DB&)')}:Method")
+    copy = _node(graph, "tests/store_test.cc:DB::DB#2:Method")
+    assert copy.start_line == _line("tests/store_test.cc", "DB(const DB&)")
 
 
 # -- files ---------------------------------------------------------------------------------------------------------------
