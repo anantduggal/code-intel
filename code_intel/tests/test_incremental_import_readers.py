@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -35,10 +36,12 @@ def traced(monkeypatch: pytest.MonkeyPatch) -> list[set[str]]:
     seen: list[set[str]] = []
     real = refresh.trace_calls
 
-    def spy(graph: KnowledgeGraph, symbols: SymbolTable, root: Path, changed_files: Iterable[str] | None = None) -> KnowledgeGraph:
+    def spy(
+        graph: KnowledgeGraph, symbols: SymbolTable, root: Path, changed_files: Iterable[str] | None = None, **more: Any
+    ) -> KnowledgeGraph:
         files = set(changed_files or ())
         seen.append(files)
-        return real(graph, symbols, root, changed_files=files)
+        return real(graph, symbols, root, changed_files=files, **more)
 
     monkeypatch.setattr(refresh, "trace_calls", spy)
     return seen

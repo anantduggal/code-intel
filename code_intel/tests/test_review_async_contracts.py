@@ -7,6 +7,7 @@ import pytest
 from code_intel.review.engine import review
 from code_intel.review.model import Finding, Report
 from code_intel.review.pack import pack_context
+from pipeline.checker import native_program
 
 _SYNC = "def price():\n    return 12\n"
 _ASYNC = "async " + _SYNC
@@ -41,6 +42,23 @@ def test_async_change_cites_sync_and_async_users_outside_the_diff(git_repo):
     assert finding.evidence[1].note.startswith("async caller")
     assert "shop/cart.py:4" in finding.title
     assert finding.title in pack_context(report, report.context)
+
+
+@pytest.mark.skipif(native_program("python") is None, reason="pyrefly is not installed")
+@pytest.mark.parametrize(
+    ("client", "lines"),
+    [
+        (_IMPORT + "def total():\n    return price() + 1\n", [3]),
+        ("from shop.catalog import Catalog\ndef total(c: Catalog):\n    return c.price() + 1\n", [3]),
+        ("from shop.catalog import Catalog, Fixed\ndef total(c: Catalog | Fixed):\n    return c.price() + 1\n", []),  # one of two
+    ],
+)
+def test_a_call_that_the_type_checker_linked_is_read_too(git_repo, monkeypatch, client, lines):
+    monkeypatch.setenv("CODE_INTEL_CHECKER", "1")
+    before = _SYNC + "class Catalog:\n    def price(self):\n        return 12\nclass Fixed:\n    def price(self):\n        return 1\n"
+    after = _ASYNC + before.removeprefix(_SYNC).replace("def price", "async def price", 1)
+    findings = _async_findings(_review(git_repo, before, after, client))
+    assert [e.line for finding in findings for e in finding.evidence] == lines
 
 
 def test_sync_change_flags_only_the_awaited_call(git_repo):

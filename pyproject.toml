@@ -66,6 +66,8 @@ dev = [
     "ruff==0.14.14",
     # eval/jedi_calls.py grades CALLS edges against Jedi (MIT); never needed at runtime
     "jedi>=0.19",
+    # The type checker that a build asks for Python's links (docs/decisions/0165); its reports have no fixed form, so one version
+    "pyrefly==1.5.3",
     "code-intel[all]",
 ]
 

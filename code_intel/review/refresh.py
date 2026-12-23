@@ -74,6 +74,7 @@ def _state(base: KnowledgeGraph) -> SourceState:
         _import_sources=base._import_sources.copy(),
         _type_sources=base._type_sources.copy(),
         _import_digests=base._import_digests.copy(),
+        _checked=base._checked.copy(),
     )
     symbols = SymbolTable()
     for node in base.iter_nodes():

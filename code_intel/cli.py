@@ -51,6 +51,7 @@ from code_intel.synthesis.index import FeatureIndex
 from code_intel.synthesis.prompts import format_context_for_llm
 from code_intel.synthesis.store import FeatureStore, _chunk_markdown_sections, write_feature_doc
 from code_intel.synthesis.synthesizer import DEFAULT_MODEL, TOKEN_BUDGET, synthesize_feature, synthesize_parallel
+from pipeline import checker
 from pipeline.api_client_mapper import match_api_calls
 from pipeline.build_memory import build_collection_interval
 from pipeline.community import detect_communities
@@ -707,6 +708,7 @@ def _build_into(
     manifest_out.pickle_checksum = pickle_checksum
     manifest_out.path_filter = scan.fingerprint()
     manifest_out.languages_off = sorted(disabled)
+    manifest_out.checkers = checker.asked()
     manifest_out.inputs_digest = digest
     manifest_out.looked_for = noted()
     manifest_out.read_files = source_states(scan, repo_path, frontend_root, ts.real_paths, noted())
