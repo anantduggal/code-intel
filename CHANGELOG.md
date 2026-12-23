@@ -603,6 +603,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A build reads a new file before anybody has run `git add`.** It read only what git tracks, so the calls in a file just written were
+  missing from every answer. What git ignores is still left out. `.code-intel/` has a `.gitignore` of its own now, so git and the
+  build leave the graph itself out.
 - **The explorer's page is checked with every change to it.** The page lies in the repository as it was built, and nothing compared it
   with its source or ran its tests. GitHub now does both, so a page that nobody built again cannot be released.
 - **Every command works in any folder of a repository, on the graph of the repository it is about.** Typed below the top, `code-intel build`
