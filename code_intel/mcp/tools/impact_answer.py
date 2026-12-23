@@ -6,7 +6,7 @@ The traversal is ``impact._batch_bfs`` (reverse CALLS, confidence tiers); this m
 2. the production code affected, most certain first (then the fewest hops), grouped by file, with names that the
    other tools accept back;
 3. the tests to run, as files;
-4. how complete the answer is: "no callers found" is not proof of safety, and a depth cut makes it a lower bound.
+4. how complete the answer is: "no callers found" is not proof of safety, and a depth that was asked for makes it a lower bound.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from search.text_repr import resolve_source_path
 #: Production symbols and test files listed by default; include=["all"] lists every symbol and test.
 _DEFAULT_SHOWN = 15
 _DEFAULT_TEST_FILES = 10
-_DEFAULT_DEPTH = 3
 #: Callees by depth: deepest walk, most listed, and lines of each callee's code shown.
 MAX_CALLEE_DEPTH = 3
 _CALLEES_SHOWN = 30
@@ -95,7 +94,7 @@ def _by_file(symbols: list[dict[str, Any]], cases: set[str] | None = None) -> li
 def format_impact_answer(
     node_id: str,
     adapter: Any,
-    max_depth: int = _DEFAULT_DEPTH,
+    max_depth: int | None = None,
     staleness_header: str = "",
     symbols: Any = None,
     include: list[str] | None = None,
@@ -138,7 +137,7 @@ def format_impact_answer(
     everything = include is not None and "all" in include
     shown = prod if everything else prod[:_DEFAULT_SHOWN]
     parts += _by_file(shown)
-    depth = f", max_depth={max_depth}" if max_depth != _DEFAULT_DEPTH else ""
+    depth = f", max_depth={max_depth}" if max_depth is not None else ""
     all_of_it = f'`impact(symbol="{node_id}"{depth}, include=["all"])`'
     if len(prod) > len(shown):
         parts.append(f"… {_n(len(prod) - len(shown), 'more production symbol')}: {all_of_it}")
@@ -153,6 +152,8 @@ def format_impact_answer(
             left += [f"{_n(len(cases), 'test')} by file and line"] if cases else []
             parts += [f"… {', and '.join(left)}: {all_of_it}"] if left else []
 
+    if max_depth is None:
+        return "\n".join(parts)
     # Code that builds the object is "direct" but was found one hop further, so at 2 hops its callers were not searched.
     last = (1, 2) if max_depth == 2 else (max_depth,)
     deepest = [s["id"] for s in affected if s["depth"] in last]
@@ -160,7 +161,7 @@ def format_impact_answer(
     if _more_callers_beyond(adapter, deepest, searched):
         parts.append(
             f"\nLower bound: the search stopped at {max_depth} hops and there are callers beyond; "
-            f'`impact(symbol="{node_id}", max_depth={max_depth + 2})` goes further.'
+            f'`impact(symbol="{node_id}")` searches to the end.'
         )
     return "\n".join(parts)
 

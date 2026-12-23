@@ -98,7 +98,8 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
     total = sum(c.values())
     out.markup(f"[bold]Impact of {s.get('kind', '')} {s.get('qualified_name') or s.get('name')}[/]  [dim]{loc(s)}[/]")
     summary = "  ".join(f"{n} {TIER_LABEL[k].lower()}" for k, n in c.items() if n)
-    out.line(f"{total} dependents (depth {d['depth']})" + (f": {summary}" if summary else ""))
+    within = "" if d["depth"] is None else f" within {d['depth']} hop{'' if d['depth'] == 1 else 's'}"
+    out.line(f"{total} dependents{within}" + (f": {summary}" if summary else ""))
     if total == 0 and not s.get("is_test"):
         note = "No dependents in the graph. Dynamic dispatch, string lookups and callers outside this repo are not tracked."
         if "public_api" in (s.get("alive_reason") or "") or "exported" in (s.get("alive_reason") or ""):

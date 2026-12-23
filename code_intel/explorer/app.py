@@ -62,7 +62,7 @@ from code_intel.mcp.tools.detect_changes import format_detect_changes
 from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.mcp.tools.feature_context import register_feature_context_tool
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _batch_callees
-from code_intel.mcp.tools.impact_answer import format_callees, format_impact_answer
+from code_intel.mcp.tools.impact_answer import MAX_CALLEE_DEPTH, format_callees, format_impact_answer
 from code_intel.mcp.tools.link_doc import register_link_doc_tool
 from code_intel.mcp.tools.list_features import register_list_features_tool
 from code_intel.mcp.tools.query import format_query_results
@@ -379,7 +379,7 @@ def register_tools(
 
     @mcp.tool(description=IMPACT_DESCRIPTION, structured_output=False)
     async def impact(
-        symbol: str, max_depth: int = 3, include: list[str] | None = None, direction: str = "callers"
+        symbol: str, max_depth: int | None = None, include: list[str] | None = None, direction: str = "callers"
     ) -> str | CallToolResult:
         if direction not in ("callers", "callees", "both"):
             return tool_error(Status.BAD_INPUT, f"direction is callers, callees or both, not {direction!r}")
@@ -393,7 +393,8 @@ def register_tools(
                 symbols=search_engine.symbols if search_engine is not None else None, include=include,
             ))
         if direction != "callers":
-            parts.append(format_callees(r.node_id, graph, max_depth, "" if parts else staleness_header, roots=roots))
+            depth = MAX_CALLEE_DEPTH if max_depth is None else max_depth
+            parts.append(format_callees(r.node_id, graph, depth, "" if parts else staleness_header, roots=roots))
         return marked(r.message + "\n\n".join(parts))
 
     if review is not None:

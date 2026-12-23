@@ -65,8 +65,9 @@ def sort_affected(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                                        r.get("file_path") or "", r.get("start_line") or 0))
 
 
-def impact_data(adapter: Any, node_id: str, depth: int = 3) -> dict[str, Any]:
-    """Blast radius of one symbol: dependents by tier, what it calls, the tests and files most likely involved."""
+def impact_data(adapter: Any, node_id: str, depth: int | None = None) -> dict[str, Any]:
+    """Blast radius of one symbol: dependents by tier, what it calls, the tests and files most likely involved. ``depth``: the
+    hops to follow, all of them without it."""
     seed = node_info(adapter, node_id)
     tiers = _batch_bfs(adapter, node_id, depth)
     callees = _batch_callees(adapter, node_id)
