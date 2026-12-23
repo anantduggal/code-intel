@@ -227,6 +227,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript or JavaScript variable that is set again stands for what it holds where it is read.** After `let x = new Shop();
+  x = new Order()`, `x.save()` was linked to `Shop.save`, for certain; now it leads to `Order.save`. Where only some runs set it
+  again, in a branch, a loop or a function that something else calls, both are possible links. A variable that is declared first
+  and set later, `let app; app = new App()`, had no link and has one. Existing graphs are rebuilt once.
 - **Python: a call on a value declared as a base class reaches the methods of its subclasses, wherever the type stands.** For
   `load() -> Store`, `load().save()` led to `Store.save` only, so nobody seemed to call `Disk.save`. The same held for a field, a
   property, an item of a list, a loop and a chain; only a parameter had both links.
