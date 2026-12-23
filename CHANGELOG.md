@@ -224,6 +224,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel review` works in every folder of a repository.** Typed below the top folder, it stopped with "is not a git
+  repository". It now reviews the whole change, as it does at the top; `review-context` and `review-blast` do so too. Where a folder
+  is in no repository, or git does not open it, the error has git's own reason.
 - **An answer that cannot be read is no longer taken for a clean review.** When the model's answer was cut off, was plain
   prose or held no list of issues, `code-intel review` said "No issues found" and ended with 0, also with `--fail-on`.
   Now it ends with 2 and shows how the answer ended. An empty list is still an answer: the model found nothing. The same holds
