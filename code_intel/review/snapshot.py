@@ -29,8 +29,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Self
 
 from code_intel.gitref import unknown
-from code_intel.graph import KnowledgeGraph
-from code_intel.review.cache_versions import GraphReader, compatible_versions
+from code_intel.graph import GraphReader, KnowledgeGraph
+from code_intel.review.cache_versions import compatible_versions
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.sources import WORKTREE, Snapshot
 from code_intel.review.sources import read_blob as read_blob
@@ -283,7 +283,7 @@ class SnapshotBuilder:
             raise RuntimeError(f"building the graph of {sha[:12]} failed (rc {proc.returncode}): "
                                f"{err.decode(errors='replace').strip()[-400:]}")
         with open(work / "side.pickle", "rb") as f:
-            return pickle.load(f)
+            return GraphReader(f).load()
 
     def _in_turn(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         sides: list[Snapshot] = []

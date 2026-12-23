@@ -39,7 +39,7 @@ from code_intel.freshness.refresh import inputs_digest, matching_revision, refre
 from code_intel.freshness.revisions import BuildLocked, Revision, RevisionStore, resolve_graph
 from code_intel.freshness.status import record_update
 from code_intel.git_settings import for_reading
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
 from code_intel.repo_config import find_config
 from code_intel.scip.cli import register as register_scip
@@ -940,7 +940,10 @@ def check(
         pickle_path = resolve_graph(path).parent / "graph.pickle"
         if not pickle_path.exists():
             _fail(f"{pickle_path} not found.", f"build the graph first: code-intel build --repo <repo> --db {path}", code=2)
-        graph, _ = KnowledgeGraph.deserialize(pickle_path)
+        try:
+            graph, _ = KnowledgeGraph.deserialize(pickle_path)
+        except UnreadableGraph as exc:
+            _fail(f"{pickle_path} cannot be read: {exc}.", f"build the graph again: code-intel build --repo <repo> --db {path}", code=2)
         return graph
 
     graph = _load(db)
@@ -1017,7 +1020,11 @@ def docs(
         include_tests=include_tests, git=not no_git, only=modules, frontend_root=Path(frontend).resolve() if frontend else None,
         dry_run=dry_run or check,
     )
-    result = generate_docs(load_graph(db_path), repo_path, out_dir, opts)
+    try:
+        graph = load_graph(db_path)
+    except UnreadableGraph as exc:
+        _fail(f"{db_path.parent / 'graph.pickle'} cannot be read: {exc}.", f"build it again: code-intel build --repo {repo} --db {db_path}")
+    result = generate_docs(graph, repo_path, out_dir, opts)
     if as_json:
         data = result.to_json()
         # page paths are relative to the output folder; out_rel joins them to repo-relative links (a PR comment's)

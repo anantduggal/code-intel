@@ -339,6 +339,7 @@ CURSOR_HEADER = ("---\ndescription: When to use the code-intel graph tools inste
 
 def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -> list[Change]:
     from code_intel.agent.grep_index import build_index, default_index, graph_pickle, index_is_fresh
+    from code_intel.graph import UnreadableGraph
 
     db_abs = (Path(db) if Path(db).is_absolute() else repo / db).resolve()
     index = default_index(db_abs)
@@ -358,7 +359,10 @@ def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -
     else:
         existed = index.exists()
         if not dry_run:
-            info = build_index(db_abs, repo, index, python=python)
+            try:
+                info = build_index(db_abs, repo, index)
+            except UnreadableGraph as exc:
+                return [Change(settings, "refused", f"the stored graph cannot be read ({exc}): run `code-intel build`, then setup again")]
             detail = f"grep-hook index: {info['defs']} defs, {info['calls']} calls, {info['build_s']} s"
         else:
             detail = "grep-hook index"

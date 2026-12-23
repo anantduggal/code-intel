@@ -13,8 +13,16 @@ def is_nested_def(node_id: str, kind: str) -> bool:
     return "." in node_id.rsplit(":", 2)[1]
 
 
+class Sealed(type):
+    """The class of a class that a stored graph may hold objects of. A pickle can also give a state to the class itself, and
+    that would stay in the process; it asks for ``__setstate__`` first, which objects of these classes do not have."""
+
+    def __setstate__(cls, _state: object) -> None:
+        raise TypeError(f"a stored graph may not change {cls.__name__} itself")
+
+
 @dataclass
-class Node:
+class Node(metaclass=Sealed):
     """A node in the knowledge graph representing a code entity."""
 
     id: str  # Composite: {file_path}:{symbol_name}:{kind}
@@ -37,7 +45,7 @@ class Node:
 
 
 @dataclass
-class Edge:
+class Edge(metaclass=Sealed):
     """A directed edge in the knowledge graph representing a relationship between code entities."""
 
     source_id: str

@@ -519,7 +519,7 @@ def ensure_hook_index(py: str, gdb: Path, export: Path) -> Path:
     if idx.exists() and pk.exists() and idx.stat().st_mtime_ns >= pk.stat().st_mtime_ns:
         return idx
     r = subprocess.run(
-        [py, "-P", "-m", "code_intel.agent.grep_index", "--db", str(gdb), "--repo", str(export), "--out", str(idx), "--python", py],
+        [py, "-P", "-m", "code_intel.agent.grep_index", "--db", str(gdb), "--repo", str(export), "--out", str(idx)],
         capture_output=True,
         text=True,
         cwd=str(gdb.parent),
