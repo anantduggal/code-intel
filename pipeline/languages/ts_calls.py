@@ -40,28 +40,18 @@ from pipeline.ts_modules import below
 from pipeline.ts_parser import is_hook_name
 from pipeline.ts_recover import POSTFIX, parse_ts, prefixed
 from pipeline.ts_recover import called as _called
+from pipeline.ts_scopes import CLASSES as _CLASSES
+from pipeline.ts_scopes import DECLARATIONS as _DECLARATIONS
+from pipeline.ts_scopes import FUNCTIONS as _FUNCTIONS
+from pipeline.ts_scopes import NO_CALLS as _NO_CALLS
+from pipeline.ts_scopes import block_names as _block_names
+from pipeline.ts_scopes import names_bound_by
+from pipeline.ts_scopes import parameters as _parameters
+from pipeline.ts_scopes import pattern_names as _pattern_names
+from pipeline.ts_scopes import var_names as _var_names
 
 logger = logging.getLogger(__name__)
 
-_FUNCTIONS = frozenset(
-    {
-        "function_declaration",
-        "generator_function_declaration",
-        "function_expression",
-        "generator_function",
-        "arrow_function",
-        "method_definition",
-    }
-)
-_CLASSES = frozenset({"class_declaration", "abstract_class_declaration", "class"})
-_DECLARATIONS = frozenset(
-    {
-        "function_declaration",
-        "generator_function_declaration",
-        "class_declaration",
-        "abstract_class_declaration",
-    }
-)
 _REACT = frozenset({NodeKind.COMPONENT, NodeKind.HOOK})  # what may call a hook, by React's rules
 _READS = frozenset({"identifier", "shorthand_property_identifier"})
 # Where a name is bound or passed through, and in which field it is used nevertheless.
@@ -115,44 +105,6 @@ _DECL_RANK = {
 }
 _UNKNOWN: tuple[Any, ...] = ("unknown",)
 _METHOD_SIGNATURES = frozenset({"method_signature", "abstract_method_signature"})
-# Subtrees no runtime call can sit in: type syntax and imports. The walk skips them (and leaves) because its cost is
-# per visited node: on TanStack query (510 files) this cut the walk's visits from 142k, with identical edges.
-_NO_CALLS = frozenset(
-    {
-        "type_annotation",
-        "type_arguments",
-        "type_parameters",
-        "interface_declaration",
-        "type_alias_declaration",
-        "import_statement",
-        "ambient_declaration",
-        "implements_clause",
-        "extends_type_clause",
-        "type_predicate_annotation",
-        "asserts_annotation",
-        "comment",
-        "predefined_type",
-        "type_identifier",
-        "nested_type_identifier",
-        "generic_type",
-        "object_type",
-        "union_type",
-        "intersection_type",
-        "function_type",
-        "constructor_type",
-        "array_type",
-        "tuple_type",
-        "readonly_type",
-        "lookup_type",
-        "index_type_query",
-        "conditional_type",
-        "literal_type",
-        "parenthesized_type",
-        "type_query",
-        "infer_type",
-        "template_literal_type",
-    }
-)
 _TYPE_DECLARATIONS = _CLASSES | {"interface_declaration", "type_alias_declaration", "enum_declaration"}
 _LITERAL_TYPES = {"string": "string", "template_string": "string", "number": "number", "true": "boolean", "false": "boolean"}
 _MAX_DEPTH = 400
@@ -1394,83 +1346,26 @@ def _is_require(value: Any) -> bool:
 
 def _require_spec(value: Any) -> str:
     args = value.child_by_field_name("arguments")
-    s = next((a for a in args.named_children if a.type == "string"), None) if args is not None else None
-    return _text(s).strip("'\"`")
+    return next((text for a in args.named_children if (text := _fixed_text(a)) is not None), "") if args is not None else ""
 
 
-def _pattern_names(p: Any, out: set[str]) -> None:
-    if p is None:
-        return
-    t = p.type
-    if t in ("identifier", "shorthand_property_identifier_pattern", "undefined"):
-        out.add(_text(p))
-    elif t == "pair_pattern":
-        _pattern_names(p.child_by_field_name("value"), out)
-    elif t in ("assignment_pattern", "object_assignment_pattern"):
-        _pattern_names(p.child_by_field_name("left") or next(iter(p.named_children), None), out)
-    elif t in ("object_pattern", "array_pattern", "rest_pattern"):
-        for c in p.named_children:
-            _pattern_names(c, out)
-
-
-def _block_names(block: Any) -> set[str]:
-    """Names a block binds for itself: its ``let``, ``const``, function and class declarations."""
-    out: set[str] = set()
-    for c in block.named_children:
-        if c.type in ("switch_case", "switch_default"):
-            out |= _block_names(c)
-        elif c.type in _DECLARATIONS:
-            out.add(_text(c.child_by_field_name("name")))
-        elif c.type == "lexical_declaration":
-            for d in c.named_children:
-                _pattern_names(d.child_by_field_name("name"), out)
-    return out
-
-
-def _var_names(body: Any) -> set[str]:
-    """Names a function body declares with ``var``, in any block of it but not in nested functions."""
-    out: set[str] = set()
-    stack = [body]
-    while stack:
-        for c in stack.pop().named_children:
-            t = c.type
-            if not c.named_child_count or t in _NO_CALLS or t in _FUNCTIONS or t in _CLASSES:
-                continue  # declarations are never leaves and never sit in type syntax (same filter as the walk)
-            if t == "variable_declaration":
-                for d in c.named_children:
-                    _pattern_names(d.child_by_field_name("name"), out)
-            elif t == "for_in_statement" and _text(c.child_by_field_name("kind")) == "var":
-                _pattern_names(c.child_by_field_name("left"), out)
-            stack.append(c)
-    return out
+def _fixed_text(node: Node) -> str | None:
+    """The text of a string, also of one in backticks without ``${..}``; None for anything else."""
+    if node.type not in ("string", "template_string") or any(c.type == "template_substitution" for c in node.children):
+        return None
+    return _text(node).strip("'\"`")
 
 
 def _bound_names(node: Any) -> dict[str, int | None]:
-    """The names a function (its parameters and ``var``), a block, a loop or a catch declares for itself; with the line
-    of the function where a block gives the name to one."""
-    names: set[str] = set()
-    if node.type in _FUNCTIONS:
-        for p in _parameters(node):
-            _pattern_names(p.child_by_field_name("pattern") or p, names)
-        names |= _var_names(node)
-    elif node.type in ("statement_block", "switch_body"):
-        names = _block_names(node)
-    elif node.type == "catch_clause":
-        _pattern_names(node.child_by_field_name("parameter"), names)
-    elif node.type == "for_in_statement" and node.child_by_field_name("kind") is not None:
-        _pattern_names(node.child_by_field_name("left"), names)
-    elif node.type == "for_statement":
-        for d in (node.child_by_field_name("initializer") or node).named_children:
-            _pattern_names(d.child_by_field_name("name") if d.type == "variable_declarator" else None, names)
-    if node.type in ("function_expression", "class"):
-        names.add(_text(node.child_by_field_name("name")))
+    """The names a function, a block, a loop or a catch declares for itself; with the line of the function where a block
+    gives the name to one."""
     lines: dict[str, list[int]] = defaultdict(list)
     for c in node.named_children if node.type == "statement_block" else ():
         for d in c.named_children if c.type == "lexical_declaration" else [c] if c.type in _DECLARATIONS else ():
             value = _unwrap(d.child_by_field_name("value")) if d.type == "variable_declarator" else d
             if value is not None and value.type in _FUNCTIONS:
                 lines[_text(d.child_by_field_name("name"))].append(d.start_point[0] + 1)
-    return {name: lines[name][0] if len(lines[name]) == 1 else None for name in names}
+    return {name: lines[name][0] if len(lines[name]) == 1 else None for name in names_bound_by(node)}
 
 
 def _overloads(m: Module, functions: list[Any]) -> list[tuple[Module, Any]]:
@@ -1515,15 +1410,6 @@ def _agreed(types: list[Any]) -> Any:
     for ty in (t or _UNKNOWN for t in types):
         options += [o for o in (ty[1] if ty[0] == "one of" else [ty]) if o not in options]
     return options[0] if len(options) == 1 else ("one of", options)
-
-
-def _parameters(function: Any) -> list[Any]:
-    """The parameters that take an argument: no comment, and no ``this``, which exists for the type checker only."""
-    params = function.child_by_field_name("parameters")
-    if params is None:
-        single = function.child_by_field_name("parameter")
-        return [single] if single is not None else []
-    return [p for p in params.named_children if p.type != "comment" and _text(p.child_by_field_name("pattern")) != "this"]
 
 
 def _is_rest(parameter: Any) -> bool:
@@ -2114,7 +2000,8 @@ class _Walker:
             return None
         args = _arguments(call)
         if fn.type == "import":
-            module = self.tr.target(self.m, _text(args[0]).strip("'\"`"), "import") if args and args[0].type == "string" else None
+            specifier = _fixed_text(args[0]) if args else None
+            module = self.tr.target(self.m, specifier, "import") if specifier is not None else None
             return ("promise", ("ns", module)) if module is not None else None
         if fn.type == "identifier":
             local = self.lookup(_text(fn))

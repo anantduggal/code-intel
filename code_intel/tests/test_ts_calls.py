@@ -1417,7 +1417,7 @@ def test_a_call_on_a_module_imported_on_the_spot(tmp_path: Path) -> None:
     deferred = [
         e for e in build_graph(tmp_path / "again", files).iter_edges() if e.type == EdgeType.IMPORTS and (e.metadata or {}).get("deferred")
     ]
-    assert [(e.source_id.split(":")[0], e.target_id.split(":")[0]) for e in deferred] == [("use.ts", "lib.ts")]
+    assert {(e.source_id.split(":")[0], e.target_id) for e in deferred} == {("use.ts", "lib.ts:lib.ts:File"), ("use.ts", "lib.ts:left:Function")}
 
 
 def test_a_constructed_class_links_to_the_constructor_it_runs(tmp_path: Path) -> None:
