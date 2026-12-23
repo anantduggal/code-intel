@@ -7,6 +7,7 @@ embeds one of the library has its methods: `struct{ *net.TCPConn }` is a `net.Co
 `go_std.json` holds every exported type with all of its exported methods, and each type without export that one embeds
 with its own; the fields of a struct that ask for such an interface or for `error`; every exported generic function and every
 function with a parameter of such an interface; and the functions and variables that give one of the types which ask.
+The other exported fields of these structs are there by name alone.
 Every package is listed, so a type that is not here is not of the standard library. All of it is taken from the source of
 the Go release it names, and nothing of it enters the graph. To write it again:
 
@@ -18,6 +19,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+from collections.abc import Iterable, Mapping
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -46,6 +48,11 @@ def std_declarations() -> dict[str, dict[str, str]]:
 def std_name(path: str) -> str | None:
     """The name in the package clause of a package of the standard library; None for any other package."""
     return _facts()["names"].get(path) or (path.rsplit("/", 1)[-1] if path in std_declarations() else None)
+
+
+def std_fields() -> dict[str, dict[str, str]]:
+    """Import path -> type -> the exported fields that its declaration there leaves out."""
+    return _facts()["fields"]
 
 
 def read_release(goroot: Path) -> dict:
@@ -92,7 +99,24 @@ def read_release(goroot: Path) -> dict:
             }
             for path, found in sorted(packages.items())
         },
+        "fields": _other_fields(files, packages, grammar),
     }
+
+
+def _other_fields(files: list[_File], packages: Mapping[str, Iterable[str]], grammar: Grammar) -> dict[str, dict[str, str]]:
+    """The exported fields of the structs that are listed, but for those that stand in their declaration."""
+    listed: dict[_Name, set[str]] = {}
+    for where, lines in packages.items():
+        source = "\n".join(["package p", *(line for line in lines if line.startswith("type ")), ""]).encode()
+        shown = _File(where, grammar.parse(source).root_node, source, "")
+        for name, spec in shown.specs.items():
+            listed[where, name] = shown.field_names(spec)
+    out: dict[str, dict[str, set[str]]] = {}
+    for file in files:
+        for name, spec in file.specs.items():
+            if left := file.field_names(spec) - listed.get((file.where, name), file.field_names(spec)):
+                out.setdefault(file.where, {}).setdefault(name, set()).update(left)
+    return {path: {name: " ".join(sorted(fields)) for name, fields in sorted(types.items())} for path, types in sorted(out.items())}
 
 
 def _by_build(found: dict[str, set[str]]) -> dict[str, list[str]]:
@@ -249,6 +273,11 @@ class _File:
         made_of = spec.child_by_field_name("type")
         bodies = made_of.named_children if made_of.type == "struct_type" else []
         return [f for body in bodies for f in body.named_children if f.type == "field_declaration"]
+
+    def field_names(self, spec) -> set[str]:
+        """The names of the exported fields of a struct, without those of embedded types."""
+        names = {text(name, self.source) for f in self._all_fields(spec) for name in f.children_by_field_name("name")}
+        return {name for name in names if name[:1].isupper()}
 
     def embedded(self, spec) -> list:
         """The fields of a struct that embed a type, and the types that an interface embeds."""

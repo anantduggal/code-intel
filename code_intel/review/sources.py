@@ -94,9 +94,7 @@ class Snapshot:
     def lines(self, rel_path: str) -> list[str]:
         """Source lines of a file of this side ([] when it is absent or unreadable)."""
         if rel_path not in self._lines:
-            data = read_listed(self.home, rel_path, self._held()) if self.sha == WORKTREE else read_file(self.root, rel_path)
-            lines = self._from_git(rel_path) if data is None else data.decode("utf-8", errors="replace").splitlines()
-            self._lines[rel_path] = lines
+            self._lines[rel_path] = self.source(rel_path).decode("utf-8", errors="replace").splitlines()
         return self._lines[rel_path]
 
     @property
@@ -104,17 +102,21 @@ class Snapshot:
         """The folder of a working tree itself."""
         return self.copied or self.root
 
+    def source(self, rel_path: str) -> bytes:
+        """A file of this side as it is stored (nothing when it is absent or unreadable)."""
+        data = read_listed(self.home, rel_path, self._held()) if self.sha == WORKTREE else read_file(self.root, rel_path)
+        return self._from_git(rel_path) if data is None else data
+
     def _held(self) -> frozenset[str]:
         known = getattr(self, "_known", None)  # a snapshot pickled before the field has none
         if known is None:
             known = self._known = WorkingFiles(self.files, self.hidden)
         return known
 
-    def _from_git(self, rel_path: str) -> list[str]:
+    def _from_git(self, rel_path: str) -> bytes:
         if self.repo is None or self.sha in (WORKTREE, "") or len(self.sha) < 40 or rel_path not in self._held():
-            return []
-        data = read_blob(self.repo, self.sha, rel_path)
-        return data.decode("utf-8", errors="replace").splitlines() if data is not None else []
+            return b""
+        return read_blob(self.repo, self.sha, rel_path) or b""
 
     def line(self, rel_path: str, lineno: int | None) -> str:
         ls = self.lines(rel_path)
