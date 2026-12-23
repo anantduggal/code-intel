@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Security
+- **`code-intel review --backend codex` has no shell any more.** It ran commands to read the change, and such a command could
+  read your other files and see your tokens. Now it reads the change with three tools of code-intel's own, which look
+  nowhere else. It needs codex 0.147 or newer.
 - **`code-intel docs` deletes only pages that it wrote, and writes only into the docs folder.** The list of its pages,
   `docs.json`, is a file of the repository, so its names are checked now: a page is deleted only with a name that `docs`
   gives, behind no link, and with the line that all its pages have. In the docs folder a file that is a link is replaced and
@@ -80,6 +83,11 @@
   build again.
 
 ### Added
+- **`code-intel review` ends with what its model calls cost at the maker's API price,** for example `Estimated API price: 0.43
+  to 0.49 dollars (141,000 tokens in, 110,000 of them cached, 3,400 out)`. Every call is in it, a second answer, a retry and the
+  check by another model too. It is there also when you use a login on a plan, where these calls have no bill of their own.
+  It is worked out from the tokens that each call reports. Two numbers mean that codex did not say how much of the input went
+  into a cache, which OpenAI bills higher. In the JSON: `stats.api_price` and, call by call, `stats.model_calls`.
 - **Storybook's story files are in use.** Files that `stories` in a project's `.storybook/main` names are not reported
   as dead code.
 - `eval/oracle` judges every call place of a TypeScript, Go or Rust repository by the language's own compiler or
@@ -210,6 +218,17 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `code-intel build` follows `export *` in TypeScript and JavaScript in one step for each module and name. In a project
+  whose barrels export each other, the time doubled with every level. A name is now also followed through any number of
+  modules, and one that two `export *` give differently has no link at any depth.
+- `code-intel sites` no longer takes the `f` that opens an f-string for a use of a symbol named `f` (Python 3.12+).
+- `code-intel build --incremental` with other languages than the last build (`--no-language`, `[languages]`) builds
+  everything again. An update parses changed files only, so the unchanged files of a language that was switched back on
+  stayed out of the graph, and those of one that was switched off stayed in it. A graph built before this version is built
+  anew once.
+- For contributors: on a busy Mac, a test that builds one small file no longer waits for minutes at background priority.
+- For contributors: a test that forgets the scratch folder of a review fails by its own name. Before, another test failed
+  in its place, and only when both ran in one worker.
 - The docs say what an incremental build does: it reads the files that depend on a changed one too, and runs the
   whole-graph stages after every change of a source file.
 - **`diff-impact` reads every file that names something removed.** It parsed the first 200 files that have the name as a word,
@@ -425,6 +444,25 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel review --backend codex` asks one model once.** It asked codex twice and then had Claude check the answers, so it
+  needed both logins to be whole. `--draws 2` and `--checker auto` bring that back, and the review says that no second model
+  checked it. A review by Claude, and one with `--units`, are as before.
+- `code-intel review --backend codex` asks codex the question alone, without code-intel's facts in front of it, and shows
+  all it says in one list, in its order. Codex opens the files itself, and names the lines it cites instead of copying
+  them: the review puts the code beside each. On 12 practice changes, two runs each, it found as many real problems as
+  with the longer question, at about an eighth less. No graph is built for it. A review is a sample: two runs differ. An
+  option that needs the graph, such as `--reach`, `--fail-on` or `--checker claude`, works as before.
+- A build reads each source file from the disk once. Every stage works with the same text, also when the file changes meanwhile.
+- **`impact` searches to the end.** It stopped after 3 calls: the numbers in its first line were too low, and a test four
+  calls away was not among the tests to run. It now follows every caller of a caller, in the terminal and over MCP.
+  `--depth` and `max_depth` still stop it earlier, and the answer then says so.
+  **A dependent has the certainty of its best path everywhere.** A surer path that was found later counted for that symbol
+  alone, not for those that depend on it.
+- **`code-intel review` says at once that it has no model to ask,** and what you can do about it. It first built the graphs of
+  both sides, and `--backend codex` without a login then sent its question as well, to be refused. With no other model on the
+  machine the message also names `--backend codex`.
+- Build stages now use one source reader. Parsers keep the original bytes and text readers keep
+  their existing decoding and line endings.
 - A build takes much less time for a C or C++ project in which generated headers define a macro many times, such as
   CPython.
 - A build takes much less time for a Python file whose code is nested hundreds of levels deep.
