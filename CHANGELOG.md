@@ -224,6 +224,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A symbol that live code only refers to is not reported as dead.** A constant that a function in use reads, or a function
+  that is only passed on, was reported dead, though the graph has a link from its reader. Existing graphs are rebuilt once.
 - **`code-intel review` no longer says that a Python function is gone where it only moved.** After a move, the old file often
   imports the function back, sometimes under its old name (`from shop.prices import price_of as _price`). Every use was
   reported as an error: "was removed but 8 reference(s) still use it". The review now looks up what each name leads to, and
