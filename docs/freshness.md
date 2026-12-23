@@ -9,7 +9,7 @@ code-intel keeps the graph current as the code changes, without blocking the age
 ```
 .code-intel/
   CURRENT                    # {"rev", "sha", "published_at", "layer2"?}, replaced atomically
-  graphs/<rev>/              # graph.db, graph.pickle, manifest.json, search indexes
+  graphs/<rev>/              # graph.db, manifest.json, search indexes
   graphs/.staging-*/         # a build in progress (never read)
   build.lock                 # one build at a time
   freshness.jsonl            # one record per publish (see "Freshness SLO")

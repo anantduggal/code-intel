@@ -235,7 +235,7 @@ def _in_this_version(database: Path) -> Path:
 
     def start(own: RevisionStore) -> None:
         with contextlib.suppress(UnreadableGraph):  # then who opens the database says so
-            graph, _ = KnowledgeGraph.deserialize(content)
+            graph = KnowledgeGraph.of_an_older_version(content)
             staging = own.stage()
             for path in ours:
                 if path.is_dir():

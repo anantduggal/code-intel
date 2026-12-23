@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 import pickle
 from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -176,7 +174,8 @@ class KnowledgeGraph:
 
     _nodes: dict[str, Node] = field(default_factory=dict)
     _edges: list[Edge] = field(default_factory=list)
-    # What an incremental build must redo a file for. Build state: pickled, never stored. File -> the other files
+    # What an incremental build must redo a file for: kept in the database beside the graph (:meth:`kept_for_updates`). File ->
+    # the other files
     # - its imports were looked up in: a package's ``__init__.py`` (``from stock import Cart`` follows a re-export
     #   there), or a module whose own import binds the name (``from api import n``, api.py: ``from .sub import n``);
     # - whose declarations or imports typed its calls (an attribute's or a return's annotation, a base class).
@@ -188,16 +187,25 @@ class KnowledgeGraph:
     _checked: dict[str, tuple[str, str]] = field(default_factory=dict)
     # The languages whose type checker was asked and gave no answer: the links of their code are those of our own rules alone.
     _unanswered: frozenset[str] = frozenset()
-    _sources_kept: bool = True  # False: unpickled from a build made before both were kept
 
-    def __setstate__(self, state: dict[str, object]) -> None:
-        if "_import_sources" not in state:  # a pickle written before both were kept
-            state.pop("_type_sources_kept", None)
-            state.update(_import_sources={}, _type_sources={}, _sources_kept=False)
-        state.setdefault("_checked", {})
-        state.setdefault("_unanswered", frozenset[str]())
-        state.setdefault("_import_digests", {})  # none kept: every import counts as moved
-        self.__dict__.update(state)
+    def kept_for_updates(self) -> dict[str, Any]:
+        """All that this object holds beside its symbols and links, as values that JSON knows, by the field's name."""
+        read = {name: {path: sorted(of) for path, of in getattr(self, name).items()} for name in ("_import_sources", "_type_sources")}
+        return {**read, "_import_digests": self._import_digests, "_checked": self._checked, "_unanswered": sorted(self._unanswered)}
+
+    @classmethod
+    def as_stored(cls, nodes: dict[str, Node], edges: list[Edge], kept: dict[str, Any]) -> KnowledgeGraph:
+        """The graph of these symbols and links, with what :meth:`kept_for_updates` gave."""
+        imports, types = ({path: frozenset(of) for path, of in kept[name].items()} for name in ("_import_sources", "_type_sources"))
+        return cls(
+            nodes,
+            edges,
+            _import_sources=imports,
+            _type_sources=types,
+            _import_digests=kept["_import_digests"],
+            _checked={path: (declares, leads) for path, (declares, leads) in kept["_checked"].items()},
+            _unanswered=frozenset(kept["_unanswered"]),
+        )
 
     def add_node(self, node: Node) -> None:
         """Store node by ID. Last-write-wins for dedup (same ID overwrites)."""
@@ -300,12 +308,6 @@ class KnowledgeGraph:
         found = frozenset(sources) - {file_path}
         if found:
             self._type_sources[file_path] = self._type_sources.get(file_path, frozenset()) | found
-
-    @property
-    def sources_kept(self) -> bool:
-        """False for a graph unpickled from a build made before its files' sources were kept: ``files_reading``
-        cannot tell, so it is no base for an incremental build."""
-        return self._sources_kept
 
     def files_reading(self, file_paths: set[str]) -> set[str]:
         """Files to redo when ``file_paths`` change: those whose imports were looked up there, and those whose calls
@@ -432,7 +434,7 @@ class KnowledgeGraph:
         Then drops ExternalModule placeholders that no edge references any more:
         a full build only creates them when referenced, so an incremental build
         must not keep them after the last reference goes.
-        Afterwards counts, `check` and the pickle describe the served graph.
+        Afterwards counts, `check` and the database describe the served graph.
 
         Returns:
             (dangling edges removed, duplicate edges removed, unreferenced externals removed)
@@ -489,81 +491,27 @@ class KnowledgeGraph:
             if not (e.target_id == community_id and e.type == EdgeType.MEMBER_OF)
         ]
 
-    # ------------------------------------------------------------------
-    # Pickle persistence (Phase 45)
-    # ------------------------------------------------------------------
-
     @classmethod
-    def serialize(cls, graph: KnowledgeGraph, symbol_table: SymbolTable, path: Path) -> str:
-        """Serialize (graph, symbol_table) to a pickle file with atomic write.
-
-        Writes to a .tmp file first, computes SHA-256 checksum, then renames
-        atomically (D-08) to prevent corruption on crash.
-
-        Args:
-            graph: The knowledge graph to persist.
-            symbol_table: The symbol table to persist alongside the graph.
-            path: Destination path for the pickle file.
-
-        Returns:
-            SHA-256 hex digest of the written file.
-        """
-        tmp_path = str(path) + ".tmp"
-
-        with open(tmp_path, "wb") as f:
-            pickle.dump((graph, symbol_table), f, protocol=5)
-
-        # Compute SHA-256 checksum
-        h = hashlib.sha256()
-        with open(tmp_path, "rb") as f:
-            while chunk := f.read(8192):
-                h.update(chunk)
-        checksum = h.hexdigest()
-
-        # Atomic rename
-        os.rename(tmp_path, str(path))
-
-        return checksum
-
-    @classmethod
-    def deserialize(cls, path: Path) -> tuple[KnowledgeGraph, SymbolTable]:
-        """Read (graph, symbol_table) from a stored file, as data: the file runs nothing (:class:`GraphReader`).
-
-        Does NOT catch exceptions -- caller handles fallback to full rebuild (D-19).
-
-        Args:
-            path: Path to the pickle file.
-
-        Returns:
-            Tuple of (KnowledgeGraph, SymbolTable).
-
-        Raises:
-            FileNotFoundError: If path does not exist.
-            UnreadableGraph: If it holds anything but the two.
-        """
+    def of_an_older_version(cls, path: Path) -> KnowledgeGraph:
+        """The graph that versions before the store in SQLite kept in ``graph.pickle``, read as data: the file runs nothing."""
         with open(path, "rb") as f:
             try:
                 stored: object = GraphReader(f).load()
             except (pickle.UnpicklingError, EOFError, ArithmeticError, AttributeError, ImportError, LookupError, TypeError, ValueError) as exc:
                 raise UnreadableGraph(str(exc) or type(exc).__name__) from exc
-        parts = cast("tuple[object, ...]", stored) if isinstance(stored, tuple) else ()
-        graph, symbols = parts if len(parts) == 2 else (None, None)
-        if isinstance(graph, KnowledgeGraph) and isinstance(symbols, SymbolTable):
-            if _has(graph, _nodes=dict, _edges=list) and _has(symbols, _symbols=dict, _by_name=dict, _by_file=dict):
-                return graph, symbols
-        raise UnreadableGraph("it holds no graph with its symbols")
-
-
-def _has(stored: object, **kinds: type) -> bool:
-    return all(isinstance(vars(stored).get(name), kind) for name, kind in kinds.items())
+        graph = cast("tuple[object, ...]", stored)[0] if isinstance(stored, tuple) and stored else None
+        nodes, edges = (vars(graph).get(name) for name in ("_nodes", "_edges")) if isinstance(graph, cls) else (None, None)
+        if not isinstance(nodes, dict) or not isinstance(edges, list):
+            raise UnreadableGraph("it holds no graph")
+        return cls(cast("dict[str, Node]", nodes), cast("list[Edge]", edges))
 
 
 class UnreadableGraph(pickle.UnpicklingError):
-    """A stored graph that is damaged, of another version, or none that code-intel wrote. It is built new."""
+    """A stored graph that is damaged, or none that code-intel wrote."""
 
 
 class GraphReader(pickle.Unpickler):
-    """Reads a stored graph as data. A pickle can name any function and have it called, and the folder it lies in belongs to
+    """Reads the graph of a review's cache, or of an older version, as data. A pickle can name any function and have it called, and the folder it lies in belongs to
     the repository, which can bring one of its own. Only the classes that a graph is made of are let in."""
 
     _ours = frozenset((cls.__module__, cls.__qualname__) for cls in (KnowledgeGraph, Node, Edge, NodeKind, EdgeType, SymbolTable))

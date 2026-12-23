@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from code_intel.graph import KnowledgeGraph  # noqa: E402 (needs ROOT on sys.path)
+from code_intel.graph_diff import load_graph  # noqa: E402
 from pipeline.invariants import diff_layer1  # noqa: E402
 
 
@@ -50,9 +51,7 @@ def _build(repo: Path, db: Path, *, incremental: bool = False) -> tuple[int, str
 def _load(db: Path) -> KnowledgeGraph:
     from code_intel.freshness.revisions import resolve_graph
 
-    # The build publishes each graph as a revision (<state>/graphs/<rev>/), so the pickle sits next to the resolved path.
-    graph, _symbols = KnowledgeGraph.deserialize(resolve_graph(db).parent / "graph.pickle")
-    return graph
+    return load_graph(resolve_graph(db))
 
 
 def _dead_rows(graph: KnowledgeGraph) -> tuple[list[tuple[str, int, str, str]], Counter[str]]:

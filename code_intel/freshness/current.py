@@ -118,7 +118,7 @@ def graph_is_current(
         return False
     if manifest.repo_root != str(repo_path.resolve()):  # the project was moved or copied, and the graph with it
         return False
-    if not (db_path.exists() and (db_path.parent / "graph.pickle").exists()):
+    if not db_path.exists():
         return False
     waits = waited_for(manifest) if left is not None else None
     if waits is None and not _same_commits(repo_path, frontend_root, manifest, head):
@@ -211,7 +211,7 @@ def _matching_workspace(root: Path, scan: ScanContext, candidates: Sequence[Path
     commits = workspace_commits(workspace)
     for path in candidates:
         manifest = BuildManifest.load(path)
-        if manifest is None or manifest.read_files is None or not ((path / DATABASE).exists() and (path / "graph.pickle").exists()):
+        if manifest is None or manifest.read_files is None or not (path / DATABASE).exists():
             continue
         if manifest.repo_root != str(root.resolve()):
             continue

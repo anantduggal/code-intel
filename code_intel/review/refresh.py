@@ -44,8 +44,8 @@ def _inputs(
     """The changed Python files and the changed TypeScript and JavaScript."""
     if any(Path(p).name in _RULES for p in paths):
         return Fallback("build configuration or export rules changed")
-    if POST_CALLS.get() or not graph.sources_kept:
-        return Fallback("overlay or missing type dependencies")
+    if POST_CALLS.get():
+        return Fallback("overlay")
     there, now = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE}, set(files)
     changed = ChangedFileSet(added=sorted(now & paths - there), removed=sorted(paths - now), modified=sorted(now & paths & there))
     if (decides := decides_links(changed, asked)) is not None:

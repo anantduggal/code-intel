@@ -14,7 +14,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.freshness.revisions import graph_dir
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import Repo
 from code_intel.tests.test_update_sees_every_change import TS, Step, _deleted, _link, _named
 from pipeline.fingerprint import _was_listed
@@ -147,7 +147,7 @@ def _builds(repo: Repo, folder: Path, frontend: bool) -> Callable[..., tuple[boo
         sides = ["--repo", str(repo.path), *(["--frontend", str(repo.path)] if frontend else [])]
         result = CliRunner().invoke(cli, ["build", *sides, "--db", str(db), "--verbose", *options])
         assert result.exit_code == 0, result.output
-        graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+        graph = load_graph(graph_dir(db))
         return "falling back" in result.output, sorted(map(repr, graph.iter_nodes())), sorted(map(repr, graph.iter_edges()))
 
     return build

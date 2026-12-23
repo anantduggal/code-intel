@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from code_intel.models import Node
 from code_intel.profiling import count_work
 
@@ -19,14 +21,13 @@ class SymbolTable:
         self._by_name: dict[str, list[Node]] = {}
         self._by_file: dict[str, list[str]] = {}
 
-    def __setstate__(self, state: dict[str, object]) -> None:
-        self.__dict__.update(state)
-        if "_by_file" not in state:
-            # Older graphs have no file index. Only currently visible definitions
-            # can be removed, even when the bare-name bucket includes overloads.
-            self._by_file = {}
-            for qualified, node in self._symbols.items():
-                self._by_file.setdefault(node.file_path, []).append(qualified)
+    @classmethod
+    def of(cls, nodes: Iterable[Node]) -> SymbolTable:
+        """The table of a stored graph: every symbol that has a qualified name, in the order of the files and their lines."""
+        table = cls()
+        for node in sorted((n for n in nodes if n.qualified_name is not None), key=lambda n: (n.file_path, n.start_line or 0, n.id)):
+            table.add(node)
+        return table
 
     def add(self, node: Node) -> None:
         """Register a node by its qualified_name.

@@ -2,7 +2,7 @@
 
 ``refresh()`` starts from the graph a build stored in the staging revision (a copy of the published one), finds the
 files that changed since (commits and uncommitted edits), re-parses them and the files that depend on them, recomputes
-the graph-global stages exactly as a full build does, and writes the result: pickle, database (a new file), search
+the graph-global stages exactly as a full build does, and writes the result: database (only the rows that differ), search
 indexes and manifest. The result equals a full build of the same tree on every stored column
 (decision 0041). When the change is too broad for this to pay, or a stored input is missing, it returns a `Fallback`
 naming why, and the caller runs a full build into the same staging directory.
@@ -12,7 +12,6 @@ Whether a stored graph already is what a build would produce is asked first, in 
 
 from __future__ import annotations
 
-import hashlib
 import re
 from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
@@ -24,8 +23,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
+from code_intel.db import GraphStore, UnreadableDatabase
 from code_intel.freshness.current import graph_is_current, waited_for, without_what_is_left
-from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
+from code_intel.freshness.delta import RowChanges, stale_records
 from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
@@ -123,7 +123,7 @@ class _Work(SourceState):
     """Only a persisted build has an old manifest and stored rows to compare with."""
 
     manifest: BuildManifest
-    base_rows: StorageFingerprint
+    store: GraphStore  # open, and holding the rows it read
 
 
 @dataclass(frozen=True)
@@ -219,35 +219,34 @@ def refresh(
     ts_real_paths = ts is not None and ts.real_paths
     if manifest.ts_at_real_paths != ts_real_paths:
         return Fallback("The repository's own TS/JS was built or left out last time, and is not now")
-    work = _load_stored_graph(output_dir, manifest)
+    work = _load_stored_graph(db_path, manifest)
     if isinstance(work, Fallback):
         return work
-    changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths, history, for_a_question=for_a_question)
-    if isinstance(changes, Fallback):
-        return changes
-    if work.graph.unanswered:
-        if work.graph.unanswered != {"python"}:  # an update asks Python's checker alone
-            return Fallback("The stored build is without the answer of a type checker")
-        stage("checker")
-        answers = ask_ahead(work.graph, repo_path, changes.be_paths, changes.be_gone)
-        if answers is not None:
-            return Fallback("The type checker answers now, and its links are missing", {"python": answers})
-    coupled = work.graph.get_edges(EdgeType.COUPLED_WITH)
-    refused = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
-    if refused:
-        return refused
-    _recompute_global(work, changes, repo_path, log, history, coupled)
-    delta_files = changes.paths
-    checksum, delta = _write_graph_and_database(work, delta_files, db_path, log)
+    with closing(work.store):
+        changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths, history, for_a_question=for_a_question)
+        if isinstance(changes, Fallback):
+            return changes
+        if work.graph.unanswered:
+            if work.graph.unanswered != {"python"}:  # an update asks Python's checker alone
+                return Fallback("The stored build is without the answer of a type checker")
+            stage("checker")
+            answers = ask_ahead(work.graph, repo_path, changes.be_paths, changes.be_gone)
+            if answers is not None:
+                return Fallback("The type checker answers now, and its links are missing", {"python": answers})
+        coupled = work.graph.get_edges(EdgeType.COUPLED_WITH)
+        refused = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
+        if refused:
+            return refused
+        _recompute_global(work, changes, repo_path, log, history, coupled)
+        rows = _write_graph(work, log)
     _write_search_and_manifest(
         work,
-        delta,
+        stale_records(work.graph, rows, changes.paths),
         output_dir,
         repo_path,
         frontend_root,
         scan,
         digest,
-        checksum,
         log,
         disabled,
         ts_real_paths,
@@ -334,24 +333,18 @@ def _usable_manifest(
     return manifest
 
 
-def _load_stored_graph(output_dir: Path, manifest: BuildManifest) -> _Work | Fallback:
-    """Unpickle the stored graph, checking it is the one the manifest describes."""
-    pickle_path = output_dir / "graph.pickle"
-    if not pickle_path.exists():
-        return Fallback("Pickle file not found")
-    if manifest.pickle_checksum:
-        h = hashlib.sha256()
-        with open(pickle_path, "rb") as f:
-            while chunk := f.read(8192):
-                h.update(chunk)
-        if h.hexdigest() != manifest.pickle_checksum:
-            return Fallback("Pickle checksum mismatch")
-    graph, symbols = KnowledgeGraph.deserialize(pickle_path)
-    if not graph.sources_kept:  # it cannot tell which unchanged files read a changed one
-        return Fallback("The stored graph was built before its files' sources were kept")
-    # The stored rows of the base, taken before anything changes. The search indexes in staging belong to exactly this
-    # graph, so what differs from it in the end is what they need. About 0.3 s on Django (52k nodes, 135k edges).
-    return _Work(graph, symbols, manifest, storage_fingerprint(graph, normalized=True))
+def _load_stored_graph(db_path: Path, manifest: BuildManifest) -> _Work | Fallback:
+    """The stored graph, in a database that stays open: what changes in the graph is changed in its rows at the end."""
+    store = GraphStore(db_path)
+    if not store.path.is_file():
+        return Fallback("There is no stored graph")
+    try:
+        store.init_db()
+        graph = store.read()
+    except UnreadableDatabase:  # damage can lie anywhere in it
+        store.close()
+        return Fallback("The stored graph cannot be read")
+    return _Work(graph, SymbolTable.of(graph.iter_nodes()), manifest, store)
 
 
 def _find_changes(
@@ -890,45 +883,24 @@ def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log,
         log(f"Removed {orphan_c} empty communities, {orphan_p} empty processes")
 
 
-def _write_graph_and_database(
-    work: _Work,
-    changed: set[str],
-    db_path: Path,
-    log: Log,
-) -> tuple[str, StorageDelta]:
-    """Persist the graph: the pickle and the database hold the same, normalised graph. Return (checksum, delta)."""
-    from code_intel.db import GraphStore
-
+def _write_graph(work: _Work, log: Log) -> RowChanges:
     dangling, duplicates, externals = work.graph.normalize_for_storage()
     log(f"Not stored: {dangling} dangling and {duplicates} duplicate edges, {externals} unreferenced externals")
-    log("Serializing pickle...")
-    stage("serialize")
-    checksum = KnowledgeGraph.serialize(work.graph, work.symbols, db_path.parent / "graph.pickle")
-    stage("delta")  # which rows changed: for the database and the search indexes
-    delta = consume_normalized_delta(work.base_rows, work.graph, files_changed=changed)
-    work.base_rows = StorageFingerprint()  # its memory is free before the database is written
-    log(f"Storage delta: {delta.summary()}")
     stage("database")
-    log("Writing the database...")
-    with closing(GraphStore(db_path)) as adapter:
-        patch = delta if adapter.is_readable() else None  # the copy can be missing or damaged
-        if patch is None:
-            db_path.unlink(missing_ok=True)  # our own copy, in the staging folder
-        adapter.init_db()
-        patched = adapter.apply_delta(work.graph, patch)
-    log(f"Database: {'patched' if patched else 'rewritten'}")  # which path it took
-    return checksum, delta
+    log("Writing what changed to the database...")
+    changes = work.store.update(work.graph)
+    log(f"Rows changed: {changes.summary()}")
+    return changes
 
 
 def _write_search_and_manifest(
     work: _Work,
-    delta: StorageDelta,
+    stale: frozenset[str],
     output_dir: Path,
     repo_path: Path,
     frontend_root: Path | None,
     scan: ScanContext,
     digest: str | None,
-    checksum: str,
     log: Log,
     disabled: AbstractSet[str],
     ts_real_paths: bool = False,
@@ -952,7 +924,7 @@ def _write_search_and_manifest(
         build_bm25=build_bm25_index,
         source_roots=default_source_roots(repo_path, frontend_root),
         embedder="auto",
-        delta=delta,
+        stale=stale,
     )
     stage("embeddings")
     write_embedding_index(text_reprs, output_dir, log)
@@ -963,10 +935,8 @@ def _write_search_and_manifest(
         fe_repo=frontend_root,
         graph_node_count=work.graph.node_count,
         graph_edge_count=work.graph.edge_count,
-        symbol_table=work.symbols,
         be_head=be_head,
     )
-    manifest.pickle_checksum = checksum
     manifest.path_filter = scan.fingerprint()
     manifest.languages_off = sorted(disabled)
     manifest.checkers, manifest.unanswered = checker.answered(work.graph), checker.unanswered(work.graph)

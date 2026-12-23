@@ -17,7 +17,6 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import SYMBOL_COLUMNS, GraphStore, UnreadableDatabase, among, kept_edges
-from code_intel.freshness.delta import compute_storage_delta, storage_fingerprint
 from code_intel.freshness.revisions import RevisionStore, resolve_graph
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.server import cli as stdio_server
@@ -79,7 +78,7 @@ def test_it_holds_every_symbol_and_link(tmp_path: Path) -> None:
         )
         for n in graph.iter_nodes()
     }  # fmt: skip
-    kept = kept_edges(graph.iter_edges(), graph.node_ids())
+    kept = kept_edges(graph.iter_edges(), graph.node_ids()).values()
     assert links == Counter((e.source_id, e.target_id, e.type.value, e.confidence, json.dumps(e.metadata)) for e in kept)
     assert {type(flag) for row in symbols for flag in (row[12], row[13])} == {bool, type(None)}
 
@@ -95,11 +94,11 @@ def test_an_update_leaves_what_a_full_write_would(tmp_path: Path, seed: int) -> 
         edge.confidence, edge.metadata = 0.9, {"line": 99}
     after.add_node(Node("new", "new", NodeKind.FUNCTION, "new.py"))
     after.add_edge(Edge("new", "new", EdgeType.CALLS))
-    delta, _ = compute_storage_delta(storage_fingerprint(before), after)
     with GraphStore(tmp_path / "patched.db") as store:
         store.init_db()
         store.bulk_load(before)
-        assert store.apply_delta(after, delta)
+        store.read()
+        store.update(after)
         assert _rows(store) == _written(tmp_path / "full.db", after)
 
 
@@ -114,7 +113,8 @@ def test_an_update_deletes_the_symbol_that_left_and_no_other(tmp_path: Path, rem
     with GraphStore(tmp_path / "graph.db") as store:
         store.init_db()
         store.bulk_load(before)
-        assert store.apply_delta(after, compute_storage_delta(storage_fingerprint(before), after)[0])
+        store.read()
+        store.update(after)
         left = {node_id for (node_id,) in store.query("SELECT id FROM CodeNode")}
     assert left == before.node_ids() - removed
 
@@ -138,7 +138,8 @@ def test_the_server_starts_with_the_same_graph_after_an_update(tmp_path: Path) -
     with GraphStore(tmp_path / "patched.db") as store:
         store.init_db()
         store.bulk_load(before)
-        store.apply_delta(after, compute_storage_delta(storage_fingerprint(before), after)[0])
+        store.read()
+        store.update(after)
     _written(tmp_path / "full.db", after)
     held = _served(tmp_path / "patched.db")
     assert set(held) == after.node_ids()
@@ -148,6 +149,22 @@ def test_the_server_starts_with_the_same_graph_after_an_update(tmp_path: Path) -
 def test_the_server_starts_with_an_empty_graph(tmp_path: Path) -> None:
     _written(tmp_path / "graph.db", KnowledgeGraph())
     assert _served(tmp_path / "graph.db") == {}
+
+
+def test_an_update_that_fails_half_way_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    before, after = _graph(2), _graph(2)
+    after.add_node(Node("new", "new", NodeKind.FUNCTION, "new.py"))
+    after.add_edge(Edge("new", "1", EdgeType.CALLS))
+    after.remove_nodes({"5"})
+    with GraphStore(tmp_path / "graph.db") as store:
+        store.init_db()
+        store.bulk_load(before)
+        held = _rows(store)
+        store.read()
+        with monkeypatch.context() as patched, pytest.raises(KeyError):
+            patched.setattr("code_intel.db._link_rows", lambda edges, number: [number["no such symbol"] for _ in edges])
+            store.update(after)
+        assert _rows(store) == held
 
 
 def test_one_question_takes_a_hundred_thousand_ids(tmp_path: Path) -> None:
@@ -273,9 +290,7 @@ def test_a_command_on_something_that_cannot_be_opened_says_so(tmp_path: Path, wh
 def test_damage_behind_the_first_page_shows_at_the_question_that_reads_it(tmp_path: Path) -> None:
     path, graph = tmp_path / "graph.db", _graph(1)
     _written(path, graph)
-    whole = path.read_bytes()
-    size = int.from_bytes(whole[16:18], "big")
-    path.write_bytes(whole[:size] + bytes(len(whole) - size))
+    _damaged_behind_its_first_page(path)
     with GraphStore(path) as store:
         store.init_db(read_only=True)
         for question in (
@@ -283,6 +298,8 @@ def test_damage_behind_the_first_page_shows_at_the_question_that_reads_it(tmp_pa
             store.link_table,
             lambda: store.find_node("a"),
             lambda: store.ask("SELECT * FROM CodeNode", 9),
+            lambda: store.facts([b"a"]),
+            store.read,
         ):
             with pytest.raises(UnreadableDatabase, match="Run `code-intel build`"):
                 question()
@@ -290,6 +307,12 @@ def test_damage_behind_the_first_page_shows_at_the_question_that_reads_it(tmp_pa
         store.init_db()
         with pytest.raises(UnreadableDatabase), store._transaction(check_links=False) as conn:
             conn.execute("DELETE FROM CodeNode")
+
+
+def _damaged_behind_its_first_page(path: Path) -> None:
+    whole = path.read_bytes()
+    size = int.from_bytes(whole[16:18], "big")
+    path.write_bytes(whole[:size] + bytes(len(whole) - size))
 
 
 def _of_another_program(path: Path) -> None:
@@ -303,13 +326,12 @@ def test_the_store_never_writes_into_a_file_that_is_not_its_own(tmp_path: Path, 
     make(path)
     before = path.read_bytes()
     with GraphStore(path) as store:
-        assert not store.is_readable()
         with pytest.raises(UnreadableDatabase):
             store.init_db()
     assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize("make", [_of_an_older_version, _cut_short])
+@pytest.mark.parametrize("make", [_of_an_older_version, _cut_short, _damaged_behind_its_first_page])
 def test_an_update_builds_the_database_anew_when_the_one_before_is_not_readable(tmp_path: Path, make) -> None:
     repo = write_repo(tmp_path / "repo", {"a.py": "def f():\n    return 1\n", "b.py": "from a import f\n\n\ndef g():\n    return f()\n"})
     db = repo / ".code-intel" / "graph.db"
