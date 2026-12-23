@@ -35,6 +35,7 @@ from code_intel.review.pack import pack_context
 from code_intel.review.snapshot import WORKTREE, git, tracked_worktree
 from code_intel.review.sources import read_listed
 from code_intel.review.whole import Whole, lines_in, room, split
+from code_intel.review.word_search import lines_naming
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
@@ -797,22 +798,15 @@ def _depends(repo: Path, report: Report, diff: str) -> str:
     if report.context is not None:
         return evidence_block(report, cap=DEPENDS_CAP, tools=False)  # one call: the model cannot open files
     names = sorted({a or b for a, b in _DEF.findall(diff)} - {""})
-    rows = [row for name in names for row in _grep(repo, report.head_sha, name)][:DEPENDS_CAP]
+    found = lines_naming(repo, report.head_sha, names, "*.py")  # one search for all: each one reads every file
+    rows = [
+        f"- {path}:{line}: {text.strip()[:160]}"
+        for name in names
+        for path, lines in sorted(found.get(name, {}).items())
+        for line, text in lines.items()
+        if not re.match(rf"\s*(async\s+)?def\s+{re.escape(name)}\b", text)
+    ][:DEPENDS_CAP]
     return f"{GREP_NOTE}\n" + "\n".join(rows) if rows else ""
-
-
-def _grep(repo: Path, head: str, name: str) -> list[str]:
-    """``- path:line: text`` for each line at *head* that names *name* and does not define it."""
-    try:
-        out = git(repo, "grep", "-n", "-w", "-I", *(["--untracked", name] if head == WORKTREE else [name, head]), "--", "*.py")
-    except RuntimeError:
-        return []  # git grep exits 1 when nothing matches
-    rows = []
-    for hit in str(out).splitlines():
-        path, line, text = [*hit.removeprefix(f"{head}:").split(":", 2), "", ""][:3]
-        if not re.match(rf"\s*(async\s+)?def\s+{re.escape(name)}\b", text):
-            rows.append(f"- {path}:{line}: {text.strip()[:160]}")
-    return rows
 
 
 def _same_claim(a: dict[str, Any], b: dict[str, Any]) -> bool:
