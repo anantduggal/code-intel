@@ -49,6 +49,7 @@ def test_a_build_and_the_extractor_agree_on_where_the_graph_is(tmp_path: Path, m
     for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "s"]):
         subprocess.run(["git", *args], cwd=repo, check=True, env=env)
     monkeypatch.setenv("DEAD_EVAL_PYTHON", sys.executable)
+    monkeypatch.setattr(tools, "background", list)  # on a busy Mac a build at background priority gets no CPU for minutes
     db = tmp_path / "state" / "graph.db"
     tools.build_code_intel("code-intel", repo, db, timeout=300)
     rows = {r["name"]: r["status"] for r in tools.extract_code_intel("code-intel", db) if r.get("kind") == "Function"}
