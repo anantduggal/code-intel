@@ -16,6 +16,7 @@ from tree_sitter import Parser
 from code_intel.cli import cli
 from code_intel.constants import EdgeType
 from code_intel.graph_diff import load_graph
+from code_intel.tests.graph_fixture import build_graph
 from pipeline.fingerprint import _is_ts_source
 from pipeline.ts_file_walker import walk_ts_repo
 from pipeline.ts_parser import TSX_LANGUAGE, _extract_imports
@@ -213,6 +214,76 @@ def test_commonjs_require_shapes() -> None:
         {"source": source, "specifiers": [{"name": name, "type_only": False} for name in names], "type_only": False, "loaded_by": "require"}
         for source, names in (("./a", "a"), ("./b.js", "bc"))
     ]
+
+
+def test_a_module_named_in_backticks_is_loaded(tmp_path: Path) -> None:
+    files = {
+        "lib.ts": "export function make() {}\n",
+        "use.js": """const { make } = require(`./lib`)
+export function use() { make() }
+export async function late() { (await import(`./lib`)).make() }
+export function any(name) { return require(`./${name}`) }
+""",
+    }
+    edges = list(build_graph(tmp_path, files).iter_edges())
+    assert {e.source_id.split(":")[1] for e in edges if e.type == EdgeType.CALLS and "lib.ts:make:" in e.target_id} == {"use", "late"}
+    assert ("use.js:use.js:File", "lib.ts:lib.ts:File") in {(e.source_id, e.target_id) for e in edges if e.type == EdgeType.IMPORTS}
+
+
+def test_a_require_that_only_some_runs_come_to_is_marked(tmp_path: Path) -> None:
+    lines = {
+        "if (run) require('./NAME')": True,
+        "if (run) {} else { require('./NAME') }": True,
+        "run && require('./NAME')": True,
+        "const a = run ? require('./NAME') : null": True,
+        "let b; b ??= require('./NAME')": True,
+        "for (const c of [run]) require('./NAME')": True,
+        "try { run } catch { require('./NAME') }": True,
+        "switch (run) { case 1: require('./NAME') }": True,
+        "if (require('./NAME')) run": False,
+        "const d = require('./NAME') || run": False,
+        "try { require('./NAME') } catch {}": False,
+        "{ require('./NAME') }": False,
+    }
+    files = {f"m{n}.js": "module.exports = 1\n" for n in range(len(lines))}
+    files["use.js"] = "const run = process.env.PROD\n" + "".join(line.replace("NAME", f"m{n}") + "\n" for n, line in enumerate(lines))
+    edges = [e for e in build_graph(tmp_path, files).iter_edges() if e.type == EdgeType.IMPORTS]
+    assert {e.target_id.split(":")[0]: bool(e.metadata.get("deferred")) for e in edges} == {
+        f"m{n}.js": later for n, later in enumerate(lines.values())
+    }
+
+
+def test_a_require_is_an_import_wherever_it_stands(tmp_path: Path) -> None:
+    files = {
+        **{
+            f"{name}.ts": "export const x = 1\nexport const y = 2\n"
+            for name in ("top", "inside", "picked", "passed", "own", "given", "computed", "noted")
+        },
+        "use.ts": """const { x } = require("./top")
+run(require("./passed"))
+export const load = () => (process.env.TEST ? (() => { const { x } = require("./inside"); return x })() : null)
+export function pick() { return require("./picked").y }
+export function local() { const require = (n: string) => n; return require("./own") }
+export const module = (require: any) => require("./given")
+export function caught() { try { run() } catch (require) { return require("./own") } }
+export function looped() { for (const require of [run]) return require("./own"); for (let require = run; ; ) return require("./own") }
+export function hoisted() { if (run) { var require = run } return require("./own") }
+export function noted() { return require(/* loader */ "./noted") }
+export function any(name: string) { return require(`./${name}`) }
+""",
+    }
+    g = build_graph(tmp_path, files)
+    found = {e.target_id.rsplit(":", 1)[0]: bool(e.metadata.get("deferred")) for e in g.iter_edges() if e.type == EdgeType.IMPORTS}
+    assert found == {
+        "top.ts:top.ts": False,
+        "top.ts:x": False,
+        "passed.ts:passed.ts": False,
+        "inside.ts:inside.ts": True,
+        "inside.ts:x": True,
+        "noted.ts:noted.ts": True,
+        "picked.ts:picked.ts": True,
+        "picked.ts:y": True,
+    }
 
 
 # ---------------------------------------------------------------------------

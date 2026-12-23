@@ -1,0 +1,2 @@
+In TypeScript and JavaScript, a `require` is an import wherever it stands, and a module may be named in backticks. Such an
+import had no link, and neither had the calls through it.

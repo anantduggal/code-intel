@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from tree_sitter import Language, Parser, Query, QueryCursor, Tree
+from tree_sitter import Node as SyntaxNode
 from tree_sitter_typescript import language_tsx, language_typescript
 
 from code_intel.constants import EdgeType, NodeKind
@@ -23,6 +24,7 @@ from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_files import frontend_files
 from pipeline.ts_recover import parse_ts
+from pipeline.ts_scopes import FUNCTIONS, in_one_case_only, is_rebound
 
 # The TypeScript grammar is used only for TS files without JSX; .tsx and every JavaScript file (which may hold
 # JSX) use the TSX grammar, which parses plain JavaScript as well.
@@ -946,10 +948,6 @@ def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
     own_require = replaces_require(tree.root_node)
 
     for child in tree.root_node.children:
-        declaration = child.child_by_field_name("declaration") if child.type == "export_statement" else child
-        if declaration is not None and declaration.type in ("lexical_declaration", "variable_declaration"):
-            imports.extend([] if own_require else _extract_require(declaration))
-            continue
         if child.type == "export_statement" and (reexport := _extract_reexport(child)) is not None:
             imports.append(reexport)
             continue
@@ -1005,8 +1003,8 @@ def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
             "type_only": stmt_type_only,
         })
 
-    if b"import" in source:
-        imports.extend(_extract_dynamic_imports(tree))
+    if b"import" in source or b"require" in source:
+        imports.extend(_extract_loads(tree, own_require))
     return imports
 
 
@@ -1027,26 +1025,57 @@ def _extract_reexport(stmt: Any) -> dict[str, Any] | None:
 
 
 @functools.cache
-def _import_query(language: Language) -> Query:
-    return Query(language, "(call_expression function: (import)) @call")
+def _loads_query(language: Language) -> Query:
+    return Query(
+        language,
+        """(call_expression function: (import)) @call
+        ((call_expression function: (identifier) @name) @call (#eq? @name "require"))""",
+    )
 
 
-def _extract_dynamic_imports(tree: Tree) -> list[dict[str, Any]]:
-    """Every ``import('./m')`` with a fixed specifier, and the names ``const { a } = await import('./m')`` takes."""
+def _extract_loads(tree: Tree, own_require: bool) -> list[dict[str, Any]]:
+    """Every ``import('./m')`` and ``require('./m')`` with a fixed specifier, wherever it stands, and the names taken from it:
+    ``const { a } = require('./m')``, ``require('./m').a``."""
     out: list[dict[str, Any]] = []
-    calls = QueryCursor(_import_query(tree.language)).captures(tree.root_node).get("call", [])
+    calls = QueryCursor(_loads_query(tree.language)).captures(tree.root_node).get("call", [])
     for node in sorted(calls, key=lambda n: n.start_byte):
-        parent, arguments = node.parent, node.child_by_field_name("arguments")
-        module = next((a for a in arguments.named_children if a.type != "comment"), None) if arguments is not None else None
-        if parent is None or module is None or module.type not in ("string", "template_string") or any(c.type == "template_substitution" for c in module.children):
+        function, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
+        if function is None or arguments is None:
             continue
-        holder = parent.parent if parent.type == "await_expression" else None
-        pattern = holder.child_by_field_name("name") if holder is not None and holder.type == "variable_declarator" else None
-        specifiers = _pattern_specifiers(pattern) if pattern is not None else []
-        out.append(
-            {"source": _node_text(module).strip("'\"`"), "specifiers": specifiers, "type_only": False, "deferred": True, "loaded_by": "import"}
-        )
+        is_require = function.type == "identifier"
+        if is_require and (own_require or is_rebound(function)):
+            continue
+        module = next((a for a in arguments.named_children if a.type != "comment"), None)
+        if module is None or module.type not in ("string", "template_string") or any(c.type == "template_substitution" for c in module.children):
+            continue
+        record = {"source": _node_text(module).strip("'\"`"), "specifiers": _taken_from(node, is_require), "type_only": False}
+        record["loaded_by"] = "require" if is_require else "import"
+        if not is_require or _runs_later(node):
+            record["deferred"] = True
+        out.append(record)
     return out
+
+
+def _taken_from(load: SyntaxNode, is_require: bool) -> list[dict[str, Any]]:
+    holder = load.parent
+    while holder is not None and holder.type in ("await_expression", *_TRANSPARENT_EXPRESSIONS):
+        holder = holder.parent
+    if holder is None:
+        return []
+    if holder.type == "member_expression":
+        return [{"name": _node_text(holder.child_by_field_name("property")), "type_only": False}]
+    name = holder.child_by_field_name("name") if holder.type == "variable_declarator" else None
+    if name is not None and name.type == "identifier" and is_require:
+        return [{"name": _node_text(name), "type_only": False}]  # as for ``import x from``
+    return _pattern_specifiers(name) if name is not None else []
+
+
+def _runs_later(load: SyntaxNode) -> bool:
+    """Whether loading the file may not run it: it stands in a function, or in code that only some runs come to."""
+    around = load.parent
+    while around is not None and around.type not in FUNCTIONS:
+        around = around.parent
+    return around is not None or in_one_case_only(load)
 
 
 def _pattern_specifiers(pattern: Any) -> list[dict[str, Any]]:
@@ -1103,7 +1132,7 @@ def replaces_require(root: Any) -> bool:
 def _loads_node_module(call: Any, function: Any) -> bool:
     """``require("node:module")`` or ``import("node:module")``."""
     arguments = call.child_by_field_name("arguments")
-    first = next(iter(arguments.named_children), None) if arguments is not None else None
+    first = next((a for a in arguments.named_children if a.type != "comment"), None) if arguments is not None else None
     return _node_text(function) in ("require", "import") and first is not None and _node_text(first).strip("'\"") in _NODE_MODULE
 
 
@@ -1135,31 +1164,4 @@ def _specifiers_of(clause: Any) -> list[tuple[str, str]]:
                 name, alias = s.child_by_field_name("name"), s.child_by_field_name("alias")
                 if name is not None:
                     out.append((_node_text(name), _node_text(alias or name)))
-    return out
-
-
-def _extract_require(decl: Any) -> list[dict[str, Any]]:
-    """CommonJS imports from a top-level declaration: ``const x = require('./m')`` / ``const { a, b } = require('./m')``."""
-    out: list[dict[str, Any]] = []
-    for d in decl.children:
-        if d.type != "variable_declarator":
-            continue
-        value = d.child_by_field_name("value")
-        if value is None or value.type != "call_expression":
-            continue
-        fn = value.child_by_field_name("function")
-        args = value.child_by_field_name("arguments")
-        if fn is None or fn.text != b"require" or args is None:
-            continue
-        strings = [a for a in args.children if a.type == "string"]
-        if len(strings) != 1:
-            continue
-        module_path = strings[0].text.decode("utf-8", errors="replace").strip("'\"`")
-        name = d.child_by_field_name("name")
-        specifiers: list[dict[str, Any]] = []
-        if name is not None and name.type == "identifier":
-            specifiers.append({"name": name.text.decode("utf-8", errors="replace"), "type_only": False})
-        elif name is not None:
-            specifiers.extend(_pattern_specifiers(name))
-        out.append({"source": module_path, "specifiers": specifiers, "type_only": False, "loaded_by": "require"})
     return out
