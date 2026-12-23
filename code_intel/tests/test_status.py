@@ -105,6 +105,74 @@ def test_status_command_text_json_and_slo_exit(tmp_path: Path, monkeypatch: pyte
     assert res.exit_code == 4 and "SLO" in res.output
 
 
+def _update(repo: Repo, db: Path, *flags: str) -> dict:
+    assert _cli("build", "--repo", str(repo.path), "--db", str(db), *flags).exit_code == 0
+    return fs.freshness_status(repo.path, db.parent)["updates"]
+
+
+def test_the_age_of_a_commit_is_never_shown_as_the_speed_of_an_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """click 8.1.8, two years after its commit: an edit, then a full build, and status read
+    "commit → queryable p50 63411956.0 s"."""
+    with monkeypatch.context() as in_2020:  # only for the commits: git dates its log of HEAD by it, too
+        in_2020.setenv("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+        repo = _shop(tmp_path)
+        repo.git("switch", "-q", "-c", "theirs")
+        repo.write("shop/cart/discount.py", "def apply_discount(total):\n    return total\n")
+        repo.commit("made in 2020")
+        repo.git("switch", "-q", "main")
+    old = repo.git("rev-parse", "HEAD")
+    db = tmp_path / ".code-intel" / "graph.db"
+    _update(repo, db)
+
+    # Nothing new was committed: both are updates with a build time, and neither made a commit queryable.
+    edited = next(rel for rel in INITIAL_FILES if rel.endswith(".py") and INITIAL_FILES[rel])
+    repo.write(edited, INITIAL_FILES[edited] + "\n\ndef added():\n    return 1\n")
+    _update(repo, db, "--incremental")
+    updates = _update(repo, db)
+    assert updates["count"] == 2 and updates["build_p50_s"] > 0
+    assert updates["commits"] == 0 and updates["lag_p50_s"] is None and updates["lag_p95_s"] is None
+    assert "new commit" not in fs.format_status(fs.freshness_status(repo.path, db.parent))
+
+    # Old commits that reach this checkout now: by a pull (the branch moves forward), and by a switch.
+    repo.git("merge", "-q", "--ff-only", "theirs")
+    updates = _update(repo, db, "--incremental")
+    assert updates["commits"] == 1 and 0 <= updates["lag_p95_s"] < 3600
+    repo.git("switch", "-q", "--detach", old)  # the edit is still there, so no kept revision serves
+    updates = _update(repo, db, "--incremental")
+    assert updates["commits"] == 2 and 0 <= updates["lag_p95_s"] < 3600
+    assert "; 2 new commit(s) queryable p50 " in fs.format_status(fs.freshness_status(repo.path, db.parent))
+
+
+def test_a_commit_reached_the_checkout_when_head_first_came_to_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = Repo(tmp_path / "repo")
+
+    def at(second: int, *args: str) -> str:
+        monkeypatch.setenv("GIT_COMMITTER_DATE", f"@{second} +0000")
+        return repo.git(*args)
+
+    assert fs.reached_checkout(repo.path, "") is None
+    at(1000, "commit", "-q", "--allow-empty", "-m", "one")
+    one = repo.git("rev-parse", "HEAD")
+    at(2000, "switch", "-q", "-c", "same-commit")  # HEAD is written again, and stays where it was
+    at(3000, "reset", "-q", "--hard")
+    assert fs.reached_checkout(repo.path, one) == 1000
+    at(4000, "commit", "-q", "--allow-empty", "-m", "two")
+    assert fs.reached_checkout(repo.path, one) == 1000  # HEAD moved on while the build ran
+    assert fs.reached_checkout(repo.path, repo.git("rev-parse", "HEAD")) == 4000
+    at(5000, "switch", "-q", "--detach", one)
+    assert fs.reached_checkout(repo.path, one) == 5000  # back again: that is when it came
+    (repo.path / ".git" / "logs" / "HEAD").unlink()  # core.logAllRefUpdates=false
+    assert fs.reached_checkout(repo.path, one) is None
+
+
+def test_a_record_from_before_arrivals_were_noted_gives_no_commit_time(tmp_path: Path) -> None:
+    old = {"rev": "r", "sha": "a" * 40, "commit_time": 1.0, "published_at": 63411957.0, "lag_s": 63411956.0, "build_s": 0.8, "update": True}
+    (tmp_path / fs.UPDATES_FILE).write_text(json.dumps(old) + "\n")
+    updates = fs.freshness_status(tmp_path, tmp_path)["updates"]
+    assert updates["count"] == 1 and updates["build_p50_s"] == 0.8
+    assert updates["commits"] == 0 and updates["lag_p50_s"] is None
+
+
 def test_quantile_is_nearest_rank() -> None:
     assert fs._quantile([559108.7, 3.6], 0.5) == 3.6  # p50 of two: the lower, not the larger
     assert fs._quantile([float(v) for v in range(1, 21)], 0.95) == 19.0  # p95 of 20: the 19th, not the maximum

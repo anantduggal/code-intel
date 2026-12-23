@@ -312,10 +312,11 @@ def _publish_build(
               if incremental else None)
     if served is not None:
         return served
-    bootstrap = store.input_dir() is None  # nothing was queryable before this build
     try:
         with store.lock():
-            staging = store.stage(seed_from=store.input_dir())
+            before = store.input_dir()  # None: nothing was queryable before this build
+            queryable = BuildManifest.load(before) if before else None
+            staging = store.stage(seed_from=before)
             try:
                 went_incremental, history = _build_into(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
@@ -327,7 +328,8 @@ def _publish_build(
                 store.discard(staging)
                 raise
             record_update(store.state_dir, repo_path, revision.rev, revision.sha, time.perf_counter() - started,
-                          incremental=went_incremental, update=not bootstrap, committed=history.committed if history else None)
+                          incremental=went_incremental, update=before is not None, committed=history.committed if history else None,
+                          new_commit=queryable is None or queryable.be_commit_sha != revision.sha)
             store.gc()
     except BuildLocked as exc:
         _fail(f"{exc}.", "try again when it finishes", code=3)
