@@ -13,9 +13,10 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
+from code_intel.agent.setup import leads_out
 from code_intel.db import KuzuAdapter
 from code_intel.synthesis.assembler import assemble_context
-from code_intel.synthesis.index import FeatureIndex
+from code_intel.synthesis.index import FEATURES_DIR, FeatureIndex
 from code_intel.synthesis.store import FeatureStore, write_feature_doc
 from code_intel.synthesis.synthesizer import DEFAULT_MODEL, synthesize_feature
 
@@ -44,6 +45,9 @@ def register_synthesize_tool(mcp: FastMCP, adapter: KuzuAdapter) -> None:
         if not os.getenv("ANTHROPIC_API_KEY"):
             return "Error: ANTHROPIC_API_KEY not set. Set this environment variable to use synthesis."
 
+        if away := leads_out(Path.cwd(), FEATURES_DIR):
+            return f"Error: {FEATURES_DIR} is a link that leads out of the repository, to {away}. Remove it, or put a folder there."
+
         # Create IntentStore if Pinecone key available
         intent_store = None
         if os.getenv("PINECONE_API_KEY"):
@@ -69,7 +73,7 @@ def register_synthesize_tool(mcp: FastMCP, adapter: KuzuAdapter) -> None:
             return "Error: Synthesis failed. Check ANTHROPIC_API_KEY and model availability."
 
         # Write output via storage pipeline
-        output_dir = Path("docs/features")
+        output_dir = Path(FEATURES_DIR)
         index = FeatureIndex(output_dir)
 
         feature_store: FeatureStore | None = None

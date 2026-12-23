@@ -796,6 +796,12 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
         _fail("ANTHROPIC_API_KEY not set.",
               "export ANTHROPIC_API_KEY=..., or use `code-intel docs` for module docs that need no LLM")
 
+    from code_intel.agent.setup import leads_out
+    from code_intel.synthesis.index import FEATURES_DIR
+
+    if away := leads_out(Path.cwd(), FEATURES_DIR):  # before a model is paid
+        _fail(f"{FEATURES_DIR} is a link that leads out of the repository, to {away}.", "remove that link, or put a folder there")
+
     # Exactly one of scope or --recent must be provided
     if recent and scope:
         _fail("Provide either SCOPE or --recent, not both.")
@@ -828,7 +834,7 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
     click.echo(f"Assembled context: {len(ctx.changed_symbols)} symbols, {len(ctx.changed_files)} files")
 
     # Output setup (shared between single and multi-doc paths)
-    output_dir = Path("docs/features")
+    output_dir = Path(FEATURES_DIR)
     index = FeatureIndex(output_dir)
 
     feature_store: FeatureStore | None = None
@@ -867,7 +873,11 @@ def backfill_features(docs_dir: str) -> None:
     files, rebuilds the JSON index, regenerates _index.md, and optionally
     re-upserts all sections to Pinecone.
     """
+    from code_intel.agent.setup import leads_out
+
     docs_path = Path(docs_dir)
+    if away := leads_out(Path.cwd(), docs_dir):
+        _fail(f"{docs_dir} is a link that leads out of the repository, to {away}.", f"--docs-dir {away}, if you mean that folder")
     if not docs_path.exists():
         _fail(f"directory not found: {docs_path}",
               "pass --docs-dir <folder of feature docs>, or write some first with `code-intel synthesize`")

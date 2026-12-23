@@ -22,7 +22,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from code_intel.freshness.revisions import graph_dir
+from code_intel.freshness.revisions import LinkedState, graph_dir, refuse_links
 
 FORMAT = "1"
 INDEX_NAME = "grep_hook.sqlite"
@@ -185,6 +185,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
     lock = Path(a.out or default_index(Path(a.db))).with_suffix(".refreshing")
+    try:
+        refuse_links(lock.parent)
+    except LinkedState as exc:
+        ap.error(str(exc))
     try:
         info = build_index(Path(a.db), Path(a.repo), Path(a.out) if a.out else None)
     finally:

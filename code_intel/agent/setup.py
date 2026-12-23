@@ -346,23 +346,32 @@ CURSOR_HEADER = ("---\ndescription: When to use the code-intel graph tools inste
 
 def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -> list[Change]:
     from code_intel.agent.grep_index import build_index, default_index, graph_pickle, index_is_fresh
+    from code_intel.freshness.revisions import LinkedState, refuse_links
     from code_intel.graph import UnreadableGraph
 
-    db_abs = (Path(db) if Path(db).is_absolute() else repo / db).resolve()
+    named = Path(db) if Path(db).is_absolute() else repo / db
+    db_abs = named.resolve()
     index = default_index(db_abs)
+    linked = ""
+    try:
+        refuse_links(named.parent)
+    except LinkedState as exc:
+        linked = str(exc)
     settings = repo / HOOK_SETTINGS
     if remove:
         out = [apply_claude_hook(settings, None, dry_run)]
         if index.exists():
-            if not dry_run:
+            if not dry_run and not linked:
                 index.unlink()
-            out.append(Change(index, "removed", "grep-hook index"))
+            out.append(Change(index, "unchanged", linked) if linked else Change(index, "removed", "grep-hook index"))
         return out
     if not graph_pickle(db_abs).exists():  # in graphs/<CURRENT rev>/ once builds publish revisions
         return [Change(settings, "refused", f"no graph at {db_abs}: run `code-intel build` first, then setup again")]
     out = []
     if index_is_fresh(index, db_abs):
         out.append(Change(index, "unchanged", "grep-hook index"))
+    elif linked:
+        return [Change(settings, "refused", linked)]
     else:
         existed = index.exists()
         if not dry_run:
