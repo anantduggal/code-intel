@@ -298,3 +298,31 @@ def test_describe_bench_runs_end_to_end_on_a_small_repo(shop, tmp_path):
     assert seeded["lie"]["n"] >= 2  # at least the signature and delete edits exist in the shop repo
     assert seeded["lie"]["all"] == seeded["lie"]["n"]  # every lie is caught here
     assert seeded["honest"]["all"] == seeded["honest"]["n"]  # and no honest description is flagged
+
+
+@pytest.mark.parametrize("option", [("review", "--description"), ("review", "--verify"), ("prepush", "--description")])
+@pytest.mark.parametrize("name", ["no-such-file.md", "a-folder"])
+def test_a_file_that_cannot_be_read_is_named_before_any_work(tmp_path, monkeypatch, option, name):
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+
+    (tmp_path / "a-folder").mkdir()
+    monkeypatch.chdir(tmp_path)  # no repository: whatever starts to work fails in another way
+    res = CliRunner().invoke(cli, [*option, name])
+    assert (res.exit_code, type(res.exception)) == (2, SystemExit), res.output
+    assert name in res.output and option[1] in res.output
+
+
+def test_a_description_and_findings_come_from_stdin_too(shop):
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+
+    _change(shop, "shop/pricing.py", "def round_price(value):", "def round_price(value, digits):")
+    ask = ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(shop.path), "--no-cache", "--format", "json"]
+    told = CliRunner().invoke(cli, [*ask, "--description", "-"], input="refactor: no behaviour change")
+    assert told.exit_code == 0, told.output
+    assert any(f["rule"] == "description-contradiction" for f in json.loads(told.output)["findings"])
+    checked = CliRunner().invoke(cli, [*ask, "--verify", "-"], input="[]")
+    assert checked.exit_code == 0, checked.output
