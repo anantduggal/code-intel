@@ -566,6 +566,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`build --incremental` has nothing to do when the uncommitted edits are in the graph already.** It went by "git says clean", so
+  with any uncommitted edit each run built an update again. It compares the files with what the graph was built from now. An edit
+  undone finds the graph from before it, without a build.
 - **`code-intel review` says in one line what is true of many names.** A large change got a line in NOTES for each new public
   function without a caller, more than a thousand of them, and what mattered stood in between. Up to five have a line each as before;
   more have one together, with the first three, the number, and the options that show each one with its place.
