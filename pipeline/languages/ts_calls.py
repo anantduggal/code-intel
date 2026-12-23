@@ -23,11 +23,12 @@ from __future__ import annotations
 
 import logging
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tree_sitter import Parser
+from tree_sitter import Node, Parser
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -174,6 +175,11 @@ class ClassInfo:
     signatures: dict[str, tuple[Module, list[Any]] | None] = field(default_factory=dict)  # what such a field returns
     heritage: Any = None  # the `extends` value expression
     shape: bool = False  # an interface / object type: fields only
+    parts: list[Node] = field(default_factory=list)  # the types an interface with several bases or an ``A & B`` is made of
+    joined: bool = False  # ``A & B``: a member can come from any part, not from the first that has it
+
+    def declares(self, name: str) -> bool:
+        return any(name in names for names in (self.methods, self.fields, self.returns, self.functions, self.typed))
 
 
 @dataclass(eq=False)
@@ -435,13 +441,14 @@ class TsCallTracer:
         """An interface or object type alias: its property types, and in ``typed`` the members that may be functions."""
         name = _text(decl.child_by_field_name("name"))
         body = decl.child_by_field_name("body") if decl.type == "interface_declaration" else decl.child_by_field_name("value")
-        if not name or body is None or body.type not in ("object_type", "interface_body"):
+        if not name or body is None or body.type not in ("object_type", "interface_body", "intersection_type"):
             return None
         info = ClassInfo(module=m, name=name, node_id=None, shape=True, methods=dict(m.methods.get(name, {})))
         self._read_shape(info, body)
         for h in decl.named_children:
             if h.type == "extends_type_clause":
-                info.heritage = next(iter(h.named_children), None)
+                bases = [b for b in h.named_children if b.type != "comment"]
+                info.heritage, info.parts = (bases[0], []) if len(bases) == 1 else (None, bases)
         return info
 
     def shape_in_place(self, m: Module, body: Any) -> ClassInfo:
@@ -454,7 +461,12 @@ class TsCallTracer:
 
     @staticmethod
     def _read_shape(info: ClassInfo, body: Any) -> None:
-        for p in body.named_children:
+        if body.type == "intersection_type":
+            parts = _joined_types(body)
+            written = [p for p in parts if p.type == "object_type"]
+            info.joined, info.parts = True, [p for p in parts if p not in written[:1]]
+            body = written[0] if written else None
+        for p in body.named_children if body is not None else ():
             if p.type == "property_signature":
                 pname, ann = p.child_by_field_name("name"), p.child_by_field_name("type")
                 if pname is not None and ann is not None:
@@ -734,7 +746,7 @@ class TsCallTracer:
             return ("elem", inner) if inner else None
         if t in ("readonly_type", "parenthesized_type"):
             return self.ty_from_annotation(m, next(iter(n.named_children), None), depth + 1)
-        if t == "object_type":
+        if t in ("object_type", "intersection_type"):
             return ("class", self.shape_in_place(m, n))
         if t == "union_type":
             members = []
@@ -886,15 +898,61 @@ class TsCallTracer:
     def base_of(self, c: ClassInfo) -> ClassInfo | None:
         return self.class_named(c.module, c.heritage) if c.heritage is not None else None
 
-    def _chain(self, c: ClassInfo):
-        seen = set()
-        while c is not None and id(c) not in seen and len(seen) < _MAX_CHAIN:
-            seen.add(id(c))
-            yield c
-            c = self.base_of(c)
+    def _chain(self, c: ClassInfo, name: str) -> Iterator[ClassInfo]:
+        """The types in which a member of *c* called *name* is looked for, in order: its own and its bases'. None of the
+        parts of ``A & B`` when several have it, or one is not known."""
+        at, seen = c, frozenset[int]()
+        while at is not None and id(at) not in seen and len(seen) < _MAX_CHAIN:
+            if at.joined or at.parts:
+                ways = self._ways(at, name, seen)
+                yield from ways[0] if ways and len(ways) == 1 else ()
+                return
+            seen |= {id(at)}
+            yield at
+            at = self.base_of(at)
+
+    def _ways(self, c: ClassInfo, name: str, seen: frozenset[int] = frozenset()) -> list[list[ClassInfo]] | None:
+        """The types from *c* to each one that declares the member: several where parts of ``A & B`` do, at any depth. Empty
+        when none does; None when a type that may have it is not known."""
+        line: list[ClassInfo] = []
+        at: ClassInfo | None = c
+        while at is not None and id(at) not in seen:
+            if len(seen) >= _MAX_CHAIN:
+                return None
+            seen |= {id(at)}
+            if not at.joined:
+                line.append(at)
+                if at.declares(name):
+                    return [line]
+            if at.joined or at.parts:
+                ways = self._parts_with(at, name, seen)
+                return None if ways is None else [line + way for way in ways]
+            if at.heritage is not None and self.base_of(at) is None:
+                return None
+            at = self.base_of(at)
+        return []
+
+    def _parts_with(self, c: ClassInfo, name: str, seen: frozenset[int]) -> list[list[ClassInfo]] | None:
+        """``_ways`` through the parts of ``A & B``, or through the first of several bases that has the member."""
+        found = [[c]] if c.joined and c.declares(name) else []
+        for part in c.parts:
+            ty = self.ty_from_annotation(c.module, part)
+            ways = self._ways(ty[1], name, seen) if ty and ty[0] == "class" else None
+            if ways is None:
+                return None
+            if ways and not c.joined:
+                return ways
+            found += [way for way in ways if all(way[-1] is not other[-1] for other in found)]
+        return found
+
+    def choices(self, c: ClassInfo, name: str) -> list[str]:
+        """The methods called *name* where several parts of ``A & B`` have one: they are overloads, and only the type checker
+        knows which one a call takes."""
+        ways = self._ways(c, name) or []
+        return [way[-1].methods[name] for way in ways if name in way[-1].methods] if len(ways) > 1 else []
 
     def method_of(self, c: ClassInfo, name: str) -> tuple[ClassInfo, str] | None:
-        for k in self._chain(c):
+        for k in self._chain(c, name):
             if name in k.methods:
                 return k, k.methods[name]
             if name in k.fields:  # a field (re)declared here shadows the inherited method
@@ -921,7 +979,7 @@ class TsCallTracer:
         return c.signatures[name]
 
     def method_return(self, c: ClassInfo, name: str, args: list[Any]) -> Any:
-        for k in self._chain(c):
+        for k in self._chain(c, name):
             if name in k.functions:
                 return self.returned(_overloads(k.module, k.functions[name]), args)
             if name in k.returns:
@@ -934,7 +992,7 @@ class TsCallTracer:
         return None
 
     def field_ty(self, c: ClassInfo, name: str) -> Any:
-        for k in self._chain(c):
+        for k in self._chain(c, name):
             if name in k.fields:
                 key = (id(k), name)
                 if key not in self._field_cache:
@@ -1510,6 +1568,13 @@ def _parameter_type(function: Any, index: int) -> Any:
     return _array_element(elements[-1]) if open_at == len(elements) - 1 else None  # ``[A, ...B[]]``: a B from there on
 
 
+def _joined_types(ann: Node) -> list[Node]:
+    """``A``, ``B`` and ``C`` of ``A & (B & C)``."""
+    if ann.type not in ("intersection_type", "parenthesized_type"):
+        return [ann]
+    return [part for c in ann.named_children if c.type != "comment" for part in _joined_types(c)]
+
+
 def _array_element(ann: Any) -> Any:
     """``T`` where a type annotation or a rest element holds ``T[]``."""
     array = next((c for c in ann.named_children if c.type == "array_type"), None) if ann is not None else None
@@ -1909,8 +1974,9 @@ class _Walker:
             out = []
             for m, ann in self.expected(holder, depth + 1):
                 ty = self.tr.ty_from_annotation(m, ann)
-                for c in self.tr._chain(ty[1]) if ty and ty[0] == "class" else ():
-                    member = c.typed.get(_text(key).strip("'\""))
+                member_name = _text(key).strip("'\"")
+                for c in self.tr._chain(ty[1], member_name) if ty and ty[0] == "class" else ():
+                    member = c.typed.get(member_name)
                     if member is not None:
                         out.append((c.module, member if member.type == "method_signature" else member.child_by_field_name("type")))
                         break
@@ -1952,7 +2018,7 @@ class _Walker:
         ot, prop = self.infer(fn.child_by_field_name("object")), _text(fn.child_by_field_name("property"))
         if ot and ot[0] == "ns":
             return self.tr.functions_named(self.tr.resolve_export(ot[1], prop))
-        for c in self.tr._chain(ot[1]) if ot and ot[0] in ("class", "static") else ():
+        for c in self.tr._chain(ot[1], prop) if ot and ot[0] in ("class", "static") else ():
             if prop in c.functions:
                 return _overloads(c.module, c.functions[prop])
             if prop in c.typed:
@@ -2171,11 +2237,10 @@ class _Walker:
             self.edge(node, target, tier, "call", EdgeType.USES_HOOK if hook else EdgeType.CALLS)
             return
         self.tr.stats["unresolved"] += 1
-        if fn.type == "member_expression" and ot and ot[0] == "one of":
-            for option in ot[1]:
-                if (possible := self.member(option, prop)[0]) is not None:
-                    line = self.line_of(node)
-                    self.possible.append((line, self.owner(line), possible))
+        if fn.type == "member_expression" and ot and ot[0] in ("one of", "class"):
+            line = self.line_of(node)
+            options = self.tr.choices(ot[1], prop) if ot[0] == "class" else [self.member(option, prop)[0] for option in ot[1]]
+            self.possible += [(line, self.owner(line), possible) for possible in options if possible is not None]
 
     def new(self, node: Any) -> None:
         self.names = []
