@@ -318,6 +318,8 @@ def test_no_digest_of_a_file_outside_the_repository_is_kept(tmp_path: Path, held
 def _git_that_also_lists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listing: str, names: str) -> None:
     """Linux allows any bytes in a name. A Mac's disk does not, so git's answer to ``listing`` is given them here."""
     real = shutil.which("git")
+    if listing == NOT_HELD:  # ls-files -t prefixes each nonignored untracked name
+        names = "".join(f"? {name}\\0" for name in names.split(r"\0") if name)
     fake = tmp_path / "bin" / "git"
     fake.parent.mkdir()
     fake.write_text(f"""#!/bin/sh

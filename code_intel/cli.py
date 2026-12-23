@@ -51,7 +51,7 @@ from code_intel.synthesis.store import FeatureStore, _chunk_markdown_sections, w
 from code_intel.synthesis.synthesizer import DEFAULT_MODEL, TOKEN_BUDGET, synthesize_feature, synthesize_parallel
 from pipeline.build_memory import build_collection_interval
 from pipeline.community import detect_communities
-from pipeline.coupling import detect_coupling
+from pipeline.coupling import BuildHistory, detect_coupling
 from pipeline.dead_code import detect_dead_code
 from pipeline.entry_points import detect_entry_points
 from pipeline.fingerprint import (
@@ -59,7 +59,7 @@ from pipeline.fingerprint import (
     create_manifest,
     source_states,
 )
-from pipeline.git_head import damaged_branch, no_commit_yet
+from pipeline.git_head import WorktreeStatus, damaged_branch, no_commit_yet, worktree_status
 from pipeline.heritage import analyze_heritage
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.process_detector import detect_processes
@@ -275,25 +275,31 @@ def build(
     # Fail before any state is created when --repo can be nothing we build. A folder with a config may list [[repos]]
     # and need not be a repository itself; _build_into decides once the config is read.
     if not (config or find_config(repo_path)):
-        _require_git_repo(repo_path)
+        initial = _require_git_repo(repo_path)
         _disabled_languages(load_plugins(), no_language, ScanContext())  # a wrong name is an error with or without files
-        require_files(repo_path)
+        if not initial or not initial.head:
+            require_files(repo_path)
+    else:
+        initial = worktree_status(repo_path) if incremental else None
     store = RevisionStore(Path(db).parent)
     started = time.perf_counter()
     # With --json, stdout carries only the summary: every progress line the build prints goes to stderr.
     with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
         mode, revision = _publish_build(repo_path, store, started, repo, db, verbose, enrich, full_enrichment, incremental,
-                                        frontend, exclude, exclude_file, config, no_language)
+                                        frontend, exclude, exclude_file, config, no_language, initial)
     if as_json:
         click.echo(_build_json(mode, revision, time.perf_counter() - started, db, store.state_dir))
 
 
-def _require_git_repo(repo_path: Path) -> None:
+def _require_git_repo(repo_path: Path) -> WorktreeStatus | None:
     """Stop with the next step when *repo_path* is not a git checkout: the walker indexes the files git tracks."""
     if not (repo_path / ".git").exists():
         _fail(f"{repo_path} is not a git repository (code-intel indexes the files git tracks).",
               "pass --repo <path to a git checkout>, or run `git init && git add -A` there first")
-    _require_readable_branch(repo_path)
+    status = worktree_status(repo_path)
+    if not status or not status.head:
+        _require_readable_branch(repo_path)
+    return status
 
 
 def _require_readable_branch(repo_path: Path) -> None:
@@ -310,30 +316,45 @@ def require_files(repo_path: Path) -> None:
 def _publish_build(
     repo_path: Path, store: RevisionStore, started: float, repo: str, db: str, verbose: bool, enrich: bool,
     full_enrichment: bool, incremental: bool, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
-    config: Path | None, no_language: tuple[str, ...],
+    config: Path | None, no_language: tuple[str, ...], initial: WorktreeStatus | None,
 ) -> tuple[str, Revision | None]:
     """Build into a staging revision and publish it, or find a stored one that serves. Returns the build's mode
     (full, incremental, current, or reuse: a kept revision published again) and the revision now published."""
-    served = (_stored_graph_serves(store, repo_path, frontend, exclude, exclude_file, config, no_language, verbose)
+    served = (_stored_graph_serves(store, repo_path, frontend, exclude, exclude_file, config, no_language, verbose, initial)
               if incremental else None)
     if served is not None:
         return served
     bootstrap = store.input_dir() is None  # nothing was queryable before this build
     try:
         with store.lock():
-            staging = store.stage(seed_from=store.input_dir())
-            try:
-                went_incremental = _build_into(
-                    repo, str(staging / Path(db).name), verbose, enrich, full_enrichment, incremental, frontend,
-                    exclude, exclude_file, config, no_language,
-                )
-                manifest = BuildManifest.load(staging)
-                revision = store.publish(staging, manifest.be_commit_sha if manifest else "")
-            except BaseException:
-                store.discard(staging)
-                raise
+            # The revision lock protects our output, not the user's checkout. Never publish an earlier
+            # history window under a new commit, even if the commits have identical trees.
+            retried = False
+            while True:
+                staging = store.stage(seed_from=store.input_dir())
+                try:
+                    went_incremental, history = _build_into(
+                        repo, str(staging / Path(db).name), verbose, enrich, full_enrichment, incremental, frontend,
+                        exclude, exclude_file, config, no_language,
+                    )
+                    manifest = BuildManifest.load(staging)
+                    sha = manifest.be_commit_sha if manifest else ""
+                    if history and history.head != sha:
+                        # Never repeat a build that may already have made external requests.
+                        from search.embeddings import embeddings_configured  # optional cloud integration
+
+                        if retried or enrich or embeddings_configured():
+                            _fail("HEAD changed during the build", "run the build on a stable checkout")
+                        retried = True
+                        store.discard(staging)
+                        continue
+                    revision = store.publish(staging, sha)
+                    break
+                except BaseException:
+                    store.discard(staging)
+                    raise
             record_update(store.state_dir, repo_path, revision.rev, revision.sha, time.perf_counter() - started,
-                          incremental=bool(went_incremental), update=not bootstrap)  # SLO: commit -> queryable
+                          incremental=went_incremental, update=not bootstrap, committed=history.committed if history else None)
             store.gc()
     except BuildLocked as exc:
         _fail(f"{exc}.", "try again when it finishes", code=3)
@@ -345,7 +366,7 @@ def _publish_build(
 
 def _stored_graph_serves(
     store: RevisionStore, repo_path: Path, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
-    config: Path | None, no_language: tuple[str, ...], verbose: bool,
+    config: Path | None, no_language: tuple[str, ...], verbose: bool, initial: WorktreeStatus | None,
 ) -> tuple[str, Revision | None] | None:
     """When a stored graph already is this build's result: the mode and revision ``_publish_build`` reports; else None.
 
@@ -354,7 +375,7 @@ def _stored_graph_serves(
     instead of a build.
     """
     started = time.perf_counter()
-    match = matching_revision(repo_path, store.reuse_order(), frontend, exclude, exclude_file, config, no_language)
+    match = matching_revision(repo_path, store.reuse_order(), frontend, exclude, exclude_file, config, no_language, initial)
     if match is None:
         return None
     if match == store.input_dir():
@@ -368,7 +389,8 @@ def _stored_graph_serves(
     manifest = BuildManifest.load(match)
     try:
         with store.lock():
-            if not match.is_dir():  # a concurrent build's GC removed it since the check: build as usual
+            # A concurrent build may have removed it, or the checkout may have moved before the lock.
+            if not match.is_dir() or worktree_status(repo_path) != initial:
                 return None
             revision = store.republish(match, manifest.be_commit_sha if manifest else "")
     except (BuildLocked, LinkedState):
@@ -401,8 +423,8 @@ def _build_into(
     exclude_file: Path | None = None,
     config: Path | None = None,
     no_language: tuple[str, ...] = (),
-) -> bool:
-    """Run the build pipeline into the directory of ``db`` (a staging revision). True if it ran incrementally."""
+) -> tuple[bool, BuildHistory | None]:
+    """Build in staging. Return whether the build was incremental and the history it observed."""
     repo_path = Path(repo).resolve()
     from code_intel.repo_config import ConfigError
     from pipeline.languages import load_plugins
@@ -419,9 +441,11 @@ def _build_into(
 
         build_workspace(scan, repo_path, Path(db), plugins=plugins, disabled=disabled, frontend=frontend,
                         incremental=incremental, enrich=enrich, verbose=verbose)
-        return False  # several repositories always build in full
-    _require_git_repo(repo_path)
-    require_files(repo_path)
+        return False, None  # several repositories always build in full
+    status = _require_git_repo(repo_path)
+    if not status or not status.head:
+        require_files(repo_path)
+    history = BuildHistory(status.head) if status and status.head else None
 
     db_path = Path(db)
     output_dir = db_path.parent
@@ -439,7 +463,7 @@ def _build_into(
 
     # ── Incremental build (Phase 46) ──
     digest: str | None = inputs_digest(scan, frontend_root, no_language)
-    if not worktrees_clean(repo_path, frontend_root):
+    if not worktrees_clean(status, frontend_root):
         digest = None  # a graph read from uncommitted edits is never the base of a no-op
 
     incremental_succeeded = False
@@ -455,7 +479,7 @@ def _build_into(
                 click.echo(printable(f"  [{elapsed:5.1f}s] {msg}"))
 
         try:
-            fallback = refresh(repo_path, db_path, frontend_root, _log_inc, scan, digest, disabled, ts=ts)
+            fallback = refresh(repo_path, db_path, frontend_root, _log_inc, scan, digest, disabled, ts=ts, history=history)
             if fallback is not None:
                 _log_inc(f"{fallback.reason} -- falling back to full build")
             incremental_succeeded = fallback is None
@@ -464,7 +488,7 @@ def _build_into(
 
     if incremental_succeeded:
         _say_what_was_left_out()
-        return True
+        return True, history
 
     if incremental:
         full_fallback()
@@ -542,7 +566,7 @@ def _build_into(
 
     _log("Analyzing change coupling...")
     stage("coupling")
-    graph = detect_coupling(graph, repo_path)
+    graph = detect_coupling(graph, repo_path, history=history)
 
     # The summary, the pickle and the DB all describe the stored graph: drop what the
     # DB would not store (dangling and duplicate edges) before counting.
@@ -720,7 +744,7 @@ def _build_into(
     manifest_out.save(output_dir)
     _log(f"Manifest saved: {output_dir / 'manifest.json'}")
     _say_what_was_left_out()
-    return False
+    return False, history
 
 
 _LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})

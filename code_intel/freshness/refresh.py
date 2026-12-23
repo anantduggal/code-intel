@@ -15,7 +15,6 @@ back to a commit built before) only needs CURRENT pointed at it again.
 from __future__ import annotations
 
 import hashlib
-import subprocess
 from collections.abc import Callable, Iterable, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import closing
@@ -32,7 +31,7 @@ from code_intel.profiling import no_op, stage
 from pipeline.api_client_mapper import map_api_clients, match_api_calls
 from pipeline.call_tracer import trace_calls
 from pipeline.community import detect_communities
-from pipeline.coupling import detect_coupling
+from pipeline.coupling import BuildHistory, detect_coupling
 from pipeline.dead_code import detect_dead_code
 from pipeline.entry_points import ROUTE_NODE_KINDS, detect_entry_points
 from pipeline.file_walker import walk_repo
@@ -49,6 +48,7 @@ from pipeline.fingerprint import (
     create_manifest,
     source_states,
 )
+from pipeline.git_head import WorktreeStatus, worktree_status
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
 from pipeline.languages import load_plugins
@@ -195,26 +195,14 @@ def inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tu
     return h.hexdigest()[:32]
 
 
-def worktrees_clean(repo_path: Path, frontend_root: Path | None) -> bool:
-    """The repo, and the frontend tree if there is one, have no uncommitted change to a tracked file."""
-    roots = [repo_path] + ([frontend_root] if frontend_root and frontend_root.exists() else [])
-    return all(_worktree_clean(root) for root in roots)
-
-
-def _worktree_clean(root: Path) -> bool:
-    """No tracked file differs from HEAD (staged or not). Untracked files are not scanned, so they don't count."""
-    try:
-        out = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=no"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=True,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
+def worktrees_clean(status: WorktreeStatus | None, frontend_root: Path | None) -> bool:
+    """Only a successful observation with no tracked edits permits reuse."""
+    if status is None or not status.clean:
         return False
-    return not out.strip()
+    if frontend_root and frontend_root.exists():
+        frontend = worktree_status(frontend_root)
+        return frontend is not None and frontend.clean
+    return True
 
 
 def graph_is_current(
@@ -224,6 +212,7 @@ def graph_is_current(
     manifest: BuildManifest,
     digest: str | None,
     scan: ScanContext,
+    head: str | None = None,
 ) -> bool:
     """True when the stored graph already is what a build would produce: same commit(s), same inputs, clean tree.
 
@@ -235,7 +224,7 @@ def graph_is_current(
         return False
     if not (db_path.exists() and (db_path.parent / "graph.pickle").exists()):
         return False
-    if _git_rev_parse(repo_path) != manifest.be_commit_sha:
+    if (head if head is not None else _git_rev_parse(repo_path)) != manifest.be_commit_sha:
         return False
     if frontend_root and frontend_root.exists():
         if not manifest.fe_commit_sha or _git_rev_parse(frontend_root) != manifest.fe_commit_sha:
@@ -245,7 +234,10 @@ def graph_is_current(
     if manifest.read_files is None:
         return False
     now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
-    return changed_sources(manifest.read_files, now).is_empty and changed_beside(manifest.read_files, now).is_empty
+    if not changed_sources(manifest.read_files, now).is_empty or not changed_beside(manifest.read_files, now).is_empty:
+        return False
+    # A hit can skip staging entirely. HEAD or the tracked files may have changed during the comparison.
+    return head is None or worktree_status(repo_path) == WorktreeStatus(head, True)
 
 
 def matching_revision(
@@ -256,6 +248,7 @@ def matching_revision(
     exclude_file: Path | None,
     config: Path | None,
     no_language: tuple[str, ...],
+    status: WorktreeStatus | None,
 ) -> Path | None:
     """The first of ``candidates`` (stored graph directories) that already is what this build would produce, if any.
 
@@ -272,14 +265,14 @@ def matching_revision(
     except ConfigError:
         return None  # the build reports it
     frontend_root = Path(frontend) if frontend else None
-    if not worktrees_clean(repo_path, frontend_root):
+    if status is None or not worktrees_clean(status, frontend_root):
         return None
     digest = inputs_digest(scan, frontend_root, no_language)
     for path in candidates:
         manifest = BuildManifest.load(path)
         if manifest is None or manifest.path_filter != scan.fingerprint():
             continue
-        if graph_is_current(repo_path, path / "graph.db", frontend_root, manifest, digest, scan):
+        if graph_is_current(repo_path, path / "graph.db", frontend_root, manifest, digest, scan, status.head):
             return path
     return None
 
@@ -298,6 +291,7 @@ def refresh(
     disabled: AbstractSet[str] = frozenset(),
     *,
     ts: TsSource | None = None,
+    history: BuildHistory | None = None,
 ) -> Fallback | None:
     """Bring the graph stored next to ``db_path`` up to date with the working tree; None when it is.
 
@@ -309,10 +303,10 @@ def refresh(
     stage("read_cache")
     scan = scan or ScanContext()
     noted().scanner = scan.scanner
-    manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan, disabled)
+    manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan, disabled, history)
     if isinstance(manifest, Fallback):
         return manifest
-    if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan):
+    if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None):
         log("Nothing changed since the last build (same commit, inputs and clean worktree) -- graph kept")
         no_op()  # --profile reports mode "noop": no stage after read_cache ran
         log("Incremental build complete")
@@ -324,13 +318,13 @@ def refresh(
     work = _load_stored_graph(output_dir, manifest)
     if isinstance(work, Fallback):
         return work
-    changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths)
+    changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths, history)
     if isinstance(changes, Fallback):
         return changes
     refused = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
     if refused:
         return refused
-    _recompute_global(work, changes, repo_path, log)
+    _recompute_global(work, changes, repo_path, log, history)
     delta_files = changes.paths
     checksum, delta = _write_graph_and_database(work, delta_files, db_path, log)
     _write_search_and_manifest(work, delta, output_dir, repo_path, frontend_root, scan, digest, checksum, log, disabled, ts_real_paths)
@@ -385,6 +379,7 @@ def _usable_manifest(
     frontend_root: Path | None,
     scan: ScanContext,
     disabled: AbstractSet[str],
+    history: BuildHistory | None,
 ) -> BuildManifest | Fallback:
     """The stored build's manifest, if a refresh can start from it."""
     from pipeline import GRAPH_FORMAT  # read at call time, as inputs_digest does
@@ -400,7 +395,8 @@ def _usable_manifest(
         return Fallback("The stored graph uses a different format")
     if manifest.languages_off != sorted(disabled):  # an update parses changed files only
         return Fallback("The stored build had other languages, or did not record them")
-    if not _git_sha_exists(repo_path, manifest.be_commit_sha):
+    distance = history.distance_from(repo_path, manifest.be_commit_sha) if history else None
+    if distance is None and not _git_sha_exists(repo_path, manifest.be_commit_sha):
         return Fallback(f"BE SHA {manifest.be_commit_sha} not found")
     if frontend_root and frontend_root.exists():
         if not _git_sha_exists(frontend_root, manifest.fe_commit_sha):  # empty: a tree without a commit, or none was read
@@ -437,6 +433,7 @@ def _find_changes(
     scan: ScanContext,
     log: Log,
     ts_real_paths: bool = False,
+    history: BuildHistory | None = None,
 ) -> _Changes | Fallback:
     """Source files that differ from what the stored build read, committed or not."""
     stage("find_changes")
@@ -451,9 +448,9 @@ def _find_changes(
     be, fe, other = _by_language(changed)
     if other:
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
-    be_head = _git_rev_parse(repo_path)
+    be_head = history.head if history else _git_rev_parse(repo_path)
     fe_head = _git_rev_parse(frontend_root) if frontend_root and frontend_root.exists() and manifest.fe_commit_sha else ""
-    too_far = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head)
+    too_far = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head, history)
     if too_far is not None:
         return too_far
     changes = _Changes(be, fe, be_head, whole_graph=any(_asked(files, whole_graph) for files in (changed, beside)))
@@ -508,8 +505,11 @@ def _too_far_behind(
     manifest: BuildManifest,
     be_head: str,
     fe_head: str,
+    history: BuildHistory | None,
 ) -> Fallback | None:
-    count = _git_commit_count_between(repo_path, manifest.be_commit_sha, be_head)
+    count = history.distance_from(repo_path, manifest.be_commit_sha) if history else None
+    if count is None:
+        count = _git_commit_count_between(repo_path, manifest.be_commit_sha, be_head)
     if count > MAX_COMMITS:
         return Fallback(f"BE {count} commits behind (>{MAX_COMMITS})")
     if frontend_root and frontend_root.exists() and manifest.fe_commit_sha and fe_head:
@@ -866,7 +866,7 @@ def _reanalyze_changed(
     work.graph = analyze_types(work.graph, work.symbols, repo_path, changed_files=reanalyze)
 
 
-def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log) -> None:
+def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log, history: BuildHistory | None) -> None:
     """Coupling and Layer 2, recomputed over the whole graph exactly as a full build computes them."""
     # Co-change coupling reads a sliding window of git history: any new commit, even one that touches no source
     # file, can change any pair (and cascade files lost their coupling edges). Recompute it over the whole window
@@ -875,7 +875,7 @@ def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log)
     if changes.count > 0 or changes.be_head != manifest.be_commit_sha:
         stage("coupling")
         work.graph.remove_edges_of_type(EdgeType.COUPLED_WITH)
-        work.graph = detect_coupling(work.graph, repo_path)
+        work.graph = detect_coupling(work.graph, repo_path, history=history)
     # Layer 2 (communities, processes, dead code) is recomputed from the final Layer-1 graph whenever anything
     # changed. A smart skip (edge delta <= 100) kept communities whose members had moved, lost memberships of
     # re-parsed symbols, and left dead-code marks stale until a full build. It costs about 3 s on a 50k-node graph.

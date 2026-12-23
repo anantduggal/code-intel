@@ -27,9 +27,9 @@ from code_intel.models import Edge
 
 logger = logging.getLogger(__name__)
 
-#: The ``git log`` format parse_log reads: a COMMIT line of NUL-separated sha, author date and author name, then (with
-#: ``--name-only``) the commit's files, one per line.
-LOG_FORMAT = "--format=COMMIT%x00%H%x00%aI%x00%aN"
+# Keep the parents and committer time beside the author information. The two dates can differ.
+LOG_FORMAT = "--format=COMMIT%x00%H%x00%aI%x00%aN%x00%P%x00%ct"
+DEFAULT_COMMITS = 2000
 
 # Bot author patterns to filter out
 _BOT_AUTHOR_RE = re.compile(r"dependabot|renovate|github-actions|ci-bot", re.IGNORECASE)
@@ -52,6 +52,32 @@ class _CommitRecord:
     author: str
     files: list[str]  # Only .py files after filtering
     total_file_count: int  # All files in the raw commit (for bulk filtering)
+    parents: str = ""
+    committed: float | None = None
+
+
+@dataclass
+class BuildHistory:
+    """The one history window for a staged build. Only a complete chain can replace rev-list."""
+
+    head: str
+    records: list[_CommitRecord] | None = None
+    committed: float | None = None
+
+    def distance_from(self, repo: Path, base: str) -> int | None:
+        if not base or base == self.head:
+            return None
+        if self.records is None:
+            self.records = _parse_git_log(repo, DEFAULT_COMMITS, self.head)
+        expected = self.head
+        for distance, record in enumerate(self.records):
+            # --no-merges leaves gaps. A parent SHA alone also cannot prove the base object exists.
+            if record.sha != expected:
+                break
+            if record.sha == base:
+                return distance
+            expected = record.parents
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -62,11 +88,13 @@ class _CommitRecord:
 def detect_coupling(
     graph: KnowledgeGraph,
     repo_path: Path,
-    max_commits: int = 2000,
+    max_commits: int = DEFAULT_COMMITS,
     min_co_changes: int = 3,
     coupling_threshold: float = 0.3,
     max_files_per_commit: int = 50,
     changed_files: set[str] | None = None,
+    *,
+    history: BuildHistory | None = None,
 ) -> KnowledgeGraph:
     """Analyze git history for file co-changes and create COUPLED_WITH edges.
 
@@ -98,7 +126,12 @@ def detect_coupling(
         return graph
 
     # Parse and filter git history
-    raw_commits = _parse_git_log(repo_path, max_commits)
+    if history is not None and history.records is not None and max_commits == DEFAULT_COMMITS:
+        raw_commits, history.records = history.records, None
+    else:
+        raw_commits = _parse_git_log(repo_path, max_commits, history.head if history else None)
+    if history is not None and raw_commits and raw_commits[0].sha == history.head:
+        history.committed = raw_commits[0].committed
     filtered_commits = _filter_commits(raw_commits, max_files_per_commit)
 
     # Build indexes and compute coupling
@@ -139,7 +172,7 @@ def detect_coupling(
 # ---------------------------------------------------------------------------
 
 
-def _parse_git_log(repo_path: Path, max_commits: int) -> list[_CommitRecord]:
+def _parse_git_log(repo_path: Path, max_commits: int, head: str | None = None) -> list[_CommitRecord]:
     """Run git log and parse commit records with file lists.
 
     Uses a single subprocess call with --name-only to get all file names per
@@ -155,6 +188,8 @@ def _parse_git_log(repo_path: Path, max_commits: int) -> list[_CommitRecord]:
         "--relative",  # paths relative to repo_path (a monorepo sub-root); no change at a git top level
         f"-n{max_commits}",
     ]
+    if head:
+        cmd.extend([head, "--"])  # read the history of the commit we checked, even during a checkout
 
     try:
         result = subprocess.run(
@@ -179,10 +214,11 @@ def parse_log(text: str) -> list[_CommitRecord]:
     """
     commits: list[_CommitRecord] = []
     for fields, files in _commit_blocks(text):
-        sha, date, author = [*fields[1:4], "", "", ""][:3]
+        sha, date, author, parents, stamp = [*fields[1:6], "", "", "", "", ""][:5]
         if sha:
             py_files = [f for f in files if f.endswith(".py")]
-            commits.append(_CommitRecord(sha=sha, date=date, author=author, files=py_files, total_file_count=len(files)))
+            committed = float(stamp) if stamp.isascii() and stamp.isdigit() else None
+            commits.append(_CommitRecord(sha, date, author, py_files, len(files), parents, committed))
     return commits
 
 

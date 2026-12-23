@@ -48,6 +48,7 @@ def record_update(
     incremental: bool,
     published_at: float | None = None,
     update: bool = True,
+    committed: float | None = None,
 ) -> dict[str, Any]:
     """Append one update record (and trim the file to the newest ``KEEP_UPDATES``). Never raises on I/O errors.
 
@@ -56,7 +57,7 @@ def record_update(
     the SLO percentiles leave it out; the record is kept for the history.
     """
     published_at = time.time() if published_at is None else published_at
-    ct = commit_time(repo, sha)
+    ct = committed if committed is not None else commit_time(repo, sha)
     record = {
         "rev": rev,
         "sha": sha,

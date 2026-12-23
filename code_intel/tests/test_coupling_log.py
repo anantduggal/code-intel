@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import pipeline.coupling
-from pipeline.coupling import _CommitRecord, _parse_git_log
+from pipeline.coupling import BuildHistory, _CommitRecord, _parse_git_log
 
 DATE = "2026-01-02T03:04:05+00:00"
 
@@ -116,6 +116,18 @@ def test_fields_are_kept_as_printed(parse_log) -> None:
     ]
 
 
+def test_history_counts_even_empty_bot_commits_but_requires_a_complete_chain(tmp_path: Path) -> None:
+    raw = "\n".join(f"{head(str(i), author='dependabot')}\x00{i - 1}\x00{1000 + i}" for i in range(101, -1, -1))
+    records = pipeline.coupling.parse_log(raw)
+    history = BuildHistory("101", records)
+    assert records[0].committed == 1101
+    assert history.distance_from(tmp_path, "1") == 100
+    assert history.distance_from(tmp_path, "0") == 101
+    assert history.distance_from(tmp_path, "-1") is None  # outside the log, even if the parent is named
+    assert BuildHistory("moved", records).distance_from(tmp_path, "0") is None
+    assert BuildHistory("101", [records[0], *records[2:]]).distance_from(tmp_path, "0") is None
+
+
 def test_an_indented_marker_before_the_first_commit_opens_nothing(parse_log) -> None:
     assert parse_log(" " + head("a1") + "\na.py") == []
 
@@ -169,7 +181,10 @@ def test_merges_are_left_out(repo: Path) -> None:
     git(repo, "commit", "-q", "-m", "side")
     git(repo, "checkout", "-q", "main")
     git(repo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
-    assert [c.files for c in _parse_git_log(repo, 10)][:2] == [["app/c.py"], ["app/a.py", "app/b.py"]]
+    commits = _parse_git_log(repo, 10)
+    assert [c.files for c in commits][:2] == [["app/c.py"], ["app/a.py", "app/b.py"]]
+    merge = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    assert BuildHistory(merge, commits).distance_from(repo, commits[-1].sha) is None
 
 
 def test_paths_are_relative_to_a_sub_folder(repo: Path) -> None:
@@ -198,7 +213,7 @@ def test_git_is_asked_for_that_format_without_merges_relative_and_capped(parse_l
     parse_log("")
     assert parse_log.calls == [
         (
-            ["git", "log", "--no-merges", "--format=COMMIT%x00%H%x00%aI%x00%aN", "--name-only", "--relative", "-n7"],
+            ["git", "log", "--no-merges", "--format=COMMIT%x00%H%x00%aI%x00%aN%x00%P%x00%ct", "--name-only", "--relative", "-n7"],
             {"cwd": tmp_path, "capture_output": True, "text": True, "check": True},
         )
     ]

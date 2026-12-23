@@ -302,29 +302,38 @@ def _ls_files(root: Path, *options: str) -> list[str]:
     return [os.fsdecode(f) for f in result.stdout.split(b"\0") if f]
 
 
-def _not_held(root: Path) -> tuple[list[str], set[str]]:
-    """The files that git does not hold, and those that it ignores; none is known where git refuses to look for them, as it
-    does with ``core.bare``."""
+def _not_held(root: Path, others: list[str] | None = None) -> tuple[list[str], set[str]]:
+    """Keep neither optional list if git refuses either one, as it does with core.bare."""
     try:
-        return _ls_files(root, "--others", "--exclude-standard"), set(
-            _ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory")
-        )
+        if others is None:
+            others = _ls_files(root, "--others", "--exclude-standard")
+        return others, set(_ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory"))
     except subprocess.CalledProcessError as exc:
-        if _repository(os.path.realpath(root)):  # elsewhere, as in the folder a review reads a commit from, there are none
+        if _repository(os.path.realpath(root)):  # a review can supply a list of files outside a checkout
             logger.warning("Files that git does not hold in %s are not known: %s", root, os.fsdecode(exc.stderr).strip())
         return [], set()
 
 
+def _tracked(root: Path) -> tuple[list[str], list[str], set[str]]:
+    """Read index entries and other files together. Keep ignored directories closed in their own listing."""
+    try:
+        entries = _ls_files(root, "-t", "--cached", "--others", "--exclude-standard")
+    except subprocess.CalledProcessError:
+        # Retry separately. The index is required even where git refuses to list other files.
+        return _ls_files(root), *_not_held(root)
+    tracked: list[str] = []
+    others: list[str] = []
+    for entry in entries:
+        # '?' alone marks untracked files, including names beginning with a question mark.
+        (others if entry.startswith("? ") else tracked).append(entry[2:])
+    return tracked, *_not_held(root, others)
+
+
 def tracked_files(root: Path) -> list[str]:
     """All files tracked by git under *root* (one ``git ls-files -z``), without those :func:`leads_out` names."""
-    names, led = _tracked(root)
-    return [f for f in names if f not in led or not led[f][1]]
-
-
-def _tracked(root: Path) -> tuple[list[str], dict[str, tuple[str, bool]]]:
-    """All of them, and what :func:`_followed` says of the links among them."""
     names = _ls_files(root)
-    return names, _followed(root, names)
+    led = _followed(root, names)
+    return [f for f in names if f not in led or not led[f][1]]
 
 
 def held(root: Path, names: Iterable[str]) -> list[str]:
@@ -380,10 +389,12 @@ class Scanner:
         self._stamps: dict[Path, tuple[int, int, int, int] | None] = {}  # of the files in _states, taken just before
 
     def files(self, root: Path) -> list[str]:
-        """Tracked files under *root* that no link takes out; git runs once per root, later calls reuse the list."""
+        """Tracked files under *root* that no link takes out. Later calls reuse the lists."""
         key = root.resolve()
         if key not in self._cache:
-            names, led = _tracked(key)
+            names, others, ignored = _tracked(key)
+            self._not_held[key] = others, ignored
+            led = _followed(key, names)
             self._led[root] = led
             self._cache[key] = [f for f in names if f not in led or not led[f][1]]
         return self._cache[key]
@@ -405,14 +416,20 @@ class Scanner:
     def untracked(self, root: Path) -> list[str]:
         """Files under *root* that git does not track: no source file, but a stage may read one (a new
         ``pyproject.toml``). A folder that git ignores as a whole is one entry, ending in ``/``."""
-        ignored = self.ignored(root)
-        return self._not_held[root][0] + sorted(ignored)
+        others, ignored = self._beside(root)
+        return others + sorted(ignored)
 
     def ignored(self, root: Path) -> set[str]:
         """Those that git ignores."""
-        if root not in self._not_held:
-            self._not_held[root] = _not_held(root)
-        return self._not_held[root][1]
+        return self._beside(root)[1]
+
+    def _beside(self, root: Path) -> tuple[list[str], set[str]]:
+        key = root.resolve()
+        if key not in self._cache:
+            self.files(root)
+        if key not in self._not_held:  # review.snapshot supplied only the tracked names
+            self._not_held[key] = _not_held(key)
+        return self._not_held[key]
 
     def state(self, path: Path, stored: FileState | None = None) -> FileState | None:
         """``path``'s state (:func:`pipeline.file_state.file_state`) when the build first asked, before it parsed the
