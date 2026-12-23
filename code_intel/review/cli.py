@@ -6,6 +6,7 @@ import contextlib
 import functools
 import json
 import math
+import os
 import shutil
 import sys
 import tempfile
@@ -118,12 +119,16 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--verify", "verify_path", default=None, metavar="FILE",
               help="Instead of reviewing, check another reviewer's findings (JSON; '-' reads stdin) against the graph: "
                    "keep the ones it supports, drop the rest, each with a reason")
-@click.option("--run-tests", "run_tests", is_flag=True, default=False,
-              help="Also run the tests code-intel selects for the change, at the base and at the head, with pytest: "
-                   "a test that passed before and fails after (or a new test that fails) is a finding. It runs the change's "
-                   "own code on this machine, with your network and your tokens: use it only on changes you trust")
+@click.option("--run-tests", is_flag=True,
+              help="Run selected pytest tests at the head and base in disposable offline Docker workers. "
+                   "If unavailable, explain why and continue the review.")
+@click.option("--test-image", metavar="BASE@sha256:ID", help="Full base commit and trusted local Linux image for --run-tests")
+@click.option("--run-tests-here", is_flag=True,
+              help="Run selected pytest tests on this machine in a copy. The change can use your network and "
+                   "your tokens. Use only on changes you trust.")
 @click.option("--test-python", default=None, metavar="PYTHON",
-              help="Interpreter that runs the repository's tests for --run-tests (default: the one running code-intel)")
+              help="Interpreter for --run-tests-here (default: the one running code-intel)")
+@click.option("--test-env", multiple=True, metavar="NAME", help="Also pass this variable to --run-tests-here. Repeat for more.")
 @click.option("--description", default=None, metavar="FILE",
               help="Also check this pull-request description against the diff ('-' reads stdin)")
 @click.option("--rules", "with_rules", is_flag=True, default=False,
@@ -183,7 +188,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
                    with_context: bool, with_reach: bool, reach_tokens: int, reach_order: str,
                    reach_sections: tuple[str, ...], verify_path: str | None,
-                   run_tests: bool, test_python: str | None, description: str | None, with_rules: bool,
+                   run_tests: bool, run_tests_here: bool, test_python: str | None, test_image: str | None,
+                   test_env: tuple[str, ...], description: str | None, with_rules: bool,
                    docs_context: bool, docs_roots: tuple[Path, ...], with_skills: bool, time_budget: float | None, rules_off: tuple[str, ...],
                    out_path: Path | None, verbose: bool, prompt_file: Path | None = None, graph_tools: bool = False,
                    units: bool = False, no_graph_context: bool = False, dump_units: bool = False,
@@ -213,8 +219,24 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         click.echo(f"Note: {CODEX_REACH}", err=True)
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
     graphs = not plain and not no_graph_context
-    if run_tests and graphs and not (dump_units or verify_path):  # said now, while there is time to stop it
-        click.echo("Note: --run-tests runs the change's own code on this machine, with your network and your tokens: use it "
+    if run_tests_here:
+        # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            raise click.UsageError("--run-tests-here is unavailable in GitHub Actions.")
+        if run_tests or test_image:
+            raise click.UsageError("Choose either --run-tests or --run-tests-here.")
+        if click.get_current_context().get_parameter_source("run_tests_here") != click.core.ParameterSource.COMMANDLINE:
+            raise click.UsageError("Pass --run-tests-here explicitly on the command line.")
+        if set(test_env).intersection({"HOME", "TMPDIR", "PYTHONHASHSEED", "PYTHONDONTWRITEBYTECODE"}):
+            raise click.UsageError("The test runner sets its own home, temporary directory and Python settings.")
+        if any(not name.isidentifier() or name not in os.environ for name in test_env):
+            raise click.UsageError("--test-env needs the name of an existing environment variable.")
+    elif test_python is not None or test_env:
+        raise click.UsageError("--test-python and --test-env require --run-tests-here.")
+    if test_image is not None and not run_tests:
+        raise click.UsageError("--test-image requires --run-tests.")
+    if run_tests_here and graphs and not (dump_units or verify_path):  # said now, while there is time to stop it
+        click.echo("Note: --run-tests-here runs the change's own code on this machine, with your network and your tokens: use it "
                    "only on changes you trust", err=True)
     # a changed file the graphs will lack is said before they build (reviewed anyway, from its diff and text)
     report = _review(repo_path, range_spec, cache=cache, graphs=graphs, log=log,
@@ -235,7 +257,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     if with_rules and report.context is not None:
 
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
-    _run_tests(repo_path, report, (test_python or sys.executable) if run_tests else None)
+    if run_tests or run_tests_here:
+        _run_tests(repo_path, report, run_tests_here, test_python, test_env, test_image)
     _docs(repo_path, report, docs_roots if docs_context or docs_roots else None)
     _check_facts(report)
     alone = units and (units_only or no_graph_context)  # the unit review alone; else units add to the whole-change review
@@ -310,15 +333,16 @@ def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Cal
         sys.exit(2)
 
 
-def _run_tests(repo: Path, report: Report, python: str | None) -> None:
-    """With ``--run-tests`` (*python* given): the selected tests at base and head. A new failure is a finding, and its
-    fact carries the proof."""
-    if python is None or report.context is None:
-        return
-    from code_intel.qa.test_runs import run_selected_tests
+def _run_tests(repo: Path, report: Report, here: bool, python: str | None, variables: tuple[str, ...],
+               image: str | None) -> None:
+    """Only this explicit CLI choice can select host execution."""
+    from code_intel.qa.test_runs import LocalTests, run_selected_tests
     from code_intel.review.facts import merge
+    from code_intel.review.sandbox import Sandbox
 
-    runs = run_selected_tests(report, repo, python=python)
+    base, _, image_id = (image or "").partition("@")
+    runner = LocalTests(python or sys.executable, variables) if here else Sandbox(image_id, base)
+    runs = run_selected_tests(report, repo, runner=runner)
     report.findings = _merge(report.findings + runs.findings)
     report.facts = merge(report.facts, runs.facts)
     report.notes += runs.notes

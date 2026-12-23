@@ -295,7 +295,7 @@ union of two families' findings can be passed as one file, and each side is then
 | `logic-flip` | an inverted condition (`not`, `==`/`!=`, `<`/`>=`, `and`/`or`) in a function with callers, with no test change | diff hunks, fan-in, tests |
 | `undoes-recent-fix` | lines the change rewrites or removes were last written by a code fix (its subject says fix, bug, crash, regression...; not docs, tests, lint or typing) less than a year before the change. The comment names the fix commit, its reason and its tests. In a shallow clone, the lines that git gives to a commit where the clone's history starts are not checked, for they may be older; a note says how many of those it looked at | `git blame` of the base side past formatting commits (the `description-why` blame), commit dates |
 | `readds-fixed-code` | lines the change adds were taken out earlier by a code fix (the same fix test as `undoes-recent-fix`; a revert is never a fix), so the fixed bug can come back. One comment per fix and file, at most three; each names the fix commit, its age, the issues its subject cites and the tests it changed. Docs, tests, style sheets, lock files and binaries are skipped | `git log -S` at the base for the most distinctive added lines (at most 12 searches and 30 s per review), the line's count before and after each commit |
-| `test-regression` (`--run-tests`) | a test code-intel selects for the change passes at the base and fails at the head (error), or a test the change adds fails (warning); the finding quotes the failure and names the changed symbol the test reaches. Opt-in: it runs the repository's tests with `--test-python` (default: code-intel's interpreter). **`--run-tests` runs the change's own code on this machine, with your network and your tokens: use it only on changes you trust** | the test selection, pytest at both commits |
+| `test-regression` | A selected test passed at the base and failed at the head (error), or a new test failed (warning). The finding quotes the failure and names the changed symbol. | [Opt-in pytest runs](#running-selected-tests) |
 | `field-contract` | a field of a data model (dataclass, pydantic, attrs, TypedDict, NamedTuple, Enum) removed, renamed or retyped, and the code in other files that still uses it: `Model(f=…)`, `Model.F`, `x.f` on a variable typed as the model (certain), or `.f` / `["f"]` by a name nothing else in the repository binds (a warning alone). One finding per model, naming each changed field; a retyped field counts only uses the change left as they were, and a new spelling of the same type (`Optional[X]` / `X \| None`, `List` / `list`, `list` / `list[Any]`) is no retype | both sides' class bodies, base classes followed through the repository, files with IMPORTS, CALLS, USES_TYPE or EXTENDS edges to the class or its module |
 | `required-field` | a data model (dataclass, attrs, pydantic, NamedTuple) that now requires a field (added without a default, or its default taken away), and each call that builds it, a subclass, or `cls(…)` in its own factories, passing every required parameter before the change and not after (by keyword or by position). Calls with `*args` / `**kwargs` and classes with their own `__init__` are left out. For a Django model, a warning instead: a new NOT NULL column with no default, when the app keeps migrations and the change adds none naming it | both sides' `__init__` parameters (base model fields first), EXTENDS edges for subclasses, files referencing the class or its module, the app's `migrations` folder |
 | `new-dead-code` | new code nothing reaches, or code whose last caller this change removed | dead-code analysis on both sides |
@@ -506,7 +506,7 @@ id the review can cite:
 - `caller:path:line`: a call site, to depth 2, outside test code. Depth 1 comes before depth 2, and sites outside the
   diff come first; the 15 nearest are listed per symbol;
 - `test:<test id>`: a test code-intel's selection finds (the 5 closest);
-- `result:path::name`: with `--run-tests`, a changed function that returned something else on an input the tests gave
+- `result:path::name`: when running selected tests, a changed function that returned something else on an input the tests gave
   it at both sides;
 - `callee:path:line`: a function a changed symbol calls, to depth 2, at its definition;
 - `doc:path:line`, only with `--docs-context`: a passage of the project's own docs that names a changed symbol, or the docstring of
@@ -515,9 +515,44 @@ id the review can cite:
   caller's place.
 
 `proof` is true only where code-intel proved it: a call that no longer binds, or a test that passed at the base and
-fails (or cannot import) at the head. With `--run-tests` the head runs first. On a repository of more than 5,000
+fails (or cannot import) at the head. In both modes the head runs first. On a repository of more than 5,000
 tracked files where no selected test runs at the head, the base is skipped, and a note starting `TESTS DID NOT RUN`
 quotes the error. See [ADR 0097](decisions/0097-review-facts-a-model-cites.md).
+
+### Running selected tests
+
+Reviews skip pytest by default. Both options run selected tests in fresh copies of the head and base.
+The head can include your uncommitted changes. Ignored extras and Git metadata stay out of the copy.
+Python processes started by tests inherit the copy's `src` directory on `PYTHONPATH`, or its root if there is no `src`.
+If function traces reach their output limit, the review says so and keeps the test outcomes. It compares return
+values only for cases with complete traces on both sides.
+
+**`--run-tests` has changed.** It now requires a local Docker worker. For a trusted local Linux image containing
+Python, pytest and the project's dependencies, supply the full base commit and immutable [image ID](https://docs.docker.com/reference/cli/docker/image/inspect/).
+For example, use your own local image name in place of `my-tests` when reviewing uncommitted changes.
+
+```sh
+base=$(git rev-parse HEAD)
+image=$(docker image inspect --format '{{.Id}}' my-tests)
+code-intel review --run-tests --test-image "$base@$image"
+```
+
+Use Docker Desktop on macOS or a local Docker Engine with the system socket on Linux. Both revisions use the same
+image. Each run has a private home and scratch directory, no host mounts and no external network. The review never
+pulls an image or installs dependencies. If the image, files, required isolation or pytest run is unavailable, the
+review continues with a reason in its notes. There is no automatic retry on the host.
+
+**`--run-tests-here` runs code on your machine. Use it only for changes you trust.** A separate copy and a clean
+environment keep ordinary test writes out of the checkout. The test can still access your files, network and
+credentials. The CLI prints a warning before review starts. The Action and MCP do not offer this option.
+
+```sh
+code-intel review --run-tests-here --test-python .venv/bin/python --test-env APP_MODE
+```
+
+The interpreter defaults to the one running code-intel. Use `--test-env NAME` once per additional variable that
+the tests need. Only pass variables you want the change to read. The runner manages its own home, temporary directory
+and Python settings. Both options above for the interpreter and environment require `--run-tests-here`.
 
 ### Installed packages' contracts (`--package-contracts`, off by default)
 

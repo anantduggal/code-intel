@@ -6,7 +6,7 @@ import json
 
 from click.testing import CliRunner
 
-from code_intel.qa.test_runs import RULE, check_test_regressions
+from code_intel.qa.test_runs import RULE, LocalTests, check_test_regressions
 from code_intel.review.cli import review_command
 from code_intel.review.engine import review
 
@@ -24,7 +24,7 @@ def _repo(git_repo, lib: str = LIB, tests: str = TESTS):
 
 
 def _regressions(repo):
-    return check_test_regressions(review(repo.path, "HEAD~1..HEAD"), repo.path)
+    return check_test_regressions(review(repo.path, "HEAD~1..HEAD"), repo.path, runner=LocalTests())
 
 
 def test_a_change_that_breaks_a_passing_test_is_an_error_with_the_failure_as_proof(git_repo):
@@ -69,11 +69,9 @@ def test_review_run_tests_flag(git_repo):
     repo.commit("area is a sum now")
     args = ["HEAD~1..HEAD", "--repo", str(repo.path), "--format", "json", "--no-cache", "--no-model"]
     plain = CliRunner().invoke(review_command, args)
-    ran = CliRunner().invoke(review_command, [*args, "--run-tests"])
+    ran = CliRunner().invoke(review_command, [*args, "--run-tests-here"])
     assert plain.exit_code == 0 and ran.exit_code == 0, plain.output + ran.output
     assert [f["rule"] for f in json.loads(plain.output)["findings"] if f["rule"] == RULE] == []
     assert [f["rule"] for f in json.loads(ran.stdout)["findings"] if f["rule"] == RULE] == [RULE]
-    said = (
-        "Note: --run-tests runs the change's own code on this machine, with your network and your tokens: use it only on changes you trust"
-    )
+    said = "Note: --run-tests-here runs the change's own code on this machine, with your network and your tokens: use it only on changes you trust"
     assert ran.stderr.splitlines()[0] == said and said not in plain.stderr

@@ -1,13 +1,11 @@
 """A pytest plugin that records what the changed functions return on the tests' own inputs.
 
-``--run-tests`` copies this file into the test run as ``_ci_trace`` and loads it with ``-p _ci_trace``, at the base
-and at the head. For each call of a target function it records the test, the arguments (per parameter, as a digest of
+Both review modes run this file in the copy of each revision. For each call of a target function it records
+the test, the arguments (per parameter, as a digest of
 the whole repr and its first 200 characters) and the result: the return value, plus ``self``'s attributes for a
 method, whose effect is often on the object rather than in what it returns. :func:`code_intel.qa.test_runs.
 behaviour_diff` then compares the two sides on the inputs both saw. It runs inside the repository's test process, so it
 imports nothing from code-intel.
-
-Environment: ``CI_TRACE_TARGETS`` (JSON ``[[path, qualified name], ...]``) and ``CI_TRACE_OUT`` (where the rows go).
 """
 
 from __future__ import annotations
@@ -17,12 +15,14 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 
 import pytest
 
-_TARGETS = [tuple(t) for t in json.loads(os.environ.get("CI_TRACE_TARGETS", "[]"))]
+_TARGETS: list[tuple[str, str]] = []
 _ADDR = re.compile(r" at 0x[0-9a-fA-F]+")  # object addresses differ between runs, not between behaviours
-_MAX_ROWS = 50_000
+_remaining = 0
+_trace_cut = False
 _rows: list[list] = []
 _test = [""]
 _stack: list[tuple] = []
@@ -54,6 +54,9 @@ def _seen_as(text: str) -> list[str]:
 
 
 def _profile(frame, event, arg) -> None:
+    global _remaining
+    if _remaining < 0:
+        return
     if event == "call" and _target(frame.f_code):
         # per parameter, so that a signature change does not make every input look new
         args = {k: _seen_as(_repr(_state(v) if k == "self" else v)) for k, v in frame.f_locals.items()}
@@ -61,12 +64,17 @@ def _profile(frame, event, arg) -> None:
     elif event == "return" and _stack and _stack[-1][0] is frame:
         _, name, args = _stack.pop()
         out = _repr(arg) + (f"  self: {_repr(_state(frame.f_locals['self']))}" if "self" in frame.f_locals else "")
-        if len(_rows) < _MAX_ROWS:
-            _rows.append([_test[0], name, args, *_seen_as(out)])
+        row = [_test[0], name, args, *_seen_as(out)]
+        # json.dumps escapes non-ASCII. Count the surrounding brackets or the separator too.
+        _remaining -= len(json.dumps(row)) + 2
+        if _remaining >= 0:
+            _rows.append(row)
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_call(item):
+    global _remaining, _trace_cut
+    start, budget = len(_rows), _remaining
     _test[0] = item.nodeid
     sys.setprofile(_profile)
     try:
@@ -74,9 +82,42 @@ def pytest_runtest_call(item):
     finally:
         sys.setprofile(None)
         _stack.clear()
+        if _remaining < 0:
+            # Partial sets of return values can look like a behaviour change. Keep only complete cases.
+            del _rows[start:]
+            _remaining = budget
+            _trace_cut = True
 
 
-def pytest_sessionfinish(session) -> None:
-    if os.environ.get("CI_TRACE_OUT"):
-        with open(os.environ["CI_TRACE_OUT"], "w", encoding="utf-8") as f:
-            json.dump(_rows, f)
+def pytest_collectreport(report):
+    if report.failed:
+        _collection[report.nodeid] = str(report.longrepr)[-500:]
+
+
+def pytest_runtest_logreport(report):
+    if report.failed:
+        crash = getattr(report.longrepr, "reprcrash", None)
+        _outcomes[report.nodeid] = [False, getattr(crash, "message", str(report.longrepr))[:500]]
+    elif report.when == "call" and report.passed:
+        _outcomes[report.nodeid] = [True, ""]
+    elif report.skipped:
+        _outcomes.setdefault(report.nodeid, [None, ""])
+
+
+_outcomes: dict[str, list] = {}
+_collection: dict[str, str] = {}
+
+
+if __name__ == "__main__":
+    for target in json.loads(sys.argv[1]):
+        path, name = target.split("::", 1)
+        _TARGETS.append((path, name))
+    root = Path.cwd()
+    src = str(root / "src" if (root / "src").is_dir() else root)
+    sys.path.insert(0, src)
+    # Child interpreters must import the same revision as pytest.
+    os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (src, os.environ.get("PYTHONPATH"))))
+    _remaining = int(sys.argv[2])
+    code = pytest.main(["-q", "--no-header", "-p", "no:cacheprovider", "--", *sys.argv[3:]], plugins=[sys.modules[__name__]])
+    print("\ncode-intel-pytest " + json.dumps([int(code), _outcomes, _collection, _rows, _trace_cut]), flush=True)
+    sys.exit(code)
