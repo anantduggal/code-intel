@@ -203,6 +203,9 @@ def _claude_use(usage: dict[str, object], model: str, dollars: float | None = No
 # -- stage 4: the other model family checks the candidates (code_intel.review.crosscheck) ------------------------------
 
 CODEX_MODEL = "gpt-6.3-astra"
+#: How hard it thinks, said by name. Left to codex it is what the service's list of models says, and "low" where codex has no
+#: such list: with an API key it never asks for one, and with a login it waits five seconds (seen on codex 0.179).
+CODEX_EFFORT = "medium"
 CLAUDE_MODEL = "claude-opus-5-5"  # the model of a Claude review, and of the Claude check of a Codex review
 #: Said before a review by codex that has a shell (:data:`EXEC_ENV`): the change it reads may come from anyone.
 CODEX_REACH = "codex runs commands on this machine and can see your tokens: use it only on changes you trust"
@@ -467,6 +470,8 @@ def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None, *, 
         ["--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=false"] if execute else ["--sandbox", "read-only"]
     )
     argv = ["codex", "exec", "-m", model, *sandbox, "--skip-git-repo-check", "--ephemeral", "--ignore-rules"]
+    if model == CODEX_MODEL:  # a different model keeps the effort that codex has for it
+        argv += ["-c", f'model_reasoning_effort="{CODEX_EFFORT}"']
     for override in mcp or ():
         argv += ["-c", override]
     return [*argv, "--json", "-o", answer, "-"]
