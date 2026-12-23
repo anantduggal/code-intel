@@ -18,7 +18,7 @@ that render community or process membership are masked (``mask_layer2``); those 
 equivalence. Over a replay, ``schedule_ok`` also checks the bounded re-partition: when NMI falls below 0.98, the next
 step's Layer 2 must equal the full build's, and no more than 50 steps pass between two such steps.
 
-    python -m code_intel.layer2_bands REFRESHED FULL [--prev PREVIOUS] [--changed PATH ...] [--replies OURS FULL]
+    python -P -m code_intel.layer2_bands REFRESHED FULL [--prev PREVIOUS] [--changed PATH ...] [--replies OURS FULL]
 
 Each graph is a graph.pickle, a directory holding one, or a state directory. Prints a JSON report and exits 0 when
 the refresh passes.
@@ -276,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
     """The command line in the module docstring: print the report as JSON, with ``within_bands`` and ``passed``, and
     return 0 when the refresh passes, else 1. A usage error exits with 2 (argparse); a graph that cannot be loaded
     raises."""
-    ap = argparse.ArgumentParser(prog="python -m code_intel.layer2_bands", description=(__doc__ or "").split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="python -P -m code_intel.layer2_bands", description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("refreshed", help="the incrementally refreshed graph")
     ap.add_argument("full", help="a full build of the same commit")
     ap.add_argument("--prev", help="the refresh before this one, for community-id stability")

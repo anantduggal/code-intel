@@ -3,7 +3,7 @@
 ## Stdio, for one agent
 
 ```bash
-python -m code_intel.mcp.server --db .code-intel/graph.db
+python -P -m code_intel.mcp.server --db .code-intel/graph.db
 ```
 
 This is what an MCP client starts itself (see the [Quickstart](quickstart.md)). The graph is opened read-only.

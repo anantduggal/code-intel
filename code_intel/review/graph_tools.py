@@ -9,7 +9,7 @@ The graph is never loaded twice: a large repository's head graph is most of a re
 halves:
 - :class:`GraphTools`, in the review process, answers from the review's own report (its index of the head,
   ``report.context.hix``) on a thread behind a unix socket in a private folder;
-- codex starts :func:`relay` (``python -m code_intel.review.graph_tools relay``) as its one MCP server: a stdio server
+- codex starts :func:`relay` (``python -P -m code_intel.review.graph_tools relay``) as its one MCP server: a stdio server
   with the allowed tools only, each forwarding its call to that socket. It holds no graph, so it starts at once.
 
 Read only. The tools read the in-memory index, and history is read with ``git log`` of the base commit, never the head
@@ -548,7 +548,7 @@ def relay(sock: str, log: str, draw: int) -> Any:
 def main(argv: list[str] | None = None) -> None:
     import argparse
 
-    ap = argparse.ArgumentParser(prog="python -m code_intel.review.graph_tools")
+    ap = argparse.ArgumentParser(prog="python -P -m code_intel.review.graph_tools")
     sub = ap.add_subparsers(dest="command", required=True)
     r = sub.add_parser("relay", help="the stdio MCP server codex starts")
     r.add_argument("--socket", required=True)

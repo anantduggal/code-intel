@@ -2,8 +2,8 @@
 
 Usage::
 
-    python -m code_intel.mcp.server --db .code-intel/graph.db
-    python -m code_intel.mcp.server --db .code-intel/graph.db --verbose
+    python -P -m code_intel.mcp.server --db .code-intel/graph.db
+    python -P -m code_intel.mcp.server --db .code-intel/graph.db --verbose
 
 The server communicates over stdin/stdout using the MCP JSON-RPC protocol.
 Claude Desktop and other MCP clients can connect via this stdio transport.

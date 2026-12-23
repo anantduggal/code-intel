@@ -99,6 +99,15 @@ def test_every_command_and_flag_in_the_docs_exists(page: Path) -> None:
     assert not problems, f"{page.relative_to(ROOT)} shows commands the CLI does not have:\n" + "\n".join(problems)
 
 
+def test_every_page_starts_our_modules_with_python_P() -> None:
+    """Without -P, python looks for modules in the current folder first. A decision record keeps what was run then."""
+    pages = [p for p in _hand_written() if p.parent.name != "decisions"]
+    pages += [p for p in sorted((ROOT / "code_intel").rglob("*.py")) if "tests" not in p.parts]
+    plain = re.compile(r"\bpython[\d.]* -m code_intel\b")
+    found = [f"{p.relative_to(ROOT)}:{n}" for p in pages for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1) if plain.search(line)]
+    assert not found, "write `python -P -m code_intel...`: " + ", ".join(found)
+
+
 # A pyproject.toml snippet names its own tables; every other ```toml block in the docs is a .code-intel.toml.
 PYPROJECT_TABLE = re.compile(r"^\[(?:tool\.|project\b|build-system\b)", re.MULTILINE)
 

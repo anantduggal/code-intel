@@ -111,7 +111,7 @@ and `.cursor/mcp.json`. It also writes a short managed block of trigger rules in
 `.cursor/rules/code-intel.mdc`, saying when to call which tool instead of grepping. Only the managed parts are ever
 rewritten, so re-running is safe, and `code-intel setup --remove` takes it all out.
 
-Any other MCP client can start the server itself: `python -m code_intel.mcp.server --db /abs/path/.code-intel/graph.db`.
+Any other MCP client can start the server itself: `python -P -m code_intel.mcp.server --db /abs/path/.code-intel/graph.db`.
 Over HTTP, `code-intel serve --db .code-intel/graph.db` binds localhost and opens the graph read-only, and
 `--token` requires a bearer token.
 

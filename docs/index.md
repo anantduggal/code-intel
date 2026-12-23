@@ -9,7 +9,7 @@ needs no account or API key.
 pip install "git+https://github.com/anantduggal/code-intel"
 code-intel build --repo .                  # the graph, in .code-intel/
 code-intel docs --repo .                   # docs/code-intel/: module pages, call maps, dead code, owners
-python -m code_intel.mcp.server --db .code-intel/graph.db   # MCP over stdio for your agent
+python -P -m code_intel.mcp.server --db .code-intel/graph.db   # MCP over stdio for your agent
 ```
 
 ## What it answers

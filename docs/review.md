@@ -328,7 +328,7 @@ moves an issue itself.
 A model-free step re-places issues already stored:
 
 ```bash
-python -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json
+python -P -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json
 ```
 
 The input holds objects with `path` and `line`. In a `code-intel review --format json` output, the step places

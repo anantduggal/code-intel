@@ -1,4 +1,4 @@
-"""Build one side of a review in its own process: ``python -m code_intel.review.side ARGS.json OUT.pickle``.
+"""Build one side of a review in its own process: ``python -P -m code_intel.review.side ARGS.json OUT.pickle``.
 
 :meth:`code_intel.review.snapshot.SnapshotBuilder.pair` starts two of these, one per commit, so the base and head
 graphs build at once. A plain ``python -m`` process, not multiprocessing: it never re-runs the caller's main script
