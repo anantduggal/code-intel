@@ -147,10 +147,17 @@ Choosing the model:
   login and the model provider you chose, and none of your rules, skills, exec-policy files or MCP servers. It starts in
   an empty folder, so the reviewed repository's own rules and skills do not steer it either. Web search, apps, plugins,
   the browser, computer use, image generation, hooks, memories, project docs, the saved session and analytics are all
-  off. Like the check, it needs codex 0.147 or newer. It is one model, asked once, and the review says that no second one
-  checked it. `--checker claude` has Claude check its issues. `--checker auto` does so too when Claude is there; without
-  it codex checks its own issues, which is weaker, and the review says so. `--draws 2` asks twice; `--checker codex` is
-  refused for a Codex review. With `--units` both are as for Claude.
+  off. Like the check, it needs codex 0.147 or newer. It is one model, asked once.
+
+  Codex opens the files itself, so it gets the question without code-intel's facts, and no graph is built. The review
+  shows all it says in one list, in its order, with no severity: nothing is left out, and an issue that codex calls older
+  says "It was so before this change." In the JSON each issue has `"severity": "unranked"`. A cited line of the old file is
+  marked "(before)", in the JSON with `"side": "LEFT"`. A review is a sample: two runs differ.
+
+  An option that needs the graph or a severity gives codex the facts and grades its issues, as for Claude: `--reach`,
+  `--fail-on`, `--draws 2` (asks twice) and others. `--checker claude` has Claude check its issues. `--checker auto` does
+  so too when Claude is there; without it codex checks its own issues, which is weaker, and the review says so.
+  `--checker codex` is refused for a Codex review. With `--units` both are as for Claude.
 - `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, the codex model); `--max-issues` caps
   the answer (default 10).
 - With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.

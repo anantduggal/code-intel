@@ -216,6 +216,20 @@ def test_the_prompt_lists_what_depends_on_the_change_from_the_graph_and_the_cont
     assert "- shop/api.py:5: return total(items) + 1" in plain and "code-intel" not in plain
 
 
+def test_codex_names_places_and_the_review_puts_the_code_beside_them(shop, monkeypatch):
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls, issues=[CALLER | {"evidence": ["caller shop/api.py:5 checkout", "diff shop/cart.py:3"]}])
+    [issue] = json.loads(run(shop, "--backend", "codex", "--format", "json")[1])["issues"]
+    assert [(e["path"], e["line"], e["text"].strip()) for e in issue["evidence"]] == [
+        ("shop/api.py", 5, "return total(items) + 1"),
+        ("shop/cart.py", 3, "return None"),
+    ]
+    run(shop, "--backend", "claude", "--checker", "none", "--draws", "1")
+    alone, other = (c["prompt"] for c in calls)
+    assert "no code: the program puts the code" in alone and "without line breaks" in alone and '"text":' not in alone
+    assert "Copy evidence from" in other and '"text":' in other  # any other review is asked as before
+
+
 # -- review v2: the other family checks, pre-existing claims are notes, entry points are honest, text-only says so ------
 
 
@@ -680,7 +694,7 @@ def _files(folder: Path) -> list[str]:
     return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
 
 
-def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "yes"):
+def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "yes", issues: list[dict[str, Any]] | None = None):
     """Fake CLIs: codex answers the review with CALLER (written to its -o file), claude answers a check with *verdict*
     for every candidate (or, for a one-call review, with CALLER too)."""
     real_run = backend.subprocess.run
@@ -696,7 +710,7 @@ def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "
             calls[-1]["settings"] = _codex_settings(kw["env"])
             for server in calls[-1]["settings"].get("mcp_servers", {}).values():
                 calls[-1] |= {"tree": Path(server["args"][-1]), "read": _files(Path(server["args"][-1]))}
-            Path(argv[argv.index("-o") + 1]).write_text(json.dumps({"issues": [CALLER]}))
+            Path(argv[argv.index("-o") + 1]).write_text(json.dumps({"issues": issues or [CALLER]}))
             return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
         n = kw["input"].count("### candidate ")
         keys = {"real": verdict, "proof": "return total(items) + 1", "severity": "major", "new": "yes", "reachable": "unknown"}
@@ -712,8 +726,8 @@ def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "
 def test_the_codex_backend_reads_the_head_with_our_tools_alone_and_has_no_shell(shop, monkeypatch):
     calls: list[dict[str, Any]] = []
     _codex_and_claude(monkeypatch, calls)
-    one = run(shop, "--backend", "claude", "--checker", "none", "--draws", "1", "--format", "json")
-    code, out, err = run(shop, "--backend", "codex", "--checker", "none", "--draws", "1", "--format", "json")
+    one = run(shop, "--backend", "claude", "--checker", "none", "--draws", "1", "--format", "json", "--reach")
+    code, out, err = run(shop, "--backend", "codex", "--checker", "none", "--draws", "1", "--format", "json", "--reach")
     assert one[0] == 0 and code == 0, err
     assert [i["path"] for i in json.loads(out)["issues"]] == ["shop/api.py"]
     plain_call, review = calls
@@ -733,6 +747,42 @@ def test_the_codex_backend_reads_the_head_with_our_tools_alone_and_has_no_shell(
     assert review["files"] == [] and not review["cwd"].is_relative_to(review["tree"])  # codex itself starts in an empty folder
     assert not Path(argv[argv.index("-o") + 1]).is_relative_to(review["tree"])  # its answer is written outside them
     assert not review["cwd"].exists() and not review["tree"].exists()  # removed once the review has its answer
+
+
+def test_a_review_by_codex_shows_every_claim_in_the_models_order_and_builds_no_graph(shop, monkeypatch):
+    calls: list[dict[str, Any]] = []
+    far = {"path": "shop/api.py", "line": 1, "symbol": "", "what": "The import is odd.", "evidence": [], "fix": "", "new": False}
+    _codex_and_claude(monkeypatch, calls, issues=[far, CALLER, CALLER | {"line": 99}])
+    monkeypatch.setattr("code_intel.review.snapshot.build_graph", lambda *_a, **_kw: pytest.fail("a graph was built"))
+    code, out, err = run(shop, "--backend", "codex", "--format", "json")
+    assert code == 0, err
+    data = json.loads(out)
+    assert [(i["path"], i["line"], i["severity"]) for i in data["issues"]] == [
+        ("shop/api.py", 1, "unranked"),
+        ("shop/api.py", 5, "unranked"),
+        ("shop/api.py", 99, "unranked"),
+    ]
+    assert [i["why"] for i in data["issues"]] == ["It was so before this change.", "", ""]
+    assert (data["notes"], data["pre_existing"], data["claims"], data["verdict"]) == ([], [], 3, "needs-attention")
+    assert data["counts"] == {"blocker": 0, "major": 0, "minor": 0, "unranked": 3}
+    text = run(shop, "--backend", "codex")[1]
+    assert "3 issues, in the order the model gave them" in text and "note       It was so before this change." in text
+    assert "another run can say other things" in text and "NOTES" not in text and "MINOR" not in text
+    markdown = run(shop, "--backend", "codex", "--format", "markdown")[1]
+    assert (
+        "| # | where | what |" in markdown and "_It was so before this change._" in markdown and "unranked" not in markdown.split("<!--")[0]
+    )
+
+
+@pytest.mark.parametrize("option", [("--fail-on", "major"), ("--reach",), ("--checker", "claude"), ("--draws", "2"), ("--rules",)])
+def test_an_option_that_needs_the_graph_gives_codex_its_facts_and_grades_what_it_says(shop, monkeypatch, option):
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls)
+    out = run(shop, "--backend", "codex", *option, "--format", "json")[1]
+    assert "## Code graph" in calls[0]["prompt"] and [i["severity"] for i in json.loads(out)["issues"]] == ["major"]
+    calls.clear()
+    run(shop, "--backend", "codex", "--max-issues", "3", "--verbose")
+    assert "## Code graph" not in calls[0]["prompt"] and "code-intel's facts" not in calls[0]["prompt"]
 
 
 def test_a_codex_review_is_checked_by_claude_and_never_by_codex(shop, monkeypatch):
@@ -760,9 +810,9 @@ def test_a_codex_review_is_one_model_asked_once_unless_the_user_says_more(shop, 
         return sorted(c["cli"] for c in calls), out
 
     models, out = asked("--backend", "codex")
-    assert models == ["codex"] and "did not check these issues (one model reviews with --backend codex; --checker claude" in out
+    assert models == ["codex"] and "one model, asked once: another run can say other things; --checker claude has Claude check it" in out
     assert asked("--backend", "codex", "--draws", "2", "--checker", "claude")[0] == ["claude", "codex", "codex"]
-    assert "did not check these issues (--checker none)" in asked("--backend", "codex", "--checker", "none")[1]
+    assert "did not check these issues (--checker none)" in asked("--backend", "codex", "--checker", "none", "--reach")[1]
     assert asked("--backend", "claude", "--checker", "none")[0] == ["claude", "claude"]  # as before
 
 
