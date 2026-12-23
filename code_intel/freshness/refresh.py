@@ -28,7 +28,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
-from pipeline.api_client_mapper import map_api_clients, match_api_calls
+from pipeline.api_client_mapper import match_api_calls, unlink_requests
 from pipeline.call_tracer import trace_calls
 from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
@@ -72,7 +72,7 @@ from pipeline.ts_file_walker import walk_ts_repo
 from pipeline.ts_files import frontend_files
 from pipeline.ts_import_resolver import imports_that_move, resolve_ts_imports
 from pipeline.ts_parser import parse_ts_repo
-from pipeline.ts_real_paths import map_api_clients_at_real_paths, put_ts_back, ts_alone
+from pipeline.ts_real_paths import put_ts_back, ts_alone
 from pipeline.type_analyzer import analyze_types
 from pipeline.workspace_graph import FRONTEND
 from search.bm25 import build_bm25_index
@@ -381,7 +381,7 @@ def _update_sources(
     resolved = _reresolve(work, changes, cascade, repo_path, frontend_root, scan, log)
     if ts_real_paths and not changes.fe.is_empty:
         _redo_own_typescript(work, changes, cascade.reparse, repo_path, log)
-    _reanalyze_changed(work, changes, resolved, repo_path, frontend_root, log, ts_real_paths)
+    _reanalyze_changed(work, changes, resolved, repo_path, frontend_root, log)
     release_build_trees()
     return None
 
@@ -575,6 +575,8 @@ def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], re
     """Keep parsed definitions for tracked Python consumers, but recheck all their derived edges."""
     stage("cascade")
     graph = work.graph
+    if changes.count:  # else no stage after this one draws them again
+        unlink_requests(graph)
     old_defs = graph_definitions(graph, changes.be_paths)
     tracked, tracked_py = _tracked_files(graph)
     removed_ids = graph.remove_nodes_for_files(changes.paths)
@@ -850,18 +852,10 @@ def _reanalyze_changed(
     repo_path: Path,
     frontend_root: Path | None,
     log: Log,
-    ts_real_paths: bool,
 ) -> None:
     """Scoped analysis stages: only when files changed, and only over the changed and cascade files."""
     if changes.count == 0 and not work.replay_routes:
         return
-    if not changes.fe.is_empty and frontend_root:
-        log("Re-detecting API clients...")
-        stage("api_clients")
-        work.graph = map_api_clients(work.graph, frontend_root)
-    elif not changes.fe.is_empty and ts_real_paths:
-        stage("api_clients")
-        map_api_clients_at_real_paths(work.graph, repo_path)
     reanalyze = changes.paths | cascade
     log("Re-detecting entry points...")
     stage("entry_points")

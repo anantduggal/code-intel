@@ -45,10 +45,6 @@ _SECTION_KEYS: dict[str, frozenset[str]] = {
     "languages": frozenset({"enabled", "disabled"}),
     "dead_code": frozenset({"roots", "alive_decorators", "alive_patterns"}),  # pipeline/dead_code.py _dead_code_config
     "entry_points": frozenset({"metadata_decorators", "decorators"}),
-    "coupling": frozenset({"bot_author_patterns"}),
-    "community": frozenset({"strip_prefixes"}),
-    "typescript": frozenset({"layers", "workspaces"}),
-    "api_clients": frozenset({"styles", "client_objects"}),
     "mcp": frozenset({"tools"}),  # opt-in MCP tools by name or group (code_intel/advanced/mcp.py)
     "frameworks": frozenset({"enabled", "disabled"}),
 }

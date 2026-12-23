@@ -1,0 +1,2 @@
+Requests are found in every TypeScript and JavaScript file, by where the function comes from. There are APICall nodes and
+CALLS links from the sending function to the route's handler that were not there before.

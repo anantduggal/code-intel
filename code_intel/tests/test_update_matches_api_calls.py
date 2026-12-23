@@ -11,7 +11,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.tests.differential import Repo, load
 
 ROUTE = 'from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get("/v1/{}")\ndef listed():\n    return []\n'
-CLIENT = 'import request from "./request"\n\nexport function list() {\n  return request.get("/v1/items")\n}\n'
+CLIENT = 'import axios from "axios"\n\nexport function list() {\n  return axios.get("/v1/items")\n}\n'
 
 
 @pytest.mark.parametrize("layout", ["its own", "--frontend"])

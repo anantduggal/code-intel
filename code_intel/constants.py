@@ -60,6 +60,14 @@ MAY_RUN = 0.6
 #: ``resolution_tier`` of the CALLS edge from a class to the constructor that building it runs.
 CONSTRUCTOR_INIT = "constructor_init"
 
+#: In a File node's metadata, package -> calls: packages the file gives an address that are not known as HTTP clients
+UNLISTED_CLIENTS = "unlisted_clients"
+#: The clients whose base address the file sets after they were made. A client is a package (``axios``) or what the package
+#: makes (``axios()``).
+SET_BASES = "set_bases"
+#: Its path inside the package it belongs to, for a TypeScript file of a package that is not the root's.
+INSIDE = "inside"
+
 
 class EdgeType(_Stored):
     """The type of a graph edge, as stored in its ``type`` field."""

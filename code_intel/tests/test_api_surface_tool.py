@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import pytest
+
+from code_intel.mcp.tools.api_surface import _names_file
+
 
 class TestBuildPathMatchClause:
     """Tests for _build_path_match_clause path-to-Cypher translation."""
@@ -31,29 +35,20 @@ class TestBuildPathMatchClause:
         assert params == {"p": "/v1/invoices/:id"}
 
 
-class TestResolveModulePath:
-    """Tests for _resolve_module_path module-to-filepath conversion."""
-
-    def test_invoice_module(self) -> None:
-        """Module 'invoice' maps to full frontend file path."""
-        from code_intel.mcp.tools.api_surface import _resolve_module_path
-
-        result = _resolve_module_path("invoice")
-        assert result == "frontend/packages/app/src/api/modules/invoice.ts"
-
-    def test_draft_module(self) -> None:
-        """Module 'draft' maps to full frontend file path."""
-        from code_intel.mcp.tools.api_surface import _resolve_module_path
-
-        result = _resolve_module_path("draft")
-        assert result == "frontend/packages/app/src/api/modules/draft.ts"
-
-    def test_complex_module_name(self) -> None:
-        """Module with hyphen maps correctly."""
-        from code_intel.mcp.tools.api_surface import _resolve_module_path
-
-        result = _resolve_module_path("invoice-translate")
-        assert result == "frontend/packages/app/src/api/modules/invoice-translate.ts"
+@pytest.mark.parametrize(
+    ("module", "named"),
+    [
+        ("cart", True),
+        ("api/cart", True),
+        ("api/cart.ts", True),
+        ("web/api/cart.ts", True),
+        ("art", False),
+        ("api", False),
+        ("cart.js", False),
+    ],
+)
+def test_a_module_is_a_file_by_its_path_or_the_end_of_it(module: str, named: bool) -> None:
+    assert _names_file(module, "web/api/cart.ts") is named
 
 
 class TestFormatMatchedEndpoints:

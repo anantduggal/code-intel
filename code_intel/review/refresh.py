@@ -92,17 +92,18 @@ def _phase(edge: Edge) -> int:
         return _CALL_PHASE.get(edge.metadata.get("resolution_tier", ""), 4)
     if edge.type == EdgeType.IMPORTS:
         return 3 if edge.metadata.get("deferred") else 2
-    return _PHASE.get(edge.type, 11)
+    return _PHASE.get(edge.type, 13)
 
 
-_CALL_PHASE = {"override_dispatch": 5, "test_client": 7, "unwrap": 8}
+_CALL_PHASE = {"override_dispatch": 5, "test_client": 7, "unwrap": 8, "request": 10}
 _PHASE = {
     EdgeType.CONTAINS: 0,
     EdgeType.DEFINES: 1,
     EdgeType.ROUTES_TO: 6,
-    EdgeType.EXTENDS: 9,
-    EdgeType.IMPLEMENTS: 9,
-    EdgeType.USES_TYPE: 10,
+    EdgeType.CALLS_ENDPOINT: 9,
+    EdgeType.EXTENDS: 11,
+    EdgeType.IMPLEMENTS: 11,
+    EdgeType.USES_TYPE: 12,
 }
 
 

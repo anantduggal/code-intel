@@ -65,6 +65,11 @@ class _Hit(NamedTuple):
     guess: bool = False
 
 
+def is_node_module(specifier: str) -> bool:
+    """Whether the specifier means one of Node's own modules, wherever it stands."""
+    return specifier.startswith("node:") or specifier in _NODE
+
+
 class ModuleResolver:
     """Paths are relative to ``root``, in and out; ``files`` are the source files an import can lead to."""
 
@@ -100,7 +105,7 @@ class ModuleResolver:
         if name is None or self._home(name[0], folder) is not None:
             return False
         based = any(isinstance(options.get("baseUrl"), str) for options in configs)
-        if name[0].startswith("node:") or specifier in _NODE or not (based or any(_matches(alias, specifier) for alias in aliases)):
+        if is_node_module(specifier) or not (based or any(_matches(alias, specifier) for alias in aliases)):
             return True
         named = (package.get(field) for _, package in self._around(folder) for field in _DEPENDENCIES)
         return any(isinstance(packages, dict) and name[0] in packages for packages in named)
@@ -209,6 +214,10 @@ class ModuleResolver:
             package = self._package(parent)
             if package and ("name" in package or any(d in package for d in _DEPENDENCIES)):
                 yield parent, package
+
+    def app_of(self, file: str) -> str:
+        """The folder of the package a file belongs to, "" for the root or when it belongs to none."""
+        return next(self._around(posixpath.dirname(file)), ("",))[0]
 
     def _scope(self, folder: str) -> tuple[str, dict[str, Any] | None]:
         """The nearest package.json and its folder: it says how files are loaded, and what ``#names`` mean."""

@@ -3,6 +3,7 @@
 Segments align one to one; a trailing ``/`` and the query string are ignored. A written segment equal to the route's
 scores above one in a parameter's place, which scores above a computed part on a fixed segment, so ``/orders/recent``
 fits ``/orders/recent`` better than ``/orders/{id}``. A route of the request's method fits better than one of any method.
+A request of the method "ANY" is one whose method is not known: it fits the routes of all.
 """
 
 from __future__ import annotations
@@ -69,7 +70,7 @@ def _score(route: Route, method: str, asked: Sequence[str]) -> int | None:
     place, 0 for a computed part on fixed text; +1 for the request's own method. A route whose prefix could not be read
     fits a request's last segments, 1 lower than a full fit. None when they do not fit."""
     extra = len(asked) - len(route.parts)
-    if route.method not in (method, "ANY") or (extra > 0 and not route.open_prefix):
+    if (method != "ANY" and route.method not in (method, "ANY")) or (extra > 0 and not route.open_prefix):
         return None
     total = (1 if route.method == method else 0) - (1 if extra > 0 else 0)
     for want, got in zip(reversed(route.parts), reversed(asked), strict=False):

@@ -54,7 +54,7 @@ _REPOS = {
         "tsconfig.json": '{"compilerOptions": {"jsx": "react-jsx"}}\n',
         "src/cart.ts": "export function addToCart(id: string): string {\n  return id;\n}\n",
         "src/app.tsx": 'import { addToCart } from "./cart";\n\nexport function App() {\n  addToCart("x");\n  return null;\n}\n',
-        "packages/app/src/api/orders.ts": 'import request from "./request";\n\nexport function listOrders() {\n  return request.get("/v1/orders");\n}\n',
+        "packages/app/src/api/orders.ts": 'import axios from "axios";\n\nexport function listOrders() {\n  return axios.get("/v1/orders");\n}\n',
     },
     "mono": {
         "services/orders/orders/__init__.py": "",

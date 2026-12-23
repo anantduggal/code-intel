@@ -40,10 +40,8 @@ SAMPLE_TSX_COMPONENT = textwrap.dedent("""\
 """)
 
 SAMPLE_TS_API_MODULE = textwrap.dedent("""\
-    import request from '../request';
-
     export function getTest() {
-        return request.get('/v1/pipeline-test');
+        return fetch('/v1/pipeline-test');
     }
 """)
 
@@ -68,7 +66,7 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
 
     Returns (adapter, graph) for tests to query.
     """
-    from pipeline.api_client_mapper import map_api_clients
+    from pipeline.api_client_mapper import match_api_calls
     from pipeline.languages.ts_calls import trace_ts_calls
     from pipeline.ts_file_walker import walk_ts_repo
     from pipeline.ts_import_resolver import resolve_ts_imports
@@ -105,7 +103,7 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
     graph = resolve_ts_imports(graph, symbol_table, frontend)
     trace_ts_calls(graph, frontend)
 
-    # Stage 4: Manually add Endpoint node, then run map_api_clients
+    # Stage 4: Manually add Endpoint node, then match the requests with it
     graph.add_node(
         Node(
             id="endpoint:GET:/v1/pipeline-test",
@@ -115,7 +113,7 @@ def pipeline_result(tmp_path_factory: pytest.TempPathFactory) -> tuple[KuzuAdapt
             metadata={"http_method": "GET", "route_path": "/v1/pipeline-test"},
         )
     )
-    graph = map_api_clients(graph, frontend)
+    match_api_calls(graph)
 
     # Stage 5: Prune unresolved edges before KuzuDB load
     # In production, additional pipeline stages resolve most targets.
@@ -187,7 +185,7 @@ def test_pipeline_produces_renders_edges(
 def test_pipeline_api_call_mapping(
     pipeline_result: tuple[KuzuAdapter, KnowledgeGraph],
 ) -> None:
-    """After map_api_clients with manually-added Endpoint, CALLS_ENDPOINT edge connects APICall to Endpoint."""
+    """With a manually-added Endpoint, CALLS_ENDPOINT edge connects APICall to Endpoint."""
     _adapter, graph = pipeline_result
 
     # Check APICall node was created for GET /v1/pipeline-test

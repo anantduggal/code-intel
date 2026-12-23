@@ -109,9 +109,9 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
         "As a call's: 1.0 through names and imports, less where the target is not certain",
     ),
     "CALLS_ENDPOINT": (
-        "FE API call targets a BE endpoint (request.get/post -> FastAPI/Flask route handler)",
-        "Created by api_client_mapper from FE request.* call analysis matched to BE Endpoint nodes (Phase 40)",
-        "0.95 static URL, 0.85 template URL, 0.6 where part of the address or of the route could not be read",
+        "A request that TypeScript code sends reaches an endpoint",
+        "Created by api_client_mapper from the requests the call tracer finds, matched with the Endpoint nodes",
+        "0.95 address written out, 0.85 with a computed parameter, 0.6 where something could not be read",
     ),
 }
 

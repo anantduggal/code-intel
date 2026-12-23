@@ -1,28 +1,31 @@
 """What the ``api_surface`` tool answers, on a scripted graph: by URL path or by FE module, which BE endpoints the FE
 calls reach, which calls reach none, which endpoints no call reaches, and what a failed query does to the reply.
 
-The graph is a fake that answers each of the tool's five queries from a table (or fails it), and records what it was
+The graph is a fake that answers each of the tool's six queries from a table (or fails it), and records what it was
 asked. The tool is taken from its registration, as the MCP server takes it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any
 
 import pytest
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import UNLISTED_CLIENTS, EdgeType, NodeKind
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
 
 ENDPOINTS, CALLERS, PATH_CALLS, MODULE_CALLS, TARGETS = "endpoints", "callers", "path calls", "module calls", "targets"
+UNLISTED = "unlisted"
 QUERY_OF = (  # a text only that query contains -> the query
     ("LIMIT", ENDPOINTS),
     ("ep.id IN $ep_ids", CALLERS),
     ("CONTAINS $api_path_match", PATH_CALLS),
-    ("api.file_path = $module_path", MODULE_CALLS),
+    ("api.file_path CONTAINS $module", MODULE_CALLS),
     ("api.id IN $api_ids", TARGETS),
+    ("f.metadata CONTAINS", UNLISTED),
 )
 MODULE_FILE = "frontend/packages/app/src/api/modules/invoice.ts"
 
@@ -98,7 +101,7 @@ def test_the_queries_ask_for_endpoints_api_calls_and_the_edges_between_them() ->
     assert f"api.kind = '{NodeKind.API_CALL.value}'" in graph.cypher[PATH_CALLS]
     graph = Graph(module_calls=[("c1", "getX", MODULE_FILE, 4)])
     ask(graph, module="invoice", scope="be")
-    assert [name for name, _ in graph.asked] == [MODULE_CALLS, TARGETS]
+    assert [name for name, _ in graph.asked] == [MODULE_CALLS, TARGETS, UNLISTED]
     assert f"api.kind = '{NodeKind.API_CALL.value}'" in graph.cypher[MODULE_CALLS]
     assert "repo" not in graph.cypher[MODULE_CALLS]  # the scope filters the endpoints, not the module's calls
     assert f"r.type = '{EdgeType.CALLS_ENDPOINT.value}'" in graph.cypher[TARGETS]
@@ -145,7 +148,7 @@ def test_a_module_lists_each_endpoint_once_in_the_order_its_calls_reach_it() -> 
     assert f"**GET /v1/invoices/{{id}} [be/api.py:30]**\n  - FE: getInvoice [{MODULE_FILE}:8]\n  - FE: legacy [{MODULE_FILE}:20]" in reply
     assert section(reply, "Unmatched FE calls") == ["- None"]
     assert section(reply, "Uncalled BE endpoints") == ["- None"]  # a module question starts from the calls
-    assert graph.params(MODULE_CALLS) == {"module_path": MODULE_FILE}
+    assert graph.params(MODULE_CALLS) == {"module": "invoice"}
     assert graph.params(TARGETS) == {"api_ids": ["c1", "c2", "c3"], "scope_m": "fe"}
 
 
@@ -153,6 +156,11 @@ def test_a_module_call_that_reaches_no_endpoint_is_unmatched() -> None:
     graph = Graph(module_calls=[("c1", "listInvoices", MODULE_FILE, 3)])
     reply = ask(graph, module="invoice")
     assert section(reply, "Unmatched FE calls") == [f"- listInvoices [{MODULE_FILE}:3]"]
+
+
+def test_a_module_question_takes_only_the_files_it_names() -> None:
+    graph = Graph(module_calls=[("c1", "a", "web/invoice.ts", 3), ("c2", "b", "web/invoice-old.ts", 4), ("c3", "c", "web/invoice/x.ts", 5)])
+    assert section(ask(graph, module="invoice"), "Unmatched FE calls") == ["- a [web/invoice.ts:3]"]
 
 
 def test_the_endpoint_query_asks_about_the_module_calls_as_returned() -> None:
@@ -165,9 +173,39 @@ def test_the_endpoint_query_asks_about_the_module_calls_as_returned() -> None:
 def test_a_path_wins_over_a_module_and_neither_is_an_error() -> None:
     graph = Graph()
     assert ask(graph, path="/v1/x", module="invoice").startswith("## API Surface: /v1/x")
-    assert [name for name, _ in graph.asked] == [ENDPOINTS, PATH_CALLS]  # no endpoints: no callers query
+    assert [name for name, _ in graph.asked] == [ENDPOINTS, PATH_CALLS, UNLISTED]  # no endpoints: no callers query
     assert ask(Graph(), path="", module="invoice").startswith("## API Surface: invoice (")  # an empty path is none
     assert ask(Graph(), "stale\n") == "stale\nError: Provide at least one of `path` or `module`."
+
+
+# -- packages that are not known as clients --------------------------------------------------------------------------
+
+
+def _file(path: str, **calls: int) -> tuple[str, str]:
+    return (path, json.dumps({"language": "typescript", UNLISTED_CLIENTS: calls}))
+
+
+def test_all_packages_not_known_as_clients_share_one_line() -> None:
+    graph = Graph(unlisted=[_file("web/b.ts", router=1, rest=1), _file("web/a.ts", router=2)])
+    reply = ask(graph, path="/v1/x", include_hints=False)
+    assert reply.split("\n")[-2:] == [
+        "",
+        "Given an address, but not known as HTTP clients, so their calls are not listed here: "
+        "`router` (3 calls: web/a.ts and 1 more file), `rest` (1 call: web/b.ts).",
+    ]
+    many = Graph(unlisted=[_file("web/a.ts", **{f"p{n}": 1 for n in range(8)})])
+    assert ask(many, path="/v1/x", include_hints=False).endswith("`p4` (1 call: web/a.ts), and 3 more.")
+
+
+def test_a_module_question_names_only_the_packages_of_its_files() -> None:
+    graph = Graph(unlisted=[_file("web/invoice.ts", router=1), _file("web/cart.ts", rest=4)])
+    reply = ask(graph, module="invoice")
+    assert "`router` (1 call: web/invoice.ts)." in reply and "rest" not in reply
+
+
+def test_without_such_a_package_or_without_an_answer_the_line_is_left_out() -> None:
+    assert "not known as" not in ask(Graph(), path="/v1/x")
+    assert "not known as" not in ask(Graph(unlisted=RuntimeError("database closed")), path="/v1/x")
 
 
 # -- failed queries -------------------------------------------------------------------------------------------------

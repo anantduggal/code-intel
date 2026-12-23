@@ -51,6 +51,7 @@ from code_intel.synthesis.index import FeatureIndex
 from code_intel.synthesis.prompts import format_context_for_llm
 from code_intel.synthesis.store import FeatureStore, _chunk_markdown_sections, write_feature_doc
 from code_intel.synthesis.synthesizer import DEFAULT_MODEL, TOKEN_BUDGET, synthesize_feature, synthesize_parallel
+from pipeline.api_client_mapper import match_api_calls
 from pipeline.build_memory import build_collection_interval
 from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
@@ -504,12 +505,10 @@ def _build_into(
     stage("entry_points")
     graph = detect_entry_points(graph, repo_path, frontend_root=frontend_root)
 
-    # -- API client mapping (v1.2 Phase 40) --
     if ts.root and ts.root.exists():
-        _log("Mapping API clients...")
+        _log("Matching requests with routes...")
         stage("api_clients")
-        graph = ts.map_api_clients(graph)
-        _log(f"API clients mapped, {graph.node_count} nodes, {graph.edge_count} edges")
+        _log(f"{match_api_calls(graph)} routes reached by the requests of the TypeScript code")
 
     # ── Analysis stages (Phases 6-10) ──
     _log("Analyzing heritage...")

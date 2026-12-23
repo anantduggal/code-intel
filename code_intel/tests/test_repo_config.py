@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.repo_config import ConfigError, load_repo_config, parse_config
+from code_intel.repo_config import _SECTION_KEYS, ConfigError, load_repo_config, parse_config
 
 
 def _parse(data: dict, tmp_path: Path, source: Path | None = None):
@@ -51,10 +51,11 @@ def test_warnings_are_logged_before_a_bad_list_raises(tmp_path, caplog):
 # -- sections ----------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("section", sorted(_SECTION_KEYS))
 @pytest.mark.parametrize("value", [["x"], [], "x", 0])
-def test_a_section_must_be_a_table(tmp_path, value):
-    with pytest.raises(ConfigError, match=r"^\[coupling\] must be a table$"):
-        _parse({"coupling": value}, tmp_path)
+def test_a_section_must_be_a_table(tmp_path, section, value):
+    with pytest.raises(ConfigError, match=rf"^\[{section}\] must be a table$"):
+        _parse({section: value}, tmp_path)
 
 
 def test_a_section_is_a_read_only_copy(tmp_path):
