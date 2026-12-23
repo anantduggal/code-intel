@@ -33,7 +33,7 @@ from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
 from code_intel.review.cache_versions import compatible_versions
 from code_intel.review.scratch import ScratchDir, stop_waits
-from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_listed
+from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_listed, stored
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
 from pipeline.build_memory import build_collection_interval
@@ -463,6 +463,27 @@ def hidden_files(repo: Path) -> frozenset[str]:
 def working_files(repo: Path) -> WorkingFiles:
     """:func:`tracked_worktree`, for :func:`~code_intel.review.sources.read_listed`."""
     return WorkingFiles(tracked_worktree(repo), hidden_files(repo))
+
+
+class NamedFiles:
+    """The files of a folder that an option names. Whatever repository a file is in, this one or another: of a change that the user hides
+    from git it is what git holds, and one that git ignores is not read."""
+
+    def __init__(self, *, ignored: bool = False) -> None:
+        self._ignored = ignored  # those that git ignores are read, too, as installed packages are
+        self._listed: dict[Path, WorkingFiles] = {}
+
+    def read(self, path: Path) -> bytes | None:
+        path = path.resolve()
+        top = next((at for at in path.parents if (at / ".git").exists()), None)
+        if top is None:
+            return path.read_bytes()
+        if top not in self._listed:
+            self._listed[top] = working_files(top)
+        files, name = self._listed[top], path.relative_to(top).as_posix()
+        if (hidden := files.is_hidden(top, name)) is not None:
+            return stored(top, hidden)
+        return path.read_bytes() if self._ignored else read_listed(top, name, files)
 
 
 def lay_out(repo: Path, into: Path) -> Path:
