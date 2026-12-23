@@ -3,6 +3,27 @@
 ## Unreleased
 
 ### Security
+- **`code-intel docs` deletes only pages that it wrote, and writes only into the docs folder.** The list of its pages,
+  `docs.json`, is a file of the repository, so its names are checked now: a page is deleted only with a name that `docs`
+  gives, behind no link, and with the line that all its pages have. In the docs folder a file that is a link is replaced and
+  never written through, and a linked `modules` folder is refused. A docs folder that a link takes out of the repository is
+  refused too, unless `--out` names the place. Update if you run `code-intel docs` on repositories of people you do not know.
+- **What code-intel writes in a repository stays there, also when the repository brings a link.** A link could take a file of
+  code-intel, or a whole folder of them, to another place on your disk. Now the review's cache, the search hook and its index
+  are not written while `.code-intel` is a link or holds one, and the command names the link; what is stored there is still
+  read. `setup --review`, `synthesize` and `backfill-features` refuse a folder that a link takes out of the repository, and
+  replace a file that is a link. Plain `setup` still follows a linked `.claude`, `.codex` or `.cursor`, and adds only its own
+  entry. Update if you use code-intel in repositories of people you do not know.
+- **A build deletes and copies only folders that it made, also when a repository brings a `.code-intel` of its own.** What lay in
+  `.code-intel/graphs`, or in a folder `graphs` beside the file that `--db` names, was taken for older graphs of ours. Now a folder
+  counts as a graph only with a name that a build gives, and nothing else is read, copied or deleted. A build stops
+  when `.code-intel` is a link or holds one, and says which. Worktrees can still share one graph through a link: every question is
+  answered, and you build it where it lies, or name it with `--db`. A graph from before builds were kept in `graphs/` is still
+  read, and the next build after it is a full one. Update if you build repositories of people you do not know.
+- **`code-intel review --run-tests` has changed.** It now uses offline Docker workers with a trusted local
+  `--test-image`. When tests cannot run, the review explains why and continues. For a change you trust,
+  `--run-tests-here` runs pytest on this machine in a separate copy with a clean environment. This local option
+  can access your files, network and credentials. Use `--test-python` and `--test-env` only with this option.
 - **The codex check of a review ran with the user's own Codex setup.** With the codex CLI installed, it checks what Claude
   found in a `code-intel review`. The call read your Codex config file and started the MCP servers named there. Your
   personal `AGENTS.md` and the names of your skills stood in its prompt, and the whole text of a skill when a changed line
@@ -189,6 +210,38 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- The docs say what an incremental build does: it reads the files that depend on a changed one too, and runs the
+  whole-graph stages after every change of a source file.
+- **`diff-impact` reads every file that names something removed.** It parsed the first 200 files that have the name as a word,
+  in a comment too, and called each use in the rest unclear from its text. A removed method with a common name (`of`, `get`)
+  was so said to be used at calls of other classes, also where the class stands right beside the call. The limit is gone; a
+  file where the name of a method stands in prose alone is not parsed.
+- **`impact` over MCP says how to get what it cuts.** It named ten test files at most, no test by its line, and never more
+  than 200 symbols. `include=["all"]` now lists every symbol and every test with file and line, and each cut list names
+  that call. Code that uses a symbol without calling it is no longer named a caller, and a helper, or a file that only
+  imports the symbol, is no longer counted as a test.
+  - A pytest fixture whose name starts with `test` is no longer counted as a test, in `tests-for` either, also when `fixture`
+    is imported under another name.
+- **TypeScript and JavaScript imports through an alias or a workspace are linked.** In a project that imports by `@/lib/pay`,
+  as `create-next-app` sets it up, or by any other alias, by `baseUrl`, or from a package of an npm or yarn workspace, the
+  import and the calls through it had no link. `callers` and `impact` left those uses out without a word. An import now
+  leads where `tsconfig.json`, `jsconfig.json` and `package.json` say, in the order TypeScript uses. Existing graphs are
+  rebuilt once.
+- **`impact`, `callers` and `where` could miss the symbol you meant when more than 50 share its name.** They read the first 50
+  matches that the database returned and chose among those. So a test could be offered while the function itself was not in the
+  list, and a name could be taken as clear although a second function has it. Now all matches are ranked, and the counts are
+  true: `where` said `50+`. The same goes for `where` with a part of a name, which stopped at 100, and for the server when a graph
+  has no search index. In `where --json` the key `capped` is gone, as nothing is cut before `total` is counted.
+- **Packages of a repository with several projects are found.** `from shop.tax import tool` had no link when `shop`
+  stands in `packages/shop/src` or in a folder that the settings of the build tool or of pytest give to import from. A
+  package in any other folder, `lib/` included, is linked as possible. Existing graphs are rebuilt once.
+  - A package that lies in several projects without an `__init__.py` (a namespace, as `opentelemetry` in OpenTelemetry's
+    18 projects) is one package, as in Python: imports between the projects have their links.
+  - A file deep in such a package no longer takes the folder above it for a place to import from: `grpc` beside
+    `.../otlp/proto/grpc/` is the library.
+- **An update of a graph built with `--frontend` keeps its folders right.** A TypeScript or JavaScript file in a new folder
+  came without that folder and the links from it, until the next full build. The folder is added now, and it goes when its
+  last file goes.
 - An update keeps the link between an API call in the TypeScript and its route. When only the route's file changed, the
   link was lost, stayed away when the route came back, and the call was still marked as matched.
 - **A Python function that imports a function of its own name is linked to it.** A public wrapper (`def pager(): from .impl
@@ -372,6 +425,19 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- A build takes much less time for a C or C++ project in which generated headers define a macro many times, such as
+  CPython.
+- A build takes much less time for a Python file whose code is nested hundreds of levels deep.
+- Incremental builds now recognize independent changes to the stored graph when branches merge.
+  The first update of a graph with a numbered format rebuilds it in full.
+- **The `feature_flag` tool is removed, and with it the feature flags in the graph** (`FeatureFlag` nodes, `GATES` and
+  `SAME_FLAG` links). They knew one layout only: two flag files at fixed paths, with fixed names in them, and only with
+  `--frontend`. In any other project they found nothing. To find what a flag touches, ask `search` for its key.
+  A `CODE_INTEL_TOOLS` that names the tool beside others keeps working; where it is the only name, take the setting out.
+  The `scope` value `cross`, which only flags had, is gone too: `query` finds nothing with it, and the other tools do not
+  filter by it. It was the default of `api_surface`, which so never listed an endpoint unless it was asked with another
+  scope. Now it lists them. Existing graphs are rebuilt once, by the next build or update. Until
+  then, `check`, `docs` and `setup --grep-hook` stop at a graph with flags in it, and say to build again.
 - The docs start the stdio server with `python -P -m code_intel.mcp.server`, as `code-intel setup` does: with `-P` Python
   does not look for modules in the current folder first. If you registered the server by hand, add `-P` there too.
 - No test fails any more because the machine is slow. The two that ask an unchanged build to be quick measure its processor
