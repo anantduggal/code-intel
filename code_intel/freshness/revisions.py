@@ -390,13 +390,24 @@ def resolve_graph(db: str | Path) -> Path:
     return RevisionStore(state_of(db)).database() or db
 
 
+def is_a_copy(db: str | Path) -> bool:
+    """Whether all that is left of a graph is a copy of its database, which a build of another name carried along when all
+    names in a folder shared one state. What lies beside it is of that other graph."""
+    database = resolve_graph(db)
+    revision = database.parent
+    return database.name != DATABASE and _REVISION_NAME.fullmatch(revision.name) is not None and _database_in(revision) != database.name
+
+
 def graph_dir(db: str | Path) -> Path:
-    """The directory holding the graph's files (pickle, manifest, search indexes) for a ``--db`` argument.
+    """The directory holding the graph's files (pickle, manifest, search indexes) for a ``--db`` argument, or for the
+    database that :func:`resolve_graph` gave.
 
     Readers must not use ``Path(db).parent``: with published revisions, ``<state>/`` holds only
-    CURRENT and ``graphs/``, and the files live in ``graphs/<rev>/``.
+    CURRENT and ``graphs/``, and the files live in ``graphs/<rev>/``. A copy (:func:`is_a_copy`) has no files: this
+    is its own state directory then, where none are before its first build.
     """
-    return resolve_graph(db).parent
+    database = resolve_graph(db)
+    return state_of(database.parents[2] / database.name) if is_a_copy(database) else database.parent
 
 
 def state_dir_of(db_path: str | Path) -> Path:

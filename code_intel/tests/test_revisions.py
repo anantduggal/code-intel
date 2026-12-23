@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 from pathlib import Path
 
 import pytest
 
+from code_intel.commands import cli
 from code_intel.db import KuzuAdapter
+from code_intel.explorer.app import create_mcp_server
 from code_intel.freshness.revisions import (
     CURRENT_FILE,
     GRAPHS_DIR,
@@ -24,7 +27,7 @@ from code_intel.freshness.revisions import (
 from code_intel.graph_diff import diff_graphs, load_graph
 from code_intel.tests.differential import INITIAL_FILES, Repo, as_it_was
 from code_intel.tests.test_cli_touches import _runner  # keeps stderr apart from stdout on every supported click
-from pipeline.fingerprint import BuildManifest
+from pipeline.fingerprint import BuildManifest, resolve_repo_root
 
 
 def _publish(store: RevisionStore, sha: str, marker: str) -> Path:
@@ -494,6 +497,10 @@ def test_graphs_from_when_all_names_shared_one_state(tmp_path: Path) -> None:
 def test_a_graph_of_which_only_a_copy_is_left(tmp_path: Path) -> None:
     """Three builds of another name had removed its own revision. It is read, and goes only when the name has a new one."""
     one, two = _project(tmp_path, "one"), _project(tmp_path, "two")
+    for repo in (one, two):  # both have a price, each with a test of its own
+        repo.write("shop.py", "def price():\n    return 1\n")
+        repo.write(f"tests/test_{repo.path.name}.py", "from shop import price\n\n\ndef test_price():\n    assert price() == 1\n")
+        repo.commit("a price")
     folder = tmp_path / "graphs"
     for repo in (one, two):
         assert _build(repo, folder / f"{repo.path.name}.db").exit_code == 0
@@ -503,7 +510,21 @@ def test_a_graph_of_which_only_a_copy_is_left(tmp_path: Path) -> None:
     assert resolve_graph(folder / "one.db") == other / "one.db"
     assert functions <= _symbols(resolve_graph(folder / "one.db"))
     assert RevisionStore(state_of(folder / "one.db")).input_dir() is None  # what lies beside the copy is of the other one
+    for db in (folder / "one.db", other / "one.db"):  # by its name, and as a reader has it that opened it
+        assert not (graph_dir(db) / "manifest.json").exists() and resolve_repo_root(db) != two.path.resolve()
+    for failed in (False, True):  # also when a first build began, which makes the state directory, and did not end well
+        if failed:
+            with (store := RevisionStore(state_of(folder / "one.db"))).lock():
+                store.discard(store.stage())
+        server = create_mcp_server(folder / "one.db")
+        known, foreign = (str(asyncio.run(server.call_tool("search", {"query": name}))) for name in ("one_1", "two_1"))
+        assert "one_1 [m1.py:1]" in known and "two_1 [m1.py:1]" not in foreign
+        planned = _runner().invoke(cli, ["plan", "one_1 is wrong", "--db", str(folder / "one.db")])
+        assert planned.exit_code == 0 and "one_1" in planned.output, planned.output
     assert _build(two, folder / "two.db").exit_code == 0 and (other / "one.db").exists()
+    one.write("shop.py", "def price():\n    return 7\n")
+    impact = _runner().invoke(cli, ["diff-impact", "--db", str(folder / "one.db"), "--repo", str(one.path)])
+    assert "tests/test_one.py" in impact.output and "test_two" not in impact.output, impact.output
     assert _build(one, folder / "one.db").exit_code == 0 and not other.exists()
 
 

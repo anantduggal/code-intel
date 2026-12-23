@@ -40,7 +40,7 @@ import uvicorn
 from code_intel.commands import cli
 from code_intel.extras import has_extra
 from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh, worktrees_clean
-from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, resolve_graph, state_of
+from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, graph_dir, resolve_graph, state_of
 from code_intel.freshness.status import record_update
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
@@ -939,7 +939,7 @@ def check(
         _fail("--strict needs --baseline.", "pass --baseline <graph.db of a full build of the same commit>", code=2)
 
     def _load(path: str) -> KnowledgeGraph:
-        pickle_path = resolve_graph(path).parent / "graph.pickle"
+        pickle_path = graph_dir(path) / "graph.pickle"
         if not pickle_path.exists():
             _fail(f"{pickle_path} not found.", f"build the graph first: code-intel build --repo <repo> --db {path}", code=2)
         try:
@@ -958,7 +958,7 @@ def check(
             out = subprocess.run(["git", "ls-files"], cwd=frontend, capture_output=True, text=True, check=True).stdout
             tracked |= {f"frontend/{p}" for p in out.splitlines()}
     violations = check_invariants(graph, baseline=base, tracked_files=tracked, tolerance=tolerance)
-    ghosts = search_ghosts(graph, resolve_graph(db).parent)
+    ghosts = search_ghosts(graph, graph_dir(db))
     if ghosts:
         violations.append(ghosts)
     layer2: dict[str, tuple[int, int]] = {}
@@ -1016,8 +1016,8 @@ def docs(
 
     repo_path = Path(repo).resolve()
     db_path = resolve_graph(Path(db) if db else repo_path / DEFAULT_DB_PATH)
-    if not (db_path.parent / "graph.pickle").exists():
-        _fail(f"no graph at {db_path.parent / 'graph.pickle'}.", f"build it first: code-intel build --repo {repo} --db {db_path}")
+    if not (graph_dir(db_path) / "graph.pickle").exists():
+        _fail(f"no graph at {graph_dir(db_path) / 'graph.pickle'}.", f"build it first: code-intel build --repo {repo} --db {db_path}")
     out_dir = (Path(out) if Path(out).is_absolute() else repo_path / out).resolve()
     if leads_out(repo_path, out):
         _fail(f"{out} is a link that leads out of the repository, to {out_dir}.", f"code-intel docs --repo {repo} --out {out_dir}, if you want the pages there")
@@ -1028,7 +1028,7 @@ def docs(
     try:
         graph = load_graph(db_path)
     except UnreadableGraph as exc:
-        _fail(f"{db_path.parent / 'graph.pickle'} cannot be read: {exc}.", f"build it again: code-intel build --repo {repo} --db {db_path}")
+        _fail(f"{graph_dir(db_path) / 'graph.pickle'} cannot be read: {exc}.", f"build it again: code-intel build --repo {repo} --db {db_path}")
     try:
         result = generate_docs(graph, repo_path, out_dir, opts)
     except LinkedFolder as exc:
