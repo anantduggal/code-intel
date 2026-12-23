@@ -227,6 +227,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: who uses a class as a type, however the type is written.** `"Order"` in quotes, `t.Optional[Order]` after `import typing as t`,
+  `shop.Box[Order]` and the arguments of a `Callable` had no link to the class. A private class that is a type only in quotes was dead.
 - **A review tells every problem that the model finds.** The question asked for ten at most, so a change with more real
   problems lost the others, and nothing said so. There is no such number any more; `--max-issues N` still sets one.
   With an API key, an answer may now be as long as the model can write; 8,000 tokens ended the review of a change with
