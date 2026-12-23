@@ -27,3 +27,9 @@ ARRAY_SAME = frozenset({
 MAP_CALLBACKS = frozenset({"forEach"})
 MAP_VALUE = frozenset({"get", "getOrInsert", "getOrInsertComputed"})
 MAP_SAME = frozenset({"set"})
+
+# Functions that write members of the object given as their first argument.
+WRITES_FIRST_ARGUMENT = frozenset(
+    {"Object.assign", "Object.defineProperties", "Object.defineProperty", "Object.setPrototypeOf", "Reflect.defineProperty",
+     "Reflect.set", "Reflect.setPrototypeOf"}
+)  # fmt: skip
