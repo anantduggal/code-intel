@@ -106,8 +106,7 @@ def test_a_graph_format_bump_rebuilds_in_full(built, monkeypatch: pytest.MonkeyP
     repo, db = built
     monkeypatch.setattr(pipeline, "GRAPH_FORMAT", pipeline.GRAPH_FORMAT + 1)
     out = _assert_rebuilds(repo, db)
-    assert f"Graph format {pipeline.GRAPH_FORMAT - 1} stored, {pipeline.GRAPH_FORMAT} built now" in out
-    assert "falling back to full build" in out
+    assert "The stored graph uses a different format -- falling back to full build" in out
     assert FAST in _build(repo, db, "--incremental").output  # the full build recorded the new format
 
 
@@ -120,7 +119,7 @@ def test_a_graph_whose_manifest_has_no_format_rebuilds_in_full(built) -> None:
     manifest.write_text(json.dumps(data))
     repo.write("shop/cart/discount.py", "def apply_discount(total):\n    return total\n")
     repo.commit("add discount")
-    assert "Graph format None stored" in _assert_rebuilds(repo, db)
+    assert "The stored graph has no recorded format -- falling back to full build" in _assert_rebuilds(repo, db)
 
 def test_a_dirty_worktree_rebuilds(built) -> None:
     repo, db = built
