@@ -25,6 +25,7 @@ from typing import Any, ClassVar, TypeVar
 
 import tree_sitter_python
 from tree_sitter import Language, Parser
+from tree_sitter import Node as SyntaxNode
 
 from code_intel.constants import BUILTIN_BLOCKLIST, CONSTRUCTOR_INIT, MAY_RUN, PYTHON_EXTENSIONS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, outranks
@@ -35,7 +36,7 @@ from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
 from pipeline.py_declared_types import holds_class as _is_type_of
-from pipeline.py_declared_types import module_type_aliases
+from pipeline.py_declared_types import module_type_aliases, type_statements
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
 from pipeline.py_imports import ImportChoice, import_bindings
 from pipeline.source import read_source
@@ -81,6 +82,9 @@ class RawCall:
     scope_hints: dict[str, tuple[str, str]] | None = None  # Known types of names in the caller's scope
     local_defs: dict[str, str] | None = None  # Nested defs and classes visible from the caller: name -> node
     on_own: bool = False  # The receiver is proven to be the method's own object, or its class (``_own_object``)
+    for_def: str | None = None  # The def or class whose decorators or header the call is in: it runs with that statement
+    no_type_if: tuple[tuple[str, str], ...] = ()  # For a name in an annotation: see ``_names_in_type``
+    postponed: bool = False  # Nothing calls it here: in an annotation the file does not evaluate, or in a type alias's value
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +137,7 @@ def trace_calls(
             too_deep += 1
             calls = []
         open_calls: dict[tuple[str, str | None], list[list[Any]]] = {}  # by caller and its class
-        for call in calls:
+        for call in _through_aliases(calls, classes):
             if call.as_read and call.call_name not in properties:
                 continue  # no property has that name: nothing a read of it could run
             counted = read_stats if call.as_read else value_stats if call.as_value else stats
@@ -151,7 +155,11 @@ def trace_calls(
 
             links = _links(*classes.ways.answers(link))
             for edge in links:
-                graph.add_edge(edge)
+                if not call.postponed or call.as_value:
+                    graph.add_edge(edge)
+                if call.for_def is not None and call.for_def != edge.target_id:
+                    built = {"call_line": call.call_line, "built_by": True}
+                    graph.add_edge(replace(edge, source_id=call.for_def, type=EdgeType.REFERENCES, metadata=built))
             if not links and _is_open_self_call(call):
                 made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
                 made.append([call.call_name, call.call_line, call.arg_count])
@@ -196,6 +204,20 @@ _FUZZY_TIER = "global_fuzzy"
 #: comes later answers one.
 _OPEN_SELF_CALLS = "open_self_calls"
 _PROPERTY_DECORATORS = frozenset({"property", "cached_property", "getter", "setter", "deleter"})
+
+
+def _through_aliases(calls: list[RawCall], classes: _ClassResolver) -> Iterator[RawCall]:
+    """*calls*, and for each name of an annotation that is a type alias (``SessionDep = Annotated[Session,
+    Depends(get_db)]``) what the alias's value calls and is handed, for the def that names it."""
+    for call in calls:
+        if call.call_type != "annotation":
+            yield call
+            continue
+        for used in classes.alias_uses(call.caller_file, call.call_name) if classes.is_type(call.caller_file, call.no_type_if) else ():
+            if used.as_value:
+                yield replace(used, caller_node_id=call.caller_node_id, call_line=call.call_line)
+            else:
+                yield replace(used, for_def=call.caller_node_id, call_line=call.call_line, postponed=True)
 
 
 def _is_open_self_call(call: RawCall) -> bool:
@@ -853,7 +875,10 @@ def _extract_from_children(
     file_reads: _FileReads | None = None,
 ) -> None:
     """Walk top-level children to find function/class definitions and extract calls."""
+    held: set[str] = set()  # what the class body has bound so far: a header sees it before the module's names
     for child in children:
+        if class_name:
+            held |= _bound_by(child)
         actual = child
         decorator_nodes: list[Any] = []
 
@@ -891,10 +916,14 @@ def _extract_from_children(
                     actual, out, caller_id, own_qual, file_path, enclosing_class_id, graph, _Closure(module_hints or {}, reads=file_reads),
                 )
 
-            # Decorators run when the ``def`` executes: the enclosing class body or module calls them
+            # The header (``db=Depends(get_db)``, ``Annotated[int, Query()]``) and the decorators run when the ``def``
+            # executes: the enclosing class body or module calls them
             dec_owner = (_existing(graph, class_node_id) if class_name else None) or file_node_id
+            header = len(out)
+            _walk_header(actual, out, dec_owner, file_path, None, {}, caller_id)
+            _apply_closure(out[header:], _Closure(module_hints or {}, frozenset(held - {func_name}), reads=file_reads))
             for dec_node in decorator_nodes:
-                _extract_decorator_calls(dec_node, out, dec_owner, file_path, None)
+                _extract_decorator_calls(dec_node, out, dec_owner, file_path, None, caller_id)
 
         elif actual.type == "class_definition":
             name_node = actual.child_by_field_name("name")
@@ -907,7 +936,12 @@ def _extract_from_children(
             # Class decorators run when the ``class`` statement executes: the enclosing scope calls them
             dec_owner = (_existing(graph, class_node_id) if class_name else None) or file_node_id
             for dec_node in decorator_nodes:
-                _extract_decorator_calls(dec_node, out, dec_owner, file_path, None)
+                _extract_decorator_calls(dec_node, out, dec_owner, file_path, None, _existing(graph, cls_node_id))
+
+            # Calls in the header (``class A(make_base(X)):``)
+            header = len(out)
+            _walk_header(actual, out, dec_owner, file_path, None, {}, _existing(graph, cls_node_id))
+            _apply_closure(out[header:], _Closure(module_hints or {}, frozenset(held - {cls_name}), reads=file_reads))
 
             # Recurse into class body for methods
             body = actual.child_by_field_name("body")
@@ -978,8 +1012,8 @@ def _trace_def_scope(
     _walk_scope_calls(body, out, caller_id, file_path, enclosing_class_id, aliases, nested, comps)
     placed: list[tuple[Any, str | None]] = []
     for defn, decorators in nested:
-        _walk_nested_header(defn, decorators, out, caller_id, file_path, enclosing_class_id, aliases)
         placed.append((defn, _nested_node(defn, caller_qual, file_path, graph)))
+        _walk_nested_header(defn, decorators, out, caller_id, file_path, enclosing_class_id, aliases, placed[-1][1])
         if placed[-1][1] is None and defn.type == "class_definition":
             _walk_for_calls(defn.child_by_field_name("body"), out, caller_id, file_path, enclosing_class_id, aliases)
     inner_ids = {nid.rsplit(":", 2)[1].rsplit(".", 1)[1]: nid for _, nid in placed if nid is not None}
@@ -1013,10 +1047,11 @@ def _trace_class_scope(
     for child in body.children if body is not None else ():
         if not _collect_nested_def(child, members):
             _walk_for_calls(child, out, cls_id, file_path, None, closure.aliases)
-    for defn, decorators in members:
-        _walk_nested_header(defn, decorators, out, cls_id, file_path, None, closure.aliases)
-    _apply_closure(out[start:], closure)
     qual = cls_id.rsplit(":", 2)[1]
+    for defn, decorators in members:
+        own_id = _nested_node(defn, qual, file_path, graph, NodeKind.METHOD)
+        _walk_nested_header(defn, decorators, out, cls_id, file_path, None, closure.aliases, own_id)
+    _apply_closure(out[start:], closure)
     for defn, _ in members:
         nid = _nested_node(defn, qual, file_path, graph, NodeKind.METHOD)
         _trace_nested(defn, nid, out, cls_id, file_path, cls_id, graph, closure)
@@ -1051,15 +1086,102 @@ def _nested_node(
 
 def _walk_nested_header(
     defn: Any, decorators: list[Any], out: list[RawCall], caller_id: str, file_path: str,
-    enclosing_class_id: str | None, aliases: dict[str, Any],
+    enclosing_class_id: str | None, aliases: dict[str, tuple[SyntaxNode, ...]], own_id: str | None,
 ) -> None:
-    """A nested def's or class's decorators, a def's default values and a class's bases run when the enclosing
-    scope reaches the statement: they are its calls."""
+    """A nested def's or class's decorators and header run when the enclosing scope reaches the statement: they are its
+    calls."""
     for dec in decorators:
-        _extract_decorator_calls(dec, out, caller_id, file_path, None)
-    head = defn.child_by_field_name("parameters" if defn.type == "function_definition" else "superclasses")
-    if head is not None:
-        _walk_for_calls(head, out, caller_id, file_path, enclosing_class_id, aliases)
+        _extract_decorator_calls(dec, out, caller_id, file_path, None, own_id)
+    _walk_header(defn, out, caller_id, file_path, enclosing_class_id, aliases, own_id)
+
+
+def _walk_header(
+    defn: SyntaxNode, out: list[RawCall], caller_id: str, file_path: str, enclosing_class_id: str | None,
+    aliases: dict[str, tuple[SyntaxNode, ...]], own_id: str | None,
+) -> None:
+    """The calls in a def's default values and annotations (``Annotated[int, Query()]``), or among a class's bases: made by
+    ``caller_id``, which runs the statement, for the def or class ``own_id``. A function that is only named there is
+    ``own_id``'s to use."""
+    for part, annotation in _header_parts(defn):
+        start = len(out)
+        _walk_for_calls(part, out, caller_id, file_path, enclosing_class_id, aliases)
+        if len(out) > start:
+            _made_for(own_id, out[start:], annotation and _postpones_annotations(_module_of(defn)))
+        if annotation and own_id is not None:
+            out.extend(RawCall(
+                caller_node_id=own_id, caller_file=file_path, call_name=name, call_line=part.start_point[0] + 1, call_type="annotation",
+                arg_count=0, receiver=None, attr_chain=None, enclosing_class_id=None, no_type_if=unless)
+                for name, unless in _names_in_type(part))
+
+
+def _names_in_type(annotation: SyntaxNode) -> list[tuple[str, tuple[tuple[str, str], ...]]]:
+    """The names a type is written with (``Optional[deps.SessionDep]``, ``"SessionDep"``), without what a call in it holds. Each
+    with what would make it no type: (``Literal``, X) in the brackets of an X that is typing's ``Literal``, whose arguments are
+    values; (``Annotated``, X) behind the first argument, as the others are metadata (typing specification)."""
+    found: dict[tuple[str, tuple[tuple[str, str], ...]], None] = {}
+    stack: list[tuple[SyntaxNode, tuple[tuple[str, str], ...]]] = [(annotation, ())]
+    while stack:
+        node, unless = stack.pop()
+        if node.type in ("identifier", "attribute", "string"):
+            found[_node_text(node).strip("'\""), unless] = None
+        elif node.type in ("generic_type", "subscript"):
+            head, *arguments = node.named_children
+            if head.type in ("identifier", "attribute"):
+                stack.append((head, unless))
+            if len(arguments) == 1 and arguments[0].type == "type_parameter":
+                arguments = arguments[0].named_children
+            for number, argument in enumerate(arguments):
+                special = ("Annotated", "Literal") if number else ("Literal",)
+                stack.append((argument, (*unless, *((name, _node_text(head)) for name in special))))
+        elif node.type != "call":
+            stack.extend((child, unless) for child in node.named_children)
+    return [(name, unless) for name, unless in found if all(part.isidentifier() for part in name.split("."))]
+
+
+def _made_for(own_id: str | None, raws: list[RawCall], postponed: bool = False) -> None:
+    """*raws* stand in the decorators or the header of the def or class *own_id* (None: it has no node)."""
+    for raw in raws:
+        if own_id is None or own_id == raw.caller_node_id or raw.as_read:
+            continue
+        if raw.as_value:
+            raw.caller_node_id = own_id
+        else:
+            raw.for_def, raw.postponed = own_id, postponed
+
+
+def _header_parts(defn: SyntaxNode) -> Iterator[tuple[SyntaxNode, bool]]:
+    """The expressions in a def's header, in order, each with whether it is an annotation; or a class's bases."""
+    if defn.type == "class_definition":
+        bases = defn.child_by_field_name("superclasses")
+        if bases is not None:
+            yield bases, False
+        return
+    parameters = defn.child_by_field_name("parameters")
+    for parameter in parameters.named_children if parameters is not None else ():
+        for name in ("type", "value"):
+            part = parameter.child_by_field_name(name)
+            if part is not None:
+                yield part, name == "type"
+    returned = defn.child_by_field_name("return_type")
+    if returned is not None:
+        yield returned, True
+
+
+@functools.lru_cache(maxsize=16)
+def _postpones_annotations(module: SyntaxNode) -> bool:
+    """Whether a file has ``from __future__ import annotations``, which leaves its annotations unevaluated."""
+    futures = (c for c in module.named_children if c.type == "future_import_statement")
+    return any(_node_text(n.child_by_field_name("name") or n) == "annotations" for f in futures for n in f.named_children)
+
+
+def _bound_by(statement: SyntaxNode) -> set[str]:
+    """The names that a ``def``, a ``class`` or an assignment in a class body binds."""
+    inner = statement.child_by_field_name("definition") if statement.type == "decorated_definition" else statement
+    if inner is not None and inner.type == "expression_statement" and inner.named_children:
+        inner = inner.named_children[0]
+    field = {"function_definition": "name", "class_definition": "name", "assignment": "left"}.get(inner.type) if inner is not None else None
+    name = inner.child_by_field_name(field) if inner is not None and field is not None else None
+    return {_node_text(name)} if name is not None and name.type == "identifier" else set()
 
 
 def _apply_closure(raws: list[RawCall], closure: _Closure) -> None:
@@ -2143,6 +2265,8 @@ class _ClassResolver:
         self._order_cache: dict[str, _Kept] = {}
         self._type_cache: dict[tuple[str, str], _Kept] = {}
         self._alias_cache: dict[str, dict[str, str]] = {}
+        self._alias_values: dict[str, dict[str, tuple[list[RawCall], list[str]]]] = {}
+        self._alias_uses: dict[tuple[str, str], tuple[list[RawCall], frozenset[str]]] = {}
         self._hints_cache: dict[str, dict[str, tuple[str, str]]] = {}
         self._defs_cache: dict[str, dict[int, Any]] = {}
         self._returned_cache: dict[tuple[str, str | None], _Kept] = {}
@@ -2227,6 +2351,70 @@ class _ClassResolver:
         origin = self._imported_from(file_path, name)
         return self._type_alias(origin[1], origin[0], depth + 1) if origin is not None else None
 
+    def alias_uses(self, file_path: str, name: str) -> list[RawCall]:
+        """What the value of the type alias that ``name`` (``SessionDep``, ``deps.SessionDep``) means in ``file_path`` calls
+        and is handed, an alias in its value included. Nothing for any other name."""
+        key = (file_path, name)
+        if key not in self._alias_uses:
+            self._alias_uses[key] = ([], frozenset())  # an alias of itself
+            outer, self.reads = self.reads, set()
+            try:
+                uses = self._uses_of_alias(file_path, name)
+            finally:
+                read, self.reads = self.reads, outer
+            self._alias_uses[key] = (uses, frozenset(read))
+        uses, files = self._alias_uses[key]
+        if self.reads is not None:
+            self.reads |= files
+        return uses
+
+    def is_type(self, file_path: str, no_type_if: tuple[tuple[str, str], ...]) -> bool:
+        """Whether a name in an annotation of ``file_path`` is one of a type (``_names_in_type``)."""
+        return not any(self._typing_name(file_path, written) == special for special, written in no_type_if)
+
+    def _typing_name(self, file_path: str, written: str) -> str | None:
+        """The name in ``typing`` or ``typing_extensions`` that ``written`` (``Literal``, ``t.Literal``) is by the file's imports."""
+        node = self.graph.get_node(_file_id(file_path))
+        head, _, name = written.rpartition(".")
+        for imp in ((node.metadata or {}).get("py_imports") if node is not None else None) or ():
+            if imp.get("dot_count") or imp.get("module_path") not in ("typing", "typing_extensions"):
+                continue
+            if head and imp.get("style") == "import" and head in _bound_by_record(imp):
+                return name
+            if not head and imp.get("style") != "import" and (original := name if imp.get("is_star") else _imported_name(imp, name)):
+                return original
+        return None
+
+    def _uses_of_alias(self, file_path: str, name: str) -> list[RawCall]:
+        if self.repo_path is None or (self.imports.get((file_path, name)) or "").endswith(f":{NodeKind.CLASS}"):
+            return []
+        origin = (file_path, name) if name in self._values_of_aliases(file_path) else self._value_origin(file_path, name)
+        for module, there in self._origins(origin):
+            self._note(module)
+            found = self._values_of_aliases(module).get(there)
+            if found is not None:
+                raws, names = found
+                return [*raws, *(use for inner in names for use in self.alias_uses(module, inner))]
+        return []
+
+    def _values_of_aliases(self, file_path: str) -> dict[str, tuple[list[RawCall], list[str]]]:
+        """Each type alias of a module -> the calls and values in it, and the names it is written with."""
+        if file_path not in self._alias_values:
+            tree = cached_parse(Parser(PY_LANGUAGE), self._source(file_path))
+            found: dict[str, tuple[list[RawCall], list[str]]] = {}
+            node_id = f"{file_path}:{PurePosixPath(file_path).name}:{NodeKind.FILE}"
+            for name, value in type_statements(tree.root_node) if not tree.root_node.has_error else ():
+                raws: list[RawCall] = []
+                _walk_for_calls(value, raws, node_id, file_path, None)
+                names = [inner for inner, unless in _names_in_type(value) if self.is_type(file_path, unless)]
+                found[name] = ([raw for raw in raws if not raw.as_read], names)
+            defs = _unimported_file_defs(tree.root_node) if any(raws for raws, _ in found.values()) else frozenset()
+            for raws, _ in found.values():
+                for raw in raws:
+                    raw.file_defs = defs
+            self._alias_values[file_path] = found
+        return self._alias_values[file_path]
+
     def _source(self, file_path: str) -> bytes:
         """``file_path``'s source, read where the build reads it: what a module declares is taken from the module
         itself, so an incremental build sees what a full build does. Unreadable -> empty."""
@@ -2256,17 +2444,20 @@ class _ClassResolver:
         """The class of the module-level value ``receiver`` names in ``file_path`` (``x`` of ``from m import x``,
         followed through re-exports, or ``m.x``), as m's own scope types it, and whether it is declared
         (``x: T = ...``: a subclass may run instead). Unknown -> None."""
-        origin = self._value_origin(file_path, receiver)
-        for _ in range(4):
-            if origin is None:
-                return None
-            module, name = origin
+        for module, name in self._origins(self._value_origin(file_path, receiver)):
             hint = self._module_hints(module).get(name)
             if hint is not None:
                 cls = self.from_hint(hint, module, scope=self._module_hints(module))
                 return (cls, hint[0] == "annotation") if cls is not None else None
-            origin = self._name_origin(module, name)
         return None
+
+    def _origins(self, origin: tuple[str, str] | None) -> Iterator[tuple[str, str]]:
+        """``origin`` (a module file and a name in it), then where that module imports the name from, up to its definition."""
+        seen: set[tuple[str, str]] = set()
+        while origin is not None and origin not in seen:
+            seen.add(origin)
+            yield origin
+            origin = self._name_origin(*origin)
 
     def _name_origin(self, file_path: str, name: str) -> tuple[str, str] | None:
         """(module file, name there) of ``name`` bound in ``file_path`` by ``from m import name``. An import of a name
@@ -2279,12 +2470,12 @@ class _ClassResolver:
 
     def _value_origin(self, file_path: str, receiver: str) -> tuple[str, str] | None:
         """(module file, name there) of ``x`` imported by ``from m import x``, or of ``m.x`` for an imported module
-        m."""
-        head, _, attr = receiver.partition(".")
-        if not attr:
-            return self._name_origin(file_path, head) if head.isidentifier() else None
+        m (``shop.deps`` of an ``import shop.deps`` too)."""
+        head, _, attr = receiver.rpartition(".")
+        if not head:
+            return self._name_origin(file_path, attr) if attr.isidentifier() else None
         module_id = self.imports.get((file_path, head))
-        if "." in attr or module_id is None or not module_id.endswith(f":{NodeKind.FILE}"):
+        if module_id is None or not module_id.endswith(f":{NodeKind.FILE}"):
             return None
         return module_id.rsplit(":", 2)[0], attr
 
@@ -3249,13 +3440,15 @@ def _extract_decorator_calls(
     source_node_id: str,
     file_path: str,
     enclosing_class_id: str | None,
+    own_id: str | None = None,
 ) -> None:
-    """Extract the calls a decorator makes, attributed to *source_node_id* (the owner scope).
+    """Extract the calls a decorator makes, attributed to *source_node_id* (the owner scope), for the def or class *own_id*.
 
     - ``@decorator`` / ``@module.decorator``: the decorator itself is called with the function.
     - ``@decorator(...)`` / ``@obj.attr(...)``: the factory call, plus any calls in its arguments
       (the returned decorator is then called, but it has no name of its own).
     """
+    start = len(out)
     for child in decorator_node.children:
         if child.type == "call":
             _walk_for_calls(child, out, source_node_id, file_path, enclosing_class_id)
@@ -3263,6 +3456,7 @@ def _extract_decorator_calls(
             raw = _parse_callee(child, child.start_point[0] + 1, 1, source_node_id, file_path, enclosing_class_id)
             if raw is not None:
                 out.append(raw)
+    _made_for(own_id, out[start:])
 
 
 def _count_call_args(call_node: Any) -> int:
