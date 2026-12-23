@@ -92,6 +92,10 @@
   build again.
 
 ### Added
+- **`code-intel review` holds a call against what it reaches now.** Change one import line, so that `price` comes from another
+  module, or take a method from a class whose base has one of that name, and each call that no longer fits its arguments is
+  reported, also in files the change does not touch. Until now only calls on changed lines, and those of a definition that itself
+  changed, were checked. The message says which definition the calls reached before.
 - **Python links from a type checker, to try out.** With `CODE_INTEL_CHECKER=1`, and `pyrefly==1.5.3` installed beside code-intel, a
   build asks [pyrefly](https://pyrefly.org) which definition each name leads to, and goes on by its own rules where pyrefly says
   nothing. No code and no settings of the project are used. Off by default: an update takes about a second longer with it.
