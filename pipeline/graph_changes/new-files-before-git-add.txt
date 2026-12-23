@@ -1,0 +1,1 @@
+A graph holds the files that git does not ignore, whether or not they were added to git. It held only those that git tracks.

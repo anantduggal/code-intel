@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -217,31 +218,25 @@ def test_tagged_paths_and_a_refused_ignored_listing(
     repo.write("dir/file.py", "z = 3\n")
     repo.write(".git/info/exclude", "dir/\n")
     scanner = scan.Scanner()
-    assert scanner.files(repo.path) == ["? tracked.py"]
-    assert scanner.untracked(repo.path) == ["H other.py", "dir/"]
+    assert sorted(scanner.files(repo.path)) == ["? tracked.py", "H other.py"]
     assert scanner.ignored(repo.path) == {"dir/"}
 
     listing = scan._ls_files
 
-    def refuse_ignored(root: Path, *options: str) -> list[str]:
-        if "--ignored" in options:
-            raise subprocess.CalledProcessError(1, "git", stderr=b"ignored listing refused")
-        return listing(root, *options)
+    def refuse(option: str) -> Callable[..., list[str]]:
+        def answer(root: Path, *options: str) -> list[str]:
+            if option in options:
+                raise subprocess.CalledProcessError(1, "git", stderr=f"{option} refused".encode())
+            return listing(root, *options)
 
-    monkeypatch.setattr(scan, "_ls_files", refuse_ignored)
+        return answer
+
+    monkeypatch.setattr(scan, "_ls_files", refuse("--ignored"))
     scanner = scan.Scanner()
-    assert scanner.files(repo.path) == ["? tracked.py"]
-    assert scanner.untracked(repo.path) == [] and scanner.ignored(repo.path) == set()
-    assert "ignored listing refused" in caplog.text
+    assert sorted(scanner.files(repo.path)) == ["? tracked.py", "H other.py"] and scanner.ignored(repo.path) == set()
+    assert "--ignored refused" in caplog.text
 
-    def refuse_combined(root: Path, *options: str) -> list[str]:
-        if "--cached" in options and "--others" in options:
-            raise subprocess.CalledProcessError(1, "git", stderr=b"combined listing refused")
-        return listing(root, *options)
-
-    monkeypatch.setattr(scan, "_ls_files", refuse_combined)
+    monkeypatch.setattr(scan, "_ls_files", refuse("--cached"))
     scanner = scan.Scanner()
-    assert scanner.files(repo.path) == ["? tracked.py"]
-    assert scanner.untracked(repo.path) == ["H other.py", "dir/"]
-    assert scanner.ignored(repo.path) == {"dir/"}
-    assert "combined listing refused" not in caplog.text
+    assert scanner.files(repo.path) == ["? tracked.py"] and scanner.ignored(repo.path) == {"dir/"}
+    assert "--cached refused" in caplog.text

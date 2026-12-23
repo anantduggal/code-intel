@@ -43,7 +43,7 @@ feature module). Their calls count, so `impact` lists the tests that exercise a 
 function that only tests call is not reported dead. Calls inside `describe(...)` / `it(...)` callbacks belong to
 the test File. Mocks (`__mocks__/`) count as test files.
 
-Every other source file that git tracks is read, whatever its folder is called, `dist` and `build` included. Left out
+Every other source file that git holds or does not ignore is read, whatever its folder is called, `dist` and `build` included. Left out
 are declaration files (`.d.ts`), `node_modules`, and minified JavaScript: `.min.js`, and a `.js`, `.mjs` or `.cjs`
 file whose lines average more than 110 bytes with under a tenth of its bytes whitespace, such as a bundler's
 `assets/index-<hash>.js` committed next to its source. Its names are the minifier's.

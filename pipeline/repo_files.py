@@ -159,7 +159,7 @@ def look_for_listed(root: Path, *names: str) -> None:
     known = {path for path, state in reads.states.items() if state is not None and path.name in names and path.is_relative_to(root)}
     if reads.scanner is not None:
         try:
-            listed = [*reads.scanner.files(root), *reads.scanner.untracked(root)]
+            listed = [*reads.scanner.files(root), *reads.scanner.ignored(root)]
         except (subprocess.CalledProcessError, OSError):  # no repository
             listed = []
         known.update(root / name for name in listed if name.rsplit("/", 1)[-1] in names)

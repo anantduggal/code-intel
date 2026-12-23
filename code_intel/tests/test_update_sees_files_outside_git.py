@@ -324,23 +324,22 @@ def test_no_digest_of_a_file_outside_the_repository_is_kept(tmp_path: Path, held
 def _git_that_also_lists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listing: str, names: str) -> None:
     """Linux allows any bytes in a name. A Mac's disk does not, so git's answer to ``listing`` is given them here."""
     real = shutil.which("git")
-    if listing == NOT_HELD:  # ls-files -t prefixes each nonignored untracked name
-        names = "".join(f"? {name}\\0" for name in names.split(r"\0") if name)
     fake = tmp_path / "bin" / "git"
     fake.parent.mkdir()
     fake.write_text(f"""#!/bin/sh
 "{real}" "$@" || exit $?
-case "$*" in *--ignored*) ;; {listing}) printf '{names}' ;; esac
+case "$*" in {listing}) printf '{names}' ;; esac
 """)
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
 
 
-NOT_HELD = "*ls-files*--others*"
+FILES = "*ls-files*--cached*--others*"  # with -t: "?" before a new name, "H" before one that git holds
+IGNORED = "*ls-files*--ignored*"
 
 
 def test_a_name_that_is_no_utf8_stops_no_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _git_that_also_lists(tmp_path, monkeypatch, NOT_HELD, r"caf\351/AGENTS.md\0caf\351.py\0")
+    _git_that_also_lists(tmp_path, monkeypatch, FILES, r"? caf\351/AGENTS.md\0? caf\351.py\0")
     repo = Repo(tmp_path / "repo")
     _base(repo)
     repo.commit("base")
@@ -356,7 +355,7 @@ def test_an_update_gives_its_reason_for_a_name_that_is_no_utf8(tmp_path: Path, m
     repo.commit("base")
     db = tmp_path / "out" / "graph.db"
     _build(repo, db)
-    _git_that_also_lists(tmp_path, monkeypatch, NOT_HELD, r"caf\351/setup.py\0")
+    _git_that_also_lists(tmp_path, monkeypatch, IGNORED, r"caf\351/setup.py\0")
     real = scan.file_state
     there = FileState(1, 1, 1, 1, "text")
     monkeypatch.setattr(scan, "file_state", lambda path, stored=None: there if path.name == "setup.py" else real(path, stored))
@@ -370,13 +369,13 @@ def test_a_build_names_what_it_left_out_also_when_the_name_is_no_utf8(tmp_path: 
     (tmp_path / "outside").mkdir()
     (repo.path / "vendor").symlink_to(tmp_path / "outside")
     repo.commit("base")
-    _git_that_also_lists(tmp_path, monkeypatch, '"ls-files -z"', r"vendor/caf\351.py\0")
+    _git_that_also_lists(tmp_path, monkeypatch, FILES, r"H vendor/caf\351.py\0")
     assert r"vendor/caf\udce9.py" in _build(repo, tmp_path / "out" / "graph.db")
 
 
-def test_an_update_links_a_package_whose_first_file_joins_git(tmp_path: Path) -> None:
-    """``packages/ui`` has only a package.json that git does not hold, so its tsconfig.json was looked for in vain. The
-    first file git holds there gives the package a name to import, and no file of git's says so but that one."""
+def test_an_update_links_a_package_whose_first_file_is_no_longer_ignored(tmp_path: Path) -> None:
+    """All of ``packages/ui`` but its package.json is ignored, so its tsconfig.json was looked for in vain. The first file that is
+    not gives the package a name to import, and no other file says so."""
     repo = Repo(tmp_path / "repo")
     app = {f"packages/app/src/p{i}.ts": f"export const p{i} = {i}\n" for i in range(12)}
     app["packages/app/src/z.ts"] = "import { u } from '@x/ui'\nexport const z = u()\n"
@@ -384,6 +383,7 @@ def test_an_update_links_a_package_whose_first_file_joins_git(tmp_path: Path) ->
     app["packages/app/tsconfig.json"] = '{"compilerOptions": {"baseUrl": "."}}\n'
     for path, text in {**WORKSPACE, **app}.items():
         repo.write(path, text)
+    repo.write(".gitignore", "packages/ui/\n")
     repo.commit("base")
     repo.write("packages/ui/package.json", '{"name": "@x/ui", "main": "src/index.ts"}\n')
     repo.write("packages/ui/src/index.ts", "export function u() { return 1 }\n")
@@ -394,7 +394,7 @@ def test_an_update_links_a_package_whose_first_file_joins_git(tmp_path: Path) ->
 
     updated = tmp_path / "updated" / "graph.db"
     before = links(updated)
-    repo.git("add", "packages/ui/src/index.ts")
+    repo.write(".gitignore", "")
     fresh = links(tmp_path / "fresh" / "graph.db")
     assert any("app/src/z.ts" in source and "ui/src/index.ts" in target for source, target, _ in fresh - before)
     assert links(updated, "--incremental") == fresh
@@ -405,6 +405,7 @@ def test_a_build_works_where_git_refuses_to_list_what_it_does_not_hold(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, beside: bool
 ) -> None:
     """None of those files is known then, and it says so: no guide is read, since nothing says whether git ignores it."""
+    scan._say_not_known.cache_clear()  # it is said once a folder, and pytest can give a folder of the test before again
     repo = Repo(tmp_path / "repo")
     _ignored_guide(repo)
     _base(repo)

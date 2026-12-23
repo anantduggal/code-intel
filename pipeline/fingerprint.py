@@ -223,12 +223,12 @@ def source_states(
     """The state of every source file a build of these repositories reads, and of every other file its stages looked
     for, by graph path.
 
-    The files are listed as the walkers list them: tracked by git, kept by the patterns, on disk, and of a language
+    The files are listed as the walkers list them: held by git or new and not ignored, kept by the patterns, on disk, and of a language
     some plug-in reads, or with a File node only, for its size and its number of lines (a workflow, a lock file). The root's
     own TS/JS counts when the graph holds it at its real paths. A file whose stamp is still the one in ``stored`` is not
     read. Raises when git cannot list the files.
 
-    The other files are those of a name looked for, tracked by git or not, with one list for the whole tree. That list
+    The other files are those of a name looked for, ignored by git or not, with one list for the whole tree. That list
     does not open a folder that git ignores, so a file looked for in vain in a folder without tracked files counts as
     ``MISSING`` (``extends`` of a generated ``.svelte-kit/tsconfig.json``). One behind a link that leads out of the
     repository, or one that git does not hold and no stage read, is ``UNREAD``, whatever it holds: it is not opened.
@@ -248,9 +248,9 @@ def source_states(
         source, counted = scan.source_predicate(side, owned), scan.source_predicate(side, has_node)
         tracked = set(scan.scanner.files(root))
         folders = _folders(tracked)
-        untracked, ignored = set(scan.scanner.untracked(root)), scan.scanner.ignored(root)
-        listed = tracked | untracked  # when the build began: each list is made once
-        untracked |= {p.relative_to(root).as_posix() for p in looked_for.states if p.is_relative_to(root)}
+        ignored = scan.scanner.ignored(root)
+        listed = tracked | ignored  # when the build began: each list is made once
+        untracked = ignored | {p.relative_to(root).as_posix() for p in looked_for.states if p.is_relative_to(root)}
         untracked |= {
             rel for p, state in stored.items() if p.startswith(mount) and not (owned(rel := p.removeprefix(mount)) and is_source(state))
         }
