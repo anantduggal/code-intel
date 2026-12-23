@@ -240,6 +240,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel review --reach --peers` prints the review again.** Asked for both, it ended with `KeyError: 'peers'` in place of the review
+  as soon as the change called a function of the project, after the model had answered. Only `--format json` worked. The facts about the called
+  functions stand once, at the start of the code around the change.
 - **`eval/retrieval/run.py` works after a normal build again.** It looked for the search indexes in `.code-intel` itself, but a
   build publishes them in `.code-intel/graphs/<revision>/`, so the command behind the published search numbers ended with
   `FileNotFoundError`. `eval/retrieval/fetch_repos.sh` kept an index that an old version had left there; now it builds its three
