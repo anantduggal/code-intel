@@ -36,6 +36,7 @@ from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import Grammar, LanguageSpec, text
+from pipeline.source import read_source
 
 logger = logging.getLogger(__name__)
 
@@ -331,7 +332,7 @@ class RustPlugin(BaseLanguagePlugin):
         for path in rs:
             rel = path[len(mount):]
             try:
-                sources[path] = (ctx.root / rel).read_bytes()
+                sources[path] = read_source(ctx.root / rel)
             except OSError:
                 continue
             trees[path] = self._grammar.parse(sources[path])

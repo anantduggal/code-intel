@@ -27,6 +27,7 @@ from pipeline.package_names import ProjectFolders
 from pipeline.parse_cache import cached_parse
 from pipeline.py_imports import ImportChoice, import_bindings
 from pipeline.scan import leads_out
+from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
@@ -665,7 +666,7 @@ def _init_from_imports(file_path: str, modules: ModuleFiles, repo_path: Path) ->
     """The top-level ``from X import ...`` statements of an ``__init__.py``, each with X as the file index names it; none
     for a file that cannot be read or parsed whole."""
     try:
-        source = (repo_path / file_path).read_bytes()
+        source = read_source(repo_path / file_path)
     except OSError:
         return []
     tree = cached_parse(_MODULE_PARSER, source)
@@ -775,7 +776,7 @@ def _build_raw_imports_from_metadata(file_path: str, py_imports: list[dict]) -> 
 def _extract_imports_from_file(file_path: str, repo_path: Path) -> list[RawImport]:
     """Extract all import statements from a Python file via tree-sitter."""
     try:
-        source = (repo_path / file_path).read_bytes()
+        source = read_source(repo_path / file_path)
     except OSError:
         return []
 

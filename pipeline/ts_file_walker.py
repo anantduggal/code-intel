@@ -22,6 +22,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.file_walker import count_lines
 from pipeline.scan import tracked_files
+from pipeline.source import read_source
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +74,7 @@ def _is_minified(path: Path) -> bool:
     if not path.name.endswith(_MINIFIED_SUFFIXES):
         return False
     try:
-        data = path.read_bytes()
+        data = read_source(path)
     except OSError:
         return False
     lines = len(data.splitlines()) or 1

@@ -18,6 +18,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline import repo_files
+from pipeline.source import read_source
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +119,7 @@ class FrameworkCtx:
         if graph_path not in self._sources:
             path = self.abs_path(graph_path)
             try:
-                self._sources[graph_path] = path.read_bytes() if path is not None else None
+                self._sources[graph_path] = read_source(path) if path is not None else None
             except OSError:
                 self._sources[graph_path] = None
         return self._sources[graph_path]

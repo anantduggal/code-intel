@@ -27,6 +27,7 @@ from code_intel.constants import BUILTIN_TYPE_SKIP, TYPE_WRAPPERS, EdgeType, Nod
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
 from pipeline.parse_cache import cached_parse
+from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
 from pipeline.type_names import TypeNames
 
@@ -155,7 +156,7 @@ def _get_parsed_tree(
         return cache[file_path]
 
     try:
-        source = (repo_path / file_path).read_bytes()
+        source = read_source(repo_path / file_path)
     except OSError:
         cache[file_path] = None
         return None

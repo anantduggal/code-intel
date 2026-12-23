@@ -15,6 +15,8 @@ import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from pipeline.source import read_source
+
 logger = logging.getLogger(__name__)
 
 # Calls through which a module can bind names its source does not spell out (``globals()[key] = value``).
@@ -63,7 +65,7 @@ def _read(path: Path) -> ModuleScope | None:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
-            tree = ast.parse(path.read_bytes())
+            tree = ast.parse(read_source(path))
     except (OSError, SyntaxError, ValueError):
         # Unknown, not empty: a caller must not conclude the module lacks a name it can't read.
         logger.debug("Module scope of %s unreadable", path, exc_info=True)

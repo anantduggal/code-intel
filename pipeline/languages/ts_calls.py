@@ -33,6 +33,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
 from pipeline.languages import ts_builtins as builtin
+from pipeline.source import read_source
 from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS
 from pipeline.ts_recover import POSTFIX, parse_ts, prefixed
 from pipeline.ts_recover import called as _called
@@ -249,7 +250,7 @@ class TsCallTracer:
             tree = cached[1]
         else:
             try:
-                source = (self.root / path.removeprefix("frontend/")).read_bytes()
+                source = read_source(self.root / path.removeprefix("frontend/"))
             except OSError:
                 return None
             tree = parse_ts(self._parsers["ts" if Path(path).suffix in self._ts_ext else "tsx"], source)

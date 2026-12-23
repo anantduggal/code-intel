@@ -47,6 +47,7 @@ from code_intel.models import Node
 from pipeline.call_tracer import import_bound_names
 from pipeline.parser import extract_file_symbols
 from pipeline.py_imports import PyImport, imported_module, module_keys, records
+from pipeline.source import read_source_text
 
 _DEF_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.CONSTANT})  # what an import or a bare call binds
 
@@ -543,7 +544,7 @@ def files_mentioning(repo_path: Path, names: ChangedNames, candidates: Iterable[
 
 def _reads_as_match(matches: _Matcher, repo_path: Path, path: str) -> bool:
     try:
-        text = (repo_path / path).read_text(errors="replace")
+        text = read_source_text(repo_path / path, errors="replace")
     except OSError:
         return False
     return matches(text, path)
