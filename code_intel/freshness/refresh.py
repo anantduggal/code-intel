@@ -713,9 +713,7 @@ def _reparse_frontend(
     for node in ts_walk.iter_nodes():
         if node.file_path in changes.fe_paths:
             graph.add_node(node)
-    for edge in ts_walk.iter_edges():
-        if any(node.file_path in changes.fe_paths for nid in (edge.source_id, edge.target_id) if (node := graph.get_node(nid)) is not None):
-            graph.add_edge(edge)
+    sync_file_structure(graph, ts_walk, in_scope=lambda path: not in_backend_tree(path))
     stage("parse")
     work.graph, symbols = parse_ts_repo(graph, frontend_root, changed_files=_frontend_reprocess(changes, cascade))
     work.symbols.merge(symbols)
