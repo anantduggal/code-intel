@@ -18,7 +18,7 @@ graph ``code-intel review`` builds for each side of a change.
 
 A test is a test function or method (``test*`` / ``Test*``) in test code; in TS/JS the test file itself (``it`` /
 ``test`` callbacks have no names in the graph). Commands are built per runner: pytest node ids, ``go test -run``,
-and the file list for vitest / jest.
+and in TS/JS the project's own ``test`` script with the files (:mod:`code_intel.advanced.js_runner`).
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any
 
+from code_intel.advanced import js_runner
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
 from code_intel.advanced.graphview import GraphView, as_view
 from code_intel.advanced.resolve import (
@@ -324,7 +325,7 @@ def run_commands(
     hits: list[SelectedTest], limit: int = 25, roots: dict[str, Path] | None = None, read_text: ReadText | None = None
 ) -> list[str]:
     """Shell commands that run the selected tests, one per runner (and per Go package or Rust test target). The
-    source (``roots`` or ``read_text``) tells which Rust crate a test is in."""
+    source (``roots`` or ``read_text``) tells which Rust crate a test is in, and how a JS/TS project runs its tests."""
     source = Source(roots, read_text)
     py = [h for h in hits if h.node.file_path.endswith(".py")]
     go = [h for h in hits if h.node.file_path.endswith(".go")]
@@ -351,8 +352,7 @@ def run_commands(
             cmd = "cargo test" + (f" --manifest-path {crate}/Cargo.toml" if crate else "") + (f" {target}" if target else "")
             out.append(cmd + " -- " + " ".join(dict.fromkeys(names)))  # libtest takes several name filters
     if js:
-        files = list(dict.fromkeys(h.node.file_path for h in js))
-        out.append("npx vitest run " + " ".join(files) + "   # or: npx jest " + " ".join(files))
+        out += js_runner.commands(dict.fromkeys(h.node.file_path for h in js), source)
     return out
 
 
