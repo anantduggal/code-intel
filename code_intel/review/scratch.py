@@ -5,7 +5,8 @@ A review extracts both sides of a change into a folder under the temp dir, a few
 and on a shared machine they filled /tmp. Two guards:
 
 - While a folder exists, SIGTERM raises SystemExit, so the stack unwinds and the folder's owner removes it. This holds
-  only when the process left SIGTERM at its default and from the main thread: a host's own handler is kept.
+  only when the process left SIGTERM at its default and from the main thread: a host's own handler is kept. While
+  something is started that the owner must end, the stop waits until it is noted (:func:`stop_waits`).
 - Each folder holds an exclusive lock on its ``.lock`` file for its whole life. The kernel drops the lock when the
   process dies, even by SIGKILL or the OOM killer, so the next review can tell a dead folder from a live one: making a
   folder first removes this user's stale ones (:func:`sweep`).
@@ -20,10 +21,12 @@ import signal
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
-from typing import IO, NoReturn
+from typing import IO
 
 logger = logging.getLogger(__name__)
 
@@ -141,8 +144,28 @@ def _held(lock: Path) -> bool:
     return False
 
 
-def _exit_on_term(signum: int, _frame: FrameType | None) -> NoReturn:
+def _exit_on_term(signum: int, _frame: FrameType | None) -> None:
+    if _TERM.waits:
+        _TERM.came = signum
+        return
     raise SystemExit(128 + signum)  # 143: a shell's exit status for "stopped by SIGTERM"
+
+
+@contextmanager
+def stop_waits() -> Iterator[None]:
+    """A stop that comes inside is raised at the end. For starting a process and noting it: between the two nobody else knows
+    that it runs, so nobody would end it. The signal is not blocked, since the new process would inherit that."""
+    if threading.current_thread() is not threading.main_thread():  # a stop is raised in the main thread only
+        yield
+        return
+    _TERM.came = None  # first: a stop from here on is raised at once, or kept
+    _TERM.waits = True
+    try:
+        yield
+    finally:
+        _TERM.waits = False
+        if _TERM.came is not None:
+            raise SystemExit(128 + _TERM.came)
 
 
 @dataclass
@@ -150,6 +173,8 @@ class _TermGuard:
     """SIGTERM raises SystemExit while at least one armed scratch folder of this process exists."""
 
     live: int = 0
+    waits: bool = False  # inside :func:`stop_waits`
+    came: int | None = None  # the signal that came there
 
     def arm(self) -> bool:
         """Install the handler (or count one more folder under it); False when the process's own handler is kept."""
