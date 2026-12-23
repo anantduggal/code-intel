@@ -25,6 +25,7 @@ from typing import Any, NamedTuple
 
 from mcp.types import CallToolResult
 
+from code_intel.advanced.overview import suggestions
 from code_intel.db import GraphStore, among
 from code_intel.mcp.envelope import Status, tool_error
 from code_intel.mcp.hints import dead_code_hints
@@ -131,6 +132,10 @@ def _query_dead_imports(adapter: GraphStore, path: str | None) -> list[dict[str,
     return results
 
 
+class NothingThere(LookupError):
+    """No file of the graph lies under the path that was asked for."""
+
+
 class BadArgument(ValueError):
     """An argument value the tool cannot use; the message says which values it takes."""
 
@@ -162,11 +167,15 @@ def dead_code_data(
 ) -> dict[str, Any]:
     """The dead-code answer as data: confirmed and possibly-dead symbols after the path / language / kind filters.
 
-    Raises BadArgument for a language, kind or legacy scope value the tool does not know.
+    Raises BadArgument for a language, kind or legacy scope value the tool does not know, and NothingThere for a path that the
+    graph does not hold: "0 confirmed" would say that all is well there.
     """
     langs = _languages(language, scope)
     kinds = _kinds(kind)
     syms = _dead_symbols(adapter, path, kinds, langs)
+    if path and not syms and not adapter.query("SELECT 1 FROM CodeNode WHERE starts_with(file_path, :path) LIMIT 1", {"path": path}):
+        near = [name for name in suggestions(adapter, path) if not name.startswith("community ")]
+        raise NothingThere(f"no file of the graph lies under {path!r}" + (f"; did you mean {', '.join(near)}?" if near else ""))
     syms, hidden_tests = (syms, 0) if include_tests else _without_tests(syms)
     confirmed, unreachable, possibly = _tiers(syms)
     return {
@@ -310,6 +319,8 @@ def format_dead_code(
         data = dead_code_data(adapter, path, language=language, kind=kind, include_tests=include_tests, scope=scope)
     except BadArgument as exc:
         return tool_error(Status.BAD_INPUT, str(exc) + ".", reason=str(exc))
+    except NothingThere as exc:
+        return tool_error(Status.NOT_FOUND, str(exc), path=path)
     parts: list[str] = [staleness_header] if staleness_header else []
     parts.append(_title(data, path, kind))
     if scope is not None:

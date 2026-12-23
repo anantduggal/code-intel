@@ -7,16 +7,20 @@ respects the optional path filter.
 
 from __future__ import annotations
 
+import pytest
+
 from code_intel.constants import NodeKind
 from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
-from code_intel.mcp.tools.dead_code import _query_dead_symbols, format_dead_code
+from code_intel.mcp.tools.dead_code import NothingThere, _query_dead_symbols, dead_code_data, format_dead_code
 from code_intel.models import Node
 
 
-def _build_mixed_graph(db_path) -> GraphStore:
-    """Build a fixture graph with 6 symbols: 2 alive, 2 dead, 1 suspected, 1 deprecated."""
+def _build_mixed_graph(db_path, *, files: bool = False) -> GraphStore:
+    """Build a fixture graph with 6 symbols: 2 alive, 2 dead, 1 suspected, 1 deprecated. *files*: with the nodes of two files, too."""
     graph = KnowledgeGraph()
+    for path in ("alive.py", "dead.py") if files else ():
+        graph.add_node(Node(id=f"{path}:{path}:File", name=path, kind=NodeKind.FILE, file_path=path))
 
     # 2 alive symbols
     graph.add_node(Node(
@@ -161,3 +165,27 @@ def test_dead_detail_missing_backward_compat(tmp_path):
     expanded = format_dead_code(adapter, None, "", include_hints=False, include=["all"])
     assert isinstance(expanded, str)  # the success path returns text; bad input returns an error result
     assert "[]" not in expanded, f"Empty brackets in output:\n{expanded}"
+
+
+@pytest.mark.parametrize("path", ["alive.py", "alive", "al", "dead.py"])
+def test_a_path_that_holds_code_is_answered(tmp_path, path):
+    """A prefix is enough, and nothing dead there is an answer."""
+    adapter = _build_mixed_graph(tmp_path / "graph.db")
+    try:
+        assert dead_code_data(adapter, path)["counts"]["confirmed"] == (2 if path == "dead.py" else 0)
+    finally:
+        adapter.close()
+
+
+@pytest.mark.parametrize(("path", "near"), [("alvie.py", "alive.py"), ("shop/dead.py", "dead.py"), ("nothing/like/it", "")])
+def test_a_path_that_the_graph_does_not_hold_is_not_free_of_dead_code(tmp_path, path, near):
+    adapter = _build_mixed_graph(tmp_path / "graph.db", files=True)
+    said = f"no file of the graph lies under '{path}'" + (f"; did you mean {near}?" if near else "")
+    try:
+        with pytest.raises(NothingThere) as told:
+            dead_code_data(adapter, path)
+        reply = format_dead_code(adapter, path, "")
+    finally:
+        adapter.close()
+    assert str(told.value) == said and not isinstance(reply, str) and reply.isError
+    assert reply.structuredContent == {"status": "not_found", "path": path} and said in str(reply.content[0])
