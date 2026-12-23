@@ -46,7 +46,8 @@ class _Lost:
     where: str = ""  # in words, where not every build loses it
 
 
-def _in_words(taken: Taken) -> str:
+def where_taken(taken: Taken) -> str:
+    """In words, where a name is gone that other builds still have."""
     if not taken.systems:
         return " in some builds"
     if len(taken.left) < len(taken.systems) > 3:
@@ -58,6 +59,13 @@ def _in_words(taken: Taken) -> str:
 
 def _surface(snap: Snapshot) -> Surface:
     return Surface(Path(snap.root), snap.files, snap.source)
+
+
+def sides(ctx: Context) -> tuple[Surface, Surface]:
+    """The Go packages before and after the change, each read once."""
+    if ctx.go_sides is None:
+        ctx.go_sides = _surface(ctx.base), _surface(ctx.head)
+    return ctx.go_sides
 
 
 def _folder(path: str) -> str:
@@ -76,7 +84,7 @@ def _changes_modules(ctx: Context) -> bool:
 class _Removed:
     def __init__(self, ctx: Context, releases: GoReleases) -> None:
         self.ctx, self.releases = ctx, releases
-        self.base, self.head = _surface(ctx.base), _surface(ctx.head)
+        self.base, self.head = sides(ctx)
         self.unsettled: dict[str, set[tuple[str, str]]] = defaultdict(
             set
         )  # why it cannot be said whether others lose it -> folder and name
@@ -188,7 +196,7 @@ class _Removed:
         promised = self.releases.builds(next(iter(had.values())).path, name)
         if (taken := taken_away(tuple(had), tuple(has), promised, oldest)) is None:
             return None
-        return _in_words(taken), next(
+        return where_taken(taken), next(
             place for condition, place in had.items() if taken_away((condition,), tuple(has), promised, oldest) is not None
         )
 

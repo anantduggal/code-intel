@@ -214,7 +214,7 @@ def type_bounds(decl, source: bytes, gf: GoFile) -> tuple[GoType | None, ...]:
     return tuple(read_type(constraint, source, gf, within=decl) for _name, constraint in type_param_nodes(decl))
 
 
-_TYPE_ALIASES = {"any": "interface { }", "byte": "uint8", "rune": "int32"}
+TYPE_ALIASES = {"any": "interface { }", "byte": "uint8", "rune": "int32"}
 
 
 def numbered_params(node, source: bytes) -> dict[str, str]:
@@ -328,7 +328,7 @@ def type_key(node, source: bytes, gf: GoFile, of: Mapping[str, str]) -> str:
             return of[name]
         if name in gf.own_keys:
             return gf.own_keys[name]
-        return _TYPE_ALIASES.get(name, name) if name in GO_BASIC_TYPES - gf.package.hides else f"{gf.home(name)}.{name}"
+        return TYPE_ALIASES.get(name, name) if name in GO_BASIC_TYPES - gf.package.hides else f"{gf.home(name)}.{name}"
     if node.type == "qualified_type":
         alias = text(node.child_by_field_name("package"), source)
         return f"{gf.imports.get(alias, alias)}.{text(node.child_by_field_name('name'), source)}"

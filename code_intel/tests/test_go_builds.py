@@ -26,7 +26,7 @@ from pipeline.languages.go_build import (
     compiled_beside,
     head_of,
 )
-from pipeline.languages.go_types import _TYPE_ALIASES, GO_BASIC_TYPES
+from pipeline.languages.go_types import GO_BASIC_TYPES, TYPE_ALIASES
 
 pytest.importorskip("tree_sitter_go")
 
@@ -283,7 +283,7 @@ def test_the_predeclared_names_are_those_of_the_release() -> None:
     declared = {kind: set(re.findall(rf"^{kind} (\w+)", written, re.M)) for kind in ("type", "func")}
     assert {name for name in declared["type"] if name[:1].islower()} == GO_BASIC_TYPES and declared["func"] == GO_BUILTINS
     same = {name: " ".join(of.split()) for name, of in re.findall(r"^type (\w+) = (.+)$", written, re.M)}
-    assert {name: of.replace("{}", " { }") for name, of in same.items()} == _TYPE_ALIASES
+    assert {name: of.replace("{}", " { }") for name, of in same.items()} == TYPE_ALIASES
 
 
 def test_the_processor_settings_are_those_of_the_release() -> None:
