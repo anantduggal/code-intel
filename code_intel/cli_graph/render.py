@@ -12,6 +12,7 @@ from code_intel.mcp.tools.impact import tier_limits
 try:  # rich comes with mcp[cli] (via typer); keep a plain fallback so the CLI never depends on it.
     from rich.console import Console
     from rich.table import Table
+    from rich.text import Text
 
     _HAS_RICH = True
 except ImportError:  # pragma: no cover - exercised only without rich
@@ -49,30 +50,28 @@ class Out:
 
     def line(self, text: str = "", style: str | None = None) -> None:
         if self.rich:
-            self.console.print(text, style=style, markup=False)
+            self.console.print(text, style=style, markup=False, emoji=False)  # a node id can hold ``:key:``
         else:
             print(text)
 
-    def markup(self, text: str) -> None:
-        """Rich markup (``[bold]...[/]``); stripped to text without rich."""
+    def styled(self, *parts: str | tuple[str, str]) -> None:
+        """One line of texts, some with a style. A text is printed as it is: brackets in a path (``app/[slug]``) are no markup."""
         if self.rich:
-            self.console.print(text)
+            self.console.print(Text.assemble(*parts))
         else:
-            import re
-
-            print(re.sub(r"\[/?[a-z ]*\]", "", text))
+            print("".join(part if isinstance(part, str) else part[0] for part in parts))
 
     def table(self, title: str, headers: list[str], rows: list[list[Any]], styles: Sequence[str | None] | None = None,
               more: int = 0) -> None:
         if not rows:
             return
         if self.rich:
-            t = Table(title=title, title_justify="left", title_style="bold", show_edge=False, pad_edge=False,
+            t = Table(title=Text(title, style="bold"), title_justify="left", show_edge=False, pad_edge=False,
                       header_style="dim")
             for h in headers:
                 t.add_column(h, overflow="fold")
             for i, r in enumerate(rows):
-                t.add_row(*[("" if c is None else str(c)) for c in r], style=(styles[i] if styles else None))
+                t.add_row(*[Text("" if c is None else str(c)) for c in r], style=(styles[i] if styles else None))
             self.console.print(t)
         else:
             print(title)
@@ -96,7 +95,7 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
     s = d["symbol"]
     c = d["counts"]
     total = sum(c.values())
-    out.markup(f"[bold]Impact of {s.get('kind', '')} {s.get('qualified_name') or s.get('name')}[/]  [dim]{loc(s)}[/]")
+    out.styled((f"Impact of {s.get('kind', '')} {s.get('qualified_name') or s.get('name')}", "bold"), "  ", (loc(s), "dim"))
     summary = "  ".join(f"{n} {TIER_LABEL[k].lower()}" for k, n in c.items() if n)
     within = "" if d["depth"] is None else f" within {d['depth']} hop{'' if d['depth'] == 1 else 's'}"
     out.line(f"{total} dependents{within}" + (f": {summary}" if summary else ""))
@@ -121,17 +120,17 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
                   [[r["name"], r["kind"], loc(r), f"{r['confidence']:.2f}"] for r in shown],
                   more=len(d["callees"]) - len(shown))
     if d["tests"]:
-        out.markup("[bold]Tests that reach it:[/] " + ", ".join(d["tests"][:10])
+        out.styled(("Tests that reach it:", "bold"), " " + ", ".join(d["tests"][:10])
                    + (f" (+{len(d['tests']) - 10} more)" if len(d["tests"]) > 10 else ""))
     elif not s.get("is_test"):
         out.line("Tests that reach it: none found in the graph", style="yellow")
     if d["top_files"]:
-        out.markup("[bold]Files most likely to change with it:[/] " + ", ".join(d["top_files"]))
+        out.styled(("Files most likely to change with it:", "bold"), " " + ", ".join(d["top_files"]))
 
 
 def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
     s = d["symbol"]
-    out.markup(f"[bold]Callers of {s.get('kind', '')} {s.get('qualified_name') or s.get('name')}[/]  [dim]{loc(s)}[/]")
+    out.styled((f"Callers of {s.get('kind', '')} {s.get('qualified_name') or s.get('name')}", "bold"), "  ", (loc(s), "dim"))
     if not d["callers"]:
         out.line("No callers in the graph (dynamic dispatch and callers outside this repo are not tracked).", style="dim")
     _dependents(out, s, f"{d['count']} callers", ("caller", "calls"), d["callers"], limit)
@@ -181,7 +180,7 @@ def render_dead(out: Out, d: dict[str, Any], limit: int, show_possibly: bool) ->
     c = d["counts"]
     scope = f" under {d['path']}" if d["path"] else ""
     unreachable = f", {c['unreachable']} unreachable" if c["unreachable"] else ""
-    out.markup(f"[bold]Dead code{scope}:[/] {c['confirmed']} confirmed{unreachable}, {c['possibly']} possibly dead")
+    out.styled((f"Dead code{scope}:", "bold"), f" {c['confirmed']} confirmed{unreachable}, {c['possibly']} possibly dead")
     out.line()
     for title, key, style in DEAD_TIERS:
         if key == "confirmed" or c[key]:
@@ -208,10 +207,10 @@ def _dead_row(r: dict[str, Any]) -> list[Any]:
 
 def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
     c = r["counts"]
-    out.markup(f"[bold]Diff impact[/] [dim]{r['spec']}[/]: {c['changed']} changed symbols in {c['files']} files; "
-               f"{c['affected']} dependents ([bold red]{c['will_break']} will break[/], "
-               f"[yellow]{c['likely_affected']} likely[/], [cyan]{c['may_need_testing']} may need testing[/]); "
-               f"{c['outside_callers']} callers outside the diff")
+    out.styled(("Diff impact", "bold"), " ", (r["spec"], "dim"),
+               f": {c['changed']} changed symbols in {c['files']} files; {c['affected']} dependents (",
+               (f"{c['will_break']} will break", "bold red"), ", ", (f"{c['likely_affected']} likely", "yellow"), ", ",
+               (f"{c['may_need_testing']} may need testing", "cyan"), f"); {c['outside_callers']} callers outside the diff")
     for note in r.get("notes", []):
         out.line(f"Note: {note}", style="yellow")
     out.line()
@@ -269,7 +268,7 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
                    for x in r["hubs"][:limit]],
                   styles=["bold red" if x["untested"] else None for x in r["hubs"][:limit]])
     if r["tests"]:
-        out.markup("[bold]Tests to run:[/] " + " ".join(r["tests"][:20]))
+        out.styled(("Tests to run:", "bold"), " " + " ".join(r["tests"][:20]))
         out.line(f"  python -m pytest {' '.join(r['tests'][:20])}", style="dim")
     else:
         out.line("Tests to run: none reach the changed symbols in the graph.", style="yellow")

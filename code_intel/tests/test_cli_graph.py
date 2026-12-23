@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import json
 
 import pytest
 from click.testing import CliRunner
+from rich.console import Console
 
 from code_intel.cli import cli
+from code_intel.cli_graph import render
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
@@ -286,3 +289,30 @@ def test_a_fully_dotted_method_path_resolves(tmp_path):
     for typed in ("Cart.add_item", "src.shop.cart.Cart.add_item", "shop.cart.Cart.add_item"):
         assert resolve(a, typed).node_id == want, typed
     assert resolve(a, "src.shop.cart.Cart").node_id == "src/shop/cart.py:Cart:Class"
+
+
+@pytest.mark.parametrize("rich", [True, False], ids=["with rich", "without rich"])
+def test_a_path_with_brackets_is_printed_as_it_is(rich: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A folder named ``[slug]`` is a route in several web frameworks; ``[bold]`` would even be a style."""
+    monkeypatch.setattr(render, "_HAS_RICH", rich)
+    page, user = "app/[slug]/page.ts", "app/[bold]/use.ts"
+    symbol = {"id": f"{page}:page:Function", "name": "page", "kind": "Function", "file_path": page, "start_line": 3}
+    row = {**symbol, "id": f"{user}:use:Function", "name": "use", "file_path": user, "confidence": 1.0, "via": "CALLS", "target": "page"}
+    render.render_callers(render.Out(), {"symbol": symbol, "callers": [row], "count": 1, "references": []}, 20)
+    render.Out().table("Uses of [slug]", ["where"], [[user]])
+    counts = {"changed": 1, "files": 1, "affected": 1, "will_break": 1, "likely_affected": 0, "may_need_testing": 0, "outside_callers": 0}
+    changed = {**symbol, "change": "modified", "lines_changed": 2, "callers": 1}
+    report = {"counts": counts, "spec": page, "changed": [changed], "outside_callers": [], "dead_code": [], "hubs": [], "tests": [user],
+              "tiers": {"will_break": [], "likely_affected": [], "may_need_testing": []}}
+    render.render_report(render.Out(), report, 20)
+    out = capsys.readouterr().out
+    assert "Uses of [slug]" in out and out.count(page) == 3 and out.count(user) == 4, out
+    assert f"Tests to run: {user}" in out, out
+
+
+def test_on_a_terminal_a_title_is_bold_and_a_node_id_is_no_emoji() -> None:
+    out, shown = render.Out(), io.StringIO()
+    out.console = Console(file=shown, force_terminal=True, color_system="standard", width=100)
+    out.table("2 callers", ["where"], [["shop/use.py"]])
+    out.line("code-intel sites shop/locks.py:key:Function --tests")
+    assert "\x1b[1m2 callers" in shown.getvalue() and "shop/locks.py:key:Function" in shown.getvalue()
