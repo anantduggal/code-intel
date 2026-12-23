@@ -221,21 +221,28 @@ class Change:
         return f"{self.action:9s} {shown}" + (f"  ({self.detail})" if self.detail else "")
 
 
-def _write(path: Path, text: str, dry_run: bool) -> None:
+def _write(path: Path, text: str, dry_run: bool, encoding: str | None = None) -> None:
     if dry_run:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        mode = path.stat().st_mode & 0o777
-    else:
-        umask = os.umask(0)
-        os.umask(umask)
-        mode = 0o666 & ~umask
+    umask = os.umask(0)
+    os.umask(umask)
+    mode = 0o666 & ~umask
+    if path.exists():  # behind a link the file is somebody else's: its mode can keep this one closed, never open it
+        mode = path.stat().st_mode & (mode if path.is_symlink() else 0o777)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    with os.fdopen(fd, "w") as fh:
+    with os.fdopen(fd, "w", encoding=encoding) as fh:
         fh.write(text)
     os.chmod(tmp, mode)  # mkstemp makes 0600; keep the file's mode (or the umask default for a new file)
     os.replace(tmp, path)
+
+
+def leads_out(root: Path, folder: str) -> Path | None:
+    """Where *folder*, a name given relative to the repository *root*, leads when a link takes it out of there; else None. A
+    folder that the name itself puts outside (``../notes``) or an absolute one is the user's own choice."""
+    asked, there = Path(os.path.normpath(root / folder)), (root / folder).resolve()  # "link/.." is not where the link stands
+    inside = not Path(folder).is_absolute() and asked.is_relative_to(root)
+    return there if inside and not there.is_relative_to(root.resolve()) else None
 
 
 def _splice(old: str, start: str, end: str, block: str | None) -> str:

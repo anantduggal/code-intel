@@ -64,6 +64,21 @@ def test_setup_dry_run_writes_nothing_and_bad_config_is_refused(tmp_path):
     assert (tmp_path / ".mcp.json").read_text() == "{not json"
 
 
+def test_a_file_in_place_of_a_link_is_not_more_open_than_a_new_one(tmp_path):
+    new, link = tmp_path / "new", tmp_path / "link"
+    st._write(new, "text", dry_run=False)
+    usual = stat.S_IMODE(new.stat().st_mode)
+    for there, mode in ((0o777, usual), (0o600, 0o600)):
+        target = tmp_path / f"target{there}"
+        target.write_text("theirs")
+        target.chmod(there)
+        link.unlink(missing_ok=True)
+        link.symlink_to(target)
+        st._write(link, "text", dry_run=False)
+        assert not link.is_symlink() and stat.S_IMODE(link.stat().st_mode) == mode
+        assert target.read_text() == "theirs" and stat.S_IMODE(target.stat().st_mode) == there
+
+
 def test_rules_name_only_served_tools_and_stay_short():
     core = st.rules_block(["search", "callers", "impact", "context", "cypher"], ".code-intel/graph.db")
     assert "`callers` on X" in core and "`search` with" in core and "dead_code" not in core
