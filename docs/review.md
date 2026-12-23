@@ -201,6 +201,14 @@ of the model's issues. Two switches change where those findings go:
 Both are off by default because neither is measured yet: nobody knows whether moving check findings out of the
 ranked issues, or showing them to the model as facts, catches more real bugs or only adds wrong comments.
 
+**What it costs.** The last line is the estimated price of every model call of the review, a second answer, a retry and the check by
+another model too, at the maker's API price: `Estimated API price: 0.43 to 0.49 dollars (141,000 tokens in, 110,000 of them cached, 3,400
+out)`. It is there also when you use a login on a plan, where these calls have no bill of their own. Two numbers stand there
+where codex did not say how much of the input went into a cache: OpenAI bills that higher. "Not known" stands there when a
+call did not say what it took, or when the model is not in code-intel's price list (`code_intel/review/prices.toml`, each
+price with its source and date). A price for a region, a discount or a single request above 272,000 tokens is not in it. In
+the JSON: `stats.api_price`, and call by call `stats.model_calls`.
+
 ## Unit review (`--units`)
 
 `--units` adds a review of one changed unit at a time to the review of the whole change. A reply that has to weigh

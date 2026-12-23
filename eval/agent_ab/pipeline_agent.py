@@ -28,7 +28,7 @@ and exits 0. Optional keys, kept in the row as evidence: ``points`` (per answer 
 ``models`` (every model the run used besides ``usage.model``, e.g. an embedder: their training cutoffs are recorded,
 BEAT_SOTA A6 / A20(c)).
 
-Cost is the harness's: tokens × eval/agent_ab/prices.yaml for ``usage.model``; $0 for a run that made no LLM call;
+Cost is the harness's: tokens × code_intel/review/prices.toml for ``usage.model``; $0 for a run that made no LLM call;
 n/a when the model is unpriced, or when an LLM call was made but reported no usage (it may still have been billed).
 A run the harness stops at ``--timeout`` is a miss, as an agent's is, never a harness error.
 """
@@ -38,7 +38,10 @@ from __future__ import annotations
 import json
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from code_intel.review.price import Price
 
 PIPELINE_ARMS = ("R", "RL")
 LLM_CALLS = {"R": 0, "RL": 1}  # the arm's definition: anything else is not that arm
@@ -59,7 +62,7 @@ def read_answer(path: Path) -> tuple[dict, str]:
     return doc, ""
 
 
-def parse_pipeline(doc: dict, problem: str, price: dict | None, timed_out: bool = False) -> dict[str, Any]:
+def parse_pipeline(doc: dict, problem: str, price: Price | None, timed_out: bool = False) -> dict[str, Any]:
     """The row fields of a pipeline run, under the names parse_stream gives an agent run. The answer is wrapped in the
     JSON block every agent writes, so one scorer reads all arms."""
     usage = doc.get("usage") or {}
@@ -89,7 +92,7 @@ def parse_pipeline(doc: dict, problem: str, price: dict | None, timed_out: bool 
     }
 
 
-def _cost(counts: Counter, llm_calls: Any, price: dict | None) -> float | None:
+def _cost(counts: Counter, llm_calls: Any, price: Price | None) -> float | None:
     """Tokens at list price; $0 with no LLM call; n/a for a call that reported no usage (it may have been billed)."""
     from codex_agent import cost_usd  # one pricing rule for every agent that reports tokens
 

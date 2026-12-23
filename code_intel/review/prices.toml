@@ -1,0 +1,62 @@
+# The makers' API prices, in US dollars for a million text tokens: standard tier, no data residency, no batch. A review
+# reads them for the price it prints (code_intel/review/price.py), the evaluations for agents that report tokens only.
+# Each entry names its source and the day it was read there. A model without an entry has no price: never a guess.
+#   input: read for the first time.  cached_input: read from a cache.  cache_write: read, and kept in a cache for the
+#   shortest time that the maker sells.  output: written, the model's thinking included.
+# Not in here: gpt-6 models cost more for a single request above 272,000 input tokens (input twice, output 1.5 times).
+
+[models."gpt-6.3-astra"]
+input = 8.00
+cached_input = 0.40
+cache_write = 10.00
+output = 40.00
+source = "https://developers.openai.com/api/docs/models/gpt-6.3-astra"
+as_of = "2026-12-22"
+
+[models."gpt-6.2-sol"]
+input = 2.00
+cached_input = 0.10
+cache_write = 2.50
+output = 10.00
+source = "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+as_of = "2026-12-22"
+
+[models."gpt-6-luna"]
+input = 0.10
+cached_input = 0.01
+cache_write = 0.125
+output = 0.50
+source = "https://developers.openai.com/api/docs/models/gpt-6-luna"
+as_of = "2026-12-16"
+
+[models."claude-opus-5-6"]
+input = 4.00
+cached_input = 0.20
+cache_write = 5.00
+output = 20.00
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+as_of = "2026-12-22"
+
+[models."claude-opus-5-5"]
+input = 4.00
+cached_input = 0.20
+cache_write = 5.00
+output = 20.00
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+as_of = "2026-12-22"
+
+[models."claude-sonnet-5-6"]
+input = 2.00
+cached_input = 0.10
+cache_write = 2.50
+output = 10.00
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+as_of = "2026-12-22"
+
+[models."claude-sonnet-5-5"]
+input = 2.00
+cached_input = 0.10
+cache_write = 2.50
+output = 10.00
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+as_of = "2026-12-22"

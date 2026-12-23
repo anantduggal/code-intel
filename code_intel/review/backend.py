@@ -29,11 +29,12 @@ import tempfile
 import threading
 import tomllib
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from code_intel.review.price import Reply, Use, counted
 from code_intel.review.scratch import ScratchDir
 
 if TYPE_CHECKING:
@@ -84,7 +85,7 @@ def api_complete(prompt: str, model: str) -> str:
     # Partial JSON must never look like a clean review.
     if msg.stop_reason == "max_tokens":
         raise RuntimeError("the review reached its output token limit")
-    return "".join(getattr(b, "text", "") for b in msg.content)
+    return Reply("".join(getattr(b, "text", "") for b in msg.content), _claude_use(msg.usage.model_dump(), model))
 
 
 def claude_complete(prompt: str, model: str) -> str:
@@ -162,7 +163,22 @@ def _claude(prompt: str, model: str, cwd: str, *, turns: int, tools: str, timeou
         raise RuntimeError(f"claude CLI rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-300:]}") from None
     if data.get("is_error"):
         raise RuntimeError(f"claude CLI: {str(data.get('result'))[:300]}")
-    return str(data.get("result", ""))
+    return Reply(str(data.get("result", "")), _claude_use(_table(data.get("usage")), model, data.get("total_cost_usd")))
+
+
+def _tokens(usage: dict[str, object], key: str) -> int | None:
+    """A count of *usage*; None when it is not there, which is not 0."""
+    return count if isinstance(count := usage.get(key), int) else None
+
+
+def _claude_use(usage: dict[str, object], model: str, dollars: float | None = None) -> Use:
+    """:class:`Use` from a Claude ``usage``, where a prompt's tokens are counted apart: new, written to a cache, read. The
+    last two may be left out when there are none."""
+    new, output = _tokens(usage, "input_tokens"), _tokens(usage, "output_tokens")
+    if new is None or output is None:
+        return Use(model, dollars=dollars)
+    written, cached = (_tokens(usage, key) or 0 for key in ("cache_creation_input_tokens", "cache_read_input_tokens"))
+    return Use(model, new + written + cached, cached, written, output, dollars)
 
 
 # -- stage 4: the other model family checks the candidates (code_intel.review.crosscheck) ------------------------------
@@ -269,15 +285,15 @@ class Checking:
         }
 
 
-def checking(name: str, reviewer: str) -> Checking | None:
+def checking(name: str, reviewer: str, calls: list[Use]) -> Checking | None:
     """Stage 4 for a review by *reviewer* (``claude`` or ``codex``) with ``--checker`` *name*: None for ``none`` or
     when no family is available at all; else a :class:`Checking`, the other family first. A missing other family
     stops the review only when it was named (``--checker codex`` for a Claude review); with ``auto`` the same family
-    checks, and says so."""
+    checks, and says so. *calls*: what each call takes is added to it (:func:`counted`)."""
     if name == "none":
         return None
-    other = (claude_checker if reviewer == "codex" else checker)(name)
-    same = same_family(reviewer)
+    found = (claude_checker if reviewer == "codex" else checker)(name), same_family(reviewer)
+    other, same = (one and (one[0], counted(one[1], calls), one[2]) for one in found)
     if other is None:
         why = "the codex CLI is not on PATH" if reviewer != "codex" else "neither ANTHROPIC_API_KEY nor the claude CLI"
         return Checking(None, same, why) if same is not None else None
@@ -299,7 +315,7 @@ def codex_complete(prompt: str, model: str) -> str:
         text = open(answer).read() if os.path.exists(answer) else ""
     if not text:
         raise _no_answer(proc)
-    return text
+    return Reply(text, _codex_use(proc.stdout, model))
 
 
 # -- the codex reviewer (``--backend codex``) -------------------------------------------------------------------------
@@ -397,12 +413,12 @@ CODEX_EXEC_PATHS = (
 )
 
 
-def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None, *, events: bool = False, execute: bool = False) -> list[str]:
+def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None, *, execute: bool = False) -> list[str]:
     """The ``codex exec`` command of the codex reviewer and of the codex checker: read-only sandbox (no writes, no
     network), no session saved, no exec-policy rules files; its settings are those of :func:`codex_env`. The answer goes to
     *answer*; the prompt to stdin. *mcp*: ``-c`` values for the one MCP server ``--graph-tools`` gives it
-    (:mod:`code_intel.review.graph_tools`). *events*: also print the JSON event stream on stdout (``--json``;
-    :data:`EVENTS_ENV`). *execute*: a workspace-write sandbox with no network (:data:`EXEC_ENV`), so the model can run
+    (:mod:`code_intel.review.graph_tools`). ``--json``: the event stream on stdout, which says what the call took.
+    *execute*: a workspace-write sandbox with no network (:data:`EXEC_ENV`), so the model can run
     code."""
     sandbox = (
         ["--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=false"] if execute else ["--sandbox", "read-only"]
@@ -410,7 +426,7 @@ def codex_review_argv(model: str, answer: str, mcp: list[str] | None = None, *, 
     argv = ["codex", "exec", "-m", model, *sandbox, "--skip-git-repo-check", "--ephemeral", "--ignore-rules"]
     for override in mcp or ():
         argv += ["-c", override]
-    return [*argv, *(["--json"] if events else []), "-o", answer, "-"]
+    return [*argv, "--json", "-o", answer, "-"]
 
 
 @contextmanager
@@ -481,7 +497,7 @@ def _codex_service() -> dict[str, object]:
 
 
 def _table(value: object) -> dict[str, object]:
-    """*value*, or an empty table for a setting of another shape: codex refuses that one itself, and says why."""
+    """*value*, or an empty table for one of another shape (such a setting codex refuses itself, and says why)."""
     return value if isinstance(value, dict) else {}
 
 
@@ -517,7 +533,12 @@ def _no_answer(proc: subprocess.CompletedProcess[str]) -> RuntimeError:
     that codex keeps in the system's keychain belongs to the user's own CODEX_HOME and is not found from another one."""
     known = (_codex_home() / "auth.json").exists() or any(os.environ.get(k) for k in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN"))
     if known or _codex_service().get("model_provider", "openai") != "openai":
-        return RuntimeError(f"codex exec rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[-300:]}")
+        said = [
+            str(e.get("message") or _table(e.get("error")).get("message") or "")
+            for e in _events(proc.stdout)
+            if e.get("type") in ("error", "turn.failed")
+        ]
+        return RuntimeError(f"codex exec rc={proc.returncode}: {(said[-1] if said else proc.stderr or proc.stdout).strip()[-300:]}")
     return NoBackend(
         "codex gave no answer, and there is no login in its auth.json: run `codex login`, with `cli_auth_credentials_store = "
         '"file"` in your Codex config if it uses the system\'s keychain, or set CODEX_API_KEY'
@@ -554,7 +575,7 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
                 env |= {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "ZDOTDIR": zdotdir}
             answer = os.path.join(out, "answer.txt")
             proc = subprocess.run(
-                codex_review_argv(model, answer, mcp, events=bool(events), execute=bool(bin_dir)),
+                codex_review_argv(model, answer, mcp, execute=bool(bin_dir)),
                 input=prompt,
                 cwd=tree,
                 env=env,
@@ -568,11 +589,11 @@ def codex_review_complete(tree: Path, *, note: bool = True, graph_tools: GraphTo
             Path(events).mkdir(parents=True, exist_ok=True)
             (Path(events) / f"{tag}.jsonl").write_text(proc.stdout or "")
         if not text and proc.returncode == 0:
-            # a sandbox that hides the answer file's folder: the final message is on stdout (the last one, with --json)
-            text = last_agent_message(proc.stdout) if events else proc.stdout.strip()
+            # a sandbox that hides the answer file's folder: the final message is on stdout (the last one)
+            text = last_agent_message(proc.stdout)
         if not text:
             raise _no_answer(proc)
-        return text
+        return Reply(text, _codex_use(proc.stdout, model))
 
     def complete(prompt: str, model: str) -> str:
         if bin_dir:  # the model is always told where the interpreter is, also with a prompt of the user's own
@@ -604,17 +625,38 @@ def exec_bin() -> str:
     return bin_dir
 
 
+def _events(stdout: str) -> list[dict[str, object]]:
+    """The events of a ``codex exec --json`` stream, in order."""
+    events = []
+    for line in (stdout or "").splitlines():
+        with suppress(ValueError):
+            events.append(json.loads(line))
+    return [e for e in events if isinstance(e, dict)]
+
+
+def _codex_use(stdout: str, model: str) -> Use:
+    """:class:`Use` of one ``codex exec --json``: its input count holds the cached tokens too, its output the thinking.
+    It reports no cache writes on a ChatGPT login, also when it read from a cache: none is taken for "not said". A turn
+    without its counts leaves the whole call without them."""
+    turns = [_table(e.get("usage")) for e in _events(stdout) if e.get("type") == "turn.completed"]
+
+    def total(key: str) -> int | None:
+        said = [count for turn in turns if (count := _tokens(turn, key)) is not None]
+        return sum(said) if said and len(said) == len(turns) else None
+
+    read, cached, output = total("input_tokens"), total("cached_input_tokens"), total("output_tokens")
+    if read is None or cached is None or output is None:
+        return Use(model)
+    return Use(model, read, cached, total("cache_write_input_tokens") or None, output)
+
+
 def last_agent_message(stdout: str) -> str:
     """The last agent message in a ``codex exec --json`` event stream ("" when there is none)."""
-    for line in reversed((stdout or "").splitlines()):
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        item = event.get("item") if isinstance(event, dict) else None
+    for event in reversed(_events(stdout)):
+        item = event.get("item")
         if isinstance(item, dict) and item.get("type") == "agent_message" and item.get("text"):
             return str(item["text"]).strip()
-        msg = event.get("msg") if isinstance(event, dict) else None
+        msg = event.get("msg")
         if isinstance(msg, dict) and msg.get("type") == "agent_message" and msg.get("message"):
             return str(msg["message"]).strip()
     return ""

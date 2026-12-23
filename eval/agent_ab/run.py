@@ -64,6 +64,8 @@ from pipeline_agent import PIPELINE_ARMS, parse_pipeline, pipeline_argv, pipelin
 from resolve import EDIT_TOOLS, PLAN_ARMS, RESOLVE_TEMPLATE, Hooks  # noqa: E402
 from score import extract_answer, score_items  # noqa: E402
 
+from code_intel.review.price import load_prices  # noqa: E402
+
 REPO_ROOT = HERE.parent.parent  # the code-intel checkout under test
 MCP_SERVER_NAME = "codeintel"
 MCP_PREFIX = f"mcp__{MCP_SERVER_NAME}__"
@@ -1385,12 +1387,6 @@ AGENTS = {
     "codex": Agent("codex_bin", _codex_cmd, _codex_read, _codex_env),
     "pipeline": Agent("pipeline_bin", _pipeline_cmd, _pipeline_read, _no_env),
 }
-
-
-def load_prices(path: Path = HERE / "prices.yaml") -> dict[str, dict]:
-    """List prices per million tokens by model, each with its source; a model without one gets no $ (never a guess).
-    Claude Code reports its own list-price cost per run; Codex reports tokens only."""
-    return (yaml.safe_load(path.read_text()) or {}).get("models") or {}
 
 
 def load_cutoffs(path: Path = HERE / "cutoffs.yaml") -> dict[str, dict]:

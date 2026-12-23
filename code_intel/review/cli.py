@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +25,7 @@ from code_intel.review.model import SEVERITIES, Report
 if TYPE_CHECKING:
     from code_intel.review.context_sections import Section
     from code_intel.review.issues import Answer
+    from code_intel.review.price import Use
     from code_intel.review.router import Plan
 
 _RANGE_HELP = """RANGE: A..B (B against A), A...B (B against its merge base with A: what a PR shows), A (the working
@@ -277,7 +279,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                               description=told)
         if flags_last:
             answer.flags_last()
-        report.stats["total_s"] = round(time.perf_counter() - started, 1)
+        _took(report, started)
         report = _filtered(report, answer, min_severity, max_findings)
         _emit(report, answer, fmt, out_path, {"context": None, "reach": None})
         _exit_on(fail_on, report, answer)
@@ -309,7 +311,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
             report.stats.setdefault("timings", {})["checker_s"] = time.perf_counter() - checking
     if flags_last:
         answer.flags_last()
-    report.stats["total_s"] = round(time.perf_counter() - started, 1)  # graphs, model and checker: what a user waits
+    _took(report, started)
     report = _filtered(report, answer, min_severity, max_findings)
     _emit(report, answer, fmt, out_path, {"context": _context(report) if with_context else None,
                                           "reach": reach if with_reach else None} | _peers_key(block, with_reach))
@@ -410,6 +412,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     from code_intel.review.issues import answer
     from code_intel.review.linemap import git_diff
     from code_intel.review.llm import issues_pass
+    from code_intel.review.price import counted
 
     if backend is None:
         return answer(report)
@@ -425,7 +428,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
                                             graph_tools=tools)
             else:
                 name, complete = pick(backend)
-            drafts = issues_pass(repo, report, complete, model=model, reach=reach, max_issues=max_issues, draws=draws,
+            drafts = issues_pass(repo, report, counted(complete, _calls(report)), model=model, reach=reach, max_issues=max_issues, draws=draws,
                                  facts=not plain, design=design, checks=checks, template=template, description=description,
                                  log=log, graph_tools=tools is not None)
             if tools is not None:
@@ -451,6 +454,20 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
                   plain=plain, diff=diff, design=drafts.design if design and not plain else None)
     report.stats.setdefault("timings", {})["ground_s"] = time.perf_counter() - started
     return result
+
+
+def _calls(report: Report) -> list[Use]:
+    """What each model call of this review took (:func:`code_intel.review.price.counted`)."""
+    return report.stats.setdefault("model_calls", [])
+
+
+def _took(report: Report, started: float) -> None:
+    """The seconds of the whole review, graphs, model and checker: what a user waits; and the price of its model calls."""
+    from code_intel.review.price import api_price
+
+    report.stats["total_s"] = round(time.perf_counter() - started, 1)
+    if calls := report.stats.get("model_calls"):
+        report.stats |= {"api_price": api_price(calls), "model_calls": [asdict(call) for call in calls]}
 
 
 def _packages(report: Report, repo: Path, given: tuple[Path, ...], log: Callable[[str], None]) -> Any:
@@ -489,6 +506,7 @@ def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws:
     whole-change review covers the change by itself: the unit review's failure is a note, and it adds no claims."""
     from code_intel.review import unit_pass
     from code_intel.review.backend import NoBackend, export_tree, pick, pick_agent, pick_codex
+    from code_intel.review.price import counted
 
     name = ""
     try:
@@ -499,7 +517,7 @@ def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws:
                 name, complete = pick_codex(export_tree(repo, report.head_sha, Path(head)), note=False)
             else:
                 name, complete = pick(backend)
-            ran = unit_pass.run(report, complete, model, repo=repo, graph=graph, draws=draws, description=description, log=log,
+            ran = unit_pass.run(report, counted(complete, _calls(report)), model, repo=repo, graph=graph, draws=draws, description=description, log=log,
                                 packages=packages, peers=peers)
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: loud either way
         why = f"{type(exc).__name__}: {exc}"
@@ -545,7 +563,7 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
     check = None
     if checker != "none":
         try:
-            check = checking(checker, "codex" if backend == "codex" else "claude")
+            check = checking(checker, "codex" if backend == "codex" else "claude", _calls(report))
         except NoBackend:
             check = None
     records: list[dict[str, Any]] = []
@@ -575,7 +593,7 @@ def _check(repo: Path, report: Report, answer: Answer, name: str | None, *, revi
                    "is for --verify, to check another family's findings", err=True)
         sys.exit(2)
     try:
-        check = checking(name, reviewer)
+        check = checking(name, reviewer, _calls(report))
     except NoBackend as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
@@ -701,10 +719,12 @@ def _context(report: Report) -> str | None:
 def _llm_pass(repo: Path, report: Report, log: Callable[[str], None], *, model: str, reach: str,
               max_findings: int | None, draws: int) -> None:
     from code_intel.extras import MissingExtraError
-    from code_intel.review.llm import llm_pass
+    from code_intel.review.llm import _anthropic_complete, llm_pass
+    from code_intel.review.price import counted
 
     try:
-        llm_pass(repo, report, model=model, reach=reach, max_findings=max_findings, draws=draws, log=log)
+        llm_pass(repo, report, model=model, reach=reach, max_findings=max_findings, draws=draws, log=log,
+                 complete=counted(_anthropic_complete, _calls(report)))
     except MissingExtraError as exc:
         click.echo(f"Warning: LLM pass skipped ({exc})", err=True)
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: the graph review stands on its own

@@ -23,7 +23,10 @@ import json
 import tomllib
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from code_intel.review.price import Price
 
 SERVER_NAME = "codeintel"  # code-intel setup's server name, as for Claude Code
 # Codex names a tool call by its item type; MCP calls are renamed mcp__<server>__<tool> so the row reads like Claude's
@@ -99,7 +102,7 @@ def _toml_value(value: Any) -> str:
     return json.dumps(value)
 
 
-def parse_codex(stdout: str, stderr: str, last_message: str | None, price: dict | None) -> dict[str, Any]:
+def parse_codex(stdout: str, stderr: str, last_message: str | None, price: Price | None) -> dict[str, Any]:
     """The row fields of a Codex run, under the names parse_stream gives a Claude Code run.
 
     Codex reports usage per turn, not per model request: `first_turn_in` and `per_request_in` stay empty, and
@@ -197,13 +200,13 @@ def _tokens(usage: Counter[str]) -> dict[str, int]:
     }
 
 
-def cost_from_tokens(tokens: dict, price: dict | None) -> float | None:
+def cost_from_tokens(tokens: dict, price: Price | None) -> float | None:
     """cost_usd from a row's ``tokens`` (the inverse of _tokens): prices a run recorded before its model had one."""
     usage = Counter(input_tokens=tokens["total_in"], cached_input_tokens=tokens["cache_read"], output_tokens=tokens["output"])
     return cost_usd(usage, price)
 
 
-def cost_usd(usage: Counter[str], price: dict | None) -> float | None:
+def cost_usd(usage: Counter[str], price: Price | None) -> float | None:
     """Tokens × the model's list price (per million tokens), or None when no price is pinned for the model."""
     if not price:
         return None

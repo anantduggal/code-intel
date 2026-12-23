@@ -1025,14 +1025,12 @@ def test_codex_events_are_kept_per_call_only_when_asked_and_the_answer_still_com
         answer = Path(argv[argv.index("-o") + 1])
         if "hide" not in kw["input"]:
             answer.write_text('{"issues": []}')
-        out = (events + reply) if "--json" in argv else "plain final message"
-        return type("Proc", (), {"stdout": out, "stderr": "", "returncode": 0})()
+        return type("Proc", (), {"stdout": events + reply, "stderr": "", "returncode": 0})()
 
     monkeypatch.setattr(backend.subprocess, "run", fake_run)
     monkeypatch.delenv(backend.EVENTS_ENV, raising=False)
     complete = backend.codex_review_complete(tmp_path, note=False)
-    assert complete("review", "m") == '{"issues": []}' and "--json" not in seen[-1]  # unset: the command as it was
-    assert complete("hide the answer file", "m") == "plain final message"
+    assert complete("review", "m") == '{"issues": []}' and not list(tmp_path.iterdir())  # unset: nothing is kept
     folder = tmp_path / "events"
     monkeypatch.setenv(backend.EVENTS_ENV, str(folder))
     complete = backend.codex_review_complete(tmp_path / "head", note=False)
