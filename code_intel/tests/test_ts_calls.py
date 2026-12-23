@@ -795,15 +795,15 @@ describe("save", () => {
         ("use", "make.flush"),
         ("use", "make.start"),
         ("use", "make"),
-        ("a.test.ts", "helper#3"),
-        ("a.test.ts", "helper#6"),
-        ("helper#3", "save"),
+        ("a.test.ts", "helper#1"),
+        ("a.test.ts", "helper#2"),
+        ("helper#1", "save"),
     }
     assert ("make", "save") not in calls and ("a.test.ts", "save") not in calls
     flush = _node(g, "make.ts:make.flush:Function")
     assert (flush.name, flush.is_async, flush.parameters) == ("flush", True, "(n: number)")
     assert _metadata(flush)["nested_in"] == "make.ts:make:Function"
-    assert _metadata(_node(g, "a.test.ts:helper#3:Function"))["nested_in"] == "a.test.ts:a.test.ts:File"
+    assert _metadata(_node(g, "a.test.ts:helper#1:Function"))["nested_in"] == "a.test.ts:a.test.ts:File"
 
 
 def test_a_callback_parameter_has_the_type_its_place_declares(tmp_path: Path) -> None:
@@ -991,7 +991,7 @@ export function choose(flag: boolean) {
 }
 """,
     }
-    assert _calls(tmp_path, files, "sides.ts") == {"choose.run": {"left"}, "choose.run#7": {"right"}}
+    assert _calls(tmp_path, files, "sides.ts") == {"choose.run": {"left"}, "choose.run#2": {"right"}}
 
 
 def test_factory_members_link_to_the_function_they_hold(tmp_path: Path) -> None:
@@ -1110,7 +1110,7 @@ export function three() { return deep().inner.go() }
     }
     graph = build_graph(tmp_path, files)
     calls = {(e.source_id.split(":")[1], e.target_id) for e in graph.iter_edges() if e.type == EdgeType.CALLS and "use.ts" in e.source_id}
-    assert {(user, used) for user, used in calls if "." in used.split(":")[1]} == {("one", "make.ts:pick.go#1:Function")}
+    assert {(user, used) for user, used in calls if "." in used.split(":")[1]} == {("one", "make.ts:pick.go#2:Function")}
 
 
 def test_a_cast_decides_what_a_function_returns(tmp_path: Path) -> None:
@@ -1873,3 +1873,23 @@ export function shadow(fetch: any) { fetch("/s") }
         "answer.json()": None,
         'fetch("/s")': None,  # a parameter
     }
+
+
+def test_a_line_above_renames_no_symbol(tmp_path: Path) -> None:
+    """A second symbol of a name has its turn in its id, not its line. One that goes away is gone, whatever stands above."""
+    code = """export function pick(quick: boolean) {
+  if (quick) { function run() { return 1 } return run() }
+  function run() { return 2 }
+  return run()
+}
+;(() => { function run() { pick(true) } run() })()
+;(() => { function run() { pick(false) } run() })()
+"""
+
+    def ids(name: str, text: str) -> set[str]:
+        return {n.id.split(":")[1] for n in build_graph(tmp_path / name, {"a.ts": text}).iter_nodes() if n.id.endswith(":Function")}
+
+    before = ids("before", code)
+    assert before == {"pick", "pick.run", "pick.run#2", "run#1", "run#2"}
+    assert ids("after", "// one line\n// and another\n" + code) == before
+    assert before - ids("less", "// one line\n" + code.replace("  function run() { return 2 }\n", "")) == {"pick.run#2"}

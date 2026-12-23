@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -394,11 +395,12 @@ def _nested_query(language: Language) -> Query:
 def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str, nodes: list[Node], edges: list[Edge]) -> None:
     """Named functions and classes inside a function become symbols of the definition that holds them, named
     ``outer.inner``, with ``nested_in`` as in Python (pipeline/parser.py). One inside unnamed functions only, as in a
-    test's callback, belongs to the file and is named ``inner#line``, because a file repeats such names.
-    So is a second one of the same name in another block. A function written in the object that a function returns
+    test's callback, belongs to the file and is named ``inner#1``, by its turn, because a file repeats such names.
+    So is a second one of the same name in another block, ``outer.inner#2``. A function written in the object that a function returns
     (``return { save() {} }``) is one of them, with ``member`` in its metadata."""
     at = {(n.start_line, n.name): n for n in nodes}
     taken = {n.id.rsplit(":", 2)[1] for n in nodes}
+    turns: Counter[str] = Counter()
     found = QueryCursor(_nested_query(tree.language)).captures(tree.root_node).get("definition", [])
     for node in sorted(found, key=lambda n: n.start_byte):
         function = unwrap_expression(node.child_by_field_name("value")) if node.type in ("variable_declarator", "pair") else node
@@ -412,9 +414,9 @@ def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str,
             continue
         if member and (owner is None or _holder_of(_returned_by(node.parent), at) is not owner):
             continue
-        qual = f"{owner.id.rsplit(':', 2)[1]}.{name}" if owner is not None else f"{name}#{node.start_point[0] + 1}"
+        qual = f"{owner.id.rsplit(':', 2)[1]}.{name}" if owner is not None else _by_turn(name, taken, turns, 1)
         if qual in taken:  # the same name in another block of the same function
-            qual = f"{qual}#{node.start_point[0] + 1}"
+            qual = _by_turn(qual, taken, turns, 2)
         taken.add(qual)
         holder_id = owner.id if owner is not None else file_id
         meta = {"exported": False, "default_export": False, "repo": "fe"}
@@ -428,6 +430,14 @@ def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str,
         edges.extend((Edge(source_id=holder_id, target_id=symbol.id, type=EdgeType.DEFINES), *method_edges))
         for n in (symbol, *methods):
             at.setdefault((n.start_line, n.name), n)
+
+
+def _by_turn(path: str, taken: set[str], turns: Counter[str], first: int) -> str:
+    """The id of one more symbol of a name: ``run#2`` for the second ``run``. Not the line, or each line above would rename it."""
+    turns[path] = max(turns[path] + 1, first)
+    while f"{path}#{turns[path]}" in taken:
+        turns[path] += 1
+    return f"{path}#{turns[path]}"
 
 
 def _member_name(node: Any) -> str | None:
