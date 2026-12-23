@@ -507,6 +507,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Pytest now removes each passing test’s `tmp_path` directory as soon as the test finishes.
+  Failed tests keep their files for debugging. The development extra now requires pytest 7.3.1 or newer.
 - `code-intel build --incremental` starts fewer Git processes for small edits by combining file listings
   and reusing the commit history it reads to find files that change together. If a commit arrives during
   a build, the graph records the history it read. The next update picks up later changes.
