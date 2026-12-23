@@ -18,6 +18,7 @@ from tree_sitter_typescript import language_tsx, language_typescript
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_files import frontend_files
@@ -490,7 +491,7 @@ def parse_ts_repo(
 
         # Read file bytes
         try:
-            source = real_path.read_bytes()
+            source = read_source(real_path)
         except OSError:
             continue
 

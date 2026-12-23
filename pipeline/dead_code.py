@@ -34,6 +34,7 @@ from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.scan import files_named
+from pipeline.source import read_source_text
 from pipeline.unused_imports import mark_dead_imports
 
 logger = logging.getLogger(__name__)
@@ -1410,7 +1411,7 @@ def _registry_decorator_roots(symbol_by_id: dict[str, Node], repo_path: Path) ->
     registrars: dict[str, str] = {}
     for file_path, nodes in candidates.items():
         try:
-            tree = ast.parse((repo_path / file_path).read_text(encoding="utf-8", errors="replace"))
+            tree = ast.parse(read_source_text(repo_path / file_path, encoding="utf-8", errors="replace"))
         except (OSError, SyntaxError, ValueError):
             continue
         defs = {
@@ -1447,7 +1448,7 @@ def _marker_decorator_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]
         if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
             continue
         try:
-            text = (repo_path / node.file_path).read_text(encoding="utf-8", errors="replace")
+            text = read_source_text(repo_path / node.file_path, encoding="utf-8", errors="replace")
         except OSError:
             continue
         if "Marker(" not in text:

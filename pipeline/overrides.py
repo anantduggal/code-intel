@@ -32,6 +32,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.py_imports import bound_names, imported_module, module_keys, records
+from pipeline.source import read_source_text
 
 logger = logging.getLogger(__name__)
 
@@ -174,7 +175,7 @@ class _Classes:
 
     def _assigns(self, file_path: str, name: str) -> bool:
         try:
-            source = (self._repo / file_path).read_text(encoding="utf-8", errors="replace")
+            source = read_source_text(self._repo / file_path, encoding="utf-8", errors="replace")
         except OSError:
             return True  # unreadable: do not claim the name came from outside
         return re.search(rf"^{re.escape(name)}\s*(?::[^=\n]*)?=(?!=)", source, re.MULTILINE) is not None

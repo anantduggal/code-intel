@@ -90,7 +90,9 @@ class _Sources:
     def read(self, path: str) -> bytes:
         """The file's bytes; empty when it cannot be read."""
         if path not in self._cache:
-            self._cache[path] = read_file(self.root, self.rel(path)) or b""
+            # Build instructions share this cache with the files sent to the C and C++ parsers.
+            source = PurePosixPath(path).suffix in _ALL_SUFFIXES
+            self._cache[path] = read_file(self.root, self.rel(path), source=source) or b""
         return self._cache[path]
 
     def read_rel(self, rel: str) -> bytes:

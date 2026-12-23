@@ -23,6 +23,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
+from pipeline.source import read_source
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +90,7 @@ def detect_entry_points(
 
     for file_path in candidates:
         try:
-            source = (repo_path / file_path).read_bytes()
+            source = read_source(repo_path / file_path)
         except OSError:
             logger.warning("Could not read file for entry point detection: %s", file_path)
             continue

@@ -38,6 +38,7 @@ from pipeline.py_declared_types import holds_class as _is_type_of
 from pipeline.py_declared_types import module_type_aliases
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
 from pipeline.py_imports import ImportChoice, import_bindings
+from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
@@ -650,7 +651,7 @@ def _extract_calls_from_file(
 ) -> list[RawCall]:
     """Extract all call expressions from function/method bodies in a file."""
     try:
-        source = (repo_path / file_path).read_bytes()
+        source = read_source(repo_path / file_path)
     except OSError:
         return []
 
@@ -2228,7 +2229,7 @@ class _ClassResolver:
         """``file_path``'s source, read where the build reads it: what a module declares is taken from the module
         itself, so an incremental build sees what a full build does. Unreadable -> empty."""
         try:
-            return (self.repo_path / file_path).read_bytes() if self.repo_path is not None else b""
+            return read_source(self.repo_path / file_path) if self.repo_path is not None else b""
         except OSError:  # the module's facts stay unknown, as an unresolved import's do
             logger.debug("declared facts: cannot read %s", file_path, exc_info=True)
             return b""

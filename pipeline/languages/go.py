@@ -29,6 +29,7 @@ from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import Grammar, LanguageSpec, text
+from pipeline.source import read_source
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +162,7 @@ class GoPlugin(BaseLanguagePlugin):
             rel = fnode.file_path[len(mount):]
             abs_path = ctx.root / rel
             try:
-                source = abs_path.read_bytes()
+                source = read_source(abs_path)
             except OSError:
                 continue
             head = source[:2048].decode("utf-8", errors="replace")
@@ -429,7 +430,7 @@ class GoPlugin(BaseLanguagePlugin):
         stats: dict[str, int] = defaultdict(int)
         for gf in self._files.values():
             try:
-                source = gf.abs_path.read_bytes()
+                source = read_source(gf.abs_path)
             except OSError:
                 continue
             tree = self._grammar.parse(source)

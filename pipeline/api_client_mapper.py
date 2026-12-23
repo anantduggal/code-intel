@@ -328,7 +328,7 @@ def _extract_api_calls(frontend_root: Path) -> list[dict[str, Any]]:
     found = (str(f.relative_to(frontend_root)) for pattern in _API_MODULE_GLOBS for f in frontend_root.glob(pattern))
 
     for filepath in sorted(frontend_root / name for name in held(frontend_root, found)):
-        source_bytes = read_file(frontend_root, str(filepath.relative_to(frontend_root))) or b""
+        source_bytes = read_file(frontend_root, str(filepath.relative_to(frontend_root)), source=True) or b""
 
         # Pre-filter: skip files without request. or fetchEventSource
         if not any(marker in source_bytes for marker in _PREFILTER_MARKERS):

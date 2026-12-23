@@ -19,6 +19,7 @@ from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import class_attr_types, return_annotation
 from pipeline.py_recover import Gap, recovered
+from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
@@ -123,7 +124,7 @@ def extract_file_symbols(
     if skip_reason(file_path) is not None:
         return None
     try:
-        source = (repo_path / file_path).read_bytes()
+        source = read_source(repo_path / file_path)
     except OSError:
         return None
     tree = cached_parse(parser or Parser(PY_LANGUAGE), source)

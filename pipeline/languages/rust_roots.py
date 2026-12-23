@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
 from pipeline.languages.rust import Module
+from pipeline.source import read_source
 
 if TYPE_CHECKING:
     from pipeline.languages.rust import Item, _RepoState
@@ -66,7 +67,7 @@ def _attribute_names(st: _RepoState) -> dict[str, dict[tuple[str | None, str], s
 
 def _read(path: Path) -> bytes | None:
     try:
-        return path.read_bytes()
+        return read_source(path)
     except OSError:
         return None
 

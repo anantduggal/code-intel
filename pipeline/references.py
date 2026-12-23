@@ -35,6 +35,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.module_roots import foreign_roots, repo_tops
 from pipeline.parse_cache import cached_parse
+from pipeline.source import read_source
 from pipeline.unused_imports import unread_imports
 from pipeline.unused_nested import unread_nested
 
@@ -112,7 +113,7 @@ def _python_sources(
         if changed_files is not None and node.file_path not in changed_files:
             continue
         try:
-            yield node, (repo_path / node.file_path).read_bytes()
+            yield node, read_source(repo_path / node.file_path)
         except OSError:
             continue
 

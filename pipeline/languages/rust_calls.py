@@ -28,6 +28,7 @@ from typing import ClassVar
 
 from code_intel.constants import EdgeType
 from code_intel.models import Edge
+from pipeline.source import read_source
 
 _QUERY = """
 (call_expression) @call
@@ -420,7 +421,7 @@ class CallTracer:
             if rf is None or rf.module is None:
                 continue
             try:
-                src = rf.abs_path.read_bytes()
+                src = read_source(rf.abs_path)
             except OSError:
                 continue
             spans: dict[tuple[int, int], str] = {}

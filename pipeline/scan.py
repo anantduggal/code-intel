@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pipeline.file_state import FileState, file_state, stamp
+from pipeline.source import read_source
 
 if TYPE_CHECKING:
     from code_intel.repo_config import RepoConfig, RepoSpec
@@ -282,11 +283,15 @@ def files_named(name: str, root: Path) -> list[Path]:
     return [root / f for f in found if f not in left]
 
 
-def read_file(root: Path, rel_path: str) -> bytes | None:
+def read_file(root: Path, rel_path: str, *, source: bool = False) -> bytes | None:
     """*rel_path*'s bytes on disk; None when it is absent or unreadable, or a link leads where :func:`leads_out` says.
-    For a path that does not come from a list that function has been through, such as one a model wrote."""
+    For a path that does not come from a list that function has been through, such as one a model wrote.
+    Pass source=True for parser input, leaving the default bytes untouched for fingerprints and git."""
     try:
-        return None if leads_out(root, [rel_path]) else (root / rel_path).read_bytes()
+        if leads_out(root, [rel_path]):
+            return None
+        path = root / rel_path
+        return read_source(path) if source else path.read_bytes()
     except (OSError, ValueError):  # ValueError: a null character
         return None
 

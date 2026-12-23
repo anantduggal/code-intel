@@ -38,6 +38,7 @@ from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.languages.java import GENERATED, TEST_ANNOTATIONS, annotation_name, doc_comment, is_test_path
 from pipeline.languages.java_calls import erase
+from pipeline.source import read_source
 
 SPEC = LanguageSpec(id="kotlin", extensions=frozenset({".kt"}), grammar_module="tree_sitter_kotlin", queries=())
 
@@ -296,7 +297,7 @@ class KotlinPlugin(BaseLanguagePlugin):
         self.stats = Counter()
         for fnode in sorted(files, key=lambda n: n.file_path):
             try:
-                source = self._parseable((ctx.root / fnode.file_path[len(mount) :]).read_bytes().replace(b"\x00", b" "))
+                source = self._parseable(read_source(ctx.root / fnode.file_path[len(mount) :]).replace(b"\x00", b" "))
             except OSError:
                 self.stats["unreadable"] += 1
                 continue

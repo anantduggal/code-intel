@@ -33,6 +33,7 @@ from code_intel.models import Edge, Node
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.languages.java_calls import JavaIndex, erase
+from pipeline.source import read_source
 
 SPEC = LanguageSpec(
     id="java",
@@ -267,7 +268,7 @@ class JavaPlugin(BaseLanguagePlugin):
         self.stats = Counter()
         for fnode in sorted(files, key=lambda n: n.file_path):
             try:
-                source = (ctx.root / fnode.file_path[len(mount):]).read_bytes()
+                source = read_source(ctx.root / fnode.file_path[len(mount):])
             except OSError:
                 self.stats["unreadable"] += 1
                 continue
