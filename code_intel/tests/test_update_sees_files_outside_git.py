@@ -90,6 +90,10 @@ def _asks_for_a_module(repo: Repo) -> None:
     repo.write("shop/asks.py", "from shop import rows\n\n\ndef ask():\n    return rows\n")
 
 
+def _makes_folder(path: str) -> Step:
+    return lambda repo: (repo.path / path).mkdir(parents=True)
+
+
 def _table_without_its_rows(repo: Repo) -> None:
     repo.write("native/twice.c", "int twice(int x) { return 2 * x; }\n")
     repo.write(
@@ -193,6 +197,8 @@ NOT_IN_GIT = {
     "what a link leads to is no longer ignored": (_registry_is_a_link, [_target_becomes_ignored, _ignores("")]),
     "a module appears, joins git, leaves it and goes": _joins_and_leaves("shop/rows.py"),
     "a package does": _joins_and_leaves("shop/rows/__init__.py"),
+    "an empty folder has the name of a module": (_asks_for_a_module, [_makes_folder("shop/rows")]),
+    "that folder goes": (_asks_for_a_module, [_makes_folder("shop/rows"), lambda repo: (repo.path / "shop/rows").rmdir()]),
     "a stub joins git unchanged": (_stub(held=False), [_git("add", "-f", "shop/rows.pyi")]),
     "a stub leaves git and stays on disk": (_stub(held=True), [_git("rm", "-q", "--cached", "shop/rows.pyi")]),
     "a text that C code includes joins git": (
