@@ -182,6 +182,46 @@ class Module:
         return by.module if by.name is None else f"{by.module}.{by.name}"
 
     @cached_property
+    def defined(self) -> frozenset[str]:
+        """The names that the file's top level gives a function, a class or a value that is no constant. ``price: object`` and
+        ``except ValueError as price`` have the name, too, and nothing that can be called stands there."""
+        out: set[str] = set()
+        for node, at in self._nodes:
+            if at.scopes != (self.tree,):
+                continue
+            if isinstance(node, DEFS):
+                out.add(node.name)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and not isinstance(node.value, (ast.Constant, type(None))):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                out |= {n.id for target in targets for n in ast.walk(target) if isinstance(n, ast.Name)}
+        return frozenset(out)
+
+    @cached_property
+    def exports(self) -> list[ast.expr] | None:
+        """The lists that ``__all__`` is put together from, in the file's top level; none when it has no ``__all__``, None when
+        the name stands anywhere else, which can change it."""
+        parts: list[ast.expr] = []
+        read = 0
+        for n in self.tree.body:
+            match n:
+                case (
+                    ast.Assign(targets=[ast.Name("__all__")], value=said)
+                    | ast.AnnAssign(target=ast.Name("__all__"), value=ast.expr() as said)
+                ):
+                    parts = [said]
+                case ast.AugAssign(target=ast.Name("__all__"), op=ast.Add(), value=said):
+                    parts.append(said)
+                case ast.Expr(ast.Call(ast.Attribute(ast.Name("__all__"), "extend"), [said], [])):
+                    parts.append(said)
+                case ast.Expr(ast.Call(ast.Attribute(ast.Name("__all__"), "append"), [said], [])):
+                    parts.append(ast.List([said]))
+                case _:
+                    continue
+            read += 1
+        named = sum(isinstance(n, ast.Name) and n.id == "__all__" for n in ast.walk(self.tree))
+        return parts if named == read else None
+
+    @cached_property
     def dynamic(self) -> bool:
         """It can have names its text does not show: a ``__getattr__`` of its own, or code that writes its namespace."""
         if "__getattr__" in self.bound_in(self.tree):
@@ -293,6 +333,11 @@ class Module:
             ref = self._reference(node, at, name)
             if ref is not None:
                 yield replace(ref, optional=True) if (id(at.function), name) in self._asked else ref
+
+    def given_by_an_import(self, name: str) -> list[int]:
+        """The lines on which an import gives something else this *name* (``import price as name``): no use of it."""
+        imports = [node for node, _ in self._nodes if isinstance(node, (ast.Import, ast.ImportFrom))]
+        return [a.lineno for node in imports for a in node.names if a.asname == name != a.name]
 
     def _reference(self, node: ast.AST, at: Place, name: str) -> Ref | None:
         if isinstance(node, ast.ImportFrom):
