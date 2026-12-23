@@ -4,11 +4,10 @@ A test that passes before the change and fails after it is a finding whose proof
 change adds that fails at the head is one too. Tests that already failed at the base say nothing about this change and
 are left out. The tests are the ones the review's test selection (:mod:`code_intel.advanced.tests_for`) picks for the
 changed symbols, closest first, so a finding names the changed symbol the failing test reaches. This executes the
-repository's tests with an interpreter the caller names, so it is opt-in (``code-intel review --run-tests``).
+repository's tests only on request, in the sandbox or explicitly on this machine.
 
 The head runs first. When no selected test runs there (every file fails to import, or pytest cannot start) on a large
-repository, the base is not exported: the cause is usually a missing environment, and exporting the base to see the
-same failure is the slow part. A note says so and quotes the error, because the change can be the cause (a rename
+repository, skip the base test run. A note says so and quotes the error, because the change can be the cause (a rename
 that breaks an import). On a smaller repository the base still runs, and a test that passed there and cannot run at
 the head is a regression.
 
@@ -22,26 +21,30 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
-import tempfile
+import tarfile
+import time
 from collections import defaultdict
-from dataclasses import dataclass, field
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from code_intel.constants import NodeKind
 from code_intel.review.checks import Context, qual_of
 from code_intel.review.facts import Fact
 from code_intel.review.model import ChangedSymbol, Evidence, Finding, Report
-from code_intel.review.snapshot import WORKTREE, extract
+from code_intel.review.sandbox import _MAX_OUTPUT, Sandbox, Unavailable, _capture, _Source, _Worker, missing_input
+from code_intel.review.scratch import ScratchDir
+from code_intel.review.snapshot import WORKTREE
 
 RULE = "test-regression"
 MAX_TESTS = 40
 TIMEOUT_S = 600
 BIG_REPO = 5000  # tracked files: past this, a base export only to watch the same import error fail is not worth it
-_RESULT = re.compile(r"^(PASSED|FAILED|ERROR) (\S+::\S+)(?: - (.*))?$", re.MULTILINE)
-_UNCOLLECTED = re.compile(r"^ERROR (\S+\.py)(?: - (.*))?$", re.MULTILINE)  # a test file that failed to import
+DEFAULT_SANDBOX = Sandbox()
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,8 @@ class Run:
     tail: str = ""  # the end of its output, quoted when nothing ran
     uncollected: dict[str, str] = field(default_factory=dict)  # test file -> its import error
     trace: list = field(default_factory=list)  # the trace plugin's rows
+    present: frozenset[str] = frozenset()  # a skipped test at the base is not a new test
+    trace_cut: bool = False
 
     @property
     def crashed(self) -> bool:
@@ -66,11 +71,11 @@ class Run:
         return not self.outcomes and self.code not in (None, 0, 1, 5)
 
     def why_not_run(self, test: str) -> str | None:
-        """Why *test* has no outcome, when this run shows it: its file failed to import, or nothing ran."""
+        """Only attribute a collection failure to the test file pytest named."""
         file = test.partition("::")[0]
         if file in self.uncollected:
             return f"its file fails to import at the head: {self.uncollected[file]}"
-        return f"no selected test runs at the head (pytest exit {self.code}): {self.tail[-300:]}" if self.crashed else None
+        return None
 
 
 @dataclass
@@ -84,43 +89,116 @@ class TestRuns:
     notes: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class LocalTests:
+    """Only for explicitly trusted code. The disposable directory is not an access boundary."""
+
+    python: str = sys.executable
+    variables: tuple[str, ...] = ()
+
+    def run(self, source: _Source, script: str, body: str, args: list[str]) -> tuple[int, str]:
+        python = shutil.which(self.python)
+        if not python:
+            raise Unavailable("choose an installed interpreter with --test-python")
+        python = os.path.abspath(python)
+        scratch = ScratchDir.create()
+        try:
+            root = scratch.path / "repo"
+            home = scratch.path / "home"
+            root.mkdir()
+            home.mkdir()
+            with tarfile.open(fileobj=source.packet(script, body)) as archive:
+                archive.extractall(root, filter="data")
+            env = {name: os.environ[name] for name in self.variables if name in os.environ}
+            env.setdefault("PATH", os.path.dirname(python) + os.pathsep + os.defpath)
+            env.update(HOME=str(home), TMPDIR=str(scratch.path), PYTHONHASHSEED="0", PYTHONDONTWRITEBYTECODE="1")
+            code, data = _capture([python, script, *args], env, None, source.deadline, cwd=root, local=True)
+            return code, data.decode(errors="replace")
+        finally:
+            scratch.remove()
+
+
 def check_test_regressions(
-    report: Report, repo: Path, *, python: str = sys.executable, max_tests: int = MAX_TESTS, timeout: float = TIMEOUT_S
+    report: Report, repo: Path, *, runner: Sandbox | LocalTests = DEFAULT_SANDBOX, max_tests: int = MAX_TESTS, timeout: float = TIMEOUT_S
 ) -> list[Finding]:
-    """Findings for the selected tests that pass at the base and fail at the head (or are new and fail)."""
-    return run_selected_tests(report, repo, python=python, max_tests=max_tests, timeout=timeout).findings
+    """The list-only API must distinguish an unavailable worker from a clean result."""
+    return _selected(report, repo, runner, max_tests, timeout).findings
 
 
 def run_selected_tests(
-    report: Report, repo: Path, *, python: str = sys.executable, max_tests: int = MAX_TESTS, timeout: float = TIMEOUT_S
+    report: Report, repo: Path, *, runner: Sandbox | LocalTests = DEFAULT_SANDBOX, max_tests: int = MAX_TESTS, timeout: float = TIMEOUT_S
 ) -> TestRuns:
-    """Run the selected tests at the head, then at the base, tracing the changed functions on both."""
+    """Continue the review without comparing partial results when either side is unavailable."""
+    try:
+        return _selected(report, repo, runner, max_tests, timeout)
+    except Unavailable as exc:
+        if isinstance(runner, Sandbox):
+            help_text = (
+                "Use local Docker and --test-image BASE@sha256:ID with the full base commit and a trusted local "
+                "Linux image containing Python, pytest and the project's dependencies."
+            )
+        else:
+            help_text = "Check --test-python and the project's dependencies."
+        return TestRuns(notes=[f"TESTS DID NOT RUN. {exc}. {help_text}"])
+
+
+def _selected(report: Report, repo: Path, runner: Sandbox | LocalTests, max_tests: int, timeout: float) -> TestRuns:
     ctx = report.context
     reaches = tests_of_changes(ctx, report.changed) if ctx is not None else {}
     tests = list(reaches)[:max_tests]
+    flag = "--run-tests-here" if isinstance(runner, LocalTests) else "--run-tests"
     if ctx is None or not tests:
-        return TestRuns(notes=["--run-tests: code-intel's test selection finds no test for the changed symbols"])
+        return TestRuns(notes=[f"{flag}: code-intel's test selection finds no test for the changed symbols"])
     targets = trace_targets(ctx, report.changed)
-    with tempfile.TemporaryDirectory(prefix="code-intel-tests-") as tmp:
-        aux = Path(tmp)
-        shutil.copyfile(Path(__file__).with_name("trace_plugin.py"), aux / "_ci_trace.py")
-        head = run_tests(repo, report.head_sha, tests, aux / "head", python, timeout, targets)
-        if head.crashed and tracked_files(repo) > BIG_REPO:
-            return TestRuns(notes=[_not_run_note(head)])
-        base = run_tests(repo, report.base_sha, tests, aux / "base", python, timeout, targets)
-    found = [_finding(ctx, t, reaches[t], after, base.outcomes.get(t)) for t in tests if (after := _regressed(t, head, base)) is not None]
+    files = ctx.head.files if report.head_sha == WORKTREE else None
+    try:
+        with ExitStack() as stack:
+            worker = (
+                runner
+                if isinstance(runner, LocalTests)
+                else stack.enter_context(
+                    replace(runner, seconds=min(runner.seconds, timeout)).open(repo, report.base_sha, report.head_sha, working_files=files)
+                )
+            )
+            head = run_tests(repo, report.head_sha, tests, worker, timeout, targets, files)
+            if head.crashed and len(ctx.base.files) > BIG_REPO:
+                return TestRuns(notes=[_not_run_note(head)])
+            base = run_tests(repo, report.base_sha, tests, worker, timeout, targets, None)
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
+        raise Unavailable("could not prepare the reviewed files or launch pytest") from exc
+    if base.crashed or (head.crashed and not head.uncollected):
+        raise Unavailable("pytest did not finish collecting the selected tests")
+    if not (head.outcomes or base.outcomes):
+        raise Unavailable("no selected test completed on either revision")
+    # Pytest expands one selected function into one node ID per parameter set.
+    cases = sorted(head.outcomes.keys() | base.outcomes.keys())
+    found = [
+        _finding(ctx, case, reaches[test], after, base.outcomes.get(case))
+        for test in tests
+        for case in cases
+        if _case_of(case, test) and (after := _regressed(case, head, base)) is not None
+    ]
     facts = [_test_fact(f) for f in found] + behaviour_facts(ctx, targets, base.trace, head.trace)
     note = (
-        f"--run-tests: {len(tests)} selected test(s) at the base and the head: {len(found)} regression(s); "
-        f"{len(targets)} changed function(s) traced, {sum(f.id.startswith('result:') for f in facts)} with a "
+        f"{flag}: {len(tests)} selected test(s), {len(base.outcomes)} case(s) completed at the base and "
+        f"{len(head.outcomes)} at the head, {len(found)} regression(s). "
+        f"{len({row[1] for row in base.trace + head.trace})} changed function(s) traced, {sum(f.id.startswith('result:') for f in facts)} with a "
         f"different result on the same input"
     )
+    if head.trace_cut or base.trace_cut:
+        note += ". Reached the trace limit. All test outcomes were kept, but only cases with complete traces contribute result comparisons."
     return TestRuns(found, facts, [note])
+
+
+def _case_of(node: str, test: str) -> bool:
+    return node == test or (node.startswith(test + "[") and node.endswith("]"))
 
 
 def _regressed(test: str, head: Run, base: Run) -> Outcome | None:
     """The head's failure when *test* regressed: it fails (or cannot run) at the head and did not fail at the base."""
     before = base.outcomes.get(test)
+    if before is None and any(_case_of(test, target) for target in base.present):
+        return None
     after = head.outcomes.get(test)
     if after is None and before is not None and before.passed and (why := head.why_not_run(test)):
         after = Outcome(False, why)  # passed before, cannot even run now: the change broke an import or startup
@@ -135,11 +213,6 @@ def _not_run_note(head: Run) -> str:
         f"either on a repository this large. If the error names this repository's own code, the change may have "
         f"broken an import: {head.tail[-400:].strip()}"
     )
-
-
-def tracked_files(repo: Path) -> int:
-    res = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, check=False)
-    return res.stdout.count(b"\0")
 
 
 def tests_of_changes(ctx: Context, changed: list[ChangedSymbol]) -> dict[str, list[str]]:
@@ -158,55 +231,97 @@ def tests_of_changes(ctx: Context, changed: list[ChangedSymbol]) -> dict[str, li
 
 
 def run_tests(
-    repo: Path, sha: str, tests: list[str], dest: Path, python: str, timeout: float, targets: dict[str, str] | None = None
+    repo: Path, sha: str, tests: list[str], worker: _Worker | LocalTests, timeout: float, targets: dict[str, str], files: list[str] | None
 ) -> Run:
-    """Run the *tests* that exist in commit *sha* (the working tree for ``WORKTREE``) with pytest. With *targets*
-    ({path::qualified name: symbol id}) and the trace plugin copied next to *dest* as ``_ci_trace.py``, the run also
-    records what those functions return."""
-    root = repo if sha == WORKTREE else dest
-    if sha != WORKTREE:
-        dest.mkdir(parents=True)
-        extract(repo, sha, dest)
-    present = [t for t in tests if _defined(root, t)]
-    if not present:
-        return Run()
-    src = root / "src" if (root / "src").is_dir() else root
-    trace_out = dest.with_suffix(".trace.json")
-    argv, env = (
-        [python, "-m", "pytest", "-q", "-rA", "--no-header", "-p", "no:cacheprovider"],
-        {**os.environ, "PYTHONPATH": str(src), "PYTHONDONTWRITEBYTECODE": "1"},
-    )
-    if targets:
-        argv += ["-p", "_ci_trace"]
-        # a fixed hash seed: set and dict reprs must not differ between the two sides by chance
-        env.update(
-            PYTHONPATH=f"{src}{os.pathsep}{dest.parent}",
-            PYTHONHASHSEED="0",
-            CI_TRACE_OUT=str(trace_out),
-            CI_TRACE_TARGETS=json.dumps([t.split("::", 1) for t in targets]),
+    """Run only tests present in the frozen input. An absent test differs from a failed launch."""
+    with ExitStack() as stack:
+        source = (
+            stack.enter_context(_Source(repo, sha, time.monotonic() + timeout, files))
+            if isinstance(worker, LocalTests)
+            else worker.sources[sha]
         )
-    try:
-        res = subprocess.run([*argv, *present], cwd=root, env=env, capture_output=True, text=True, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired:
-        return Run()  # a run that does not finish proves nothing either way
-    return Run(
-        {m.group(2): Outcome(m.group(1) == "PASSED", (m.group(3) or "").strip()) for m in _RESULT.finditer(res.stdout)},
-        res.returncode,
-        (res.stdout + res.stderr)[-2000:],
-        {m.group(1): (m.group(2) or "").strip() for m in _UNCOLLECTED.finditer(res.stdout)},
-        json.loads(trace_out.read_text()) if trace_out.is_file() else [],
-    )
+        present = [test for test in tests if _defined(source, test)]
+        if not present:
+            return Run()
+        script = f"_ci_trace_{secrets.token_hex(8)}.py"
+        body = Path(__file__).with_name("trace_plugin.py").read_text(encoding="utf-8")
+        # Reserve at least half the worker output for pytest and its outcomes.
+        args = [json.dumps(list(targets)), str(_MAX_OUTPUT // 2), *present]
+        if isinstance(worker, LocalTests):
+            code, output = worker.run(source, script, body, args)
+        else:
+            code, output = worker.run(sha, script, body, ("/usr/bin/env", "PYTHONHASHSEED=0", "python", script, *args))
+        return _decode(code, output, present, targets)
 
 
-def _defined(root: Path, test: str) -> bool:
-    """The test's file exists in this tree and defines its function (pytest refuses a whole run over one missing id)."""
+def _defined(source: _Source, test: str) -> bool:
     path, _, rest = test.partition("::")
+    if reason := missing_input(source.omitted, path):
+        raise Unavailable(reason)
     name = rest.split("::")[-1].split("[")[0]
-    try:
-        text = (root / path).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
+    text = source.text(path)
+    if not text and source.files.get(path, (0, 0))[1]:
+        raise Unavailable("a selected test file exceeds the source reading limit")
     return re.search(rf"^\s*(async\s+)?def {re.escape(name)}\b", text, re.MULTILINE) is not None
+
+
+def _strings(values: object, size: int) -> bool:
+    return isinstance(values, list) and len(values) == size and all(isinstance(value, str) for value in values)
+
+
+def _decode(code: int, output: str, tests: list[str], targets: dict[str, str]) -> Run:
+    """Only a complete, bounded report for the requested tests can enter the comparison."""
+    before, marker, body = output.rpartition("\ncode-intel-pytest ")
+    if not marker or code not in (0, 1, 2, 4):
+        raise Unavailable("pytest could not start or finish in the selected environment")
+    try:
+        status, results, errors, trace, trace_cut = json.loads(body.partition("\n")[0])
+        if (
+            type(status) is not int
+            or status != code
+            or not isinstance(results, dict)
+            or not isinstance(errors, dict)
+            or not isinstance(trace, list)
+            or type(trace_cut) is not bool
+        ):
+            raise ValueError
+        # A failed file import with explicit node IDs can exit with "no collectors" (4).
+        if (code in (2, 4)) != bool(errors):
+            raise ValueError
+        paths = {t.partition("::")[0] for t in tests}
+        if not all(isinstance(msg, str) and path in paths for path, msg in errors.items()):
+            raise ValueError
+        outcomes: dict[str, Outcome] = {}
+        seen = set()
+        for node, result in results.items():
+            if not isinstance(result, list) or len(result) != 2 or not isinstance(result[1], str):
+                raise ValueError
+            test = next((t for t in tests if _case_of(node, t)), None)
+            if test is None:
+                raise ValueError
+            seen.add(test)
+            passed, message = result
+            if passed is None:  # skipped
+                continue
+            if type(passed) is not bool:
+                raise ValueError
+            outcomes[node] = Outcome(passed, message)
+        if not errors and (seen != set(tests) or (code == 1) != any(not outcome.passed for outcome in outcomes.values())):
+            raise ValueError
+        for row in trace:
+            if (
+                not isinstance(row, list)
+                or len(row) != 5
+                or not _strings(row[:2] + row[3:], 4)
+                or row[0] not in results
+                or row[1] not in targets
+            ):
+                raise ValueError
+            if not isinstance(row[2], dict) or not all(_strings(v, 2) for v in row[2].values()):
+                raise ValueError
+        return Run(outcomes, code, before[-2000:], errors, [row for row in trace if row[0] in outcomes], frozenset(tests), trace_cut)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise Unavailable("pytest returned an incomplete or invalid result") from exc
 
 
 def _finding(ctx: Context, test: str, symbols: list[str], after: Outcome, before: Outcome | None) -> Finding:

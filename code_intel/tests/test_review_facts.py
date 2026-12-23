@@ -40,7 +40,7 @@ def _changed(repo, cart: str):
 
 def _ran(git_repo, cart: str):
     repo = _shop(git_repo)
-    return run_selected_tests(_changed(repo, cart), repo.path)
+    return run_selected_tests(_changed(repo, cart), repo.path, runner=test_runs.LocalTests())
 
 
 def _by_id(report) -> dict:
@@ -106,7 +106,7 @@ def test_on_a_large_repository_tests_that_cannot_run_at_the_head_skip_the_base_a
     monkeypatch.setattr(test_runs, "run_tests", lambda *a, **k: sides.append(a[1]) or real(*a, **k))
     monkeypatch.setattr(test_runs, "BIG_REPO", 0)
     monkeypatch.setattr(test_runs.Run, "crashed", property(lambda self: True))  # as if every file failed to import
-    runs = run_selected_tests(report, repo.path)
+    runs = run_selected_tests(report, repo.path, runner=test_runs.LocalTests())
     assert sides == [report.head_sha] and runs.findings == []
     assert runs.notes[0].startswith("TESTS DID NOT RUN") and "broken an import" in runs.notes[0]
 
@@ -117,13 +117,13 @@ def test_review_json_carries_the_facts_and_run_tests_adds_its_own(git_repo):
     repo.commit("off by one")
     args = ["HEAD~1..HEAD", "--repo", str(repo.path), "--format", "json", "--no-cache", "--no-model"]
     plain = json.loads(CliRunner().invoke(review_command, args).output)
-    ran = json.loads(CliRunner().invoke(review_command, [*args, "--run-tests"]).stdout)
+    ran = json.loads(CliRunner().invoke(review_command, [*args, "--run-tests-here"]).stdout)
     ids = {f["id"]: f for f in plain["facts"]}
     assert set(ids) >= {"caller:shop/api.py:5", "caller:shop/web.py:5", "test:tests/test_cart.py::test_total"}
     assert set(ids["caller:shop/api.py:5"]) == {"id", "kind", "symbol", "path", "line", "text", "fact", "proof"}
     test = next(f for f in ran["facts"] if f["id"] == "test:tests/test_cart.py::test_total")
     assert test["proof"] and len([f for f in ran["facts"] if f["id"] == test["id"]]) == 1
-    assert any(n.startswith("--run-tests: 1 selected test(s)") for n in ran["notes"])
+    assert any(n.startswith("--run-tests-here: 1 selected test(s)") for n in ran["notes"])
 
 
 def test_facts_read_as_one_line_each_with_the_id_first(git_repo):
