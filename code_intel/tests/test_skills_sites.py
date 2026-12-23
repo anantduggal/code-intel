@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -522,3 +523,12 @@ def test_only_the_name_a_def_introduces_is_its_definition() -> None:
     view = PythonView.parse("class C:\n" + text + "\n")
     first, second = (Match("x", 2, col, text, "total") for col in (text.index("total"), text.rindex("total")))
     assert view is not None and view.defines(first) and not view.defines(second)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="3.11 has one token for a whole f-string")
+def test_an_f_string_prefix_is_not_a_use_of_a_name_f() -> None:
+    line = 'x = f"{f(1)}"'
+    view = PythonView.parse(line + "\n")
+    assert view is not None
+    assert view.text_at(Match("x.py", 1, 4, line, "f")) == ""  # the prefix
+    assert view.text_at(Match("x.py", 1, 7, line, "f")) is None  # the call
