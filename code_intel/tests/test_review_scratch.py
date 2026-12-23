@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import code_intel
 from code_intel.review.scratch import LOCK, PREFIX, ScratchDir, sweep
+from code_intel.tests import conftest
 
 ROOT = Path(code_intel.__file__).resolve().parents[1]
 
@@ -157,3 +160,19 @@ def _wait_for(marker: Path, child: subprocess.Popen[bytes], timeout_s: float = 6
         if time.monotonic() > deadline:
             pytest.fail("the review's snapshot did not start")
         time.sleep(0.05)
+
+
+def test_a_test_that_forgets_its_scratch_folder_fails_by_name(tmp_path, default_sigterm):
+    request = SimpleNamespace(node=SimpleNamespace(nodeid="tests/test_a.py::test_forgets"))
+    guard = inspect.unwrap(conftest._no_forgotten_scratch_folder)
+    tidy, forgetful = guard(request), guard(request)
+    next(tidy)
+    ScratchDir.create(tmp_path).remove()
+    assert next(tidy, None) is None
+    next(forgetful)
+    left = ScratchDir.create(tmp_path)
+    try:
+        with pytest.raises(pytest.fail.Exception, match=r"tests/test_a\.py::test_forgets left 1 scratch folder"):
+            next(forgetful)
+    finally:
+        left.remove()

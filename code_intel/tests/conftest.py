@@ -14,6 +14,8 @@ developer's have both, with a login. A test finds one only when it names it, by
 
 An untouched environment: a test that changes the Python environment the tests
 run in (a sync, an install, a rebuild) fails by name.
+
+No forgotten scratch folder: a test that leaves a review's folder behind fails by name.
 """
 
 from __future__ import annotations
@@ -93,6 +95,24 @@ def _changed_environment(nodeid: str) -> str | None:
     return (f"{nodeid} ran while the Python environment the tests run in changed ({sys.prefix}: "
             f"{'; '.join(what)}). A test must not sync, install into, write into or rebuild it. With pytest -n, a "
             "test on another worker may have done it: the earliest such report names the cause.")
+
+
+@pytest.fixture(autouse=True)
+def _no_forgotten_scratch_folder(request: pytest.FixtureRequest) -> Iterator[None]:
+    """A test must close every review it starts (``with SnapshotBuilder(...)``).
+
+    While a review's scratch folder exists, its process handles SIGTERM. One forgotten folder kept the handler, and a
+    test of the handler failed in another module, only on the runs where one worker got both."""
+    before = _scratch_folders()
+    yield
+    if (left := _scratch_folders() - before) > 0:
+        pytest.fail(f"{request.node.nodeid} left {left} scratch folder(s) of a review behind: close what made them", pytrace=False)
+
+
+def _scratch_folders() -> int:
+    """The scratch folders this process holds; none before the first review is imported."""
+    scratch = sys.modules.get("code_intel.review.scratch")
+    return scratch._TERM.live if scratch else 0
 
 
 @pytest.fixture(autouse=True, scope="session")
