@@ -23,10 +23,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 
-from code_intel.constants import NodeKind
+from code_intel.constants import MAY_RUN, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
-from pipeline.call_tracer import MAY_RUN, class_resolver
+from pipeline.call_tracer import class_resolver
 
 
 class TypeNames:

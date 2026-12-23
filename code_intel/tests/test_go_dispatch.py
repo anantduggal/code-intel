@@ -6,6 +6,7 @@ from unittest.mock import patch
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
+from code_intel.tests.go_fixture import link_module
 from pipeline.languages.base import RepoCtx
 from pipeline.languages.go import GoPlugin, TypeRef
 from pipeline.symbol_table import SymbolTable
@@ -64,7 +65,38 @@ def test_dispatch_misses_do_not_scan_packages_or_unrelated_types(tmp_path: Path)
         },
     )
     writer = TypeRef("io", "Writer")
-    with patch.object(plugin, "_packages", wraps=plugin._packages) as packages:
+    real = plugin._packages
+    with patch.object(plugin, "_packages", wraps=real) as packages:
         packages.values.side_effect = AssertionError("dispatch enumerated the package table")
+        packages.__contains__.side_effect = real.__contains__
         assert plugin.dispatch_targets(writer, "Write") == ["wrap.go:Local.Write:Method"]
         assert plugin.dispatch_targets(writer, "Missing") == []
+
+
+def test_a_signature_is_compared_by_the_types_it_means(tmp_path: Path) -> None:
+    files = {
+        "store/store.go": """
+            package store
+            import web "net/http"
+            type Order struct{}
+            type Store interface {
+                Save(o *Order, done func(id int, err error)) (map[string][]Order, error)
+                Serve(w web.ResponseWriter, any interface{}, b []byte)
+            }
+            func use(s Store) { s.Save(nil, nil); s.Serve(nil, nil, nil) }
+        """,
+        "impl/impl.go": """
+            package impl
+            import ("net/http"; s "shop/store")
+            type Mem struct{}
+            func (m Mem) Save(*s.Order, func(int, error)) (map[string][]s.Order, error) { return nil, nil }
+            func (m Mem) Serve(w http.ResponseWriter, v any, b []uint8) {}
+
+            type Order struct{}
+            type Other struct{} // the same words, but its own Order
+            func (o Other) Save(o *Order, done func(id int, err error)) (map[string][]Order, error) { return nil, nil }
+            func (o Other) Serve(w http.ResponseWriter, v any, b []uint8) {}
+        """,
+    }
+    graph = link_module(tmp_path, files)
+    assert graph.calls("store/store.go:use", certain=False) == ["impl/impl.go:Mem.Save", "impl/impl.go:Mem.Serve"]

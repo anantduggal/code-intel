@@ -231,7 +231,7 @@ def graph_is_current(
             return False
     elif manifest.fe_commit_sha:
         return False
-    if manifest.read_files is None:
+    if manifest.read_files is None or manifest.looked_for.changed_folder() is not None:
         return False
     now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
     if not changed_sources(manifest.read_files, now).is_empty or not changed_beside(manifest.read_files, now).is_empty:
@@ -453,6 +453,8 @@ def _find_changes(
     manifest = work.manifest
     if manifest.read_files is None:
         return Fallback("The stored build did not record what it read of each file")
+    if folder := manifest.looked_for.changed_folder():
+        return Fallback(f"{folder} came, went or changed, and types are read there")
     now = noted().at_start = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
     links, whole_graph = manifest.looked_for.links, manifest.looked_for.whole_graph

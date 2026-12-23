@@ -13,3 +13,5 @@
       type: (_) @receiver.type))) @receiver.method
 
 (type_alias name: (type_identifier) @name) @definition.alias
+
+(interface_type (method_elem name: (field_identifier) @name) @interface.method)
