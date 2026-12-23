@@ -6,6 +6,7 @@ everything. The cross-module cases are what one file cannot see: ruff F401 and p
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from code_intel.db import KuzuAdapter
@@ -264,3 +265,12 @@ def test_dead_code_data_lists_dead_imports_with_the_symbols(tmp_path: Path) -> N
     assert [(s["name"], s["dead_evidence"]) for s in only["confirmed"]] == [
         ("json", "`json` is never read in this file, and no module imports it from here")
     ]
+
+
+def test_the_time_grows_with_the_file(tmp_path: Path) -> None:
+    """Each function imports the name itself: 1,500 of them took 45 s."""
+    text = "".join(f"def f{n}():\n    from shop import price\n    return price()\n\n\n" for n in range(1500))
+    started = time.process_time()
+    graph = build_python_graph(tmp_path, {"shop.py": "def price(): ...\n", "app.py": text})
+    assert time.process_time() - started < 15
+    assert _dead_imports(graph, "app.py") == {}
