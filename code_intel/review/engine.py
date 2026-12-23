@@ -18,6 +18,7 @@ from code_intel.review.checks import (
     build_context,
     changed_symbols,
     is_test_path,
+    missing_tags_note,
     run_checks,
 )
 from code_intel.review.config_keys import check_config_keys
@@ -210,6 +211,8 @@ def review_snapshots(
     report.not_in_graph += parsed.not_in_graph
     report.notes += parsed.notes
     if check_undoes_recent_fix in checks and (note := cut_history_note(ctx)):
+        report.notes.append(note)
+    if note := missing_tags_note(ctx):
         report.notes.append(note)
     if _has_non_python_code(report):
         report.notes.append("signature checks cover Python; removed-symbol and dead-code checks cover every "

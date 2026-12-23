@@ -127,6 +127,18 @@ def _names_in(node: Node, field: str) -> list[Node]:
     return [n for each in found for n in (each.named_children if each.type == "expression_list" else [each]) if n.type == "identifier"]
 
 
+def top_level(root: Node, source: bytes, *, types_only: bool = False) -> set[str]:
+    """The names a file declares at package level."""
+    out: set[str] = set()
+    for decl in root.named_children:
+        if decl.type == "type_declaration" or (not types_only and decl.type in ("var_declaration", "const_declaration")):
+            specs = [s for c in decl.named_children for s in (c.named_children if c.type == "var_spec_list" else [c])]
+            out.update(text(name, source) for spec in specs for name in spec.children_by_field_name("name"))
+        elif decl.type == "function_declaration" and not types_only:
+            out.add(text(part(decl, "name"), source))
+    return out
+
+
 def _calls_of_new(source: bytes) -> Iterator[tuple[int, int]]:
     """Where each `new(...)` starts and ends, one inside another first."""
     start: int | None = None
