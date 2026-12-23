@@ -3,13 +3,19 @@
 ## Unreleased
 
 ### Security
-- **A change that you hide from git stays on your machine.** You can edit a file and tell git not to see the edit
+- **`code-intel review` sends no change that you hide from git in the folders that you name either, or behind a link.** It still read the
+  file from the disk where it lies in packages of your project (`--site-packages`, `CODE_INTEL_SITE_PACKAGES`, a `.venv` that is
+  tracked), where a link leads to it, one in a `--docs-root` folder or in the project, a new one too, and on a Mac where you type its
+  folder in other letters. Now it reads what git holds there as well.
+- **`code-intel review` sends no change that you hide from git.** You can edit a file and tell git not to see the edit
   (`git update-index --skip-worktree` or `--assume-unchanged`), as people do with a password in a settings file. A
   `code-intel review` of uncommitted changes still read the file from the disk: a line of it that uses what you changed, or a
   function or test that calls it, was sent to Codex or Claude and could stand in the report. That was so since a review
   can ask a model (16 December 2026). Now a review reads what git holds of such a file. `--docs-root` with a folder of your
   project also read files that git ignores; now it leaves them out. If a password stood in such a file and you have reviewed
-  uncommitted changes with a model, or used `--docs-root`, change the password.
+  uncommitted changes with a model, or used `--docs-root`, change the password. This is about `review`; `docs`,
+  `pr`, `synthesize`, `serve --host` and uploads with a Pinecone or Google key still take such a file from your disk; that is
+  being changed.
 - **`code-intel review --backend codex` has no shell any more.** It ran commands to read the change, and such a command could
   read your other files and see your tokens. Now it reads the change with three tools of code-intel's own, which look
   nowhere else. It needs codex 0.147 or newer.
