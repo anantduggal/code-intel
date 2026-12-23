@@ -15,7 +15,7 @@ from functools import wraps
 import click
 
 from code_intel.git_settings import for_reading
-from code_intel.repo_top import ANSWERS, STANDS, Stands, as_meant
+from code_intel.repo_top import ANY_GRAPH, as_meant
 
 
 @dataclass(frozen=True)
@@ -24,7 +24,7 @@ class _Row:
     at: str  # "module:command"
     summary: str  # the first sentence of the command's help, up to where click ends it
     options: tuple[str, ...] = ()  # "module:function": another feature's option on this command, added in this order
-    stands: Stands = ANSWERS
+    any_graph: bool = False  # it does not answer from the graph: another repository's in its place is no obstacle
 
 
 _ROWS = (
@@ -36,7 +36,7 @@ _ROWS = (
         "code_intel.cli:build",
         "Build the code graph of a repository into .code-intel/ (or --db): parse, resolve, analyse, index.",
         ("code_intel.scip.cli:add_scip_option",),
-        stands=Stands(writes=True, any_graph=True),
+        any_graph=True,
     ),
     _Row(
         "callers",
@@ -64,12 +64,7 @@ _ROWS = (
         "code_intel.cli_graph.commands:diff_impact",
         "Blast radius of a diff: changed symbols, dependents by tier, callers outside the diff, tests to run.",
     ),
-    _Row(
-        "docs",
-        "code_intel.cli:docs",
-        "Write Markdown docs for the indexed repo: one page per module plus an index.",
-        stands=Stands(writes=True),
-    ),
+    _Row("docs", "code_intel.cli:docs", "Write Markdown docs for the indexed repo: one page per module plus an index."),
     _Row(
         "explore",
         "code_intel.explorer.command:explore",
@@ -138,7 +133,7 @@ _ROWS = (
         "code_intel.agent.setup_cli:setup",
         "Connect this repository's graph to coding agents: register the MCP server and write the trigger rules.",
         ("code_intel.review.cli:add_review_option", "code_intel.skills.cli:add_skills_option"),
-        stands=Stands(writes=True, any_graph=True),
+        any_graph=True,
     ),
     _Row(
         "sites",
@@ -155,12 +150,7 @@ _ROWS = (
         "code_intel.freshness.commands:status",
         "Show how fresh the graph is: revision vs HEAD, lag, Layer-2 state, build activity, update times.",
     ),
-    _Row(
-        "synthesize",
-        "code_intel.cli:synthesize",
-        "Generate feature documentation from a PR, commit range, or recent changes.",
-        stands=Stands(writes=True),
-    ),
+    _Row("synthesize", "code_intel.cli:synthesize", "Generate feature documentation from a PR, commit range, or recent changes."),
     _Row(
         "tests-for",
         "code_intel.advanced.cli:tests_for_cmd",
@@ -220,7 +210,7 @@ class _Group(click.Group):
 
     def resolve_command(self, ctx: click.Context, args: list[str]) -> tuple[str | None, click.Command | None, list[str]]:
         name, command, rest = super().resolve_command(ctx, args)
-        ctx.meta[STANDS] = next((row.stands for row in _ROWS if row.name == name), ANSWERS)
+        ctx.meta[ANY_GRAPH] = any(row.name == name and row.any_graph for row in _ROWS)
         return name, command, rest
 
 

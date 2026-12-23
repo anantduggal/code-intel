@@ -48,18 +48,18 @@ from code_intel.repo_top import graph_meant, how_to_build, refuse_another, repos
 def cli(db: str | None, repo: str | None, verbose: bool) -> None:
     """Start the code-intelligence MCP server over stdio transport."""
     named = Path(repo).resolve() if repo else None
-    given, db = db, db or str(graph_meant(named or Path.cwd())[1])
+    given, db = db, db or str(graph_meant(named or Path.cwd(), by_repo=True)[1])
     db_path = resolve_graph(db)  # the published revision (or the legacy layout)
     if not db_path.exists():
         click.echo(
-            f"Error: Database not found at '{db_path}'.\nRun `code-intel build` first to create the graph.",
+            f"Error: Database not found at '{db_path}'.\nRun `{how_to_build(db)}` first to create the graph.",
             err=True,
         )
         sys.exit(1)
     state = state_dir_of(db_path.resolve())
     if given and state.name == ".code-intel" and (state.parent / ".git").exists():  # `code-intel setup` writes the path, no person
         meant = repository_of(named) if named else state.parent
-        refuse_another(meant, db, how_to_build(state / "graph.db"))
+        refuse_another(meant, db, how_to_build(state / "graph.db"), by_repo=True)
 
     with for_reading():
         mcp = create_mcp_server(Path(db), verbose=verbose, repo_path=repo)  # follows the published revision (hot reload)

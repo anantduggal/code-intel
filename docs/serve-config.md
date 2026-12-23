@@ -11,11 +11,11 @@ it was built from as follows.
 | environment | `CODE_INTEL_DB=/data/shop/.code-intel/graph.db python -P -m code_intel.mcp.server` |
 | default | the graph of `--repo` or `CODE_INTEL_REPO`, else the one of the repository you stand in |
 
-The flag wins over the environment variable. The commands find their graph the same way, and read `CODE_INTEL_REPO`, too, as if you
-stood in that repository; `build`, `setup`, `docs` and `synthesize`, which write, go by the folder you stand in.
+The flag wins over the environment variable. The commands find their graph the same way, but for the two variables: only `serve`,
+`explore` and the stdio server read `CODE_INTEL_REPO`, so that setting it for a server does not move what you type elsewhere.
 
 A graph says which repository it is of. One of another project in this repository's place is not answered from: the server and the
-commands stop, name both and say what to type. `--repo OTHER` says that the other one is meant.
+commands stop, name both and say what to type.
 
 ## The repository: `--repo`, `CODE_INTEL_REPO` or the build manifest
 

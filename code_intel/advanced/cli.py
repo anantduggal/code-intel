@@ -20,7 +20,7 @@ import click
 
 from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET
 from code_intel.freshness.revisions import graph_dir
-from code_intel.repo_top import CODE, CODE_OR_FOLDER
+from code_intel.repo_top import CODE, CODE_OR_FOLDER, how_to_build
 
 _DEFAULT_DB = ".code-intel/graph.db"
 
@@ -31,7 +31,7 @@ def _open(db: str):
 
     path = resolve_graph(db)  # the published revision (or the legacy layout)
     if not path.exists():
-        click.echo(f"Error: no graph at '{db}'. Run `code-intel build` first (or pass --db).", err=True)
+        click.echo(f"Error: no graph at '{db}'. Run `{how_to_build(db)}` first (or pass --db).", err=True)
         sys.exit(1)
     adapter = KuzuAdapter(path)
     adapter.init_db(read_only=True)

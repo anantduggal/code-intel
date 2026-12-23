@@ -7,7 +7,6 @@ import os
 import shlex
 import subprocess
 import tomllib
-from dataclasses import dataclass
 from pathlib import Path
 
 import click
@@ -15,7 +14,6 @@ from click.core import ParameterSource
 
 DEFAULT_DB = ".code-intel/graph.db"
 CONFIG_FILENAME = ".code-intel.toml"
-REPO_VARIABLE = "CODE_INTEL_REPO"
 
 
 def top_of(folder: Path) -> Path:
@@ -115,16 +113,18 @@ def how_to_build(db: str | Path, repository: Path | None = None) -> str:
     place = Path(db).absolute()
     repository = repository or (place.parent.parent if place.parent.name == Path(DEFAULT_DB).parent.name else None)
     its_own = repository is not None and place == repository.absolute() / DEFAULT_DB
-    repo = "" if repository == Path.cwd() else f" --repo {shlex.quote(str(repository))}" if repository else " --repo <repo>"
+    repo = "" if repository == repository_of(Path.cwd()) else f" --repo {shlex.quote(str(repository))}" if repository else " --repo <repo>"
     return f"code-intel build{repo}" + ("" if its_own else f" --db {shlex.quote(str(db))}")
 
 
-def refuse_another(repository: Path, db: str | Path, build: str) -> None:
-    """Stop where the graph at *db* says that it is of another project than the *repository*; *build*: what to type then."""
+def refuse_another(repository: Path, db: str | Path, build: str, *, by_repo: bool = False) -> None:
+    """Stop where the graph at *db* says that it is of another project than the *repository*. *build*: what to type then; *by_repo*:
+    ``--repo`` says that the other one is meant, else a typed ``--db``."""
     if other := not_of(repository, db):
+        meant = f"--repo {shlex.quote(other)}" if by_repo else f"--db {shlex.quote(str(db))}"
         raise click.ClickException(
             f"the graph in {Path(db).parent} is of another repository, {other}, not of {repository}.\n"
-            f"  Next: {build}, or say that the other one is meant: --repo {shlex.quote(other)}"
+            f"  Next: {build}, or say that the other one is meant: {meant}"
         )
 
 
@@ -140,48 +140,41 @@ class CodeName(click.types.StringParamType):
 CODE, CODE_OR_FOLDER = CodeName(), CodeName(folders=True)
 
 
-@dataclass(frozen=True)
-class Stands:
-    """What a command is, for :func:`as_meant`."""
-
-    writes: bool = False  # where one stands: CODE_INTEL_REPO, which names the repository to answer about, does not move it
-    any_graph: bool = False  # it does not answer from the graph: another repository's in its place is no obstacle
+ANY_GRAPH = "code_intel.any_graph"  # where the command group keeps, for the command that it calls, whether any graph will do
 
 
-ANSWERS = Stands()  # it answers from a graph
-STANDS = "code_intel.stands"  # where the command group keeps it for the command that it calls
-
-
-def graph_meant(folder: Path, *, any_graph: bool = False) -> tuple[Path, Path]:
+def graph_meant(folder: Path, *, any_graph: bool = False, by_repo: bool = False) -> tuple[Path, Path]:
     """The repository that *folder* is in, and the nearest graph in it. The one place that chooses them, for the commands and the MCP
     server. A graph that says it is of another project is refused, but for *any_graph*."""
     repository = repository_of(folder)
     db = graph_of(folder, repository)
     if not any_graph:
-        refuse_another(repository, db, "code-intel build" if folder == Path.cwd() else how_to_build(db, repository))
+        refuse_another(repository, db, "code-intel build" if folder == Path.cwd() else how_to_build(db, repository), by_repo=by_repo)
     return repository, db
 
 
 def as_meant(ctx: click.Context) -> dict[str, object]:
     """What the parameters of a command mean from where one stands, those that mean something else than they say. It is worked out when all
     of them are read, so their order does not matter: the repository, then its graph, then the names that are files here."""
-    stands, given = ctx.meta.get(STANDS), ctx.params
-    if not isinstance(stands, Stands) or not given.keys() & {"repo", "db"}:
+    any_graph, given, source = ctx.meta.get(ANY_GRAPH), ctx.params, ctx.get_parameter_source
+    if any_graph is None or not given.keys() & {"repo", "db"}:
         return {}
     here = Path.cwd()
-    typed = given.get("repo") if ctx.get_parameter_source("repo") is ParameterSource.COMMANDLINE else None
-    named = typed or (os.environ.get(REPO_VARIABLE) if "db" in given and not stands.writes else None)
-    folder = Path(str(named)).resolve() if named else here
+    # a command that reads the environment says so where it declares the option
+    named = source("repo") in (ParameterSource.COMMANDLINE, ParameterSource.ENVIRONMENT)
+    folder = Path(str(given["repo"])).resolve() if named else here
     out: dict[str, object] = {}
-    if "db" in given and ctx.get_parameter_source("db") is ParameterSource.DEFAULT:
-        repository, db = graph_meant(folder, any_graph=stands.any_graph)
+    if "db" in given and source("db") is ParameterSource.DEFAULT:
+        repository, db = graph_meant(folder, any_graph=any_graph)
+        its_own = True
         if db != here / DEFAULT_DB:
             out["db"] = str(db)
-    else:
+    else:  # a graph that is typed is that of the repository in which it lies
         repository = repository_of(folder)
-    if not typed and str(given.get("repo")) == "." and repository != here:
+        its_own = "db" not in given or repository_of(Path(os.path.abspath(str(given["db"]))).parent) == repository
+    if not named and str(given.get("repo")) == "." and repository != here:
         out["repo"] = type(given["repo"])(repository)
-    if repository_of(here) == repository:
+    if its_own and repository_of(here) == repository:
         for param in ctx.command.params:
             if isinstance(param.type, CodeName) and (value := given[str(param.name)]):
                 words = [_from_here(here, repository, w, param.type.folders) for w in (value if isinstance(value, tuple) else (value,))]

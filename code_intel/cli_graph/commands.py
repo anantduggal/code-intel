@@ -15,7 +15,7 @@ from typing import Any
 
 import click
 
-from code_intel.repo_top import CODE, CODE_OR_FOLDER
+from code_intel.repo_top import CODE, CODE_OR_FOLDER, how_to_build
 
 _DEFAULT_DB = ".code-intel/graph.db"
 EXIT_AMBIGUOUS = 2
@@ -27,7 +27,7 @@ def open_graph(db: str) -> Any:
 
     db_path = resolve_graph(db)  # the published revision (or the legacy layout)
     if not db_path.exists():
-        click.echo(f"Error: no graph at '{db}'. Run `code-intel build` first (or pass --db).", err=True)
+        click.echo(f"Error: no graph at '{db}'. Run `{how_to_build(db)}` first (or pass --db).", err=True)
         sys.exit(1)
     adapter = KuzuAdapter(db_path)
     adapter.init_db(read_only=True)

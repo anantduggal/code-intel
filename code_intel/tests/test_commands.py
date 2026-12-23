@@ -221,19 +221,37 @@ def _serve(folder: Path, *how: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(server, cwd=folder, capture_output=True, text=True, input="", timeout=60)
 
 
-def test_the_repository_that_the_environment_names_is_as_good_as_the_folder(shop, other, monkeypatch) -> None:
-    """``CODE_INTEL_REPO`` names the one to answer about; it does not move a command that writes."""
+def test_only_what_declares_it_reads_the_repository_from_the_environment(shop, other, monkeypatch) -> None:
+    """``CODE_INTEL_REPO`` is set for a server. An everyday command, a check before a push above all, stays with the folder it is typed in."""
     _type(shop, "build")
     _type(other, "build")
+    monkeypatch.chdir(shop / "shop")
+    without = {row.name: _reaches(row.name) for row in _ROWS}
     monkeypatch.setenv("CODE_INTEL_REPO", str(other))
-    assert "elsewhere" in _type(shop, "callers", "total") and "app.py" in _type(shop / "shop", "overview")
-    assert "routes.py" in _type(shop, "callers", "total", "--repo", str(shop))  # what is typed counts first
-    published = (other / ".code-intel" / "CURRENT").read_text()
-    _type(shop, "build")
-    assert (other / ".code-intel" / "CURRENT").read_text() == published
+    moved = {name for name, given in without.items() if _reaches(name) != given}
+    assert (
+        moved == {row.name for row in _ROWS for p in cli.commands[row.name].params if p.name == "repo" and p.envvar} == {"serve", "explore"}
+    )
+    assert _reaches("serve")["db"] == str(other / ".code-intel" / "graph.db")
+    assert "routes.py" in _type(shop, "callers", "total")
     assert _serve(shop).returncode == 0
     shutil.rmtree(other / ".code-intel")
     assert str(other) in _serve(shop).stderr and _serve(shop).returncode == 1  # not this folder's in its place
+
+
+def test_a_file_that_lies_here_is_not_meant_in_a_graph_that_is_of_another_repository(shop, other) -> None:
+    """``--db`` is typed: only its place says whose graph it is."""
+    _type(shop, "build")
+    _type(other, "build")
+    below = shop / "shop" / "api"
+    (below / "app.py").write_text("")
+    inside = shop / "vendor" / "other"  # a repository of its own in this one
+    shutil.copytree(other, inside)
+    assert "elsewhere" in _type(below, "dead", "app.py", "--db", str(inside / ".code-intel" / "graph.db"))
+    far = str(other / ".code-intel" / "graph.db")
+    assert "app.py" in _type(below, "overview", "app.py", "--db", far) and "elsewhere" in _type(below, "dead", "app.py", "--db", far)
+    own = "../../.code-intel/graph.db"
+    assert _type(below, "impact", "../cart.py", "--db", own) == _type(shop, "impact", "shop/cart.py")
 
 
 def test_the_server_finds_the_graph_as_the_commands_do(shop) -> None:
@@ -250,6 +268,8 @@ def test_a_graph_that_says_it_is_of_another_repository_is_not_answered_from(shop
         for words in (["callers", "total"], ["overview"], ["status"], ["check"]):
             said = _refused(folder, *words)
             assert str(other) in said and f"not of {shop}" in said and "Next: code-intel build, or" in said, words
+            typed = shlex.split(said.rpartition("meant: ")[2])
+            assert _type(folder, *words, *typed) and typed[0] == "--db"  # what it says can be typed for each
     assert "elsewhere" in _type(shop, "callers", "total", "--db", ".code-intel/graph.db")  # typed
     typed = ["--db", ".code-intel/graph.db"]  # as `setup` registers it
     for how, code in ((typed, 1), ([*typed, "--repo", str(shop)], 1), ([], 1), ([*typed, "--repo", str(other)], 0)):
@@ -423,6 +443,10 @@ def test_what_to_type_for_a_graph_is_as_short_as_it_is_true(shop, other) -> None
         (shop / "shop", ["docs", "--repo", str(other)], f"Next: build it first: code-intel build --repo {other}\n"),
         (shop, ["docs", "--db", "far/graph.db"], "Next: build it first: code-intel build --db far/graph.db\n"),
         (shop, ["explore", "--db", "/far/graph.db"], "Next: build it first: code-intel build --repo <repo> --db /far/graph.db\n"),
+        (shop / "shop", ["docs"], "Next: build it first: code-intel build\n"),
+        (shop / "shop", ["callers", "total"], "Run `code-intel build` first (or pass --db).\n"),
+        (shop, ["callers", "total", "--repo", str(other)], f"Run `code-intel build --repo {other}` first (or pass --db).\n"),
+        (shop, ["why", "total", "--repo", str(other)], f"Run `code-intel build --repo {other}` first (or pass --db).\n"),
     ):
         assert _refused(folder, *words).endswith(said), words
     assert _type(shop, "setup", "--agents", "claude").endswith("build it with: code-intel build\n")
