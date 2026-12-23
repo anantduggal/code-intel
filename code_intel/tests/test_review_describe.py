@@ -152,6 +152,35 @@ def test_tests_claims(shop):
     assert any("`test_round_digits`" in t and "not in the repository" in t for t in titles)
 
 
+@pytest.mark.parametrize(
+    ("named", "looked_for"),
+    [
+        ("`test_orders.py`", ["test_orders.py"]),
+        ("`./tests/test_orders.py`", ["tests/test_orders.py"]),
+        ("code_intel/tests/test_orders.py::test_total", ["code_intel/tests/test_orders.py::test_total"]),
+        ("tests/test_orders.py::TestCart::test_total", ["tests/test_orders.py::TestCart::test_total"]),
+        ("`orders_test.py`, pkg/orders_test.py.", ["orders_test.py", "pkg/orders_test.py"]),
+        ("tests/helpers.py", ["tests/helpers.py"]),
+        ("`test_total` and TestCart.test_total()", ["test_total", "test_total"]),
+        ("https://example.com/shop/blob/main/tests/test_orders.py", ["tests/test_orders.py"]),
+        ("https://example.com/shop/blob/main/test_orders.py", []),  # a link says itself where it leads
+        ("test_orders.pyc", []),
+    ],
+)
+def test_a_test_file_is_read_with_its_whole_name(named, looked_for):
+    [claim] = parse(f"Tests added: {named}", "test").claims
+    assert claim.targets == looked_for
+
+
+@pytest.mark.parametrize("name", ["test_orders.py", "tests/test_orders.py", "tests/test_orders.py::test_order_total", "test_order_total"])
+def test_a_named_test_that_is_there_is_not_missed(shop, name):
+    report = _break_round_price(shop)
+    assert [f.title for f in _desc(report, f"`round_price` takes digits. `{name}` holds it.") if "is not in the repository" in f.title] == []
+    gone = name.replace("orders", "gone") if name.endswith(".py") else f"{name}_gone"
+    [found] = [f for f in _desc(report, f"`round_price` takes digits. `{gone}` holds it.") if f.rule == "description-tests"]
+    assert f"names the test `{gone}`, which is not in the repository" in found.title
+
+
 GUARD = "    value = value or 0\n"
 
 
