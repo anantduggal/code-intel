@@ -1,0 +1,2 @@
+Dead code follows the REFERENCES links as it follows calls: a constant that live code reads, or a function that is only passed
+on, is in use. The graph says of each symbol whether it is dead, and said so of these.
