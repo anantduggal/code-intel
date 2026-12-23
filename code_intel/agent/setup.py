@@ -105,7 +105,7 @@ def served_tools(env: dict[str, str] | None = None) -> list[str]:
 def rules_block(tools: Iterable[str], db: str, grep_hook: bool = False) -> str:
     """The managed rules block (markers included) for the tools that are served."""
     on = set(tools)
-    where = "" if db == DEFAULT_DB else f" --repo . --db {db}"
+    where = "" if db == DEFAULT_DB else f" --repo . --db {shlex.quote(db)}"
     lines = [
         BLOCK_START,
         "## Code navigation: use the code-intel graph",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import tomllib
 from dataclasses import dataclass
@@ -111,11 +112,11 @@ def _git(folder: Path, *args: str) -> str | None:
 def how_to_build(db: str | Path, repository: Path | None = None) -> str:
     """What to type for a graph at *db*, as short as it is true: the place of a repository's own graph needs no ``--db``, and the
     repository one stands in no ``--repo``. Without a *repository* the place says it."""
-    state = Path(db).absolute().parent
-    repository = repository or (state.parent if state.name == Path(DEFAULT_DB).parent.name else None)
-    its_own = repository is not None and state == repository.absolute() / Path(DEFAULT_DB).parent
-    repo = f" --repo {repository or '<repo>'}" if repository != Path.cwd() else ""
-    return f"code-intel build{repo}" + ("" if its_own else f" --db {db}")
+    place = Path(db).absolute()
+    repository = repository or (place.parent.parent if place.parent.name == Path(DEFAULT_DB).parent.name else None)
+    its_own = repository is not None and place == repository.absolute() / DEFAULT_DB
+    repo = "" if repository == Path.cwd() else f" --repo {shlex.quote(str(repository))}" if repository else " --repo <repo>"
+    return f"code-intel build{repo}" + ("" if its_own else f" --db {shlex.quote(str(db))}")
 
 
 def refuse_another(repository: Path, db: str | Path, build: str) -> None:
@@ -123,7 +124,7 @@ def refuse_another(repository: Path, db: str | Path, build: str) -> None:
     if other := not_of(repository, db):
         raise click.ClickException(
             f"the graph in {Path(db).parent} is of another repository, {other}, not of {repository}.\n"
-            f"  Next: {build}, or say that the other one is meant: --repo {other}"
+            f"  Next: {build}, or say that the other one is meant: --repo {shlex.quote(other)}"
         )
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pkgutil
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -427,6 +428,26 @@ def test_what_to_type_for_a_graph_is_as_short_as_it_is_true(shop, other) -> None
     assert _type(shop, "setup", "--agents", "claude").endswith("build it with: code-intel build\n")
     assert _type(shop, "setup", "--agents", "claude", "--repo", str(other)).endswith(f"build it with: code-intel build --repo {other}\n")
     assert "rebuild it: `code-intel build`." in (shop / "CLAUDE.md").read_text()
+    said = _type(shop, "setup", "--agents", "claude", "--db", ".code-intel/team.db").strip()
+    assert said.endswith(f"build it with: code-intel build --db {shop}/.code-intel/team.db")
+    _type(shop, *said.rpartition("code-intel ")[2].split())
+    assert "routes.py" in _type(shop, "callers", "total", "--db", ".code-intel/team.db")  # what it says makes the graph that it is about
+
+
+def test_what_to_type_can_be_typed(shop, git_repo) -> None:
+    """With a space in a name, too: a shell reads it as it is meant."""
+    bills = git_repo("shop bills")
+    bills.write("bill.py", "def total(items):\n    return 0\n\n\ndef quote(items):\n    return total(items)\n")
+    bills.commit("bills")
+    said = [
+        _refused(shop, "docs", "--repo", "../shop bills"),
+        _refused(shop, "docs", "--db", "../my files/graph.db"),
+        _type(shop, "setup", "--dry-run", "--repo", str(bills.path)),
+    ]
+    typed = [shlex.split(text.rpartition("code-intel ")[2]) for text in said]
+    assert typed == [["build", "--repo", str(bills.path)], ["build", "--db", "../my files/graph.db"], ["build", "--repo", str(bills.path)]]
+    _type(shop, *typed[0])
+    assert "bill.py" in _type(shop, "callers", "total", "--repo", "../shop bills")
 
 
 def test_setup_says_in_which_folder_it_writes(shop) -> None:
