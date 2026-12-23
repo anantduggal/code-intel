@@ -59,15 +59,20 @@ def graph_is_current(
     digest: str | None,
     scan: ScanContext,
     head: str | None = None,
+    *,
+    for_a_question: bool = False,
 ) -> bool:
     """True when the stored graph already is what a build would produce: same commit(s), same inputs, same files.
+    ``for_a_question``: also one that lacks the answer of a type checker that gave none twice in a row. A build asks it each time, a
+    question does not wait for it again until something changes.
 
     Every file that the graph was made from is compared with what the stored build read of it (``source_states``), so
     whether the edits are committed makes no difference. The commit counts for the history: what changed together.
     """
     if not digest or manifest.inputs_digest != digest:
         return False
-    if manifest.checkers != checker.asked():  # one was asked and gave no answer: its links are missing
+    silent = manifest.silent if for_a_question else []
+    if sorted([*manifest.checkers, *silent]) != checker.asked():  # one was asked and gave no answer: its links are missing
         return False
     if manifest.repo_root != str(repo_path.resolve()):  # the project was moved or copied, and the graph with it
         return False
@@ -209,8 +214,11 @@ def matching_revision(
     config: Path | None,
     no_language: tuple[str, ...],
     status: WorktreeStatus | None,
+    *,
+    for_a_question: bool = False,
 ) -> Path | None:
     """The first of ``candidates`` (stored graph directories) that already is what this build would produce, if any.
+    ``for_a_question``: see :func:`graph_is_current`.
 
     It runs before anything is locked, staged or copied. refresh() would find the published graph current too, but
     only after staging, and the build would then publish an identical copy.
@@ -231,6 +239,6 @@ def matching_revision(
         manifest = BuildManifest.load(path)
         if manifest is None or manifest.path_filter != scan.fingerprint():
             continue
-        if graph_is_current(repo_path, path / DATABASE, frontend_root, manifest, digest, scan, status.head):
+        if graph_is_current(repo_path, path / DATABASE, frontend_root, manifest, digest, scan, status.head, for_a_question=for_a_question):
             return path
     return None

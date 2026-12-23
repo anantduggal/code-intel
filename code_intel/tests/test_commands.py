@@ -156,8 +156,8 @@ def test_a_graph_that_lies_in_the_folder_itself_is_the_one_that_is_meant(shop) -
     below = shop / "shop" / "api"
     (shop / "shop" / "other.py").write_text("from shop.cart import total\n\n\ndef late(items):\n    return total(items)\n")
     subprocess.run(["git", "add", "-A"], cwd=shop, check=True)
-    _type(shop, "build", "--db", str(below / ".code-intel" / "graph.db"))
-    assert "late" in _type(below, "callers", "total") and "late" not in _type(shop, "callers", "total")
+    _type(shop, "build", "--db", str(below / ".code-intel" / "graph.db"), "--exclude", "shop/other.py")
+    assert "late" not in _type(below, "callers", "total") and "late" in _type(shop, "callers", "total")
 
 
 def test_the_graph_of_another_repository_never_takes_the_place_of_this_one(shop, tmp_path) -> None:
@@ -436,17 +436,32 @@ def test_no_help_shows_the_insides_of_the_program(shop, monkeypatch) -> None:
         assert not re.search(r"bound method|PosixPath|<function|object at 0x|" + re.escape(str(shop)), said.output), row.name
 
 
+def test_the_first_question_builds_the_graph_of_the_repository_that_is_meant(shop, other) -> None:
+    for folder, words, quoted in (
+        (shop / "shop", ["callers", "total"], "routes.py"),
+        (shop, ["callers", "total", "--repo", str(other)], "elsewhere"),
+        (shop, ["why", "total", "--repo", str(other)], "app.py"),
+        (shop / "shop", ["docs", "--repo", str(other)], f"to {other}/docs"),
+        (shop / "shop", ["docs"], f"to {shop}/docs"),
+    ):
+        assert quoted in _type(folder, *words), words
+    assert not (shop / ".code-intel").exists() and not (other / ".code-intel").exists()  # nobody asked for one there
+
+
 def test_what_to_type_for_a_graph_is_as_short_as_it_is_true(shop, other) -> None:
-    for folder, words, said in (
-        (shop, ["docs"], "Next: build it first: code-intel build\n"),
-        (shop, ["explore"], "Next: build it first: code-intel build\n"),
-        (shop / "shop", ["docs", "--repo", str(other)], f"Next: build it first: code-intel build --repo {other}\n"),
+    for folder, words, said in (  # a graph that is named and not there: nothing says whose it is to be
         (shop, ["docs", "--db", "far/graph.db"], "Next: build it first: code-intel build --db far/graph.db\n"),
         (shop, ["explore", "--db", "/far/graph.db"], "Next: build it first: code-intel build --repo <repo> --db /far/graph.db\n"),
-        (shop / "shop", ["docs"], "Next: build it first: code-intel build\n"),
-        (shop / "shop", ["callers", "total"], "Run `code-intel build` first (or pass --db).\n"),
-        (shop, ["callers", "total", "--repo", str(other)], f"Run `code-intel build --repo {other}` first (or pass --db).\n"),
-        (shop, ["why", "total", "--repo", str(other)], f"Run `code-intel build --repo {other}` first (or pass --db).\n"),
+        (
+            shop / "shop",
+            ["callers", "total", "--db", "far/graph.db"],
+            "Run `code-intel build --repo <repo> --db far/graph.db` first (or pass --db).\n",
+        ),
+        (
+            shop,
+            ["why", "total", "--db", "/far/graph.db"],
+            "Run `code-intel build --repo <repo> --db /far/graph.db` first (or pass --db).\n",
+        ),
     ):
         assert _refused(folder, *words).endswith(said), words
     assert _type(shop, "setup", "--agents", "claude").endswith("build it with: code-intel build\n")
@@ -464,7 +479,7 @@ def test_what_to_type_can_be_typed(shop, git_repo) -> None:
     bills.write("bill.py", "def total(items):\n    return 0\n\n\ndef quote(items):\n    return total(items)\n")
     bills.commit("bills")
     said = [
-        _refused(shop, "docs", "--repo", "../shop bills"),
+        _type(shop, "setup", "--agents", "claude", "--repo", "../shop bills"),
         _refused(shop, "docs", "--db", "../my files/graph.db"),
         _type(shop, "setup", "--dry-run", "--repo", str(bills.path)),
     ]

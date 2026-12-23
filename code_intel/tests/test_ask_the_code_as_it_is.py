@@ -19,6 +19,7 @@ from code_intel.cli import cli
 from code_intel.freshness.ask import ASKS, up_to_date
 from code_intel.freshness.revisions import RevisionStore, graph_dir
 from code_intel.tests.differential import Repo, as_it_was, build, load_search, stored_db_diff
+from pipeline.checker import native_program
 from pipeline.fingerprint import resolve_repo_root
 
 SHOP = {
@@ -53,8 +54,8 @@ def _db(repo: Repo) -> Path:
     return repo.path / ".code-intel" / "graph.db"
 
 
-def _callers(symbol: str, *extra: str) -> set[str]:
-    asked = CliRunner().invoke(cli, ["callers", f"{symbol}:Function", "--json", *extra], catch_exceptions=False)
+def _callers(symbol: str, *extra: str, kind: str = "Function") -> set[str]:
+    asked = CliRunner().invoke(cli, ["callers", f"{symbol}:{kind}", "--json", *extra], catch_exceptions=False)
     assert asked.exit_code == 0, asked.output
     return {row["name"] for row in json.loads(asked.stdout)["callers"]}
 
@@ -159,6 +160,29 @@ def test_nothing_is_built_while_nothing_changes(repo: Repo, monkeypatch: pytest.
     _no_build(monkeypatch)
     for _ in range(2):
         assert _callers("shop/cart.py:total") == {"quote"}
+
+
+@pytest.mark.skipif(native_program("python") is None, reason="pyrefly is not installed")
+@pytest.mark.skipif(sys.platform == "win32", reason="the program that is killed here is a shell script")
+def test_a_type_checker_that_never_answers_holds_up_one_question(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    program = tmp_path / "killed"
+    program.write_text("#!/bin/sh\nkill -9 $$\n")
+    program.chmod(0o755)
+    repo.write(
+        "shop/typed.py", "class Cart:\n    def pay(self): ...\n\n\ndef pay_all(carts: list[list[Cart]]):\n    (carts[0][0] or None).pay()\n"
+    )
+    monkeypatch.setenv("CODE_INTEL_CHECKER", "1")
+    with monkeypatch.context() as dying:
+        dying.setattr("pipeline.languages.python_checker.native_program", lambda language: program)
+        build(repo.path, _db(repo), incremental=False)
+        assert _callers("shop/typed.py:Cart.pay", kind="Method") == set()  # it is asked once more, as it may have been killed by chance
+        with monkeypatch.context() as asked_again:
+            _no_build(asked_again)
+            for _ in range(2):
+                assert _callers("shop/tax.py:rate") == {"total"}
+        build(repo.path, _db(repo), incremental=True)
+    build(repo.path, _db(repo), incremental=True)  # it answers again: a build asks it each time, though nothing was edited
+    assert _callers("shop/typed.py:Cart.pay", kind="Method") == {"pay_all"}
 
 
 def test_a_question_says_why_it_builds(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:

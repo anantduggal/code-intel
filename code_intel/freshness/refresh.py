@@ -908,6 +908,7 @@ def _write_search_and_manifest(
     manifest.path_filter = scan.fingerprint()
     manifest.languages_off = sorted(disabled)
     manifest.checkers, manifest.unanswered = checker.answered(work.graph), checker.unanswered(work.graph)
+    manifest.silent = [each for each in manifest.unanswered if each in work.manifest.unanswered]
     manifest.inputs_digest = digest
     manifest.looked_for = noted().merge(work.manifest.looked_for)
     manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, work.manifest.read_files)

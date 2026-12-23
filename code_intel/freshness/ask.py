@@ -56,7 +56,8 @@ def from_the_code_as_it_is(command: Callable[P, R]) -> Callable[P, R]:
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
         db = kwargs.get("db") or Path(str(kwargs["repo"]), STATE_DIR, DATABASE)
         given = click.get_current_context().get_parameter_source("repo") not in (None, ParameterSource.DEFAULT)
-        kwargs["db"] = str(up_to_date(str(db), str(kwargs["repo"]) if given else None))
+        found = up_to_date(str(db), str(kwargs["repo"]) if given else None)
+        kwargs["db"] = str(found if found.exists() else db)  # of a graph that is not there the command speaks as it was typed
         return command(*args, **kwargs)
 
     setattr(wrapper, ASKS, True)
@@ -154,7 +155,9 @@ def _given(options: BuildOptions) -> tuple[str, tuple[str, ...], Path | None, Pa
 
 def _is_current(store: RevisionStore, root: Path, options: BuildOptions) -> bool:
     current = store.input_dir()
-    return current is not None and matching_revision(root, [current], *_given(options), worktree_status(root)) is not None
+    if current is None:
+        return False
+    return matching_revision(root, [current], *_given(options), worktree_status(root), for_a_question=True) is not None
 
 
 def _update(home: Path, root: Path, options: BuildOptions, last: Path | None) -> None:

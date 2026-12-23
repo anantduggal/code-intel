@@ -62,6 +62,8 @@ class BuildManifest:
     checkers: list[str] = field(default_factory=list)
     # Those that were asked and gave no answer: the next update asks these first, about the whole project.
     unanswered: list[str] = field(default_factory=list)
+    # Those of them that had given none to the build before either: a question does not wait for them again until something changes.
+    silent: list[str] = field(default_factory=list)
     # Files left out per pattern, by repo side ("be"/"fe").
     excluded: dict[str, dict[str, int]] = field(default_factory=dict)
     # Digest of the build's non-git inputs (tool version, config file, patterns, frontend, disabled
