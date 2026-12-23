@@ -421,3 +421,11 @@ def test_through_a_variable_it_is_asked_about_the_value_and_the_link_has_the_pla
     [link] = graph.get_edges(edge_type=EdgeType.CALLS)
     assert link.target_id == "lib.py:Box.total:Method" and link.metadata is not None
     assert (link.metadata["via_alias"], link.metadata["call_at"]) == ("run", [6, 16])
+
+
+def test_what_it_says_of_one_value_does_not_decide_for_a_variable_that_can_hold_another(tmp_path):
+    app = "from lib import Cart\n\n\ndef use(x, y, some):\n    run = x.total\n    if some:\n        run = y.total\n    return run()\n"
+    said = Answers({("app.py", 5, 12): [TOTAL], ("app.py", 7, 16): [BOX_TOTAL]})
+    assert _calls(tmp_path / "repo", said, app) == {"Cart.total": MAY_RUN, "Box.total": MAY_RUN}
+    known = "from lib import Cart\n\n\ndef use(x, run=None):\n    if run is None:\n        run = x.total\n    return run()\n"
+    assert _calls(tmp_path / "given", Answers({("app.py", 6, 16): [TOTAL]}), known) == {"Cart.total": MAY_RUN}  # or what is handed in
