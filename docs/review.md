@@ -143,7 +143,9 @@ issues only.
   `claude` CLI. A review that needs the graph, a severity or a second answer (`--fail-on`, `--reach`, `--draws 2`,
   `--checker auto` and others) goes to Claude first, and to Codex where there is no Claude. With `--checker claude` Codex
   reviews and Claude checks. With `--model` alone the reviewer is always Claude. When the chosen reviewer fails, the
-  review stops and says why: it never asks another company's model to review instead. Codex checks a review by Claude where it
+  review stops and says why: it never asks another company's model to review instead. Before that choice Codex is asked for
+  its account, with nothing of the change in the question: where its service takes neither the ChatGPT login nor a renewal of it, Codex is
+  not chosen, neither to review nor to check, and the line that names the readers says so. An API key cannot be asked that way. Codex checks a review by Claude where it
   is installed; `--checker none` with `--backend api` (your key) or `--backend claude` (the CLI) keeps the change with
   Claude.
 - The `claude` CLI runs in restricted mode (CLI 2.1.248 or later): it loads no settings file, neither yours nor the

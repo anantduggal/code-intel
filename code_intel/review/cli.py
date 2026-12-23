@@ -216,6 +216,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         checking,
         first_choice,
         gets_it,
+        login_out,
         ready,
         who_reads,
     )
@@ -226,8 +227,12 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     nothing_more = checker in (None, "none") and draws in (None, 1) and not given - _ASKS_NOTHING_MORE
     # codex checks what Claude wrote, not itself; and who names a model without a backend means Claude, as ever: Claude reviews
     # it, and codex checks it where it is installed
-    if backend == "auto" and checker != "codex" and not (review_model or no_model or dump_units or verify_path):
-        backend = first_choice(nothing_more or checker == "claude")
+    chosen_here = backend == "auto" and checker != "codex" and not (review_model or no_model or dump_units or verify_path)
+    codex_first = chosen_here and (nothing_more or checker == "claude")
+    if chosen_here:
+        backend = first_choice(codex_first)
+        if checker == "claude" and backend != "codex" and login_out():  # Claude was to check codex; now it reviews, and checks as it can
+            checker = None
     review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
     one_call = backend == "codex" and not units and not verify_path  # one model, asked once; both options still add to it
     draws, unnamed = (1 if one_call else 2) if draws is None else draws, checker is None
@@ -290,7 +295,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
 
             _emit(report, answer(report), fmt, out_path, {})
             return
-        click.echo("Note: " + who_reads(backend, review_model, checker, llm_model if llm else ""), err=True)
+        click.echo("Note: " + who_reads(backend, review_model, checker, llm_model if llm else "", codex_first=codex_first), err=True)
     elif llm and not (dump_units or verify_path):
         click.echo("Note: " + gets_it("api", llm_model), err=True)
     report.findings = [f for f in report.findings if f.rule not in rules_off]
@@ -682,7 +687,7 @@ def _checkers(name: str, model: str, backend: str) -> Any:
     other family (Claude checks an OpenAI-family finding, Codex checks the rest); ``codex`` / ``claude``: that one for
     all. A checker that is needed and missing stops the review with the reason (exit 2). Each is named on stderr when it is
     chosen, which is before any of them is asked."""
-    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, NoBackend, codex_complete, gets_it, pick
+    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, NoBackend, codex_complete, gets_it, login_out, pick
 
     told: set[str] = set()
 
@@ -693,6 +698,8 @@ def _checkers(name: str, model: str, backend: str) -> Any:
                 by = CLAUDE_MODEL if backend == "codex" else model
             elif shutil.which("codex") is None:
                 raise NoBackend("checking a finding needs the codex CLI on PATH; --checker none skips stage 4")
+            elif why := login_out():
+                raise NoBackend(f"{why}; --checker claude has Claude check it, where it is installed, and --checker none skips stage 4")
             else:
                 at, complete, by = "codex", codex_complete, CODEX_MODEL
         except NoBackend as exc:
