@@ -485,7 +485,6 @@ def _build_into(
     from code_intel.db import KuzuAdapter
 
     adapter = KuzuAdapter(db_path)
-    adapter.init_db()
     adapter.drop_and_recreate()
 
     # ── Languages: skeleton, then parse → imports → calls for every (repository, plug-in) ──

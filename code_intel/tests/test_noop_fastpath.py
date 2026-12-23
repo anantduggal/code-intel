@@ -110,6 +110,18 @@ def test_a_graph_format_bump_rebuilds_in_full(built, monkeypatch: pytest.MonkeyP
     assert FAST in _build(repo, db, "--incremental").output  # the full build recorded the new format
 
 
+def test_a_graph_of_another_format_is_built_into_a_new_database_file(built, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not into a copy of the old file, where the old graph would stay."""
+    import pipeline
+
+    repo, db = built
+    monkeypatch.setattr(pipeline, "GRAPH_FORMAT", pipeline.GRAPH_FORMAT + 1)
+    _assert_rebuilds(repo, db)
+    fresh = tmp_path / "empty" / "graph.db"
+    _build(repo, fresh)
+    assert (graph_dir(db) / "graph.db").stat().st_size == (graph_dir(fresh) / "graph.db").stat().st_size
+
+
 def test_a_graph_whose_manifest_has_no_format_rebuilds_in_full(built) -> None:
     """A graph built before the format was recorded may be of any older shape."""
     repo, db = built

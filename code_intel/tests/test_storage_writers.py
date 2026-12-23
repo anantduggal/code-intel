@@ -198,3 +198,22 @@ def test_single_file_upsert_never_scans_the_graph(tmp_path, monkeypatch):
         stored = db.find_node("0")
         assert stored is not None and stored[8] == 17
         assert db.query("MATCH ()-[r:CodeRelation]->() RETURN count(r)") == [[1]]
+
+
+def test_a_full_write_over_an_older_database_is_that_of_a_new_file(tmp_path):
+    """Kuzu keeps what it dropped in the file. A full build that starts with a copy of the last graph leaves none of it."""
+    big, small = KnowledgeGraph(), KnowledgeGraph()
+    for graph, count in ((big, 3000), (small, 10)):
+        for i in range(count):
+            graph.add_node(Node(f"{i}", f"name{i}", NodeKind.FUNCTION, "a.py", docstring=f"{i} " * 40))
+    for name, earlier in (("filled_again.db", big), ("new.db", None)):
+        with KuzuAdapter(tmp_path / name) as db:
+            db.init_db()
+            if earlier is not None:
+                db.bulk_load(earlier)
+        with KuzuAdapter(tmp_path / name) as db:
+            db.init_db()
+            db.drop_and_recreate()
+            db.bulk_load(small)
+            assert {row[0] for row in db.query("MATCH (n:CodeNode) RETURN n.id")} == small.node_ids()
+    assert (tmp_path / "filled_again.db").stat().st_size == (tmp_path / "new.db").stat().st_size

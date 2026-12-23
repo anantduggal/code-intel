@@ -1,0 +1,2 @@
+A full build writes its database into a new file. Before, it could empty a copy of the last graph's file and fill it again,
+and what that file had held stayed inside. A graph from before may lie in such a file, so it is built once more.

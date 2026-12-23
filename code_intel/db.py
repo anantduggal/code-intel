@@ -267,14 +267,15 @@ class KuzuAdapter:
         return len(unique)
 
     def drop_and_recreate(self) -> None:
-        """Drop all tables and recreate the schema.
+        """An empty database with the schema, in a new file. What the file held is deleted with it.
 
-        Drops CodeRelation FIRST (FK dependency on CodeNode), then CodeNode.
+        A full build can start with a copy of the last graph. Its tables were dropped and filled again inside that copy,
+        and Kuzu 0.11.3 keeps what it dropped in the file: it held what was left of every graph before.
         """
-        conn = self._get_conn()
-        conn.execute("DROP TABLE IF EXISTS CodeRelation")
-        conn.execute("DROP TABLE IF EXISTS CodeNode")
-        self._create_schema()
+        self.close()
+        for name in (self.path.name, f"{self.path.name}.wal"):
+            self.path.with_name(name).unlink(missing_ok=True)
+        self.init_db()
 
     def query(self, cypher: str, parameters: dict[str, Any] | None = None) -> list[list[Any]]:
         """Execute parameterized Cypher and return results as list of rows."""
