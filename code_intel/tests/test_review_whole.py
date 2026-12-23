@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import tomllib
 from collections import defaultdict
 from pathlib import Path
@@ -408,7 +409,7 @@ def test_two_different_faults_on_one_line_are_both_told(long_change, monkeypatch
         return json.dumps({"issues": [_claim("pkg/a.py", 8, *said) for name, said in shows.items() if name in change]})
 
     drafts = issues_pass(long_change.path, _report(long_change), reads, facts=False)
-    assert [c["what"] for c in drafts.issues] == ["one", "another"]
+    assert [c["what"] for c in drafts.issues] == ["one", "another", "one, told again"]  # what is one, the words do not tell
 
 
 def test_the_worst_of_every_part_stands_before_the_least_of_any(long_change, monkeypatch):
@@ -451,8 +452,45 @@ def test_two_rounds_over_a_long_change_keep_each_place_once(long_change, monkeyp
     monkeypatch.setattr(llm, "room", lambda _model: SIZE)
     say = json.dumps({"issues": [_claim("pkg/a.py", 3, "the same")]})
     asked: list[str] = []
-    drafts = issues_pass(long_change.path, _report(long_change), lambda p, _m: asked.append(p) or say, facts=False, draws=2)
-    assert len(drafts.issues) == 1 and sorted(asked) == sorted(2 * list(dict.fromkeys(asked))) and len(asked) == 10
+    how = ["--draws", "2", "--checker", "none", "--format", "json"]
+    out = _review(long_change, monkeypatch, lambda p, _m: asked.append(p) or say, *how)
+    assert len(json.loads(out.stdout)["issues"]) == 1 and sorted(asked) == sorted(2 * list(dict.fromkeys(asked))) and len(asked) == 10
+
+
+def test_what_the_parts_say_of_one_place_is_told_the_worst_first_and_the_same_words_once(long_change, monkeypatch):
+    monkeypatch.setattr(llm, "room", lambda _model: SIZE)
+    grades = iter(["low", "high", "medium", "low", "low"])
+
+    def reads(_prompt: str, _model: str) -> str:
+        grade = next(grades)
+        return json.dumps({"issues": [_claim("pkg/a.py", 3, f"as {grade}") | {"severity": grade}]})
+
+    out = json.loads(_review(long_change, monkeypatch, reads, "--format", "json").stdout)
+    assert [(i["severity"], i["what"]) for i in out["issues"]] == [("high", "as high"), ("medium", "as medium"), ("low", "as low")]
+
+
+@pytest.mark.parametrize("turn", [1, -1])
+@pytest.mark.parametrize(
+    ("gate", "closes", "beside"),
+    [
+        ("medium", {"severity": "medium"}, {"severity": "high", "new": False}),
+        ("medium", {}, {"new": False}),
+        ("high", {}, {"severity": "medium"}),
+    ],
+    ids=["new beside older", "neither is graded", "not graded beside medium"],
+)
+def test_what_closes_a_gate_is_not_set_aside_for_what_another_part_says_there(long_change, monkeypatch, gate, closes, beside, turn):
+    monkeypatch.setattr(llm, "room", lambda _model: SIZE)
+    said = iter([closes, beside][::turn])
+    asked = threading.Lock()
+
+    def reads(_prompt: str, _model: str) -> str:
+        with asked:
+            says = next(said, None)
+        return json.dumps({"issues": [_claim("pkg/a.py", 3, "closes" if says is closes else "beside") | says] if says is not None else []})
+
+    out = _review(long_change, monkeypatch, reads, "--fail-on", gate, "--format", "json")
+    assert out.exit_code == 1 and "closes" in [i["what"] for i in json.loads(out.stdout)["issues"]]
 
 
 def test_a_part_that_nobody_answered_for_makes_the_review_incomplete_and_is_named(long_change, monkeypatch):

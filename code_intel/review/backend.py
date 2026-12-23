@@ -89,7 +89,7 @@ def ready(name: str) -> None:
 def first_choice(alone: bool) -> str:
     """The backend that ``--backend auto`` stands for on this machine: ``codex``, or ``auto`` for Claude as :func:`pick`
     finds it. A review that asks for nothing else (*alone*) goes to Codex where the user is logged in there; one that needs
-    the graph, a severity or a second model goes to Claude, and to Codex where there is no Claude. No model is asked."""
+    the graph or a second model goes to Claude, and to Codex where there is no Claude. No model is asked."""
     return "codex" if (alone or not _claude_here()) and _codex_can_review() else "auto"
 
 

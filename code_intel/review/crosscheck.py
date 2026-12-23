@@ -14,7 +14,7 @@ The checker's answer is a model's judgement, not evidence, so it never removes a
 dismiss findings misses confirmed bugs). What each answer does:
 - no, quoting code the checker was shown: kept, marked DISPUTED with that quote, ranked after the undisputed. A no
   without such a quote is unsure: missing context is not a refutation.
-- minor: a major issue becomes minor. The checker can lower a severity, never raise one; a proved blocker stays.
+- minor: a major issue becomes minor. The checker can lower how well it is proven, never raise it; a proved blocker stays.
 - new = no: the issue moves to BUGS ALREADY THERE. A real defect no one caught is a win, not noise.
 - All known calls exclude the claimed input, or the checker quotes a listed argument to support a negative
   reachability verdict. Only complete, private caller sets qualify. Keep the issue as UNREACHABLE INPUT, minor,
@@ -208,7 +208,7 @@ def recheck(
         r["pre_existing"] = c["new"] == "no" and not r["disputed"]
         view = views[id(r)]
         reason = _excluded(view, c["reachable"], c["proof"])
-        r["unreachable"] = bool(reason) and not r["pre_existing"] and r.get("severity") != "blocker"
+        r["unreachable"] = bool(reason) and not r["pre_existing"] and "blocker" not in (r.get("proof"), r.get("severity"))
         r.pop("input_evidence", None)
         if r["unreachable"] and view:
             r["input_evidence"] = {"reason": reason, "lines": view.lines}
@@ -261,18 +261,19 @@ def _sort(out: Checked, later: list[Issue], issue: Issue, v: Verdict | None, mod
         out.unverified += 1
         if model:
             issue.why += f"; UNVERIFIED: {model} gave no verdict"
-    if v and v.severity == "minor" and issue.severity == "major":
-        issue.severity, issue.why = "minor", issue.why + f"; minor, by {model}"
+    if v and v.severity == "minor" and issue.proof == "major":
+        issue.proof, issue.why = "minor", issue.why + f"; minor, by {model}"
     reason = _excluded(view, v.reachable if v else "", v.proof if v else "")
-    if v and real != "no" and v.new == "no" and issue.severity != "blocker":
-        issue.severity, issue.why = "pre-existing", issue.why + f"; {model}: the base already had it"
+    if v and real != "no" and v.new == "no" and issue.proof != "blocker":
+        issue.proof, issue.why = "pre-existing", issue.why + f"; {model}: the base already had it"
         out.pre_existing.append(issue)
-    elif reason and view and issue.severity != "blocker":
+    elif reason and view and issue.proof != "blocker":
         from code_intel.review.issues import Cite
 
         issue.evidence.extend(Cite("caller", text, path, line, fact=reason) for path, line, text in view.lines)
         out.unreachable += 1
-        issue.severity = "minor" if issue.severity == "major" else issue.severity
+        issue.proof = "minor" if issue.proof == "major" else issue.proof
+        issue.severity, issue.severity_why = "low", "no listed call site passes the input it needs"
         issue.why += f"; UNREACHABLE INPUT: {reason}"
         later.append(issue)
     else:

@@ -34,7 +34,7 @@ Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, `A` (t
 untracked files included), or nothing (uncommitted changes against `HEAD`). Files of the project that git
 ignores are not read, and of a file whose changes you hide from git (`git update-index --skip-worktree` or `--assume-unchanged`) a review
 reads what git holds. Output: `--format text|markdown|json`
-(`json` is the `code-intel.review/1` report), `--fail-on blocker|major|minor|error|warning|never`, `--min-severity`,
+(`json` is the `code-intel.review/2` report), `--fail-on high|medium|low|blocker|major|minor|error|warning|never`, `--min-severity`,
 `--max-findings`, `--out`.
 Typed in a folder of the repository, it reviews the whole change, as at the top.
 
@@ -52,21 +52,21 @@ get the change and at which company, the ones that check the issues too. For Cla
 $ code-intel review 7a81527~1...7a81527
 code-intel review 7a81527~1 (1ef22c0d2d) → 7a81527 (7a81527cb4)    12 file(s) · 38 changed symbol(s) · claude-opus-5-5 via claude + code-intel
 
-1 issue: 0 blocker, 0 major, 1 minor
+1 issue: 1 high, 0 medium, 0 low
 
-1  MINOR        src/click/core.py:1417  `Command._parse_args`
+1  HIGH       src/click/core.py:1417  `Command._parse_args`
    When options share a storage name and only some are `multiple`, one shared `opts[name]` entry is built with the `multiple` flag of whichever param comes last, so the others get the wrong shape.
    evidence  diff    src/click/core.py:1417 `_parse_args`: param.name: v if param.multiple else v[-1]
              diff    src/click/core.py:3113 `_consume_value`: -        if value is not UNSET and not self.multiple: …
              callee  src/click/core.py:3242 `process_value`: value = self.type_cast_value(ctx, value)
    fix        Pick each parameter's value by its own `multiple` flag inside the `handle_parse_result` loop.
-   severity   no code-intel fact cited
+   proof      minor: no code-intel fact cited
 
 NOTES
   - `Option.consume_value` was renamed to `_consume_value` together with the base: it now overrides `Parameter._consume_value` (src/click/core.py:4226)
 
 SUMMARY
-  1 issue: 0 blocker, 0 major, 1 minor · the model made 1 claim(s); 0 moved to NOTES as not grounded · …
+  1 issue: 1 high, 0 medium, 0 low · the model made 1 claim(s); 0 moved to NOTES as not grounded · …
 ```
 
 1. **Evidence.** The model gets the diff and code-intel's facts about each changed symbol, each with an id it can cite
@@ -82,11 +82,13 @@ SUMMARY
    sees it, and the author would fix it. Style, naming, comments, type hints, missing tests, logging and "consider"
    remarks without a failing input are not issues. It reports every problem that passes, one defect each, then the
    next most likely up to 5, each with a 0-10 confidence (9-10 traced with a trigger, below 5 a suspicion). The
-   confidence only orders issues within a severity. A problem the touched code already had is reported too, marked,
+   confidence only orders issues that are as well proven as each other. It also says how severe each is (step 7). A problem the touched code already had is reported too, marked,
    and listed under BUGS ALREADY THERE.
-3. **Two draws.** The model is asked twice (`--draws`), and every place either answer reports is kept once. One
-   problem worded twice is one issue: same file and symbol, and mostly the same evidence (two places or more, and
-   three quarters of the shorter list). The repeat becomes a NOTE and is counted, in the plain control too.
+3. **Two draws.** The model is asked twice (`--draws`), and every place either answer reports is shown once. Two
+   issues are shown as one when they have the same file and symbol and mostly the same evidence (two places or more, and
+   three quarters of the shorter list), or when the two answers name places within two lines of each other. The graver one
+   (step 7) keeps its words and its grade. The other becomes a NOTE, with its own words and grade, and is counted, in the
+   plain control too. Where the milder of the two is better proven, both are shown.
 4. **Grounding.** Each claim is checked against the graph. A claim whose file, line, symbol or caller the graph
    contradicts moves to NOTES as "not grounded (reason)". Only positive claims are checked:
    - a name from outside the repository, or one in a cut-off sentence, is unknown, not wrong;
@@ -106,13 +108,13 @@ SUMMARY
    `CODEX_...` such a program sees only those for the login and those that your provider's settings name. What an
    administrator set for Codex on the whole machine, or in your ChatGPT workspace, still holds. The verdicts:
    - Confirmed: it stays an issue.
-   - No, quoting code it was shown: it stays, marked DISPUTED with the quote, after the undisputed issues. A no
+   - No, quoting code it was shown: it stays, marked DISPUTED with the quote, after the undisputed issues of its severity. A no
      without such a quote counts as unsure.
-   - Minor: a major issue becomes minor. The checker can lower a severity, never raise one.
+   - Minor: a major issue becomes minor (step 6). The checker can lower that, never raise it.
    - The base already had it: it moves to BUGS ALREADY THERE, a section of its own. A real defect no one caught is
      worth fixing.
    - No listed call site can pass its input, about a function that is not public and not an entry point, whose every
-     call site the graph knows: it stays, minor and last, marked UNREACHABLE INPUT with those call sites as evidence.
+     call site the graph knows: it stays, minor, low and last, marked UNREACHABLE INPUT with those call sites as evidence.
    - Unsure, or no verdict: it stays, marked UNVERIFIED and counted.
 
    When the codex CLI is missing or gives no answer, the family that wrote the issues checks them. That is weaker, so the
@@ -121,10 +123,21 @@ SUMMARY
    switch off its tool for opening pictures: it is not asked, and the review says so. With `--checker none`, every issue
    says UNVERIFIED. Only evidence removes a candidate, and that happens in
    grounding (step 4).
-6. **Severity from the evidence**, never from the model's own score:
+6. **How well it is proven**, from the evidence, never from the model's own score (`proof`):
    - **blocker:** code-intel proved it (a test that reaches the change passes at the base and fails at the head);
    - **major:** the issue cites a code-intel fact (a caller, callee or test of the change);
    - **minor:** any other issue that survived.
+7. **How severe it is** for the people who use the code (`severity`), which is another question than how well it is proven:
+   - **high:** a wrong result without a word, a crash, lost data or a security hole, in an ordinary use;
+   - **medium:** one of these in a special but real use, or an error message, a refused valid input or a clear slowdown in an
+     ordinary one;
+   - **low:** everything else that is true.
+
+   The model says it for its own issues, by this rule. A finding of code-intel's checks has it from its rule: what a person sees
+   when the rule is right. An issue without a grade says "not graded"; none is made up.
+
+The most severe issues come first: high, medium, any that are not graded, and then the low ones. Each is shown whole, since a grade
+can be wrong, and nothing is left out.
 
 The answer has three sections: the ISSUES (bugs in this change), BUGS ALREADY THERE (real defects the change did not
 introduce, from grounding or the checker: worth fixing, never dropped), and, with `--docs-context`, DESIGN NOTES. The
@@ -134,16 +147,18 @@ issues only.
 `--format markdown`, the pull-request body, has:
 - a table of the issues, then each issue with its evidence;
 - the notes; what a check says alike of more than five names is one note, which names the options that show each;
-- a last line for CI: `<!-- code-intel-review: {"blocker":0,"major":0,"minor":1} -->`.
+- a last line for CI: `<!-- code-intel-review: {"high":1,"medium":0,"low":0} -->`.
 
-`--fail-on blocker|major|minor` exits 1 when an issue of that severity or worse remains.
+`--fail-on high|medium|low` exits 1 when an issue of that severity or worse remains, or one that is not graded; an issue that is older than the change does not count;
+`--fail-on blocker|major|minor` when one is proven that well or better. In the JSON, `counts` has the severities and
+`proof_counts` the other three.
 
 ### Choosing the model
 
 - `--backend auto` (the default) takes the first that is there: Codex, when the `codex` CLI is logged in (`auth.json`,
   `CODEX_API_KEY`, or a service of your own in its config); the Anthropic API, when `ANTHROPIC_API_KEY` is set; the
-  `claude` CLI. A review that needs the graph, a severity or a second answer (`--fail-on`, `--reach`, `--draws 2`,
-  `--checker auto` and others) goes to Claude first, and to Codex where there is no Claude. With `--checker claude` Codex
+  `claude` CLI. A review that needs the graph or a second answer (`--fail-on blocker|major|minor|error|warning`, `--reach`,
+  `--draws 2`, `--checker auto` and others) goes to Claude first, and to Codex where there is no Claude. With `--checker claude` Codex
   reviews and Claude checks. With `--model` alone the reviewer is always Claude. When the chosen reviewer fails, the
   review stops and says why: it never asks another company's model to review instead. Before that choice Codex is asked for
   its account, with nothing of the change in the question: where its service takes neither the ChatGPT login nor a renewal of it, Codex is
@@ -167,12 +182,12 @@ issues only.
   off. Like the check, it needs codex 0.147 or newer. It is one model, asked once.
 
   Codex opens the files itself, so it gets the question without code-intel's facts, and no graph is built. The review
-  shows all it says in one list, in its order, with no severity: nothing is left out, and an issue that codex calls older
-  says "It was so before this change." In the JSON each issue has `"severity": "unranked"`. A cited line of the old file is
+  shows all it says, the most severe first: nothing is left out, and an issue that codex calls older says "It was so before
+  this change." code-intel has not looked at how well it is proven, so in the JSON each issue has `"proof": "unranked"`. A cited line of the old file is
   marked "(before)", in the JSON with `"side": "LEFT"`. A review is a sample: two runs differ.
 
-  An option that needs the graph or a severity gives codex the facts and grades its issues, as for Claude: `--reach`,
-  `--fail-on`, `--draws 2` (asks twice) and others. `--checker claude` has Claude check its issues. `--checker auto` does
+  An option that needs the graph gives codex the facts and says how well its issues are proven, as for Claude: `--reach`,
+  `--fail-on major`, `--draws 2` (asks twice) and others; `--fail-on high|medium|low` does not need it. `--checker claude` has Claude check its issues. `--checker auto` does
   so too when Claude is there; without it codex checks its own issues, which is weaker, and the review says so.
   `--checker codex` is refused for a Codex review. With `--units` both are as for Claude.
 - `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, `gpt-6.3-astra`, which thinks at `medium`
@@ -253,7 +268,7 @@ the JSON: `stats.api_price`, and call by call `stats.model_calls`.
 
 `--units` adds a review of one changed unit at a time to the review of the whole change. A reply that has to weigh
 dozens of places at once skims them; one unit alone, with one generic question set, gets read. The units' claims join
-the whole-change drafts, each place once (where both name a place, the whole-change wording is kept), and go through
+the whole-change drafts, each place once (as in step 3), and go through
 the same grounding and cross-check. The unit calls run while the whole-change draws do, so the review waits for the
 longer of the two, not for both one after the other. `--units-only` reviews the units alone. code-intel cuts
 the change into units from the diff and the syntax trees of both sides, never from the graph, so the units are the
