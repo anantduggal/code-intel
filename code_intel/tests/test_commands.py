@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
 import pkgutil
 import re
 import shlex
@@ -190,6 +192,14 @@ def other(git_repo):
     return repo.path
 
 
+def _said(folder: Path, *words: str) -> str:
+    """All that the command says, its notes, too."""
+    code = "from code_intel.commands import cli; cli()"
+    done = subprocess.run([sys.executable, "-c", code, *words], cwd=folder, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout + done.stderr
+
+
 def _refused(folder: Path, *words: str) -> str:
     code = "from code_intel.commands import cli; cli()"
     done = subprocess.run([sys.executable, "-c", code, *words], cwd=folder, capture_output=True, text=True)
@@ -237,6 +247,41 @@ def test_only_what_declares_it_reads_the_repository_from_the_environment(shop, o
     assert _serve(shop).returncode == 0
     shutil.rmtree(other / ".code-intel")
     assert str(other) in _serve(shop).stderr and _serve(shop).returncode == 1  # not this folder's in its place
+
+
+def test_a_typed_graph_says_which_repository_is_meant(shop, other, tmp_path) -> None:
+    """Git is asked there, too: a branch that only the other one has, and its own HEAD."""
+    _type(shop, "build")
+    _type(other, "build")
+    subprocess.run(["git", "branch", "only-there"], cwd=other, check=True)
+    far = str(other / ".code-intel" / "graph.db")
+    below = shop / "shop"
+    assert _type(below, "prepush", "--base", "only-there", "--db", far) == _type(other, "prepush", "--base", "only-there")
+    assert "HEAD" not in _said(below, "callers", "total", "--db", far)  # not behind: it is held against the HEAD of its own repository
+    apart = tmp_path / "graphs" / "one.db"  # it lies in no repository, and says whose it is
+    _type(shop, "build", "--repo", str(other), "--db", str(apart))
+    assert _reaches_from(below, "callers", "total", "--db", str(apart))["repo"] == str(other)
+    assert _reaches_from(below, "callers", "total", "--db", str(tmp_path / "none.db"))["repo"] == str(shop)  # nobody says it
+    assert _reaches_from(below, "callers", "total", "--db", str(apart), "--repo", ".")["repo"] == "."
+    for name in ("build", "setup"):  # there it is where the graph goes
+        assert str(_reaches_from(below, name, "--db", str(apart))["repo"]) == str(shop)
+
+
+def test_docs_of_a_typed_graph_are_about_its_repository_and_stand_where_one_is(shop, other) -> None:
+    """The code and the history are read where the graph is of; what is written goes where one stands, as with every other command."""
+    _type(shop, "build")
+    _type(other, "build")
+    far = str(other / ".code-intel" / "graph.db")
+    assert json.loads(_type(shop / "shop", "docs", "--db", far, "--dry-run", "--json"))["out_dir"] == str(shop / "docs/code-intel")
+    _type(shop / "shop", "docs", "--db", far)
+    pages = {p.relative_to(shop).as_posix(): p.read_text() for p in (shop / "docs/code-intel").rglob("*.md")}
+    assert pages and not (other / "docs").exists()
+    _type(other, "docs")
+    assert {name: (other / name).read_text() for name in pages} == pages  # as they are when it is typed there
+    with contextlib.chdir(shop):
+        late = CliRunner().invoke(cli, ["docs", "--db", far, "--check", "--no-git"])
+    assert late.exit_code == 1 and f"code-intel docs --db {far} --out docs/code-intel" in late.output
+    assert _type(shop, "docs", "--repo", str(other), "--db", far, "--check").startswith("Up to date")  # typed, it is where they go
 
 
 def test_a_file_that_lies_here_is_not_meant_in_a_graph_that_is_of_another_repository(shop, other) -> None:
@@ -367,6 +412,11 @@ def _reaches(name: str, *words: str) -> dict[str, object]:
         cli.resolve_command(group, [name])
         with cli.commands[name].make_context(name, list(words), parent=group, resilient_parsing=True) as ctx:
             return ctx.params | as_meant(ctx)
+
+
+def _reaches_from(folder: Path, name: str, *words: str) -> dict[str, object]:
+    with contextlib.chdir(folder):
+        return _reaches(name, *words)
 
 
 @pytest.mark.parametrize("word", ["routes.py", "lib/x", "routes.py is slow. " * 300])
