@@ -173,11 +173,12 @@ issues only.
   the answer (default 10).
 - With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.
 - A long change is read whole. What a model holds decides how much of a change one question carries (about 200,000 characters
-  for `gpt-6.3-astra`, 750,000 for a Claude model). A longer change is read in parts of whole files, all at the same time, and a
+  for `gpt-6.3-astra`, 750,000 for a Claude model). A longer change is read in parts of whole files, four at a time, and a
   line on stderr says how many: each part is a call of its own, with its own price and up to `--max-issues` issues. Each part
   is told which files the others change, and at which definitions. Lock files, and what `.gitattributes` marks
   `linguist-generated`, come last: where there is no room beside the rest, the notes name them as not read. Any other file is
-  read whole, whatever its format; where one file takes several parts, stderr names it before the model is asked. When the model
+  read whole, whatever its format; where one file takes several parts, stderr names it before the model is asked. Of a single line
+  that is longer than a part, as in minified code, only the beginning is read, and the notes name its file. When the model
   cannot answer for a part, the review tells what it found in the others, says `incomplete`, names the files that nobody
   read, and ends with exit 2. A change that holds only such an unread file is `not-reviewed`, never free of issues.
 - A changed file the graphs lack does not stop the review. Such a file has a syntax error the Python parser drops,
