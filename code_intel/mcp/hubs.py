@@ -11,14 +11,14 @@ from code_intel.mcp.tools.impact import _traverse, dependent_weight, is_dependen
 
 _FILE = "hot_graph.json"
 # 2: only a direct use is in WILL BREAK (the tiers are stored); 3: a constructor is known by its edge; 4: a function given
-# as a value counts; 5: of equally sure edges a call is named before a type use
-_VERSION = 5
+# as a value counts; 5: of equally sure edges a call is named before a type use; 6: the walk goes to the end
+_VERSION = 6
 _LIMIT = 8
 _MAX_ROWS = 8192
 
 
 def save_hubs(graph: KnowledgeGraph, directory: Path):
-    """Precompute the default depth for the highest fan-in functions and methods."""
+    """Precompute the dependents of the highest fan-in functions and methods, to the end."""
     reverse = defaultdict(dict)
     processes = defaultdict(dict)
     constructs = set()
@@ -54,7 +54,7 @@ def save_hubs(graph: KnowledgeGraph, directory: Path):
     hubs = {}
     remaining = _MAX_ROWS
     for key in sorted(candidates, key=lambda k: (-len(reverse[k]), k))[:_LIMIT]:
-        tiers = _traverse({key}, 3, callers_for)
+        tiers = _traverse({key}, None, callers_for)
         size = sum(map(len, tiers.values()))
         if size <= remaining:
             hubs[key] = tiers

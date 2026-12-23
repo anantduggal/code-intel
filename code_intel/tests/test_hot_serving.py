@@ -15,12 +15,12 @@ def test_reverse_closure_matches_live_bfs(tmp_path):
     db = KuzuAdapter(tmp_path / "graph.db")
     db.init_db()
     db.bulk_load(graph)
-    reference = _batch_bfs(db, "a", 3)
+    reference = _batch_bfs(db, "a")
     single = _batch_bfs(db, "a", 1)
     save_hubs(graph, tmp_path)
     db.impact_hubs, db.process_names = load_hubs(tmp_path)
     assert "a" in db.impact_hubs
-    for tier, symbols in _batch_bfs(db, "a", 3).items():
+    for tier, symbols in _batch_bfs(db, "a").items():
         assert sorted(symbols, key=lambda s: s["id"]) == sorted(reference[tier], key=lambda s: s["id"])
     assert _batch_bfs(db, "a", 1) == single
 
@@ -45,14 +45,14 @@ def test_hub_answer_includes_a_nested_def_owner_like_the_live_query(tmp_path):
     db = KuzuAdapter(tmp_path / "graph.db")
     db.init_db()
     db.bulk_load(graph)
-    reference = _batch_bfs(db, target, 3)
+    reference = _batch_bfs(db, target)
     assert "shop/tools.py:register_tools:Function" in {s["id"] for syms in reference.values() for s in syms}
     save_hubs(graph, tmp_path)
     hubs, names = load_hubs(tmp_path)
     assert hubs is not None and target in hubs
     # The server attaches these at startup (explorer/app.py); KuzuAdapter does not declare them.
     db.impact_hubs, db.process_names = hubs, names  # type: ignore[attr-defined]
-    for tier, symbols in _batch_bfs(db, target, 3).items():
+    for tier, symbols in _batch_bfs(db, target).items():
         assert sorted(symbols, key=lambda s: s["id"]) == sorted(reference[tier], key=lambda s: s["id"])
 
 

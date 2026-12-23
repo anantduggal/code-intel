@@ -95,11 +95,11 @@ def _note(db: str, repo: str, as_json: bool) -> None:
 
 @click.command()
 @click.argument("symbol")
-@click.option("--depth", default=3, show_default=True, help="Dependency hops to follow")
+@click.option("--depth", type=int, default=None, help="Dependency hops to follow (default: all)")
 @click.option("--limit", default=20, show_default=True, help="Rows shown per tier")
 @click.option("--pick", type=int, default=None, help="Choose candidate N when the name is ambiguous")
 @_common
-def impact(symbol: str, depth: int, limit: int, pick: int | None, db: str, repo: str, as_json: bool) -> None:
+def impact(symbol: str, depth: int | None, limit: int, pick: int | None, db: str, repo: str, as_json: bool) -> None:
     """What breaks if SYMBOL changes: dependents by tier, what it calls, tests that reach it.
 
     SYMBOL: a name, Class.method, file:line, a file path or a node id.

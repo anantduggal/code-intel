@@ -102,14 +102,14 @@ quick_buy    │ Function │ shop/checkout.py:4   │ CALLS │ 0.80
 test_receipt │ Function │ tests/test_cart.py:4 │ CALLS │ 0.80
 ```
 
-`impact` follows dependents further, up to `--depth` (default 3). The package's `__init__.py` imports `quick_buy`, so
-it is two hops away, at 0.80 × 0.9 for the import. The two direct callers **will break**; the import is only **likely
-affected**:
+`impact` follows dependents to the end: who calls a caller, and who calls that one. `--depth` stops it earlier. The
+package's `__init__.py` imports `quick_buy`, so it is two hops away, at 0.80 × 0.9 for the import. The two direct callers
+**will break**; the import is only **likely affected**:
 
 ```console
 $ code-intel impact Cart.add_item
 Impact of Method shop.cart:Cart.add_item  shop/cart.py:8
-3 dependents (depth 3): 2 will break  1 likely affected
+3 dependents: 2 will break  1 likely affected
 
 WILL BREAK (2)
 symbol       ┃ kind     ┃ where                ┃ depth ┃ via   ┃ conf

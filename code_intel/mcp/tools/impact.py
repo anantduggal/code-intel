@@ -11,10 +11,11 @@ The server and the batched Cypher fallback share the traversal and ranking rules
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from typing import Any
 
 from code_intel.constants import CONSTRUCTOR_INIT, RUNS
@@ -521,7 +522,7 @@ def _batch_query_processes(adapter: KuzuAdapter | ServingGraph, symbol_ids: list
 
 
 def _batch_bfs(
-    adapter: KuzuAdapter | ServingGraph, symbol_id: str, max_depth: int
+    adapter: KuzuAdapter | ServingGraph, symbol_id: str, max_depth: int | None = None
 ) -> dict[str, list[dict[str, Any]]]:
     """Perform BFS over reverse dependent edges, classifying dependents into tiers.
 
@@ -537,7 +538,7 @@ def _batch_bfs(
     Args:
         adapter: KuzuAdapter for Cypher queries.
         symbol_id: Root symbol ID to start BFS from.
-        max_depth: Maximum BFS depth.
+        max_depth: Maximum BFS depth; None searches to the end.
 
     Returns:
         Dict mapping tier names to lists of caller dicts (with ``depth`` and
@@ -547,17 +548,17 @@ def _batch_bfs(
 
 
 def batch_bfs_each(
-    adapter: KuzuAdapter | ServingGraph, symbol_ids: Collection[str], max_depth: int
+    adapter: KuzuAdapter | ServingGraph, symbol_ids: Collection[str], max_depth: int | None = None
 ) -> dict[str, dict[str, list[dict[str, Any]]]]:
     """The dependents by tier of each of the symbols (``_batch_bfs``). What depends on a symbol is read once for all of
     them: one query a level, however many symbols there are."""
     hubs = getattr(adapter, "impact_hubs", None)
-    ready = {s: hubs[s] for s in symbol_ids if s in hubs} if max_depth == 3 and isinstance(hubs, dict) else {}
+    ready = {s: hubs[s] for s in symbol_ids if s in hubs} if max_depth is None and isinstance(hubs, dict) else {}
     members = _members_of(adapter, [s for s in symbol_ids if s not in ready])
     seeds = {s: {s, *members.get(s, ())} for s in symbol_ids if s not in ready}
     known: dict[str, list[dict[str, Any]]] = {}
     level = {s for found in seeds.values() for s in found}
-    for _ in range(max_depth):
+    for _ in _steps(max_depth):
         known.update((s, []) for s in level)
         for caller in _batch_query_callers(adapter, sorted(level)):
             known[caller["target_id"]].append(caller)
@@ -577,86 +578,54 @@ def _interface_of(symbol_id: str) -> str:
     return f"{symbol_id.rpartition(':')[0].rpartition('.')[0]}:Interface"
 
 
-def _traverse(seeds, max_depth, callers_for, declared: Collection[str] = ()):
-    """Share path confidence, depth and tier rules between hot and cold searches. ``declared``: the seeds that an interface
-    only declares. Who calls one never names the interface, and breaks only when that method changes: a direct use, not one
-    that will break."""
+def _steps(max_depth: int | None) -> Iterable[int]:
+    """1, 2, ... up to ``max_depth``; without one, for as long as the walk finds something."""
+    return itertools.count(1) if max_depth is None else range(1, max_depth + 1)
+
+
+def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[str] = ()):
+    """Share path confidence, depth and tier rules between hot and cold searches. Each step goes on from the symbols that the
+    last one found, or found a surer path to, so a row has its fewest hops and the confidence of its best path. Without
+    ``max_depth`` it ends when a step finds neither. ``declared``: the seeds that an interface only declares. Who calls one
+    never names the interface, and breaks only when that method changes: a direct use, not one that will break."""
     uses: dict[str, dict[str, Any]] = {}  # id -> its surest direct use of a seed: the edge, with its confidence
     built: set[str] = set()  # the classes that run a seed as their constructor: who calls one uses the seed directly
-    tiers: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
-    visited: set[str] = set(seeds)
-    current_level: set[str] = set(seeds)
-    cumulative_conf: dict[str, float] = dict.fromkeys(seeds, 1.0)
-    # Track tier placement for multi-path upgrades: caller_id -> (tier, index)
-    tier_placement: dict[str, tuple[str, int]] = {}
-
-    for depth in range(1, max_depth + 1):
-        callers = sorted(callers_for(list(current_level)), key=_edge_order)
-        next_level: set[str] = set()
-
-        # First pass: compute best cumulative per unique caller_id at this level
-        best_cumulative: dict[str, float] = {}
-        caller_data: dict[str, dict[str, Any]] = {}
-        for caller in callers:
-            caller_id = caller["id"]
-            parent_id = caller["target_id"]
-            parent_cumulative = cumulative_conf.get(parent_id, 1.0)
-            child_cumulative = parent_cumulative * caller["confidence"]
-            if (depth == 1 and parent_id not in declared) or (parent_id in built and caller["via"] == "CALLS"):
-                if caller_id not in uses or child_cumulative > uses[caller_id]["confidence"]:
-                    uses[caller_id] = {"confidence": child_cumulative, "via": caller["via"]}
+    found: dict[str, dict[str, Any]] = {}
+    confidence: dict[str, float] = dict.fromkeys(seeds, 1.0)
+    level: set[str] = set(seeds)
+    for depth in _steps(max_depth):
+        surest: dict[str, tuple[float, dict[str, Any]]] = {}  # caller -> its surest path of this step, and the last edge of it
+        for caller in sorted(callers_for(sorted(level)), key=_edge_order):
+            sure = confidence[caller["target_id"]] * caller["confidence"]
+            direct = caller["target_id"] not in declared if depth == 1 else depth == 2 and caller["target_id"] in built
+            if direct and (depth == 1 or caller["via"] == "CALLS"):
+                if caller["id"] not in uses or sure > uses[caller["id"]]["confidence"]:
+                    uses[caller["id"]] = {"confidence": sure, "via": caller["via"]}
                 if depth == 1 and caller["constructs"]:
-                    built.add(caller_id)
-
-            if caller_id not in best_cumulative or child_cumulative > best_cumulative[caller_id]:
-                best_cumulative[caller_id] = child_cumulative
-                caller_data[caller_id] = caller
-
-        # Second pass: classify and handle multi-path upgrades
-        for caller_id, child_cumulative in best_cumulative.items():
-            if caller_id in visited:
-                # Multi-path upgrade: check if new path has higher cumulative
-                if child_cumulative > cumulative_conf.get(caller_id, 0.0):
-                    cumulative_conf[caller_id] = child_cumulative
-                    new_tier = _certainty(child_cumulative)
-                    if caller_id in tier_placement:
-                        old_tier, old_idx = tier_placement[caller_id]
-                        if old_tier != new_tier:
-                            # Remove from old tier and add to new
-                            tiers[old_tier][old_idx] = None  # type: ignore[assignment]
-                            caller = caller_data[caller_id]
-                            sym_dict = _affected_symbol(caller, depth, child_cumulative)
-                            tier_placement[caller_id] = (new_tier, len(tiers[new_tier]))
-                            tiers[new_tier].append(sym_dict)
+                    built.add(caller["id"])
+            if caller["id"] not in surest or sure > surest[caller["id"]][0]:
+                surest[caller["id"]] = (sure, caller)
+        level = set()
+        for caller_id, (sure, caller) in surest.items():
+            if caller_id in confidence and sure <= confidence[caller_id]:
                 continue
-
-            visited.add(caller_id)
-            cumulative_conf[caller_id] = child_cumulative
-
-            tier = _certainty(child_cumulative)
-            caller = caller_data[caller_id]
-            sym_dict = _affected_symbol(caller, depth, child_cumulative)
-            tier_placement[caller_id] = (tier, len(tiers[tier]))
-            tiers[tier].append(sym_dict)
+            confidence[caller_id] = sure
+            if caller_id in found:
+                found[caller_id]["path_confidence"] = sure
+            else:
+                found[caller_id] = _affected_symbol(caller, depth, sure)
             if caller["kind"] != "File":  # an importer or module-scope caller: nothing depends on a file's code
-                next_level.add(caller_id)
-
-        current_level = next_level
-        if not current_level:
+                level.add(caller_id)
+        if not level:
             break
-
-    # Clean up None entries from multi-path upgrades
-    for tier_name in _TIER_ORDER:
-        tiers[tier_name] = [s for s in tiers[tier_name] if s is not None]
-
-    return _label(tiers, uses)
+    return _label(found.values(), uses)
 
 
-def _label(tiers: dict[str, list[dict[str, Any]]], uses: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    """The rows grouped by certainty, each under its tier instead: a direct use of a seed is at depth 1 whatever
-    longer path is surer, and only a sure one stays in WILL BREAK. The surest rows come first in every tier."""
+def _label(rows: Iterable[dict[str, Any]], uses: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """The rows under their tiers: a direct use of a seed is at depth 1 whatever longer path is surer, and only a sure one
+    is in WILL BREAK. The surest rows come first in every tier."""
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in _TIER_ORDER}
-    for sym in (s for t in _TIER_ORDER for s in tiers[t]):
+    for sym in sorted(rows, key=lambda s: _TIER_ORDER.index(_certainty(s["path_confidence"]))):
         use = uses.get(sym["id"])
         if use and sym["depth"] > 1:
             sym = {**sym, "depth": 1, "via": use["via"]}
