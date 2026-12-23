@@ -113,6 +113,7 @@ All optional; the core install needs none of them.
 |---|---|
 | `CODE_INTEL_TOKEN` | the bearer token `code-intel serve` requires (same as `--token`) |
 | `CODE_INTEL_DB`, `CODE_INTEL_REPO` | the graph and the repository the server uses, when `--db` / `--repo` are not given ([Pointing the server at a graph](serve-config.md)) |
+| `CODE_INTEL_CHECKER` | `1` lets a build ask the type checker of a language which definition each name leads to. To try out, off by default: Python, with `pyrefly==1.5.3` installed beside code-intel ([why](decisions/0165-a-type-checker-says-which-definition-a-name-leads-to.md)) |
 | `CODE_INTEL_EMBED_MODEL`, `CODE_INTEL_MODEL_DIR`, `CODE_INTEL_MODEL_DOWNLOAD`, `CODE_INTEL_EMBED_THREADS` | semantic search with a local model: which model (`off` turns it off), where its files live, whether `build` may download one, threads ([Local embeddings](local-embeddings.md)) |
 | `GCP_CREDENTIALS_JSON` | semantic search with Gemini embeddings instead (`embeddings` extra) |
 | `ANTHROPIC_API_KEY` | `code-intel synthesize` (`synthesis` extra) |

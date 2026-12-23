@@ -27,12 +27,14 @@ from pathlib import Path
 
 import numpy as np
 
-from search.bm25 import BM25Index
+from code_intel.graph import KnowledgeGraph
+from search.bm25 import BM25Index, build_bm25_index
 from search.build import BODY_INDEX_FILE, load_source_roots
 from search.entities import EntityLinker, is_natural_language
 from search.hybrid import FUSION_DEPTH, SearchResult, rrf_fuse
 from search.literal import LiteralIndex, looks_like_literal
 from search.symbols import SymbolIndex, load_symbol_index, normalize_name_query
+from search.text_repr import generate_text_representations
 from search.tokenizer import tokenize
 
 logger = logging.getLogger(__name__)
@@ -437,6 +439,13 @@ def load_search_engine(index_dir: str | Path, repo_root: str | Path | None = Non
         literal=literal,
         neighbours=load_engine_neighbours(index_dir, symbols),
     )
+
+
+def search_of(graph: KnowledgeGraph) -> SearchEngine:
+    """A search made in memory from the nodes of a graph beside which no index of its own lies: names and what is said of
+    each symbol, without the text of its body."""
+    texts = generate_text_representations(graph)
+    return SearchEngine(meta=build_bm25_index(texts), text_reprs=texts, symbols=SymbolIndex.from_graph(graph))
 
 
 def load_engine_neighbours(index_dir: str | Path, symbols: SymbolIndex | None) -> Callable[[str], list[str]] | None:

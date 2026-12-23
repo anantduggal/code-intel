@@ -26,8 +26,10 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
+from code_intel.freshness.revisions import DATABASE
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
+from pipeline import checker
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
 from pipeline.call_tracer import trace_calls
 from pipeline.community import detect_communities
@@ -52,6 +54,7 @@ from pipeline.git_head import WorktreeStatus, worktree_status
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
 from pipeline.languages import load_plugins
+from pipeline.languages.python_checker import ask_again
 from pipeline.languages.ts_calls import trace_ts_calls
 from pipeline.name_cascade import (
     Definition,
@@ -189,6 +192,7 @@ def inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tu
         str(source or ""),
         ts_part,
         ",".join(sorted(no_language)),
+        *checker.asked(),
     ):
         h.update(part.encode() + b"\0")
     h.update(config_bytes)
@@ -272,7 +276,7 @@ def matching_revision(
         manifest = BuildManifest.load(path)
         if manifest is None or manifest.path_filter != scan.fingerprint():
             continue
-        if graph_is_current(repo_path, path / "graph.db", frontend_root, manifest, digest, scan, status.head):
+        if graph_is_current(repo_path, path / DATABASE, frontend_root, manifest, digest, scan, status.head):
             return path
     return None
 
@@ -408,6 +412,8 @@ def _usable_manifest(
         return Fallback("The stored graph uses a different format")
     if manifest.languages_off != sorted(disabled):  # an update parses changed files only
         return Fallback("The stored build had other languages, or did not record them")
+    if manifest.checkers != checker.asked():  # an update asks about changed files only
+        return Fallback("The stored build asked other type checkers")
     distance = history.distance_from(repo_path, manifest.be_commit_sha) if history else None
     if distance is None and not _git_sha_exists(repo_path, manifest.be_commit_sha):
         return Fallback(f"BE SHA {manifest.be_commit_sha} not found")
@@ -831,9 +837,18 @@ def _reresolve(
         stage("resolve_imports")
         held = scan.walk_kwargs("be", repo_path)["files"]
         python = _resolve_python_imports(work, python, repo_path, held, log)
+        answers = None
+        if checker.wanted():
+            stage("checker")
+            answers, moved = ask_again(work.graph, repo_path, python)
+            if moved:
+                log(f"Cascade: names of {len(moved)} more files lead elsewhere now")
+                work.route_files |= _invalidate_routes(work.graph, set(), moved)
+                work.graph.remove_edges_for_sources(set(), recheck_files=python | moved)
+                python = _resolve_python_imports(work, python | moved, repo_path, held, log)
         cascade = cascade | (python - changes.be_paths)
         stage("trace_calls")
-        work.graph = trace_calls(work.graph, work.symbols, repo_path, changed_files=python)
+        work.graph = trace_calls(work.graph, work.symbols, repo_path, changed_files=python, answers=answers)
         work.graph = collect_name_reads(work.graph, repo_path, changed_files=python)
     if not changes.fe.is_empty and frontend_root:
         log("Re-resolving TypeScript imports and calls...")
@@ -981,6 +996,7 @@ def _write_search_and_manifest(
     manifest.pickle_checksum = checksum
     manifest.path_filter = scan.fingerprint()
     manifest.languages_off = sorted(disabled)
+    manifest.checkers = checker.asked()
     manifest.inputs_digest = digest
     manifest.looked_for = noted().merge(work.manifest.looked_for)
     manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, work.manifest.read_files)

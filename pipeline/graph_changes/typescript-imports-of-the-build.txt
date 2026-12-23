@@ -1,0 +1,2 @@
+In TypeScript and JavaScript, a relative import of a compiled file that is not in the repository leads to the source it is built from,
+when it lies in the output folder that the package's tsconfig or package.json names.

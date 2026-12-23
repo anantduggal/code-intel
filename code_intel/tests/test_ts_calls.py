@@ -795,15 +795,15 @@ describe("save", () => {
         ("use", "make.flush"),
         ("use", "make.start"),
         ("use", "make"),
-        ("a.test.ts", "helper#3"),
-        ("a.test.ts", "helper#6"),
-        ("helper#3", "save"),
+        ("a.test.ts", "helper#1"),
+        ("a.test.ts", "helper#2"),
+        ("helper#1", "save"),
     }
     assert ("make", "save") not in calls and ("a.test.ts", "save") not in calls
     flush = _node(g, "make.ts:make.flush:Function")
     assert (flush.name, flush.is_async, flush.parameters) == ("flush", True, "(n: number)")
     assert _metadata(flush)["nested_in"] == "make.ts:make:Function"
-    assert _metadata(_node(g, "a.test.ts:helper#3:Function"))["nested_in"] == "a.test.ts:a.test.ts:File"
+    assert _metadata(_node(g, "a.test.ts:helper#1:Function"))["nested_in"] == "a.test.ts:a.test.ts:File"
 
 
 def test_a_callback_parameter_has_the_type_its_place_declares(tmp_path: Path) -> None:
@@ -972,8 +972,89 @@ export function useTop() { return top.go() }
     }
     calls = _calls(tmp_path, files, "two.ts")
     assert {k: v & {"A.go", "B.go"} for k, v in calls.items() if v & {"A.go", "B.go"}} == {
-        k: {"B.go"} for k in ("same", "maybe", "once", "shadowed")
+        k: {"B.go"} for k in ("same", "maybe", "once", "shadowed", "plain", "list", "object")
     }
+
+
+_SET_AGAIN = """class Shop { save() { return "Shop" } }
+class Order { save() { return "Order" } next() { return this } }
+function plain() { let x = new Shop(); x = new Order(); return x.save() }
+function before() { let x = new Shop(); const was = x.save(); x = new Order(); return was }
+function empty() { let x; x = new Order(); return x.save() }
+function none() { let x = null; x = new Order(); return x.save() }
+function given(x) { x = new Order(); return x.save() }
+function both(f) { let x = new Shop(); if (f) { x = new Order() } else { x = new Order() } return x.save() }
+function other() { let x = new Shop(); { let x = new Order(); x.next() } return x.save() }
+function gone(f) { let x = new Shop(); if (f) { x = new Order(); return x.next() } return x.save() }
+function late() { let x; const go = () => { x = new Order() }; go(); return x.save() }
+function swapped() { let x = new Shop(), y = new Order(); [x, y] = [y, x]; return x.save() }
+function round(n) { let x = new Order(), y; while (n--) { y = x; x = y } return x.save() }
+function unless() { let x; x ??= new Order(); return x.save() }
+function some(f) { let x = new Shop(); if (f) x = new Order(); return x.save() }
+function loop(n) { let x = new Shop(); for (let i = 0; i < n; i++) x = new Order(); return x.save() }
+function again(n) { let x = new Shop(); while (n--) { x.save(); x = new Order() } }
+function and(f) { let x = new Shop(); f && (x = new Order()); return x.save() }
+function caught(f) { let x = new Shop(); try { f(); x = new Order(); f() } catch {} return x.save() }
+function chosen(k) { let x = new Shop(); switch (k) { case 1: x = new Order(); break; case 2: k() } return x.save() }
+function called(f) { let x = new Shop(); const go = () => { x = new Order() }; f(go); return x.save() }
+let top = new Shop()
+function swap() { top = new Order() }
+function ofFile() { return top.save() }
+let shared
+function open() { shared = new Order() }
+function use() { return shared.save() }
+"""
+
+
+@pytest.mark.parametrize("name", ["a.js", "a.ts"])
+def test_a_variable_that_is_set_again_is_what_it_holds_where_it_is_read(tmp_path: Path, name: str) -> None:
+    sure, possible = (
+        {k: {u for u in v if u.endswith(".save")} for k, v in _calls(tmp_path / str(s), {name: _SET_AGAIN}, name, sure=s).items()}
+        for s in (True, False)
+    )
+    order = {"plain", "empty", "none", "given", "both", "late", "swapped", "round", "unless", "use"}
+    assert {k: v for k, v in sure.items() if v} == {
+        **{k: {"Order.save"} for k in order},
+        **{k: {"Shop.save"} for k in ("before", "other", "gone")},
+    }
+    several = ("some", "loop", "again", "and", "caught", "chosen", "called", "ofFile")
+    assert possible == {k: {"Shop.save", "Order.save"} for k in several}
+
+
+def test_a_function_that_the_code_puts_in_place_of_another_may_run(tmp_path: Path) -> None:
+    """``attach = other`` inside of ``attach`` itself, as Emscripten writes it: a call runs the first one or the other."""
+    code = """const Module = (() => {
+  function attach(h) { attach = (x) => x; return attach(h) }
+  function clone(h) { return attach(h) }
+  attach({})
+  return { clone }
+})()
+export function load() { return Module }
+"""
+    links = {
+        (e.source_id.split(":")[1].split("#")[0], e.confidence >= 0.7)
+        for e in build_graph(tmp_path, {"a.js": code}).iter_edges()
+        if e.type == EdgeType.CALLS and e.target_id.split(":")[1].startswith("attach")
+    }
+    assert ("clone", False) in links and ("clone", True) not in links
+
+
+def test_a_value_that_nothing_is_known_of_can_be_another_class(tmp_path: Path) -> None:
+    """TypeScript lets only what fits the first value take its place, unless it checks nothing of it; JavaScript lets anything."""
+    code = """class Shop { save() {} next() { return unknown() } }
+function some() { let x = new Shop(); x = x.next(); x.save() }
+"""
+    typed = code + """function any(o: any) { let x = new Shop(); x = o; x.save() }
+function cast(o: any) { let x = new Shop(); x = o as any; x.save() }
+function part(o: any) { let x = new Shop(); ({ x } = o); x.save() }
+function lib(o: Lib) { let x: Lib = new Shop(); x = o; x.save() }
+"""
+    assert _calls(tmp_path / "js", {"a.js": code}, "a.js") == {"some": {"Shop", "Shop.next"}}
+    assert _calls(tmp_path / "ts", {"a.ts": typed}, "a.ts") == {
+        "some": {"Shop", "Shop.next", "Shop.save"},
+        **{k: {"Shop"} for k in ("any", "cast", "part", "lib")},
+    }
+    assert _calls(tmp_path / "maybe", {"a.ts": typed}, "a.ts", sure=False) == {k: {"Shop.save"} for k in ("any", "cast", "part")}
 
 
 def test_two_inner_functions_of_one_name_stay_two(tmp_path: Path) -> None:
@@ -991,7 +1072,7 @@ export function choose(flag: boolean) {
 }
 """,
     }
-    assert _calls(tmp_path, files, "sides.ts") == {"choose.run": {"left"}, "choose.run#7": {"right"}}
+    assert _calls(tmp_path, files, "sides.ts") == {"choose.run": {"left"}, "choose.run#2": {"right"}}
 
 
 def test_factory_members_link_to_the_function_they_hold(tmp_path: Path) -> None:
@@ -1111,7 +1192,7 @@ export function three() { return deep().inner.go() }
     graph = build_graph(tmp_path, files)
     calls = {(e.source_id.split(":")[1], e.target_id) for e in graph.iter_edges() if e.type == EdgeType.CALLS and "use.ts" in e.source_id}
     assert {(user, used) for user, used in calls if "." in used.split(":")[1]} == {
-        ("one", "make.ts:pick.go#1:Function"), ("three", "make.ts:deep.inner.go:Function"),
+        ("one", "make.ts:pick.go#2:Function"), ("three", "make.ts:deep.inner.go:Function"),
     }  # fmt: skip
 
 
@@ -2007,6 +2088,26 @@ export function shadow(fetch: any) { fetch("/s") }
         "answer.json()": None,
         'fetch("/s")': None,  # a parameter
     }
+
+
+def test_a_line_above_renames_no_symbol(tmp_path: Path) -> None:
+    """A second symbol of a name has its turn in its id, not its line. One that goes away is gone, whatever stands above."""
+    code = """export function pick(quick: boolean) {
+  if (quick) { function run() { return 1 } return run() }
+  function run() { return 2 }
+  return run()
+}
+;(() => { function run() { pick(true) } run() })()
+;(() => { function run() { pick(false) } run() })()
+"""
+
+    def ids(name: str, text: str) -> set[str]:
+        return {n.id.split(":")[1] for n in build_graph(tmp_path / name, {"a.ts": text}).iter_nodes() if n.id.endswith(":Function")}
+
+    before = ids("before", code)
+    assert before == {"pick", "pick.run", "pick.run#2", "run#1", "run#2"}
+    assert ids("after", "// one line\n// and another\n" + code) == before
+    assert before - ids("less", "// one line\n" + code.replace("  function run() { return 2 }\n", "")) == {"pick.run#2"}
 
 
 def test_a_function_that_is_given_its_this_calls_the_method_of_that_object(tmp_path: Path) -> None:

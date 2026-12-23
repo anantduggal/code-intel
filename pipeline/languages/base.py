@@ -11,13 +11,14 @@ group; see ``pipeline/languages/__init__.py``.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from code_intel.graph import KnowledgeGraph
+    from pipeline.checker import Answers
     from pipeline.scan import ScanContext
     from pipeline.symbol_table import SymbolTable
 
@@ -36,6 +37,7 @@ class RepoCtx:
     mount: str = ""  # graph path prefix of this repository ("" or "frontend/")
     side: str = "be"  # scan side for include/exclude filters ("be" for the root repo, "fe" for the frontend)
     scan: ScanContext | None = None
+    answers: Answers | None = None  # what the language's checker says of the names, while its calls are traced
     workspace_root: Path | None = None  # root repository, which repo-level stages read (git history, AGENTS.md)
     log: Callable[[str], None] = field(default=lambda _msg: None)
 
@@ -77,8 +79,11 @@ class LanguagePlugin(Protocol):
     def resolve_imports(self, graph: KnowledgeGraph, symtab: SymbolTable, ctx: RepoCtx) -> KnowledgeGraph:
         """Add IMPORTS (and import-implied) edges."""
 
+    def ask_checker(self, graph: KnowledgeGraph, ctx: RepoCtx, files: Collection[str] | None = None) -> Answers | None:
+        """What the language's own type checker says of the names in ``files`` (None: in all); None when there is none."""
+
     def trace_calls(self, graph: KnowledgeGraph, symtab: SymbolTable, ctx: RepoCtx) -> KnowledgeGraph:
-        """Add CALLS edges, each with a resolution_tier."""
+        """Add CALLS edges, each with a resolution_tier; ``ctx.answers`` decide where they say something."""
 
 
 class BaseLanguagePlugin:
@@ -116,6 +121,10 @@ class BaseLanguagePlugin:
     def resolve_imports(self, graph, symtab, ctx):
         """No import edges: ``graph`` unchanged."""
         return graph
+
+    def ask_checker(self, graph, ctx, files=None):
+        """No checker: None."""
+        return None
 
     def trace_calls(self, graph, symtab, ctx):
         """No call edges: ``graph`` unchanged."""

@@ -35,6 +35,7 @@ class ModuleScope:
     dynamic: bool  # a module ``__getattr__`` or ``globals()``/``exec``: any name may be bound
     listed: frozenset[str] | None = None  # the names in ``__all__``; None without one, or when it can't be read in full
     branched: bool = False  # an import stands in an ``if``, a ``try``, ...: it may not run, or not last
+    replaced: dict[str, int] = field(default_factory=dict)  # name -> how many of ``stars`` stand before it is bound again
 
     def gives(self, name: str) -> bool:
         """Whether ``from module import *`` takes *name*, if the module binds it."""
@@ -86,7 +87,24 @@ def module_scope(tree: ast.Module) -> ModuleScope:
         stack.extend(reversed(found.add(node)))
     found.names.update(n for g in ast.walk(tree) if isinstance(g, ast.Global) for n in g.names)
     names = frozenset(found.names - found.imports.keys())
-    return ModuleScope(names, found.imports, tuple(found.stars), _is_dynamic(tree), _listed(tree), branched)
+    return ModuleScope(names, found.imports, tuple(found.stars), _is_dynamic(tree), _listed(tree), branched, _replaced(tree))
+
+
+def _replaced(tree: ast.Module) -> dict[str, int]:
+    """The names the module binds after a star import, so that the star's definition is no longer meant. Not in a branch, which may
+    not run, and not to a value made with the old one: ``fetch = cache(fetch)`` still runs it."""
+    out: dict[str, int] = {}
+    stars = 0
+    for node in tree.body:
+        found = _Bindings()
+        found.add(node)
+        stars += len(found.stars)
+        if stars and not isinstance(node, ast.AugAssign) and not (isinstance(node, ast.AnnAssign) and node.value is None):
+            used = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            out |= dict.fromkeys(
+                (found.names | found.imports.keys()) - (used if isinstance(node, (ast.Assign, ast.AnnAssign)) else set()), stars
+            )
+    return out
 
 
 def _listed(tree: ast.Module) -> frozenset[str] | None:

@@ -58,7 +58,7 @@ all = [
     "code-intel[embeddings,synthesis,intent]",
 ]
 dev = [
-    "pytest>=7.0",
+    "pytest>=7.3.1",  # tmp_path_retention_policy, including the performance fix
     "pytest-asyncio>=0.21",
     # Parallel test runs: `pytest -n 4` (CI uses -n auto). Modules stay whole on one worker (--dist loadfile).
     "pytest-xdist>=3.6",
@@ -66,6 +66,8 @@ dev = [
     "ruff==0.14.14",
     # eval/jedi_calls.py grades CALLS edges against Jedi (MIT); never needed at runtime
     "jedi>=0.19",
+    # The type checker that a build asks for Python's links (docs/decisions/0165); its reports have no fixed form, so one version
+    "pyrefly==1.5.3",
     "code-intel[all]",
 ]
 
@@ -87,6 +89,7 @@ exclude = ["code_intel/tests", "code_intel/explorer/frontend"]
 
 [tool.pytest.ini_options]
 testpaths = ["code_intel/tests"]
+tmp_path_retention_policy = "failed"
 # Only used with -n N (pytest-xdist): keep every test module on one worker, so module-scoped fixtures build once.
 addopts = "--dist loadfile"
 markers = ["program(name): the test starts this program that asks a model (claude, codex); see tests/conftest.py"]

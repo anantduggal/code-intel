@@ -40,7 +40,7 @@ import uvicorn
 from code_intel.commands import cli
 from code_intel.extras import has_extra
 from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh, worktrees_clean
-from code_intel.freshness.revisions import BuildLocked, LinkedState, Revision, RevisionStore, resolve_graph
+from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, graph_dir, resolve_graph, state_of
 from code_intel.freshness.status import record_update
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
@@ -51,6 +51,7 @@ from code_intel.synthesis.index import FeatureIndex
 from code_intel.synthesis.prompts import format_context_for_llm
 from code_intel.synthesis.store import FeatureStore, _chunk_markdown_sections, write_feature_doc
 from code_intel.synthesis.synthesizer import DEFAULT_MODEL, TOKEN_BUDGET, synthesize_feature, synthesize_parallel
+from pipeline import checker
 from pipeline.api_client_mapper import match_api_calls
 from pipeline.build_memory import build_collection_interval
 from pipeline.community import detect_communities
@@ -268,7 +269,7 @@ def build(
             require_files(repo_path)
     else:
         initial = worktree_status(repo_path) if incremental else None
-    store = RevisionStore(Path(db).parent)
+    store = RevisionStore(state_of(db))
     started = time.perf_counter()
     # With --json, stdout carries only the summary: every progress line the build prints goes to stderr.
     with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
@@ -317,7 +318,7 @@ def _publish_build(
             staging = store.stage(seed_from=store.input_dir())
             try:
                 went_incremental, history = _build_into(
-                    repo, str(staging / Path(db).name), verbose, enrich, full_enrichment, incremental, frontend,
+                    repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
                     exclude, exclude_file, config, no_language,
                 )
                 manifest = BuildManifest.load(staging)
@@ -707,6 +708,7 @@ def _build_into(
     manifest_out.pickle_checksum = pickle_checksum
     manifest_out.path_filter = scan.fingerprint()
     manifest_out.languages_off = sorted(disabled)
+    manifest_out.checkers = checker.asked()
     manifest_out.inputs_digest = digest
     manifest_out.looked_for = noted()
     manifest_out.read_files = source_states(scan, repo_path, frontend_root, ts.real_paths, noted())
@@ -939,7 +941,7 @@ def check(
         _fail("--strict needs --baseline.", "pass --baseline <graph.db of a full build of the same commit>", code=2)
 
     def _load(path: str) -> KnowledgeGraph:
-        pickle_path = resolve_graph(path).parent / "graph.pickle"
+        pickle_path = graph_dir(path) / "graph.pickle"
         if not pickle_path.exists():
             _fail(f"{pickle_path} not found.", f"build the graph first: code-intel build --repo <repo> --db {path}", code=2)
         try:
@@ -958,7 +960,7 @@ def check(
             out = subprocess.run(["git", "ls-files"], cwd=frontend, capture_output=True, text=True, check=True).stdout
             tracked |= {f"frontend/{p}" for p in out.splitlines()}
     violations = check_invariants(graph, baseline=base, tracked_files=tracked, tolerance=tolerance)
-    ghosts = search_ghosts(graph, resolve_graph(db).parent)
+    ghosts = search_ghosts(graph, graph_dir(db))
     if ghosts:
         violations.append(ghosts)
     layer2: dict[str, tuple[int, int]] = {}
@@ -1016,8 +1018,8 @@ def docs(
 
     repo_path = Path(repo).resolve()
     db_path = resolve_graph(Path(db) if db else repo_path / DEFAULT_DB_PATH)
-    if not (db_path.parent / "graph.pickle").exists():
-        _fail(f"no graph at {db_path.parent / 'graph.pickle'}.", f"build it first: code-intel build --repo {repo} --db {db_path}")
+    if not (graph_dir(db_path) / "graph.pickle").exists():
+        _fail(f"no graph at {graph_dir(db_path) / 'graph.pickle'}.", f"build it first: code-intel build --repo {repo} --db {db_path}")
     out_dir = (Path(out) if Path(out).is_absolute() else repo_path / out).resolve()
     if leads_out(repo_path, out):
         _fail(f"{out} is a link that leads out of the repository, to {out_dir}.", f"code-intel docs --repo {repo} --out {out_dir}, if you want the pages there")
@@ -1028,7 +1030,7 @@ def docs(
     try:
         graph = load_graph(db_path)
     except UnreadableGraph as exc:
-        _fail(f"{db_path.parent / 'graph.pickle'} cannot be read: {exc}.", f"build it again: code-intel build --repo {repo} --db {db_path}")
+        _fail(f"{graph_dir(db_path) / 'graph.pickle'} cannot be read: {exc}.", f"build it again: code-intel build --repo {repo} --db {db_path}")
     try:
         result = generate_docs(graph, repo_path, out_dir, opts)
     except LinkedFolder as exc:

@@ -1,0 +1,4 @@
+A Python call on a value that is declared as a base class has possible links to the overrides below that class wherever the type
+stands: at a result, a field, a property, an element, a chain. Before, only a parameter, an isinstance check and an annotated name had them. A
+file's node says in `made_unless` which of its calls are on a value of just one class unless a subclass has its own of the method or
+field that gave it. An unannotated class method gives what its body returns.

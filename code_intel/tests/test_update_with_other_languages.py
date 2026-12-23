@@ -49,3 +49,14 @@ def test_an_update_builds_again_when_the_last_build_did_not_say_which_languages_
     manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "languages_off": None}))
     _run(shop, "build", "--incremental")
     assert _has_go(shop)
+
+
+def test_an_update_builds_again_when_other_type_checkers_are_asked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A checker that is installed later, or in another version, says something of files that did not change."""
+    repo = tmp_path / "shop"
+    committed_repo(repo, {"shop/price.py": FILES["shop/price.py"]})
+    said = []
+    for asked in ([], ["python 1"], ["python 1"], ["python 2"], []):
+        monkeypatch.setattr("pipeline.checker.asked", lambda asked=asked: asked)
+        said.append("Graph is current" in _run(repo, "build", "--incremental"))
+    assert said == [False, False, True, False, False]

@@ -13,7 +13,9 @@ model's own order is kept, so "most likely first" survives into the report's ran
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -25,12 +27,14 @@ from pathlib import Path
 from typing import Any
 
 from code_intel.review import cited
+from code_intel.review.backend import UnreadAnswer
 from code_intel.review.latency import together
 from code_intel.review.linemap import new_file_text, new_files
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.pack import pack_context
 from code_intel.review.snapshot import WORKTREE, git, tracked_worktree
 from code_intel.review.sources import read_listed
+from code_intel.review.whole import Whole, lines_in, room, split
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
@@ -71,7 +75,6 @@ _RANK_STEP = 0.01  # confidence a finding loses per place before it in its draw,
 def build_prompt(
     diff_text: str,
     context: str | None,
-    max_diff: int = 60_000,
     reach: str = "",
     max_findings: int | None = None,
     instructions: str = "",
@@ -79,21 +82,20 @@ def build_prompt(
     checks: str = "",
     flags: str = "",
     unseen: str = "",
+    others: str = "",
 ) -> str:
     """The model's prompt: *instructions* (default: the findings answer), *flags* (code-intel's review_context answer,
-    :func:`review_context_block`), the diff, the head text of the changed files the graph lacks (*unseen*:
+    :func:`review_context_block`), the diff or a part of it (:mod:`code_intel.review.whole`; *others*: what the other parts change), the head text of the changed files the graph lacks (*unseen*:
     :func:`unseen_files`), what depends on the change (*depends*: a heading line, then one line per dependent),
     code-intel's facts, the reach, then *checks*: the review skills and checklists routed to this change
     (:mod:`code_intel.review.skills`). The per-change parts follow the instructions, so the instructions stay a prefix
     that the provider's prompt cache can reuse."""
-    if len(diff_text) > max_diff:
-        diff_text = diff_text[:max_diff] + "\n… (diff truncated)"
     parts = [instructions or INSTRUCTIONS] + ([RANKED.format(n=max_findings)] if max_findings and not instructions else [])
     if context is not None:
         parts += ["", GRAPH_NOTE]
     if flags:
         parts += ["", flags.rstrip()]
-    parts += ["", "## Diff", "```diff", diff_text, "```"]
+    parts += ["", "## Diff", "```diff", diff_text, "```"] + (["", others] if others else [])
     if unseen:
         parts += ["", f"## {UNSEEN_HEADING}", UNSEEN_NOTE, "", unseen]
     if depends:
@@ -107,23 +109,25 @@ def build_prompt(
     return "\n".join(parts)
 
 
+def _objects(rows: object) -> list[dict[str, object]] | None:
+    """The objects in a list of an answer, empty for an empty list: the model found nothing. None for what is no list, or a list
+    of something else: then nobody knows what the model found."""
+    if not isinstance(rows, list):
+        return None
+    kept = [r for r in rows if isinstance(r, dict)]
+    return kept if kept or not rows else None
+
+
+def _finding_rows(text: str) -> list[dict[str, object]] | None:
+    """The ``findings`` of an answer (:func:`_answer_object`), read by :func:`_objects`."""
+    return _objects(_answer_object(text).get("findings"))
+
+
 def parse_findings(text: str) -> list[dict[str, Any]]:
     """The ``findings`` list of the first JSON object in *text* (tolerant of prose around it)."""
-    m = re.search(r"\{.*\}", text or "", re.DOTALL)
-    if not m:
-        return []
-    try:
-        data = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return []
     out = []
-    for f in data.get("findings", []) if isinstance(data, dict) else []:
-        if not isinstance(f, dict):
-            continue
-        try:
-            line = int(f["line"]) if f.get("line") is not None else None
-        except (TypeError, ValueError):
-            line = None
+    for f in _finding_rows(text) or []:
+        line = _int(f.get("line"))
         sev = str(f.get("severity", "info")).lower()
         out.append(
             {
@@ -185,7 +189,7 @@ def verify(raw: list[dict[str, Any]], report: Report) -> list[Finding]:
 
 def diff_text(repo: Path, base_sha: str, head_sha: str) -> str:
     """The change as a model reads it. ``git diff`` leaves out a file that was never added, so for uncommitted changes the new
-    ones follow it, the small ones first: a prompt that is cut loses the end, and a file of data can be long."""
+    ones follow it, the small ones first."""
     args = ["diff", "--no-color", "--no-ext-diff", "-U3", "-M", "--end-of-options", base_sha]
     if head_sha != WORKTREE:
         return str(git(repo, *args, head_sha))
@@ -215,15 +219,19 @@ def llm_pass(
 
     if report.context is None:
         return []
-    prompt = build_prompt(
-        diff_text(repo, report.base_sha, report.head_sha),
-        pack_context(report, report.context),
-        reach=reach,
-        max_findings=max_findings,
-    )
-    log(f"LLM pass: {len(prompt)} chars to {model}, {draws} draw(s)")
-    answers = _ask(complete or _anthropic_complete, prompt, model, draws)
-    raw = [parse_findings(a) for a in answers]
+    whole = split(repo, report.head_sha, diff_text(repo, report.base_sha, report.head_sha), room(model))
+    if not whole.parts:
+        _say_unread(report, whole, [])
+        return []
+    context = pack_context(report, report.context)
+    prompts = [
+        build_prompt(part, context, reach=reach, max_findings=max_findings, others=others)
+        for part, others in zip(whole.parts, whole.others, strict=True)
+    ]
+    log(f"LLM pass: {sum(map(len, prompts))} chars in {len(prompts)} part(s) to {model}, {draws} draw(s)")
+    answers = _ask(_readable(complete or _anthropic_complete, _finding_rows), prompts, model, draws)
+    _say_unread(report, whole, answers)
+    raw = [[f for a in draw if isinstance(a, str) for f in parse_findings(a)] for draw in answers]
     kept = union([verify(r, report) for r in raw])
     asked = f"{model}, {len(answers)} of {draws} draws" if draws > 1 else model
     report.notes.append(
@@ -234,17 +242,49 @@ def llm_pass(
     return kept
 
 
-def _ask(complete: Callable[[str, str], str], prompt: str, model: str, draws: int) -> list[str]:
-    """The answers of *draws* parallel calls. A failed call is left out; if every call fails, the first error is raised."""
-    if draws <= 1:
-        return [complete(prompt, model)]
-    with ThreadPoolExecutor(max_workers=draws) as pool:
-        futures = [pool.submit(complete, prompt, model) for _ in range(draws)]
-    errors = [e for f in futures if (e := f.exception()) is not None]
-    answers = [f.result() for f in futures if f.exception() is None]
-    if not answers:
-        raise errors[0]
-    return answers
+def _readable(complete: Callable[[str, str], str], read: Callable[[str], object | None]) -> Callable[[str, str], str]:
+    """*complete*, where an answer that *read* makes nothing of (None) is a call that failed: it was cut off, or it is no answer to
+    the question. An empty list is an answer: the model found nothing."""
+
+    def call(prompt: str, model: str) -> str:
+        text = complete(prompt, model)
+        if read(text) is None:
+            said = text.strip()
+            what = f"{len(said)} characters without the list that was asked for, ending in {said[-120:]!r}" if said else "it is empty"
+            raise UnreadAnswer(f"the model's answer cannot be read: {what}")
+        return text
+
+    return call
+
+
+AT_ONCE = 4  # calls that run at the same time when a change is read in parts: a service refuses too many of one user
+
+
+def _ask(complete: Callable[[str, str], str], prompts: list[str], model: str, draws: int) -> list[list[str | Exception]]:
+    """For each of *draws* rounds the answer to each of *prompts*, all asked at the same time. A call that failed stands there as its
+    error, and a round without any answer is left out; if every call fails, the first error is raised."""
+    if draws <= 1 and len(prompts) == 1:
+        return [[complete(prompts[0], model)]]
+    with ThreadPoolExecutor(max_workers=max(draws, min(AT_ONCE, draws * len(prompts)))) as pool:
+        rounds = [[pool.submit(complete, prompt, model) for prompt in prompts] for _ in range(max(draws, 1))]
+    said: list[list[str | Exception]] = [[f.exception() or f.result() for f in futures] for futures in rounds]  # type: ignore[misc]
+    answered = [answers for answers in said if any(isinstance(a, str) for a in answers)]
+    if not answered:
+        raise next((a for answers in said for a in answers if isinstance(a, Exception)), RuntimeError("no question was asked"))
+    return answered
+
+
+def _say_unread(report: Report, whole: Whole, answers: list[list[str | Exception]]) -> None:
+    """What of the change no model has read stands in the review: a part that nobody answered for makes it incomplete."""
+    for n, paths in enumerate(whole.paths):
+        if not any(isinstance(draw[n], str) for draw in answers):
+            why = next(draw[n] for draw in answers)
+            cut = {path for k, others in enumerate(whole.paths) if k != n for path in others}  # its other lines are in another part
+            names = [f"{path} lines {lines_in(whole.parts[n], path)}" if path in cut else path for path in paths]
+            report.problems.append(f"not read: {', '.join(names)} (the model could not answer for this part: {type(why).__name__}: {why})")
+    if whole.unread:
+        names = ", ".join(f"{path} ({why})" for path, why in whole.unread.items())
+        report.notes.append(f"Not read, or not to the end: {names}")
 
 
 @dataclass
@@ -434,6 +474,7 @@ class Drafts:
     issues: list[dict[str, Any]] = field(default_factory=list)
     design: list[dict[str, Any]] = field(default_factory=list)
     walk: list[dict[str, Any]] = field(default_factory=list)
+    asked: bool = True  # False: the change holds nothing that a model reads
 
 
 _ANSWER_KEYS = frozenset({"verdict", "issues", "findings", "comments", "bugs", "verdicts", "walk", "wrong_at_this_commit"})
@@ -482,24 +523,21 @@ def parse_issues(text: str) -> list[dict[str, Any]]:
     """The issues of an answer, in its order: the ``issues`` list of the first JSON object in *text* (tolerant of prose
     around it), or, for a prompt of the user's own (``--prompt-file``), a ``findings`` list or a fenced JSON list whose
     items give ``path``/``file``, ``line``/``start_line`` and ``title`` and ``body`` instead of ``what``."""
-    return [_issue_row(r) for r in _answer_rows(text) if isinstance(r, dict)]
+    return [_issue_row(r) for r in _answer_rows(text) or []]
 
 
-def _answer_rows(text: str) -> list[Any]:
-    obj = _answer_object(text)
-    for key in _LISTS:
-        if isinstance(obj.get(key), list):
-            return obj[key]
-    for block in re.findall(r"```(?:json)?\s*(.*?)```", text or "", re.DOTALL):
-        try:
-            data = json.loads(block)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict) and (rows := next((data[k] for k in _LISTS if isinstance(data.get(k), list)), None)):
-            return rows
-    return []
+def _answer_rows(text: str) -> list[dict[str, object]] | None:
+    """The first list of problems in an answer, read by :func:`_objects`."""
+    text = text or ""
+    answers: list[object] = [_answer_object(text)]
+    for block in (text, *re.findall(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)):
+        with contextlib.suppress(json.JSONDecodeError):
+            answers.append(json.loads(block))
+    for data in answers:
+        for rows in [data.get(key) for key in _LISTS] if isinstance(data, dict) else [data]:
+            if isinstance(rows, list):
+                return _objects(rows)
+    return None
 
 
 def _issue_row(r: dict[str, Any]) -> dict[str, Any]:
@@ -610,6 +648,8 @@ def issues_pass(
     log: Callable[[str], None] = lambda _m: None,
     graph_tools: bool = False,
     short: bool = False,
+    opens_files: bool = False,
+    say: Callable[[str], None] = lambda _m: None,
 ) -> Drafts:
     """The model's issues over the diff and code-intel's facts (``facts=False``: the diff alone, the plain-model
     control): every draw's, each place once (the first draw's wording). ``design`` (with facts): also every draw's
@@ -617,7 +657,9 @@ def issues_pass(
     none. *graph_tools*: the model has code-intel's graph as tools, and the backend's note
     (:data:`code_intel.review.graph_tools.GRAPH_NOTE`) gives it the steps of :data:`USE_CODE_INTEL`, so the prompt
     leaves them out: one set of steps. *short*: with ``facts=False``, the answer names places and copies no code
-    (:func:`issues_prompt`); the code is put beside them here (:mod:`code_intel.review.cited`). Grounding and severity come after (:mod:`code_intel.review.issues`)."""
+    (:func:`issues_prompt`); the code is put beside them here (:mod:`code_intel.review.cited`). Grounding and severity come after (:mod:`code_intel.review.issues`).
+    A change that is longer than the model holds is asked about in parts (:mod:`code_intel.review.whole`); *say* tells the user, and
+    *opens_files* is for a model that can read the repository: a part tells it so."""
     from code_intel.review.design import parse_design
 
     if facts and report.context is None:
@@ -631,6 +673,16 @@ def issues_pass(
         )
     else:
         diff, context = diff_text(repo, report.base_sha, report.head_sha), None
+    whole = split(repo, report.head_sha, diff, room(model), opens_files)
+    if not whole.parts:
+        _say_unread(report, whole, [])
+        return Drafts(asked=False)
+    if len(whole.parts) > 1:
+        say(f"this change is long: {model} reads it in {len(whole.parts)} parts, each asked by itself")
+        for path in dict.fromkeys(path for paths in whole.paths for path in paths):
+            if (held := sum(path in paths for paths in whole.paths)) > 1:
+                mark = f"`{path} linguist-generated` in .gitattributes leaves it out"
+                say(f"{path} alone is in {held} of them; if no person wrote it, {mark}")
     # code-intel's review_context answer, in every prompt with code-intel (the plain control gets none)
     flags, flag_count = review_context_block(report) if facts else ("", 0)
     # the changed files the graph lacks, whole: what the model reviews them from (the plain control: the diff alone)
@@ -639,30 +691,38 @@ def issues_pass(
         from code_intel.review.facts import evidence_block
 
         evidence = evidence_block(report, tools=True) if facts else ""
-        prompt = fill_template(
-            template,
-            diff=diff,
-            evidence=evidence,
-            base=report.base_sha,
-            head=report.head_sha,
-            description=description,
-            reach=reach if facts else "",
-            review_context=flags,
-        ) + (USE_CODE_INTEL if facts and not graph_tools else "")
-        if unseen:
-            prompt += f"\n\n## {UNSEEN_HEADING}\n{UNSEEN_NOTE}\n\n{unseen}\n"
+
+        def question(part: str, others: str) -> str:
+            text = fill_template(
+                template,
+                diff=part,
+                evidence=evidence,
+                base=report.base_sha,
+                head=report.head_sha,
+                description=description,
+                reach=reach if facts else "",
+                review_context=flags,
+            ) + (USE_CODE_INTEL if facts and not graph_tools else "")
+            text += f"\n\n## {UNSEEN_HEADING}\n{UNSEEN_NOTE}\n\n{unseen}\n" if unseen else ""
+            return f"{text}\n\n{others}\n" if others else text
+
     else:
-        prompt = build_prompt(
-            diff,
-            context,
-            reach=reach if facts else "",
-            instructions=issues_prompt(max_issues, facts, design, steps=not graph_tools, short=short),
-            depends=_depends(repo, report, diff),
-            checks=checks if facts else "",
-            flags=flags,
-            unseen=unseen,
-        )
-    log(f"model review: {len(prompt)} chars to {model}, {draws} draw(s)")
+
+        def question(part: str, others: str) -> str:
+            return build_prompt(
+                part,
+                context,
+                reach=reach if facts else "",
+                instructions=issues_prompt(max_issues, facts, design, steps=not graph_tools, short=short),
+                depends=_depends(repo, report, part),
+                checks=checks if facts else "",
+                flags=flags,
+                unseen=unseen,
+                others=others,
+            )
+
+    prompts = [question(part, others) for part, others in zip(whole.parts, whole.others, strict=True)]
+    log(f"model review: {sum(map(len, prompts))} chars in {len(prompts)} part(s) to {model}, {draws} draw(s)")
     # proof every draw had code-intel's context in its prompt, tool calls or not: an evaluation scores a draw only
     # when "injected" is true or the draw is the plain control
     report.stats["code_intel_context"] = {
@@ -675,30 +735,42 @@ def issues_pass(
     # proof the model got code-intel's evidence: how many facts the prompt carried, and its size
     docs = sum(f.kind == "doc" for f in report.facts) if facts else 0  # the project's docs: counted apart from code facts
     sent: dict[str, Any] = {
-        "chars": len(prompt),
+        "chars": sum(map(len, prompts)),
+        "parts": len(prompts),
         "facts": len(report.facts) - docs if facts else 0,
         "docs": docs,
         "draws": draws,
         "unseen_chars": len(unseen),
     }
     if template is not None:  # which prompt went out, so a run can be matched to another harness's prompt
-        sent["sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
+        sent["sha256"] = hashlib.sha256("".join(prompts).encode()).hexdigest()
     report.stats["model_prompt"] = sent
     out, lines_of = Drafts(), cited.sides(report, repo) if short else None
     walked: list[list[str]] = []
     timings["prompt_s"] = time.perf_counter() - start
     start = time.perf_counter()
     try:
-        answers = _ask(complete, prompt, model, draws)
+        answers = _ask(_readable(complete, _answer_rows), prompts, model, draws)
     finally:
         timings["model_s"] = time.perf_counter() - start
-    for answer in answers:
-        claims = [cited.placed(c, lines_of) if lines_of else c for c in parse_issues(answer)]
-        out.issues += [c for c in claims if not any(_near(c, d) for d in out.issues)]
-        out.design += parse_design(answer) if design else []
-        walk = parse_walk(answer)
-        out.walk += walk
-        walked.append([f"{w.get('path', '')}:{w.get('symbol', '')}" + ("!" if _breaks(w) else "") for w in walk])
+    _say_unread(report, whole, answers)
+    for draw in answers:
+        before, steps = [*out.issues], []
+        told: list[list[dict[str, Any]]] = []
+        for answer in (a for a in draw if isinstance(a, str)):
+            told.append([cited.placed(c, lines_of) if lines_of else c for c in parse_issues(answer)])
+            out.design += parse_design(answer) if design else []
+            steps += parse_walk(answer)
+        # each part of the change lists its worst problem first: the first of every part, then the second of every part
+        mine: list[tuple[int, dict[str, Any]]] = []
+        for claims in itertools.zip_longest(*told):
+            for part, c in enumerate(claims):
+                if c is None or any(_near(c, d) for d in before) or any(n != part and _same_claim(c, d) for n, d in mine):
+                    continue  # two parts seldom name one problem
+                mine.append((part, c))
+        out.issues += [c for _, c in mine]
+        out.walk += steps
+        walked.append([f"{w.get('path', '')}:{w.get('symbol', '')}" + ("!" if _breaks(w) else "") for w in steps])
     # proof the model walked the changed functions before its issues: per draw, the places it walked (a "!" where it
     # named a break), so a run shows whether the walk reached a given function without a judge
     report.stats["model_walk"] = {
@@ -732,15 +804,29 @@ def _depends(repo: Path, report: Report, diff: str) -> str:
 def _grep(repo: Path, head: str, name: str) -> list[str]:
     """``- path:line: text`` for each line at *head* that names *name* and does not define it."""
     try:
-        out = git(repo, "grep", "-n", "-w", "-I", name, head if head != WORKTREE else "HEAD", "--", "*.py")
+        out = git(repo, "grep", "-n", "-w", "-I", *(["--untracked", name] if head == WORKTREE else [name, head]), "--", "*.py")
     except RuntimeError:
         return []  # git grep exits 1 when nothing matches
     rows = []
     for hit in str(out).splitlines():
-        _, path, line, text = [*hit.split(":", 3), "", "", ""][:4]
+        path, line, text = [*hit.removeprefix(f"{head}:").split(":", 2), "", ""][:3]
         if not re.match(rf"\s*(async\s+)?def\s+{re.escape(name)}\b", text):
             rows.append(f"- {path}:{line}: {text.strip()[:160]}")
     return rows
+
+
+def _same_claim(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """One problem named by two parts of one change: the same line, and at least half of the shorter list of places they show for it,
+    that line left out; or neither shows another place."""
+    if a["path"] != b["path"] or a["line"] != b["line"]:
+        return False
+    pa, pb = (
+        {(e.get("path"), e.get("line")) for e in c.get("evidence") or [] if isinstance(e, dict) and e.get("path")}
+        - {(c["path"], c["line"])}
+        for c in (a, b)
+    )
+    shared = len(pa & pb)
+    return (shared > 0 and 2 * shared >= min(len(pa), len(pb))) or not (pa or pb)
 
 
 def _near(a: dict[str, Any], b: dict[str, Any]) -> bool:

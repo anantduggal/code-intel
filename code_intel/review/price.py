@@ -21,6 +21,7 @@ class Price(TypedDict):
     cached_input: float
     cache_write: float
     output: float
+    context: int
     source: str
     as_of: str
 

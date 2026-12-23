@@ -346,7 +346,7 @@ CURSOR_HEADER = ("---\ndescription: When to use the code-intel graph tools inste
 
 def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -> list[Change]:
     from code_intel.agent.grep_index import build_index, default_index, graph_pickle, index_is_fresh
-    from code_intel.freshness.revisions import LinkedState, refuse_links
+    from code_intel.freshness.revisions import LinkedState, refuse_links, state_of
     from code_intel.graph import UnreadableGraph
 
     named = Path(db) if Path(db).is_absolute() else repo / db
@@ -354,7 +354,7 @@ def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -
     index = default_index(db_abs)
     linked = ""
     try:
-        refuse_links(named.parent)
+        refuse_links(state_of(named))
     except LinkedState as exc:
         linked = str(exc)
     settings = repo / HOOK_SETTINGS
