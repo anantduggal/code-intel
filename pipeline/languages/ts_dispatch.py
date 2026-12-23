@@ -23,13 +23,14 @@ TAKES_PLACE = 0.9
 
 def link_dispatch(graph: KnowledgeGraph) -> None:
     """Derived again from all classes, since an update reads the changed files only and a class of any other may stand between."""
-    own: dict[str, dict[str, str]] = defaultdict(dict)  # class or interface -> name -> its method; ``Job.make()`` runs that of ``Job``
+    # Class or interface -> name, and ``get`` or ``set`` -> its method. None that is static: ``Job.make()`` runs that of ``Job``.
+    own: dict[str, dict[tuple[str, str | None], str]] = defaultdict(dict)
     for e in graph.get_edges(edge_type=EdgeType.DEFINES):
         node = graph.get_node(e.target_id)
         if node is not None and node.kind == NodeKind.METHOD and node.metadata is not None and is_ts_path(node.file_path):
             node.metadata.pop(DISPATCHES, None)
             if node.name != "constructor" and not node.metadata.get("is_static"):
-                own[e.source_id].setdefault(node.name, node.id)
+                own[e.source_id].setdefault((node.name, node.metadata.get("accessor")), node.id)
 
     links = [(e, e.metadata or {}) for kind in (EdgeType.EXTENDS, EdgeType.IMPLEMENTS) for e in graph.get_edges(edge_type=kind)]
     links = [(e, metadata) for e, metadata in links if metadata.get("language") == "typescript"]
@@ -45,7 +46,7 @@ def link_dispatch(graph: KnowledgeGraph) -> None:
                 extended[e.source_id].append(e.target_id)
 
     for cls in sorted(c for c in bases if c.endswith(f":{NodeKind.CLASS}")):
-        runs: dict[str, str] = {}  # name -> the method that an object of the class has
+        runs: dict[tuple[str, str | None], str] = {}  # the methods that an object of the class has
         for each in _with_all(cls, extended):
             for name, method in own.get(each, {}).items():
                 runs.setdefault(name, method)
