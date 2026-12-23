@@ -227,6 +227,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript import of the project's own build leads to the source.** Tests that run against the build
+  (`import { run } from "../dist/index.js"`) had no link to the code they test, because nobody commits `dist`. The output folder
+  is read from the package's `tsconfig.json` or `package.json`. Existing graphs are rebuilt once.
 - **A TypeScript or JavaScript variable that is set again stands for what it holds where it is read.** After `let x = new Shop();
   x = new Order()`, `x.save()` was linked to `Shop.save`, for certain; now it leads to `Order.save`. Where only some runs set it
   again, in a branch, a loop or a function that something else calls, both are possible links. A variable that is declared first
