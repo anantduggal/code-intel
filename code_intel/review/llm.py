@@ -219,6 +219,9 @@ def llm_pass(
     if report.context is None:
         return []
     whole = split(repo, report.head_sha, diff_text(repo, report.base_sha, report.head_sha), room(model))
+    if not whole.parts:
+        _say_unread(report, whole, [])
+        return []
     context = pack_context(report, report.context)
     prompts = [
         build_prompt(part, context, reach=reach, max_findings=max_findings, others=others)
@@ -468,6 +471,7 @@ class Drafts:
     issues: list[dict[str, Any]] = field(default_factory=list)
     design: list[dict[str, Any]] = field(default_factory=list)
     walk: list[dict[str, Any]] = field(default_factory=list)
+    asked: bool = True  # False: the change holds nothing that a model reads
 
 
 _ANSWER_KEYS = frozenset({"verdict", "issues", "findings", "comments", "bugs", "verdicts", "walk", "wrong_at_this_commit"})
@@ -667,7 +671,7 @@ def issues_pass(
     whole = split(repo, report.head_sha, diff, room(model))
     if not whole.parts:
         _say_unread(report, whole, [])
-        return Drafts()
+        return Drafts(asked=False)
     if len(whole.parts) > 1:
         say(f"this change is long: {model} reads it in {len(whole.parts)} parts, each asked by itself")
     # code-intel's review_context answer, in every prompt with code-intel (the plain control gets none)

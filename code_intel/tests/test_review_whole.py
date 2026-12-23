@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
-from code_intel.review import crosscheck, engine, llm, whole
+from code_intel.cli import cli
+from code_intel.review import backend, crosscheck, engine, llm, whole
 from code_intel.review.issues import Cite, Issue, as_said
 from code_intel.review.linemap import parse_unified
 from code_intel.review.llm import diff_text, issues_pass
@@ -238,6 +240,53 @@ def test_a_part_that_nobody_answered_for_makes_the_review_incomplete_and_is_name
     assert problem.startswith("not read: pkg/c.py (") and "too many requests" in problem
     with pytest.raises(RuntimeError, match="no network"):
         issues_pass(long_change.path, _report(long_change), lambda *_a: (_ for _ in ()).throw(RuntimeError("no network")), facts=False)
+
+
+def _review(repo, monkeypatch, reads, *options: str):
+    """The command as a user types it, with *reads* in place of Codex."""
+    monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name == "codex" else None)
+    monkeypatch.setenv("CODEX_API_KEY", "made-up")  # a login, on every machine
+    monkeypatch.setattr(backend, "pick_codex", lambda *_a, **_k: ("codex", reads))
+    monkeypatch.setattr(backend, "export_tree", lambda _repo, _sha, folder: folder)
+    return CliRunner().invoke(cli, ["review", "HEAD~1..HEAD", "--repo", str(repo.path), "--backend", "codex", *options])
+
+
+@pytest.mark.parametrize("found", [[], [("pkg/a.py", 3, "a fault in a part that was read")]])
+@pytest.mark.parametrize("options", [[], ["--fail-on", "minor"], ["--format", "json"], ["--format", "markdown"]])
+def test_a_review_that_did_not_read_all_never_passes(long_change, monkeypatch, options, found):
+    """One part ran into the user's limit, the others found nothing: the command said "No issues found" and ended with 0."""
+    monkeypatch.setattr(llm, "room", lambda _model: SIZE)
+
+    def reads(prompt: str, _model: str) -> str:
+        if "PLANTED_C" in prompt.partition("## The other parts")[0]:
+            raise RuntimeError("usage limit")
+        return json.dumps({"issues": [_claim(*f) for f in found if "PLANTED_A" in prompt]})
+
+    done = _review(long_change, monkeypatch, reads, *options)
+    assert done.exit_code == 2, done.output
+    assert "Error: incomplete review: not read: pkg/c.py" in done.stderr and "usage limit" in done.stderr
+    if "json" in options:
+        said = json.loads(done.stdout)
+        assert said["verdict"] == "incomplete" and "incomplete" in said["headline"] and len(said["issues"]) == len(found)
+    else:
+        assert "No issues found\n" not in done.stdout and "No issues found**" not in done.stdout
+        assert "incomplete" in done.stdout and all(what in done.stdout for _, _, what in found)
+
+
+def test_a_change_that_nobody_read_is_not_called_clean(git_repo, monkeypatch):
+    repo = git_repo("locked")
+    repo.write("yarn.lock", "a 1\n")
+    repo.commit("before")
+    repo.write("yarn.lock", "a 2\n" * 400)
+    repo.commit("after")
+    monkeypatch.setattr(llm, "room", lambda _model: 500)
+    done = _review(repo, monkeypatch, lambda *_a: pytest.fail("asked about nothing"), "--format", "json")
+    said = json.loads(done.stdout)
+    assert (done.exit_code, said["verdict"]) == (0, "not-reviewed")
+    assert said["headline"].startswith("Nothing was reviewed") and "yarn.lock (a lock file)" in " ".join(said["notes"])
+    report = engine.review(repo.path, "HEAD~1..HEAD")  # the older pass (--llm) said "no question was asked"
+    assert llm.llm_pass(repo.path, report, complete=lambda *_a: pytest.fail("asked about nothing")) == []
+    assert "yarn.lock (a lock file)" in " ".join(report.notes)
 
 
 def test_who_checks_a_claim_gets_the_files_it_speaks_of_whatever_their_place(long_change, monkeypatch):

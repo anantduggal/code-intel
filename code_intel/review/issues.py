@@ -124,23 +124,32 @@ class Answer:
     unreachable: int = 0  # issues no listed call site can reach (kept, minor, last)
     design: list[DesignNote] = field(default_factory=list)  # with --docs-context: the decisions the change makes
     graph_flags: list[Issue] = field(default_factory=list)  # with flags_last: code-intel's findings past the first, unranked
+    read: str = "whole"  # how much of the change was read: "part" when the report has a problem, "none" when no model was asked
 
     def counts(self) -> dict[str, int]:
         c = Counter(i.severity for i in self.issues)
         return {s: c[s] for s in (*SEVERITIES[:3], *([UNRANKED] if c[UNRANKED] else []))}
 
     def headline(self) -> str:
-        """The line a reader sees first: how many issues of each severity, or plainly that there are none."""
+        """The line a reader sees first: how many issues of each severity, or plainly that there are none. What nobody read is
+        never called free of issues."""
         c = self.counts()
         found = sum(c.values())
+        short = "; the review is incomplete" if self.read == "part" else ""
+        if not found and self.read == "none":
+            return "Nothing was reviewed: no model reads the files of this change (NOTES)"
         if not found:
-            return "No issues found"
+            return "No issues found" + (f" in what was read{short}" if short else "")
         if c.get(UNRANKED):
-            return f"{found} issue{'s' * (found != 1)}, in the order the model gave them"
-        return f"{found} issue{'s' * (found != 1)}: {c['blocker']} blocker, {c['major']} major, {c['minor']} minor"
+            return f"{found} issue{'s' * (found != 1)}, in the order the model gave them{short}"
+        return f"{found} issue{'s' * (found != 1)}: {c['blocker']} blocker, {c['major']} major, {c['minor']} minor{short}"
 
     def verdict(self) -> str:
         c = self.counts()
+        if self.read == "part":
+            return "incomplete"  # as Report.verdict: before any count
+        if self.read == "none" and not sum(c.values()):
+            return "not-reviewed"
         return "changes-requested" if c["blocker"] or c["major"] else "needs-attention" if c["minor"] or c.get(UNRANKED) else "no-issues"
 
     def checked(self, done: Checked) -> None:
@@ -201,7 +210,7 @@ def answer(
     if plain:
         return _plain_answer(report, claims or [], model, diff)
     issues, notes = from_graph(report, with_model=claims is not None)
-    out = Answer(notes=_text_only(report) + notes + list(report.notes), model=model)
+    out = Answer(notes=_text_only(report) + notes + list(report.notes), model=model, read=_read(report))
     if claims is not None and report.context is not None:
         trail: list[dict[str, Any]] = []
         found, unfound, out.dropped = ground(claims, report, trail)
@@ -224,13 +233,17 @@ def as_said(report: Report, claims: list[dict[str, object]], model: str) -> Answ
     issues = [_plain(raw) for raw in claims]
     for issue, raw in zip(issues, claims, strict=True):
         issue.severity, issue.why = UNRANKED, OLDER if raw.get("new") is False else ""
-    return Answer(issues=issues, notes=list(report.notes), model=model, claims=len(claims))
+    return Answer(issues=issues, notes=list(report.notes), model=model, claims=len(claims), read=_read(report))
+
+
+def _read(report: Report) -> str:
+    return "part" if report.problems else "whole"
 
 
 def _plain_answer(report: Report, claims: list[dict[str, Any]], model: str, diff: Diff | None) -> Answer:
     """The plain control's answer: the diff-only part of grounding (on a changed line, or near one) and nothing of the
     graph, so the two arms differ by code-intel alone. A claim away from the diff is a note, as in the review."""
-    out = Answer(notes=list(report.notes), model=model, claims=len(claims))
+    out = Answer(notes=list(report.notes), model=model, claims=len(claims), read=_read(report))
     for issue in map(_plain, claims):
         if diff is None or _on_diff(diff, issue.path, issue.line):
             out.issues.append(issue)

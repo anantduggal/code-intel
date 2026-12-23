@@ -493,7 +493,9 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
                    "checks alone", err=True)
         sys.exit(2)
     if alone:
-        return as_said(report, drafts.issues, f"{model} via {name}")
+        said = as_said(report, drafts.issues, f"{model} via {name}")
+        said.read = said.read if drafts.asked else "none"
+        return said
     diff = git_diff(repo, report.base_sha, report.head_sha) if plain else None  # the control's diff-only grounding
     if extra is not None:
         from code_intel.review.llm import _near
@@ -506,6 +508,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     started = time.perf_counter()
     result = answer(report, drafts.issues, model=f"{model} via {name}" + (" (plain: no code-intel)" if plain else ""),
                   plain=plain, diff=diff, design=drafts.design if design and not plain else None)
+    result.read = result.read if drafts.asked else "none"
     report.stats.setdefault("timings", {})["ground_s"] = time.perf_counter() - started
     return result
 
@@ -701,9 +704,11 @@ def _checkers(name: str, model: str, backend: str) -> Any:
 
 
 def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
-    """Exit 1 when an issue (blocker / major / minor) or a graph finding (error / warning) at *fail_on* remains."""
+    """Exit 1 when an issue (blocker / major / minor) or a graph finding (error / warning) at *fail_on* remains; 2 when a part
+    of the change was not read, whatever was found in the others."""
     from code_intel.review.issues import SEVERITIES as ISSUE_SEVERITIES
 
+    _exit_if_incomplete(report)
     if fail_on in ISSUE_SEVERITIES:
         worst = ISSUE_SEVERITIES.index(fail_on)
         hit = any(ISSUE_SEVERITIES.index(i.severity) <= worst for i in answer.issues if i.severity != "pre-existing")
@@ -892,9 +897,14 @@ def _exit_if_nothing_to_review(report: Report, fmt: str, out_path: Path | None) 
     if not report.problems:
         return
     _emit(report, answer(report), fmt, out_path, {})
+    _exit_if_incomplete(report)
+
+
+def _exit_if_incomplete(report: Report) -> None:
     for problem in report.problems:
         click.echo(f"Error: incomplete review: {problem}", err=True)
-    sys.exit(2)
+    if report.problems:
+        sys.exit(2)
 
 
 @click.command("review-context", epilog=_RANGE_HELP + " With none given, RANGE is read from CODE_INTEL_REVIEW_RANGE.")

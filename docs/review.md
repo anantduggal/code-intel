@@ -178,7 +178,8 @@ issues only.
   is told which files the others change, and at which definitions. Lock files, and what `.gitattributes` marks
   `linguist-generated`, come last: where there is no room beside the rest, the notes name them as not read. Of a data file
   (CSV, JSON, XML and the like) that alone is longer than a question holds, the beginning is read, and the notes say so. When the model
-  cannot answer for a part, the review is `incomplete` and names the files that nobody read.
+  cannot answer for a part, the review tells what it found in the others, says `incomplete`, names the files that nobody
+  read, and ends with exit 2. A change that holds only such an unread file is `not-reviewed`, never free of issues.
 - A changed file the graphs lack does not stop the review. Such a file has a syntax error the Python parser drops,
   syntax newer than its grammar, or a language whose grammar is not installed. The model reads it from its diff and
   its head text, with no graph context for it, and every other file keeps its own. The review names those files and
