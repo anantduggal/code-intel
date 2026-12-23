@@ -228,8 +228,13 @@ def test_the_grep_hook_knows_every_place(repo: Repo) -> None:
             "src/Shop.java:Shop.price:Method",
             [5, 6, 7],
         ),
+        (
+            {"lib.ts": "export function price(x: number): number { return x }\n", "shop.ts": "import { price } from './lib'\n\nexport function order(x: number): number {\n  const a = price(x)\n  const b = price(a)\n  return b + price(b)\n}\n"},
+            "lib.ts:price:Function",
+            [4, 5, 6],
+        ),
     ],
-    ids=["Go", "Rust", "C", "Java"],
+    ids=["Go", "Rust", "C", "Java", "TypeScript"],
 )  # fmt: skip
 def test_other_languages_name_every_line(tmp_path: Path, files: dict[str, str], target: str, lines: list[int]) -> None:
     repo = Repo(tmp_path / "repo")
