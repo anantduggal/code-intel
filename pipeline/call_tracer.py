@@ -3640,8 +3640,9 @@ def _resolve_call(
 
     # A simple call to the enclosing function's own name is recursion: it binds
     # to the caller itself. Stop here, so it never falls through to the fuzzy
-    # tier (which would link an unrelated same-named function elsewhere).
-    if call.call_type == "simple" and same_file_index.get((call.caller_file, call.call_name)) == call.caller_node_id:
+    # tier (which would link an unrelated same-named function elsewhere). An import
+    # in the function that takes the name is what the call runs instead.
+    if simple and not local_import and same_file_index.get((call.caller_file, call.call_name)) == call.caller_node_id:
         stats.resolved += 1
         stats.self_calls += 1
         return None
