@@ -2489,16 +2489,28 @@ class _ClassResolver:
     def typing_name(self, file_path: str, written: str) -> str | None:
         """The name in ``typing``, ``typing_extensions`` or ``collections.abc`` that ``written`` (``Literal``, ``t.Literal``) is by the
         file's imports."""
+        return next((name for module, name in self.imported_as(file_path, written) if module in _TYPING and "." not in name), None)
+
+    def imported_as(self, file_path: str, written: str) -> Iterator[tuple[str, str]]:
+        """Which name of which module outside ``written`` is by the file's imports: (``functools``, ``wraps``) for ``ft.wraps``; more
+        than one where a star import may bind it, too."""
         node = self.graph.get_node(_file_id(file_path))
-        head, _, name = written.rpartition(".")
+        root, _, rest = written.partition(".")
         for imp in ((node.metadata or {}).get("py_imports") if node is not None else None) or ():
-            if imp.get("dot_count") or imp.get("module_path") not in _TYPING:
+            module = imp.get("module_path") or ""
+            if imp.get("dot_count"):
                 continue
-            if head and imp.get("style") == "import" and head in _bound_by_record(imp):
-                return name
-            if not head and imp.get("style") != "import" and (original := name if imp.get("is_star") else _imported_name(imp, name)):
-                return original
-        return None
+            if imp.get("is_star"):
+                yield module, written
+            elif imp.get("style") != "import":
+                if (original := _imported_name(imp, root)) is not None:
+                    yield module, f"{original}.{rest}" if rest else original
+            elif rest and root in _bound_by_record(imp):
+                plain = root == module.partition(".")[0]
+                if not plain:
+                    yield module, rest
+                elif written.startswith(f"{module}."):
+                    yield module, written.removeprefix(f"{module}.")
 
     def _uses_of_alias(self, file_path: str, name: str) -> list[RawCall]:
         if self.repo_path is None or (self.imports.get((file_path, name)) or "").endswith(f":{NodeKind.CLASS}"):

@@ -81,7 +81,7 @@ Why per-file facts and whole-graph analysis have different update rules: [decisi
 Every symbol gets a `dead_status`:
 - `alive`, with the reason: a live caller, a framework decorator, the public API, a protocol method, a test;
 - `dead`: nothing live reaches it;
-- `suspected`: only a weak signal keeps it, such as its name read somewhere unresolved;
+- `suspected`: only a weak signal keeps it, or it may have a use that the repository does not show, such as a decorator of a library;
 - `deprecated`.
 
 `dead_reason` says why. The `dead_code` tool and the generated docs show both.

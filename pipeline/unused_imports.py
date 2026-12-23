@@ -357,6 +357,11 @@ def _unread_by_file(files: Mapping[str, Node]) -> dict[str, list[UnreadImport]]:
     return out
 
 
+def unread_imports_of(file_node: Node) -> list[UnreadImport]:
+    """The imports that a file never reads, as they are stored on it."""
+    return [UnreadImport(*row) for row in (file_node.metadata or {}).get("unread_imports") or ()]
+
+
 def _dead(u: UnreadImport) -> DeadImport:
     if u.covered_by:
         return DeadImport(u.symbol, u.line, u.bound, _COVERED_EVIDENCE.format(cover=u.covered_by, bound=u.bound))
