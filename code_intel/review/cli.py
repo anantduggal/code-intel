@@ -65,7 +65,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "claude-agent = the claude CLI that may also read the repository at the change's head (read-only "
                    "tools, many turns): slower and costlier, it follows callers and callees the prompt does not show; "
                    "codex = the codex CLI reading the change's head in a read-only sandbox with no network and no MCP "
-                   "server (its issues are checked by Claude). It runs commands on this machine and can see your "
+                   "server: one model, asked once, unless --draws or --checker say more. It runs commands on this machine and can see your "
                    "tokens: use it only on changes you trust")
 @click.option("--model", "review_model", default=None,
               help="Model for the review [default: claude-opus-5-5; with --backend codex, the codex model]")
@@ -78,9 +78,10 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
               help="Ask the model with this prompt instead of the review's own: its {diff}, {evidence}, {base}, {head} "
                    "and {description} are filled in (code-intel's evidence block follows the text when it has no "
                    "{evidence}); the answer may list issues, or findings with path, line, title and body")
-@click.option("--draws", type=int, default=2, show_default=True,
+@click.option("--draws", type=int, default=None, show_default="2; with --backend codex 1",
               help="Ask the model this many times; every place any answer reports is kept once")
-@click.option("--checker", type=click.Choice(["auto", "codex", "claude", "none"]), default="auto", show_default=True,
+@click.option("--checker", type=click.Choice(["auto", "codex", "claude", "none"]), default=None,
+              show_default="auto; with --backend codex none",
               help="The other model family that checks every candidate issue against the code at base and head and "
                    "the code its cited facts point at; one it rejects moves to NOTES with the reason (auto: codex when "
                    "on PATH, else the issues say UNVERIFIED). With --verify, auto checks each finding with the family "
@@ -186,7 +187,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--verbose", is_flag=True, default=False,
               help="Print progress on stderr: the graph snapshots as they build, and each model call")
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
-                   no_model: bool, plain: bool, backend: str, review_model: str | None, max_issues: int, draws: int, checker: str,
+                   no_model: bool, plain: bool, backend: str, review_model: str | None, max_issues: int, draws: int | None, checker: str | None,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
                    with_context: bool, with_reach: bool, reach_tokens: int, reach_order: str,
                    reach_sections: tuple[str, ...], verify_path: str | None,
@@ -204,6 +205,9 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
 
     started = time.perf_counter()
     review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
+    one_call = backend == "codex" and not units and not verify_path  # one model, asked once; both options still add to it
+    draws, unnamed = (1 if one_call else 2) if draws is None else draws, checker is None
+    checker = checker or ("none" if one_call else "auto")
     if time_budget is not None and not math.isfinite(time_budget):
         raise click.BadParameter("expected finite seconds", param_hint="--time-budget")
     if graph_tools and (backend != "codex" or plain or no_model):
@@ -312,7 +316,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         _record_units(report, units_ran())
     if routed is None or _admit(report, answer, routed, started):
         checking = time.perf_counter()
-        _check(repo_path, report, answer, None if no_model else checker, reviewer="codex" if backend == "codex" else "claude")
+        _check(repo_path, report, answer, None if no_model else checker, reviewer="codex" if backend == "codex" else "claude",
+               none="one model reviews with --backend codex; --checker claude has Claude check it" if unnamed else "--checker none")
         if not no_model and answer.checked_by:
             report.stats.setdefault("timings", {})["checker_s"] = time.perf_counter() - checking
     if flags_last:
@@ -584,10 +589,11 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
     return result
 
 
-def _check(repo: Path, report: Report, answer: Answer, name: str | None, *, reviewer: str = "claude") -> None:
+def _check(repo: Path, report: Report, answer: Answer, name: str | None, *, reviewer: str = "claude", none: str = "") -> None:
     """Stage 4: the other model family confirms or rejects each candidate (:mod:`code_intel.review.crosscheck`).
     *name* None: no model ran (``--no-model``), so there is nothing to check. *reviewer*: the family that wrote the
-    issues (``codex`` for ``--backend codex``); the checker is the other one."""
+    issues (``codex`` for ``--backend codex``); the checker is the other one. *none*: why nobody
+    checks them, for the reader, when *name* is ``none``."""
     if name is None:
         return
     from code_intel.review.backend import NoBackend, checking
@@ -604,7 +610,7 @@ def _check(repo: Path, report: Report, answer: Answer, name: str | None, *, revi
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
     if check is None:
-        why = "--checker none" if name == "none" else "no model family is available to check them"
+        why = none if name == "none" else "no model family is available to check them"
         answer.checked(unchecked(report, answer.issues, why))
         return
     done = crosscheck(repo, report, answer.issues, check.complete, check.model, diff_text(repo, report.base_sha, report.head_sha))

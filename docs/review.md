@@ -143,8 +143,10 @@ Choosing the model:
   head. Its sandbox is read-only, so it writes nothing and its commands reach no network, but they can open any
   file you can read. Each call runs in a new home folder, as the check above, so it has your login and the
   model provider you chose, and none of your rules, skills, exec-policy files or MCP servers. Web search, apps, plugins, the browser, computer use, image
-  generation, hooks, memories, project docs, the saved session and analytics are all off. Its issues are checked by
-  the other family, Claude (`--checker auto` or `claude`); `--checker codex` is refused for a Codex review.
+  generation, hooks, memories, project docs, the saved session and analytics are all off. It is one model, asked
+  once, and the review says that no second one checked it. `--checker claude` has Claude check its issues.
+  `--checker auto` does so too when Claude is there; without it codex checks its own issues, which is weaker, and the review
+  says so. `--draws 2` asks twice; `--checker codex` is refused for a Codex review. With `--units` both are as for Claude.
 - **Use `--backend codex` only on changes you trust.** codex runs commands on this machine and can see your tokens.
 - `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, the codex model); `--max-issues` caps
   the answer (default 10).
