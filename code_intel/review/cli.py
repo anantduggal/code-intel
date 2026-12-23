@@ -74,7 +74,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "command: one model, asked once, unless --draws or --checker say more")
 @click.option("--model", "review_model", default=None,
               help="Model for the review [default: claude-opus-5-5, or the codex model with codex]")
-@click.option("--max-issues", type=int, default=10, show_default=True, help="Most issues the model reports")
+@click.option("--max-issues", type=click.IntRange(min=1), default=None, help="Most issues the model reports [default: every one it finds]")
 @click.option("--graph-tools", "graph_tools", is_flag=True, default=False,
               help="With --backend codex: give the model code-intel's graph of the change's head as read-only tools it "
                    "calls while it reviews (review_context first, then context, callers, impact, coupling, why), "
@@ -192,7 +192,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--verbose", is_flag=True, default=False,
               help="Print progress on stderr: the graph snapshots as they build, and each model call")
 def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
-                   no_model: bool, plain: bool, backend: str, review_model: str | None, max_issues: int, draws: int | None, checker: str | None,
+                   no_model: bool, plain: bool, backend: str, review_model: str | None, max_issues: int | None, draws: int | None, checker: str | None,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
                    with_context: bool, with_reach: bool, reach_tokens: int, reach_order: str,
                    reach_sections: tuple[str, ...], verify_path: str | None,
@@ -461,7 +461,7 @@ def _describe(repo: Path, report: Report, description: str | None) -> None:
     report.findings = _merge(report.findings + check_description(report, desc, repo=repo))
 
 
-def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int, draws: int,
+def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int | None, draws: int,
             plain: bool, design: bool, log: Callable[[str], None], checks: str = "", template: str | None = None,
             description: str = "", graph_tools: bool = False, extra: Callable[[], Any] | None = None, alone: bool = False) -> Answer:
     """The review's answer; *backend* None: code-intel's checks alone. *extra*: waits for the unit review, which runs

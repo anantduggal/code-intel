@@ -981,6 +981,26 @@ def test_the_older_pass_ends_an_answer_that_reached_its_limit_and_goes_on_withou
         assert code == ends and ("Error: " if ends else "Warning: ") + "LLM pass failed" in err.replace("the LLM", "LLM")
 
 
+def test_a_review_tells_every_problem_that_the_model_found(shop, monkeypatch):
+    """The question named ten as the most, so a change with more real problems than that lost the others without a word."""
+    calls: list[dict[str, Any]] = []
+    many = [ON_CHANGE | {"line": line, "what": f"Problem {n} at this line."} for n, line in enumerate([1, 2, 3, 4] * 6)]
+    _codex_and_claude(monkeypatch, calls, issues=many)
+    code, out, err = run(shop, "--backend", "codex", "--format", "json")
+    assert code == 0, err
+    assert "at most 8," in calls[0]["prompt"] and calls[0]["prompt"].count("at most") == 1  # the functions it walks, no more
+    assert "List the issues most severe and most certain first. If nothing is wrong" in calls[0]["prompt"]
+    assert {i["what"] for i in json.loads(out)["issues"]} == {i["what"] for i in many}
+    run(shop, "--backend", "codex", "--max-issues", "3")
+    assert "most certain first, at most 3. If nothing is wrong" in calls[1]["prompt"]  # who wants a limit sets one
+    assert "until you have 3, each with" in calls[1]["prompt"]
+
+
+def test_a_limit_of_no_issues_is_refused(shop):
+    code, _out, err = run(shop, "--backend", "codex", "--max-issues", "0")
+    assert code == 2 and "--max-issues" in err
+
+
 def test_a_codex_review_is_checked_by_claude_and_never_by_codex(shop, monkeypatch):
     calls: list[dict[str, Any]] = []
     _codex_and_claude(monkeypatch, calls, verdict="no")

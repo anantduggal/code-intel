@@ -33,7 +33,7 @@ from contextlib import contextmanager, suppress
 from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from code_intel.review import folder_tools
 from code_intel.review.price import Reply, Use, counted
@@ -199,18 +199,34 @@ def pick(name: str) -> tuple[str, Complete]:
     )
 
 
+API_WRITES = 8000  # tokens of an answer, where the service does not say how many the model can write
+#: The reasons with which the service ends an answer before the model does.
+CUT_OFF = {
+    "max_tokens": "the review reached its output token limit",
+    "model_context_window_exceeded": "the question and the review together are longer than the model can hold",
+}
+
+
+def _writes(said: object) -> int:
+    """How many tokens the model can write, from what the service *said* of it (None: nothing)."""
+    most = said.get("max_tokens") if isinstance(said, dict) else None
+    return most if isinstance(most, int) and most > 0 else API_WRITES
+
+
 def api_complete(prompt: str, model: str) -> str:
     from code_intel.extras import require
 
     sdk = require("synthesis", "anthropic")
-    with (
-        sdk.Anthropic() as client,
-        client.messages.stream(model=model, max_tokens=8000, messages=[{"role": "user", "content": prompt}]) as stream,
-    ):
-        msg = stream.get_final_message()
+    with sdk.Anthropic() as client:
+        try:  # by address: the oldest version of the library that we allow has no call for it, and later ones know other fields
+            said = client.get(f"/v1/models/{quote(model, safe='')}", cast_to=object)
+        except sdk.APIStatusError:  # a gateway that passes messages on and has no list of models
+            said = None
+        with client.messages.stream(model=model, max_tokens=_writes(said), messages=[{"role": "user", "content": prompt}]) as stream:
+            msg = stream.get_final_message()
     # Partial JSON must never look like a clean review.
-    if msg.stop_reason == "max_tokens":
-        raise UnreadAnswer("the review reached its output token limit")
+    if msg.stop_reason in CUT_OFF:
+        raise UnreadAnswer(CUT_OFF[msg.stop_reason])
     return Reply("".join(getattr(b, "text", "") for b in msg.content), _claude_use(msg.usage.model_dump(), model))
 
 
