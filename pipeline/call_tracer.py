@@ -48,6 +48,7 @@ logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 _Kept = tuple[list[Any], bool, frozenset[str]]  # what an answer may be, whether that is unsure, the files read
+_TYPING = frozenset({"typing", "typing_extensions", "collections.abc"})
 _Slot = tuple[str, int]  # the place of a base in the list of a class
 #: Whether a value is of just the class it has: None, it is declared to be of it; else yes, unless a class below one of these has a
 #: member of its own by the name (``_ClassResolver.exact``).
@@ -2464,14 +2465,15 @@ class _ClassResolver:
 
     def is_type(self, file_path: str, no_type_if: tuple[tuple[str, str], ...]) -> bool:
         """Whether a name in an annotation of ``file_path`` is one of a type (``_names_in_type``)."""
-        return not any(self._typing_name(file_path, written) == special for special, written in no_type_if)
+        return not any(self.typing_name(file_path, written) == special for special, written in no_type_if)
 
-    def _typing_name(self, file_path: str, written: str) -> str | None:
-        """The name in ``typing`` or ``typing_extensions`` that ``written`` (``Literal``, ``t.Literal``) is by the file's imports."""
+    def typing_name(self, file_path: str, written: str) -> str | None:
+        """The name in ``typing``, ``typing_extensions`` or ``collections.abc`` that ``written`` (``Literal``, ``t.Literal``) is by the
+        file's imports."""
         node = self.graph.get_node(_file_id(file_path))
         head, _, name = written.rpartition(".")
         for imp in ((node.metadata or {}).get("py_imports") if node is not None else None) or ():
-            if imp.get("dot_count") or imp.get("module_path") not in ("typing", "typing_extensions"):
+            if imp.get("dot_count") or imp.get("module_path") not in _TYPING:
                 continue
             if head and imp.get("style") == "import" and head in _bound_by_record(imp):
                 return name
@@ -3295,10 +3297,10 @@ class _ClassResolver:
 
     def in_scope(self, user: Node, name: str, *, runs_in_order: bool) -> str | None:
         """The node a bare name means where ``user`` is defined (pipeline.class_scope)."""
-        imported, binds = self.imports.get((user.file_path, name)), self._import_binds(user.file_path, name)
+        imported, binds = self.imports.get((user.file_path, name)), self.import_binds(user.file_path, name)
         return class_in_scope(self.graph, user, name, imported, import_binds=binds, runs_in_order=runs_in_order)
 
-    def _import_binds(self, file_path: str, name: str) -> bool:
+    def import_binds(self, file_path: str, name: str) -> bool:
         """Whether one of the file's imports binds ``name``, in the repository or outside it."""
         if file_path not in self._import_names:
             file_node = self.graph.get_node(f"{file_path}:{PurePosixPath(file_path).name}:File")
@@ -3415,7 +3417,7 @@ class _ClassResolver:
             return nested.id
         seen = self._base(cls, name)
         if seen is None or seen == cls.id:
-            return cls.id if name == cls.name and not self._import_binds(path, name) else None
+            return cls.id if name == cls.name and not self.import_binds(path, name) else None
         imported = self.imports.get((path, name))
         if imported is not None and imported.endswith(f":{NodeKind.CLASS}") and seen.rsplit(":", 2)[:2] == [path, name]:
             here = self.graph.get_node(seen)
