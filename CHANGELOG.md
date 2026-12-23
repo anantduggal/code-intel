@@ -614,6 +614,10 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A review with Codex starts at once, also in a large project.** The whole project was written into a temporary folder before
+  the model was asked, and removed afterwards, though a review opens a few dozen places. The tools that Codex reads with now
+  take each file, each search and the list of files from git itself. They also see files that `export-ignore` keeps out of a
+  `git archive`, such as tests: those were missing.
 - **Updates are faster.** An update opens only the files that changed. It opened every file of the project to count its lines, and
   searched the disk for `AGENTS.md` twice.
 - **A review of a TypeScript or JavaScript change builds the project's graph once, not twice.** The graph of the changed side is
