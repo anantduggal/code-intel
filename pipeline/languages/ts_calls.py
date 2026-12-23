@@ -546,12 +546,14 @@ class TsCallTracer:
         return any(m.path in files and below(ends[1], home) and not below(ends[0], home) for home, files in self.guessed_ways.items())
 
     def resolve_export(self, m: Module, name: str) -> tuple | None:
-        """What ``name`` exported by module ``m`` is: ("local", module, local name) or ("ns", module); None also where two
-        ``export *`` give different ones. Each module is asked once for a name, however many routes lead to it, as in
-        ECMAScript's ResolveExport: barrels that export each other double the routes at every step."""
+        """What ``name`` exported by module ``m`` is: ("local", module, local name), ("ns", module), or ("package", specifier,
+        name) for what a package outside the repository exports; None also where two ``export *`` give different ones. Each
+        module is asked once for a name, however many routes lead to it, as in ECMAScript's ResolveExport: barrels that
+        export each other double the routes at every step."""
         key = (m.path, name)
         if key not in self._exported:
             found: dict[tuple, tuple] = {}
+            unseen: set[tuple | None] = set()  # what an ``export *`` that leads out of the repository may give
             asked: set[tuple[str, str]] = set()
             todo = [(m, name)]
             while todo:
@@ -561,12 +563,17 @@ class TsCallTracer:
                 asked.add((at.path, wanted))
                 step = self._exported_by(at, wanted)
                 if step is None and wanted != "default" and wanted not in at.exports:
-                    todo.extend((t, wanted) for spec in at.stars if (t := self.target(at, spec)) is not None)
+                    for spec in at.stars:
+                        if (t := self.target(at, spec)) is not None:
+                            todo.append((t, wanted))
+                        else:
+                            unseen.add(self.of_package(at, spec, wanted))
                 elif step is not None and step[0] == "from":
                     todo.append(step[1:])
                 elif step is not None:
                     found[_ident(step)] = step
-            self._exported[key] = found.popitem()[1] if len(found) == 1 else None
+            answers = list(found.values()) or list(unseen)  # a name that no module here has comes from the one that is not here
+            self._exported[key] = answers[0] if len(answers) == 1 else None
         return self._exported[key]
 
     def _exported_by(self, m: Module, name: str) -> tuple | None:
@@ -576,8 +583,13 @@ class TsCallTracer:
             return ("local", m, name) if not m.has_esm and name != "default" and name in m.decls else None
         if e[0] == "local":
             return self._bound_by(m, e[1])
-        t = self.target(m, e[1])
-        return None if t is None else ("ns", t) if e[0] == "ns" else ("from", t, e[2])
+        t, name = self.target(m, e[1]), "*" if e[0] == "ns" else e[2]
+        return self.of_package(m, e[1], name) if t is None else ("ns", t) if name == "*" else ("from", t, name)
+
+    def of_package(self, m: Module, specifier: str, name: str) -> tuple | None:
+        """``name`` of the package outside the repository that ``specifier`` means in ``m``: ``*`` is all it exports. None
+        when the specifier means no package, as an alias to a file that another program generates."""
+        return ("package", specifier, name) if self.resolver.is_package(specifier, m.path.removeprefix("frontend/")) else None
 
     def _bound_by(self, m: Module, name: str) -> tuple | None:
         """As ``_exported_by``, for a module-level name: its own declaration, or what it imports under that name."""
@@ -588,7 +600,7 @@ class TsCallTracer:
         if imp is None:
             return ("local", m, name) if name in m.decls else None
         t = self.target(m, imp[0], "require" if name in m.required else None)
-        return None if t is None else ("ns", t) if imp[1] == "*" else ("from", t, imp[1])
+        return self.of_package(m, *imp) if t is None else ("ns", t) if imp[1] == "*" else ("from", t, imp[1])
 
     def bind_module_name(self, m: Module, name: str) -> tuple | None:
         """A module-level name of ``m``: its own declaration, or what it imports under that name."""
@@ -1014,7 +1026,7 @@ class TsCallTracer:
         """The type of a module-level binding used as a value."""
         if b is None:
             return None
-        if b[0] == "ns":
+        if b[0] in ("ns", "package"):
             return b
         _, m, name = b
         if name in m.variables:
@@ -1024,6 +1036,8 @@ class TsCallTracer:
         return None
 
     def return_ty(self, b: tuple | None, args: list[Any]) -> Any:
+        if b is not None and b[0] == "package":
+            return _then(b, "()")
         if b is None or b[0] != "local":
             return None
         _, m, name = b
@@ -1306,7 +1320,13 @@ def _type_parameter(ref: Any) -> Any:
 
 
 def _ident(b: tuple) -> tuple:
-    return ("ns", b[1].path) if b[0] == "ns" else ("local", b[1].path, b[2])
+    return b if b[0] == "package" else ("ns", b[1].path) if b[0] == "ns" else ("local", b[1].path, b[2])
+
+
+def _then(value: tuple, step: str) -> tuple:
+    """What a package gives, one step on: ``create``, then ``create()``, then ``create().get``."""
+    _, specifier, way = value
+    return ("package", specifier, way + step if step == "()" else step if way == "*" else f"{way}.{step}")
 
 
 def _unwrap(node: Any) -> Any:
@@ -1944,7 +1964,7 @@ class _Walker:
         if t == "await_expression":
             ty = self.infer(next(iter(expr.named_children), None), depth + 1)
             options = ty[1] if ty and ty[0] == "one of" else [ty]
-            return _agreed([o[1] if o and o[0] == "promise" else o for o in options])
+            return _agreed([o[1] if o and o[0] == "promise" else None if o and o[0] == "package" else o for o in options])
         if t == "this":
             c = self.cls()
             return ("class", c) if c is not None else None
@@ -1964,7 +1984,10 @@ class _Walker:
                     return (("map" if name in builtin.MAPS else "elem"), inner) if inner else None
                 return None
             c = self.class_value(ctor)
-            return ("class", c) if c is not None else None
+            if c is None:
+                made = self.infer(ctor, depth + 1)
+                return ("package", made[1], f"new {made[2]}()") if made and made[0] == "package" else None
+            return ("class", c)
         if t == "member_expression":
             obj, prop = expr.child_by_field_name("object"), _text(expr.child_by_field_name("property"))
             ot = self.infer(obj, depth + 1)
@@ -1974,7 +1997,7 @@ class _Walker:
                 return self.tr.field_ty(ot[1], prop)
             if ot[0] == "ns":
                 return self.tr.value_ty(self.tr.resolve_export(ot[1], prop))
-            return None
+            return _then(ot, prop) if ot[0] == "package" else None
         if t == "subscript_expression":
             ot = self.infer(expr.child_by_field_name("object"), depth + 1)
             return ot[1] if ot and ot[0] in ("elem", "map") else None
@@ -2001,11 +2024,16 @@ class _Walker:
         args = _arguments(call)
         if fn.type == "import":
             specifier = _fixed_text(args[0]) if args else None
-            module = self.tr.target(self.m, specifier, "import") if specifier is not None else None
-            return ("promise", ("ns", module)) if module is not None else None
+            if specifier is None:
+                return None
+            module = self.tr.target(self.m, specifier, "import")
+            loaded = ("ns", module) if module is not None else self.tr.of_package(self.m, specifier, "*")
+            return ("promise", loaded) if loaded is not None else None
         if fn.type == "identifier":
             local = self.lookup(_text(fn))
             if local is not None:
+                if local[0] == "package":
+                    return _then(local, "()")
                 return self.tr.ty_from_annotation(self.m, local[2].child_by_field_name("return_type")) if local[0] == "function" else None
             return self.tr.return_ty(self.tr.bind_module_name(self.m, _text(fn)), args)
         if fn.type == "member_expression":
@@ -2017,6 +2045,8 @@ class _Walker:
                 return self.tr.method_return(ot[1], prop, args)
             if ot[0] == "ns":
                 return self.tr.return_ty(self.tr.resolve_export(ot[1], prop), args)
+            if ot[0] == "package":
+                return _then(_then(ot, prop), "()")
             if ot[0] == "elem":
                 return ot[1] if prop in builtin.ARRAY_ELEMENT else ot if prop in builtin.ARRAY_SAME or prop == "values" else None
             if ot[0] == "map":
@@ -2074,6 +2104,24 @@ class _Walker:
                 return (r[1], "receiver_method") if r else (None, "")
             return self.member(self.infer(obj), prop)
         return None, ""
+
+    def origin(self, call: Node) -> tuple[str, str] | None:
+        """Where what a call or ``new`` calls comes from when it is none of the repository: ("axios", "create().get") for a
+        package, by the specifier of its import and the way to the function, or ("", "fetch") for a global that nothing
+        shadows. The way starts at the export: ``default.get``, or ``get`` through ``* as`` and ``require``."""
+        fn = _unwrap(call.child_by_field_name("constructor") or self.callee(call))
+        if fn is None:
+            return None
+        value = self.infer(fn)
+        if value is not None:
+            return (value[1], value[2]) if value[0] == "package" else None
+        first, way = fn, []
+        while first is not None and first.type == "member_expression":
+            way.insert(0, _text(first.child_by_field_name("property")))
+            first = _unwrap(first.child_by_field_name("object"))
+        if first is None or first.type != "identifier" or self.lookup(_text(first)) is not None or not self.tr.is_builtin(self.m, first):
+            return None
+        return "", ".".join(way if way and _text(first) == "globalThis" else [_text(first), *way])
 
     def member(self, ot: Any, prop: str) -> tuple[str | None, str]:
         """Graph node and tier of a member of a value of this type."""

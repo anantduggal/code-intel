@@ -55,6 +55,8 @@
 // eval/oracle/call_places.py reads them: file, line, col, name, shape, targets [[file, line, name]] in the repo, and
 // why there is no target: outside (a dependency, the standard library, an ambient declaration), parameter (a value
 // passed in), function value: local (a variable inside a function whose value is computed, `const f = vi.fn()`), anonymous (a function without a name), unresolved (the checker names no declaration).
+// Where the function is in a package, `package` names the one that declares it (`@types/node` for Node's own modules);
+// it is '' for TypeScript's own library.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -606,6 +608,15 @@ for (const cfg of configs) {
     if (!ts.isVariableDeclaration(d) || isFunctionish(d) || !ts.findAncestor(d.parent, ts.isFunctionLike)) return false;
     return !d.initializer || !ts.isIdentifier(skipOuter(d.initializer));
   }
+  // The package a declaration without code here belongs to; '' for TypeScript's own library (the globals), undefined for
+  // a `declare` in the repository itself
+  function packageOf(d) {
+    const sf = d.getSourceFile();
+    if (program.isSourceFileDefaultLibrary(sf)) return '';
+    const [, ...inside] = sf.fileName.split('/node_modules/');
+    const parts = inside.pop()?.split('/');
+    return parts && (parts[0].startsWith('@') ? `${parts[0]}/${parts[1]}` : parts[0]);
+  }
   function place(nameNode, site, kind, decls) {
     // super() is written in the constructor; the name of the base class stands in the extends clause
     const inSite = nameNode && nameNode.pos >= site.pos && nameNode.end <= site.end;
@@ -622,6 +633,8 @@ for (const cfg of configs) {
       }
       else why.add(e === 'external' ? 'outside' : e === 'param' ? 'parameter' : 'anonymous');
     }
+    const outside = decls.filter((d) => entity(d) === 'external');
+    if (!row.targets.length && outside.length) row.package = packageOf(outside[0]);
     if (!row.targets.length) row.why = ['anonymous', 'function value: local', 'parameter', 'outside'].find((w) => why.has(w)) ?? 'unresolved';
     places.push(row);
   }
