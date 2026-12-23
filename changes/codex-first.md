@@ -9,3 +9,9 @@ Changed
   there is no Claude; one with `--model` alone is reviewed by Claude, as before. If your Codex login no longer works,
   the review stops and says so; `--backend claude` or `--backend api` runs it as before. A `--checker` that cannot
   check the review is refused before anything is sent, also with `--units-only`.
+
+  A model that opens files itself now also reviews changes that are not committed yet: `--backend codex` and
+  `--backend claude-agent` stopped there with "git archive WORKTREE: not a valid object name". It gets your files as they
+  stand, the new ones too, and none that git ignores or that cannot be read; of a file whose changes you hide from git
+  (`git update-index --skip-worktree`) it gets what git holds. For every model, a new file that you have not added yet
+  is part of the change, with all that is in it; until now the diff in the question left it out.

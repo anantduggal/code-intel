@@ -285,6 +285,11 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
                      note=lambda m: click.echo(f"Note: {m}", err=True))
     _exit_if_nothing_to_review(report, fmt, out_path)  # before any model call: never after minutes of drafts
     if not (no_model or dump_units or verify_path):
+        if not report.files:  # a clean working tree: no model is asked about nothing
+            from code_intel.review.issues import answer
+
+            _emit(report, answer(report), fmt, out_path, {})
+            return
         click.echo("Note: " + who_reads(backend, review_model, checker, llm_model if llm else ""), err=True)
     elif llm and not (dump_units or verify_path):
         click.echo("Note: " + gets_it("api", llm_model), err=True)
