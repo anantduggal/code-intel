@@ -4,10 +4,10 @@ Tests cover:
 - request.get/post/put/delete/patch detection with static and template literal URLs
 - fetchEventSource detection with variable URL and concatenation URL
 - URL normalization: query stripping, leading slash, template param replacement
-- Target classification: internal, s3, external
+- Addresses: another host, a beginning that is computed
 - Per-call-site node creation (no dedup)
 - Skip of non-request calls (fetch, axios)
-- Endpoint matching: _build_endpoint_index, CALLS_ENDPOINT edges, orphan nodes
+- Endpoint matching: which routes an address reaches and how surely, CALLS_ENDPOINT edges, orphan nodes
 - Bidirectional queries: BE endpoint -> FE callers, FE module -> BE handlers
 - E2E integration: map_api_clients with mock frontend_root + pre-populated Endpoint nodes
 """
@@ -17,16 +17,18 @@ from __future__ import annotations
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
+from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
 from code_intel.models import Node
 from pipeline.api_client_mapper import (
-    _build_endpoint_index,
-    _classify_target,
+    _Address,
     _extract_api_calls,
-    _normalize_path,
     map_api_clients,
 )
+from pipeline.frameworks.route_match import ANY
 
 # ---------------------------------------------------------------------------
 # Sample TS sources
@@ -184,8 +186,8 @@ def test_detect_request_get(tmp_path: Path) -> None:
     get_calls = [c for c in calls if c["method"] == "GET"]
     assert len(get_calls) >= 1
     call = get_calls[0]
-    assert call["url_path"] == "/v1/invoice/list"
-    assert call["target"] == "internal"
+    assert call["address"].path == "/v1/invoice/list"
+    assert call["address"] == _Address("/v1/invoice/list")
     assert call["url_type"] == "static"
 
 
@@ -202,7 +204,7 @@ def test_detect_request_post(tmp_path: Path) -> None:
     post_calls = [c for c in calls if c["method"] == "POST"]
     assert len(post_calls) >= 1
     call = post_calls[0]
-    assert call["url_path"] == "/v1/invoice.generate"
+    assert call["address"].path == "/v1/invoice.generate"
     assert call["method"] == "POST"
 
 
@@ -222,13 +224,13 @@ def test_detect_request_put_delete_patch(tmp_path: Path) -> None:
     assert "PATCH" in methods
 
     put_calls = [c for c in calls if c["method"] == "PUT"]
-    assert put_calls[0]["url_path"] == "/v1/project/update"
+    assert put_calls[0]["address"].path == "/v1/project/update"
 
     delete_calls = [c for c in calls if c["method"] == "DELETE"]
-    assert delete_calls[0]["url_path"] == "/v1/invoice/delete"
+    assert delete_calls[0]["address"].path == "/v1/invoice/delete"
 
     patch_calls = [c for c in calls if c["method"] == "PATCH"]
-    assert patch_calls[0]["url_path"] == "/v1/settings"
+    assert patch_calls[0]["address"].path == "/v1/settings"
 
 
 # ---------------------------------------------------------------------------
@@ -244,7 +246,7 @@ def test_detect_template_literal(tmp_path: Path) -> None:
     get_calls = [c for c in calls if c["method"] == "GET"]
     assert len(get_calls) >= 1
     call = get_calls[0]
-    assert call["url_path"] == "/v1/project/:param"
+    assert call["address"].path == "/v1/project/:param"
     assert call["url_type"] == "template"
 
 
@@ -256,7 +258,7 @@ def test_detect_multiple_params(tmp_path: Path) -> None:
     put_calls = [c for c in calls if c["method"] == "PUT"]
     assert len(put_calls) >= 1
     call = put_calls[0]
-    assert call["url_path"] == "/v1/sessions/:param/messages/:param"
+    assert call["address"].path == "/v1/sessions/:param/messages/:param"
 
 
 # ---------------------------------------------------------------------------
@@ -269,11 +271,11 @@ def test_detect_fetch_event_source(tmp_path: Path) -> None:
     _write_api_module(tmp_path, "oracle.ts", SAMPLE_FETCH_EVENT_SOURCE)
     calls = _extract_api_calls(tmp_path)
 
-    chat_calls = [c for c in calls if "/v1/support/agent/chat" in c.get("url_path", "")]
+    chat_calls = [c for c in calls if "/v1/support/agent/chat" in c["address"].path]
     assert len(chat_calls) == 1
     call = chat_calls[0]
-    assert call["url_path"] == "/v1/support/agent/chat"
-    assert call["target"] == "internal"
+    assert call["address"].path == "/v1/support/agent/chat"
+    assert call["address"].open_start  # the base address is not read
 
 
 def test_detect_fetch_event_source_concat(tmp_path: Path) -> None:
@@ -281,64 +283,10 @@ def test_detect_fetch_event_source_concat(tmp_path: Path) -> None:
     _write_api_module(tmp_path, "oracle.ts", SAMPLE_FETCH_EVENT_SOURCE)
     calls = _extract_api_calls(tmp_path)
 
-    stream_calls = [c for c in calls if "/v1/assistant/messages/stream" in c.get("url_path", "")]
+    stream_calls = [c for c in calls if "/v1/assistant/messages/stream" in c["address"].path]
     assert len(stream_calls) == 1
     call = stream_calls[0]
-    assert call["url_path"] == "/v1/assistant/messages/stream"
-
-
-# ---------------------------------------------------------------------------
-# Tests: URL normalization
-# ---------------------------------------------------------------------------
-
-
-def test_url_normalization_query_strip() -> None:
-    """/v1/invoice/list?page=1 -> /v1/invoice/list."""
-    assert _normalize_path("/v1/invoice/list?page=1&size=10") == "/v1/invoice/list"
-
-
-def test_url_normalization_leading_slash() -> None:
-    """v1/widget_style.:param -> /v1/widget_style.:param."""
-    assert _normalize_path("v1/widget_style.:param") == "/v1/widget_style.:param"
-
-
-def test_url_normalization_action_pattern(tmp_path: Path) -> None:
-    """request.post(`/v1/widget_style.${action}`) -> /v1/widget_style.:param."""
-    _write_api_module(tmp_path, "widget.ts", SAMPLE_TEMPLATE_URLS)
-    calls = _extract_api_calls(tmp_path)
-
-    post_calls = [c for c in calls if c["method"] == "POST"]
-    widget_calls = [c for c in post_calls if "widget_style" in c.get("url_path", "")]
-    assert len(widget_calls) == 1
-    assert widget_calls[0]["url_path"] == "/v1/widget_style.:param"
-
-
-def test_url_normalization_be_param() -> None:
-    """{param_name} -> :param in BE-style paths."""
-    assert _normalize_path("/v1/sessions/{session_id}/messages/{msg_id}") == "/v1/sessions/:param/messages/:param"
-
-
-# ---------------------------------------------------------------------------
-# Tests: target classification
-# ---------------------------------------------------------------------------
-
-
-def test_target_classification_internal() -> None:
-    """URL starting with /v1/ or /v2/ -> target=internal."""
-    assert _classify_target("/v1/invoice/list") == "internal"
-    assert _classify_target("/v2/widget/create") == "internal"
-
-
-def test_target_classification_s3() -> None:
-    """URL containing amazonaws -> target=s3."""
-    assert _classify_target("https://my-bucket.s3.amazonaws.com/uploads/file.mp4") == "s3"
-
-
-def test_target_classification_external() -> None:
-    """URL with non-/v1/ prefix or containing external markers -> target=external."""
-    assert _classify_target(":param/api/callback") == "external"
-    assert _classify_target("https://third-party.com/api") == "external"
-    assert _classify_target("/api/other") == "external"
+    assert call["address"].path == "/v1/assistant/messages/stream"
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +311,7 @@ def test_one_node_per_call_site(tmp_path: Path) -> None:
     _write_api_module(tmp_path, "dup.ts", SAMPLE_DUPLICATE_CALLS)
     calls = _extract_api_calls(tmp_path)
 
-    same_calls = [c for c in calls if c["url_path"] == "/v1/same"]
+    same_calls = [c for c in calls if c["address"].path == "/v1/same"]
     assert len(same_calls) == 2
     # They should have different source lines
     lines = {c["source_line"] for c in same_calls}
@@ -375,23 +323,44 @@ def test_one_node_per_call_site(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_detect_s3_url(tmp_path: Path) -> None:
-    """S3 URL produces APICall with target=s3."""
+@pytest.mark.parametrize("order", [1, -1])
+def test_two_calls_on_one_line_that_differ_in_the_host_only(tmp_path: Path, order: int) -> None:
+    calls = ["request.get('/items')", "request.get('https://other.example/items')"][::order]
+    _write_api_module(tmp_path, "both.ts", f"export const both = () => Promise.all([{', '.join(calls)}])\n")
+    graph = KnowledgeGraph()
+    graph.add_node(_make_endpoint_node("endpoint:GET:/items", "GET", "/items"))
+    map_api_clients(graph, tmp_path)
+    assert {n.name for n in graph.iter_nodes() if n.kind == NodeKind.API_CALL} == {"GET /items", "GET other.example/items"}
+    assert [e.target_id for e in graph.get_edges(EdgeType.CALLS_ENDPOINT)] == ["endpoint:GET:/items"]
+
+
+def test_another_host_and_a_computed_beginning(tmp_path: Path) -> None:
     _write_api_module(tmp_path, "upload.ts", SAMPLE_EXTERNAL_URLS)
-    calls = _extract_api_calls(tmp_path)
+    assert [c["address"] for c in _extract_api_calls(tmp_path)] == [
+        _Address("/uploads/file.mp4", host="my-bucket.s3.amazonaws.com"),
+        _Address("/api/callback", open_start=True),
+    ]
 
-    s3_calls = [c for c in calls if c["target"] == "s3"]
-    assert len(s3_calls) == 1
-    assert "amazonaws" in s3_calls[0]["url_path"]
 
-
-def test_detect_external_url(tmp_path: Path) -> None:
-    """External URL with ${targetOrigin} produces APICall with target=external."""
-    _write_api_module(tmp_path, "upload.ts", SAMPLE_EXTERNAL_URLS)
-    calls = _extract_api_calls(tmp_path)
-
-    ext_calls = [c for c in calls if c["target"] == "external"]
-    assert len(ext_calls) == 1
+@pytest.mark.parametrize(
+    ("text", "address"),
+    [
+        ("/items/?page=1#top", _Address("/items/")),
+        ("items", _Address("/items")),
+        (f"/items/{ANY}/tags.{ANY}", _Address("/items/:param/tags.:param")),
+        (f"{ANY}/items", _Address("/items", open_start=True)),
+        (f"{ANY}{ANY}items", _Address("/items", open_start=True)),
+        (f"https://{ANY}/items", _Address("/items", open_start=True)),
+        (f"http://{ANY}:{ANY}/items", _Address("/items", open_start=True)),
+        (f"http://{ANY}:8080/items", _Address("/items", open_start=True)),
+        ("https://shop.example/items", _Address("/items", host="shop.example")),
+        (f"https://{ANY}.shop.example/items", _Address("/items", host=":param.shop.example")),
+        ("//shop.example", _Address("/", host="shop.example")),
+        (ANY, _Address("/:param", open_start=True)),
+    ],
+)
+def test_what_is_read_of_an_address(text: str, address: _Address) -> None:
+    assert _Address.read(text) == address
 
 
 # ---------------------------------------------------------------------------
@@ -404,7 +373,7 @@ def test_query_params_stripped_in_extraction(tmp_path: Path) -> None:
     _write_api_module(tmp_path, "edge.ts", SAMPLE_EDGE_CASES)
     calls = _extract_api_calls(tmp_path)
 
-    list_calls = [c for c in calls if c["url_path"] == "/v1/invoice/list"]
+    list_calls = [c for c in calls if c["address"].path == "/v1/invoice/list"]
     assert len(list_calls) >= 1
 
 
@@ -413,13 +382,13 @@ def test_no_leading_slash_fixed_in_extraction(tmp_path: Path) -> None:
     _write_api_module(tmp_path, "edge.ts", SAMPLE_EDGE_CASES)
     calls = _extract_api_calls(tmp_path)
 
-    widget_calls = [c for c in calls if "widget_style" in c.get("url_path", "")]
+    widget_calls = [c for c in calls if "widget_style" in c["address"].path]
     assert len(widget_calls) >= 1
-    assert widget_calls[0]["url_path"].startswith("/")
+    assert widget_calls[0]["address"].path.startswith("/")
 
 
 # ---------------------------------------------------------------------------
-# Tests: endpoint matching -- _build_endpoint_index (APIM-02)
+# Tests: endpoint matching (APIM-02)
 # ---------------------------------------------------------------------------
 
 
@@ -432,25 +401,6 @@ def _make_endpoint_node(node_id: str, method: str, route_path: str) -> Node:
         file_path="example/some_handler.py",
         metadata={"http_method": method, "route_path": route_path},
     )
-
-
-def test_build_endpoint_index() -> None:
-    """Graph with Endpoint nodes -> index maps METHOD:normalized_path to node IDs."""
-    graph = KnowledgeGraph()
-    graph.add_node(_make_endpoint_node("endpoint:GET:/v1/invoice/list", "GET", "/v1/invoice/list"))
-    graph.add_node(
-        _make_endpoint_node("endpoint:POST:/v1/project/{project_id}", "POST", "/v1/project/{project_id}")
-    )
-
-    index = _build_endpoint_index(graph)
-
-    # Static path
-    assert "GET:/v1/invoice/list" in index
-    assert "endpoint:GET:/v1/invoice/list" in index["GET:/v1/invoice/list"]
-
-    # Parameterized path: {project_id} -> :param
-    assert "POST:/v1/project/:param" in index
-    assert "endpoint:POST:/v1/project/{project_id}" in index["POST:/v1/project/:param"]
 
 
 # ---------------------------------------------------------------------------
@@ -511,6 +461,49 @@ def test_calls_endpoint_edge_parameterized(tmp_path: Path) -> None:
     assert edges[0].confidence == 0.85  # template URL
 
 
+def test_what_the_docs_say_is_read(tmp_path: Path) -> None:
+    """docs/frameworks.md, "API calls across the stack": change that paragraph together with this test."""
+    call = "export const f = () => request.get('/v1/cart')\n"
+    _write_api_toplevel(tmp_path, "top.ts", call)
+    _write_api_module(tmp_path, "module.ts", call)
+    _write_api_module(tmp_path, "view.tsx", call)
+    for unread in ("src/api/elsewhere.ts", "packages/app/src/api/deeper/one.ts", "packages/app/src/api/modules/deeper/two.ts"):
+        (tmp_path / unread).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / unread).write_text(call)
+    _write_api_module(
+        tmp_path,
+        "clients.ts",
+        """
+        import axios from 'axios'
+        export const known = () => request.get('/v2/cart')
+        export const stream = () => fetchEventSource('/v1/cart')
+        export const wrong = () => request.delete('/v1/cart')
+        export const other = () => request.get('/api/cart')
+        export const missed = () => [fetch('/v1/cart'), axios.get('/v1/cart'), client.get('/v1/cart')]
+        """,
+    )
+    graph = KnowledgeGraph()
+    for method, path in (("GET", "/v1/cart"), ("GET", "/v2/cart"), ("POST", "/v1/cart"), ("GET", "/api/cart")):
+        graph.add_node(_make_endpoint_node(f"endpoint:{method}:{path}", method, path))
+    map_api_clients(graph, tmp_path)
+
+    found = {n.id: (n.metadata or {}).get("matched") for n in graph.iter_nodes() if n.kind == NodeKind.API_CALL}
+    folder = "packages/app/src/api"
+    linked = {
+        f"apicall:GET:/v1/cart:{folder}/top.ts:1:24": "endpoint:GET:/v1/cart",
+        f"apicall:GET:/v1/cart:{folder}/modules/module.ts:1:24": "endpoint:GET:/v1/cart",
+        f"apicall:GET:/v2/cart:{folder}/modules/clients.ts:3:36": "endpoint:GET:/v2/cart",
+        f"apicall:GET:/api/cart:{folder}/modules/clients.ts:6:36": "endpoint:GET:/api/cart",
+        f"apicall:POST:/v1/cart:{folder}/modules/clients.ts:4:37": "endpoint:POST:/v1/cart",
+    }
+    assert {e.source_id: e.target_id for e in graph.get_edges(EdgeType.CALLS_ENDPOINT)} == linked
+    assert found == {
+        **dict.fromkeys(linked, True),
+        f"apicall:DELETE:/v1/cart:{folder}/modules/clients.ts:5:36": False,
+    }
+    assert "CALLS_ENDPOINT" not in DEPENDENT_EDGE_WEIGHTS  # impact does not follow them
+
+
 def test_unmatched_orphan(tmp_path: Path) -> None:
     """APICall for /v1/nonexistent with no matching Endpoint -> matched=false, no CALLS_ENDPOINT edge."""
     graph = KnowledgeGraph()
@@ -520,8 +513,8 @@ def test_unmatched_orphan(tmp_path: Path) -> None:
     _write_api_module(tmp_path, "invoice.ts", SAMPLE_REQUEST_CALLS)
     graph = map_api_clients(graph, tmp_path)
 
-    # All internal APICall nodes should be orphans (matched=false)
-    api_nodes = [n for n in graph.nodes() if n.kind == NodeKind.API_CALL and n.metadata and n.metadata.get("target") == "internal"]
+    # All APICall nodes should be orphans (matched=false)
+    api_nodes = [n for n in graph.nodes() if n.kind == NodeKind.API_CALL]
     assert len(api_nodes) >= 1
     for node in api_nodes:
         assert node.metadata is not None
@@ -532,30 +525,80 @@ def test_unmatched_orphan(tmp_path: Path) -> None:
     assert len(ce_edges) == 0
 
 
-def test_external_no_edge(tmp_path: Path) -> None:
-    """APICall with target=s3 or target=external -> node created, no CALLS_ENDPOINT edge."""
+def test_another_host_is_neither_linked_nor_missed(tmp_path: Path) -> None:
+    """The route has the same path, but the call names a host: another server's route."""
     graph = KnowledgeGraph()
-    # Add an Endpoint that could theoretically match (but shouldn't for external URLs)
     graph.add_node(_make_endpoint_node("endpoint:PUT:/uploads/file.mp4", "PUT", "/uploads/file.mp4"))
-
     _write_api_module(tmp_path, "upload.ts", SAMPLE_EXTERNAL_URLS)
-    graph = map_api_clients(graph, tmp_path)
+    map_api_clients(graph, tmp_path)
 
-    # External and S3 nodes should exist
-    api_nodes = [n for n in graph.nodes() if n.kind == NodeKind.API_CALL]
-    assert len(api_nodes) >= 1
+    calls = {n.name: n.metadata or {} for n in graph.nodes() if n.kind == NodeKind.API_CALL}
+    assert calls["PUT my-bucket.s3.amazonaws.com/uploads/file.mp4"].get("matched") is None
+    assert calls["POST /api/callback"]["matched"] is False
+    assert not graph.get_edges(EdgeType.CALLS_ENDPOINT)
 
-    # Check external/s3 nodes don't have matched field set and have no CALLS_ENDPOINT edges
-    for node in api_nodes:
-        assert node.metadata is not None
-        target = node.metadata.get("target", "")
-        assert target in ("s3", "external")
-        # External calls should not have "matched" set at all
-        assert "matched" not in node.metadata
 
-    # No CALLS_ENDPOINT edges
-    ce_edges = [e for e in graph.edges() if e.type == EdgeType.CALLS_ENDPOINT]
-    assert len(ce_edges) == 0
+ROUTES = ["GET /items", "POST /items/", "GET /items/{id}", "GET /items/recent", "ANY /health", "GET /api/users", "GET /admin/users",
+          "GET /a/{x}", "GET /b/{x}/end", "GET /files.{kind}", "DELETE /jobs/stop", "DELETE /jobs/start", "PATCH /{name}",
+          "PATCH /c/{name}", "PATCH /d/{x}", "PATCH /d/{y}"]
+
+
+@pytest.mark.parametrize(
+    ("call", "reached"),
+    [
+        ("get('/items/')", {"GET /items": 0.95}),  # the last slash does not matter, on either side
+        ("post('/items')", {"POST /items/": 0.95}),
+        ("get('/items/recent')", {"GET /items/recent": 0.95}),  # not the parameter's route
+        ("get('/items/7')", {"GET /items/{id}": 0.95}),
+        ("get(`/items/${id}`)", {"GET /items/{id}": 0.85}),
+        ("get(`/files.${kind}`)", {"GET /files.{kind}": 0.85}),
+        ("put('/health')", {"ANY /health": 0.95}),  # a route that serves every method
+        ("put('/items')", {}),
+        ("delete(`/jobs/${what}`)", {"DELETE /jobs/stop": 0.6, "DELETE /jobs/start": 0.6}),  # it may be either
+        ("get(`${base}/users`)", {"GET /api/users": 0.6, "GET /admin/users": 0.6}),  # the base is not read
+        ("get(BASE + '/items')", {"GET /items": 0.6}),
+        ("get('/api' + '/users')", {"GET /api/users": 0.95}),
+        ("get(`${base}/${id}`)", {}),  # nothing of a route's own text is in it
+        ("get(`/${area}/users`)", {"GET /api/users": 0.6, "GET /admin/users": 0.6}),
+        ("get('https://other.example/items')", {}),
+        ("get(`https://${tenant}.other.example/items`)", {}),
+        ("get('it' + `ems`)", {"GET /items": 0.95}),
+        ("patch(`/items${query}`)", {}),  # the computed part may be a query, not the rest of a name
+        ("patch(`/c/items${query}`)", {"PATCH /c/{name}": 0.6}),
+        ("patch('/d/7')", {"PATCH /d/{x}": 0.6, "PATCH /d/{y}": 0.6}),  # two routes serve it: which is not known here
+        ("get()", None),
+        ("get(path)", None),  # `const path = '/items'` stands beside it, but the parameter is meant
+    ],
+)
+def test_which_routes_a_call_reaches(tmp_path: Path, call: str, reached: dict[str, float] | None) -> None:
+    graph = KnowledgeGraph()
+    for route in ROUTES:
+        graph.add_node(_make_endpoint_node(route, *route.split()))
+    _write_api_module(tmp_path, "calls.ts", f"const path = '/items'\nexport const call = (path: string) => request.{call}\n")
+    map_api_clients(graph, tmp_path)
+    assert {e.target_id: e.confidence for e in graph.get_edges(EdgeType.CALLS_ENDPOINT)} == (reached or {})
+    matched = [(n.metadata or {}).get("matched") for n in graph.iter_nodes() if n.kind == NodeKind.API_CALL]
+    assert matched == ([] if reached is None else [None if "https:" in call else bool(reached)])
+
+
+def test_an_address_from_a_variable_is_possible_not_certain(tmp_path: Path) -> None:
+    """The variable is looked up by its name alone, so it may be another one."""
+    graph = KnowledgeGraph()
+    graph.add_node(_make_endpoint_node("stream", "POST", "/v1/stream"))
+    _write_api_module(tmp_path, "a.ts", "export function a() {\n  const url = '/v1/stream'\n  fetchEventSource(url)\n}\n")
+    map_api_clients(graph, tmp_path)
+    assert [(e.target_id, e.confidence) for e in graph.get_edges(EdgeType.CALLS_ENDPOINT)] == [("stream", 0.6)]
+
+
+def test_a_route_with_an_unread_prefix_and_too_many_routes(tmp_path: Path) -> None:
+    _write_api_module(tmp_path, "calls.ts", "export const a = () => [request.get('/v1/orders'), request.get(`${base}/list`)]\n")
+    graph = KnowledgeGraph()
+    late = _make_endpoint_node("late", "GET", "/orders")
+    late.metadata = {**(late.metadata or {}), "prefix_dynamic": True}  # a router that nothing visible mounts
+    for node in (late, *(_make_endpoint_node(f"list{n}", "GET", f"/{n}/list") for n in range(4))):
+        graph.add_node(node)
+    map_api_clients(graph, tmp_path)
+    assert [(e.target_id, e.confidence) for e in graph.get_edges(EdgeType.CALLS_ENDPOINT)] == [("late", 0.6)]
 
 
 # ---------------------------------------------------------------------------
@@ -596,9 +639,8 @@ def test_e2e_integration(tmp_path: Path) -> None:
     unmatched = [n for n in api_nodes if n.metadata and n.metadata.get("matched") is False]
     assert len(unmatched) >= 1  # PUT /v1/project/update, DELETE /v1/invoice/delete, PATCH /v1/settings
 
-    # Check external/s3 calls (no matched field)
-    externals = [n for n in api_nodes if n.metadata and n.metadata.get("target") in ("s3", "external")]
-    assert len(externals) >= 1
+    # A call to another host has no matched field
+    assert [n.metadata["host"] for n in api_nodes if n.metadata and "matched" not in n.metadata] == ["my-bucket.s3.amazonaws.com"]
 
     # CALLS_ENDPOINT edges count matches matched internal count
     ce_edges = [e for e in graph.edges() if e.type == EdgeType.CALLS_ENDPOINT]

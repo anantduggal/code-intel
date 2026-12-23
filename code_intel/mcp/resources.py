@@ -110,7 +110,7 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
     "CALLS_ENDPOINT": (
         "FE API call targets a BE endpoint (request.get/post -> FastAPI/Flask route handler)",
         "Created by api_client_mapper from FE request.* call analysis matched to BE Endpoint nodes (Phase 40)",
-        "0.95 static URL, 0.85 template URL",
+        "0.95 static URL, 0.85 template URL, 0.6 where part of the address or of the route could not be read",
     ),
 }
 

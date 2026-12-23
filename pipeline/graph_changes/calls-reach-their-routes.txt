@@ -1,0 +1,3 @@
+A frontend call is matched with the routes segment by segment, so there are CALLS_ENDPOINT links that were not there before,
+and possible ones at 0.6. An APICall node says the host its address names and whether the beginning of the address was not
+read; the label internal, external or s3 is gone.

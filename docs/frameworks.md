@@ -110,7 +110,15 @@ group (see `CONTRIBUTING.md`).
 
 ## API calls across the stack
 
-Frontend `fetch` / `axios` calls are normalised to URL templates and linked to backend `Endpoint` nodes with
-`CALLS_ENDPOINT`. Exact URLs get confidence 0.95, templated ones 0.60, and calls with no matching endpoint are
-marked as orphans. Query with the `api_surface` tool; `impact` follows these edges, so a backend change lists its
-frontend callers.
+Today only one frontend layout is read: `.ts` files directly in `packages/app/src/api/` and in its `modules/` folder, and
+in them calls of a client named `request` (`request.get(...)`) and of `fetchEventSource`, which counts as a POST. Calls
+made with `fetch`, `axios` or any other client are not found yet. A call is linked to
+the backend `Endpoint` it fits by `CALLS_ENDPOINT`: the same method, or an endpoint that serves every method, and the same
+path, segment by segment; a `/` at the end does not matter. The confidence is 0.95 for an address that is written out and
+0.85 for one with a computed part in a parameter's place. It is 0.6, for up to three endpoints, where the call may reach
+the endpoint: a computed part stands on fixed text (`/jobs/${action}` on `/jobs/stop`) or is only a piece of a parameter,
+the beginning of the address or of the route could not be read (`${base}/users`), the address came through a variable, or
+two endpoints fit equally well. Without an endpoint, or with more than three possible ones, it is marked as not matched. An
+endpoint whose parameter takes several segments (`{path:path}`, `[...slug]`) is found with one segment only. A call that names
+another host (`https://…`) is kept without a link. Query with the `api_surface` tool. `impact` does not follow these links yet, so it does not list the
+frontend calls of a changed route.

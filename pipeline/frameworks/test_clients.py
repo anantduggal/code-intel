@@ -21,11 +21,8 @@ A request counts when, in a test file:
   ``app.url_path_for("read_item")`` (FastAPI, Starlette), with a literal or constant name, directly or through a
   local name. The full name is looked up first, then its last part (``remove``), which a handler's function name has.
 
-Matching: segments align one to one (a trailing ``/`` and the query string are ignored); a route whose prefix
-the plug-in could not read (``prefix_dynamic``) aligns with the request's last segments, below any full fit. A written segment equal to
-the route's scores above one in a parameter's place, which scores above a computed part on a fixed segment, so
-``/orders/recent`` reaches ``/orders/recent`` and not ``/orders/{id}``. Routes of the request's method win over routes
-of any method. When the best match names several handlers (one path in several apps), those declared in a module the
+Matching is :mod:`pipeline.frameworks.route_match`'s; a route whose prefix the plug-in could not read (``prefix_dynamic``)
+aligns with the request's last segments, below any full fit. When the best match names several handlers (one path in several apps), those declared in a module the
 test file imports win; more than ``_MAX_HANDLERS`` left means the request adds nothing. Production code is never
 linked: there, ``client.get("/x")`` usually calls another service.
 
@@ -47,6 +44,7 @@ from pipeline.dead_code import is_test_path
 from pipeline.frameworks import pyast
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.pyindex import PyIndex, py_index
+from pipeline.frameworks.route_match import ANY, Route, RouteTable, path_parts
 
 TIER = "test_client"
 _VERBS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
@@ -54,18 +52,14 @@ _CLIENT_MAKERS = frozenset({"TestClient", "AsyncClient", "Client", "APIClient", 
 _BY_NAME = frozenset({"reverse", "reverse_lazy", "url_for", "url_path_for"})  # a path built from a route name
 _TEST_HOSTS = frozenset({"testserver", "test", "localhost", "127.0.0.1"})
 _REQUEST = re.compile(rb"\.(?:get|post|put|patch|delete|head|options)\(")
-_ANY = "\0"  # a part of the requested path the test computes
 _MAX_HANDLERS = 3
 
 
 @dataclass(frozen=True)
-class _Route:
-    method: str  # "GET", ... or "ANY"
-    parts: tuple[str, ...]  # the canonical path's segments; "{name}" is a parameter
+class _Route(Route):
     handler: str
     file: str  # the handler's module (one Endpoint may serve the same path for several apps)
     names: frozenset[str] = frozenset()  # what reverse() / url_for() / url_path_for() may call the route
-    open_prefix: bool = False  # a prefix the plug-in could not read is missing from parts (prefix_dynamic)
 
 
 def link_test_clients(graph: KnowledgeGraph, ctx: FrameworkCtx) -> int:
@@ -74,9 +68,9 @@ def link_test_clients(graph: KnowledgeGraph, ctx: FrameworkCtx) -> int:
     routes = _routes(graph)
     if not routes:
         return 0
-    idx, added, by_length = py_index(ctx), 0, _by_length(routes)
+    idx, added, table = py_index(ctx), 0, RouteTable(routes)
     for fp, root in _requesting_files(ctx, idx):
-        for edge in _TestFile(ctx, idx, fp, root, routes, by_length).edges():
+        for edge in _TestFile(ctx, idx, fp, root, table).edges():
             graph.add_edge(edge)
             added += 1
     return added
@@ -101,7 +95,7 @@ def _routes(graph: KnowledgeGraph) -> list[_Route]:
         method, _, path = ep.id.removeprefix("endpoint:").partition(":")
         if method != "WS":
             dynamic = bool((ep.metadata or {}).get("prefix_dynamic"))
-            out.append(_Route(method, _parts(path), handler.id, handler.file_path, _names(ep, handler), dynamic))
+            out.append(_Route(method, path_parts(path), handler.id, handler.file_path, _names(ep, handler), open_prefix=dynamic))
     return out
 
 
@@ -113,18 +107,11 @@ def _names(ep: Node, handler: Node) -> frozenset[str]:
     return frozenset(str(n) for n in found if n)
 
 
-def _parts(path: str) -> tuple[str, ...]:
-    """A path's segments, without the query string, the fragment and empty segments."""
-    return tuple(p for p in re.split(r"[?#]", path, maxsplit=1)[0].split("/") if p)
-
-
 class _TestFile:
     """One test file's requests, each tied to the test function or method that makes it."""
 
-    def __init__(
-        self, ctx: FrameworkCtx, idx: PyIndex, fp: str, root: Any, routes: list[_Route], by_length: dict[int | None, list[_Route]]
-    ) -> None:
-        self.ctx, self.idx, self.fp, self.root, self.routes, self.by_length = ctx, idx, fp, root, routes, by_length
+    def __init__(self, ctx: FrameworkCtx, idx: PyIndex, fp: str, root: Any, table: RouteTable[_Route]) -> None:
+        self.ctx, self.idx, self.fp, self.root, self.table = ctx, idx, fp, root, table
         self.defs = [d for d in pyast.iter_definitions(self.root) if d.kind == "function"]
         self._imported: set[str] | None = None
 
@@ -137,7 +124,7 @@ class _TestFile:
                 continue
             method, path, name = request
             handlers = self._handlers(method, path, name)
-            asked = path.replace(_ANY, "{}") if path is not None else f"name {name}"
+            asked = path.replace(ANY, "{}") if path is not None else f"name {name}"
             for handler in handlers:
                 if (owner.id, handler) not in seen:
                     seen.add((owner.id, handler))
@@ -187,7 +174,7 @@ class _TestFile:
         return {name for name, value in found if (pyast.as_call(value) is not None and self._is_client(value, at))}
 
     def _path(self, arg: Any, at: Any) -> str | None:
-        """The path a request names, with _ANY for each part the test computes; None when it is no path of this
+        """The path a request names, with ANY for each part the test computes; None when it is no path of this
         app (another host, or nothing readable before the first segment)."""
         text = self._template(arg, at, 3)
         if text is not None and text.startswith(("http://", "https://")):
@@ -195,8 +182,8 @@ class _TestFile:
             text = (url.path or "/") if url.hostname in _TEST_HOSTS else None
         if text is None or not text.startswith("/"):
             return None
-        parts = _parts(text)
-        return text if not parts or any(_ANY not in p for p in parts) else None
+        parts = path_parts(text)
+        return text if not parts or any(ANY not in p for p in parts) else None
 
     def _template(self, node: Any, at: Any, depth: int) -> str | None:
         if node is None or depth < 0:
@@ -217,7 +204,7 @@ class _TestFile:
             return None
         left = self._template(node.child_by_field_name("left"), at, depth - 1)
         right = self._template(node.child_by_field_name("right"), at, depth - 1)
-        return (left or _ANY) + (right or _ANY)
+        return (left or ANY) + (right or ANY)
 
     def _named(self, node: Any, at: Any, depth: int) -> str | None:
         """A local name: the value assigned to it earlier in the function."""
@@ -227,7 +214,7 @@ class _TestFile:
         if child.type == "string_content":
             return pyast.txt(child)
         expr = next((c for c in child.named_children if c.type not in ("format_specifier", "type_conversion")), None)
-        return self.idx.const_str(self.fp, expr) or _ANY
+        return self.idx.const_str(self.fp, expr) or ANY
 
     def _local_value(self, name: str, at: Any) -> Any | None:
         """The value last assigned to *name* in the function around *at*, before *at*."""
@@ -245,7 +232,7 @@ class _TestFile:
 
     def _handlers(self, method: str, path: str | None, name: str | None) -> list[str]:
         """The handlers the best-fitting routes name (see the module doc)."""
-        found = _best(self.by_length, method, _parts(path)) if path is not None else _by_name(self.routes, method, name or "")
+        found = self.table.best(method, path_parts(path)) if path is not None else _by_name(self.table.routes, method, name or "")
         if len({r.handler for r in found}) > 1:
             found = [r for r in found if r.file in self._imported_files()] or found
         handlers = sorted({r.handler for r in found})
@@ -269,48 +256,6 @@ def _by_name(routes: list[_Route], method: str, name: str) -> list[_Route]:
         if fits:
             return [r for r in fits if r.method == method] or fits
     return []
-
-
-def _by_length(routes: list[_Route]) -> dict[int | None, list[_Route]]:
-    """The routes by how many segments a request must have to fit one; None: those with an unread prefix, which fit
-    longer requests too."""
-    out: dict[int | None, list[_Route]] = {}
-    for route in routes:
-        out.setdefault(None if route.open_prefix else len(route.parts), []).append(route)
-    return out
-
-
-def _best(by_length: dict[int | None, list[_Route]], method: str, asked: tuple[str, ...]) -> list[_Route]:
-    """The routes that fit a request best (none when none fits)."""
-    routes = [*by_length.get(len(asked), ()), *by_length.get(None, ())]
-    scored = [(s, r) for r in routes if (s := _score(r, method, asked)) is not None]
-    best = max((s for s, _ in scored), default=None)
-    return [r for s, r in scored if s == best]
-
-
-def _score(route: _Route, method: str, asked: tuple[str, ...]) -> int | None:
-    """How well a request fits a route: per segment 4 for the route's own text, 2 for a parameter's place, 0 for a
-    computed part on fixed text; +1 for the request's own method. A route whose prefix could not be read fits a
-    request's last segments, 1 lower than a full fit. None when they do not fit."""
-    extra = len(asked) - len(route.parts)
-    if route.method not in (method, "ANY") or extra < 0 or (extra > 0 and not route.open_prefix):
-        return None
-    total = (1 if route.method == method else 0) - (1 if extra else 0)
-    for want, got in zip(route.parts, asked[extra:]):
-        fit = _segment(want, got)
-        if fit is None:
-            return None
-        total += fit
-    return total
-
-
-def _segment(want: str, got: str) -> int | None:
-    if "{" in want:
-        pattern = re.sub(r"\\\{[^}]*\\\}", "[^/]+", re.escape(want))
-        return 2 if _ANY in got or re.fullmatch(pattern, got) else None
-    if _ANY not in got:
-        return 4 if want == got else None
-    return 0 if re.fullmatch(".+".join(re.escape(p) for p in got.split(_ANY)), want) else None
 
 
 def _bindings(node: Any) -> Iterator[tuple[str, Any]]:
