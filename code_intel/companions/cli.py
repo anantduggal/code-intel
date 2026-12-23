@@ -5,12 +5,14 @@ from typing import TYPE_CHECKING
 
 import click
 
+from code_intel.repo_top import CODE
+
 if TYPE_CHECKING:
     from code_intel.companions.ranking import Change, Companion
 
 
 @click.command()
-@click.argument("paths", nargs=-1)
+@click.argument("paths", nargs=-1, type=CODE)
 @click.option(
     "--repo",
     type=click.Path(exists=True, file_okay=False, path_type=Path),

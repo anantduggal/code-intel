@@ -1,7 +1,7 @@
 # Grep hook: code-graph answers inside the agent's own Grep results
 
 ```bash
-code-intel build --repo . --db .code-intel/graph.db
+code-intel build
 code-intel setup --agents claude --grep-hook             # MCP server + rules + the hook
 code-intel setup --agents claude --grep-hook --no-mcp    # the hook alone
 code-intel setup --agents claude --remove                # takes all of it out again

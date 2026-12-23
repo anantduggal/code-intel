@@ -375,7 +375,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
 
 def _top(folder: str) -> Path:
     """The repository that ``--repo`` names or stands in: a review is of the whole change, wherever it is typed."""
-    from code_intel.review.snapshot import top_of
+    from code_intel.repo_top import top_of
 
     try:
         return top_of(Path(folder).resolve())
