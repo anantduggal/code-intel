@@ -447,21 +447,26 @@ def _review(repo, monkeypatch, reads, *options: str):
 
 @pytest.mark.parametrize("found", [[], [("pkg/a.py", 3, "a fault in a part that was read")]])
 @pytest.mark.parametrize("options", [[], ["--fail-on", "minor"], ["--format", "json"], ["--format", "markdown"]])
-def test_a_review_that_did_not_read_all_never_passes(long_change, monkeypatch, options, found):
-    """One part ran into the user's limit, the others found nothing: the command said "No issues found" and ended with 0."""
+@pytest.mark.parametrize("said", [None, '{"issues": [{"path": "pkg/c.py", "what": "cut o', "Nothing to say.", '{"issues": "no reply"}'])
+def test_a_review_that_did_not_read_all_never_passes(long_change, monkeypatch, options, found, said):
+    """One part ran into the user's limit (None) or got an answer that cannot be read, the others found nothing: the command said
+    "No issues found" and ended with 0."""
     monkeypatch.setattr(llm, "room", lambda _model: SIZE)
 
     def reads(prompt: str, _model: str) -> str:
         if "PLANTED_C" in prompt.partition("## The other parts")[0]:
-            raise RuntimeError("usage limit")
+            if said is None:
+                raise RuntimeError("usage limit")
+            return said
         return json.dumps({"issues": [_claim(*f) for f in found if "PLANTED_A" in prompt]})
 
     done = _review(long_change, monkeypatch, reads, *options)
     assert done.exit_code == 2, done.output
-    assert "Error: incomplete review: not read: pkg/c.py" in done.stderr and "usage limit" in done.stderr
+    assert "Error: incomplete review: not read: pkg/c.py" in done.stderr
+    assert ("cannot be read" if said else "usage limit") in done.stderr
     if "json" in options:
-        said = json.loads(done.stdout)
-        assert said["verdict"] == "incomplete" and "incomplete" in said["headline"] and len(said["issues"]) == len(found)
+        told = json.loads(done.stdout)
+        assert told["verdict"] == "incomplete" and "incomplete" in told["headline"] and len(told["issues"]) == len(found)
     else:
         assert "No issues found\n" not in done.stdout and "No issues found**" not in done.stdout
         assert "incomplete" in done.stdout and all(what in done.stdout for _, _, what in found)
