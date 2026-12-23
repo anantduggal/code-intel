@@ -397,9 +397,11 @@ def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str,
     """Named functions and classes inside a function become symbols of the definition that holds them, named
     ``outer.inner``, with ``nested_in`` as in Python (pipeline/parser.py). One inside unnamed functions only, as in a
     test's callback, belongs to the file and is named ``inner#1``, by its turn, because a file repeats such names.
-    So is a second one of the same name in another block, ``outer.inner#2``. A function written in the object that a function returns
-    (``return { save() {} }``) is one of them, with ``member`` in its metadata."""
+    So is a second one of the same name in another block, ``outer.inner#2``. A function written in an object that a function returns
+    (``make.save`` for ``return { save() {} }``) or a variable holds (``book.save``) is one of them, with ``member`` in
+    its metadata; in a file's own variable it belongs to that variable."""
     at = {(n.start_line, n.name): n for n in nodes}
+    constants = {n.name: n for n in nodes if n.kind == NodeKind.CONSTANT}
     taken = {n.id.rsplit(":", 2)[1] for n in nodes}
     turns: Counter[str] = Counter()
     found = QueryCursor(_nested_query(tree.language)).captures(tree.root_node).get("definition", [])
@@ -411,11 +413,25 @@ def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str,
         member = node.parent.type == "object"
         name = _member_name(node) if member else _node_text(node.child_by_field_name("name"))
         inside, owner = _holder(node, at)
-        if not inside or name is None or (not member and (node.start_point[0] + 1, name) in at):
+        if name is None or (not member and (not inside or (node.start_point[0] + 1, name) in at)):
             continue
-        if member and (owner is None or _holder_of(_returned_by(node.parent), at) is not owner):
-            continue
-        qual = f"{owner.id.rsplit(':', 2)[1]}.{name}" if owner is not None else by_turn(name, taken, turns, 1)
+        path = name
+        if member:
+            names, holder = _object_place(node.parent)
+            path = ".".join([*names, name])
+            if holder is None:
+                continue
+            if holder.type != "variable_declarator":
+                owner = _holder_of(holder, at)
+                if owner is None:
+                    continue
+            else:
+                inside, owner = _holder(holder, at)
+                owner = owner if inside else constants.get(names[0])
+        if owner is not None and owner.kind != NodeKind.CONSTANT:
+            qual = f"{owner.id.rsplit(':', 2)[1]}.{path}"
+        else:
+            qual = by_turn(path, taken, turns, 1) if inside else path
         if qual in taken:  # the same name in another block of the same function
             qual = by_turn(qual, taken, turns, 2)
         taken.add(qual)
@@ -440,6 +456,25 @@ def _member_name(node: Any) -> str | None:
         return None
     name = _node_text(key).strip("'\"")
     return name if _PLAIN_NAME_RE.match(name) else None
+
+
+def _object_place(obj: Any) -> tuple[list[str], Any]:
+    """Where an object literal is held: the names that lead to it, and the variable that holds it or the function that
+    returns it; None for one that is passed on or stored elsewhere."""
+    names: list[str] = []
+    while True:
+        value = obj
+        while value.parent is not None and value.parent.type in _TRANSPARENT_EXPRESSIONS:
+            value = value.parent
+        holder = value.parent
+        if holder is not None and holder.type == "pair" and (key := _member_name(holder)) is not None:
+            names.insert(0, key)
+            obj = holder.parent
+        elif holder is not None and holder.type == "variable_declarator":
+            name = holder.child_by_field_name("name")
+            return ([_node_text(name), *names], holder) if name.type == "identifier" else ([], None)
+        else:
+            return names, _returned_by(obj)
 
 
 def _returned_by(node: Any) -> Any:

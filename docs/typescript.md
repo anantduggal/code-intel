@@ -27,7 +27,9 @@ A call links only to the definition its name binds to. Nothing is matched by nam
 - **Method calls use types:** annotations, constructor parameter properties, `this.x = new C()`, `as`, return
   annotations (`Promise<T>` through `await`), element types of arrays, sets and maps (through `for…of`, indexing and
   callbacks such as `.map(x => …)`), interfaces and `extends` chains. A function without a return annotation that
-  returns an object literal gives that object: after `const api = make()`, `api.save()` is a call of `make.save`.
+  returns an object literal gives that object: after `const api = make()`, `api.save()` is a call of `make.save`. The
+  same holds for an object in a variable: `book.seal()` calls the `seal` written in `const book = { seal() {…} }`. When
+  the file writes to `book.seal` later, the link is only `possible`.
 - **Tiers:** `same_file` (confidence 1.0), `import_resolved` (1.0), `receiver_method` (0.8). Where only the type
   checker could choose, for example between two overloads, each candidate gets a `possible` link (0.5) and none a
   certain one. There is no class-hierarchy fan-out: a call on a base type links to the base method, and `impact`
@@ -74,6 +76,6 @@ In taxonomy, 372 more calls have no answer from the compiler, because its packag
 ## Not handled yet
 
 - Function values passed as arguments (`arr.map(fn)`, `onClick={handler}`) are not CALLS edges.
-- Functions in an object literal that no function returns are not symbols of their own.
+- Functions in an object literal that is passed to a call are not symbols of their own.
 - Generic return types are not instantiated (`first<T>(xs: T[]): T` returns no known type).
 - `extends` from a package (`"@tsconfig/node20"`) is not followed in tsconfig files.
