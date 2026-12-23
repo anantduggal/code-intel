@@ -626,6 +626,25 @@ def test_the_walk_is_recorded_per_draw_and_is_never_itself_an_issue(shop, model,
     assert data["issues"] == [] and data["claims"] == 0  # a break the model did not report as an issue reports nothing
 
 
+def test_the_question_for_codex_alone_is_word_for_word_the_one_that_was_measured(shop, monkeypatch):
+    """It was held against the question before it on 48 changes that nobody had seen, every remark judged blind: more real problems
+    in long changes, the same share of wrong ones. A question with another word has no such result behind it. So whoever changes
+    it measures it again, and then puts the new sum here."""
+    asked = llm.issues_prompt(None, facts=False, short=True)
+    assert hashlib.sha256(asked.encode()).hexdigest() == "f0f0df284d59db2ad901cb55e9514ac24384ab38554a36f0dc52e66714ed011a"
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls)
+    assert run(shop, "--backend", "codex")[0] == 0
+    assert [call["prompt"].startswith(asked) for call in calls] == [True]
+
+
+@pytest.mark.parametrize(("breaks", "named"), [(["an empty cart gives None", "nothing for the rest"], 1), (["nothing"], 0), ([], 0)])
+def test_a_walk_can_name_several_breaks_of_one_function(shop, model, breaks, named):
+    model["walk"] = [STEP | {"reach": ["an empty cart", "a full one"], "breaks": breaks}]
+    data = json.loads(run(shop, "--format", "json", "--draws", "1")[1])
+    assert data["stats"]["model_walk"]["breaks"] == named
+
+
 def test_an_answer_without_a_walk_still_gives_its_issues(shop, model):
     model["issues"] = [CALLER]
     data = json.loads(run(shop, "--format", "json", "--draws", "1")[1])

@@ -179,8 +179,9 @@ issues only.
   the browser, computer use, image generation, hooks, memories, project docs, the saved session and analytics are all
   off. Like the check, it needs codex 0.147 or newer. It is one model, asked once.
 
-  Codex opens the files itself, so it gets the question without code-intel's facts, and no graph is built. The review
-  shows all it says, the most severe first: nothing is left out, and an issue that codex calls older says "It was so before
+  Codex opens the files itself, so it gets the question without code-intel's facts, and no graph is built. It walks the
+  changed functions, the riskiest first and at most eight a question. For each of these it is asked to name every kind of input,
+  state and order that can reach it, and then every way the change breaks it for these. The review shows all it says, the most severe first: nothing is left out, and an issue that codex calls older says "It was so before
   this change." code-intel has not looked at how well it is proven, so in the JSON each issue has `"proof": "unranked"`. A cited line of the old file is
   marked "(before)", in the JSON with `"side": "LEFT"`. A review is a sample: two runs differ.
 
