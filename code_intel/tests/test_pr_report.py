@@ -161,15 +161,13 @@ def test_prepush_compares_the_branch_with_main(shop):
     assert gate.exit_code == 1
 
 
-def _report(tmp_path, base: dict[str, str], head: Mapping[str, str | None], *, pickled: bytes | bool = False) -> dict:
+def _report(tmp_path, base: dict[str, str], head: Mapping[str, str | None]) -> dict:
     """The report for one commit that turns *base* into *head* (None: the file is deleted), from a graph built at the
-    head. ``pickled``: also write the graph's ``graph.pickle`` beside the database (True), or these bytes there."""
+    head."""
     from code_intel.db import GraphStore
-    from code_intel.graph import KnowledgeGraph
     from code_intel.pr.report import build_report
     from code_intel.tests.graph_fixture import build_python_graph, write_repo
     from code_intel.tests.review_fixture import git as g
-    from pipeline.symbol_table import SymbolTable
 
     root = tmp_path / "repo"
     write_repo(root, base)
@@ -183,10 +181,6 @@ def _report(tmp_path, base: dict[str, str], head: Mapping[str, str | None], *, p
     a = GraphStore(store / "graph.db")
     a.init_db()
     a.bulk_load(graph)
-    if pickled is True:
-        KnowledgeGraph.serialize(graph, SymbolTable(), store / "graph.pickle")
-    elif pickled:
-        (store / "graph.pickle").write_bytes(pickled)
     report = build_report(a, str(root), "HEAD~1..HEAD")
     report.pop("elapsed_ms")
     return report
@@ -309,22 +303,14 @@ def _memory_views(monkeypatch) -> list:
     return made
 
 
-def test_the_selection_walks_the_graph_pickle_and_picks_the_tests_the_database_picks(tmp_path, monkeypatch):
-    """With the build's graph.pickle beside the database, the test selection reads the graph from memory (a dict
-    lookup per read, not a query) and the report is the same: tests, hubs and all."""
+def test_the_selection_reads_the_graph_from_memory_and_picks_the_tests_the_database_picks(tmp_path, monkeypatch):
+    """A lookup per read, not a query, and the same report: tests, hubs and all."""
     made = _memory_views(monkeypatch)
+    from_memory = _report(tmp_path / "memory", NESTED, NESTED_HEAD)
+    assert len(made) == 1
+    monkeypatch.setattr("code_intel.pr.report._selection_graph", lambda adapter: adapter)
     from_db = _report(tmp_path / "db", NESTED, NESTED_HEAD)
-    assert made == []
-    from_memory = _report(tmp_path / "memory", NESTED, NESTED_HEAD, pickled=True)
     assert len(made) == 1
     assert from_memory == from_db
     assert from_db["changed"][0]["name"] == "rounded"
     assert "tests/test_checkout.py" in from_db["tests"]  # through the owner of the changed nested def
-
-
-def test_an_unreadable_graph_pickle_leaves_the_database_to_answer(tmp_path, monkeypatch):
-    """A pickle from another version, or a damaged one, is not an error: the database answers, as before."""
-    made = _memory_views(monkeypatch)
-    from_db = _report(tmp_path / "db", NESTED, NESTED_HEAD)
-    damaged = _report(tmp_path / "damaged", NESTED, NESTED_HEAD, pickled=b"not a pickle")
-    assert made == [] and damaged == from_db

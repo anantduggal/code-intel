@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import pickle
 import re
 import shutil
 import subprocess
@@ -30,10 +31,11 @@ from code_intel.freshness.ask import ASKS, up_to_date
 from code_intel.freshness.revisions import DEFAULT_KEEP, RevisionStore, graph_dir
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphState
 from code_intel.mcp.stdio_server import cli as stdio
-from code_intel.tests.differential import Repo, as_it_was, build, load_search, stored_db_diff
+from code_intel.tests.differential import Repo, as_it_was, build, load, load_search, stored_db_diff
 from pipeline.checker import native_program
 from pipeline.fingerprint import resolve_repo_root
 from pipeline.languages import load_plugins
+from pipeline.symbol_table import SymbolTable
 
 SHOP = {
     "shop/cart.py": "from shop.tax import rate\n\n\ndef total(x):\n    return x + rate()\n",
@@ -794,6 +796,8 @@ def _from_an_older_version(project: Path, db: Path, monkeypatch: pytest.MonkeyPa
     with monkeypatch.context() as before:
         before.setattr("code_intel.__version__", "0.0.1")
         build(project, db, incremental=False)
+    kept = pickle.dumps((load(db), SymbolTable()))  # beside the database, as those versions did
+    (graph_dir(db) / "graph.pickle").write_bytes(kept)
     (graph_dir(db) / "graph.db").write_bytes(b"KUZU and more")
 
 

@@ -163,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--index", required=True, help="scip-java index (index.scip)")
     ap.add_argument("--repo", required=True, help="repository root the index was built from")
-    ap.add_argument("--graph", required=True, help="code-intel graph directory (holds graph.pickle)")
+    ap.add_argument("--graph", required=True, help="code-intel graph directory (holds graph.db)")
     ap.add_argument("--detail", help="write the missed/extra lists as JSON here")
     ap.add_argument("--no-method-references", action="store_true",
                     help="score against the truth before decision 0059: a method reference `recv::m` is not a call")

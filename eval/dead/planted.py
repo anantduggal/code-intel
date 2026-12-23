@@ -1018,7 +1018,7 @@ def score(plants: list[Plant], flags_by_tool: dict[str, list]) -> dict:
 def _run_tool_isolated(tool: str, copy: Path, tag: str, index: Index) -> list:
     """``tools.run_tool`` with the graph DB in its OWN directory.
 
-    Why: ``code-intel build`` writes graph.pickle, manifest.json and the BM25 files next to the DB, so two builds whose
+    Why: ``code-intel build`` writes the graph, manifest.json and the BM25 files next to the DB, so two builds whose
     DBs share work/db/ race on graph.pickle.tmp (seen 02:10: a planted build died with FileNotFoundError while a
     history build ran). Finished DBs are not corrupted (Kuzu is loaded from the in-memory graph), but builds crash.
     The flags cache path is the same as run_tool's, so later readers find the result.

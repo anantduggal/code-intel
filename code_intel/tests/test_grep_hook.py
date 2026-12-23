@@ -24,7 +24,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.tests.differential import Repo, build
-from pipeline.symbol_table import SymbolTable
+from code_intel.tests.graph_fixture import store
 
 HOOK = Path(gh.__file__)
 TYPES = (
@@ -64,7 +64,7 @@ def _repo(tmp_path: Path) -> tuple[Path, Path]:
     db = repo / ".code-intel" / "graph.db"
     db.parent.mkdir()
     db.write_text("")
-    KnowledgeGraph.serialize(g, SymbolTable(), db.parent / "graph.pickle")
+    store(g, db.parent / "graph.db")
     return repo, db
 
 
@@ -125,41 +125,41 @@ REV1, REV2 = "20260101T000000000001Z-r1", "20260101T000000000002Z-r2"
 @pytest.mark.parametrize(
     ("current", "db_rel", "expect_rel"),
     [
-        (None, "graph.db", "graph.pickle"),  # legacy: the graph beside its db
-        (f'{{"rev": "{REV2}", "sha": "abc"}}', "graph.db", f"graphs/{REV2}/graph.pickle"),  # published
-        (f'{{"rev": "{REV2}"}}', f"graphs/{REV2}/graph.db", f"graphs/{REV2}/graph.pickle"),  # a db inside a revision
-        ('{"rev": "r9"}', "graph.db", "graph.pickle"),  # CURRENT names no folder
-        ("{", "graph.db", "graph.pickle"),  # CURRENT unreadable
+        (None, "graph.db", "graph.db"),  # legacy: the graph beside its db
+        (f'{{"rev": "{REV2}", "sha": "abc"}}', "graph.db", f"graphs/{REV2}/graph.db"),  # published
+        (f'{{"rev": "{REV2}"}}', f"graphs/{REV2}/graph.db", f"graphs/{REV2}/graph.db"),  # a db inside a revision
+        ('{"rev": "r9"}', "graph.db", "graph.db"),  # CURRENT names no folder
+        ("{", "graph.db", "graph.db"),  # CURRENT unreadable
     ],
 )
-def test_hook_finds_the_pickle_where_code_intel_does(tmp_path, current, db_rel, expect_rel):
-    """The hook cannot import code_intel, so it resolves CURRENT itself: always to graph_dir's folder."""
-    from code_intel.freshness.revisions import graph_dir
+def test_hook_finds_the_graph_where_code_intel_does(tmp_path, current, db_rel, expect_rel):
+    """The hook cannot import code_intel, so it resolves CURRENT itself: always to resolve_graph's file."""
+    from code_intel.freshness.revisions import resolve_graph
 
     state = tmp_path / ".code-intel"
     (state / "graphs" / REV2).mkdir(parents=True)
     if current is not None:
         (state / "CURRENT").write_text(current)
     db = state / db_rel
-    assert gh.graph_pickle(str(db)) == str(graph_dir(db) / "graph.pickle") == str(state / expect_rel)
+    assert gh.graph_file(str(db)) == str(resolve_graph(db)) == str(state / expect_rel)
 
 
 def test_index_is_built_from_the_published_revision_and_goes_stale_on_the_next(tmp_path):
     """Since revisions, a build leaves only CURRENT and graphs/<rev>/ in the state directory. The index used to
-    look for graph.pickle beside graph.db and fail; the hook found no pickle there and never refreshed."""
+    look for the graph beside CURRENT and fail; the hook found none there and never refreshed."""
     repo, db = _repo(tmp_path)
     state = db.parent
     for rev in (REV1, REV2):
         (state / "graphs" / rev).mkdir(parents=True)
-        (state / "graphs" / rev / "graph.pickle").write_bytes((state / "graph.pickle").read_bytes())
-    os.utime(state / "graphs" / REV2 / "graph.pickle", ns=(1, 1))  # a later build's pickle: another stamp
-    (state / "graph.pickle").unlink()
+        (state / "graphs" / rev / "graph.db").write_bytes((state / "graph.db").read_bytes())
+    os.utime(state / "graphs" / REV2 / "graph.db", ns=(1, 1))  # a later build's: another stamp
+    (state / "graph.db").unlink()
     (state / "CURRENT").write_text(json.dumps({"rev": REV1}))
     info = build_index(db, repo)
     assert info["defs"] == 6 and index_is_fresh(Path(info["index"]), db)
     (state / "CURRENT").write_text(json.dumps({"rev": REV2}))
     assert not index_is_fresh(Path(info["index"]), db)
-    assert gh.graph_pickle(str(db)) == str(state / "graphs" / REV2 / "graph.pickle")
+    assert gh.graph_file(str(db)) == str(state / "graphs" / REV2 / "graph.db")
 
 
 def test_hook_says_nothing_when_the_graph_cannot_follow_an_edit(tmp_path):
@@ -462,7 +462,7 @@ def test_setup_grep_hook_refusals(tmp_path):
         st.run_setup(repo, ".code-intel/graph.db", ["codex"], grep_hook=True)
     with pytest.raises(ValueError, match="--no-mcp with nothing"):
         st.run_setup(repo, ".code-intel/graph.db", ["claude"], no_mcp=True)
-    (repo / ".code-intel" / "graph.pickle").unlink()
+    (repo / ".code-intel" / "graph.db").unlink()
     r = CliRunner().invoke(cli, ["setup", "--repo", str(repo), "--agents", "claude", "--grep-hook", "--no-mcp"])
     assert r.exit_code == 1 and "run `code-intel build` first" in r.output
     bad = repo / ".claude" / "settings.local.json"

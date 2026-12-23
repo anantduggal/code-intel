@@ -5,7 +5,7 @@ Layout of a state directory (default ``.code-intel/``)::
     CURRENT              {"rev", "sha", "published_at"}: the revision readers use; replaced atomically
     build.lock           held by the one build that may run at a time
     .gitignore           "*": the repository's git leaves the folder out (:func:`make_state_dir`)
-    graphs/<rev>/        graph.db, graph.pickle, manifest.json, search sidecars, caches
+    graphs/<rev>/        graph.db, manifest.json, search sidecars, caches
     graphs/.staging-*/   a build in progress, never read
 
 A build never writes into a directory a reader has open: servers keep serving
@@ -60,18 +60,19 @@ DEFAULT_KEEP = 3
 _REVISION_NAME = re.compile(r"[0-9]{8}T[0-9]{12}Z-[^/\\]{1,12}")  # as ``publish`` gives it
 _STAGING_NAME = re.compile(re.escape(STAGING_PREFIX) + r"[0-9]+-[0-9a-f]{8}")  # as ``stage`` gives it
 
-# The database itself is rebuilt by every build; everything else (pickle, manifest,
+# The database itself is rebuilt by every build; everything else (manifest,
 # search sidecars, embedding and enrichment caches) seeds the next build. The entries
 # of a state directory are never seeded: ``--db`` can name a folder that is both.
 # graph.db.wal and graph.db.lock: beside a graph from before December 2026.
-_NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR)
+# ``graph.pickle`` held the graph a second time, in versions before the store in SQLite.
+_NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", "graph.pickle", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR, NOTE)
 
 
 def clone_or_copy(src: Path, dst: Path) -> str:
     """Copy ``src`` to the new path ``dst``; a copy-on-write clone where the file system has one.
 
     Every build starts by copying the published revision into staging: the database for an incremental build (which
-    patches it, GraphStore.apply_delta; 83 MB on Django) and the sidecars it reads or extends (pickle, search indexes,
+    patches it, GraphStore.update; 83 MB on Django) and the sidecars it reads or extends (search indexes,
     embedding arrays and caches). APFS ``clonefile`` and Linux ``FICLONE`` (btrfs, XFS, bcachefs) share the blocks
     until they change: on APFS a clone took 0.1-0.3 ms for 1-80 MB, where ``shutil.copy2`` took 150 ms for 80 MB.
     Elsewhere it is a plain copy. A symlink is followed, as by ``shutil.copy2``. Returns "clone" or "copy".
@@ -472,7 +473,7 @@ def is_a_copy(db: str | Path) -> bool:
 
 
 def graph_dir(db: str | Path) -> Path:
-    """The directory holding the graph's files (pickle, manifest, search indexes) for a ``--db`` argument, or for the
+    """The directory holding the graph's files (database, manifest, search indexes) for a ``--db`` argument, or for the
     database that :func:`resolve_graph` gave.
 
     Readers must not use ``Path(db).parent``: with published revisions, ``<state>/`` holds only

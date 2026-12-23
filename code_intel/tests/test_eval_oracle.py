@@ -17,6 +17,7 @@ import pytest
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from code_intel.tests.graph_fixture import store
 from eval.oracle import __main__ as oracle_cli
 from eval.oracle.checkers.pyright import PYRIGHT_CONFIG, add_required_kwonly, parse_report
 from eval.oracle.core import (
@@ -34,7 +35,6 @@ from eval.oracle.core import (
     select_targets,
     targets_hash,
 )
-from pipeline.symbol_table import SymbolTable
 
 pytestmark = pytest.mark.measuring
 
@@ -349,7 +349,7 @@ def test_parse_pyright_report(tmp_path: Path) -> None:
 def test_cli_writes_report(shop: tuple[Path, GraphView], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo, _ = shop
     (tmp_path / "g").mkdir()
-    KnowledgeGraph.serialize(_graph(), SymbolTable(), tmp_path / "g" / "graph.pickle")
+    store(_graph(), tmp_path / "g" / "graph.db")
     monkeypatch.setattr(oracle_cli, "get_checker", lambda name, **kw: FakeChecker())
     out = tmp_path / "r.json"
     rc = oracle_cli.main(["--repo", str(repo), "--graph", str(tmp_path / "g"), "--targets", "5", "--save-targets", str(tmp_path / "t.json"), "--out", str(out), "--rows"])

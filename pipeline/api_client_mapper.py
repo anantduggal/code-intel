@@ -150,6 +150,7 @@ def match_api_calls(graph: KnowledgeGraph) -> int:
     calls = [n for n in graph.iter_nodes() if n.kind == NodeKind.API_CALL and "host" not in (n.metadata or {})]
     if not calls:
         return 0
+    calls.sort(key=lambda n: (n.file_path, n.start_line or 0, n.id))  # of requests that are as sure, a function's link names the first
     routes = RouteTable(_endpoints(graph.iter_nodes()))
     handlers: dict[str, list[str]] = defaultdict(list)
     for edge in graph.get_edges(EdgeType.ROUTES_TO):

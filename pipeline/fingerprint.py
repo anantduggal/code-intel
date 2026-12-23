@@ -7,7 +7,6 @@ Provides:
 - Git helper functions for SHA validation.
 - Source file filter functions reusing existing walker patterns.
 - ``source_states`` and ``changed_sources``: what a build reads of each source file, and what differs from the last one.
-- ``extract_symbol_names``: Extract sorted qualified names from a SymbolTable.
 - ``create_manifest``: Convenience factory from live build state.
 
 Phase 44 (v1.3 Self-Healing Graph): Foundation for incremental builds.
@@ -33,7 +32,6 @@ from pipeline.languages import all_extensions, load_plugins
 from pipeline.languages.of_file import language_of, suffix
 from pipeline.repo_files import RepoReads, folded
 from pipeline.scan import ScanContext, Scanner, leads_out
-from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import is_ts_path
 
 # ---------------------------------------------------------------------------
@@ -54,8 +52,6 @@ class BuildManifest:
     build_timestamp: str
     node_count: int
     edge_count: int
-    symbol_names: list[str] = field(default_factory=list)
-    pickle_checksum: str | None = None
     # Include/exclude pattern set of the build (pipeline.scan); a different set forces a full rebuild.
     path_filter: str | None = None
     # The languages switched off, by a flag or the configuration; None when the build did not record them.
@@ -390,17 +386,11 @@ def changed_beside(stored: Mapping[str, FileState], now: Mapping[str, FileState]
     )
 
 
-def extract_symbol_names(symbol_table: SymbolTable) -> list[str]:
-    """Extract sorted list of all qualified_name strings from a SymbolTable."""
-    return sorted(qname for qname, _node in symbol_table.items())
-
-
 def create_manifest(
     be_repo: Path,
     fe_repo: Path | None,
     graph_node_count: int,
     graph_edge_count: int,
-    symbol_table: SymbolTable,
     *,
     be_head: str | None = None,
 ) -> BuildManifest:
@@ -411,7 +401,6 @@ def create_manifest(
         fe_repo: Path to frontend repository (None or non-existent to skip).
         graph_node_count: Number of nodes in the built graph.
         graph_edge_count: Number of edges in the built graph.
-        symbol_table: SymbolTable for extracting qualified names.
         be_head: Commit used to read history. Later commits belong to the next update.
 
     Returns:
@@ -423,8 +412,6 @@ def create_manifest(
         build_timestamp=datetime.now(UTC).isoformat(),
         node_count=graph_node_count,
         edge_count=graph_edge_count,
-        symbol_names=extract_symbol_names(symbol_table),
-        pickle_checksum=None,  # Phase 45 will populate this
         repo_root=str(be_repo.resolve()),
         frontend_root=str(fe_repo.resolve()) if fe_repo and fe_repo.exists() else None,
     )

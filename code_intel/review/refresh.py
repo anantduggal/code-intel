@@ -45,8 +45,8 @@ def _inputs(
     """The changed Python files and the changed TypeScript and JavaScript."""
     if any(Path(p).name in _RULES for p in paths):
         return Fallback("build configuration or export rules changed")
-    if POST_CALLS.get() or not graph.sources_kept:
-        return Fallback("overlay or missing type dependencies")
+    if POST_CALLS.get():
+        return Fallback("overlay")
     known = [n for n in graph.iter_nodes() if n.kind == NodeKind.FILE]
     there, now = {n.file_path for n in known}, set(files)
     # Of the files without an ending: what they were written in at the base, and what they are now.
