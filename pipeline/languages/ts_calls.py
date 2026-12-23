@@ -139,6 +139,7 @@ class ClassInfo:
     shape: bool = False  # an interface / object type: fields only
     parts: list[Node] = field(default_factory=list)  # the types an interface with several bases or an ``A & B`` is made of
     joined: bool = False  # ``A & B``: a member can come from any part, not from the first that has it
+    body: Any = None  # a class's
 
     def declares(self, name: str) -> bool:
         return any(name in names for names in (self.methods, self.fields, self.returns, self.functions, self.typed))
@@ -187,6 +188,7 @@ class TsCallTracer:
         self._field_cache: dict[tuple[int, str], Any] = {}
         self._var_cache: dict[tuple[str, str], Any] = {}
         self._assigned: dict[tuple, set[str]] = {}
+        self._set_on_this: dict[int, dict[str, list[Any]]] = {}
         self._marks: dict[str, Marks] = {}
         self._flows: dict[tuple[str, int, str], Flow] = {}
         self._written: dict[tuple, dict[str, set[str | None]]] = {}
@@ -466,7 +468,7 @@ class TsCallTracer:
                 for clause in h.named_children:
                     if clause.type == "extends_clause":
                         info.heritage = clause.child_by_field_name("value") or next(iter(clause.named_children), None)
-        body = decl.child_by_field_name("body")
+        info.body = body = decl.child_by_field_name("body")
         for member in body.named_children if body is not None else ():
             if member.type in ("public_field_definition", "property_definition", "field_definition"):
                 fname = member.child_by_field_name("name") or member.child_by_field_name("property")
@@ -987,24 +989,47 @@ class TsCallTracer:
         return None
 
     def field_ty(self, c: ClassInfo, name: str) -> Any:
+        """The type of a field: the written one, or that of each value which the class or a base of it puts there."""
+        values: list[tuple[ClassInfo, Any]] = []
         for k in self._chain(c, name):
-            if name in k.fields:
-                key = (id(k), name)
-                if key not in self._field_cache:
-                    if key in self._busy:
-                        return None
-                    self._busy.add(key)
-                    how, node = k.fields[name]
-                    self._field_cache[key] = (
-                        self.ty_from_annotation(k.module, node)
-                        if how == "ann"
-                        else _Walker(self, k.module, cls=k).infer(node)
-                        if how == "expr"
-                        else None
-                    )
-                    self._busy.discard(key)
-                return self._field_cache[key]
-        return None
+            how, node = k.fields.get(name, ("", None))
+            if how in ("ann", "method"):
+                return self.ty_from_annotation(k.module, node) if how == "ann" else None
+            values += [(k, value) for value in ([node] if how == "expr" else []) + self.set_on_this(k).get(name, []) if (k, value) not in values]
+        key = (id(c), name)
+        if values and key not in self._field_cache:
+            if key in self._busy:
+                return None
+            self._busy.add(key)
+            self._field_cache[key] = self._field_ty(values)
+            self._busy.discard(key)
+        return self._field_cache.get(key)
+
+    def _field_ty(self, values: list[tuple[ClassInfo, Any]]) -> Any:
+        types: list[Any] = []
+        first = None  # TypeScript lets only what fits the first value take its place
+        for k, value in values:
+            walker = _Walker(self, k.module)
+            if k.body is not None:
+                walker.classes_at[k.body.parent.id] = k
+            ty = walker.infer_there(value) if value is not None else None
+            if ty is None and value is not None and self.is_nothing(k.module, _unwrap(value)):
+                ty = _NOTHING
+            if ty is None and first is not None:
+                if value is None or walker.is_untyped(value):
+                    types.append(None)
+                ty = first
+            elif first is None and ty is not None and Path(k.module.path).suffix in TS_ONLY_EXTENSIONS:
+                first = ty if all(option[0] in _OF_A_TYPE for option in (ty[1] if ty[0] == "one of" else [ty])) else None
+            types.append(ty)
+        return _agreed(types)
+
+    def set_on_this(self, c: ClassInfo) -> dict[str, list[Any]]:
+        """Field -> each value that a method of a class puts there, ``this.store = new Store()``; None for one that is not written
+        there alone, ``[this.store] = stores``."""
+        if id(c) not in self._set_on_this:
+            self._set_on_this[id(c)] = _set_on_this(c.body) if c.body is not None else {}
+        return self._set_on_this[id(c)]
 
     def assigned_in(self, m: Module, function: Any) -> set[str]:
         """The names assigned in a function or file. A variable whose declared type is not one class (``let x: A | B =
@@ -1488,6 +1513,34 @@ def _declaration(value: Any) -> Any:
     return holder if holder is not None and holder.type == "variable_declarator" else value
 
 
+def _set_on_this(body: Any) -> dict[str, list[Any]]:
+    out: dict[str, list[Any]] = {}
+
+    def put(target: Any, value: Any) -> None:
+        target = _unwrap(target)
+        if target is not None and target.type in ("member_expression", "subscript_expression"):
+            index = target.child_by_field_name("index")  # ``this["store"]``
+            name = _text(target.child_by_field_name("property")) if index is None else _fixed_text(index)
+            if name is not None and _text(_unwrap(target.child_by_field_name("object"))) == "this":
+                out.setdefault(name, []).append(value)
+        elif target is not None and target.type.endswith("_pattern"):
+            for part in target.named_children:
+                put(part, None)
+
+    # ``this`` of a method and of the arrow functions in it is the object; of any other function, and of a static member, it is not
+    todo = [member for member in body.named_children if not any(c.type == "static" for c in member.children)]
+    while todo:
+        for c in todo.pop().named_children:
+            if c.type in _ASSIGNS:
+                value = c.child_by_field_name("right")
+                while value is not None and value.type == "assignment_expression":  # ``this.a = this.b = made``
+                    value = value.child_by_field_name("right")
+                put(c.child_by_field_name("left"), value)
+            if c.type not in _CLASSES and (c.type not in _FUNCTIONS or c.type == "arrow_function"):
+                todo.append(c)
+    return out
+
+
 def _function_around(node: Any) -> Any:
     """The function a node is written in, or its file."""
     node = node.parent
@@ -1952,6 +2005,11 @@ class _Walker:
             return compute()
         finally:
             self.scopes, self.classes = before
+
+    def infer_there(self, value: Any) -> Any:
+        """The type of a value, with the names that are known where it is written."""
+        ty = self.standing_at(value, lambda: self.infer(value))
+        return ("held", ty[1]) if ty is not None and ty[0] == "function" else ty
 
     def class_at(self, place: Any) -> ClassInfo | None:
         """The class that a place is written in."""
