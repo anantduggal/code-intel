@@ -227,6 +227,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review tells every problem that the model finds.** The question asked for ten at most, so a change with more real
+  problems lost the others, and nothing said so. There is no such number any more; `--max-issues N` still sets one.
+  With an API key, an answer may now be as long as the model can write; 8,000 tokens ended the review of a change with
+  many problems.
 - **A review of a change with many functions starts sooner, and a large project no longer ends it.** `code-intel review` searched the
   whole project once for each changed Python function, to show the model who calls them. The searches for what still uses a removed
   name, for the uses of a changed field and for the documents that name a function tried each name on every line: with Apple's git, 80
