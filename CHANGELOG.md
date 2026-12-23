@@ -224,6 +224,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel review` no longer calls a true description untrue because the word "removed" is in it.** "The description says `X` is
+  removed, but it is still there" now needs a sentence in which the change itself removes `X`, such as "Remove `X`" or "This change
+  drops `X` and `Y`". A sentence about what a command deletes, what a message said or what was so before is no such promise.
 - **A long change is read whole.** The model that reviews got the first 60,000 characters of the diff, and the one that checks its
   issues 30,000. The rest was left out without a word: behind a changed lock file, that could be your own edit. The model now gets as
   much as it can hold, and a longer change is read in parts, four at a time. Only lock files,
