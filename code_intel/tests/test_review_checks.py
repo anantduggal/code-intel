@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
+import time
 
 import pytest
 from click.testing import CliRunner
 
-from code_intel.review.engine import parse_range, review
-from code_intel.review.linemap import parse_unified
+from code_intel.review.engine import parse_range, review, review_snapshots
+from code_intel.review.linemap import diff_texts, parse_unified
 from code_intel.review.model import SCHEMA
 from code_intel.review.render import render_text
 from code_intel.review.signatures import CallSite, Signature, bind, breaking_changes
-from code_intel.review.snapshot import WORKTREE, extract
+from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, extract
 
 PYPROJECT = '[project]\nname = "shop"\nversion = "0.1"\n'
 
@@ -423,6 +425,285 @@ def test_constructor_signature_change(shop):
     [f] = _by_rule(report, "broken-call")
     assert f.symbol == "shop/pricing.py:Cart:Class"
     assert {e.line for e in f.evidence} == {5, 9, 13}
+
+
+TILL = '''\
+from dataclasses import dataclass
+
+
+class Till:
+    def add(self, price):
+        return price
+
+    def ring_up(self, price):
+        return price
+
+    @staticmethod
+    def tax(price):
+        return price
+
+    @classmethod
+    def opened(cls, price):
+        return cls()
+
+
+class Fast(Till):
+    def add(self, price, count):
+        return super().add(price, count)
+
+
+def once(cls):
+    return cls()
+
+
+@once
+class Bell:
+    def ring(self, price):
+        return price
+
+
+@dataclass(frozen=True)
+class Slot:
+    def drop(self, price):
+        return price
+'''
+
+#: One call a line; those that raise TypeError once ``count`` is a parameter of each method say so.
+TILL_USERS = '''\
+import shop.till as tills
+from shop.till import Bell as Chime
+from shop.till import Slot as Drawer
+from shop.till import Till
+from shop.till import Till as Desk
+
+
+class Plain(Till):
+    @classmethod
+    def twice(cls, one):
+        cls.add(one, 1, 2)
+        cls.add(one, 1)  # TypeError
+
+
+def test_every_way(monkeypatch, one: Till):
+    add = Till.add
+    add(one, 1, 2)
+    add(one, 1)  # TypeError
+
+    def spy(self, price, count):
+        return add(self, price, count)
+
+    monkeypatch.setattr(Till, "add", spy)
+    Till.add(one, 1, 2)
+    Desk.add(one, 1, 2)
+    Desk.add(one, 1)  # TypeError
+    tills.Till.add(one, 1, 2)
+    Plain.add(one, 1, 2)
+
+
+def test_from_an_object():
+    one = Till()
+    add = one.add
+    add(1, 2)
+    add(1)  # TypeError
+    one.add(1, 2)
+    one.add(1)  # TypeError
+    one.add(one, 1, 2)  # TypeError
+    ring_up: object = one.ring_up
+    ring_up(1, 2)
+    ring_up(1, 2, 3)  # TypeError
+
+
+def test_the_two_that_take_no_object():
+    tax = Till.tax
+    tax(1, 2)
+    opened = Till.opened
+    opened(1, 2)
+
+
+def test_a_decorator_of_the_project_can_put_an_object_in_the_place_of_the_class(slot):
+    tills.Bell.ring(1, 2)
+    Chime.ring(1, 2)
+    Chime.ring(1)  # TypeError
+    Drawer.drop(slot, 1, 2)
+    Drawer.drop(slot, 1)  # TypeError
+
+
+def test_set_twice_to_the_same(one):
+    add = Till.add
+    add(one, 1, 2)
+    add = Till.add
+    add(one, 1)  # TypeError
+
+
+def test_not_said(either):
+    add = Till.add if either else Till().add
+    add(1, 2)
+    add(either, 1, 2)
+'''
+
+
+@pytest.mark.parametrize("uncommitted", [False, True])
+def test_self_is_an_argument_where_the_method_is_taken_from_its_class(shop, uncommitted):
+    """``add = Till.add`` and then ``add(one, 1, 2)``, as a test wraps a method: every argument is written there."""
+    shop.write("shop/till.py", TILL)
+    shop.write("tests/test_till.py", TILL_USERS)
+    shop.commit("till")
+    text = TILL.replace("price):", "price, count):")
+    (shop.path / "shop/till.py").write_text(text)
+    if not uncommitted:
+        shop.commit("count")
+    report = review(shop.path, None if uncommitted else "HEAD~1..HEAD")
+    told = {(e.path, e.line) for f in _by_rule(report, "broken-call") for e in f.evidence}
+    assert told == {("tests/test_till.py", n) for n, line in enumerate(TILL_USERS.splitlines(), 1) if "# TypeError" in line}
+
+
+def test_a_name_that_is_the_class_in_one_of_its_bindings_is_not_taken_for_an_object(shop):
+    slot = "class Slot:\n    def drop(self, price):\n        return price\n"
+    arms = "import sys\n\nif sys.platform == 'win32':\n" + "".join(f"    {x}".rstrip() + "\n" for x in slot.splitlines()) + "else:\n"
+    shop.write("shop/slot.py", slot)
+    shop.write("shop/arms.py", arms + "".join(f"    {x}\n" for x in slot.splitlines()))
+    uses = "try:\n    from shop.slot import Slot as K\nexcept ImportError:\n    K = None\nfrom shop.arms import Slot as A\nfrom shop import arms\n\n\n"
+    shop.write("shop/uses.py", uses + "def use(one):\n    K.drop(one, 1, 2)\n    A.drop(one, 1, 2)\n    arms.Slot.drop(one, 1, 2)\n    K.drop()\n")
+    shop.commit("slot")
+    for path in ("shop/slot.py", "shop/arms.py"):
+        (shop.path / path).write_text((shop.path / path).read_text().replace("price):", "price, count):"))
+    shop.commit("count")
+    assert {e.line for f in _by_rule(review(shop.path, "HEAD~1..HEAD"), "broken-call") for e in f.evidence} <= {13}
+
+
+def test_a_decorator_that_leads_through_very_much_code_stays_unread(shop):
+    """300 functions that call each other, and 16 that each call the next one twice: neither ends the review nor holds it up."""
+    chain = "\n".join(f"def a{i}(c):\n    return a{i + 1}(c)\n" for i in range(300)) + "\ndef a300(c):\n    return c\n"
+    wide = "\n".join(f"def b{i}(c):\n    return b{i + 1}(c) or b{i + 1}(c)\n" for i in range(16)) + "\ndef b16(c):\n    return c\n"
+    source = chain + wide + "\n".join(f"\n@{d}\nclass {n}:\n    def drop(self, price):\n        return price\n" for d, n in (("a0", "A"), ("b0", "B")))
+    shop.write("shop/slot.py", source)
+    shop.write("shop/uses.py", "import shop.slot as s\n\n\ndef use(one):\n    s.A.drop(one, 1, 2)\n    s.B.drop(one, 1, 2)\n")
+    shop.commit("slot")
+    shop.write("shop/slot.py", source.replace("price):", "price, count):"))
+    shop.commit("count")
+    began = time.monotonic()
+    assert not _by_rule(review(shop.path, "HEAD~1..HEAD"), "broken-call")
+    assert time.monotonic() - began < 20
+
+
+def test_a_folder_that_is_no_commit_is_reviewed_by_its_own_files(shop):
+    """An evaluation changes a copy of the tree and reviews that: git knows neither the copy nor its text."""
+    shop.write("shop/till.py", TILL)
+    shop.write("tests/test_till.py", TILL_USERS)
+    shop.commit("till")
+    text = TILL.replace("price):", "price, count):")
+    with SnapshotBuilder(shop.path) as builder:
+        base = builder.at("HEAD")
+        root = builder.scratch() / "copy"
+        shutil.copytree(base.root, root)
+        (root / "shop/till.py").write_text(text)
+        report = review_snapshots(base, builder.from_dir(root, base.files, label="copy"), diff_texts({"shop/till.py": (TILL, text)}))
+    told = {(e.path, e.line) for f in _by_rule(report, "broken-call") for e in f.evidence}
+    assert told == {("tests/test_till.py", n) for n, line in enumerate(TILL_USERS.splitlines(), 1) if "# TypeError" in line}
+
+
+DECORATORS = '''\
+import functools
+from dataclasses import dataclass
+from typing import overload
+
+ALL = {}
+
+
+def register(cls):
+    ALL[cls.__name__] = cls
+    return cls
+
+
+def named(name):
+    def keep(cls):
+        return ALL.setdefault(name, cls)
+
+    return keep
+
+
+@overload
+def either(cls: type) -> type: ...
+@overload
+def either(cls: None = None, *, name: str) -> object: ...
+def either(cls=None, *, name=""):
+    if cls is None:
+        return functools.partial(either, name=name)
+    cls = dataclass(cls)
+    return cls
+
+
+def later(cls=None, **options):
+    return (lambda c: later(c, **options)) if cls is None else register(cls)
+
+
+def longer(cls):
+    class Longer(cls):
+        pass
+
+    return functools.wraps(cls, updated=())(Longer)
+
+
+class Registry:
+    def add(self, name):
+        def keep(cls):
+            self.last = cls
+            return cls
+
+        return keep
+
+    @classmethod
+    def plain(cls, given):
+        return given
+
+    def __call__(self, cls):
+        return cls
+
+
+registry = Registry()
+
+
+def once(cls):
+    return cls()
+
+
+def cached(cls):
+    made = cls()
+    return made
+'''
+
+
+@pytest.mark.parametrize(
+    ("decorator", "leaves"),
+    [
+        ("register", "class"),
+        ("named('slot')", "class"),
+        ("either", "class"),
+        ("either(name='slot')", "class"),
+        ("later", "class"),
+        ("later(name='slot')", "class"),
+        ("longer", "class"),
+        ("registry.add('slot')", "class"),
+        ("Registry.plain", "class"),
+        ("registry", "class"),
+        ("register\n@dataclass(frozen=True)", "class"),
+        ("once", "object"),
+        ("cached", "object"),
+        ("once\n@register", "object"),
+    ],
+)
+def test_a_decorator_is_read_for_what_it_leaves_under_the_name(shop, decorator, leaves):
+    """``@register`` leaves the class, so ``till.Slot.drop(slot, 1, 2)`` is right; ``@once`` leaves an object of it."""
+    shop.write("shop/deco.py", DECORATORS)
+    source = f"from dataclasses import dataclass\n\nfrom shop.deco import *\n\n\n@{decorator}\nclass Slot:\n    def drop(self, price):\n        return price\n"
+    shop.write("shop/slot.py", source)
+    calls = ["slots.Slot.drop(one, 1, 2)", "slots.Slot.drop(1, 2)", "Other.drop(one, 1, 2)", "Other.drop(1, 2)"]
+    shop.write("shop/uses.py", "\n".join(["import shop.slot as slots", "from shop.slot import Slot as Other", "", "", "def use(one):", *(f"    {c}" for c in calls)]) + "\n")
+    shop.commit("slot")
+    shop.write("shop/slot.py", source.replace("price):", "price, count):"))
+    shop.commit("count")
+    told = {e.line for f in _by_rule(review(shop.path, "HEAD~1..HEAD"), "broken-call") for e in f.evidence}
+    assert told == ({7, 9} if leaves == "class" else {6, 8})
 
 
 def test_worktree_review_and_untracked_files(shop):

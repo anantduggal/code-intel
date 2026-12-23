@@ -18,7 +18,7 @@ import enum
 import re
 import typing
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import cached_property
@@ -27,10 +27,11 @@ from typing import Any, Protocol
 
 from code_intel.constants import NodeKind
 from code_intel.models import Node
-from code_intel.review.checks import class_id_of, code_uses, module_file, qual_of
+from code_intel.review.checks import Index, class_id_of, code_uses, module_file, qual_of
+from code_intel.review.decorated import Decorators, Home, Stands
 from code_intel.review.linemap import Diff
 from code_intel.review.listed import DEFS
-from code_intel.review.py_names import Bindings, Import, Module, Place, Ref, params, qualified
+from code_intel.review.py_names import Bindings, Import, Module, Place, Ref, own_nodes, params, qualified
 from code_intel.review.snapshot import git
 from code_intel.review.sources import WORKTREE, read_blob
 from code_intel.review.ts_names import TsFiles
@@ -74,15 +75,93 @@ class Queryable(Protocol):
     def query(self, cypher: str, params: dict[str, Any] | None = None) -> list[Any]: ...
 
 
+class _Side(Protocol):
+    """The new side: its graph and its files."""
+
+    def files(self) -> set[str]: ...
+
+    def bases(self) -> Iterable[tuple[str, str]]:
+        """(class, base) for each base in the graph."""
+        ...
+
+    def text(self, path: str) -> str: ...
+
+    def before(self, path: str) -> str | None:
+        """The file on the old side, by its path there."""
+        ...
+
+    def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
+        """name -> path -> line number -> text, for each line that has the name as a word."""
+        ...
+
+
+@dataclass
+class _Stored:
+    """A graph in the database, and the repository it was built from."""
+
+    adapter: Queryable
+    repo: Path
+    diff: Diff
+
+    def files(self) -> set[str]:
+        return {r[0] for r in self.adapter.query("MATCH (f:CodeNode) WHERE f.kind = 'File' RETURN f.file_path")}
+
+    def bases(self) -> Iterable[tuple[str, str]]:
+        return self.adapter.query(
+            "MATCH (c:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type IN ['EXTENDS', 'IMPLEMENTS'] "
+            "AND c.kind = 'Class' AND b.kind = 'Class' RETURN c.id, b.id"
+        )
+
+    def text(self, path: str) -> str:
+        head = self.diff.head
+        return ((read_file(self.repo, path) if head == WORKTREE else read_blob(self.repo, head, path)) or b"").decode("utf-8", "replace")
+
+    def before(self, path: str) -> str | None:
+        source = read_blob(self.repo, self.diff.base, path)
+        return source.decode("utf-8", "replace") if source is not None else None
+
+    def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
+        return _grep(self.repo, self.diff.head, names)
+
+
+@dataclass
+class _InMemory:
+    """The head of a review, which can be a folder that is no commit, and its base."""
+
+    head: Index
+    base: Index
+
+    def files(self) -> set[str]:
+        return self.head.walked
+
+    def bases(self) -> Iterable[tuple[str, str]]:
+        classes = (n.id for n in self.head.nodes.values() if n.kind == NodeKind.CLASS)
+        return [(c, b) for c in classes for b in self.head.parents(c)]
+
+    def text(self, path: str) -> str:
+        return "\n".join(self.head.snap.lines(path))
+
+    def before(self, path: str) -> str | None:
+        return "\n".join(self.base.snap.lines(path)) if path in self.base.walked else None
+
+    def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
+        snap = self.head.snap
+        return (
+            _grep(snap.repo, snap.sha, names)
+            if snap.repo is not None
+            else _grep(snap.root, snap.sha if snap.sha == WORKTREE else None, names)
+        )
+
+
 def removed_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Node]) -> dict[str, list[Use]]:
     """The uses left of each *removed* definition, by its id. Dunder methods are used without being named, and a
     function defined in another is used only there: neither is looked for."""
     wanted = [n for n in removed if not is_dunder(n.name) and not (n.kind == NodeKind.FUNCTION and "." in qual_of(n.id))]
     if not wanted:
         return {}
-    hits = _grep(repo, diff.head, sorted({n.name for n in wanted}))
     gone = {n.id for n in removed}
-    head = _Head(adapter, repo, diff, gone)
+    head = _Head(_Stored(adapter, repo, diff), diff, gone)
+    hits = head.side.lines_with(sorted({n.name for n in wanted}))
     return {n.id: _uses_of(head, n, _related(hits.get(n.name, {}), n.file_path)) for n in wanted if class_id_of(n) not in gone}
 
 
@@ -96,15 +175,15 @@ def named_in_code(adapter: Queryable, repo: Path, head: str, names: set[str]) ->
     return {name for name, by_path in _grep(repo, head, sorted(names)).items() if files & by_path.keys()}
 
 
-def _grep(repo: Path, head: str, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
-    """name -> path -> line number -> text, for each line of the new side that has the name as a word."""
-    at = ["--untracked"] if head == WORKTREE else []
-    rev = [] if head == WORKTREE else [head]
+def _grep(folder: Path, head: str | None, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
+    """:meth:`_Side.lines_with` in a repository, at the commit *head* or in its working tree, or in a *folder* that is none."""
+    at = ["--no-index"] if head is None else ["--untracked"] if head == WORKTREE else []
+    rev = [head] if head is not None and head != WORKTREE else []
     out: defaultdict[str, defaultdict[str, dict[int, str]]] = defaultdict(lambda: defaultdict(dict))
     if not names:
         return {}
     args = ("grep", "-z", "-n", "-I", "-w", "-F", *at, *(a for n in names for a in ("-e", n)), *rev, "--")
-    rows = str(git(repo, *args, ok=(0, 1)))  # 1: nothing matches
+    rows = str(git(folder, *args, ok=(0, 1)))  # 1: nothing matches
     known = set(names)
     for row in rows.split("\n"):
         path, _, rest = row.partition("\0")
@@ -250,8 +329,7 @@ _PARSER, _OPTIONS = (f"{c.__module__}.{c.__name__}" for c in (argparse.ArgumentP
 
 @dataclass
 class _Head:
-    adapter: Queryable
-    repo: Path
+    side: _Side
     diff: Diff
     gone: set[str]  # the ids of everything the diff removed
     _modules: dict[str, Module | None] = field(default_factory=dict)
@@ -261,7 +339,7 @@ class _Head:
 
     @cached_property
     def files(self) -> set[str]:
-        return {r[0] for r in self.adapter.query("MATCH (f:CodeNode) WHERE f.kind = 'File' RETURN f.file_path")}
+        return self.side.files()
 
     @cached_property
     def ts(self) -> TsFiles:
@@ -293,9 +371,7 @@ class _Head:
         return {f.old_path for f in self.diff.files if f.old_path and f.old_path != f.new_path} - self.files
 
     def text(self, path: str) -> str:
-        if self.diff.head == WORKTREE:
-            return (read_file(self.repo, path) or b"").decode("utf-8", "replace")
-        return (read_blob(self.repo, self.diff.head, path) or b"").decode("utf-8", "replace")
+        return self.side.text(path)
 
     def module(self, path: str) -> Module | None:
         """The parsed file; None when it is not there or this Python cannot parse it."""
@@ -307,8 +383,8 @@ class _Head:
         """What the file, by its path now or its old one, bound at its top level before."""
         if path not in self._old:
             f = self.diff.by_new().get(path) or self.diff.by_old().get(path)
-            source = read_blob(self.repo, self.diff.base, f.old_path) if f is not None and f.old_path else None
-            old = _parsed(path, source.decode("utf-8", "replace")) if source is not None else None
+            source = self.side.before(f.old_path) if f is not None and f.old_path else None
+            old = _parsed(path, source) if source is not None else None
             self._old[path] = old.bound_in(old.tree) if old is not None else {}
         return self._old[path]
 
@@ -502,12 +578,93 @@ class _Head:
 
     def _made_by(self, module: Module, node: ast.expr, at: Place) -> str | None:
         """The full name of what a call makes it with, also when a variable that is set once holds the result."""
-        if isinstance(node, ast.Name) and (found := module.binding(node.id, at)) is not None and found[0] == [None]:
-            body = getattr(found[1].scopes[-1], "body", None)
-            set_to = [n.value for n in _own_nodes(body if isinstance(body, list) else []) if isinstance(n, ast.Assign)
-                      and any(isinstance(t, ast.Name) and t.id == node.id for t in n.targets)]  # fmt: skip
-            node, at = (set_to[0], found[1]) if len(set_to) == 1 else (node, at)
+        held = _values(module, node, at)
+        node, at = held[0] if len(held) == 1 else (node, at)
         return module.origin(node.func, at) if isinstance(node, ast.Call) else None
+
+    def from_class(self, path: str, call: ast.Call, cls: str) -> bool | None:
+        """Whether *call* takes the method from its class, so that ``self`` is among the arguments: ``C.m(obj)``, or ``m(obj)``
+        after ``m = C.m``. None when the code does not say, or can do either. *cls*: the name of the class that has the method."""
+        module = self.module(path)
+        at = module.place_of(call) if module is not None else None
+        if module is None or at is None:
+            return None
+        took = {self._taken_from(module, m, where, cls) for m, where in _values(module, call.func, at)}
+        return took.pop() if len(took) == 1 else None
+
+    def _taken_from(self, module: Module, method: ast.expr, at: Place, cls: str) -> bool | None:
+        if not isinstance(method, ast.Attribute):
+            return None
+        read = method.value
+        on = self.type_of(module, read, at)
+        if on is None or on.what not in ("class", "instance", "super"):
+            # an object, as the graph has it, unless it is called like the class or can be one
+            return (
+                None if cls in (getattr(read, "id", None), getattr(read, "attr", None)) or self._may_be_class(module, read, at) else False
+            )
+        by_name = isinstance(read, ast.Attribute) or (isinstance(read, ast.Name) and module.owner_of(read.id, at) is None)
+        said = self._statement(on.id)
+        if on.what != "class" or not by_name or said is None:
+            return on.what == "class"
+        there, node = said
+        stands = Decorators(self).stands(there, node, there.place[id(node)])
+        return None if stands is None else stands is Stands.CLASS
+
+    def _may_be_class(self, module: Module, node: ast.expr, at: Place) -> bool:
+        """One of the bindings of a name with several is a class: ``except ImportError: Till = None``, or one in each arm of an ``if``."""
+        if isinstance(node, ast.Attribute):
+            on = self.type_of(module, node.value, at)
+            there = self.module(on.id) if on is not None and on.what == "module" else None
+            return there is not None and node.attr in there.classes
+        found = module.binding(node.id, at) if isinstance(node, ast.Name) else None
+        if not isinstance(node, ast.Name) or found is None:
+            return False
+        for by in filter(None, found[0]):
+            thing, origin = self._imported(module.path, by), self._written(module.path, by.module)
+            there = self.module(origin.id) if origin.what == "module" else None
+            if (thing is not None and thing.what == "class") or (there is not None and by.name in there.classes):
+                return True
+        return qualified(found[1], node.id) in module.classes
+
+    def is_library(self, module: Module, node: ast.expr, at: Place) -> bool:
+        return self.type_of(module, node, at) == _EXTERNAL
+
+    def home_of(self, module: Module, node: ast.expr, at: Place) -> Home | None:
+        """Where the repository binds what a name or an attribute reads: a variable, a function, a class, a method."""
+        seen: set[tuple[str, str]] = set()
+        while True:
+            if isinstance(node, ast.Attribute):
+                on = self.type_of(module, node.value, at)
+                if on is not None and on.what in ("class", "instance"):
+                    return self._method(on, node.attr)
+                there, name = self.module(on.id) if on is not None and on.what == "module" else None, node.attr
+            elif isinstance(node, ast.Name):
+                found = module.binding(node.id, at)
+                if found is not None and not any(found[0]):
+                    return Home(module, node.id, found[1])
+                there, name = self._brought(module, node.id, found[0] if found is not None else None)
+            else:
+                return None
+            if there is None or (there.path, name) in seen:
+                return None
+            seen.add((there.path, name))
+            module, node, at = there, ast.Name(name, ast.Load()), Place((there.tree,))
+
+    def _method(self, on: _Thing, name: str) -> Home | None:
+        for module, node in filter(None, map(self._statement, self._line(on.id))):
+            if name in module.bound_in(node):
+                return Home(module, name, Place((*module.place[id(node)].scopes, node)), on.what == "instance")
+        return None
+
+    def _brought(self, module: Module, name: str, bound: Bindings | None) -> tuple[Module | None, str]:
+        """The file that an import takes *name* from, and its name there."""
+        if bound is None:
+            homes = (self.module(self.resolve_module(module.path, star.module) or "") for star in module.stars)
+            return next((m for m in homes if m is not None and name in m.bound_in(m.tree)), None), name
+        by = bound[0]
+        if len(bound) != 1 or by is None or by.name is None:
+            return None, name
+        return self.module(self.resolve_module(module.path, by.module) or ""), by.name
 
     def extends(self, cid: str, outside: str) -> bool:
         """The class, or one that extends it, may have the class *outside*, of a library, among its bases."""
@@ -599,7 +756,7 @@ class _Head:
             return self._parameter(module, param, inside) if len(bound) == 1 else None
         if len(bound) == 1 and qualified(inside, name) in module.classes:
             return _Thing("class", f"{module.path}:{qualified(inside, name)}:{NodeKind.CLASS}")
-        thing = self._assigned(module, getattr(scope, "body", []), name, inside, len(bound))
+        thing = self._assigned(module, scope, name, inside, len(bound))
         return None if thing is not None and isinstance(scope, ast.Module) and self._set_elsewhere(module.path, name) else thing
 
     def _set_elsewhere(self, path: str, name: str) -> bool:
@@ -611,7 +768,7 @@ class _Head:
         """Look for what sets each variable from another file, in one search of the repository."""
         new = [name for name in names if name not in self._set]
         self._set.update({name: set() for name in new})  # what one is set on is looked up in names that may be read from here
-        for name, hits in _grep(self.repo, self.diff.head, new).items():
+        for name, hits in self.side.lines_with(new).items():
             told = re.compile(rf"""[.'"]{re.escape(name)}\b""")
             there = [p for p, lines in hits.items() if p.endswith(".py") and any(map(told.search, lines.values()))]
             for module in filter(None, map(self.module, there)):
@@ -626,11 +783,11 @@ class _Head:
         is_class = fn.name in _IMPLICIT_CLASS_METHODS or module.decorated(fn, "builtins.classmethod", inside)
         return _Thing("class" if is_class else "instance", self._class_id(module, outside))
 
-    def _assigned(self, module: Module, body: Any, name: str, at: Place, bindings: int) -> _Thing | None:
-        """The class of a variable, each of whose *bindings* is in *body* and makes an object of it or is annotated with it.
+    def _assigned(self, module: Module, scope: ast.AST, name: str, at: Place, bindings: int) -> _Thing | None:
+        """The class of a variable, each of whose *bindings* is in *scope* and makes an object of it or is annotated with it.
         One that is not there is made by something else, or by a function that declares the name ``global`` or ``nonlocal``."""
         found: set[_Thing | None] = set()
-        for node in _own_nodes(body if isinstance(body, list) else []):
+        for node in own_nodes(scope):
             if isinstance(node, ast.Assign):
                 made = sum(isinstance(t, ast.Name) and t.id == name for t in node.targets)
                 if made:
@@ -669,11 +826,7 @@ class _Head:
         """class -> its bases, and base -> its subclasses, as the graph has them."""
         up: defaultdict[str, list[str]] = defaultdict(list)
         down: defaultdict[str, list[str]] = defaultdict(list)
-        rows = self.adapter.query(
-            "MATCH (c:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type IN ['EXTENDS', 'IMPLEMENTS'] "
-            "AND c.kind = 'Class' AND b.kind = 'Class' RETURN c.id, b.id"
-        )
-        for c, b in rows:
+        for c, b in self.side.bases():
             up[c].append(b)
             down[b].append(c)
         return up, down
@@ -769,6 +922,27 @@ class _Head:
         return not by_value and all(self._has(c, "") is not None for c in self._line(cid))
 
 
+def head_of(head: Index, base: Index, diff: Diff) -> _Head:
+    """The new side of a review, read from its snapshots."""
+    return _Head(_InMemory(head, base), diff, set())
+
+
+def _values(module: Module, node: ast.expr, at: Place) -> list[tuple[ast.expr, Place]]:
+    """What a variable can hold, and where that is written, when plain assignments say it all; any other expression is itself.
+    A constant is left out: it is not what is called."""
+    found = module.binding(node.id, at) if isinstance(node, ast.Name) else None
+    if not isinstance(node, ast.Name) or found is None or any(found[0]):
+        return [(node, at)]
+    held: list[ast.expr | None] = []
+    for n in own_nodes(found[1].scopes[-1]):
+        if isinstance(n, (ast.Assign, ast.AnnAssign)):
+            targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+            held += [n.value for t in targets if isinstance(t, ast.Name) and t.id == node.id]
+    if len(held) != len(found[0]):
+        return [(node, at)]
+    return [(v, found[1]) for v in held if v is not None and not isinstance(v, ast.Constant)]
+
+
 def _parsed(path: str, source: str) -> Module | None:
     try:
         return Module(path, ast.parse(source))
@@ -783,21 +957,11 @@ def _builtin_class(name: str) -> bool:
     return isinstance(found, type) and found not in (object, type)
 
 
-def _own_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
-    """Every node of *body* outside the defs, classes and lambdas in it."""
-    todo: list[ast.AST] = list(body)
-    while todo:
-        node = todo.pop()
-        yield node
-        if not isinstance(node, (*DEFS, ast.Lambda)):
-            todo.extend(ast.iter_child_nodes(node))
-
-
 def unnoticed(adapter: Queryable, repo: Path, diff: Diff, dropped: dict[str, frozenset[str]]) -> set[str]:
     """The classes of *dropped* (class -> the plain attributes it lost) that nothing can miss: no file of the graph has
     the names any more, and no base from outside the repository could read them."""
     names = {name for lost in dropped.values() for name in lost}
     if not names:
         return set()
-    named, head = named_in_code(adapter, repo, diff.head, names), _Head(adapter, repo, diff, set())
+    named, head = named_in_code(adapter, repo, diff.head, names), _Head(_Stored(adapter, repo, diff), diff, set())
     return {cid for cid, lost in dropped.items() if lost and not lost & named and head.closed(cid)}

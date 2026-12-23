@@ -195,6 +195,14 @@ class Module:
                     return True
         return False
 
+    def place_of(self, call: ast.Call) -> Place | None:
+        """Where *call* stands, which can come from another parse of the same text."""
+        return self._call_places.get(_span(call))
+
+    @cached_property
+    def _call_places(self) -> dict[tuple[int, int, int | None, int | None], Place]:
+        return {_span(node): at for node, at in self._nodes if isinstance(node, ast.Call)}
+
     # -- the attributes of its classes
 
     def owner_of(self, name: str, at: Place) -> ast.ClassDef | None:
@@ -314,6 +322,10 @@ class Module:
         return None
 
 
+def _span(node: ast.expr) -> tuple[int, int, int | None, int | None]:
+    return node.lineno, node.col_offset, node.end_lineno, node.end_col_offset
+
+
 def qualified(at: Place, name: str) -> str:
     return ".".join([*(s.name for s in at.scopes if isinstance(s, DEFS)), name])
 
@@ -323,6 +335,17 @@ def params(fn: ast.AST) -> list[ast.arg]:
         return []
     a = fn.args
     return [*a.posonlyargs, *a.args, *a.kwonlyargs, *(x for x in (a.vararg, a.kwarg) if x)]
+
+
+def own_nodes(scope: ast.AST) -> Iterator[ast.AST]:
+    """Every node in the body of *scope* outside the defs, classes and lambdas in it."""
+    body = getattr(scope, "body", None)
+    todo: list[ast.AST] = list(body) if isinstance(body, list) else []
+    while todo:
+        node = todo.pop()
+        yield node
+        if not isinstance(node, (*DEFS, ast.Lambda)):
+            todo.extend(ast.iter_child_nodes(node))
 
 
 def _names(call: ast.Call, i: int, name: str) -> bool:
