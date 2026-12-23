@@ -1023,8 +1023,8 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
                 continue
             for site, node in call_sites(cix, line, tgt.name, ctx.head.lines(path)):
                 if mode == "instance":
-                    cls = ix.nodes.get(class_id_of(def_node) or "")
-                    from_class = ctx.names.from_class(path, node, cls.name if cls is not None else "")
+                    by_an_object = (e.metadata or {}).get("resolution_tier") in _RECEIVER_TIERS
+                    from_class = ctx.names.from_class(path, node, by_an_object=by_an_object)
                     problems = bind(sig if from_class else sig.drop_first(), site)
                     if from_class is None and not bind(sig, site):  # it may be either: told when neither fits
                         problems = []
