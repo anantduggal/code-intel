@@ -61,8 +61,8 @@ short rules on when to use which tool (`--dry-run` shows the changes first).
 code-intel build --repo click --db click/.code-intel/graph.db --incremental
 ```
 
-`--incremental` re-parses only the files changed since the last build, and falls back to a full build when it
-cannot do that safely.
+`--incremental` reads the files changed since the last build and those that depend on them, and falls back to a full
+build when it cannot do that safely.
 
 ## Next
 

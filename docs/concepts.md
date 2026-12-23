@@ -71,7 +71,7 @@ The build runs in stages (`code-intel build --verbose` prints them):
 1. **Structure**: walk tracked files, parse each one with tree-sitter, resolve imports and calls.
 2. **Semantics**: entry points, heritage (`EXTENDS`/`IMPLEMENTS`), type use, feature flags, API calls.
 3. **Graph-global analysis**: communities, processes, dead code and coupling. These read the whole graph, so an
-   incremental build reruns them only when a change is large enough to move them.
+   incremental build reruns them after every change of a source file.
 4. **Indexes**: the database load, the BM25 and symbol indexes, and optional embeddings.
 
 Why per-file facts and whole-graph analysis have different update rules: [decision 0004](decisions/0004-layer-1-and-layer-2.md).
