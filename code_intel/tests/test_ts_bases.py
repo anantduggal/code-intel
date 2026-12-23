@@ -60,7 +60,42 @@ def test_a_class_or_interface_is_linked_to_what_its_head_names(tmp_path: Path) -
         ("Page:Class", "View:Class"),
         ("inside.Inner:Class", "inside.Param:Class"),  # of the two, the one that is known there
     }
-    assert _bases(graph, EdgeType.IMPLEMENTS) == {("Option:Class", "Shape:Interface"), ("Option:Class", "Named:TypeAlias")}
+    assert _bases(graph, EdgeType.IMPLEMENTS) == {
+        ("Option:Class", "Shape:Interface"),
+        ("Option:Class", "Named:TypeAlias"),
+        ("Option.area:Method", "Shape.area:Method"),  # and a method to the one it takes the place of
+        ("Option.name:Method", "Named.name:Method"),
+        ("Option.text:Method", "Param.text:Method"),
+        ("Page.render:Method", "View.render:Method"),
+    }
+
+
+def _dead(tmp_path: Path, code: str) -> set[str]:
+    nodes = build_graph(tmp_path, {"a.ts": code}).iter_nodes()
+    return {n.id.split(":")[1] for n in nodes if (n.metadata or {}).get("dead_status") == "dead"}
+
+
+def test_what_a_used_class_is_built_on_and_what_runs_for_an_interface_is_not_dead(tmp_path: Path) -> None:
+    code = """interface Job { run(): number }
+class Parent { stop() { return 0 } }
+class Live extends Parent implements Job { run() { return 1 } rest() { return 2 } }
+class Sub extends Live {}
+class Idle extends Parent implements Job { run() { return 3 } }
+class Below extends Idle {}
+function start(j: Job) { return j.run() }
+start(new Sub())
+"""
+    assert _dead(tmp_path, code) == {"Live.rest", "Parent.stop", "Idle", "Idle.run", "Below"}
+
+
+def test_a_method_that_takes_the_place_of_code_is_in_use_only_if_somebody_calls_that(tmp_path: Path) -> None:
+    code = """class Client { load() { return 1 } wipe() { return 2 } ask() { return 3 } }
+class Mid extends Client { ask() { return super.ask() } wipe() { return super.wipe() } }
+class Own extends Mid { load() { return super.load() } wipe() { return super.wipe() } ask() { return super.ask() } }
+function use(c: Client) { return c.load() + c.ask() }
+use(new Own())
+"""
+    assert _dead(tmp_path, code) == {"Client.wipe", "Mid.wipe", "Own.wipe"}
 
 
 def test_an_update_leaves_the_links_that_a_fresh_build_finds(tmp_path: Path) -> None:

@@ -1,0 +1,2 @@
+A class that is used uses the classes and interfaces it is built on, so they are not dead. In TypeScript and JavaScript, a method is linked to
+the one of a base or an interface that it takes the place of (IMPLEMENTS).
