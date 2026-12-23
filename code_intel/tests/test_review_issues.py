@@ -723,7 +723,7 @@ def test_the_codex_backend_reads_the_heads_files_read_only_offline_and_with_no_m
 def test_a_codex_review_is_checked_by_claude_and_never_by_codex(shop, monkeypatch):
     calls: list[dict[str, Any]] = []
     _codex_and_claude(monkeypatch, calls, verdict="no")
-    code, out, err = run(shop, "--backend", "codex", "--draws", "1", "--format", "json")
+    code, out, err = run(shop, "--backend", "codex", "--checker", "auto", "--format", "json")
     assert code == 0, err
     assert [c["cli"] for c in calls] == ["codex", "claude"]  # the review, then the other family's check
     check = calls[1]["argv"]
@@ -732,6 +732,23 @@ def test_a_codex_review_is_checked_by_claude_and_never_by_codex(shop, monkeypatc
     assert (data["checked_by"], data["rejected"]) == (backend.CLAUDE_MODEL, 1)
     code, out, err = run(shop, "--backend", "codex", "--checker", "codex", "--draws", "1")
     assert (code, out) == (2, "") and "Error: a review by Codex is checked by the other family" in err
+
+
+def test_a_codex_review_is_one_model_asked_once_unless_the_user_says_more(shop, monkeypatch):
+    calls: list[dict[str, Any]] = []
+    _codex_and_claude(monkeypatch, calls)
+
+    def asked(*args: str) -> tuple[list[str], str]:
+        calls.clear()
+        code, out, err = run(shop, *args)
+        assert code == 0, err
+        return sorted(c["cli"] for c in calls), out
+
+    models, out = asked("--backend", "codex")
+    assert models == ["codex"] and "did not check these issues (one model reviews with --backend codex; --checker claude" in out
+    assert asked("--backend", "codex", "--draws", "2", "--checker", "claude")[0] == ["claude", "codex", "codex"]
+    assert "did not check these issues (--checker none)" in asked("--backend", "codex", "--checker", "none")[1]
+    assert asked("--backend", "claude", "--checker", "none")[0] == ["claude", "claude"]  # as before
 
 
 def test_the_codex_backend_without_the_codex_cli_is_an_error_with_what_to_do(shop, monkeypatch):
