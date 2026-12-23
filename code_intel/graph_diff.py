@@ -2,11 +2,11 @@
 
 Refactors gate on this ("graph-diff 0"): build a repo before and after a change, then::
 
-    python -m code_intel.graph_diff BEFORE AFTER            # text report, exit 1 if they differ
-    python -m code_intel.graph_diff BEFORE AFTER --json     # machine-readable report
-    python -m code_intel.graph_diff BEFORE AFTER --attrs    # also compare node fields and edge confidence/metadata
-    python -m code_intel.graph_diff BEFORE AFTER --all-columns  # every stored node column (incremental == full)
-    python -m code_intel.graph_diff BEFORE AFTER --max-ratio 0.005   # pass if at most 0.5 % of items differ
+    python -P -m code_intel.graph_diff BEFORE AFTER            # text report, exit 1 if they differ
+    python -P -m code_intel.graph_diff BEFORE AFTER --json     # machine-readable report
+    python -P -m code_intel.graph_diff BEFORE AFTER --attrs    # also compare node fields and edge confidence/metadata
+    python -P -m code_intel.graph_diff BEFORE AFTER --all-columns  # every stored node column (incremental == full)
+    python -P -m code_intel.graph_diff BEFORE AFTER --max-ratio 0.005   # pass if at most 0.5 % of items differ
 
 BEFORE / AFTER are ``graph.pickle`` files or directories that hold one (the ``--db`` parent, e.g. ``.code-intel``).
 Nodes are keyed by id; edges by ``(source_id, target_id, type)`` as a multiset.
@@ -191,7 +191,7 @@ def format_text(d: GraphDiff, samples: int = 10) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="python -m code_intel.graph_diff", description=(__doc__ or "").split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="python -P -m code_intel.graph_diff", description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("before", help="graph.pickle, or a directory containing one")
     ap.add_argument("after", help="graph.pickle, or a directory containing one")
     ap.add_argument("--attrs", action="store_true", help="also compare node fields and edge confidence/metadata")

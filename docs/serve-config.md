@@ -1,6 +1,6 @@
 # Pointing the server at a graph and its repository
 
-`code-intel serve` (HTTP) and the stdio server (`python -m code_intel.mcp.server`) find their graph and the repository
+`code-intel serve` (HTTP) and the stdio server (`python -P -m code_intel.mcp.server`) find their graph and the repository
 it was built from as follows.
 
 ## The graph: `--db` or `CODE_INTEL_DB`
@@ -8,7 +8,7 @@ it was built from as follows.
 | How | Example |
 |---|---|
 | flag | `code-intel serve --db /data/shop/.code-intel/graph.db` |
-| environment | `CODE_INTEL_DB=/data/shop/.code-intel/graph.db python -m code_intel.mcp.server` |
+| environment | `CODE_INTEL_DB=/data/shop/.code-intel/graph.db python -P -m code_intel.mcp.server` |
 | default | `.code-intel/graph.db` in the current folder |
 
 The flag wins over the environment variable.

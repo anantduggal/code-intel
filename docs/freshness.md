@@ -18,7 +18,7 @@ code-intel keeps the graph current as the code changes, without blocking the age
 - `<rev>` is `<UTC timestamp>-<commit sha12>`. The 3 newest revisions are kept, and CURRENT is never removed.
 - A build that fails publishes nothing, and the previous revision stays current.
 - A second build while one is running exits with code **3** ("another build is running"). A post-merge hook or a watcher can treat that as "already catching up".
-- Servers (`code-intel serve`, and the stdio server `python -m code_intel.mcp.server`) open the graph read-only, so builds never wait for them.
+- Servers (`code-intel serve`, and the stdio server `python -P -m code_intel.mcp.server`) open the graph read-only, so builds never wait for them.
 - Any code that reads a graph goes through `resolve_graph()` / `graph_dir()` (`code_intel/freshness/revisions.py`), never `Path(db).parent`.
 
 Why revisions and a pointer, and what lost: [decision 0040](decisions/0040-published-graph-revisions.md).

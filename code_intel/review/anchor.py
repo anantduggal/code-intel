@@ -19,7 +19,7 @@ This is a step on a review's FINAL issues, after grounding, the cross-check and 
 issues citing one function would land on one line and merge into one, and grounding would judge a claim about a caller
 at the changed line instead of where its evidence is.
 
-``python -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json`` re-places stored drafts (objects with
+``python -P -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json`` re-places stored drafts (objects with
 ``path`` and ``line``) and prints which list it placed and how many moved, by rule. In a ``code-intel review --format
 json`` output it places ``issues``, the review's answer; its ``findings`` (code-intel's own graph findings) and
 ``pre_existing`` stay as they are. Otherwise it places a ``findings`` list (an arm file of any reviewer), or a bare
@@ -197,7 +197,7 @@ def place_all(issues: Iterable[dict[str, Any]], anchors: Anchors) -> list[dict[s
     return [anchors.place(i) for i in issues]
 
 
-USAGE = "usage: python -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json"
+USAGE = "usage: python -P -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json"
 
 
 def main(argv: list[str]) -> int:
