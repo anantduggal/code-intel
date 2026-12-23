@@ -79,6 +79,9 @@
   build again.
 
 ### Added
+- **Python links from a type checker, to try out.** With `CODE_INTEL_CHECKER=1`, and `pyrefly==1.5.3` installed beside code-intel, a
+  build asks [pyrefly](https://pyrefly.org) which definition each name leads to, and goes on by its own rules where pyrefly says
+  nothing. No code and no settings of the project are used. Off by default: an update takes about a second longer with it.
 - `eval/oracle/ts_calls_oracle.mjs --sites` names the package that a call leads to when its function is not in the
   repository.
 - **Frontend requests lead to the backend, in any TypeScript project.** Until now they were found in one folder layout only
@@ -224,6 +227,77 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a method whose name is given to its own object has a user.** `self.call_method("_render", ...)` in Jinja had no link to `_render`,
+  nor `self.helper("_saferepr", ...)` in pytest one to the function beside the class. Both were called dead. `callers` and `impact` show such
+  a call now as a possible use (0.6).
+- **Python: who uses a class as a type, however the type is written.** `"Order"` in quotes, `t.Optional[Order]` after `import typing as t`,
+  `shop.Box[Order]` and the arguments of a `Callable` had no link to the class. A private class that is a type only in quotes was dead.
+- **A review tells every problem that the model finds.** The question asked for ten at most, so a change with more real
+  problems lost the others, and nothing said so. There is no such number any more; `--max-issues N` still sets one.
+  With an API key, an answer may now be as long as the model can write; 8,000 tokens ended the review of a change with
+  many problems.
+- **A review of a change with many functions starts sooner, and a large project no longer ends it.** `code-intel review` searched the
+  whole project once for each changed Python function, to show the model who calls them. The searches for what still uses a removed
+  name, for the uses of a changed field and for the documents that name a function tried each name on every line: with Apple's git, 80
+  names in a project of 6,000 Python files took over two minutes, and then the review ended with an error. Now one search finds all
+  names: there in 1.3 seconds with Apple's git and 0.22 with Homebrew's. With git's setting `submodule.recurse` on, a
+  review of open edits showed the model no callers at all; now that setting changes no search.
+- **A link that leads out of the project no longer ends a review.** Where git holds a symbolic link to an absolute path, or
+  past the top of the project, `code-intel review main...HEAD` with Codex (the default) or `--backend claude-agent` ended with
+  "the model review failed" before any model was asked. The model now gets the project without such links. Files in Git LFS
+  are given as git stores them, their pointers: they were fetched before, and the review failed where that was not possible.
+- **Python: a method that stands in an `if`, `try` or `with` of a class body is a method.** It had no symbol, so nothing could be asked
+  about it and its calls were the class's. The same for a nested class and an attribute's type, for example under `if TYPE_CHECKING:`.
+- **A TypeScript import of the project's own build leads to the source.** Tests that run against the build
+  (`import { run } from "../dist/index.js"`) had no link to the code they test, because nobody commits `dist`. The output folder
+  is read from the package's `tsconfig.json` or `package.json`. Existing graphs are rebuilt once.
+- **A TypeScript or JavaScript variable that is set again stands for what it holds where it is read.** After `let x = new Shop();
+  x = new Order()`, `x.save()` was linked to `Shop.save`, for certain; now it leads to `Order.save`. Where only some runs set it
+  again, in a branch, a loop or a function that something else calls, both are possible links. A variable that is declared first
+  and set later, `let app; app = new App()`, had no link and has one. Existing graphs are rebuilt once.
+- **Python: a call on a value declared as a base class reaches the methods of its subclasses, wherever the type stands.** For
+  `load() -> Store`, `load().save()` led to `Store.save` only, so nobody seemed to call `Disk.save`. The same held for a field, a
+  property, an item of a list, a loop and a chain; only a parameter had both links.
+- **A line added above a TypeScript function no longer renames it.** Where a name stands more than once in a file, the id of each
+  further symbol held its line, `run#75`; it holds its turn now, `run#2`. So a comment at the top of a file changes no symbol below it, and an update
+  leaves their links alone. Existing graphs are rebuilt once.
+- **`code-intel review` no longer calls a correct call broken where a class stands in an attribute or behind a `try` in another
+  file.** With `kind = Till` in a class, `self.kind.add(till, 1, 2)` was reported as a call that would raise `TypeError`, since
+  the class was taken for an object. The same went for `super()` in a classmethod. The review now follows a name to what it is
+  bound to: in the same file, in another one, or in the body of a class.
+- **A stopped review leaves no process behind.** With `CODE_INTEL_REVIEW_AT_ONCE=1` a review builds its two graphs in two processes. When
+  the review was stopped in the moment in which one of them started, or twice in a row, one could run on by itself. Both now end with
+  the review.
+- **`code-intel review` no longer calls a true description untrue because the word "removed" is in it.** "The description says `X` is
+  removed, but it is still there" now needs a sentence in which the change itself removes `X`, such as "Remove `X`" or "This change
+  drops `X` and `Y`". A sentence about what a command deletes, what a message said or what was so before is no such promise.
+- **A long change is read whole.** The model that reviews got the first 60,000 characters of the diff, and the one that checks its
+  issues 30,000. The rest was left out without a word: behind a changed lock file, that could be your own edit. The model now gets as
+  much as it can hold, and a longer change is read in parts, four at a time. Only lock files,
+  files marked as generated and the end of a single line longer than a part can stay unread, and the notes name them. When the model gives no
+  answer for a part, the review names the files that nobody read, says `incomplete` and ends with 2: it never passes as
+  "No issues found".
+- **Graphs of several projects can lie in one folder.** With `build --db graphs/one.db` and then `--db graphs/two.db`, a question on
+  `one.db` got the search, the project and the settings of `two.db`, and `build --incremental` built everything again. Each name
+  has a folder of its own now, `graphs/one.db.code-intel/`. `graph.db`, the default name, stays where it is.
+  - Graphs that are there are found, and the next build moves them.
+- **A symbol that live code only refers to is not reported as dead.** A constant that a function in use reads, or a function
+  that is only passed on, was reported dead, though the graph has a link from its reader. Existing graphs are rebuilt once.
+- **`code-intel review` no longer says that a Python function is gone where it only moved.** After a move, the old file often
+  imports the function back, sometimes under its old name (`from shop.prices import price_of as _price`). Every use was
+  reported as an error: "was removed but 8 reference(s) still use it". The review now looks up what each name leads to, and
+  leaves out a use for which it finds a definition. Other languages are reported as before.
+- **`code-intel review` works in every folder of a repository.** Typed below the top folder, it stopped with "is not a git
+  repository". It now reviews the whole change, as it does at the top; `review-context` and `review-blast` do so too. Where a folder
+  is in no repository, or git does not open it, the error has git's own reason.
+- **An answer that cannot be read is no longer taken for a clean review.** When the model's answer was cut off, was plain
+  prose or held no list of issues, `code-intel review` said "No issues found" and ended with 0, also with `--fail-on`.
+  Now it ends with 2 and shows how the answer ended. An empty list is still an answer: the model found nothing. The same holds
+  for the older `--llm` pass, also when the answer reached its length limit.
+- **`code-intel review` without the graph reads changes that are not committed yet as they stand.** With `--units
+  --no-graph-context` it reviewed an empty new side without a word, and with `--package-contracts` it stopped with a traceback.
+  `--plain` looked for callers in the last commit, not in your edit. Lines are now counted as git counts them there, also in a file
+  with a form feed.
 - **`"shop.cards:charge"` is linked to `charge`.** Python: a function or class that is named in a string as `module:name`, as entry
   points, plug-in tables and `pkgutil.resolve_name` take it, has its link now, as `"shop.cards.charge"` had. So `callers`, `impact`
   and `tests-for` see who names it.
@@ -507,6 +581,26 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Every command works in any folder of a repository, on the graph of the repository it is about.** Typed below the top, `code-intel build`
+  said that this is no git repository, and every question found no graph. Now the repository is the nearest `.code-intel.toml` that lists
+  some, else git's, and a file that is typed is the one that lies there: `dead routes.py`, `impact ../cart.py`. And `--repo OTHER` without
+  `--db` means OTHER's own graph, wherever you stand: `build --repo OTHER` wrote it into the folder it was typed in, over the graph of
+  another repository, which then answered with OTHER's code. A graph that was built that way has to be built once more; the commands and the
+  MCP server no longer answer from it, they name both repositories and say what to type. The servers and `explore`, which read
+  `CODE_INTEL_REPO`, take that repository's graph for it. `--db` is taken as it is typed.
+- **`build --incremental` has nothing to do when the uncommitted edits are in the graph already.** It went by "git says clean", so
+  with any uncommitted edit each run built an update again. It compares the files with what the graph was built from now. An edit
+  undone finds the graph from before it, without a build.
+- **`code-intel review` says in one line what is true of many names.** A large change got a line in NOTES for each new public
+  function without a caller, more than a thousand of them, and what mattered stood in between. Up to five have a line each as before;
+  more have one together, with the first three, the number, and the options that show each one with its place.
+- **`code-intel review` goes to Claude where your Codex login no longer works.** Until now it sent the change to Codex and
+  stopped with the error of its service, although a Claude was there. It now asks Codex for its account first; no model is
+  asked for that, and nothing of the change is in it. Where the login is refused, Claude reviews and checks, and a line says why and how to
+  log in again. Without a Claude, and where Codex is named (`--backend codex`, `--checker codex`, also with
+  `--verify`), it stops with that sentence before anything is sent.
+- Pytest now removes each passing test’s `tmp_path` directory as soon as the test finishes.
+  Failed tests keep their files for debugging. The development extra now requires pytest 7.3.1 or newer.
 - `code-intel build --incremental` starts fewer Git processes for small edits by combining file listings
   and reusing the commit history it reads to find files that change together. If a commit arrives during
   a build, the graph records the history it read. The next update picks up later changes.

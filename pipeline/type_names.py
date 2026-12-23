@@ -23,10 +23,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 
-from code_intel.constants import MAY_RUN, NodeKind
+from code_intel.constants import BUILTIN_TYPE_SKIP, MAY_RUN, TYPE_WRAPPERS, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.call_tracer import class_resolver
+
+#: What says nothing of the code where a type names it.
+_SAYS_NOTHING = BUILTIN_TYPE_SKIP | TYPE_WRAPPERS | {"Annotated"}
 
 
 class TypeNames:
@@ -59,6 +62,18 @@ class TypeNames:
 
         found, unsure = self._classes.ways.answers(target)
         return {node_id: MAY_RUN if unsure else 1.0 for node_id in found if node_id is not None}
+
+    def wrapper(self, text: str, file_path: str) -> str | None:
+        """The name that ``text`` is in Python's own language of types by the imports of the file: ``Optional`` for ``t.Optional``, and for
+        ``O`` after ``from typing import Optional as O``; a builtin for itself. None: it names something else, whatever its spelling."""
+        if (
+            text in BUILTIN_TYPE_SKIP
+            and not self._classes.import_binds(file_path, text)
+            and (file_path, text) not in self._classes.same_file
+        ):
+            return text
+        found = self._classes.typing_name(file_path, text)
+        return found if found in _SAYS_NOTHING else None
 
     def record_sources(self) -> None:
         """Add the files the resolutions read, per resolved file, to what call tracing recorded for it."""

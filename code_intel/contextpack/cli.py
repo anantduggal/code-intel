@@ -2,9 +2,11 @@
 
 import click
 
+from code_intel.repo_top import CODE
+
 
 @click.command("pack")
-@click.argument("symbol")
+@click.argument("symbol", type=CODE)
 @click.option("--depth", type=click.IntRange(1, 4), default=2, show_default=True, help="Incoming call hops.")
 @click.option("--budget", type=click.IntRange(min=200), default=600, show_default=True, help="Estimated tokens (4 characters each).")
 @click.option("--db", default=".code-intel/graph.db", show_default=True, help="Graph database path.")
@@ -44,13 +46,13 @@ def plan(issue: str, limit: int, db: str | None, repo: str, as_json: bool) -> No
 
     from code_intel.cli_graph.commands import open_graph, staleness_note
     from code_intel.contextpack.plan import format_plan, make_plan
-    from code_intel.freshness.revisions import resolve_graph
+    from code_intel.freshness.revisions import graph_dir, resolve_graph
 
     # Pin graph, search and history to one revision even if CURRENT advances.
     path = resolve_graph(db or Path(repo) / ".code-intel" / "graph.db")
     with open_graph(str(path)) as adapter:
         try:
-            result = make_plan(adapter, path.parent, Path(repo), issue, limit)
+            result = make_plan(adapter, graph_dir(path), Path(repo), issue, limit)
         except (ValueError, OSError) as exc:
             raise click.ClickException(str(exc)) from exc
     note = staleness_note(str(path), repo)

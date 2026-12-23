@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import pickle
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
@@ -72,12 +72,15 @@ class KnowledgeGraph:
     _type_sources: dict[str, frozenset[str]] = field(default_factory=dict)
     # File -> a digest of what its imports resolved to. Its edges cannot tell: storage keeps one per (file, target).
     _import_digests: dict[str, str] = field(default_factory=dict)
+    # File -> what a type checker said of it, as two digests: what it declares, and where its names lead (pipeline.checker).
+    _checked: dict[str, tuple[str, str]] = field(default_factory=dict)
     _sources_kept: bool = True  # False: unpickled from a build made before both were kept
 
     def __setstate__(self, state: dict[str, object]) -> None:
         if "_import_sources" not in state:  # a pickle written before both were kept
             state.pop("_type_sources_kept", None)
             state.update(_import_sources={}, _type_sources={}, _sources_kept=False)
+        state.setdefault("_checked", {})
         state.setdefault("_import_digests", {})  # none kept: every import counts as moved
         self.__dict__.update(state)
 
@@ -148,6 +151,18 @@ class KnowledgeGraph:
     def import_digests(self, file_paths: Iterable[str]) -> dict[str, str | None]:
         """What the imports of each file resolved to; None: not known."""
         return {f: self._import_digests.get(f) for f in file_paths}
+
+    def set_checked(self, file_path: str, digests: tuple[str, str] | None) -> None:
+        """Record what a type checker said of a file (None: nothing any more). Kept when the file's nodes are removed to be
+        parsed again: the next answers are compared with it."""
+        if digests is None:
+            self._checked.pop(file_path, None)
+        else:
+            self._checked[file_path] = digests
+
+    def checked(self) -> Mapping[str, tuple[str, str]]:
+        """File -> the digests of what it declares and of where its names lead, as a type checker said last."""
+        return self._checked
 
     def set_type_sources(self, file_path: str, sources: Iterable[str]) -> None:
         """Record the other files whose declarations or imports typed ``file_path``'s calls (replacing what was

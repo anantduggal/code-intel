@@ -23,6 +23,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 
 from code_intel.constants import DUNDER_METHODS, EdgeType, NodeKind
@@ -1841,6 +1842,13 @@ def detect_dead_code(
     for user, used, confidence in _implied_uses(graph):
         callers_of[used].add(user)
         caller_confidence.setdefault((user, used), confidence)
+    # A symbol passed on, a constant read, or a class named as a type, is used by whoever does so.
+    for edge in chain(graph.get_edges(edge_type=EdgeType.REFERENCES), graph.get_edges(edge_type=EdgeType.USES_TYPE)):
+        if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
+            continue
+        callers_of[edge.target_id].add(edge.source_id)
+        pair = (edge.source_id, edge.target_id)
+        caller_confidence[pair] = max(caller_confidence.get(pair, 0.0), edge.confidence)
     # 2a. Uses a language plug-in sees that are not calls (a Rust function passed as a value, a call written in a
     # macro body): metadata["dead_code_refs"] lists the symbols a node keeps alive while it is alive itself
     # (docs/decisions/0060-plugin-dead-code-roots.md)

@@ -279,10 +279,10 @@ def graph_pickle(db: str) -> str:
 
 def link_beside(index_path: str, lock: str) -> str:
     """The first link that could lead a write beside the index elsewhere, else "": as
-    code_intel.freshness.revisions.refuse_links finds it, but without importing code_intel. In a folder of another name,
+    code_intel.freshness.revisions.refuse_links finds it, but without importing code_intel. In a folder that is not ours,
     which the user gave with ``--db``, only our two files are asked."""
     folder = os.path.dirname(os.path.abspath(index_path))
-    if os.path.basename(folder) != ".code-intel":
+    if not folder.endswith(".code-intel"):
         return next(filter(os.path.islink, (index_path, lock)), "")
     paths = (os.path.join(at, name) for at, folders, files in os.walk(folder) for name in folders + files)
     return folder if os.path.islink(folder) else next(filter(os.path.islink, paths), "")

@@ -27,11 +27,17 @@ class PythonPlugin(BaseLanguagePlugin):
         ctx.log("Resolving imports...")
         return resolve_imports(graph, symtab, ctx.root, files=ctx.walk_kwargs().get("files"))
 
+    def ask_checker(self, graph, ctx, files=None):
+        from pipeline.languages.python_checker import ask, ask_project
+
+        ctx.log("Asking pyrefly...")
+        return ask_project(graph, ctx.root) if files is None else ask(ctx.root, files)
+
     def trace_calls(self, graph, symtab, ctx):
         from pipeline.call_tracer import trace_calls
         from pipeline.references import collect_name_reads
 
         ctx.log("Tracing calls...")
-        graph = trace_calls(graph, symtab, ctx.root)
+        graph = trace_calls(graph, symtab, ctx.root, answers=ctx.answers)
         # Names each file reads (dead code demotes a symbol whose name is read to "suspected")
         return collect_name_reads(graph, ctx.root)

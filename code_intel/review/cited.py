@@ -7,6 +7,7 @@ form that a claim with copied code has. Evidence in that older form is left as i
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -58,20 +59,26 @@ def _code(lines_of: Callable[[str, str], list[str]], side: str, path: str, line:
     return lines[line - 1].strip() if line and 0 < line <= len(lines) else ""
 
 
+def _split(data: bytes) -> list[str]:
+    """The lines of a file as git numbers them: only a line feed ends one, not a form feed, as ``splitlines`` has it."""
+    text = data.decode(errors="replace").replace("\r\n", "\n")
+    return text.removesuffix("\n").split("\n") if text else []
+
+
 def sides(report: Report, repo: Path) -> Callable[[str, str], list[str]]:
-    """The *lines_of* of a review: its two snapshots, or git itself where there is no graph (the plain control)."""
+    """The *lines_of* of a review: its two snapshots, or, where there is no graph, git itself and for changes that are not
+    committed yet the working tree. Whoever needs a file's lines without a graph asks here."""
     if (ctx := report.context) is not None:
         both = {"head": ctx.head, "base": ctx.base}
         return lambda side, path: both[side].lines(path)
     tree = frozenset(tracked_worktree(repo)) if report.head_sha == WORKTREE else frozenset()
 
+    @functools.cache
     def lines_of(side: str, path: str) -> list[str]:
         sha = report.head_sha if side == "head" else report.base_sha
         if sha == WORKTREE:
-            return (read_listed(repo, path, tree) or b"").decode(errors="replace").split("\n")
-        try:
-            return str(git(repo, "show", f"{sha}:{path}")).split("\n")
-        except RuntimeError:  # no such file on that side
-            return []
+            return _split(read_listed(repo, path, tree) or b"")
+        data = git(repo, "show", f"{sha}:{path}", check=False, binary=True)  # as text, a lone carriage return would end a line
+        return _split(data if isinstance(data, bytes) else data.encode())  # nothing: no such file on that side
 
     return lines_of

@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import stage
+from pipeline import checker
 from pipeline.languages import PHASES, LanguagePlugin, RepoCtx, all_extensions
 from pipeline.symbol_table import SymbolTable
 
@@ -133,7 +134,12 @@ def language_phases(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], Kn
         stage(phase)
         for plan in plans:
             for plugin in plan.plugins:
+                if phase == "trace_calls" and checker.wanted():
+                    stage("checker")
+                    plan.ctx.answers = plugin.ask_checker(graph, plan.ctx)
+                    stage(phase)
                 graph = getattr(plugin, phase)(graph, symtab, plan.ctx)
+                plan.ctx.answers = None  # one language's own, and large
                 result.ran.append((plan.ctx.name, plugin.id, phase))
     result.graph = graph
     return result

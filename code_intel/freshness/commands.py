@@ -24,9 +24,10 @@ DEFAULT_DB_PATH = ".code-intel/graph.db"
 )
 def status(repo: str, db: str, as_json: bool, max_lag: float | None) -> None:
     """Show how fresh the graph is: revision vs HEAD, lag, Layer-2 state, build activity, update times."""
+    from code_intel.freshness.revisions import state_of
     from code_intel.freshness.status import format_status, freshness_status
 
-    state = freshness_status(Path(repo).resolve(), Path(db).parent)
+    state = freshness_status(Path(repo).resolve(), state_of(db))
     click.echo(json.dumps(state, indent=2) if as_json else format_status(state))
     if not state["built"]:
         sys.exit(1)

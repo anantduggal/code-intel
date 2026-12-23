@@ -26,6 +26,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from code_intel.repo_top import git_env
 from pipeline.file_state import FileState, file_state, stamp
 from pipeline.source import read_source
 
@@ -194,7 +195,7 @@ def _said_ignored(top: str | None, base: str, paths: set[str]) -> set[str]:
     """Those of *paths*, files of the repository at *top*, that git does not say it holds or would take: all of them
     when it gives no answer. None where there is no repository (*top* None). In a *base* that is itself ignored git
     calls every file so, and those in it do not count: whoever names that folder wants it read."""
-    env = _git_env()
+    env = git_env()
     if top is None:
         if "GIT_DIR" not in os.environ:
             return set()
@@ -229,12 +230,6 @@ def _repository(folder: str) -> str | None:
     return next((at for at in (folder, *map(str, Path(folder).parents)) if os.path.lexists(os.path.join(at, ".git"))), None)
 
 
-def _git_env() -> dict[str, str]:
-    """The environment without what git sets for a hook: which repository it runs for, and how to read names."""
-    place = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX")
-    return {k: v for k, v in os.environ.items() if k not in place and not k.endswith("_PATHSPECS")}
-
-
 def _same_file(a: str, b: str) -> bool:
     try:
         return os.path.samefile(a, b)
@@ -259,7 +254,7 @@ def _is_under(path: str, folder: str) -> bool:
 def _top(root: str) -> str:
     """The repository's own root: *root* may be a folder of it, which may link to the folders beside it."""
     try:
-        res = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, env=_git_env(), capture_output=True, text=True, check=False)
+        res = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, env=git_env(), capture_output=True, text=True, check=False)
     except OSError:
         return root  # no git: the folder is all there is
     return res.stdout.removesuffix("\n") if res.returncode == 0 and res.stdout.strip() else root

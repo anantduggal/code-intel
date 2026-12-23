@@ -34,6 +34,7 @@ Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, `A` (t
 untracked files included), or nothing (uncommitted changes against `HEAD`). Output: `--format text|markdown|json`
 (`json` is the `code-intel.review/1` report), `--fail-on blocker|major|minor|error|warning|never`, `--min-severity`,
 `--max-findings`, `--out`.
+Typed in a folder of the repository, it reviews the whole change, as at the top.
 
 The same findings appear in the pull-request report. `code-intel pr` (the comment) and `code-intel prepush` (the
 comment's report, read locally) run the checks by default; `--no-checks` turns them off.
@@ -130,7 +131,7 @@ issues only.
 
 `--format markdown`, the pull-request body, has:
 - a table of the issues, then each issue with its evidence;
-- the notes;
+- the notes; what a check says alike of more than five names is one note, which names the options that show each;
 - a last line for CI: `<!-- code-intel-review: {"blocker":0,"major":0,"minor":1} -->`.
 
 `--fail-on blocker|major|minor` exits 1 when an issue of that severity or worse remains.
@@ -142,7 +143,9 @@ issues only.
   `claude` CLI. A review that needs the graph, a severity or a second answer (`--fail-on`, `--reach`, `--draws 2`,
   `--checker auto` and others) goes to Claude first, and to Codex where there is no Claude. With `--checker claude` Codex
   reviews and Claude checks. With `--model` alone the reviewer is always Claude. When the chosen reviewer fails, the
-  review stops and says why: it never asks another company's model to review instead. Codex checks a review by Claude where it
+  review stops and says why: it never asks another company's model to review instead. Before that choice Codex is asked for
+  its account, with nothing of the change in the question: where its service takes neither the ChatGPT login nor a renewal of it, Codex is
+  not chosen, neither to review nor to check, and the line that names the readers says so. An API key cannot be asked that way. Codex checks a review by Claude where it
   is installed; `--checker none` with `--backend api` (your key) or `--backend claude` (the CLI) keeps the change with
   Claude.
 - The `claude` CLI runs in restricted mode (CLI 2.1.248 or later): it loads no settings file, neither yours nor the
@@ -169,9 +172,18 @@ issues only.
   so too when Claude is there; without it codex checks its own issues, which is weaker, and the review says so.
   `--checker codex` is refused for a Codex review. With `--units` both are as for Claude.
 - `--model` picks the model (default `claude-opus-5-5`; with `--backend codex`, `gpt-6.3-astra`, which thinks at `medium`
-  effort; a different codex model keeps the effort that codex has for it); `--max-issues` caps
-  the answer (default 10).
+  effort; a different codex model keeps the effort that codex has for it); a review
+  tells every issue that the model finds, and `--max-issues N` asks for N at most.
 - With no model available, the review stops with exit 2 and the reason. It never falls back quietly to the checks.
+- A long change is read whole. What a model holds decides how much of a change one question carries (about 200,000 characters
+  for `gpt-6.3-astra`, 750,000 for a Claude model). A longer change is read in parts of whole files, four at a time, and a
+  line on stderr says how many: each part is a call of its own, with its own price; `--max-issues` counts for each. Each part
+  is told which files the others change, and at which definitions. Lock files, and what `.gitattributes` marks
+  `linguist-generated`, come last: where there is no room beside the rest, the notes name them as not read. Any other file is
+  read whole, whatever its format; where one file takes several parts, stderr names it before the model is asked. Of a single line
+  that is longer than a part, as in minified code, only the beginning is read, and the notes name its file. When the model
+  cannot answer for a part, the review tells what it found in the others, says `incomplete`, names the files that nobody
+  read, and ends with exit 2. A change that holds only such an unread file is `not-reviewed`, never free of issues.
 - A changed file the graphs lack does not stop the review. Such a file has a syntax error the Python parser drops,
   syntax newer than its grammar, or a language whose grammar is not installed. The model reads it from its diff and
   its head text, with no graph context for it, and every other file keeps its own. The review names those files and
@@ -398,7 +410,7 @@ description and check each one against the diff and both graphs:
 |------|------------|
 | `description-contradiction` | the description says "no behaviour change", "refactor", "non-breaking", "docs only", "tests only" or "does not change X", and the graph checks or the syntax trees say otherwise (error when a call now fails) |
 | `description-unclaimed-change` | a change with callers outside the diff, public reach or hub fan-in is never named, by symbol, class, file or module (a warning when that change also has a graph finding) |
-| `description-claim-unmet` | "rename A to B" or "remove X", and the diff does not do it |
+| `description-claim-unmet` | "rename A to B", or a sentence in which the change removes `X` ("Remove `X`", "This change drops `X`"), and the diff does not do it |
 | `description-tests` | "adds tests" with no test file in the diff; a named test that does not exist, or that reaches none of the changed code |
 | `description-why` | lines this change removes were added by a commit that gave a reason (a fix, a workaround, `#123`), and the description does not address it. The lines come from `git blame` on the base, and the commit message is read as [`code-intel why`](why.md) reads it: issue references, the sentence that states the reason (quoted), and formatter or typo commits skipped. Blame looks past a commit that only reformats, and past the shas in `.git-blame-ignore-revs`, to the commit that wrote the line; the evidence names the formatting commits it looked past |
 
@@ -505,7 +517,7 @@ code-intel review main...HEAD --llm
 The model gets the diff, the graph findings and the graph context. Each model finding is kept only when its
 `path:line` is in changed code, inside a changed symbol, or on a site the graph cited. Kept findings have rule `llm`
 and a lower confidence than firm graph evidence. Without the extra or the key, the review still runs and prints a
-warning that says why the model pass did not run.
+warning that says why the model pass did not run. When the model's answer was cut off or cannot be read, the review ends with 2.
 
 ### What the changed lines rely on (`--peers`, off by default)
 

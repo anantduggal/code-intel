@@ -12,8 +12,9 @@ from code_intel.contextpack.callers import Call, direct_callers
 from code_intel.contextpack.history import Fix, past_fixes
 from code_intel.contextpack.suites import suite_hints
 from code_intel.db import KuzuAdapter
+from code_intel.freshness.revisions import is_a_copy
 from search.build import load_source_roots
-from search.engine import load_search_engine
+from search.engine import load_search_engine, search_of
 from search.hybrid import SearchResult
 from search.text_repr import resolve_source_path
 
@@ -252,9 +253,11 @@ def make_plan(adapter: KuzuAdapter, index: Path, repo: Path, issue: str, limit: 
     """Expand one local issue search in its original order, using the same index for all evidence."""
     if not issue.strip() or not 1 <= limit <= 10:
         raise ValueError("Supply an issue and a limit from 1 to 10.")
-    if not (index / "bm25_index.json").is_file():
+    indexed = (index / "bm25_index.json").is_file()
+    if not indexed and not is_a_copy(adapter.path):
         raise FileNotFoundError("Missing search index. Run code-intel build first.")
-    results = load_search_engine(index, repo).search(issue.strip(), top_k=100)
+    engine = load_search_engine(index, repo) if indexed else search_of(adapter.nodes())
+    results = engine.search(issue.strip(), top_k=100)
     nodes = _definitions(adapter, results, limit)
     if not nodes:
         return Plan([], [], [], [], "", ["No matching function. Try an identifier, traceback or error message."])

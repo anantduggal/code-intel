@@ -1,0 +1,1 @@
+In TypeScript and JavaScript, the second symbol of a name in a file has its turn in its id, `run#2`, not its line.

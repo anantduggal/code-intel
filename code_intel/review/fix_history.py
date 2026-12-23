@@ -30,6 +30,7 @@ from code_intel.review.checks import Context, is_test_path
 from code_intel.review.describe import Reason
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.snapshot import git
+from code_intel.review.whole import LOCK_FILES
 
 RULE = "readds-fixed-code"
 MAX_SEARCHES = 12  # pickaxe searches per review; each walks one file's history
@@ -45,10 +46,6 @@ _NOT_SOURCE = frozenset(
     {".md", ".rst", ".txt", ".lock", ".sum", ".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg",
      ".gif", ".ico", ".pdf", ".bin", ".so", ".dll", ".exe", ".zip", ".gz", ".tar", ".whl", ".jar", ".class", ".pyc",
      ".mo", ".woff", ".woff2", ".ttf", ".db", ".sqlite", ".pt", ".pth", ".onnx", ".pkl", ".npy", ".npz", ".parquet"}
-)  # fmt: skip
-_LOCK_FILES = frozenset(
-    {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "go.sum", "cargo.lock", "poetry.lock",
-     "uv.lock", "pipfile.lock", "composer.lock", "gemfile.lock"}
 )  # fmt: skip
 _COMMENT = re.compile(r"^(#|//|/\*|\*|--)")
 _WORDS = re.compile(r"[A-Za-z_]\w*")
@@ -106,7 +103,7 @@ def _candidates(ctx: Context) -> list[tuple[str, str, int, str]]:
 def _source(path: str) -> bool:
     """Code or configuration outside the tests: not docs, style sheets, lock files, images or other binaries."""
     p = PurePosixPath(path)
-    return not is_test_path(path) and p.suffix.lower() not in _NOT_SOURCE and p.name.lower() not in _LOCK_FILES
+    return not is_test_path(path) and p.suffix.lower() not in _NOT_SOURCE and p.name.lower() not in LOCK_FILES
 
 
 def _lazy_lines(ctx: Context, old_path: str | None) -> Callable[[], set[str]]:

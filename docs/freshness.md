@@ -24,6 +24,7 @@ code-intel keeps the graph current as the code changes, without blocking the age
 Why revisions and a pointer, and what lost: [decision 0040](decisions/0040-published-graph-revisions.md).
 - Each server checks CURRENT on every request, and every 50 ms on a watcher thread; each check costs one `stat` (about 5 µs). When CURRENT has moved, the server loads the new revision and swaps it in. The watcher usually does this before any request asks, so the first answer after a build does not pay the load. A request that arrives while the load runs waits for it and gets the new revision's answer. Requests already running finish on the revision they started with. No restart is needed.
 - A state directory from before revisions (files directly in `.code-intel/`) is read as it is, and the first build migrates it.
+- `--db FOLDER/graph.db` keeps its state in that folder. Any other name has a state directory of its own beside it (`one.db.code-intel/` for `one.db`), so a folder can hold the graphs of several projects.
 
 ## Incremental builds
 
@@ -33,11 +34,11 @@ Why revisions and a pointer, and what lost: [decision 0040](decisions/0040-publi
 - **uncommitted edits**: files that differ from HEAD now, and files that differed when the stored graph was built, because the graph holds those edits. A full build reads the working tree, and so does an incremental one;
 - the files that depend on them (importers, callers, subclasses, type users).
 
-The result equals a full build of the same tree, column for column. `code-intel check --db INC --baseline FULL --strict` checks that, and so do the differential test and the real-history replays. When nothing changed (same commit, same tool version and configuration, and a clean worktree now and at the last build), the build returns at once and touches nothing.
+The result equals a full build of the same tree, column for column. `code-intel check --db INC --baseline FULL --strict` checks that, and so do the differential test and the real-history replays. When nothing changed (same commit, same tool version and configuration, and every file as the last build read it, committed or not), the build returns at once and touches nothing.
 
 Why the contract covers every stored column, Layer 2 and uncommitted edits: [decision 0041](decisions/0041-incremental-equals-full-on-every-stored-column.md).
 
-A switch back to a commit built before costs no build: `build --incremental` points CURRENT at the kept revision built for that commit and these inputs, if the working tree is clean ([decision 0043](decisions/0043-a-switch-back-reuses-the-kept-revision.md)).
+A switch back to a commit built before, or an edit undone, costs no build: `build --incremental` points CURRENT at the kept revision built for that commit, these inputs and these files ([decision 0043](decisions/0043-a-switch-back-reuses-the-kept-revision.md)).
 
 ## Freshness SLO
 

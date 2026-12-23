@@ -202,6 +202,498 @@ def test_rename_with_references_updated_is_clean(shop):
     assert report.counts()["error"] == 0, [f.title for f in report.findings]
 
 
+#: file -> its text before and after. ``price`` leaves run.py; the numbers are the lines that no longer find it.
+MOVES = {
+    "py: moved, and the old file imports it back": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n\n\ndef run(x):\n    return price(x)\n",
+                            "from shop.prices import price\n\n\ndef run(x):\n    return price(x)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/use.py": ("import shop.run as run\nfrom shop.run import price\n\n\ndef use(x):\n    return run.price(x) + price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved without a way back": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n\n\ndef run(x):\n    return price(x)\n", "def run(x):\n    return price(x)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/use.py": ("import shop.run as run\nfrom shop.run import price\n\n\ndef use(x):\n    return run.price(x) + price(x)\n",) * 2,
+        },
+        {("shop/run.py", 2), ("shop/use.py", 2), ("shop/use.py", 6)},
+    ),
+    "py: moved under a new name, and imported as the old one": (
+        {
+            "shop/run.py": ("def _price(x):\n    return x * 2\n\n\ndef run(x):\n    return _price(x)\n",
+                            "from shop.prices import price as _price\n\n\ndef run(x):\n    return _price(x)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/use.py": ("from shop.run import _price\n\n\ndef use(x):\n    return _price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved under a new name, and imported as that one": (
+        {
+            "shop/run.py": ("def _price(x):\n    return x * 2\n\n\ndef run(x):\n    return _price(x)\n",
+                            "from shop.prices import price\n\n\ndef run(x):\n    return _price(x) or price(x)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/use.py": ("from shop.run import _price\n\n\ndef use(x):\n    return _price(x)\n",) * 2,
+        },
+        {("shop/run.py", 5), ("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: the package gives it from its new place": (
+        {
+            "shop/__init__.py": ("from .run import price\n", "from .prices import price\n"),
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "X = 1\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "app.py": ("import shop\nfrom shop import price\n\n\ndef use(x):\n    return shop.price(x) + price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: the package gives it no more": (
+        {
+            "shop/__init__.py": ("from .run import price\n", ""),
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "X = 1\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "app.py": ("import shop\nfrom shop import price\n\n\ndef use(x):\n    return shop.price(x) + price(x)\n",) * 2,
+        },
+        {("app.py", 2), ("app.py", 6)},
+    ),
+    "ts: moved without a way back": (
+        {
+            "src/run.ts": ("export function price(x: number) {\n  return x * 2;\n}\n", "export const X = 1;\n"),
+            "src/prices.ts": ("export const Y = 1;\n", "export function price(x: number) {\n  return x * 2;\n}\n"),
+            "src/use.ts": ("import { price } from './run';\n\nexport function use(x: number) {\n  return price(x);\n}\n",) * 2,
+        },
+        {("src/use.ts", 1), ("src/use.ts", 4)},
+    ),
+    "py: the star import that should give it back leaves it out": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from shop.prices import *\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n\n\nOTHER = 1\n__all__ = ['OTHER']\n"),
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: a star import gives back what __all__ names": (
+        {
+            "shop/run.py": ("def _price(x):\n    return x * 2\n", "from shop.prices import *\n"),
+            "shop/prices.py": ("", "def _price(x):\n    return x * 2\n\n\n__all__ = ['_price']\n"),
+            "shop/use.py": ("from shop.run import _price\n\n\ndef use(x):\n    return _price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: gone from the package, and a module of that name stands there": (
+        {
+            "shop/__init__.py": ("def price(x):\n    return x * 2\n", ""),
+            "shop/price.py": ("", "def price(x):\n    return x * 2\n"),
+            "app.py": ("import shop\nfrom shop import price\n\n\ndef use(x):\n    return price(x)\n\n\ndef other(x):\n    return shop.price(x)\n",) * 2,
+        },
+        {("app.py", 6), ("app.py", 10)},  # the import itself runs: it gives the module
+    ),
+    "py: the package takes it back from the module of that name": (
+        {
+            "shop/__init__.py": ("def price(x):\n    return x * 2\n", "from shop.price import price\n"),
+            "shop/price.py": ("", "def price(x):\n    return x * 2\n"),
+            "app.py": ("import shop\nfrom shop import price\n\n\ndef use(x):\n    return price(x)\n\n\ndef other(x):\n    return shop.price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved into a module of that name, and its user follows": (
+        {
+            "shop/__init__.py": ("def price(x):\n    return x * 2\n", ""),
+            "shop/price.py": ("", "def price(x):\n    return x * 2\n"),
+            "app.py": (
+                "from shop import price\n\n\ndef use(x):\n    return price(x)\n",
+                "from shop import price\n\n\ndef use(x):\n    return price.price(x)\n",
+            ),
+        },
+        set(),
+    ),
+    "py: gone, and only an annotation of it is left": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "price: object\n"),
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: gone, and only an error has the name": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "try:\n    X = 1\nexcept ValueError as price:\n    X = 2\n"),
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: gone, and the old file sets it to None": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "price = None\n"),
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: gone, and it is imported from a file that is not there": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from shop.prices import price\n"),
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/run.py", 1), ("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: gone, and another module has the name": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "import json as price\n"),
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: gone, and a library that may not be there has the name": (
+        {
+            "shop/run.py": (
+                "def price():\n    return 4\n\n\ndef total():\n    return price()\n",
+                "try:\n    from extlib import price\nexcept ImportError:\n    pass\n\n\ndef total():\n    return price()\n",
+            ),
+        },
+        {("shop/run.py", 2), ("shop/run.py", 8)},
+    ),
+    "py: gone, and one whose absence alone is caught has the name": (
+        {
+            "shop/run.py": (
+                "def price():\n    return 4\n\n\ndef total():\n    return price()\n",
+                "try:\n    from extlib import price\nexcept ModuleNotFoundError:\n    pass\n\n\ndef total():\n    return price()\n",
+            ),
+        },
+        {("shop/run.py", 2), ("shop/run.py", 8)},
+    ),
+    "py: a library's takes over, with a function of the file's own behind it": (
+        {
+            "shop/run.py": (
+                "def price():\n    return 4\n\n\ndef total():\n    return price()\n",
+                "try:\n    from extlib import price\nexcept ImportError:\n    def price():\n        return 4\n\n\ndef total():\n    return price()\n",
+            ),
+        },
+        set(),
+    ),
+    "py: gone, and a builtin of that name takes the call": (
+        {
+            "shop/run.py": (
+                "def filter(x):\n    return x * 2\n\n\ndef use(x):\n    return filter(x)\n",
+                "def use(x):\n    return filter(x)\n",
+            ),
+        },
+        {("shop/run.py", 2)},
+    ),
+    "py: gone, and the edited line calls something else by an alias": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n\n\nX = 1\n", "X = 1\n"),
+            "shop/tax.py": ("def tax(x):\n    return x + 1\n",) * 2,
+            "shop/use.py": (
+                "import shop.run as run\nfrom shop.tax import tax as levy\n\n\ndef use(x):\n    return run.price(x)\n",
+                "import shop.run as run\nfrom shop.tax import tax as levy\n\n\ndef use(x):\n    return run.price(levy(x))\n",
+            ),
+        },
+        {("shop/use.py", 6)},
+    ),
+    "rust: gone, and the edited line calls something else by an alias": (
+        {
+            "Cargo.toml": ('[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',) * 2,
+            "src/lib.rs": ("pub mod run;\npub mod tax;\npub mod user;\n",) * 2,
+            "src/run.rs": ("pub fn price(x: i32) -> i32 {\n    x * 2\n}\npub const X: i32 = 1;\n", "pub const X: i32 = 1;\n"),
+            "src/tax.rs": ("pub fn tax(x: i32) -> i32 {\n    x + 1\n}\n",) * 2,
+            "src/user.rs": (
+                "use crate::tax::tax as levy;\n\npub fn go(x: i32) -> i32 {\n    crate::run::price(x)\n}\n",
+                "use crate::tax::tax as levy;\n\npub fn go(x: i32) -> i32 {\n    crate::run::price(levy(x))\n}\n",
+            ),
+        },
+        {("src/user.rs", 4)},
+    ),
+    "ts: gone, and the edited line calls something else by an alias": (
+        {
+            "src/run.ts": ("export function price(x) {\n  return x * 2;\n}\nexport const X = 1;\n", "export const X = 1;\n"),
+            "src/tax.ts": ("export function tax(x) {\n  return x + 1;\n}\n",) * 2,
+            "src/use.ts": (
+                "import * as shop from './run.ts';\nimport { tax as levy } from './tax.ts';\nexport function use(x) {\n  return shop.price(x);\n}\n",
+                "import * as shop from './run.ts';\nimport { tax as levy } from './tax.ts';\n"
+                "export function use(x) {\n  return shop.price(levy(x));\n}\n",
+            ),
+        },
+        {("src/use.ts", 4)},
+    ),
+    "js: gone, and the edited line calls something else by an alias": (
+        {
+            "src/run.js": ("export function price(x) {\n  return x * 2;\n}\nexport const X = 1;\n", "export const X = 1;\n"),
+            "src/tax.js": ("export function tax(x) {\n  return x + 1;\n}\n",) * 2,
+            "src/use.js": (
+                "import * as shop from './run.js';\nimport { tax as levy } from './tax.js';\nexport function use(x) {\n  return shop.price(x);\n}\n",
+                "import * as shop from './run.js';\nimport { tax as levy } from './tax.js';\n"
+                "export function use(x) {\n  return shop.price(levy(x));\n}\n",
+            ),
+        },
+        {("src/use.js", 4)},
+    ),
+    "js: gone, and still required": (
+        {
+            "package.json": ('{"name":"shop"}\n',) * 2,
+            "src/run.js": ("function price(x) {\n  return x * 2;\n}\nmodule.exports = { price };\n", "module.exports = {};\n"),
+            "src/use.js": ("const run = require('./run');\nfunction use(x) {\n  return run.price(x);\n}\nmodule.exports = { use };\n",) * 2,
+        },
+        {("src/use.js", 3)},
+    ),
+    "go: gone, beside a function of the same name that stays": (
+        {
+            "go.mod": ("module shop\n\ngo 1.22\n",) * 2,
+            "a/a.go": ("package a\n\nfunc Price(x int) int { return x }\n", "package a\n\nconst X = 1\n"),
+            "b/b.go": ("package b\n\nfunc Price(x int) int { return x }\n",) * 2,
+            "use/use.go": (
+                'package use\n\nimport (\n\t"shop/a"\n\t"shop/b"\n)\n\nfunc Use() int {\n\treturn a.Price(1) + b.Price(2)\n}\n',
+            )
+            * 2,
+        },
+        {("use/use.go", 9)},
+    ),
+    "py: gone, and out of __all__, behind a star import": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n\n\nX = 1\n__all__ = ['price', 'X']\n", "X = 1\n__all__ = ['X']\n"),
+            "shop/use.py": ("from shop.run import *\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 5)},
+    ),
+    "py: moved and imported back, but out of __all__": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n\n\nX = 1\n__all__ = ['price', 'X']\n",
+                            "from shop.prices import price\n\nX = price(1)\n__all__ = ['X']\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/use.py": ("from shop.run import *\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+            "shop/named.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 5)},
+    ),
+    "py: gone, and out of the __all__ of a package that gave all of its module": (
+        {
+            "shop/__init__.py": ("from .run import *\n\n__all__ = ['price', 'X']\n", "from .run import *\n\n__all__ = ['X']\n"),
+            "shop/run.py": ("def price(x):\n    return x * 2\n\n\nX = 1\n", "X = 1\n"),
+            "app.py": ("from shop import *\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("app.py", 5)},
+    ),
+    "py: gone, and never in __all__": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n\n\nX = 1\n__all__ = ['X']\n", "X = 1\n__all__ = ['X']\n"),
+            "shop/use.py": ("from shop.run import *\nfrom math import *\n\n\ndef use(price):\n    return price(X)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: the star leaves it out, by a list with a type": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from shop.prices import *\n"),
+            "shop/prices.py": (
+                "",
+                "def price(x):\n    return x * 2\n\n\nOTHER = 1\n__all__: list[str] = ['OTHER']\n",
+            ),
+            "shop/more.py": ("def tax(x):\n    return x\n\n\n__all__ = ['tax']\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: the star leaves it out, by a list in parts": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from shop.prices import *\n"),
+            "shop/prices.py": (
+                "",
+                "def price(x):\n    return x * 2\n\n\nOTHER = 1\nX = Y = 1\n__all__ = ['OTHER']\n__all__ += ['X']\n__all__.append('Y')\n",
+            ),
+            "shop/more.py": ("def tax(x):\n    return x\n\n\n__all__ = ['tax']\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: the star leaves it out, by a list with another module's": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from shop.prices import *\n"),
+            "shop/prices.py": (
+                "",
+                "from shop import more\nfrom shop.more import *\n\n\ndef price(x):\n    return x * 2\n\n\nOTHER = 1\n__all__ = ['OTHER'] + more.__all__\n",
+            ),
+            "shop/more.py": ("def tax(x):\n    return x\n\n\n__all__ = ['tax']\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: the star leaves it out, by a list that code makes": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from shop.prices import *\n"),
+            "shop/prices.py": (
+                "",
+                "def price(x):\n    return x * 2\n\n\nOTHER = 1\n__all__ = [n for n in ('OTHER', 'price') if n.isupper()]\n",
+            ),
+            "shop/more.py": ("def tax(x):\n    return x\n\n\n__all__ = ['tax']\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: a list in parts gives it back": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from shop.prices import *\n"),
+            "shop/prices.py": (
+                "",
+                "def price(x):\n    return x * 2\n\n\nOTHER = 1\n__all__ = ['OTHER']\n__all__.extend(['price'])\n",
+            ),
+            "shop/more.py": ("def tax(x):\n    return x\n\n\n__all__ = ['tax']\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: a list with another module's gives it back": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from shop.prices import *\n"),
+            "shop/prices.py": (
+                "",
+                "from shop import more\nfrom shop.more import *\n\n\ndef price(x):\n    return x * 2\n\n\nOTHER = 1\n__all__ = [*more.__all__, 'price']\n",
+            ),
+            "shop/more.py": ("def tax(x):\n    return x\n\n\n__all__ = ['tax']\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: gone from a part whose list the package takes in": (
+        {
+            "shop/__init__.py": ('from . import other, run\nfrom .other import *\nfrom .run import *\n\n__all__ = [*run.__all__, *other.__all__]\n', 'from . import other, run\nfrom .other import *\nfrom .run import *\n\n__all__ = [*run.__all__, *other.__all__]\n'),
+            "shop/run.py": ("def price(x):\n    return x * 2\n\n\n__all__ = ['price']\n", "X = 1\n__all__ = ['X']\n"),
+            "shop/other.py": ("Y = 1\n__all__ = ['Y']\n",) * 2,
+            "shop/prices.py": ("", ""),
+            "app.py": ("from shop import *\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("app.py", 5)},
+    ),
+    "py: gone from a part whose list the package adds": (
+        {
+            "shop/__init__.py": ("from . import other, run\nfrom .other import *\nfrom .run import *\n\n__all__ = ['Z']\nZ = 1\n__all__ += run.__all__\n", "from . import other, run\nfrom .other import *\nfrom .run import *\n\n__all__ = ['Z']\nZ = 1\n__all__ += run.__all__\n"),
+            "shop/run.py": ("def price(x):\n    return x * 2\n\n\n__all__ = ['price']\n", "X = 1\n__all__ = ['X']\n"),
+            "shop/other.py": ("Y = 1\n__all__ = ['Y']\n",) * 2,
+            "shop/prices.py": ("", ""),
+            "app.py": ("from shop import *\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("app.py", 5)},
+    ),
+    "py: moved to a file that the package does not take in": (
+        {
+            "shop/__init__.py": ('from . import other, run\nfrom .other import *\nfrom .run import *\n\n__all__ = [*run.__all__, *other.__all__]\n', 'from . import other, run\nfrom .other import *\nfrom .run import *\n\n__all__ = [*run.__all__, *other.__all__]\n'),
+            "shop/run.py": ("def price(x):\n    return x * 2\n\n\n__all__ = ['price']\n", "X = 1\n__all__ = ['X']\n"),
+            "shop/other.py": ("Y = 1\n__all__ = ['Y']\n",) * 2,
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "app.py": ("from shop import *\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("app.py", 5)},
+    ),
+    "py: gone with the part that the package took in": (
+        {
+            "shop/__init__.py": ('from . import other, run\nfrom .other import *\nfrom .run import *\n\n__all__ = [*run.__all__, *other.__all__]\n', 'from . import other\nfrom .other import *\n\n__all__ = [*other.__all__]\n'),
+            "shop/run.py": ("def price(x):\n    return x * 2\n\n\n__all__ = ['price']\n", "X = 1\n__all__ = ['X']\n"),
+            "shop/other.py": ("Y = 1\n__all__ = ['Y']\n",) * 2,
+            "shop/prices.py": ("", ""),
+            "app.py": ("from shop import *\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("app.py", 5)},
+    ),
+    "py: moved to another part whose list the package takes in": (
+        {
+            "shop/__init__.py": ('from . import other, run\nfrom .other import *\nfrom .run import *\n\n__all__ = [*run.__all__, *other.__all__]\n', 'from . import other, prices, run\nfrom .other import *\nfrom .prices import *\nfrom .run import *\n\n__all__ = [*run.__all__, *other.__all__, *prices.__all__]\n'),
+            "shop/run.py": ("def price(x):\n    return x * 2\n\n\n__all__ = ['price']\n", "X = 1\n__all__ = ['X']\n"),
+            "shop/other.py": ("Y = 1\n__all__ = ['Y']\n",) * 2,
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n\n\n__all__ = ['price']\n"),
+            "app.py": ("from shop import *\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: the star leaves it out, by a list that is written over": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from shop.prices import *\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n\n\nY = 1\n__all__ = ['price']\n__all__[:] = ['Y']\n"),
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "go: gone, and a library's of that name leaves the line": (
+        {
+            "go.mod": ("module shop\n\ngo 1.22\n\nrequire example.com/ext v1.0.0\n",) * 2,
+            "a/a.go": ("package a\n\nfunc Price(x int) int { return x }\n", "package a\n\nconst X = 1\n"),
+            "use/use.go": tuple(
+                'package use\n\nimport (\n\t"example.com/ext"\n\t"shop/a"\n)\n\nvar _ = ext.Tax\n\n'
+                f"func Use() int {{\n\treturn a.Price({arg})\n}}\n"
+                for arg in ("ext.Price(1)", "1")
+            ),
+        },
+        {("use/use.go", 11)},
+    ),
+    "go: gone, and another one of that name comes to the line": (
+        {
+            "go.mod": ("module shop\n\ngo 1.22\n",) * 2,
+            "a/a.go": ("package a\n\nfunc Price(x int) int { return x }\n", "package a\n\nconst X = 1\n"),
+            "b/b.go": ("package b\n\nfunc Price(x int) int { return x }\n",) * 2,
+            "use/use.go": ('package use\n\nimport (\n\t"shop/a"\n\t"shop/b"\n)\n\nvar _ = b.Price\n\nfunc Use() int {\n\treturn a.Price(1)\n}\n', 'package use\n\nimport (\n\t"shop/a"\n\t"shop/b"\n)\n\nvar _ = b.Price\n\nfunc Use() int {\n\treturn a.Price(b.Price(1))\n}\n'),
+        },
+        {("use/use.go", 11)},
+    ),
+    "go: gone, and the one beside it moved": (
+        {
+            "go.mod": ("module shop\n\ngo 1.22\n",) * 2,
+            "a/a.go": ("package a\n\nfunc Price(x int) int { return x }\n", "package a\n\nconst X = 1\n"),
+            "b/b.go": ("package b\n\nfunc Price(x int) int { return x }\n", "package b\n\nconst X = 1\n"),
+            "b/new.go": ("package b\n\nconst Y = 1\n", "package b\n\nconst Y = 1\n\nfunc Price(x int) int { return x }\n"),
+            "use/use.go": ('package use\n\nimport (\n\t"shop/a"\n\t"shop/b"\n)\n\nvar _ = b.Price\n\nfunc Use() int {\n\treturn a.Price(1) + b.Price(2)\n}\n',) * 2,
+        },
+        {("use/use.go", 11)},
+    ),
+    "rust: moved without a way back": (
+        {
+            "Cargo.toml": ('[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',) * 2,
+            "src/lib.rs": ("pub mod run;\npub mod prices;\npub mod user;\n",) * 2,
+            "src/run.rs": ("pub fn price(x: i32) -> i32 {\n    x * 2\n}\n", "pub const X: i32 = 1;\n"),
+            "src/prices.rs": ("pub const Y: i32 = 1;\n", "pub fn price(x: i32) -> i32 {\n    x * 2\n}\n"),
+            "src/user.rs": ("use crate::run::price;\n\npub fn go(x: i32) -> i32 {\n    price(x)\n}\n",) * 2,
+        },
+        {("src/user.rs", 4)},
+    ),
+    "go: moved to another package": (
+        {
+            "go.mod": ("module shop\n\ngo 1.22\n",) * 2,
+            "run/run.go": ("package run\n\nfunc Price(x int) int { return x * 2 }\n", "package run\n\nconst X = 1\n"),
+            "prices/prices.go": ("package prices\n\nconst Y = 1\n", "package prices\n\nfunc Price(x int) int { return x * 2 }\n"),
+            "use/use.go": ('package use\n\nimport "shop/run"\n\nfunc Go(x int) int { return run.Price(x) }\n',) * 2,
+        },
+        {("use/use.go", 5)},
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", MOVES)
+def test_a_removed_name_is_told_only_where_it_leads_to_nothing(git_repo, shape):
+    files, broken = MOVES[shape]
+    repo = git_repo("moves")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("shop/__init__.py", "")
+    for side in (0, 1):
+        for path, texts in files.items():
+            repo.write(path, texts[side])
+        repo.commit(f"side {side}")
+    report = review(repo.path, "HEAD~1..HEAD")
+    assert {(e.path, e.line) for f in _by_rule(report, "removed-still-referenced") for e in f.evidence} == broken
+
+
+def test_a_name_removed_in_a_folder_that_is_no_commit_is_told(git_repo):
+    files, broken = MOVES["py: moved without a way back"]
+    repo = git_repo("moves")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("shop/__init__.py", "")
+    for path, (before, _) in files.items():
+        repo.write(path, before)
+    repo.commit("before")
+    with SnapshotBuilder(repo.path) as builder:
+        base = builder.at("HEAD")
+        root = builder.scratch() / "copy"
+        shutil.copytree(base.root, root)
+        for path, (_, after) in files.items():
+            (root / path).write_text(after)
+        report = review_snapshots(base, builder.from_dir(root, base.files, label="copy"), diff_texts(files))
+    assert {(e.path, e.line) for f in _by_rule(report, "removed-still-referenced") for e in f.evidence} == broken
+
+
 def test_removed_public_function_still_imported(shop):
     text = PRICING.split("\n\n\ndef round_price")[1]
     (shop.path / "shop/pricing.py").write_text("def round_price" + text)
@@ -569,6 +1061,155 @@ def test_a_name_that_is_the_class_in_one_of_its_bindings_is_not_taken_for_an_obj
         (shop.path / path).write_text((shop.path / path).read_text().replace("price):", "price, count):"))
     shop.commit("count")
     assert {e.line for f in _by_rule(review(shop.path, "HEAD~1..HEAD"), "broken-call") for e in f.evidence} <= {13}
+
+
+#: What a receiver is stands where its name is bound: here, in another file, in the body of a class. ``add`` gets a second argument.
+RECEIVERS = '''\
+import shop.held as held
+import shop.slot as slots
+from shop.loop import ring
+from shop.slot import Slot
+
+
+class Box:
+    kind = Slot
+    one = Slot()
+    both = Slot
+
+    def go(self, one):
+        self.kind.add(one, 1, 2)
+        self.kind.add()  # TypeError
+        self.one.add(1, 2)
+        self.both.add(one, 1, 2)
+        self.both.add(1, 2)
+
+
+class Written(Box):
+    kind: type[Slot] = Slot
+    other: object = Slot
+    held: Slot | None = None
+    of: "type[Slot]"
+
+    def said(self, one, given: type[Slot], till: Slot):
+        self.kind.add(one, 1, 2)
+        self.other.add(one, 1, 2)
+        self.held.add(1, 2)
+        self.held.add(1)  # TypeError
+        self.of.add(one, 1, 2)
+        given.add(one, 1, 2)
+        given.add(1, 2)  # TypeError
+        till.add(1, 2)
+        till.add(1)  # TypeError
+        local: type[Slot] = Slot
+        local.add(one, 1, 2)
+        local.add(1, 2)  # TypeError
+
+
+class Named:
+    kind = Slot
+    typed: type[Slot] = Slot
+    one = Slot()
+    Slot: type[Slot] = Slot
+    after = Slot
+
+    def go(self, one):
+        self.kind.add(one, 1, 2)
+        self.typed.add(one, 1, 2)
+        self.Slot.add(one, 1, 2)
+        self.after.add(one, 1, 2)
+        self.one.add(1, 2)
+        self.one.add(1)  # TypeError
+
+
+class Around:
+    first: "Inner"
+    second: type["Inner"]
+
+    class Inner(Slot):
+        pass
+
+    def go(self, one):
+        self.first.add(1, 2)
+        self.second.add(one, 1, 2)
+
+
+class Renamed:
+    kind = Slot
+    Slot = Slot()
+    after = Slot
+
+    def go(self, one):
+        self.kind.add(one, 1, 2)
+        self.Slot.add(1, 2)
+        self.Slot.add(1)  # TypeError
+        self.after.add(1, 2)
+        self.after.add(1)  # TypeError
+
+
+class Small(Box):
+    both = Slot()
+
+    def again(self, one):
+        self.kind.add(one, 1, 2)
+
+
+def elsewhere(one):
+    held.K.add(one, 1, 2)
+    held.K.add()  # TypeError
+    held.one.add(1, 2)
+    held.one.add(1)  # TypeError
+    held.one.add(one, 1, 2)  # TypeError
+
+
+def called_like_the_class():
+    Slot = slots.Slot()
+    Slot.add(1, 2)
+    Slot.add(1)  # TypeError
+    Slot.add(Slot, 1, 2)  # TypeError
+
+
+def either(flag, one):
+    if flag:
+        it = Slot
+    else:
+        it = Slot()
+    it.add(one, 1, 2)
+    it.add(1, 2)
+    it.add()  # TypeError
+
+
+def in_a_circle(one):
+    ring.add(1, 2)
+    ring.add(one, 1, 2)
+
+
+class Sub(Slot):
+    @classmethod
+    def twice(cls):
+        super().add(cls(), 1, 2)
+        super().add(1, 2)  # TypeError
+
+    @staticmethod
+    def thrice(one):
+        super(Sub, Sub).add(one, 1, 2)
+
+    def add(self, price, count):
+        return super().add(price, count)
+'''
+
+
+def test_a_receiver_is_what_its_name_is_bound_to(shop):
+    slot = "class Slot:\n    def add(self, price):\n        return price\n"
+    shop.write("shop/slot.py", slot)
+    shop.write("shop/held.py", "try:\n    from shop.slot import Slot as K\nexcept ImportError:\n    K = None\nfrom shop.slot import Slot\n\none = Slot()\n")
+    shop.write("shop/loop.py", "from shop.pool import ring\n")
+    shop.write("shop/pool.py", "from shop.loop import ring\n")
+    shop.write("shop/uses.py", RECEIVERS)
+    shop.commit("slot")
+    shop.write("shop/slot.py", slot.replace("price):", "price, count):"))
+    shop.commit("count")
+    told = {(e.path, e.line) for f in _by_rule(review(shop.path, "HEAD~1..HEAD"), "broken-call") for e in f.evidence}
+    assert told == {("shop/uses.py", n) for n, line in enumerate(RECEIVERS.splitlines(), 1) if "# TypeError" in line}
 
 
 def test_a_decorator_that_leads_through_very_much_code_stays_unread(shop):

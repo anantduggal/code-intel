@@ -14,6 +14,7 @@ from code_intel.models import Edge, Node
 from code_intel.review.libraries import IMPLICIT_CALLS, LIBRARIES, active, own_names
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.signatures import decorator_base
+from pipeline.checker import TIER as CHECKER
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context, Index
@@ -149,7 +150,8 @@ class _Sources:
 def _site(edge: Edge, body: _Body, name: str) -> ast.Call | None:
     """Only attribute a use when the graph and one exact expression agree."""
     meta = edge.metadata
-    if meta.get("resolution_tier") not in {"import_resolved", "same_file", "receiver_method"}:
+    tier = meta.get("resolution_tier")
+    if tier not in {"import_resolved", "same_file", "receiver_method"} and not (tier == CHECKER and edge.confidence == 1.0):
         return None
     line = meta.get("call_line")
     matches = []
