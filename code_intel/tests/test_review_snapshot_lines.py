@@ -6,8 +6,11 @@ import pickle
 import shutil
 import subprocess
 
+import pytest
+
 from code_intel.review import sources
-from code_intel.review.snapshot import Snapshot
+from code_intel.review.snapshot import Snapshot, SnapshotBuilder
+from code_intel.review.sources import WORKTREE
 
 
 def _side(git_repo, tmp_path) -> Snapshot:
@@ -82,3 +85,25 @@ def test_past_the_cap_idle_readers_close_and_one_in_use_stays_open(git_repo, tmp
         assert busy.proc.poll() is None and len(sources._READERS) <= sources.MAX_READERS + 1
     finally:
         busy.lock.release()
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+@pytest.mark.parametrize("seeded", [False, True], ids=["built whole", "built on the base"])
+def test_the_graph_of_open_edits_holds_nothing_that_the_user_hides_from_git(git_repo, flag, seeded):
+    repo = git_repo("shop")
+    repo.write("shop/login.py", 'def login(key="none"):\n    return key\n')
+    repo.write("shop/cart.py", "def total(items):\n    return sum(items)\n")
+    repo.commit("start")
+    repo.git("update-index", flag, "shop/login.py")
+    own = 'def login(key="my own password"):\n    return key\n\n\ndef mine():\n    return "my own password"\n'
+    repo.write("shop/login.py", own)
+    repo.write("shop/cart.py", "def total(items, rate):\n    return sum(items) * rate\n")
+    with SnapshotBuilder(repo.path) as sb:
+        snap = sb.at(WORKTREE, seed=sb.at("HEAD") if seeded else None)
+        names = {n.name for n in snap.graph.iter_nodes()}
+        assert {"login", "total"} <= names and "mine" not in names
+        assert "my own password" not in repr([vars(n) if hasattr(n, "__dict__") else n for n in snap.graph.iter_nodes()])
+        assert not [f for f in snap.root.rglob("*.py") if "my own password" in f.read_text()]
+        assert "items, rate" in (snap.root / "shop/cart.py").read_text()
+    assert snap.lines("shop/login.py") == ['def login(key="none"):', "    return key"]  # also when the copy is gone
+    assert snap.lines("shop/cart.py")[0] == "def total(items, rate):" and (repo.path / "shop/login.py").read_text() == own

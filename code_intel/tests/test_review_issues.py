@@ -1449,8 +1449,7 @@ def test_a_file_that_goes_away_while_the_review_starts_stops_nothing(git_repo, m
     repo.write("notes.py", NOTES.replace("return x\n", "return x + 1\n", 1))
     repo.write("fresh.py", "def fresh():\n    return 1\n")
     listed = snapshot.tracked_worktree(repo.path), linemap.new_files(repo.path)
-    for module in (snapshot, llm):
-        monkeypatch.setattr(module, "tracked_worktree", lambda _repo: [*listed[0], ".notes.py.swp"])
+    monkeypatch.setattr(snapshot, "tracked_worktree", lambda _repo: [*listed[0], ".notes.py.swp"])
     monkeypatch.setattr(llm, "new_files", lambda _repo: [*listed[1], ".notes.py.swp"])
     assert "+def fresh():" in llm.diff_text(repo.path, repo.head(), snapshot.WORKTREE)
     assert _files(backend.export_tree(repo.path, snapshot.WORKTREE, tmp_path / "out")) == ["fresh.py", "notes.py"]

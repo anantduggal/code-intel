@@ -31,7 +31,9 @@ $ code-intel review main...HEAD --no-model   # what the PR shows; also A..B, A (
 ```
 
 Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, `A` (the working tree against A,
-untracked files included), or nothing (uncommitted changes against `HEAD`). Output: `--format text|markdown|json`
+untracked files included), or nothing (uncommitted changes against `HEAD`). Files that git ignores are not
+read, and of a file whose changes you hide from git (`git update-index --skip-worktree` or `--assume-unchanged`) a review
+reads what git holds. Output: `--format text|markdown|json`
 (`json` is the `code-intel.review/1` report), `--fail-on blocker|major|minor|error|warning|never`, `--min-severity`,
 `--max-findings`, `--out`.
 Typed in a folder of the repository, it reviews the whole change, as at the top.
@@ -196,7 +198,8 @@ what the change touches (README, guides, ADRs and design notes, changelogs) and 
 functions and classes, all read at the base, in a section after the code facts. It can then judge the change against
 what the project says the code is for, its design as well as its behaviour. A doc shows intent, never a defect: an
 issue that cites only docs stays minor. `--docs-root DIR` (repeatable, implies `--docs-context`) also searches a folder
-of docs kept outside the repository. The JSON's `stats.docs_context` counts the passages found.
+of docs kept outside the repository; where it is in one, files that git ignores there are not read. The JSON's
+`stats.docs_context` counts the passages found.
 
 With `--docs-context` the answer also has DESIGN NOTES, at most 3: the design decisions the change makes. Each names
 the choice, the alternative it passes over, and why the choice fits or goes against what the project says (a cited

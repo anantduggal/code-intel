@@ -267,24 +267,12 @@ def agent_complete(tree: Path) -> Complete:
 
 def export_tree(repo: Path, sha: str, into: Path) -> Path:
     """The files of *repo* at *sha*, written under *into* (:func:`~code_intel.review.snapshot.extract`: no ``.git``, nothing of
-    the checkout's own state, no link that leads out). With uncommitted changes as the head, the checkout's files as they stand:
-    tracked and new ones, none that git ignores, none behind a link that leads out and none that cannot be read. Of a file whose
-    changes the user hides from git (``git update-index --skip-worktree``, ``--assume-unchanged``) it is what git holds. Raises on any other failure."""
-    from code_intel.review.snapshot import WORKTREE, extract, git, tracked_worktree  # not at the top: it loads the graph's code
-    from code_intel.review.sources import read_listed
+    the checkout's own state, no link that leads out). With uncommitted changes as the head, the checkout's files
+    (:func:`~code_intel.review.snapshot.lay_out`). Raises on any other failure."""
+    from code_intel.review.snapshot import WORKTREE, extract, lay_out  # not at the top: it loads the graph's code
 
     if sha == WORKTREE:
-        files = frozenset(tracked_worktree(repo))
-        # git ls-files, "-v": S is skip-worktree, a small letter assume unchanged
-        tags = (row.partition(" ") for row in str(git(repo, "ls-files", "-v", "-z")).split("\0") if row)
-        hidden = {name for tag, _, name in tags if tag == "S" or tag.islower()}
-        for name in files:
-            data = git(repo, "cat-file", "blob", f":./{name}", binary=True) if name in hidden else read_listed(repo, name, files)
-            if isinstance(data, bytes):  # None: it can be gone since, as an editor's own files
-                to = into / name
-                to.parent.mkdir(parents=True, exist_ok=True)
-                to.write_bytes(data)
-        return into
+        return lay_out(repo, into)
     extract(repo, sha, into, links=True)
     return into
 

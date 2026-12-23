@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from code_intel.review.preconditions import CallerView, caller_context
 from code_intel.review.python_sites import Sources
-from code_intel.review.snapshot import WORKTREE, git, tracked_worktree
+from code_intel.review.snapshot import WORKTREE, git, working_files
 from code_intel.review.sources import read_listed
 from code_intel.review.whole import about, room
 
@@ -143,7 +143,7 @@ def verdicts_for(
     """Check a batch. A rejection needs a quote from the candidate's block or the diff."""
     if views is None:
         views = _batch_sites(report, issues)
-    files = frozenset(tracked_worktree(repo)) if report.head_sha == WORKTREE else frozenset()
+    files = working_files(repo) if report.head_sha == WORKTREE else frozenset()
     blocks = [_candidate(n, i, repo, report, view, files) for n, (i, view) in enumerate(zip(issues, views, strict=True), 1)]
     named = {i.path for i in issues} | {c.path for i in issues for c in i.evidence}
     diff = about(diff, named, room(model))  # what the candidates speak of first, where a long change does not fit whole
