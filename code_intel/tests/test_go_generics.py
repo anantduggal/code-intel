@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
-from code_intel.tests.go_fixture import link_module
+from code_intel.tests.go_fixture import go_of_the_facts, link_module
 from pipeline.languages.go_std import read_release, std_declarations, std_name
 
 pytest.importorskip("tree_sitter_go")
@@ -127,19 +125,16 @@ def test_an_unknown_type_argument_gives_no_link(tmp_path: Path, body: str) -> No
     assert _calls(tmp_path, body) == []
 
 
-def test_the_standard_library_facts_are_those_of_the_installed_go() -> None:
-    go = shutil.which("go")
-    if go is None:
-        pytest.skip("no Go toolchain")
-    release = read_release(Path(subprocess.run([go, "env", "GOROOT"], capture_output=True, text=True, check=True).stdout.strip()))
+def test_the_standard_library_facts_are_those_of_their_release() -> None:
+    go = go_of_the_facts()
+    release = read_release(Path(go("env", "GOROOT").strip()))
     missing = {
         path: {(condition, line) for condition, lines in known.items() for line in lines.splitlines()}
         - {(condition, line) for condition, lines in release["packages"].get(path, {}).items() for line in lines.splitlines()}
         for path, known in std_declarations().items()
     }
     assert not any(missing.values()), "a declaration changed: write go_std.json again (see go_std.py)"
-    said = subprocess.run([go, "list", "-f", "{{.ImportPath}} {{.Name}}", "std"], capture_output=True, text=True, check=True).stdout
-    names = dict(line.split() for line in said.splitlines())
+    names = dict(line.split() for line in go("list", "-f", "{{.ImportPath}} {{.Name}}", "std").splitlines())
     assert {path: std_name(path) for path in std_declarations() if path in names} == {
         path: names[path] for path in std_declarations() if path in names
     }

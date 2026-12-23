@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.constants import EdgeType
-from code_intel.tests.go_fixture import RecordingGraph, link_module
+from code_intel.tests.go_fixture import RecordingGraph, go_of_the_facts, link_module
 from pipeline.dead_code import detect_dead_code
 from pipeline.languages.go import GO_BUILTINS
 from pipeline.languages.go_build import (
@@ -263,14 +263,11 @@ def test_whether_a_file_is_compiled_beside_another(condition: str, others: tuple
     assert compiled_beside(condition, others) is beside
 
 
-def test_the_platform_names_are_those_of_the_installed_go() -> None:
-    go = shutil.which("go")
-    if go is None:
-        pytest.skip("no Go toolchain")
-    out = {a: subprocess.run([go, *a.split()], capture_output=True, text=True, check=True).stdout for a in ("env GOROOT", "tool dist list")}
-    ports = [port.split("/") for port in out["tool dist list"].split()]
+def test_the_platform_names_are_those_of_the_release() -> None:
+    go = go_of_the_facts()
+    ports = [port.split("/") for port in go("tool", "dist", "list").split()]
     assert {system for system, _ in ports} <= KNOWN_OS and {arch for _, arch in ports} <= KNOWN_ARCH
-    written = (Path(out["env GOROOT"].strip()) / "src/internal/syslist/syslist.go").read_text()
+    written = (Path(go("env", "GOROOT").strip()) / "src/internal/syslist/syslist.go").read_text()
     lists = {
         name: frozenset(re.findall(r'"(\w+)":', body))
         for name, body in re.findall(r"var (\w+) = map\[string\]bool\{(.*?)\n\}", written, re.S)
@@ -278,38 +275,24 @@ def test_the_platform_names_are_those_of_the_installed_go() -> None:
     assert (lists["KnownOS"], lists["KnownArch"], lists["UnixOS"]) == (KNOWN_OS, KNOWN_ARCH, UNIX_OS)
 
 
-def test_the_predeclared_names_are_those_of_the_installed_go() -> None:
+def test_the_predeclared_names_are_those_of_the_release() -> None:
     """`builtin.go` declares them for the documentation, beside a few stand-ins that it says are for that alone."""
-    go = shutil.which("go")
-    if go is None:
-        pytest.skip("no Go toolchain")
-    root = subprocess.run([go, "env", "GOROOT"], capture_output=True, text=True, check=True).stdout.strip()
-    written = (Path(root) / "src/builtin/builtin.go").read_text()
+    written = (Path(go_of_the_facts()("env", "GOROOT").strip()) / "src/builtin/builtin.go").read_text()
     declared = {kind: set(re.findall(rf"^{kind} (\w+)", written, re.M)) for kind in ("type", "func")}
     assert {name for name in declared["type"] if name[:1].islower()} == GO_BASIC_TYPES and declared["func"] == GO_BUILTINS
     same = {name: " ".join(of.split()) for name, of in re.findall(r"^type (\w+) = (.+)$", written, re.M)}
     assert {name: of.replace("{}", " { }") for name, of in same.items()} == _TYPE_ALIASES
 
 
-def test_the_processor_settings_are_those_of_the_installed_go() -> None:
-    go = shutil.which("go")
-    if go is None:
-        pytest.skip("no Go toolchain")
-    out = {
-        a: subprocess.run([go, *a.split()], capture_output=True, text=True, check=True).stdout
-        for a in ("env GOROOT GOVERSION", "tool dist list")
-    }
-    root, version = out["env GOROOT GOVERSION"].split("\n")[:2]
-    if (release := re.search(r"go1\.(\d+)", version)) is None or int(release[1]) < 27:
-        pytest.skip("ARCH_SETTINGS is from Go 1.27; an older one has other settings for wasm")
-    for arch, system in {arch: system for system, arch in (port.split("/") for port in out["tool dist list"].split())}.items():
+def test_the_processor_settings_are_those_of_the_release() -> None:
+    go = go_of_the_facts()
+    for arch, system in {arch: system for system, arch in (port.split("/") for port in go("tool", "dist", "list").split())}.items():
         for value, tags in ARCH_SETTINGS.get(arch, {"": frozenset()}).items():
-            env = {**os.environ, "GOOS": system, "GOARCH": arch, "GO" + arch.upper().removesuffix("LE"): value}
-            asked = [go, "list", "-f", '{{join context.ToolTags " "}}', "unsafe"]
-            said = subprocess.run(asked, env=env, capture_output=True, text=True, check=True).stdout.split()
+            settings = {"GOOS": system, "GOARCH": arch, "GO" + arch.upper().removesuffix("LE"): value}
+            said = go("list", "-f", '{{join context.ToolTags " "}}', "unsafe", **settings).split()
             assert {tag for tag in said if not tag.startswith("goexperiment.")} == tags, (arch, value)
             assert all(build_rank(condition) == 1 for tag in tags for condition in (tag, f"!{tag}"))
-    written = (Path(root) / "src/internal/buildcfg/cfg.go").read_text()
+    written = (Path(go("env", "GOROOT").strip()) / "src/internal/buildcfg/cfg.go").read_text()
     # a level or an architecture that a newer Go adds is missing in ARCH_SETTINGS
     assert set(re.findall(r"invalid (GO\w+): (must be [^\"]*|must start with [^\"]*?),? and may", written)) == {
         ("GOARM", "must start with 5, 6, or 7"),

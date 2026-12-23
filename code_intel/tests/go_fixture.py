@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import subprocess
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
+
+import pytest
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.languages.base import RepoCtx
 from pipeline.languages.go import GoPlugin
+from pipeline.languages.go_std import FACTS
 from pipeline.symbol_table import SymbolTable
 
 
@@ -60,3 +68,23 @@ def link_module(root: Path, files: dict[str, str], module: str = "shop", needs: 
     for phase in (plugin.parse, plugin.resolve_imports, plugin.trace_calls):
         phase(graph, symtab, ctx)
     return graph
+
+
+def go_of_the_facts() -> Callable[..., str]:
+    """Runs the `go` command of the release that go_std.json is taken from, whichever is installed: any Go since 1.21 fetches the
+    release it is asked for (go.dev/ref/mod, "Go toolchains"). What the plug-in knows of Go is compared with that one alone."""
+    go, release = shutil.which("go"), json.loads(FACTS.read_text())["release"]
+    if go is None:
+        pytest.skip("no Go toolchain")
+
+    def run(*args: str, **settings: str) -> str:
+        env = {**os.environ, "GOTOOLCHAIN": release, **settings}
+        return subprocess.run([go, *args], env=env, capture_output=True, text=True, check=True).stdout
+
+    try:
+        found = run("env", "GOVERSION").strip()
+    except subprocess.CalledProcessError as e:
+        found = e.stderr.strip()[-200:]
+    if found != release:
+        pytest.skip(f"{release} is not installed and could not be fetched: {found}")
+    return run
