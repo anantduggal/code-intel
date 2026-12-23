@@ -199,6 +199,28 @@ def test_a_piece_that_nobody_read_is_named_with_its_lines(git_repo, monkeypatch)
     assert int(first) == 1 and 5 < int(last) < 100
 
 
+def test_a_file_that_takes_most_of_the_parts_is_named_before_anybody_is_asked(git_repo, monkeypatch):
+    """Each part is a call with its price: who added a long file that no person wrote can stop here and mark it."""
+    repo = git_repo("fixture")
+    repo.write("a.py", "x = 1\n")
+    repo.commit("before")
+    repo.write("a.py", "x = 2\n")
+    repo.write("rows.json", '{"a": 1}\n' * 600)
+    repo.commit("after")
+    monkeypatch.setattr(llm, "room", lambda _model: SIZE)
+    said: list[str] = []
+
+    def reads(_prompt: str, _model: str) -> str:
+        assert said
+        return '{"issues": []}'
+
+    issues_pass(repo.path, _report(repo), reads, facts=False, say=said.append)
+    parts = int(re.search(r"in (\d+) parts", said[0])[1])  # type: ignore[index]
+    assert parts > 5 and said[1:] == [  # a.py has a part of its own
+        f"rows.json alone is in {parts - 1} of them; if no person wrote it, `rows.json linguist-generated` in .gitattributes leaves it out"
+    ]
+
+
 def test_the_pieces_of_a_long_deleted_file_are_told_its_old_lines(git_repo):
     repo = git_repo("gone")
     repo.write("a.py", _module("a", 400))
@@ -249,20 +271,6 @@ def test_of_a_line_longer_than_a_question_the_beginning_is_read_and_what_follows
     got = split(repo.path, "HEAD", _diff(repo), 600)
     assert all(len(part) <= 600 for part in got.parts) and "+b('zzz" in "".join(got.parts) and "+c()" in "".join(got.parts)
     assert got.unread == {"app.min.js": "a line of it is longer than a question holds: only its beginning was read"}
-
-
-def test_a_long_new_file_of_data_costs_no_question_of_its_own_and_is_named(git_repo):
-    repo = git_repo("data")
-    repo.write("a.py", "x = 1\n")
-    repo.commit("before")
-    repo.write("a.py", "x = 2\n")
-    repo.write("rows.csv", "1,2,3\n" * 5_000)
-    repo.write("small.csv", "4,5,6\n" * 60)
-    repo.commit("after")
-    got = split(repo.path, "HEAD", _diff(repo), 5_000)
-    [part] = got.parts
-    assert "+x = 2" in part and part.count("+1,2,3") == whole.SAMPLE and part.count("+4,5,6") == 60
-    assert got.unread == {"rows.csv": "data longer than a question holds: only its beginning was read"}
 
 
 LOCK = "".join(f'"p{n}": "{n}.0.0",\n' for n in range(20_000))
@@ -324,25 +332,27 @@ def test_a_git_that_reads_no_attributes_of_a_commit_reads_those_of_the_folder(gi
     }
 
 
-def test_what_is_data_and_what_is_a_lock_file_comes_from_the_list_that_github_goes_by():
-    kinds = tomllib.loads(Path(whole.__file__).with_name("linguist.toml").read_text())
-    assert kinds["source"].endswith(f"/tree/v{kinds['version']}/lib/linguist")
+def test_what_is_a_lock_file_comes_from_the_list_that_github_goes_by():
+    listed = tomllib.loads(Path(whole.__file__).with_name("linguist.toml").read_text())
+    assert listed["source"].endswith(f"/tree/v{listed['version']}/lib/linguist")
     assert {"package-lock.json", "yarn.lock", "go.sum", "cargo.lock", "uv.lock", "gemfile.lock"} <= whole.LOCK_FILES
-    data = {
-        path: whole._is_data(path) for path in ("a/rows.CSV", "x.json", ".eslintrc", "k8s.yaml", "a.py", "a.ts", "a.rs", "dump.sql", "a.md")
-    }
-    assert [path for path, is_data in data.items() if is_data] == ["a/rows.CSV", "x.json", ".eslintrc", "k8s.yaml"]
 
 
-def test_configuration_that_fits_is_read_whole_and_one_that_does_not_is_named(git_repo):
-    repo = git_repo("conf")
-    repo.write("a.py", "x = 1\n")
+@pytest.mark.parametrize("name", ["app.toml", "app.graphql", "app.proto", "deploy.yaml", "rows.csv", "a.sql", "uv.lock"])
+@pytest.mark.parametrize("says", ["", " -linguist-generated"])
+def test_the_format_of_a_long_file_does_not_decide_that_it_is_left_out(git_repo, name, says):
+    """Of a long file in one of GitHub's data formats only the first fifty lines were read: a schema or a configuration that a
+    person wrote lost the rest. `-linguist-generated` is how a project says that a person wrote a file, also one named like a lock."""
+    if name == "uv.lock" and not says:
+        return
+    repo = git_repo("own")
+    repo.write(".gitattributes", f"{name}{says}\n")
     repo.commit("before")
-    repo.write("deploy.yaml", "".join(f"key_{n}: {n}\n" for n in range(300)))
+    repo.write(name, "".join(f"field_{n} = {n}\n" for n in range(300)) + "THE_LAST_FIELD\n")
     repo.commit("after")
-    diff = _diff(repo)
-    assert split(repo.path, "HEAD", diff, len(diff)).parts == [diff]
-    assert list(split(repo.path, "HEAD", diff, len(diff) // 2).unread) == ["deploy.yaml"]
+    got = split(repo.path, "HEAD", _diff(repo), 800)
+    assert not got.unread and "THE_LAST_FIELD" in got.parts[-1]
+    assert _changed(got.parts) == _changed([_diff(repo)])
 
 
 def test_a_change_of_nothing_but_a_lock_file_is_read_where_it_fits_and_nobody_is_asked_about_nothing(git_repo, monkeypatch):

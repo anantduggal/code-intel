@@ -678,6 +678,10 @@ def issues_pass(
         return Drafts(asked=False)
     if len(whole.parts) > 1:
         say(f"this change is long: {model} reads it in {len(whole.parts)} parts, each asked by itself")
+        for path in dict.fromkeys(path for paths in whole.paths for path in paths):
+            if (held := sum(path in paths for paths in whole.paths)) > 1:
+                mark = f"`{path} linguist-generated` in .gitattributes leaves it out"
+                say(f"{path} alone is in {held} of them; if no person wrote it, {mark}")
     # code-intel's review_context answer, in every prompt with code-intel (the plain control gets none)
     flags, flag_count = review_context_block(report) if facts else ("", 0)
     # the changed files the graph lacks, whole: what the model reviews them from (the plain control: the diff alone)

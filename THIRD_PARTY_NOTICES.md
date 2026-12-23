@@ -74,7 +74,7 @@ SOFTWARE.
 - Fonts (SIL Open Font License 1.1, bundled as woff/woff2 so nothing is fetched at runtime): Inter (latin subset,
   weights 400-700, via @fontsource/inter) and JetBrains Mono (latin subset, 400/500, via @fontsource/jetbrains-mono).
 
-## github-linguist: which files are data and which are lock files
+## github-linguist: which files are lock files
 
 - File: `code_intel/review/linguist.toml` (names taken from `lib/linguist/languages.yml` and `lib/linguist/generated.rb` by
   `tools/linguist_formats.py`)

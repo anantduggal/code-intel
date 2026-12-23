@@ -9,9 +9,9 @@ wrote is left out:
   longer than a part is cut before a definition. Each part is a question of its own, and all are asked at the same time
   (:func:`code_intel.review.llm.issues_pass`). Each says which files the other parts change, and at which definitions.
 - **Not written by a person.** Lock files (:data:`LOCK_FILES`) and what the project itself marks as generated
-  (``linguist-generated`` in ``.gitattributes``) come last. They are read where the last part has room, and else named.
-- **Longer than a model holds, and no code.** Of a file of data that alone is longer than a part, and of a line that is,
-  the beginning is read, and the review names the file.
+  (``linguist-generated`` in ``.gitattributes``) come last. They are read where the last part has room, and else named. A
+  file's format says nothing of who wrote it: a long file of any other name is read whole.
+- **A line longer than a part.** Its beginning is read, and the review names the file.
 """
 
 from __future__ import annotations
@@ -25,11 +25,8 @@ from code_intel.review.linemap import parse_unified
 from code_intel.review.price import load_prices
 from code_intel.review.snapshot import WORKTREE, git
 
-#: What is data and what is a lock file, in lower case, as GitHub tells them (github-linguist).
-_KINDS = tomllib.loads(Path(__file__).with_name("linguist.toml").read_text(encoding="utf-8"))
-LOCK_FILES = frozenset(_KINDS["lock"])
-_DATA, _DATA_NAMES = tuple(_KINDS["data"]), frozenset(_KINDS["data_names"])
-SAMPLE = 50  # the first lines of a file of data that alone is longer than a part: enough to see what a record looks like
+#: The names of lock files, in lower case, as GitHub knows them (github-linguist).
+LOCK_FILES = frozenset(tomllib.loads(Path(__file__).with_name("linguist.toml").read_text(encoding="utf-8"))["lock"])
 #: One part in how many of what a model holds is for the change. A review looks up about twice as much as the change is long
 #: (36 reviews of 12 changes), and keeps its question, the answers of its tools and its own text in one conversation.
 SHARE = 4
@@ -102,11 +99,7 @@ def split(repo: Path, head_sha: str, diff: str, size: int, opens_files: bool = F
     for file in files:
         if file.path in tools:
             continue
-        pieces = _pieces(file.text, size)
-        if len(pieces) > 1 and _is_data(file.path):
-            pieces = [_beginning(file.text)]
-            out.unread[file.path] = "data longer than a question holds: only its beginning was read"
-        for text in pieces:
+        for text in _pieces(file.text, size):
             if len(text) > size:  # one line is longer than all that a question holds
                 text = text[: size - 80] + "\n\\ this line goes on, and is not shown here to its end\n"
                 out.unread[file.path] = "a line of it is longer than a question holds: only its beginning was read"
@@ -202,19 +195,6 @@ def _pieces(text: str, size: int) -> list[str]:
 def _rows(text: str) -> list[str]:
     """The lines of a diff with their ends. Only a line feed ends one: Python's ``splitlines`` also cuts at a form feed and others."""
     return [row for row in re.split(r"(?<=\n)", text) if row]
-
-
-def _is_data(path: str) -> bool:
-    name = PurePosixPath(path).name.lower()
-    return name in _DATA_NAMES or name.endswith(_DATA)
-
-
-def _beginning(text: str) -> str:
-    """The head of a file's diff and the first lines of its first hunk."""
-    head, *hunks = re.split(r"(?m)^(?=@@ )", text)
-    first, *rows = _rows(hunks[0])
-    m = _HUNK.match(first)
-    return head + (_as_hunk(int(m[1]), int(m[2]), m[3], rows[:SAMPLE]) if m else "")
 
 
 def _as_hunk(old: int, new: int, place: str, rows: list[str]) -> str:

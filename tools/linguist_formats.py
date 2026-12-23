@@ -1,10 +1,10 @@
-"""Write code_intel/review/linguist.toml from github-linguist's own files, so that nobody keeps a list of endings by hand.
+"""Write code_intel/review/linguist.toml from github-linguist's own files, so that nobody keeps a list of lock files by hand.
 
     curl -O https://raw.githubusercontent.com/github-linguist/linguist/v9.8.2/lib/linguist/languages.yml   (and generated.rb)
     python tools/linguist_formats.py 9.8.2 languages.yml generated.rb > code_intel/review/linguist.toml
 
-data: the endings and file names that belong to formats of "type: data" alone; one that a programming language, a markup or a prose
-format shares (.ts, .rs, .sql) is left out. lock: the file names in the methods of generated.rb that are called ..._lock?, and the names of data that end in .lock or .sum.
+lock: the file names in the methods of generated.rb that are called ..._lock?, and those that languages.yml lists under formats of
+"type: data" alone and that end in .lock or .sum.
 """
 
 from __future__ import annotations
@@ -15,17 +15,15 @@ from collections import defaultdict
 from pathlib import Path
 
 
-def formats(languages: str) -> tuple[list[str], list[str]]:
-    kinds: dict[str, dict[str, set[str]]] = {"extensions": defaultdict(set), "filenames": defaultdict(set)}
+def data_names(languages: str) -> list[str]:
+    seen: dict[str, set[str]] = defaultdict(set)
     for block in re.split(r"(?m)^(?=\S[^\n]*:\n  )", languages):
         if (kind := re.search(r"(?m)^  type: (\w+)", block)) is None:
             continue
-        for key, seen in kinds.items():
-            listed = re.search(rf"(?m)^  {key}:\n((?:  - .*\n)+)", block)
-            for name in re.findall(r'(?m)^  - "?([^"\n]+)"?$', listed[1]) if listed else ():
-                seen[name.lower()].add(kind[1])
-    endings, names = (sorted(n for n, k in seen.items() if k == {"data"}) for seen in kinds.values())
-    return endings, names
+        listed = re.search(r"(?m)^  filenames:\n((?:  - .*\n)+)", block)
+        for name in re.findall(r'(?m)^  - "?([^"\n]+)"?$', listed[1]) if listed else ():
+            seen[name.lower()].add(kind[1])
+    return sorted(name for name, kinds in seen.items() if kinds == {"data"})
 
 
 def locks(generated: str, names: list[str]) -> list[str]:
@@ -43,19 +41,18 @@ def locks(generated: str, names: list[str]) -> list[str]:
 
 
 def main(version: str, languages: Path, generated: Path) -> None:
-    endings, names = formats(languages.read_text(encoding="utf-8"))
-    print("# What is data and what is a lock file, in lower case, by github-linguist (MIT), which GitHub itself goes by.")
+    names = data_names(languages.read_text(encoding="utf-8"))
+    print("# The names of lock files, in lower case, by github-linguist (MIT), which GitHub itself goes by.")
     print("# Written by tools/linguist_formats.py, which says how; do not edit.")
     print(f'version = "{version}"\nsource = "https://github.com/github-linguist/linguist/tree/v{version}/lib/linguist"')
-    for key, rows in (("data", endings), ("data_names", names), ("lock", locks(generated.read_text(encoding="utf-8"), names))):
-        print(f"{key} = [")
-        line = "   "
-        for row in rows:
-            if len(line) + len(row) > 130:
-                print(line)
-                line = "   "
-            line += f' "{row}",'
-        print(f"{line}\n]")
+    print("lock = [")
+    line = "   "
+    for name in locks(generated.read_text(encoding="utf-8"), names):
+        if len(line) + len(name) > 130:
+            print(line)
+            line = "   "
+        line += f' "{name}",'
+    print(f"{line}\n]")
 
 
 if __name__ == "__main__":
