@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from pipeline.frameworks import routes, tsast
-from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit
+from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit, Ways
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.tsindex import LANG, ts_index
 
@@ -371,38 +371,39 @@ class ExpressPlugin(BaseFrameworkPlugin):
         name = scan.same.get(target[1], target[1])
         return (target[0], name) if name in scan.objects else None
 
-    def _prefixes(self, ctx: FrameworkCtx) -> dict[Obj, list[tuple[str, bool]]]:
-        """Router object -> [(prefix, prefix unresolved?)]."""
+    def _prefixes(self, ctx: FrameworkCtx) -> dict[Obj, dict[tuple[str, bool], tuple[str, ...]]]:
+        """Router object -> (prefix, prefix unresolved?) -> the files of the tests that alone serve it there."""
         scans = self._scans(ctx)
-        children: dict[Obj, list[tuple[str, Obj]]] = defaultdict(list)
-        mounted: set[Obj] = set()
+        children: dict[Obj, list[tuple[str, Obj, str]]] = defaultdict(list)
+        mounted: dict[Obj, bool] = {}  # -> whether only tests mount it
         for fp, scan in scans.items():
             for parent, prefix, expr, _line in scan.mounts:
                 child = self._child_obj(ctx, fp, scans, expr)
                 if child is not None and child != (fp, parent):
-                    children[(fp, parent)].append((prefix, child))
-                    mounted.add(child)
-        out: dict[Obj, list[tuple[str, bool]]] = defaultdict(list)
+                    children[(fp, parent)].append((prefix, child, ctx.loaded_by_tests(fp)))
+                    mounted[child] = mounted.get(child, True) and bool(ctx.loaded_by_tests(fp))
+        out: dict[Obj, Ways[tuple[str, bool]]] = defaultdict(Ways)
         objs = [(fp, o) for fp, scan in scans.items() for o in sorted(scan.objects)]
-        roots = [o for o in objs if o not in mounted]
-        queue = deque()
-        for o in roots:
-            # an app, or anything with routes or mounts that nothing mounts: served at "/" (a bare Router() is
-            # likely mounted somewhere this pass cannot see, so its paths are marked)
-            unknown = o[1] not in scans[o[0]].apps
-            out[o].append(("", unknown))
-            queue.append((o, "", unknown))
-        while queue:
-            o, pre, unknown = queue.popleft()
-            for prefix, child in children.get(o, ()):
-                item = (routes.join(pre, prefix) if pre or prefix else "", unknown)
-                if len(out[child]) < _MAX_PREFIXES and item not in out[child]:
-                    out[child].append(item)
-                    queue.append((child, *item))
+        # what the application serves comes first: many tests that mount a router leave it its places
+        queue: deque[tuple[Obj, str, bool, str]] = deque()
+        of_tests: deque[tuple[Obj, str, bool, str]] = deque()
+        for o in objs:
+            is_app, test = o[1] in scans[o[0]].apps, ctx.loaded_by_tests(o[0])
+            if o not in mounted or (is_app and mounted[o] and not ctx.test(o[0])):
+                # an app, or anything with routes or mounts that nothing mounts: served at "/" (a bare Router() is likely mounted
+                # somewhere this pass cannot see, and so is an app that only tests are seen to mount: its paths are marked)
+                (of_tests if test else queue).append((o, "", not is_app or o in mounted, test))
+        while queue or of_tests:
+            o, pre, unknown, test = (queue or of_tests).popleft()
+            if not out[o].add((pre, unknown), test, _MAX_PREFIXES):
+                continue
+            for prefix, child, in_a_test in children.get(o, ()):
+                at = routes.join(pre, prefix) if pre or prefix else ""
+                (of_tests if test or in_a_test else queue).append((child, at, unknown, test or in_a_test))
         for o in objs:  # a mount cycle nothing outside reaches
             if not out[o]:
-                out[o].append(("", True))
-        return out
+                out[o].add(("", True), ctx.loaded_by_tests(o[0]), _MAX_PREFIXES)
+        return {o: ways.places() for o, ways in out.items()}
 
     # -- endpoints / alive ---------------------------------------------------------------------------------
 
@@ -414,7 +415,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
         prefixes = self._prefixes(ctx)
         for fp, scan in scans.items():
             for obj, rlist in scan.routes.items():
-                for prefix, unknown in prefixes.get((fp, obj), [("", True)]):
+                for (prefix, unknown), tests in prefixes[fp, obj].items():
                     for r in rlist:
                         # router.get("/") under app.use("/orders", router) serves /orders
                         full = (prefix if r.path in ("/", "") else routes.join(prefix, r.path)) if prefix else r.path
@@ -428,9 +429,8 @@ class ExpressPlugin(BaseFrameworkPlugin):
                             if routes.match_key(path) in seen:
                                 continue
                             seen.add(routes.match_key(path))
-                            yield EndpointHit(
-                                r.method, path, handler.id if handler else None, fp, r.line, self.id, meta, sure=idx.is_sure(r.handler)
-                            )
+                            sure = idx.is_sure(r.handler)
+                            yield EndpointHit(r.method, path, handler.id if handler else None, fp, r.line, self.id, meta, sure, tests)
 
     def path_texts(self, ctx: FrameworkCtx) -> dict[str, set[tuple[int, str]]]:
         """But for the prefix of what is no router of the project: ``app.use("/orders", createProxyMiddleware())`` asks for the path elsewhere."""

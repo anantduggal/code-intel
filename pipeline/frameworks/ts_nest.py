@@ -263,9 +263,8 @@ class NestPlugin(BaseFrameworkPlugin):
                             out = (None, key) in excluded or (verb, key) in excluded
                             full = own if out else routes.join(gprefix, cpath, mpath)
                         meta["raw_path"] = full
-                        yield EndpointHit(
-                            verb, routes.canonical(full, "colon"), handler.id if handler else None, c.file, line, self.id, meta
-                        )
+                        path, tests = routes.canonical(full, "colon"), tuple(filter(None, [ctx.test(c.file)]))  # a test's own controller
+                        yield EndpointHit(verb, path, handler.id if handler else None, c.file, line, self.id, meta, tests=tests)
 
     def alive(self, ctx: FrameworkCtx) -> dict[str, str]:
         roots: dict[str, str] = {}
