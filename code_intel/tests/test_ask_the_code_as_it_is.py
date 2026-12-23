@@ -229,26 +229,28 @@ def test_no_question_waits_for_a_language_whose_update_takes_long(
 
 
 @pytest.mark.parametrize("why", ["a setting", "another version"])
-@pytest.mark.parametrize("edit", ["in Go", "what a tsconfig extends"])
-def test_a_question_that_builds_the_whole_graph_leaves_no_edit_out(
-    repo: Repo, monkeypatch: pytest.MonkeyPatch, edit: str, why: str
-) -> None:
-    repo.write("web/tsconfig.json", '{"extends": "../out/base.json"}\n')
-    repo.write("web/more.ts", "import { total } from '@/cart'\n\nexport function more() {\n  return total()\n}\n")
-    repo.write(".gitignore", ".code-intel/\nout/\n")
+def test_a_question_that_builds_the_whole_graph_leaves_no_edit_out(repo: Repo, monkeypatch: pytest.MonkeyPatch, why: str) -> None:
     _with_go_and_rust(repo)
-    if edit == "in Go":
-        repo.write("more.go", "package shop\n\nfunc More() int { return Total() }\n")
-    else:
-        repo.write("out/base.json", '{"compilerOptions": {"baseUrl": "../web", "paths": {"@/*": ["./*"]}}}\n')
-    symbol, more = ("cart.go:Total", "More") if edit == "in Go" else ("web/cart.ts:total", "more")
-    assert more not in _callers(symbol) and "the answer has it as before" in _stderr(symbol)
+    repo.write("more.go", "package shop\n\nfunc More() int { return Total() }\n")
+    symbol = "cart.go:Total"
+    assert "More" not in _callers(symbol) and "the answer has it as before" in _stderr(symbol)
     if why == "a setting":
         repo.write(".code-intel.toml", '[dead_code]\nroots = ["shop.cart.total"]\n')
     else:
         monkeypatch.setattr(code_intel, "__version__", "the next one")
-    assert more in _callers(symbol)
+    assert "More" in _callers(symbol)
     assert _stderr(symbol) == ""
+
+
+def test_a_question_waits_for_what_a_tsconfig_extends_also_where_git_ignores_it(repo: Repo) -> None:
+    repo.write("web/tsconfig.json", '{"extends": "../out/base.json"}\n')
+    repo.write("web/more.ts", "import { total } from '@/cart'\n\nexport function more() {\n  return total()\n}\n")
+    repo.write(".gitignore", ".code-intel/\nout/\n")
+    _with_go_and_rust(repo)
+    assert "more" not in _callers("web/cart.ts:total")
+    repo.write("out/base.json", '{"compilerOptions": {"baseUrl": "../web", "paths": {"@/*": ["./*"]}}}\n')
+    assert "more" in _callers("web/cart.ts:total")
+    assert _stderr("web/cart.ts:total") == ""
 
 
 def test_no_question_waits_for_a_module_of_go_that_was_downloaded(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -286,6 +288,17 @@ def test_no_question_builds_the_whole_graph_where_that_takes_long(repo: Repo, mo
     repo.commit("change")
     _no_build(monkeypatch)
     assert _callers("shop/cart.py:total") == {"order"}
+
+
+def test_a_question_waits_for_a_setting_that_moves_an_import_of_typescript(repo: Repo) -> None:
+    leads_to = '{"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["%s/*"]}}}\n'
+    repo.write("tsconfig.json", leads_to % "web")
+    repo.write("web/sheet.ts", "import { total } from '@/cart'\n\nexport function sheet() {\n  return total()\n}\n")
+    _with_go_and_rust(repo)
+    assert _callers("web/cart.ts:total") == {"page", "sheet"}
+    repo.write("tsconfig.json", leads_to % "other")
+    assert _callers("web/cart.ts:total") == {"page"}
+    assert json.loads((_db(repo).parent / "freshness.jsonl").read_text().splitlines()[-1])["incremental"]
 
 
 def test_nothing_is_built_while_nothing_changes(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:

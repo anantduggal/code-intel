@@ -195,6 +195,9 @@ def test_no_stage_reads_a_repository_file_the_next_update_does_not_watch(tmp_pat
     assert direct == {}  # a noted name read past the helper may be noted for the wrong kind of stage
     assert seen.listings <= LISTS_FOLDERS
     assert {"pyproject.toml", "AGENTS.md", "go.mod", "Cargo.toml", "packages/web/base.json"} <= known.keys()  # they were read
+    settings = ("package.json", "tsconfig.json", "pnpm-workspace.yaml", "packages/web/base.json")
+    assert {path for path in settings if manifest.looked_for.links.reads(path)} == set()  # else each edit of one is a full build
+    assert all(manifest.looked_for.ts_imports.reads(path) for path in settings)
 
 
 def test_what_was_looked_for_is_found_by_name_ending_or_module() -> None:

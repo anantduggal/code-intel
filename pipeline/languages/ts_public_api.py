@@ -22,6 +22,7 @@ from collections.abc import Collection
 from typing import TYPE_CHECKING, Any
 
 from code_intel.constants import EdgeType, NodeKind
+from pipeline import repo_files
 from pipeline.languages.ts_calls import Module, _text, _unwrap
 
 if TYPE_CHECKING:
@@ -33,6 +34,7 @@ ROOT, KEEPS = "dead_code_root", "dead_code_refs"
 GIVEN = "alive_public_api: given to the users of "
 
 
+@repo_files.ts_import_lookup
 def mark_public_api(tracer: TsCallTracer) -> int:
     """Mark what the packages of the repository give their users, in place of the marks that are there. Returns how many."""
     graph = tracer.graph

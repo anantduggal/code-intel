@@ -93,6 +93,7 @@ class ModuleResolver:
         self._outside: dict[tuple[str, str], bool] = {}  # (specifier, folder) -> whether it is a package
         self._layouts: dict[str, tuple[list[tuple[str, str]], list[str]]] = {}
 
+    @repo_files.ts_import_lookup
     def resolve(self, specifier: str, importing: str, loaded_by: str | None = None) -> Resolved | None:
         """*loaded_by* is ``require`` for a call of it, ``import`` for ``import()``, None for an import statement."""
         folder = posixpath.dirname(importing)
@@ -103,6 +104,7 @@ class ModuleResolver:
             self._found[key] = self._resolve(specifier, folder, loaded_by)
         return self._found[key]
 
+    @repo_files.ts_import_lookup
     def is_package(self, specifier: str, importing: str) -> bool:
         """Whether a specifier that leads to no file here means a package from outside, or a module of Node.
         A package of this repository of which the entry is not found does not. What an alias or a ``baseUrl`` of the tsconfig
@@ -123,6 +125,13 @@ class ModuleResolver:
             return True
         return self._depends_on(name[0], folder)
 
+    def of_settings(self, question: str, text: str, importing: str) -> bool | list[str]:
+        """The answer to one of three questions about a text that is no import. A file notes what it asked, and an update asks it again."""
+        if question == "package":
+            return self.is_dependency(text, importing)
+        return self.places(text, importing) if question == "places" else self.sources_of(text)
+
+    @repo_files.ts_import_lookup
     def is_dependency(self, specifier: str, importing: str) -> bool:
         """Whether a specifier means a module of Node, or a package from outside that a package.json around the file names."""
         name, folder = _PACKAGE.match(specifier), posixpath.dirname(importing)
@@ -132,6 +141,7 @@ class ModuleResolver:
         named = (package.get(field) for _, package in self._around(folder) for field in _DEPENDENCIES)
         return any(isinstance(packages, dict) and name in packages for packages in named)
 
+    @repo_files.ts_import_lookup
     def places(self, specifier: str, importing: str) -> list[str]:
         """The paths that the project's own names for its folders give a specifier, whether or not a file is there: ``paths`` and
         ``baseUrl`` of the tsconfig, ``imports`` of the package.json, a package of the repository."""
@@ -280,10 +290,6 @@ class ModuleResolver:
             package = self._package(parent)
             if package and ("name" in package or any(d in package for d in _DEPENDENCIES)):
                 yield parent, package
-
-    def app_of(self, file: str) -> str:
-        """The folder of the package a file belongs to, "" for the root or when it belongs to none."""
-        return next(self._around(posixpath.dirname(file)), ("",))[0]
 
     def _scope(self, folder: str) -> tuple[str, dict[str, Any] | None]:
         """The nearest package.json and its folder: it says how files are loaded, and what ``#names`` mean."""
@@ -548,14 +554,16 @@ class ModuleResolver:
             self._layouts[home] = outputs, sorted(sources)
         return self._layouts[home]
 
+    @repo_files.ts_import_lookup
     def sources_of(self, path: str) -> list[str]:
         """The path among the sources of one into a folder that a tsconfig writes to: src/shop/*.js for dist/shop/*.js. It may be a glob."""
         home = next(self._around(posixpath.dirname(path)), ("", {}))[0]
         inside = path[len(home) + 1 :] if home else path
         return [posixpath.join(source, inside[len(out) + 1 :]) for out, source in self._layout(home)[0] if inside.startswith(f"{out}/")]
 
+    @repo_files.ts_import_lookup
     def package_around(self, path: str) -> str:
-        """The folder of the package that a file belongs to."""
+        """The folder of the package that a file belongs to, "" for the root or when it belongs to none."""
         return next((home for home, _ in self._around(posixpath.dirname(path))), "")
 
 

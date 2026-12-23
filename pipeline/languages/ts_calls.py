@@ -27,11 +27,11 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict, overload
 
 from tree_sitter import Node
 
-from code_intel.constants import GIVEN, LOADS, EdgeType, NodeKind
+from code_intel.constants import ASKED_OF_SETTINGS, GIVEN, LOADS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
 from code_intel.models import Node as GraphNode
@@ -268,6 +268,7 @@ class TsCallTracer:
         self.requests = Requests(self)
         self.loads = Loads(self)
         self.given = Given(self)
+        self._asked: dict[str, dict[tuple[str, str], bool | list[str]]] = {}  # file -> what ASKED_OF_SETTINGS says of it
 
     # -- modules ---------------------------------------------------------------------------------------------------
 
@@ -1445,8 +1446,22 @@ class TsCallTracer:
         self._link_constructors()
         link_dispatch(self.graph)
         self.given.finish()
-        place_requests(self.graph, files, self.requests.found, {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found})
+        asked = {path: [[*question, answer] for question, answer in sorted(those.items())] for path, those in self._asked.items()}
+        notes = {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found, ASKED_OF_SETTINGS: asked}
+        place_requests(self.graph, files, self.requests.found, notes)
         return added
+
+    @overload
+    def of_settings(self, path: str, question: Literal["package"], text: str) -> bool: ...
+
+    @overload
+    def of_settings(self, path: str, question: Literal["places", "sources"], text: str) -> list[str]: ...
+
+    def of_settings(self, path: str, question: str, text: str) -> bool | list[str]:
+        """An answer of the project's settings about a text in the file that is walked: noted, for an update to ask again."""
+        answer = self.resolver.of_settings(question, text, path.removeprefix("frontend/"))
+        self._asked.setdefault(path, {})[question, text] = answer
+        return answer
 
     def _walk(self, m: Module) -> _Walker:
         self.walked.add(m.path)
