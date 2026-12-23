@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from collections.abc import Iterable, Set
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from pipeline.frameworks import routes, tsast
 from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit
@@ -75,9 +75,9 @@ class ExpressPlugin(BaseFrameworkPlugin):
     # -- per-file scan -------------------------------------------------------------------------------------
 
     def _scans(self, ctx: FrameworkCtx) -> dict[str, _FileScan]:
-        cached = ctx.__dict__.get("_express_scans")
+        cached = ctx.file_cache.scans.get(self.id)
         if cached is not None:
-            return cached
+            return cast(dict[str, _FileScan], cached)
         idx = ts_index(ctx)
         out: dict[str, _FileScan] = {}
         for fp in ctx.files(LANG):
@@ -107,7 +107,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
                         grew = True
             if not grew:
                 break
-        ctx.__dict__["_express_scans"] = out
+        ctx.file_cache.scans[self.id] = out
         return out
 
     def _scan(self, ctx: FrameworkCtx, fp: str, extra_objects: Set[str] = frozenset()) -> _FileScan:

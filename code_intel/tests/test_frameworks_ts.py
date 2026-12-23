@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import subprocess
 import textwrap
+from collections.abc import Set
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,8 @@ from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph_diff import load_graph
 from pipeline.frameworks import routes
+from pipeline.frameworks.context import FrameworkCtx
+from pipeline.frameworks.ts_express import ExpressPlugin
 
 _GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
 
@@ -322,6 +325,29 @@ def test_nest_enum_paths_prefix_exclusions_and_unreadable_paths(tmp_path: Path) 
         ("GET", "/status"),  # controller path unreadable: method path only, flagged
     }  # @Get(computedPath()) has no readable path: no route
     assert _meta(graph, "endpoint:GET:/status")["prefix_dynamic"] is True
+
+
+def test_a_build_looks_for_express_routes_in_a_file_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    looked: list[str] = []
+    scan = ExpressPlugin._scan
+
+    def noted(self: ExpressPlugin, ctx: FrameworkCtx, fp: str, extra_objects: Set[str] = frozenset()) -> object:
+        looked.append(fp)
+        return scan(self, ctx, fp, extra_objects)
+
+    monkeypatch.setattr(ExpressPlugin, "_scan", noted)
+    app = """
+        import express from "express";
+        function guard(req, res, next) { next(); }
+        function list(req, res) { res.end(); }
+        const app = express();
+        app.use(guard);
+        app.get("/orders", list);
+    """
+    graph = _build(tmp_path, {"src/app.ts": app, "src/other.ts": 'import express from "express";\nexport const text = "none";\n'})
+    assert ("GET", "/orders") in _routes(graph)
+    assert "middleware" in _status(graph, f"{F}src/app.ts:guard:Function")[1]
+    assert sorted(looked) == [f"{F}src/app.ts", f"{F}src/other.ts"]
 
 
 def test_express_imported_by_path_from_its_own_package(tmp_path: Path) -> None:
