@@ -55,6 +55,17 @@ else:  # both sides building at once, each in its own process: stand-ins that ne
         return sha, proc, work
 
     snapshot.SnapshotBuilder._start_side = start_side
+    if sys.argv[3] == "ending":  # the stop comes again while the first side is being ended
+        import os, signal
+        wait = subprocess.Popen.wait
+
+        def stopped_again(self, *args, **kwargs):
+            if self.pid in started:
+                subprocess.Popen.wait = wait
+                os.kill(os.getpid(), signal.SIGTERM)
+            return wait(self, *args, **kwargs)
+
+        subprocess.Popen.wait = stopped_again
 review(Path(sys.argv[1]), "HEAD~1..HEAD")
 """
 
@@ -67,7 +78,7 @@ def default_sigterm():
     signal.signal(signal.SIGTERM, previous)
 
 
-@pytest.mark.parametrize("stage", ["extract", "graph", "sides", "starting"])
+@pytest.mark.parametrize("stage", ["extract", "graph", "sides", "starting", "ending"])
 def test_a_review_stopped_by_sigterm_mid_snapshot_leaves_no_scratch_folder(git_repo, tmp_path, stage):
     repo = git_repo("shop")
     for i in range(4):  # 400 KB, more than a pipe holds: git is still writing when the review stops mid-extract
@@ -78,7 +89,7 @@ def test_a_review_stopped_by_sigterm_mid_snapshot_leaves_no_scratch_folder(git_r
     repo.commit("tax")
     tmp, started = tmp_path / "tmp", tmp_path / "started"
     tmp.mkdir()
-    at_once = "1" if stage in ("sides", "starting") else "0"  # the two sides in their own processes, or both here in turn
+    at_once = "1" if stage in ("sides", "starting", "ending") else "0"  # the two sides in their own processes, or both here in turn
     env = {**os.environ, "TMPDIR": str(tmp), "PYTHONPATH": str(ROOT), "CODE_INTEL_REVIEW_AT_ONCE": at_once}
     child = subprocess.Popen([sys.executable, "-c", STALLED_REVIEW, str(repo.path), str(started), stage], env=env, stderr=subprocess.PIPE)
     try:

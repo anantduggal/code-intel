@@ -153,8 +153,8 @@ def _exit_on_term(signum: int, _frame: FrameType | None) -> None:
 
 @contextmanager
 def stop_waits() -> Iterator[None]:
-    """A stop that comes inside is raised at the end. For starting a process and noting it: between the two nobody else knows
-    that it runs, so nobody would end it. The signal is not blocked, since the new process would inherit that."""
+    """A stop that comes inside is raised at the end. For starting a process and noting it, since between the two nobody else knows
+    that it runs, and for ending all that were noted. The signal is not blocked, since a new process would inherit that."""
     if threading.current_thread() is not threading.main_thread():  # a stop is raised in the main thread only
         yield
         return
