@@ -131,6 +131,8 @@ def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> None:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with open(target, "wb") as out:
                     shutil.copyfileobj(src, out)
+                if m.mode & 0o100:  # git holds of a file's mode only whether it can be run
+                    target.chmod(0o755)
         while proc.stdout.read(1 << 16):  # git pads past tar's end marker; closing early kills it with SIGPIPE
             pass
     except Exception as exc:  # noqa: BLE001 -- held, then re-raised as it is unless git's own reason says why
