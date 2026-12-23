@@ -4,7 +4,7 @@ The order is TypeScript's own (handbook, "Modules - Reference"): a relative path
 tsconfig that governs the file; ``imports`` of its package.json for ``#name``; then a package. Only packages of the
 repository are followed: the importing package itself, a workspace member, or a ``file:`` / ``link:`` dependency.
 A package's entry often names a compiled file that is not in the repository; it stands for the source it is built from,
-found through the package's tsconfig. Without one that says it, the answer is a guess (``is_guess``).
+found through the package's tsconfig. Without one that says it, the answer is a guess (``Resolved.guess``).
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import re
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import yaml
 
@@ -36,6 +36,7 @@ _COMPILED = {
     ".cjs": (".cts", ".cjs", ".ts", ".js"),
 }
 _ENTRY_FIELDS = ("types", "typings", "main", "module")
+GUESSED = 0.5  # the confidence of the link of an import that is a guess
 _DEPENDENCIES = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
 
 
@@ -43,6 +44,12 @@ _DEPENDENCIES = ("dependencies", "devDependencies", "peerDependencies", "optiona
 class Resolved:
     path: str
     how: str  # "relative", "path_alias" or "cross_package"
+    guess: bool = False  # it is the source of a compiled entry, and nothing in the package says so
+
+
+class _Hit(NamedTuple):
+    path: str
+    guess: bool = False
 
 
 class ModuleResolver:
@@ -58,7 +65,6 @@ class ModuleResolver:
         self._workspaces: dict[str, list[str] | None] = {}
         self._found: dict[tuple[str, str, str | None], Resolved | None] = {}
         self._layouts: dict[str, tuple[list[tuple[str, str]], list[str]]] = {}
-        self.guessed: set[str] = set()  # packages of which an entry's source is only a guess
 
     def resolve(self, specifier: str, importing: str, loaded_by: str | None = None) -> Resolved | None:
         """*loaded_by* is ``require`` for a call of it, ``import`` for ``import()``, None for an import statement."""
@@ -78,8 +84,8 @@ class ModuleResolver:
             found, how = self._by_config(specifier, folder), "path_alias"
             if found is None:
                 ways = [loaded_by] if loaded_by is not None else ["import", "require"]
-                answers = {self._by_package(specifier, folder, way) for way in ways}
-                found, how = answers.pop() if len(answers) == 1 else None, "cross_package"
+                hit = _agreed([self._by_package(specifier, folder, way) for way in ways])
+                return Resolved(hit.path, "cross_package", hit.guess) if hit is not None else None
         return Resolved(found, how) if found is not None else None
 
     def _statement_loads(self, importing: str) -> str | None:
@@ -192,11 +198,10 @@ class ModuleResolver:
         node = bundler | {"node"}
         return {"bundler": [bundler], "node": [node]}.get(_resolves_like(options) or "", [bundler, node, node | {"module-sync"}])
 
-    def _by_package(self, specifier: str, folder: str, loaded_by: str) -> str | None:
-        answers = {self._under(conditions, specifier, folder) for conditions in self._conditions(folder, loaded_by)}
-        return answers.pop() if len(answers) == 1 else None
+    def _by_package(self, specifier: str, folder: str, loaded_by: str) -> _Hit | None:
+        return _agreed([self._under(conditions, specifier, folder) for conditions in self._conditions(folder, loaded_by)])
 
-    def _under(self, conditions: frozenset[str], specifier: str, folder: str) -> str | None:
+    def _under(self, conditions: frozenset[str], specifier: str, folder: str) -> _Hit | None:
         if specifier.startswith("#"):
             home, package = self._scope(folder)
             imports = (package or {}).get("imports")
@@ -205,7 +210,8 @@ class ModuleResolver:
         size = 2 if specifier.startswith("@") else 1
         name, rest = "/".join(parts[:size]), "/".join(parts[size:])
         home = self._home(name, folder)
-        return self._entry(home, rest, conditions) if home is not None else None
+        hit = self._entry(home, rest, conditions) if home is not None else None
+        return _Hit(hit.path) if hit is not None and home is not None and below(folder + "/", home) else hit  # its own source
 
     def _home(self, name: str, folder: str) -> str | None:
         """The folder of the repository's package an import of ``name`` from ``folder`` reaches."""
@@ -270,7 +276,7 @@ class ModuleResolver:
             self._workspaces[folder] = [p for p in declared if isinstance(p, str)] if isinstance(declared, list) else None
         return self._workspaces[folder]
 
-    def _entry(self, home: str, rest: str, conditions: frozenset[str]) -> str | None:
+    def _entry(self, home: str, rest: str, conditions: frozenset[str]) -> _Hit | None:
         package = self._package(home) or {}
         exports = package.get("exports")
         if exports is not None:
@@ -280,22 +286,23 @@ class ModuleResolver:
             targets = every = [rest] if rest else [package[f] for f in _ENTRY_FIELDS if isinstance(package.get(f), str)]
         found = self._target(home, targets, every, package.get("source") if not rest else None)
         if found is None and not rest and exports is None:
-            return self.file(home) if home else None
+            hit = self.file(home) if home else None
+            return _Hit(hit) if hit is not None else None
         return found
 
-    def _target(self, home: str, targets: list[str], every: list[str], source: Any = None) -> str | None:
+    def _target(self, home: str, targets: list[str], every: list[str], source: Any = None) -> _Hit | None:
         """The first file an entry names that is here, else the source of the compiled ones. *every* also has the files for
         the other ways of loading; *source* is what the package itself calls its source."""
         for target in (*targets, *([source] if isinstance(source, str) and targets else [])):
             if (hit := self.file(_join(home, target))) is not None:
-                return hit
+                return _Hit(hit)
         built, others = (
             sorted({_without_extension(_join("", t)) for t in names if not posixpath.normpath(t).startswith("..")})
             for names in (targets, every)
         )
         return self._source_of(home, built, others) if built else None
 
-    def _source_of(self, home: str, built: list[str], others: list[str]) -> str | None:
+    def _source_of(self, home: str, built: list[str], others: list[str]) -> _Hit | None:
         outputs, sources = self._layout(home)
         hits = {
             hit
@@ -304,7 +311,7 @@ class ModuleResolver:
             if path.startswith(folder + "/") and (hit := self.file(_join(source, path[len(folder) + 1 :]))) is not None
         }
         if len(hits) == 1:
-            return hits.pop()
+            return _Hit(hits.pop())
         # Bundlers name their output folder in a program of their own: here it is a first folder without any source, and
         # folders that differ between the ways of loading are formats (esm, cjs).
         below_output = [
@@ -318,11 +325,9 @@ class ModuleResolver:
             shared.insert(0, column[0])
         below = [p for p in dict.fromkeys(["/".join(p) for p in inner] + ["/".join(shared)]) if p]
         if (hit := self._only(sources, below)) is not None:
-            return hit
+            return _Hit(hit)
         guess = self._only(sorted(f for f in self.folders if f != home and posixpath.dirname(f) == home), below)
-        if guess is not None:
-            self.guessed.add(home)
-        return guess
+        return _Hit(guess, guess=True) if guess is not None else None
 
     def _only(self, folders: list[str], paths: list[str]) -> str | None:
         for path in paths:
@@ -347,9 +352,17 @@ class ModuleResolver:
             self._layouts[home] = outputs, sorted(sources)
         return self._layouts[home]
 
-    def is_guess(self, importing: str, path: str) -> bool:
-        """Whether the way from one file to another goes through a package entry whose source nothing declares."""
-        return any(_below(path, home) and not _below(importing, home) for home in self.guessed)
+    def package_around(self, path: str) -> str:
+        """The folder of the package that a file belongs to."""
+        return next((home for home, _ in self._around(posixpath.dirname(path))), "")
+
+
+def _agreed(answers: list[_Hit | None]) -> _Hit | None:
+    """The one file that every way of loading leads to: a guess when it is one for any of them."""
+    hits = [hit for hit in answers if hit is not None]
+    if len(hits) < len(answers) or len({hit.path for hit in hits}) != 1:
+        return None
+    return _Hit(hits[0].path, any(hit.guess for hit in hits))
 
 
 def relative_import(specifier: str, importing: str, files: Collection[str]) -> str | None:
@@ -380,7 +393,7 @@ def _index_of(folder: str, files: Collection[str]) -> str | None:
     return next((start + s for s in _SOURCE if start + s in files), None)
 
 
-def _below(path: str, folder: str) -> bool:
+def below(path: str, folder: str) -> bool:
     return not folder or path.startswith(folder + "/")
 
 

@@ -14,7 +14,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_files import frontend_files
-from pipeline.ts_modules import ModuleResolver
+from pipeline.ts_modules import GUESSED, ModuleResolver
 
 logger = logging.getLogger(__name__)
 
@@ -94,15 +94,19 @@ def _link_imports(
         if resolved is None:
             continue
         target = f"frontend/{resolved.path}"
-        confidence = 0.5 if modules.is_guess(node.file_path.removeprefix("frontend/"), resolved.path) else 0.95
+        confidence = GUESSED if resolved.guess else 0.95
         marks = {mark: True for mark in ("reexport", "deferred") if item.get(mark)}
+        if resolved.guess:
+            marks["guess"] = True
         metadata = {"resolution_method": resolved.how, "source_specifier": specifier, **marks}
         if target not in seen:
             destination = f"{target}:{Path(target).name}:File"
             seen[target] = Edge(source, destination, EdgeType.IMPORTS, confidence, dict(metadata))
             graph.add_edge(seen[target])
-        elif "reexport" in marks:
-            seen[target].metadata["reexport"] = True
+        else:
+            seen[target].confidence = max(seen[target].confidence, confidence)  # one sure way to a file is enough
+            # What another import of the same file uses can still have come by a guess.
+            seen[target].metadata.update({mark: True for mark in ("reexport", "guess") if mark in marks})
         for spec in item.get("specifiers", []):
             symbol = _find_symbol_in_file(spec["name"], target, graph)
             if symbol is None:
