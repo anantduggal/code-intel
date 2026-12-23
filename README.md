@@ -140,7 +140,7 @@ These keep the optional `scope` parameter (`fe` / `be` / null).
 | `detect_changes` | Map a git diff to affected graph nodes |
 | `dead_code` | What can I delete, and why is it safe? Confirmed-dead symbols grouped by file, each with the evidence for the verdict ([docs](docs/dead-code.md)) |
 | `coupling` | Find files that always change together |
-| `api_surface` | Bidirectional endpoint ↔ frontend caller lookup with confidence + orphan status |
+| `api_surface` | Which frontend calls reach a route, which match none, and which routes no call reaches. Finds the calls of one frontend layout so far ([docs](docs/frameworks.md#api-calls-across-the-stack)) |
 | `trace` | How does A reach B? Call paths between two symbols, shortest first, with path:line per hop ([docs](docs/trace.md)) |
 | `span` | Which code emits this trace span? Emitting symbol, callers and tests ([docs](docs/span.md)) |
 | `why` | Why is this code like this? The commits, PRs, issues and stated reasons behind a symbol's current lines, from local git history ([docs](docs/why.md)) |

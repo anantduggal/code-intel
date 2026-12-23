@@ -160,7 +160,7 @@ def test_an_api_call_links_to_the_route_another_repository_serves(built: Built) 
 
 def test_an_api_call_id_carries_its_mount(built: Built) -> None:
     calls = [n.id for n in built.graph.iter_nodes() if n.kind == NodeKind.API_CALL]
-    assert calls == ["apicall:GET:/v1/orders:web/packages/app/src/api/orders.ts:4"]
+    assert calls == ["apicall:GET:/v1/orders:web/packages/app/src/api/orders.ts:4:10"]
 
 
 def test_every_file_and_function_is_stamped_with_its_repository(built: Built) -> None:

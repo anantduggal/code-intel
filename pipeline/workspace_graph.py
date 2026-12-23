@@ -2,7 +2,7 @@
 
 A repository is built alone, with its paths inside it (TS/JS at its real paths: ``pipeline.ts_real_paths``). Merging
 moves every graph path to ``<mount><path inside the repository>``. Ids that carry a path (``path:name:Kind``,
-``apicall:...:path:line``) move with it. Scheme ids (``endpoint:``, ``<external>:``) stay as they are, so the same one
+``apicall:...:path:line:column``) move with it. Scheme ids (``endpoint:``, ``<external>:``) stay as they are, so the same one
 in two repositories is one node, stamped ``shared``: that node is the link between repositories.
 
 The same move takes TS/JS that the TS stages built under ``frontend/`` to its real paths (``ts_under_frontend``).
@@ -233,7 +233,7 @@ def folder_id(path: str) -> str:
 
 def _moved_id(node: Node, old: str, new: str) -> str:
     """``node``'s id with its path moved, if it has one. An APICall id holds the path inside the repository, without
-    the ``frontend/`` its file_path has (``apicall:GET:/orders:src/api.ts:12``); scheme ids hold none."""
+    the ``frontend/`` its file_path has (``apicall:GET:/orders:src/api.ts:12:3``); scheme ids hold none."""
     before = old.removeprefix(FRONTEND + "/") if node.kind == NodeKind.API_CALL else old
     return node.id.replace(before, new, 1) if before in node.id else node.id
 
