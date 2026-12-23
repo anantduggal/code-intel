@@ -10,13 +10,14 @@ wrote is left out:
   (:func:`code_intel.review.llm.issues_pass`). Each says which files the other parts change, and at which definitions.
 - **Not written by a person.** Lock files (:data:`LOCK_FILES`) and what the project itself marks as generated
   (``linguist-generated`` in ``.gitattributes``) come last. They are read where the last part has room, and else named.
-- **Longer than a model holds, and no code.** Of a file of data (:data:`DATA`) that alone is longer than a part, and of a line that is,
+- **Longer than a model holds, and no code.** Of a file of data that alone is longer than a part, and of a line that is,
   the beginning is read, and the review names the file.
 """
 
 from __future__ import annotations
 
 import re
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -24,14 +25,11 @@ from code_intel.review.linemap import parse_unified
 from code_intel.review.price import load_prices
 from code_intel.review.snapshot import WORKTREE, git
 
-#: The files a package manager writes itself, by its own documentation, in lower case.
-LOCK_FILES = frozenset(
-    {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "go.sum", "cargo.lock", "poetry.lock",
-     "uv.lock", "pipfile.lock", "composer.lock", "gemfile.lock"}
-)  # fmt: skip
-#: Formats of data, not of code: "type: data" in github-linguist's languages.yml, those that hold records.
-DATA = frozenset({".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".geojson", ".xml", ".svg", ".yaml", ".yml", ".sql"})
-SAMPLE = 50  # the first lines of such a file: enough to see what a record looks like
+#: What is data and what is a lock file, in lower case, as GitHub tells them (github-linguist).
+_KINDS = tomllib.loads(Path(__file__).with_name("linguist.toml").read_text(encoding="utf-8"))
+LOCK_FILES = frozenset(_KINDS["lock"])
+_DATA, _DATA_NAMES = tuple(_KINDS["data"]), frozenset(_KINDS["data_names"])
+SAMPLE = 50  # the first lines of a file of data that alone is longer than a part: enough to see what a record looks like
 #: One part in how many of what a model holds is for the change. A review looks up about twice as much as the change is long
 #: (36 reviews of 12 changes), and keeps its question, the answers of its tools and its own text in one conversation.
 SHARE = 4
@@ -104,7 +102,7 @@ def split(repo: Path, head_sha: str, diff: str, size: int) -> Whole:
         if file.path in tools:
             continue
         pieces = _pieces(file.text, size)
-        if len(pieces) > 1 and PurePosixPath(file.path).suffix.lower() in DATA:
+        if len(pieces) > 1 and _is_data(file.path):
             pieces = [_beginning(file.text)]
             out.unread[file.path] = "data longer than a question holds: only its beginning was read"
         for text in pieces:
@@ -178,6 +176,11 @@ def _pieces(text: str, size: int) -> list[str]:
             piece = head
         piece += hunk
     return [*out, piece]
+
+
+def _is_data(path: str) -> bool:
+    name = PurePosixPath(path).name.lower()
+    return name in _DATA_NAMES or name.endswith(_DATA)
 
 
 def _beginning(text: str) -> str:

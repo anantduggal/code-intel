@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import tomllib
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -147,6 +149,27 @@ def test_what_the_project_says_of_a_file_goes_before_its_name(git_repo):
         "sub/Cargo.lock": "a lock file",
         "schema.py": "generated, as the project's .gitattributes says",
     }
+
+
+def test_what_is_data_and_what_is_a_lock_file_comes_from_the_list_that_github_goes_by():
+    kinds = tomllib.loads(Path(whole.__file__).with_name("linguist.toml").read_text())
+    assert kinds["source"].endswith(f"/tree/v{kinds['version']}/lib/linguist")
+    assert {"package-lock.json", "yarn.lock", "go.sum", "cargo.lock", "uv.lock", "gemfile.lock"} <= whole.LOCK_FILES
+    data = {
+        path: whole._is_data(path) for path in ("a/rows.CSV", "x.json", ".eslintrc", "k8s.yaml", "a.py", "a.ts", "a.rs", "dump.sql", "a.md")
+    }
+    assert [path for path, is_data in data.items() if is_data] == ["a/rows.CSV", "x.json", ".eslintrc", "k8s.yaml"]
+
+
+def test_configuration_that_fits_is_read_whole_and_one_that_does_not_is_named(git_repo):
+    repo = git_repo("conf")
+    repo.write("a.py", "x = 1\n")
+    repo.commit("before")
+    repo.write("deploy.yaml", "".join(f"key_{n}: {n}\n" for n in range(300)))
+    repo.commit("after")
+    diff = _diff(repo)
+    assert split(repo.path, "HEAD", diff, len(diff)).parts == [diff]
+    assert list(split(repo.path, "HEAD", diff, len(diff) // 2).unread) == ["deploy.yaml"]
 
 
 def test_a_change_of_nothing_but_a_lock_file_is_read_where_it_fits_and_nobody_is_asked_about_nothing(git_repo, monkeypatch):
