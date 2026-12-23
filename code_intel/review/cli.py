@@ -48,7 +48,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 
 @click.command("review", epilog=_RANGE_HELP)
 @click.argument("range_spec", metavar="[RANGE]", required=False)
-@click.option("--repo", default=".", show_default=True, help="Repository root")
+@click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: the whole change is reviewed")
 @click.option("--format", "fmt", type=click.Choice(["text", "json", "markdown"]), default="text", show_default=True,
               help="Output: text for a terminal, markdown for a pull-request body, json for tools (the "
                    "code-intel.review/1 report)")
@@ -244,7 +244,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         raise click.BadParameter("needs --units", param_hint="--units-only")
     if units and (plain or graph_tools or prompt_file):
         raise click.BadParameter("unit review has its own prompt and arms (--no-graph-context for no graph)", param_hint="--units")
-    repo_path = Path(repo).resolve()
+    repo_path = _top(repo)
     if not (no_model or dump_units or verify_path):
         if backend == "codex" and os.environ.get(EXEC_ENV):
             click.echo(f"Note: {CODEX_REACH}", err=True)
@@ -368,15 +368,23 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     _exit_on(fail_on, report, answer)
 
 
+def _top(folder: str) -> Path:
+    """The repository that ``--repo`` names or stands in: a review is of the whole change, wherever it is typed."""
+    from code_intel.review.snapshot import top_of
+
+    try:
+        return top_of(Path(folder).resolve())
+    except ValueError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(2)
+
+
 def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Callable[[str], None],
             note: Callable[[str], None] = lambda _m: None) -> Report:
     """The graph review of *spec* (or, with ``graphs`` False, just the diff), exiting 2 with the reason on an error.
     *note* hears each changed file the graphs will lack, before they build."""
     from code_intel.review.engine import review
 
-    if not (repo / ".git").exists():
-        click.echo(f"Error: {repo} is not a git repository.", err=True)
-        sys.exit(2)
     try:
         return review(repo, spec, cache_dir=(repo / ".code-intel" / "review-cache") if cache else None, log=log,
                       graphs=graphs, note=note)
@@ -898,7 +906,7 @@ def _exit_if_nothing_to_review(report: Report, fmt: str, out_path: Path | None) 
 
 @click.command("review-context", epilog=_RANGE_HELP + " With none given, RANGE is read from CODE_INTEL_REVIEW_RANGE.")
 @click.argument("range_spec", metavar="[RANGE]", required=False, envvar="CODE_INTEL_REVIEW_RANGE")
-@click.option("--repo", default=".", show_default=True, help="Repository root")
+@click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: the whole change is reviewed")
 @click.option("--tokens", type=int, default=12_000, show_default=True, help="Token budget for the flags and their code")
 @click.option("--flag", "flag_id", default=None, help="One flag's context alone (its id), a page at a time")
 @click.option("--page", type=int, default=1, show_default=True, help="With --flag: which page of its context")
@@ -923,7 +931,7 @@ def review_context_command(range_spec: str | None, repo: str, tokens: int, flag_
 
     if every and flag_id is not None:
         raise click.UsageError("--all writes every flag whole; it takes no --flag")
-    report = _review(Path(repo).resolve(), range_spec, cache=cache, graphs=True, log=lambda _m: None)
+    report = _review(_top(repo), range_spec, cache=cache, graphs=True, log=lambda _m: None)
     out = build(report, tokens=tokens, flag=flag_id, page=page, every=every, peers=peers)
     click.echo(json.dumps(out, indent=1) if fmt == "json" else markdown(out))
 
@@ -950,7 +958,7 @@ def review_findings_command(path: Path | None, fmt: str) -> None:
 
 @click.command("review-blast", epilog=_RANGE_HELP)
 @click.argument("range_spec", metavar="[RANGE]", required=False)
-@click.option("--repo", default=".", show_default=True, help="Repository root")
+@click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: the whole change is reviewed")
 @click.option("--findings", "path", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True,
               help="A stored review output (any top-level list of findings with a path and line), or a list of them")
 @click.option("--cache/--no-cache", default=True, show_default=True,
@@ -969,7 +977,7 @@ def review_blast_command(range_spec: str | None, repo: str, path: Path, cache: b
         click.echo(f"Error: {path} is not JSON: {exc}", err=True)
         sys.exit(2)
     lists = [data] if isinstance(data, list) else [v for v in data.values() if _findings(v)] if isinstance(data, dict) else []
-    report = _review(Path(repo).resolve(), range_spec, cache=cache, graphs=True, log=lambda _m: None)
+    report = _review(_top(repo), range_spec, cache=cache, graphs=True, log=lambda _m: None)
     every = [f for found in lists for f in found if isinstance(f, dict)]
     for finding, radius in zip(every, blast_all(report, every), strict=True):
         finding["blast"] = radius.to_dict()
