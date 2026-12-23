@@ -23,16 +23,14 @@ from typing import TYPE_CHECKING
 import click
 
 from code_intel.cli import _fail, require_files  # the CLI's one error style; cli imports this module only inside build
-from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.workspace import RepoMount, Workspace
 from pipeline.repo_files import refused
 from pipeline.scan import left_out, printable
-from pipeline.ts_real_paths import build_languages_at_real_paths, map_api_clients_at_real_paths
+from pipeline.ts_real_paths import build_languages_at_real_paths
 from pipeline.workspace_graph import RepoGraph, WorkspaceGraph, stamp_derived
 
 if TYPE_CHECKING:
-    from code_intel.models import Node
     from pipeline.build import RepoPlan
     from pipeline.languages import LanguagePlugin
     from pipeline.scan import ScanContext
@@ -104,21 +102,19 @@ def _build_repositories(
 
     scans = {repo.name: repo_scan_context(scan.config, repo.spec, scan.scanner) for repo in workspace.repos}
     builds = [_RepoBuild.start(repo, plugins, disabled, scans[repo.name], log) for repo in workspace.repos]
-    endpoints = [node for build in builds for node in build.endpoints()]
     merged = WorkspaceGraph()
     for build in builds:
-        merged.add(build.finish(endpoints))
+        merged.add(build.finish())
     return merged, scans
 
 
 @dataclass
 class _RepoBuild:
-    """One repository between the two halves of its build: before and after the routes of every repository are known."""
+    """One repository between the two halves of its build: its languages and routes, then the analysis over them."""
 
     repo: RepoMount
     graph: KnowledgeGraph
     symtab: SymbolTable
-    has_ts: bool
 
     @classmethod
     def start(cls, repo: RepoMount, plugins: list[LanguagePlugin], disabled: set[str], scan: ScanContext, log: Log) -> _RepoBuild:
@@ -128,22 +124,16 @@ class _RepoBuild:
         log(f"Repository {repo.name} ({repo.root}) -> {repo.mount or '/'}")
         plans = _plans(repo, plugins, disabled, scan, log)
         built = build_languages_at_real_paths(plans)
-        has_ts = any(plan.ctx.side == "fe" for plan in plans)
-        return cls(repo, detect_entry_points(built.graph, repo.root), built.symtab, has_ts)
+        return cls(repo, detect_entry_points(built.graph, repo.root), built.symtab)
 
-    def endpoints(self) -> list[Node]:
-        return [node for node in self.graph.iter_nodes() if node.kind == NodeKind.ENDPOINT]
-
-    def finish(self, endpoints: list[Node]) -> RepoGraph:
-        """API clients (TS/JS only), heritage, types, dead code and coupling, in the single build's order."""
+    def finish(self) -> RepoGraph:
+        """Heritage, types, dead code and coupling, in the single build's order."""
         from pipeline.coupling import detect_coupling
         from pipeline.dead_code import detect_dead_code
         from pipeline.heritage import analyze_heritage
         from pipeline.type_analyzer import analyze_types
 
         graph, root = self.graph, self.repo.root
-        if self.has_ts:
-            map_api_clients_at_real_paths(graph, root, endpoints)
         graph = analyze_heritage(graph, self.symtab, root)
         graph = analyze_types(graph, self.symtab, root)
         graph = detect_coupling(detect_dead_code(graph, root), root)
@@ -178,9 +168,11 @@ def _root_repository(workspace: Workspace) -> RepoMount:
 
 
 def _whole_graph_stages(graph: KnowledgeGraph, workspace: Workspace, log: Log) -> KnowledgeGraph:
+    from pipeline.api_client_mapper import match_api_calls
     from pipeline.community import detect_communities
     from pipeline.process_detector import detect_processes
 
+    match_api_calls(graph)  # a request may reach a route of any repository
     root = _root_repository(workspace).root
     log("Detecting communities...")
     graph = detect_communities(graph, root)

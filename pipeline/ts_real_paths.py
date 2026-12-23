@@ -1,6 +1,6 @@
 """A repository's own TS/JS, at its real paths.
 
-The TS stages (walk, parse, imports, calls) and the API-client mapper read TS/JS under ``frontend/``: the layout of
+The TS stages (walk, parse, imports, calls and the requests they send) read TS/JS under ``frontend/``: the layout of
 the deprecated ``build --frontend``. So a repository's TS/JS is built there, alone, then moved to its real paths and
 joined to the repository's other languages. Built alone, every ``frontend/`` path in it is a TS/JS path, so a real
 top-level ``frontend/`` folder of the repository never mixes with it.
@@ -8,7 +8,6 @@ top-level ``frontend/`` folder of the repository never mixes with it.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
@@ -62,16 +61,6 @@ class TsSource:
     def build_languages(self, plans: list[RepoPlan]) -> LanguageBuild:
         """The language phases of ``plans``, with the TS/JS where this source puts it."""
         return build_languages_at_real_paths(plans) if self.real_paths else build_languages(plans)
-
-    def map_api_clients(self, graph: KnowledgeGraph) -> KnowledgeGraph:
-        """``graph`` with the API calls of this TS/JS, linked to its routes, where this source puts TS/JS."""
-        from pipeline.api_client_mapper import map_api_clients
-
-        assert self.root is not None, "no TS/JS to map"
-        if not self.real_paths:
-            return map_api_clients(graph, self.root)
-        map_api_clients_at_real_paths(graph, self.root)
-        return graph
 
 
 def ts_source(
@@ -154,7 +143,8 @@ def put_ts_back(graph: KnowledgeGraph, symbols: SymbolTable, ts: KnowledgeGraph,
     moved.add(RepoGraph("", "", ts, ts_symbols, ts_under_frontend=True))
     before = _ts_nodes(graph)
     graph.remove_edges_for_sources({node.id for node in before})
-    graph.remove_nodes({node.id for node in before if node.file_path in files})
+    requests = [node for node in graph.iter_nodes() if node.kind == NodeKind.API_CALL]  # the call tracer found them, too
+    graph.remove_nodes({node.id for node in (*before, *requests) if node.file_path in files})
     for node in moved.graph.iter_nodes():
         if node.file_path in files:
             graph.add_node(node)
@@ -164,26 +154,5 @@ def put_ts_back(graph: KnowledgeGraph, symbols: SymbolTable, ts: KnowledgeGraph,
 
 
 def _ts_nodes(graph: KnowledgeGraph) -> list[Node]:
-    """The files and symbols of the TS/JS. What a later stage found in it (an endpoint, an API call) has an id of its own."""
+    """The files and symbols of the TS/JS. An endpoint and a request in it have an id of their own."""
     return [n for n in graph.iter_nodes() if n.kind != NodeKind.FOLDER and is_ts_path(n.file_path) and n.id.startswith(f"{n.file_path}:")]
-
-
-def map_api_clients_at_real_paths(graph: KnowledgeGraph, root: Path, endpoints: Iterable[Node] | None = None) -> None:
-    """Add the API calls of the TS/JS under ``root``, at their real paths, linked to the routes in ``endpoints``
-    (default: ``graph``'s own).
-
-    map_api_clients reads only Endpoint nodes and adds APICall nodes (file paths under ``frontend/``) and their
-    CALLS_ENDPOINT edges, so it runs on a graph of the endpoints, and only what it adds joins ``graph``. An APICall
-    id already holds the path inside the repository, and an endpoint id none, so ids and edges join as they are."""
-    from pipeline.api_client_mapper import map_api_clients
-
-    routes = KnowledgeGraph()
-    for node in graph.iter_nodes() if endpoints is None else endpoints:
-        if node.kind == NodeKind.ENDPOINT:
-            routes.add_node(node)
-    map_api_clients(routes, root)
-    for node in routes.iter_nodes():
-        if node.kind == NodeKind.API_CALL:
-            graph.add_node(replace(node, file_path=node.file_path.removeprefix(FRONTEND + "/")))
-    for edge in routes.iter_edges():
-        graph.add_edge(edge)

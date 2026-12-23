@@ -190,18 +190,6 @@ def test_a_stub_beside_a_module_is_not_read_through_a_link(tmp_path):
     assert "outside_name" in repr(use.metadata["unbound_imports"]) and "inside_name" not in repr(use.metadata["unbound_imports"])
 
 
-def test_an_api_file_of_a_frontend_is_not_read_through_a_link(tmp_path):
-    from pipeline.api_client_mapper import _extract_api_calls
-
-    repo, path = GitRepo(tmp_path / "repo"), "packages/app/src/api/x.ts"
-    repo.write(path, 'export const get = () => request.get("/v1/outside")\n')
-    repo.commit("base")
-    assert _extract_api_calls(repo.path)  # it is read when it is a file
-    (repo.path / path).rename(tmp_path / "out")
-    (repo.path / path).symlink_to(tmp_path / "out")
-    assert not _extract_api_calls(repo.path)
-
-
 def test_a_frontend_beside_the_repository_is_held_to_its_own_root(tmp_path):
     repo = GitRepo(tmp_path / "repo")
     repo.write("app/real.py", INSIDE)
@@ -625,7 +613,7 @@ def test_a_build_takes_source_only_from_files_that_git_holds(tmp_path):
     front, back = GitRepo(tmp_path / "front"), GitRepo(tmp_path / "back")
     found = {
         front: {
-            "packages/app/src/api/x.ts": 'export const getHidden = () => request.get("/v1/hidden")\n',
+            "packages/app/src/api/x.ts": 'export const getHidden = () => fetch("/v1/hidden")\n',
         },
         back: {
             "c/cmds.def": "CMD(first)\n",

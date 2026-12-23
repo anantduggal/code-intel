@@ -30,7 +30,7 @@ _WIDGETS = {  # TS/JS only
 _SHOP = {  # Python routes, a TS client of them, and a real top-level frontend/ folder holding both languages
     "shop/__init__.py": "",
     "shop/routes.py": 'from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get("/v1/orders")\ndef list_orders():\n    return []\n',
-    "packages/app/src/api/orders.ts": 'import request from "./request";\n\nexport function listOrders() {\n  return request.get("/v1/orders");\n}\n',
+    "packages/app/src/api/orders.ts": 'import axios from "axios";\n\nexport function listOrders() {\n  return axios.get("/v1/orders");\n}\n',
     "frontend/checkout.ts": "export function pay(): number {\n  return 2;\n}\n",
     "frontend/tools.py": "def price():\n    return 1\n",
 }

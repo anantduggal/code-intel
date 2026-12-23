@@ -361,7 +361,7 @@ NOT_HELD = {
     "packages/web/new.ts": "export const MARK = 1\n",
     "scratch/setup.py": "KEY = 'MARK'\n",  # a name that a stage looks for, at a place where none does
     "scratch/next.config.js": "module.exports = { key: 'MARK' }\n",
-    "packages/app/src/api/new.ts": "export function MARK() {\n  return request.get('/v1/MARK')\n}\n",
+    "packages/app/src/api/new.ts": "export function MARK() {\n  return fetch('/v1/MARK')\n}\n",
 }
 
 

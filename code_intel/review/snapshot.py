@@ -144,6 +144,7 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
 def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] = lambda _m: None) -> KnowledgeGraph:
     """The review stages over the files under *root* (``files`` = tracked list; None lists them with git), with its
     TS/JS at its real paths, as ``code-intel build --repo`` builds it."""
+    from pipeline.api_client_mapper import match_api_calls
     from pipeline.dead_code import detect_dead_code
     from pipeline.entry_points import detect_entry_points
     from pipeline.heritage import analyze_heritage
@@ -153,6 +154,7 @@ def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] 
     lang = ts.build_languages(plans)
     graph, symtab = lang.graph, lang.symtab
     graph = detect_entry_points(graph, root)
+    match_api_calls(graph)
     graph = analyze_heritage(graph, symtab, root)
     graph = analyze_types(graph, symtab, root)
     release_build_trees()

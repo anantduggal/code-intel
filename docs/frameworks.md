@@ -110,15 +110,32 @@ group (see `CONTRIBUTING.md`).
 
 ## API calls across the stack
 
-Today only one frontend layout is read: `.ts` files directly in `packages/app/src/api/` and in its `modules/` folder, and
-in them calls of a client named `request` (`request.get(...)`) and of `fetchEventSource`, which counts as a POST. Calls
-made with `fetch`, `axios` or any other client are not found yet. A call is linked to
-the backend `Endpoint` it fits by `CALLS_ENDPOINT`: the same method, or an endpoint that serves every method, and the same
-path, segment by segment; a `/` at the end does not matter. The confidence is 0.95 for an address that is written out and
-0.85 for one with a computed part in a parameter's place. It is 0.6, for up to three endpoints, where the call may reach
-the endpoint: a computed part stands on fixed text (`/jobs/${action}` on `/jobs/stop`) or is only a piece of a parameter,
-the beginning of the address or of the route could not be read (`${base}/users`), the address came through a variable, or
-two endpoints fit equally well. Without an endpoint, or with more than three possible ones, it is marked as not matched. An
-endpoint whose parameter takes several segments (`{path:path}`, `[...slug]`) is found with one segment only. A call that names
-another host (`https://…`) is kept without a link. Query with the `api_surface` tool. `impact` does not follow these links yet, so it does not list the
-frontend calls of a changed route.
+A request that TypeScript or JavaScript code sends is linked to the route it reaches, in any project layout. The function
+that sends it `CALLS` the route's handler, so `callers`, `impact` and `trace` of the handler lead to the frontend.
+
+**What is a request** is decided by where the function comes from, not by its name:
+
+- the platform: `fetch`, `XMLHttpRequest`, `EventSource`, and `request` of node's `http` and `https`;
+- packages known as clients, through their import: axios, ky, got, ofetch, undici, node-fetch, cross-fetch, superagent and
+  `@microsoft/fetch-event-source` (`pipeline/languages/http_clients.py`, each with its documentation).
+
+**The address** is put together from literals, templates, `+`, constants of the file or of another, and the base address a
+client was made with (`axios.create({ baseURL })`). The link has confidence 0.95 when all of it is written out and 0.85 with a
+computed part in a parameter's place. It is 0.6, for up to three routes, when something was not read: the beginning of the
+address (`${process.env.API_URL}/users`), a service on this machine (`http://localhost:8000/users`), options that
+may hold a base address (`axios.get("/users", config)` with a `config` from outside), the method, a computed part on fixed text
+(`/jobs/${action}` on `/jobs/stop`), or the route's own prefix. An address on another host gives no link.
+Where several apps of the repository have the same route, the handler in the request's own package (the nearest `package.json`)
+is the one; if none or several are, or the beginning of the address was not read, each is possible, for up to three.
+Where a file sets the base address after the client was made (`axios.defaults.baseURL = "/api"`), every call through that client
+that has no base address of its own is linked as possible. What a test file sets counts for tests.
+Each request is also an `APICall` node with a `CALLS_ENDPOINT` link to the route; `api_surface` lists them.
+
+A package that is given an address but is not in that list is named by `api_surface`, in one line for all of them, with its
+number of calls and a file to look at. An address is a text that begins with `/` or `http`, written in the call or in a
+constant of a file, not in a variable inside the function. Routers (`push("/login")`) are named there too.
+
+**Not found yet:** a request sent through a function of the project that is given the address (`get("/users")`, where
+`get` calls `fetch`), as in generated clients; an address that a `let`, `new URL(…)` or `new Request(…)` holds; the
+rewrites of a dev proxy; clients without an address in the code (tRPC, GraphQL); `.vue` and `.svelte` files. An endpoint
+whose parameter takes several segments (`{path:path}`, `[...slug]`) is found with one segment only.

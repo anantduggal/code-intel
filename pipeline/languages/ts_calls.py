@@ -33,7 +33,9 @@ from tree_sitter import Node, Parser
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
+from pipeline.api_client_mapper import place_requests
 from pipeline.languages import ts_builtins as builtin
+from pipeline.languages.ts_requests import Requests
 from pipeline.source import read_source
 from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS
 from pipeline.ts_modules import below
@@ -197,6 +199,7 @@ class TsCallTracer:
                 self.pairs.add((e.source_id, e.target_id))
         self.guessed_ways = self._guessed_ways()
         self.stats: Counter = Counter()
+        self.requests = Requests(self)
 
     # -- modules ---------------------------------------------------------------------------------------------------
 
@@ -1173,6 +1176,7 @@ class TsCallTracer:
             m = self.module(path)
             if m is None:
                 continue
+            self.requests.file(path)
             w = self._walk(m)
             w.link_possible()
             for e in w.edges:
@@ -1180,6 +1184,7 @@ class TsCallTracer:
             added += len(w.edges)
         added += self._link_module_values()
         self._link_constructors()
+        place_requests(self.graph, files, self.requests.found, self.requests.notes())
         return added
 
     def _walk(self, m: Module) -> _Walker:
@@ -1757,6 +1762,8 @@ class _Walker:
             self.new(node)
         elif t in ("jsx_opening_element", "jsx_self_closing_element"):
             self.jsx(node)
+        elif t == "assignment_expression":
+            self.tr.requests.assigned(self, node)
         for c in node.named_children:
             # Of the leaves (no named children), only a name can matter.
             if (c.named_child_count or c.type in _READS) and c.type not in _NO_CALLS:
@@ -2173,8 +2180,11 @@ class _Walker:
         if target is not None:
             hook = fn.type == "identifier" and is_hook_name(_text(fn)) and self.kinds.get(self.owner(self.line_of(node))) in _REACT
             self.edge(node, target, tier, "call", EdgeType.USES_HOOK if hook else EdgeType.CALLS)
+            if target in self.tr.constants:  # a constant may hold a client of a package: ``const api = ofetch.create()``
+                self.tr.requests.call(self, node, _arguments(node))
             return
         self.tr.stats["unresolved"] += 1
+        self.tr.requests.call(self, node, _arguments(node))
         if fn.type == "member_expression" and ot and ot[0] in ("one of", "class"):
             line = self.line_of(node)
             options = self.tr.choices(ot[1], prop) if ot[0] == "class" else [self.member(option, prop)[0] for option in ot[1]]
@@ -2185,6 +2195,8 @@ class _Walker:
         c = self.class_value(_unwrap(node.child_by_field_name("constructor")))
         if c is not None and c.node_id is not None:
             self.edge(node, c.node_id, self._tier(c.module), "new")
+        elif c is None:
+            self.tr.requests.new(self, node, _arguments(node))
 
     def link_possible(self) -> None:
         """One uncertain link to each method the call may run, unless the caller surely calls it elsewhere."""

@@ -856,7 +856,7 @@ def _setup_incremental_env(
     for stage in [
         "walk_repo", "parse_repo", "walk_ts_repo", "parse_ts_repo",
         "resolve_imports", "trace_calls", "resolve_ts_imports",
-        "map_api_clients",
+        "match_api_calls",
         "detect_entry_points", "analyze_heritage", "analyze_types",
         "detect_coupling", "detect_communities", "detect_processes", "detect_dead_code",
     ]:

@@ -2,18 +2,21 @@
 
 Provides bidirectional FE-to-BE endpoint mapping: given a path or FE module,
 returns all FE API callers matched to their BE endpoint handlers, with orphan
-detection for unmatched FE calls and uncalled BE endpoints.
+detection for unmatched FE calls and uncalled BE endpoints. Packages that are
+given an address but are not known as HTTP clients are named in one line.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Any, cast
 
 from mcp.server.fastmcp import FastMCP
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import UNLISTED_CLIENTS, EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import api_surface_hints
@@ -21,11 +24,10 @@ from code_intel.mcp.scope import SCOPE_VALUES, ScopeType, build_scope_clause
 
 logger = logging.getLogger(__name__)
 
-# FE API module path convention
-_FE_MODULE_PREFIX = "frontend/packages/app/src/api/modules/"
-
 # Cap on results to prevent excessive output
 _MAX_ENDPOINTS = 50
+# Packages the line about unlisted clients names, those with the most calls first; the rest are counted
+_MAX_UNLISTED = 5
 
 
 def _build_path_match_clause(
@@ -54,16 +56,10 @@ def _build_path_match_clause(
     return (f"{node_alias}.name CONTAINS ${param_name}", {param_name: path.rstrip("*")})
 
 
-def _resolve_module_path(module: str) -> str:
-    """Convert a short module name to its full frontend file path.
-
-    Args:
-        module: Short module name (e.g. ``"invoice"``, ``"draft"``).
-
-    Returns:
-        Full path like ``"frontend/packages/app/src/api/modules/invoice.ts"``.
-    """
-    return f"{_FE_MODULE_PREFIX}{module}.ts"
+def _names_file(module: str, file_path: str) -> bool:
+    """Whether ``module`` is the file's path or its end, with or without the extension: ``cart``, ``api/cart.ts``."""
+    asked = module.strip("/").split("/")
+    return any(PurePosixPath(path).parts[-len(asked) :] == tuple(asked) for path in (file_path, str(PurePosixPath(file_path).with_suffix(""))))
 
 
 def _format_matched_endpoints(
@@ -141,6 +137,19 @@ def _format_orphan_section(
     return "\n".join(parts)
 
 
+def _format_unlisted(unlisted: dict[str, dict[str, int]]) -> str:
+    """One line for all packages in ``unlisted`` (package -> file -> calls) together, each with a file to look at."""
+    ranked = sorted(unlisted.items(), key=lambda item: (-sum(item[1].values()), item[0]))
+    named = []
+    for package, files in ranked[:_MAX_UNLISTED]:
+        calls, more = sum(files.values()), len(files) - 1
+        where = min(files) + (f" and {more} more file{'s' if more > 1 else ''}" if more else "")
+        named.append(f"`{package}` ({calls} call{'s' if calls > 1 else ''}: {where})")
+    if len(ranked) > _MAX_UNLISTED:
+        named.append(f"and {len(ranked) - _MAX_UNLISTED} more")
+    return f"Given an address, but not known as HTTP clients, so their calls are not listed here: {', '.join(named)}."
+
+
 def register_api_surface_tool(
     mcp: FastMCP,
     adapter: KuzuAdapter,
@@ -165,11 +174,11 @@ def register_api_surface_tool(
 
         Args:
             path: URL path or wildcard (e.g. "/v1/invoices", "/v1/invoice*").
-            module: FE API module name (e.g. "invoice", "draft") -- maps to src/api/modules/{module}.ts.
+            module: The file whose requests to list: its path or the end of it, with or without extension ("api/cart").
             scope: Repo filter for the endpoints -- "fe", "be", or null (all repos, default).
             include_hints: Set false to suppress Next Steps section.
 
-        Output: Matched FE-BE endpoint pairs, unmatched FE calls, uncalled BE endpoints.
+        Output: Matched FE-BE endpoint pairs, unmatched FE calls, uncalled BE endpoints, packages not known as clients.
 
         Related: context (explore a handler) | query (find endpoints)
         """
@@ -209,6 +218,7 @@ class _Surface:
     callers: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # endpoint id -> its FE callers
     unmatched_fe: list[dict[str, Any]] = field(default_factory=list)  # FE calls with no endpoint
     uncalled_be: list[dict[str, Any]] = field(default_factory=list)  # endpoints no FE call reaches
+    unlisted: dict[str, dict[str, int]] = field(default_factory=dict)  # package not known as a client -> file -> calls
 
 
 def _path_surface(adapter: KuzuAdapter, path: str, scope: ScopeType) -> _Surface:
@@ -222,6 +232,7 @@ def _path_surface(adapter: KuzuAdapter, path: str, scope: ScopeType) -> _Surface
     callers = _add_fe_callers(adapter, ids, surface.callers) if ids else set()
     surface.unmatched_fe = _fe_calls_not_in(adapter, path, callers)
     surface.uncalled_be = [ep for ep in surface.endpoints if ep["id"] not in surface.callers]
+    surface.unlisted = _unlisted_clients(adapter)
     return surface
 
 
@@ -281,27 +292,46 @@ def _fe_calls_not_in(adapter: KuzuAdapter, path: str, called: set[str]) -> list[
     return unmatched
 
 
+def _unlisted_clients(adapter: KuzuAdapter, module: str | None = None) -> dict[str, dict[str, int]]:
+    """Package -> file -> calls, for the packages that are given an address but are not known as clients: in the files
+    that ``module`` names, or in all. A failed query is logged; what was read before it stays."""
+    cypher = (
+        f"MATCH (f:CodeNode) WHERE f.kind = '{NodeKind.FILE.value}' AND f.metadata CONTAINS '\"{UNLISTED_CLIENTS}\"' "
+        "RETURN f.file_path, f.metadata"
+    )
+    unlisted: dict[str, dict[str, int]] = {}
+    try:
+        for fp, metadata in adapter.query(cypher, {}):
+            if module is None or _names_file(module, fp):
+                for package, calls in json.loads(metadata)[UNLISTED_CLIENTS].items():
+                    unlisted.setdefault(package, {})[fp] = calls
+    except Exception:
+        logger.exception("Failed to query packages not known as clients")
+    return unlisted
+
+
 def _module_surface(adapter: KuzuAdapter, module: str, scope: ScopeType) -> _Surface:
-    """The APICall nodes in the FE module's file, the endpoints (in ``scope``) they reach, and the calls that reach
-    none. A module question has no "uncalled endpoints": it starts from the calls."""
-    module_path = _resolve_module_path(module)
-    surface = _Surface(heading=f"## API Surface: {module} ({module_path})")
-    ids, calls = _module_calls(adapter, module, module_path)
+    """The APICall nodes in the files that ``module`` names, the endpoints (in ``scope``) they reach, and the calls that
+    reach none. A module question has no "uncalled endpoints": it starts from the calls."""
+    ids, calls = _module_calls(adapter, module)
+    files = ", ".join(sorted({call["file_path"] for call in calls.values()}))
+    surface = _Surface(heading=f"## API Surface: {module} ({files or 'no request found in a file of that name'})")
     reached = _add_endpoint_targets(adapter, module, ids, calls, scope, surface) if ids else set()
     surface.unmatched_fe = [call for api_id, call in calls.items() if api_id not in reached]
+    surface.unlisted = _unlisted_clients(adapter, module)
     return surface
 
 
-def _module_calls(adapter: KuzuAdapter, module: str, module_path: str) -> tuple[list[str], dict[str, dict[str, Any]]]:
+def _module_calls(adapter: KuzuAdapter, module: str) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """The module's APICall ids as returned (repeats kept), and each id's call. A failed query raises ``_QueryFailed``
     (an error reply); a row of the wrong width raises out of the tool, as it always has."""
     cypher = (
         f"MATCH (api:CodeNode) WHERE api.kind = '{NodeKind.API_CALL.value}' "
-        "AND api.file_path = $module_path "
+        "AND api.file_path CONTAINS $module "
         "RETURN api.id, api.name, api.file_path, api.start_line"
     )
     try:
-        rows = adapter.query(cypher, {"module_path": module_path})
+        rows = [row for row in adapter.query(cypher, {"module": module.strip("/")}) if _names_file(module, row[2])]
     except Exception:
         logger.exception("Failed to query API calls in module=%s", module)
         raise _QueryFailed(f"Error: Failed to query API calls in module '{module}'.") from None
@@ -349,12 +379,15 @@ def _add_endpoint_targets(
 
 def _render(surface: _Surface, staleness_header: str, include_hints: bool) -> str:
     """The reply: the staleness header (when there is one), the heading, the matched endpoints with their FE callers
-    (when there are any), both orphan sections, then the next steps (unless ``include_hints`` is off)."""
+    (when there are any), both orphan sections, the packages not known as clients (when there are any), then the next
+    steps (unless ``include_hints`` is off)."""
     parts = [staleness_header] if staleness_header else []
     parts.append(surface.heading)
     if matched := _format_matched_endpoints(surface.endpoints, surface.callers):
         parts += ["", matched]
     parts += ["", _format_orphan_section(surface.unmatched_fe, surface.uncalled_be)]
+    if surface.unlisted:
+        parts += ["", _format_unlisted(surface.unlisted)]
     if include_hints:
         parts.append(
             api_surface_hints(

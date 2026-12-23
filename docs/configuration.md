@@ -74,8 +74,7 @@ code-intel build --repo FOLDER_WITH_THE_TOML --db graph/graph.db
 - Each node's `repo` (the database column, and `metadata.repo`) is its repository's name. Ids that two repositories
   share, such as an HTTP endpoint (`endpoint:…`) or an external package (`<external>:…`), become one node marked
   `shared`. An external name two languages both use (`os` in Python and in Go) is one node too, for now.
-- A TypeScript API call links to its route in any repository (`CALLS_ENDPOINT`), where it links to one at all
-  ([which do](frameworks.md#api-calls-across-the-stack)).
+- A request of TypeScript code links to its route in any repository ([how](frameworks.md#api-calls-across-the-stack)).
 - Communities and processes are computed once, over the whole graph.
 - `workspace.json` next to the database lists every repository with its root and mount.
 - Each repository must be inside a git work tree. `[frameworks]` settings come from each repository's own
