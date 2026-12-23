@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import difflib
 import re
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ from code_intel.review.signatures import (
     SIGNATURE_KEEPING_DECORATORS,
     CallSite,
     Signature,
+    _FileCalls,
     bind,
     breaking_changes,
     call_sites,
@@ -117,7 +119,7 @@ class Index:
     walked: set[str] = field(default_factory=set)
     frameworks: frozenset[str] = frozenset()
     _hub_min: int | None = None
-    _calls_ast: dict[str, object] = field(default_factory=dict)
+    _calls_ast: dict[str, _FileCalls] = field(default_factory=dict)
     _fan_in: dict[str, int] = field(default_factory=dict)
     _view: MemoryView | None = None
     _selector: Selector | None = None
@@ -165,7 +167,7 @@ class Index:
         n = self.nodes.get(nid)
         return n.file_path if n is not None else nid.rsplit(":", 2)[0]
 
-    def calls_index(self, path: str):
+    def calls_index(self, path: str) -> _FileCalls:
         if path not in self._calls_ast:
             self._calls_ast[path] = index_calls("\n".join(self.snap.lines(path)))
         return self._calls_ast[path]
@@ -1025,8 +1027,26 @@ def _line_now(diff: Diff, path: str, line: int) -> int | None:
     return diff.map_line(path, line)[1]
 
 
+def _touched_calls(ctx: Context, path: str) -> set[tuple[int, int]]:
+    """The places of the calls whose text the change touches, on any of its lines. What changes inside one of the arguments does not
+    change the call."""
+    calls, fd = ctx.hix.calls_index(path), ctx.diff.by_new().get(path)
+    # where lines went and none came: between two lines
+    gaps = [h.new_start + 0.5 for h in fd.hunks if not h.new_len] if fd is not None else []
+    changed = sorted([*ctx.added_by_file[path], *gaps])
+    out: set[tuple[int, int]] = set()
+    for node, name in (c for on_line in calls.calls.values() for c in on_line) if calls.ok else ():
+        end = node.end_lineno or node.lineno
+        inside = [(a.lineno, a.end_lineno or a.lineno) for a in (*node.args, *(k.value for k in node.keywords))]
+        for at in changed[bisect_left(changed, node.lineno) : bisect_right(changed, end)]:
+            if not any(first < at < last for first, last in inside):
+                out.add(calls.name_at(node, name))
+                break
+    return out
+
+
 def check_call_bindings(ctx: Context) -> list[Finding]:
-    """Bind every call that might have changed: calls of a symbol whose signature changed, calls on changed lines, and calls that
+    """Bind every call that might have changed: calls of a symbol whose signature changed, calls whose text changed, and calls that
     reach another definition than before (:func:`_handed_over`). One finding per called symbol, listing every site that would raise ``TypeError``."""
     ix = ctx.hix
     sig_changed: set[str] = set()
@@ -1041,17 +1061,13 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
     candidates: dict[str, list[Edge]] = defaultdict(list)
     for sid in sig_changed:
         candidates[sid].extend(ix.callers(sid))
-    for path, lines in ctx.added_by_file.items():
-        if not path.endswith(".py"):
+    for path in ctx.added_by_file:
+        if not path.endswith(".py") or not (touched := _touched_calls(ctx, path)):
             continue
-        for n in ix.by_file.get(path, []):
-            for e in ix.outgoing.get(n.id, []):
-                if e.type == EdgeType.CALLS and (e.metadata or {}).get("call_line") in lines:
+        for sid in (*(n.id for n in ix.by_file.get(path, [])), f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}"):
+            for e in ix.outgoing.get(sid, []):
+                if e.type == EdgeType.CALLS and _place(e) in touched:
                     candidates[e.target_id].append(e)
-        file_id = f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}"
-        for e in ix.outgoing.get(file_id, []):
-            if e.type == EdgeType.CALLS and (e.metadata or {}).get("call_line") in lines:
-                candidates[e.target_id].append(e)
     reached_before: dict[str, set[str]] = defaultdict(set)
     handed_over: dict[tuple[str, tuple[int, int] | None], Node] = {}
     for e, before in _handed_over(ctx):
