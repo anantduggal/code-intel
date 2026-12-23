@@ -153,7 +153,7 @@ _ROWS = (
     _Row(
         "status",
         "code_intel.freshness.commands:status",
-        "Show how fresh the graph is: revision vs HEAD, lag, Layer-2 state, build activity, update times.",
+        "Show how fresh the graph is: revision vs HEAD, lag, build activity, update times.",
     ),
     _Row("synthesize", "code_intel.cli:synthesize", "Generate feature documentation from a PR, commit range, or recent changes."),
     _Row(

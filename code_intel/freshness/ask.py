@@ -56,6 +56,7 @@ _BESIDE = (
     "graph.pickle", "manifest.json", "build_options.json", "hot_graph.json", "symbols.json", "names.json", "neighbours.npz",
     "text_representations.json", "search_manifest.json", "bm25_index.json", "bm25_index.parts", "bm25_body.json", "bm25_body.parts",
     "embedding_index.npy", "embedding_index_doc_ids.json", "embedding_local.npy", "embedding_local_doc_ids.json", "embedding_manifest.json",
+    "sources.sha256", "texts",
 )  # fmt: skip
 #: So many of the files that cannot be read are told with their line.
 _TOLD = 3

@@ -8,7 +8,7 @@ code-intel keeps the graph current as the code changes, without blocking the age
 
 ```
 .code-intel/
-  CURRENT                    # {"rev", "sha", "published_at", "layer2"?}, replaced atomically
+  CURRENT                    # {"rev", "sha", "published_at"}, replaced atomically
   graphs/<rev>/              # graph.db, manifest.json, search indexes
   graphs/.staging-*/         # a build in progress (never read)
   build.lock                 # one build at a time
@@ -77,7 +77,6 @@ code-intel status [--repo .] [--db .code-intel/graph.db] [--json] [--max-lag SEC
 `code-intel status` shows:
 - the published revision against HEAD;
 - how many commits behind it is, and how long the oldest commit missing from the graph has waited;
-- the Layer-2 state (`complete` or `pending`);
 - whether a build is running;
 - the p50/p95 build time over the last 20 updates, and for those that brought a new commit, the p50/p95 time from the
   moment the commit reached this checkout (by a commit, pull, switch or clone, as git's log of HEAD has it) until the

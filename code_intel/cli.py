@@ -341,9 +341,9 @@ def _publish_build(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
                     exclude, exclude_file, config, no_language, for_a_question,
                 )
-                manifest = BuildManifest.load(staging)
+                sha = history.head if history else manifest.be_commit_sha if (manifest := BuildManifest.load(staging)) else ""
                 BuildOptions.given(frontend, exclude, exclude_file, config, no_language, repo_path, store.state_dir).save(staging)
-                revision = store.publish(staging, manifest.be_commit_sha if manifest else "")
+                revision = store.publish(staging, sha)
             except BaseException:
                 store.discard(staging)
                 raise

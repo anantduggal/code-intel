@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import subprocess
 import time
+from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.freshness.revisions import graph_dir
+from code_intel.freshness import current, refresh
+from code_intel.freshness.ask import up_to_date
+from code_intel.freshness.revisions import DEFAULT_KEEP, RevisionStore, graph_dir
 from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import INITIAL_FILES, Repo
+from pipeline.file_state import MIXED, FileState, aside
+from pipeline.fingerprint import BuildManifest, changed_sources, source_states, sources_digest
 
 FAST = "Nothing changed since the last build"
 
@@ -238,3 +245,64 @@ def test_other_options_and_old_manifests_rebuild(built) -> None:
     data.pop("inputs_digest")  # a manifest written before this change
     manifest.write_text(json.dumps(data))
     _assert_rebuilds(repo, db)
+
+
+@pytest.fixture
+def looks(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
+    """How often a manifest was read, and all files were looked at."""
+    seen: Counter[str] = Counter()
+
+    def counted(name: str, real: Callable[..., object]) -> Callable[..., object]:
+        def call(*args: object, **kwargs: object) -> object:
+            seen[name] += 1
+            return real(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(BuildManifest, "_read", counted("manifests", BuildManifest._read))
+    for module in (current, refresh):
+        monkeypatch.setattr(module, "source_states", counted("all files", source_states))
+    return seen
+
+
+def test_an_edit_looks_once_at_what_is_there(built, looks: Counter[str]) -> None:
+    """However many older graphs are kept: none of them can be of the files as they are now, and that is known without reading them."""
+    repo, db = built
+    for n in range(4):
+        repo.write("shop/core/base.py", f"def total():\n    return {n}\n")
+        _build(repo, db, "--incremental")
+    assert len(RevisionStore(db.parent).revisions()) == DEFAULT_KEEP
+    looks.clear()
+    repo.write("shop/core/base.py", "def total():\n    return 9\n")
+    _build(repo, db, "--incremental")
+    # the published graph's manifest and the copy that the update starts from; the files before the lock, under it, and at the end
+    assert looks == {"manifests": 2, "all files": 3}
+
+
+def test_an_edit_that_is_taken_back_finds_the_graph_of_before(built, looks: Counter[str]) -> None:
+    repo, db = built
+    before = (repo.path / "shop/core/base.py").read_text()
+    repo.write("shop/core/base.py", "def total():\n    return 1\n")
+    _build(repo, db, "--incremental")
+    repo.write("shop/core/base.py", before)
+    looks.clear()
+    assert "was built for this commit and these inputs" in _build(repo, db, "--incremental").output
+    assert looks["all files"] == 2
+
+
+def test_a_question_reads_the_manifest_once_while_nothing_changes(built, looks: Counter[str]) -> None:
+    repo, db = built
+    for _ in range(3):
+        up_to_date(db, repo.path)
+    assert looks == {"manifests": 1, "all files": 1}
+
+
+def test_the_digest_of_the_sources_differs_where_a_source_does() -> None:
+    lot = random.Random(3)
+    kinds = [FileState(1, 1, 1, 1, "a"), FileState(1, 1, 1, 1, "b"), aside(FileState(1, 1, 1, 1, "a"), ignored=False), aside(FileState(1, 1, 1, 1, "b"), ignored=True), MIXED, None]
+    for _ in range(3000):
+        then, now = ({p: s for p in ("x.py", "y.py", "z/x.py") if (s := lot.choice(kinds)) is not None} for _ in range(2))
+        if sources_digest(then) != sources_digest(now):
+            assert not changed_sources(then, now).is_empty
+        elif MIXED not in then.values():
+            assert changed_sources(then, now).is_empty

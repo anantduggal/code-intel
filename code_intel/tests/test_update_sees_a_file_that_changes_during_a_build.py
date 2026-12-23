@@ -203,12 +203,12 @@ def test_what_happens_to_a_project_file_while_the_stages_run_is_seen_by_the_next
     module, _, function = stage.rpartition(".")
     asked, done = getattr(importlib.import_module(module), function), []
 
-    def changes_once(*args):
-        first = asked(*args) if stage == LISTS_GUIDES else None
+    def changes_once(*args, **named):
+        first = asked(*args, **named) if stage == LISTS_GUIDES else None
         if not done:
             change(repo)
             done.append(name)
-        return asked(*args) if first is None else first
+        return asked(*args, **named) if first is None else first
 
     with monkeypatch.context() as patch:
         patch.setattr(stage, changes_once)
@@ -276,7 +276,7 @@ def test_a_tool_that_writes_the_same_settings_in_every_build_costs_no_full_build
     repo, files, writes = Repo(tmp_path / "repo"), {**TS, "packages/web/tsconfig.json": TSCONFIG.format("old")}, _aliases("old")
     _start(repo, files if held else TS)
     walk = importlib.import_module("pipeline.ts_file_walker").source_files
-    monkeypatch.setattr(WALKS, lambda *args: (writes(repo), walk(*args))[1])
+    monkeypatch.setattr(WALKS, lambda *args, **named: (writes(repo), walk(*args, **named))[1])
     build, full = _builds(repo, tmp_path, frontend=True), []
     build("kept")
     for n in range(1, 4):
