@@ -1063,6 +1063,155 @@ def test_a_name_that_is_the_class_in_one_of_its_bindings_is_not_taken_for_an_obj
     assert {e.line for f in _by_rule(review(shop.path, "HEAD~1..HEAD"), "broken-call") for e in f.evidence} <= {13}
 
 
+#: What a receiver is stands where its name is bound: here, in another file, in the body of a class. ``add`` gets a second argument.
+RECEIVERS = '''\
+import shop.held as held
+import shop.slot as slots
+from shop.loop import ring
+from shop.slot import Slot
+
+
+class Box:
+    kind = Slot
+    one = Slot()
+    both = Slot
+
+    def go(self, one):
+        self.kind.add(one, 1, 2)
+        self.kind.add()  # TypeError
+        self.one.add(1, 2)
+        self.both.add(one, 1, 2)
+        self.both.add(1, 2)
+
+
+class Written(Box):
+    kind: type[Slot] = Slot
+    other: object = Slot
+    held: Slot | None = None
+    of: "type[Slot]"
+
+    def said(self, one, given: type[Slot], till: Slot):
+        self.kind.add(one, 1, 2)
+        self.other.add(one, 1, 2)
+        self.held.add(1, 2)
+        self.held.add(1)  # TypeError
+        self.of.add(one, 1, 2)
+        given.add(one, 1, 2)
+        given.add(1, 2)  # TypeError
+        till.add(1, 2)
+        till.add(1)  # TypeError
+        local: type[Slot] = Slot
+        local.add(one, 1, 2)
+        local.add(1, 2)  # TypeError
+
+
+class Named:
+    kind = Slot
+    typed: type[Slot] = Slot
+    one = Slot()
+    Slot: type[Slot] = Slot
+    after = Slot
+
+    def go(self, one):
+        self.kind.add(one, 1, 2)
+        self.typed.add(one, 1, 2)
+        self.Slot.add(one, 1, 2)
+        self.after.add(one, 1, 2)
+        self.one.add(1, 2)
+        self.one.add(1)  # TypeError
+
+
+class Around:
+    first: "Inner"
+    second: type["Inner"]
+
+    class Inner(Slot):
+        pass
+
+    def go(self, one):
+        self.first.add(1, 2)
+        self.second.add(one, 1, 2)
+
+
+class Renamed:
+    kind = Slot
+    Slot = Slot()
+    after = Slot
+
+    def go(self, one):
+        self.kind.add(one, 1, 2)
+        self.Slot.add(1, 2)
+        self.Slot.add(1)  # TypeError
+        self.after.add(1, 2)
+        self.after.add(1)  # TypeError
+
+
+class Small(Box):
+    both = Slot()
+
+    def again(self, one):
+        self.kind.add(one, 1, 2)
+
+
+def elsewhere(one):
+    held.K.add(one, 1, 2)
+    held.K.add()  # TypeError
+    held.one.add(1, 2)
+    held.one.add(1)  # TypeError
+    held.one.add(one, 1, 2)  # TypeError
+
+
+def called_like_the_class():
+    Slot = slots.Slot()
+    Slot.add(1, 2)
+    Slot.add(1)  # TypeError
+    Slot.add(Slot, 1, 2)  # TypeError
+
+
+def either(flag, one):
+    if flag:
+        it = Slot
+    else:
+        it = Slot()
+    it.add(one, 1, 2)
+    it.add(1, 2)
+    it.add()  # TypeError
+
+
+def in_a_circle(one):
+    ring.add(1, 2)
+    ring.add(one, 1, 2)
+
+
+class Sub(Slot):
+    @classmethod
+    def twice(cls):
+        super().add(cls(), 1, 2)
+        super().add(1, 2)  # TypeError
+
+    @staticmethod
+    def thrice(one):
+        super(Sub, Sub).add(one, 1, 2)
+
+    def add(self, price, count):
+        return super().add(price, count)
+'''
+
+
+def test_a_receiver_is_what_its_name_is_bound_to(shop):
+    slot = "class Slot:\n    def add(self, price):\n        return price\n"
+    shop.write("shop/slot.py", slot)
+    shop.write("shop/held.py", "try:\n    from shop.slot import Slot as K\nexcept ImportError:\n    K = None\nfrom shop.slot import Slot\n\none = Slot()\n")
+    shop.write("shop/loop.py", "from shop.pool import ring\n")
+    shop.write("shop/pool.py", "from shop.loop import ring\n")
+    shop.write("shop/uses.py", RECEIVERS)
+    shop.commit("slot")
+    shop.write("shop/slot.py", slot.replace("price):", "price, count):"))
+    shop.commit("count")
+    told = {(e.path, e.line) for f in _by_rule(review(shop.path, "HEAD~1..HEAD"), "broken-call") for e in f.evidence}
+    assert told == {("shop/uses.py", n) for n, line in enumerate(RECEIVERS.splitlines(), 1) if "# TypeError" in line}
+
+
 def test_a_decorator_that_leads_through_very_much_code_stays_unread(shop):
     """300 functions that call each other, and 16 that each call the next one twice: neither ends the review nor holds it up."""
     chain = "\n".join(f"def a{i}(c):\n    return a{i + 1}(c)\n" for i in range(300)) + "\ndef a300(c):\n    return c\n"
