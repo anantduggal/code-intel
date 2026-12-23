@@ -58,6 +58,13 @@ def test_test_workflow_matrix_within_requires_python() -> None:
     assert minors == set(range(lower, upper))
 
 
+def test_pytest_drops_passing_tests_scratch_directories_by_default() -> None:
+    # Runner flags can mask a missing default on a developer's machine.
+    with (ROOT / "pyproject.toml").open("rb") as f:
+        options = tomllib.load(f)["tool"]["pytest"]["ini_options"]
+    assert options.get("tmp_path_retention_policy") == "failed"
+
+
 def test_hosted_macos_runs_the_same_suite_separately() -> None:
     checks = _load("test.yml")
     linux = checks["jobs"]["pytest"]
