@@ -660,10 +660,10 @@ def test_an_incremental_build_keeps_the_precise_edges_of_unchanged_files(git_rep
     assert after[(RECEIPT, CART_TOTAL)] == "receiver_method"
 
 
-def test_registering_twice_adds_the_option_once() -> None:
-    from code_intel.scip.cli import register
+def test_adding_the_option_twice_leaves_one() -> None:
+    from code_intel.scip.cli import add_scip_option
 
-    register(cli)
+    add_scip_option(cli.commands["build"])
     assert [p.name for p in cli.commands["build"].params].count("scip_indexes") == 1
 
 

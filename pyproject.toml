@@ -70,7 +70,7 @@ dev = [
 ]
 
 [project.scripts]
-code-intel = "code_intel.cli:cli"
+code-intel = "code_intel.commands:cli"
 
 [build-system]
 requires = ["hatchling"]

@@ -1,5 +1,4 @@
-"""The ``code-intel setup`` command. It lives here and not inline in ``code_intel/cli.py``: cli.py registers it with
-one line, ``cli.add_command(...)``, so lanes that add commands do not edit the same lines."""
+"""The ``code-intel setup`` command. ``code_intel/commands.py`` names it, and the features that add an option to it."""
 
 from __future__ import annotations
 

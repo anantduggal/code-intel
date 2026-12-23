@@ -221,12 +221,3 @@ def changes_cmd(target: str, since: str, db: str, repo: str | None, max_commits:
         click.echo(format_changes(result, token_budget=token_budget, max_commits=max_commits))
     if result.error:
         sys.exit(2)
-
-
-COMMANDS = (trace_cmd, span_cmd, why_cmd, tests_for_cmd, overview_cmd, changes_cmd)
-
-
-def register_cli(group: click.Group) -> None:
-    """Add the advanced commands to the ``code-intel`` group."""
-    for command in COMMANDS:
-        group.add_command(command)

@@ -493,8 +493,3 @@ def _print_local(report: dict[str, Any], db: str, repo: str, limit: int, as_json
 
         click.echo(checks_text(report, limit), nl=False)
     render_report(Out(), report, limit)
-
-
-# `prepush`, not `review`: `code-intel review` is the code-review engine's command (ranked findings for a diff).
-# This is the pull-request comment's report, read locally before pushing; one name per job keeps both discoverable.
-COMMANDS = (pr, prepush)

@@ -1,4 +1,4 @@
-"""Freshness commands (``code-intel status``), registered on the main CLI by :func:`register_cli`."""
+"""``code-intel status``: how fresh the graph is."""
 
 from __future__ import annotations
 
@@ -33,8 +33,3 @@ def status(repo: str, db: str, as_json: bool, max_lag: float | None) -> None:
     if max_lag is not None and (state["commits_behind"] is None or (state["lag_s"] or 0) > max_lag):
         click.echo(f"SLO: the graph is behind HEAD by more than --max-lag {max_lag:g} s", err=True)
         sys.exit(4)
-
-
-def register_cli(cli: click.Group) -> None:
-    """Add the freshness commands to ``cli``."""
-    cli.add_command(status)

@@ -1,7 +1,7 @@
 """`code-intel explore`: serve the graph on localhost and open the 3D explorer (/explorer/) in a browser.
 
-Registered on the CLI group by ``register`` (one call at the end of code_intel/cli.py). ``--changes``, ``--dead``
-and ``--path`` open the page with that overlay drawn, through the same URL a person can share (see ``overlay_fragment``).
+``--changes``, ``--dead`` and ``--path`` open the page with that overlay drawn, through the same URL a person can share
+(see ``overlay_fragment``).
 """
 
 from __future__ import annotations
@@ -112,8 +112,3 @@ def explore(
     if not no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host="127.0.0.1", port=actual_port, log_level="warning")
-
-
-def register(group: click.Group) -> None:
-    """Install ``explore`` on the CLI group (cli.py calls this once; the command lives here, next to its page)."""
-    group.add_command(explore)
