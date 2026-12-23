@@ -19,7 +19,7 @@ from code_intel.review.removed_uses import named_in_code
 from code_intel.review.snapshot import WORKTREE, Snapshot, SnapshotBuilder, tracked_worktree
 from code_intel.review.touched import range_diff, touched_symbols
 from code_intel.tests.conftest import GitRepo
-from pipeline.scan import leads_out, left_out, read_file, tracked_files
+from pipeline.scan import Scanner, leads_out, left_out, read_file, tracked_files
 
 OUTSIDE = {
     "py": 'def outside_py(a):\n    """Text from outside."""\n    return a\n',
@@ -91,7 +91,7 @@ def test_a_path_a_model_made_up_is_a_file_that_is_not_there(linked):
 def test_a_folder_that_is_no_repository_leaves_nothing_to_name(tmp_path):
     """A ``--frontend`` folder outside git builds as before: with a warning, and without its files."""
     (tmp_path / "front").mkdir()
-    assert left_out([tmp_path / "front", tmp_path / "absent", None]) == ""
+    assert left_out([tmp_path / "front", tmp_path / "absent", None], Scanner()) == ""
 
 
 def test_a_root_below_the_top_of_the_repository_may_link_beside_itself(tmp_path):

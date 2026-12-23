@@ -440,7 +440,7 @@ def _build_into(
         require_files(frontend_root)
 
     def _say_what_was_left_out() -> None:  # at the end: only the stages know which project files they asked for
-        if not_read := left_out([repo_path, frontend_root], verbose, refused()):
+        if not_read := left_out([repo_path, frontend_root], scan.scanner, verbose, refused()):
             click.echo(f"  {not_read}")
 
     # ── Incremental build (Phase 46) ──

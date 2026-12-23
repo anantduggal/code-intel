@@ -137,7 +137,8 @@ def test_the_age_of_a_commit_is_never_shown_as_the_speed_of_an_update(tmp_path: 
     repo.git("merge", "-q", "--ff-only", "theirs")
     updates = _update(repo, db, "--incremental")
     assert updates["commits"] == 1 and 0 <= updates["lag_p95_s"] < 3600
-    repo.git("switch", "-q", "--detach", old)  # the edit is still there, so no kept revision serves
+    repo.git("switch", "-q", "--detach", old)
+    repo.write(edited, INITIAL_FILES[edited] + "\n\ndef again():\n    return 2\n")  # another edit, so no kept revision serves
     updates = _update(repo, db, "--incremental")
     assert updates["commits"] == 2 and 0 <= updates["lag_p95_s"] < 3600
     assert "; 2 new commit(s) queryable p50 " in fs.format_status(fs.freshness_status(repo.path, db.parent))
