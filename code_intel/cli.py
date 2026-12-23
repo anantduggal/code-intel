@@ -1007,13 +1007,16 @@ def docs(
     Every page is regenerated in memory and only the ones that differ are written, so a rerun on an unchanged repo
     writes nothing. `--dry-run` lists what would change; `--check` also exits 1 when something would.
     """
-    from code_intel.synthesis.module_docs import DocsOptions, generate_docs, load_graph
+    from code_intel.agent.setup import leads_out
+    from code_intel.synthesis.module_docs import DocsOptions, LinkedFolder, generate_docs, load_graph
 
     repo_path = Path(repo).resolve()
     db_path = resolve_graph(Path(db) if db else repo_path / DEFAULT_DB_PATH)
     if not (db_path.parent / "graph.pickle").exists():
         _fail(f"no graph at {db_path.parent / 'graph.pickle'}.", f"build it first: code-intel build --repo {repo} --db {db_path}")
     out_dir = (Path(out) if Path(out).is_absolute() else repo_path / out).resolve()
+    if leads_out(repo_path, out):
+        _fail(f"{out} is a link that leads out of the repository, to {out_dir}.", f"code-intel docs --repo {repo} --out {out_dir}, if you want the pages there")
     opts = DocsOptions(
         include_tests=include_tests, git=not no_git, only=modules, frontend_root=Path(frontend).resolve() if frontend else None,
         dry_run=dry_run or check,
@@ -1022,7 +1025,10 @@ def docs(
         graph = load_graph(db_path)
     except UnreadableGraph as exc:
         _fail(f"{db_path.parent / 'graph.pickle'} cannot be read: {exc}.", f"build it again: code-intel build --repo {repo} --db {db_path}")
-    result = generate_docs(graph, repo_path, out_dir, opts)
+    try:
+        result = generate_docs(graph, repo_path, out_dir, opts)
+    except LinkedFolder as exc:
+        _fail(f"{exc} is a link, and its pages would go where it leads.", "remove that link, or pass another --out")
     if as_json:
         data = result.to_json()
         # page paths are relative to the output folder; out_rel joins them to repo-relative links (a PR comment's)

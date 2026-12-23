@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -255,6 +256,85 @@ def test_output_is_deterministic_and_stale_pages_are_removed(shop, tmp_path):
     result = generate_docs(graph, root, out, DocsOptions(only=("shop",)))
     assert result.removed == ["modules/payments.md"]
     assert not (out / "modules/payments.md").exists() and (out / "notes.md").read_text() == "mine"
+
+
+def test_only_a_page_that_a_run_wrote_is_deleted_whatever_docs_json_names(shop, tmp_path):
+    """``docs.json`` is a file of the repository: it can name anything."""
+    root, graph = shop
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out)
+    ours = (out / "modules/payments.md").read_text()
+    mine = {"notes.md": ours, "docs/other.md": ours, "docs/modules/by-hand.md": "# By hand\n", "docs/modules/kept.txt": ours}
+    for name, text in mine.items():
+        (tmp_path / name).write_text(text)
+    (out / "modules/away").symlink_to(tmp_path, target_is_directory=True)
+    (out / "modules/link.md").symlink_to(tmp_path / "notes.md")
+    names = ["../notes.md", str(tmp_path / "notes.md"), "modules/../../notes.md", "modules/away/notes.md", "modules/link.md"]
+    names += ["other.md", "modules/by-hand.md", "modules/kept.txt", "modules/payments.md", "modules/\0.md", "modules/\ud800.md"]
+    data = json.loads((out / "docs.json").read_text())
+    (out / "docs.json").write_text(json.dumps(data | {"pages": [{"page": name} for name in names]}))
+    assert generate_docs(graph, root, out, DocsOptions(only=("shop",))).removed == ["modules/payments.md"]
+    assert not (out / "modules/payments.md").exists() and (out / "modules/link.md").is_symlink()
+    assert {name: (tmp_path / name).read_text() for name in mine} == mine
+
+
+@pytest.mark.parametrize("pages", ["[]", '{"pages": [{"page": ["a list"]}, {"page": null}, 1]}', '{"pages": 1}'])
+def test_a_docs_json_of_another_form_is_written_anew(shop, tmp_path, pages):
+    root, graph = shop
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out)
+    first = (out / "docs.json").read_text()
+    (out / "docs.json").write_text(pages)
+    assert generate_docs(graph, root, out).removed == [] and (out / "docs.json").read_text() == first
+
+
+def test_no_page_is_written_through_a_link(shop, tmp_path):
+    root, graph = shop
+    out, away = tmp_path / "docs", tmp_path / "away"
+    generate_docs(graph, root, out)
+    away.mkdir()
+    (away / "mine.md").write_text("mine")
+    for name in ("index.md", "index.md.tmp", "docs.json.tmp", "modules/shop.md", "modules/shop.md.tmp"):
+        (out / name).unlink(missing_ok=True)
+        (out / name).symlink_to(away / "mine.md")
+    generate_docs(graph, root, out)
+    assert (away / "mine.md").read_text() == "mine" and not (out / "modules/shop.md").is_symlink()
+    shutil.rmtree(out / "modules")
+    (out / "modules").symlink_to(away, target_is_directory=True)
+    with pytest.raises(ValueError, match="modules"):
+        generate_docs(graph, root, out)
+    assert [p.name for p in away.iterdir()] == ["mine.md"]
+
+
+@pytest.mark.parametrize("name", ["docs.json", "index.md", "modules/shop.md"])
+def test_a_link_to_what_is_no_file_is_replaced_and_not_read(shop, tmp_path, name):
+    """A folder here; the same line keeps a run from waiting for ever at a pipe."""
+    root, graph = shop
+    out = tmp_path / "docs"
+    generate_docs(graph, root, out)
+    first = (out / name).read_text()
+    (out / name).unlink()
+    (out / name).symlink_to(tmp_path, target_is_directory=True)
+    generate_docs(graph, root, out)
+    assert not (out / name).is_symlink() and (out / name).read_text() == first
+
+
+def test_the_docs_folder_of_a_repository_does_not_lead_out_of_it(shop, tmp_path):
+    root, graph = shop
+    db = root / ".code-intel" / "graph.db"
+    db.parent.mkdir(parents=True)
+    KnowledgeGraph.serialize(graph, SymbolTable(), db.parent / "graph.pickle")
+    away = tmp_path / "away"
+    away.mkdir()
+    (root / "docs").mkdir(exist_ok=True)
+    (root / "docs/code-intel").symlink_to(away, target_is_directory=True)
+    res = CliRunner().invoke(cli, ["docs", "--repo", str(root)])
+    assert res.exit_code == 1 and "leads out of the repository" in res.output and not list(away.iterdir())
+    (root / "pages").symlink_to(away, target_is_directory=True)
+    beside = CliRunner().invoke(cli, ["docs", "--repo", str(root), "--out", "pages/../new"])
+    assert beside.exit_code == 1 and str(tmp_path / "new") in beside.output and not (tmp_path / "new").exists()
+    named = CliRunner().invoke(cli, ["docs", "--repo", str(root), "--out", str(away)])  # the user says so
+    assert named.exit_code == 0 and (away / "index.md").is_file()
 
 
 def test_include_tests_and_no_git(shop, tmp_path):

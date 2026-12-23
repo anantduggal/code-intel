@@ -28,6 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from code_intel.agent.setup import _write
 from code_intel.constants import DEFINITION_KINDS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
@@ -1442,13 +1443,17 @@ def _merge_prs_for_pages(repo_root: Path, history: History, mods: list[Module], 
     return merge_prs(repo_root, sorted(shas)) if shas else {}
 
 
+class LinkedFolder(ValueError):
+    """A folder of the docs is a link, so a page would be written where it leads."""
+
+
 def generate_docs(
     graph: KnowledgeGraph, repo_root: Path, out_dir: Path, opts: DocsOptions | None = None, summarizer: Summarizer | None = None
 ) -> DocsResult:
     """Write ``index.md``, ``modules/<folder>.md`` and ``docs.json`` under *out_dir*; return what was written.
 
-    Pages listed in a previous ``docs.json`` that are no longer generated are deleted; nothing else in *out_dir* is
-    touched.
+    Pages listed in a previous ``docs.json`` that are no longer generated are deleted (:func:`_is_our_page`); nothing else
+    in *out_dir* is touched, and nothing outside it: :class:`LinkedFolder` when a folder of a page is a link.
     """
     opts = opts or DocsOptions()
     repo_root = Path(repo_root).resolve()
@@ -1459,18 +1464,21 @@ def generate_docs(
 
     manifest_path = out_dir / MANIFEST_NAME
     old_manifest: dict[str, Any] = {}
-    if manifest_path.exists():
+    if manifest_path.is_file():
         try:
             old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except ValueError:
             old_manifest = {}
+        old_manifest = old_manifest if isinstance(old_manifest, dict) else {}
     old_facts: dict[str, list[dict[str, Any]]] = {}
     for entry in old_manifest.get("pages", []) if isinstance(old_manifest.get("pages"), list) else []:
-        if isinstance(entry, dict) and "page" in entry:
+        if isinstance(entry, dict) and isinstance(entry.get("page"), str):
             old_facts[entry["page"]] = entry.get("facts", [])
 
     mods = select_modules(idx, opts)
     documented = {m.path for m in mods}
+    if linked := next((page for m in mods if _through_a_link(out_dir, page := page_path(m.path), folder=True)), None):
+        raise LinkedFolder(str((out_dir / linked).parent))
     history, own = _read_history(repo_root, opts, mods)
     history.prs = _merge_prs_for_pages(repo_root, history, mods, own)
     pages: list[PageInfo] = []
@@ -1492,16 +1500,12 @@ def generate_docs(
     writes[iw.page] = iw.text()
     pages.insert(0, PageInfo("", iw.page, len(idx.source_files), len(idx.symbols), iw.facts))
 
-    try:
-        previous = {p["page"] for p in old_manifest.get("pages", [])}
-    except (KeyError, TypeError):
-        previous = set()
-    removed = [rel for rel in sorted(previous - set(writes)) if (out_dir / rel).is_file() and rel.endswith(".md")]
+    removed = [page for page in sorted(old_facts.keys() - writes.keys()) if _is_our_page(out_dir, page)]
     added: list[str] = []
     changed: list[str] = []
     for rel, text in writes.items():
         target = out_dir / rel
-        if not target.exists():
+        if not target.is_file():
             added.append(rel)
         elif target.read_text(encoding="utf-8") != text:
             changed.append(rel)
@@ -1524,19 +1528,32 @@ def generate_docs(
     for rel in removed:
         (out_dir / rel).unlink()
     for rel in added + changed:
-        target = out_dir / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_suffix(target.suffix + ".tmp")
-        tmp.write_text(writes[rel], encoding="utf-8")
-        os.replace(tmp, target)
+        _write(out_dir / rel, writes[rel], dry_run=False, encoding="utf-8")
     if result.stale or not same_facts:
         manifest = {**body, "commit": stamp}
         text = json.dumps(manifest, indent=1, sort_keys=False, default=str) + "\n"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        tmp = manifest_path.with_suffix(".json.tmp")
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, manifest_path)
+        _write(manifest_path, text, dry_run=False, encoding="utf-8")
     return result
+
+
+def _is_our_page(out_dir: Path, page: str) -> bool:
+    """Whether *page*, a name in ``docs.json``, is a module page that a former run wrote. That file is part of the repository,
+    so it can name anything: only a name that :func:`page_path` gives counts, of a file behind no link, with the line that
+    every module page has."""
+    named = page.startswith("modules/") and page.endswith(".md") and posixpath.normpath(page) == page and "\\" not in page
+    line = r"^\| Files \| \d+ \([\d,]+ lines\) \|$"
+    try:
+        if not named or _through_a_link(out_dir, page) or not (out_dir / page).is_file():
+            return False
+        return re.search(line, (out_dir / page).read_text(encoding="utf-8"), re.MULTILINE) is not None
+    except (OSError, ValueError):  # not to be read, or no name that a file can have
+        return False
+
+
+def _through_a_link(out_dir: Path, page: str, folder: bool = False) -> bool:
+    """Whether the way from *out_dir* to *page* (to its *folder*) goes through a link."""
+    at = posixpath.dirname(page) if folder else page
+    return os.path.realpath(out_dir / at) != os.path.join(os.path.realpath(out_dir), *at.split("/"))
 
 
 def _same_on_disk(out_dir: Path, texts: dict[str, str]) -> bool:
