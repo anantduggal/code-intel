@@ -1,9 +1,9 @@
-"""``code-intel build --scip INDEX``: precise mode on the build command, registered from here so that cli.py keeps one line.
+"""``code-intel build --scip INDEX``: precise mode on the build command. ``code_intel/commands.py`` adds the option.
 
 The option installs :func:`code_intel.scip.overlay.apply_scip_overlay` as a post-calls overlay for that one build
 (``pipeline.build.POST_CALLS``). The overlay runs after the language plug-ins have traced their calls and before
 communities, processes and dead code, so every one of those reads the precise edges. Light imports only: this module
-loads with every CLI command.
+loads with every build.
 """
 
 from __future__ import annotations
@@ -14,10 +14,9 @@ from pathlib import Path
 import click
 
 
-def register(cli: click.Group) -> None:
-    build = cli.commands["build"]
+def add_scip_option(build: click.Command) -> None:
     if any(p.name == "scip_indexes" for p in build.params):
-        return  # registered already (the CLI module was loaded twice)
+        return  # added already
     build.params.append(
         click.Option(
             ["--scip", "scip_indexes"],

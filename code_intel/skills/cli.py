@@ -1,14 +1,14 @@
 """CLI for the agent skill pack: ``code-intel sites`` and the ``--skills`` option of ``code-intel setup``.
 
-Registered by one call at the end of code_intel/cli.py, so this feature's code stays here. ``--skills`` is attached to
-the existing ``setup`` command (the way ``--review`` is), so ``setup`` itself does not know about the pack.
+``code_intel/commands.py`` names both. ``--skills`` is attached to the existing ``setup`` command (the way ``--review``
+is), so ``setup`` itself does not know about the pack.
 """
 
 from __future__ import annotations
 
 import functools
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -64,17 +64,10 @@ def sites(
     click.echo(render(result, include_tests=include_tests, limit=limit), nl=False)
 
 
-def register(cli: click.Group) -> None:
-    """Add ``code-intel sites`` to the main CLI, and ``--skills`` to ``code-intel setup``."""
-    if "sites" not in cli.commands:
-        cli.add_command(sites)
-    setup = cli.commands.get("setup")
-    if setup is not None and setup.callback is not None and not any(p.name == "skills" for p in setup.params):
-        _add_skills_option(setup, setup.callback)
-
-
-def _add_skills_option(setup: click.Command, inner: Callable[..., Any]) -> None:
+def add_skills_option(setup: click.Command) -> None:
     """Wrap ``setup``'s callback: with ``--skills``, run setup unchanged, then install the pack."""
+    inner = setup.callback
+    assert inner is not None, "the setup command has a callback"
     setup.params.append(
         click.Option(
             ["--skills"],

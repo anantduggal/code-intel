@@ -1,14 +1,20 @@
-"""Click CLI entry point for the code-intelligence toolkit.
+"""The commands of the toolkit that need most of its libraries; the others live beside their features.
 
-Provides subcommands:
   - ``build``: Build the complete code intelligence graph from a repository.
   - ``serve``: Start the MCP server over HTTP (for ngrok tunneling).
-  - ``explore``: Serve the graph and open the 3D explorer (code_intel/explorer/command.py).
   - ``synthesize``: Generate feature documentation from PR, commit range, or recent changes.
   - ``backfill-features``: Rebuild Pinecone + JSON index + _index.md from existing markdown.
+  - ``check``, ``docs``, ``languages``.
+
+``code_intel/commands.py`` names all commands and is what ``code-intel`` starts.
 """
 
 from __future__ import annotations
+
+if __name__ == "__main__":  # before the imports: the table of commands loads this file by its name, once
+    from code_intel.commands import cli
+
+    cli()
 
 import contextlib
 import importlib.util
@@ -31,18 +37,14 @@ if TYPE_CHECKING:
 import click
 import uvicorn
 
-from code_intel.companions.cli import companions
-from code_intel.contextpack import pack, plan
-from code_intel.explorer.command import register as register_explorer
+from code_intel.commands import cli
 from code_intel.extras import has_extra
 from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh, worktrees_clean
 from code_intel.freshness.revisions import BuildLocked, LinkedState, Revision, RevisionStore, resolve_graph
 from code_intel.freshness.status import record_update
-from code_intel.git_settings import for_reading
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
 from code_intel.repo_config import find_config
-from code_intel.scip.cli import register as register_scip
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
 from code_intel.synthesis.frontmatter import parse_frontmatter
 from code_intel.synthesis.index import FeatureIndex
@@ -212,24 +214,7 @@ def _ts_source(
     return ts_source(repo_path, Path(frontend) if frontend else None, plugins, disabled, scan)
 
 
-@click.group()
-@click.pass_context
-def cli(ctx: click.Context) -> None:
-    """Code Intelligence CLI."""
-    ctx.with_resource(for_reading())
-
-
-def _register_advanced_commands() -> None:
-    """Advanced graph tools (trace, span, ...) register themselves: code_intel/advanced/cli.py."""
-    from code_intel.advanced.cli import register_cli
-
-    register_cli(cli)
-
-
-_register_advanced_commands()
-
-
-@cli.command()
+@click.command()
 @click.option("--repo", default=".", show_default=True, help="Repository root path")
 @click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Output KuzuDB path")
 @click.option("--verbose", is_flag=True, default=False, help="Show progress for each stage")
@@ -726,7 +711,7 @@ def _build_into(
 _LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-@cli.command()
+@click.command()
 @click.option("--port", default=DEFAULT_PORT, show_default=True, help="Port to listen on")
 @click.option("--host", default="127.0.0.1", show_default=True, help="Address to bind; widen (e.g. 0.0.0.0) explicitly")
 @click.option("--db", envvar="CODE_INTEL_DB", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database (env CODE_INTEL_DB)")
@@ -776,7 +761,7 @@ def serve(
     uvicorn.run(app, host=host, port=port, log_level="debug" if verbose else "warning")
 
 
-@cli.command()
+@click.command()
 @click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database")
 @click.option("--model", default=DEFAULT_MODEL, show_default=True, help="Claude model for synthesis")
 @click.option("--recent", is_flag=True, default=False, help="Synthesize all changes since last run")
@@ -863,7 +848,7 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
         click.echo(f"Created: {output_path} ({result.schema_used} schema, {result.input_tokens} input tokens)")
 
 
-@cli.command("backfill-features")
+@click.command("backfill-features")
 @click.option("--docs-dir", default="docs/features", show_default=True, help="Path to feature docs directory")
 def backfill_features(docs_dir: str) -> None:
     """Rebuild Pinecone + JSON index + _index.md from existing markdown files.
@@ -918,7 +903,7 @@ def backfill_features(docs_dir: str) -> None:
         click.echo("Pinecone sync skipped (PINECONE_API_KEY not set)")
 
 
-@cli.command()
+@click.command()
 @click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Graph to check (its graph.pickle is read)")
 @click.option("--baseline", default=None, help="Optional reference graph of the same commit (e.g. a full build)")
 @click.option("--repo", default=None, help="Optional repo root: File nodes must be tracked at its HEAD")
@@ -992,7 +977,7 @@ def _report_check(
     sys.exit(1 if violations else 0)
 
 
-@cli.command()
+@click.command()
 @click.option("--repo", default=".", show_default=True, help="Repository root the graph was built from")
 @click.option("--db", default=None, help="Graph to document (default: <repo>/.code-intel/graph.db)")
 @click.option("--out", default="docs/code-intel", show_default=True, help="Output folder, relative to --repo unless absolute")
@@ -1067,7 +1052,7 @@ def docs(
         _fail(f"the docs in {out_dir} are out of date.", f"code-intel docs --repo {repo} --out {out}")
 
 
-@cli.command()
+@click.command()
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
 def languages(as_json: bool) -> None:
     """List the language plug-ins: id, extensions, maturity, whether the grammar is installed, where it comes from."""
@@ -1093,68 +1078,3 @@ def languages(as_json: bool) -> None:
     for r in rows:
         state = "ok" if r["available"] else ("error: " + r["error"] if r["error"] else "grammar not installed")
         click.echo(f"{r['id']:12s} {r['maturity'] or '-':3s} {' '.join(r['extensions']) or '-':40s} {state:22s} {r['source']}")
-
-cli.add_command(__import__("code_intel.agent.setup_cli", fromlist=["setup"]).setup)  # `code-intel setup`
-
-def _register_graph_commands() -> None:
-    """Add the commands for people (impact, callers, where, dead, diff-impact, pr, prepush): cli_graph/commands.py.
-
-    In a function so the import sits after every @cli.command without an E402 noqa, and so those modules load
-    only once the core CLI exists (they import nothing from here).
-    """
-    from code_intel.cli_graph.commands import register
-
-    register(cli)
-
-
-_register_graph_commands()
-cli.add_command(companions)
-# `explore` lives in code_intel/explorer/command.py, next to the page it serves.
-register_explorer(cli)
-
-
-def _register_review_command() -> None:
-    """Add ``code-intel review`` (the code-review engine): code_intel/review/cli.py. Its code lives in its own
-    package, so feature work there never edits this file."""
-    from code_intel.review.cli import register
-
-    register(cli)
-
-
-_register_review_command()
-register_scip(cli)  # `build --scip`: precise mode (code_intel/scip/cli.py)
-cli.add_command(pack)
-cli.add_command(plan)
-
-
-def _register_embed_commands() -> None:
-    """Add `code-intel models` (local embedding models): code_intel/cli_embed.py."""
-    from code_intel.cli_embed import register
-
-    register(cli)
-
-
-_register_embed_commands()
-
-
-def _register_freshness_commands() -> None:
-    """Add `status` (how fresh the graph is; the SLO check): freshness/commands.py. Same pattern as above."""
-    from code_intel.freshness.commands import register_cli
-
-    register_cli(cli)
-
-
-_register_freshness_commands()
-
-
-def _register_skills_commands() -> None:
-    """Add `code-intel sites` and `code-intel setup --skills` (the agent skill pack): code_intel/skills/cli.py."""
-    from code_intel.skills.cli import register
-
-    register(cli)
-
-
-_register_skills_commands()
-
-if __name__ == "__main__":
-    cli()

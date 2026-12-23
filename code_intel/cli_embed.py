@@ -1,7 +1,4 @@
-"""``code-intel models``: list the local embedding models and fetch one (the only command that downloads).
-
-Registered on the main CLI by ``register(cli)`` at the end of code_intel/cli.py.
-"""
+"""``code-intel models``: list the local embedding models and fetch one (the only command that downloads)."""
 
 from __future__ import annotations
 
@@ -85,7 +82,3 @@ def pull(name: str | None) -> None:
     click.echo(f"downloading {name} into {model_dir} ...")
     TextEmbedding(name, cache_dir=str(model_dir))
     click.echo("done. The next `code-intel build` embeds with it.")
-
-
-def register(cli: click.Group) -> None:
-    cli.add_command(models)

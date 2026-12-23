@@ -46,7 +46,8 @@ Artifacts land under `.code-intel/` (the graph DB, pickle, search indexes, build
 
 ```
 code_intel/                      # Main package
-  cli.py                         # Click CLI entry point
+  commands.py                    # The code-intel command: a table of its commands, each loaded when it is called
+  cli.py                         # build, serve, check, docs and the other commands that need most libraries
   constants.py                   # Node / edge types, framework patterns
   db.py                          # KuzuDB persistence (scope, delta_load, _derive_repo)
   graph.py                       # In-memory graph + GraphDelta + pickle
@@ -87,6 +88,12 @@ search/                          # Hybrid search
   text_repr.py                   # Node → searchable text
   tokenizer.py
 ```
+
+## How to add a command
+
+Write it as a `@click.command` in the module of its feature, and give it a row in `code_intel/commands.py`: its name, where it is, and
+the first sentence of its help. Import heavy libraries inside the function: a question like `code-intel callers` must not wait for them.
+`code_intel/tests/test_commands.py` fails for a command without a row, and for a library that `--help` or a question loads.
 
 ## How to add a new pipeline stage
 
