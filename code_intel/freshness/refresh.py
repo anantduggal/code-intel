@@ -28,7 +28,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
-from pipeline.api_client_mapper import map_api_clients
+from pipeline.api_client_mapper import map_api_clients, match_api_calls
 from pipeline.call_tracer import trace_calls
 from pipeline.community import detect_communities
 from pipeline.coupling import detect_coupling
@@ -798,6 +798,7 @@ def _reanalyze_changed(
     # with a prefix in one file moves the paths of routes declared in another.
     routes = None if work.replay_routes else changes.paths | work.route_files
     work.graph = detect_entry_points(work.graph, repo_path, changed_files=routes, frontend_root=frontend_root)
+    match_api_calls(work.graph)
     if not reanalyze:
         return
     log("Running scoped analysis stages...")
