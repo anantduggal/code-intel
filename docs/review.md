@@ -505,7 +505,7 @@ code-intel review main...HEAD --llm
 The model gets the diff, the graph findings and the graph context. Each model finding is kept only when its
 `path:line` is in changed code, inside a changed symbol, or on a site the graph cited. Kept findings have rule `llm`
 and a lower confidence than firm graph evidence. Without the extra or the key, the review still runs and prints a
-warning that says why the model pass did not run.
+warning that says why the model pass did not run. When the model's answer was cut off or cannot be read, the review ends with 2.
 
 ### What the changed lines rely on (`--peers`, off by default)
 
