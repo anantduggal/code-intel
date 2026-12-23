@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -1203,6 +1204,68 @@ def test_the_plain_command_reviews_the_folder_as_it_is(git_repo, monkeypatch, tm
             path: text is not None for path, text in held.items()
         }
     assert repo.git("status", "--porcelain") == before  # nothing of the user's is touched, the index neither
+
+
+@pytest.mark.parametrize("how", [["--backend", "codex"], ["--backend", "claude", "--draws", "1", "--checker", "none"], ["--no-model"]])
+@pytest.mark.parametrize("linked", [False, True], ids=["repository", "worktree of git"])
+def test_typed_in_a_folder_of_the_repository_it_reviews_the_whole_change(git_repo, monkeypatch, tmp_path, linked, how):
+    repo = git_repo("notes")
+    repo.write("shop/deep/__init__.py", "")
+    repo.write("shop/notes.py", NOTES)
+    repo.write("top.py", "x = 1\n")
+    repo.commit("notes")
+    if linked:
+        repo.git("worktree", "add", "-q", str(tmp_path / "linked"))
+        repo = type(repo)(tmp_path / "linked")
+    _an_open_edit(repo)
+    repo.write("top.py", "x = 2\n")  # beside the folder it is typed in
+    calls: list[dict[str, object]] = []
+    _codex_and_claude(monkeypatch, calls)
+    _machine(monkeypatch, tmp_path, codex=True, claude=True)
+
+    def typed(folder: str) -> tuple[int, dict[str, object], list[str]]:
+        calls.clear()
+        monkeypatch.chdir(repo.path / folder)
+        res = CliRunner().invoke(cli, ["review", *how, "--format", "json"])
+        data = json.loads(res.stdout)
+        return res.exit_code, {k: data[k] for k in ("issues", "counts", "findings", "files")}, [str(c["prompt"]) for c in calls]
+
+    at_the_top = typed(".")
+    assert typed("shop") == typed("shop/deep") == at_the_top
+    assert "--no-model" in how or "+x = 2" in at_the_top[2][0]
+    assert not (repo.path / "shop/.code-intel").exists() and not (repo.path / "shop/deep/.code-intel").exists()
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["repository", "worktree of git"])
+def test_a_commit_hook_that_goes_into_a_folder_first_reviews_the_whole_change(git_repo, tmp_path, linked):
+    """git gives a hook in a worktree ``GIT_DIR``, and with that it takes the folder one stands in for the top."""
+    repo = git_repo("notes")
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/price.py", "def price(x):\n    return x\n")
+    repo.write("app.py", "from shop.price import price\n\n\ndef use(x):\n    return price(x)\n")
+    repo.commit("notes")
+    said = tmp_path / "said.json"
+    hook = repo.path / ".git/hooks/pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(
+        f"#!/bin/sh\ncd shop && '{sys.executable}' -P -m code_intel.cli review --no-model --no-cache --format json --out '{said}'\n"
+    )
+    hook.chmod(0o755)
+    if linked:
+        repo.git("worktree", "add", "-q", str(tmp_path / "linked"))
+        repo = type(repo)(tmp_path / "linked")
+    repo.write("shop/price.py", "def price(x, y):\n    return x + y\n")
+    repo.git("add", "-A")
+    repo.git("commit", "-q", "-m", "the call in app.py now lacks an argument")
+    found = json.loads(said.read_text())["findings"]
+    assert [f["rule"] for f in found if any(e["path"] == "app.py" for e in f["evidence"])] == ["broken-call"]
+
+
+@pytest.mark.parametrize("command", [["review", "--no-model"], ["review-context"]])
+def test_a_folder_that_is_in_no_repository_is_told_in_gits_words(tmp_path, command):
+    for folder, why in ((tmp_path, "not a git repository"), (tmp_path / "gone", "there is no such folder")):
+        res = CliRunner().invoke(cli, [*command, "--repo", str(folder)])
+        assert (res.exit_code, res.stdout) == (2, "") and res.stderr.startswith(f"Error: {folder}: {why}")
 
 
 def test_new_files_stand_in_the_change_as_git_would_write_them(git_repo):

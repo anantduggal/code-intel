@@ -73,6 +73,22 @@ def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin:
     return res.stdout
 
 
+def top_of(folder: Path) -> Path:
+    """The top folder of the repository that *folder* is in; ValueError with git's reason when it is in none. A folder with a
+    ``.git`` of its own is one, and git is asked for any other."""
+    if (folder / ".git").exists():
+        return folder
+    if not folder.is_dir():
+        raise ValueError(f"{folder}: there is no such folder")
+    # git gives a hook in a worktree GIT_DIR, and by that alone it takes the folder one stands in for the top
+    env = {k: v for k, v in os.environ.items() if k != "GIT_DIR" or "GIT_WORK_TREE" in os.environ}
+    argv = ["git", "rev-parse", "--show-toplevel"]
+    res = subprocess.run(argv, cwd=folder, env=env, capture_output=True, check=False, text=True, timeout=120)
+    if res.returncode:
+        raise ValueError(f"{folder}: {res.stderr.strip().removeprefix('fatal: ')}")
+    return Path(res.stdout.removesuffix("\n"))
+
+
 def resolve_ref(repo: Path, ref: str) -> str:
     """The commit sha of *ref*; refuses option-looking refs (a ref is never passed through as an option)."""
     if ref.startswith("-"):

@@ -34,6 +34,7 @@ Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, `A` (t
 untracked files included), or nothing (uncommitted changes against `HEAD`). Output: `--format text|markdown|json`
 (`json` is the `code-intel.review/1` report), `--fail-on blocker|major|minor|error|warning|never`, `--min-severity`,
 `--max-findings`, `--out`.
+Typed in a folder of the repository, it reviews the whole change, as at the top.
 
 The same findings appear in the pull-request report. `code-intel pr` (the comment) and `code-intel prepush` (the
 comment's report, read locally) run the checks by default; `--no-checks` turns them off.
