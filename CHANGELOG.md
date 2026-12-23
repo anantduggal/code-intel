@@ -3,6 +3,27 @@
 ## Unreleased
 
 ### Security
+- **The codex check of a review ran with the user's own Codex setup.** With the codex CLI installed, it checks what Claude
+  found in a `code-intel review`. The call read your Codex config file and started the MCP servers named there. Your
+  personal `AGENTS.md` and the names of your skills stood in its prompt, and the whole text of a skill when a changed line
+  had its name behind a dollar sign. It could also run commands that read any file and your environment. Now it has no
+  shell. Of your Codex setup it has the login, the `.env` file beside it and the model provider you chose, nothing else. It
+  needs codex 0.147 or newer. With an older one, or when codex keeps your login in the system's keychain, Claude checks, and
+  the review says what to do.
+- **The GitHub Action and the review load only installed Python modules.** Python also looked in the folder of the
+  checked-out repository, so code of a pull request could be loaded in place of one of its own modules. Update the Action
+  if your workflow runs on `pull_request_target`, or on `pull_request` with a token that may write or on your own runners.
+  On `pull_request` with GitHub's defaults, a fork's code had a token that may only read. In `code-intel review` it
+  concerned `--backend codex --graph-tools` and `CODE_INTEL_REVIEW_AT_ONCE=1`.
+- **`code-intel build` runs nothing that the code it reads names as a base class.** To list the methods of a base class of
+  the standard library, the build imported and asked for what the code names, and some of what can be named there runs
+  code, on a Mac also code of the repository. The name is only looked up now. Update if you build repositories or pull
+  requests of people you do not know.
+- **A stored graph is read as data and runs nothing.** `code-intel build --incremental` and the other commands that read
+  `.code-intel/` trusted what lies there, and a repository can bring that folder with it. So can a pull request, in the
+  GitHub Action. A stored graph that holds anything but a graph is refused, and the next build makes it new. The search
+  hook of `code-intel setup --grep-hook` starts the Python that runs it, and no program that a file in that folder names.
+  Update if you run code-intel on repositories or pull requests of people you do not know.
 - **`code-intel review --backend codex` now says what it can do before it starts.** codex runs commands on your machine and
   can see your tokens: use it only on changes you trust.
 - **`code-intel review --run-tests` now says what it does before it starts.** It runs the change's own code on your machine,
@@ -38,6 +59,8 @@
   build again.
 
 ### Added
+- **Storybook's story files are in use.** Files that `stories` in a project's `.storybook/main` names are not reported
+  as dead code.
 - `eval/oracle` judges every call place of a TypeScript, Go or Rust repository by the language's own compiler or
   analyzer, and counts the calls that a graph links rightly, wrongly or not at all.
 - **`code-intel review`: a change reviewed with the code graph.** It builds the graphs of both sides of a diff in
@@ -166,6 +189,45 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- An update keeps the link between an API call in the TypeScript and its route. When only the route's file changed, the
+  link was lost, stayed away when the route came back, and the call was still marked as matched.
+- **A Python function that imports a function of its own name is linked to it.** A public wrapper (`def pager(): from .impl
+  import pager; return pager()`) had no link to what it wraps: the call was taken for recursion. So a change of the inner
+  function had no caller, and everything that uses the public one was missing. Existing graphs are rebuilt once.
+- Rust builds could stall when several glob imports led to the same modules. Name lookup now visits each
+  module once per question and respects private imports when following re-exports.
+- **The same code could give two different answers.** Where two results are equally good, the one that the database
+  returned first was taken. That order differs between a full build and an update of the same code, and `impact` could even
+  differ between two runs on one graph. A fixed rule decides now.
+  - `code-intel impact` and `code-intel callers` name the plainest reason for a dependent: a call before a type use. Where a
+    symbol uses several methods of a class equally surely, `callers` always names the same one.
+  - The three callers and callees that the hook adds to a search are the same ones each time.
+  - `diff_impact` with `include=["all"]` or `["summary"]` lists the surest and nearest symbols first, as `impact` does.
+  - The lists of communities, processes, coupled files, changed symbols and endpoints, the kinds in `overview` and the
+    dead code in the explorer keep one order.
+- `code-intel review` in a shallow clone gave a line to the commit that only formatted it when the commit that wrote it
+  is not in the clone. Such a line now has no known author. A clone exactly as deep as the history is no longer taken
+  for a cut one: a fix in the very first commit is found there too, and no note says that history is missing.
+- **A TypeScript or JavaScript call leads to the function that runs.** Existing graphs are rebuilt once.
+  - A call belongs to the function it stands in. A call in a helper inside `plain` was a call of `plain`; it is now
+    `plain` to `plain.helper` to the target. Class fields that hold a function and the methods an interface declares are
+    symbols too.
+  - A call has a certain link only when its value can have one type. The types of callbacks' parameters, casts, object
+    types written in place and second names of a function are followed, so more calls have a link. Where only the compiler
+    can choose, as between overloads, the links are possible ones (0.5) and none is certain.
+  - After `const api = make()`, `api.save()` was a call of `make`. It is a call of `make.save` now, and `make` has the
+    callers that call it. `api` links to `make`, and who reads `api` to `api` (`REFERENCES`), so what a change of `make`
+    reaches can still be followed.
+  - An import is an import, not a call. A file that only imports a function was listed among its callers. Re-exports,
+    `import()` and `require` link files.
+  - Every tracked file is read, whatever its folder is called. A committed file in a folder such as `build`, `dist` or
+    `__mocks__` was skipped. Minified files, declaration files and `node_modules` stay out.
+  - `await load<User>(id)` has its link, and what it returns has its type.
+  - An incremental build gives a TypeScript file the links a full build gives it. With `--frontend`, a changed file makes
+    the update read every TypeScript file again, which costs time in a large repository.
+- `code-intel review --units --no-graph-context` left out a new or deleted Python file that holds only functions and
+  classes, as if it held only comments: for the side that it does not have, git was asked for an empty path and answered
+  with a list of files.
 - **`tests-for` and `trace` search to the end.** Where one step of the search reached more than 20,000 symbols,
   `tests-for` left the rest out without a word; `trace` did at 5,000 and said so. Neither cuts any more. Among very many
   paths `trace` could say that there is none; the best one is now always found. Only the list of further paths still
@@ -310,6 +372,15 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- The docs start the stdio server with `python -P -m code_intel.mcp.server`, as `code-intel setup` does: with `-P` Python
+  does not look for modules in the current folder first. If you registered the server by hand, add `-P` there too.
+- No test fails any more because the machine is slow. The two that ask an unchanged build to be quick measure its processor
+  time and no longer the clock, and those that wait for something to happen wait longer before they give up.
+- A build and an update look for the routes of Express, Hono, koa-router and Fastify once. They read each TypeScript file
+  for them twice, to find the routes and again to find dead code.
+- A test no longer finds `claude` or `codex` on the machine unless it names it, with `@pytest.mark.program("codex")`. GitHub's
+  machines have neither, so a test that started one without saying so passed on a developer's machine and failed there.
+  It could also have asked a real model.
 - Each pull request now adds a separate release note. The release process combines the notes into the changelog.
 - **Finding routes and the tests that request them takes less work** (on Django, 23% fewer instructions for that stage
   of a one-file update). The framework plug-ins find syntax nodes with a tree-sitter query, and a request is compared
