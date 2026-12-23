@@ -95,6 +95,8 @@ class RawCall:
     for_def: str | None = None  # The def or class whose decorators or header the call is in: it runs with that statement
     no_type_if: tuple[tuple[str, str], ...] = ()  # For a name in an annotation: see ``_names_in_type``
     postponed: bool = False  # Nothing calls it here: in an annotation the file does not evaluate, or in a type alias's value
+    written: tuple[int, int] | None = None  # The place of the variable, for a call through one: ``at`` is that of its value
+    call_at: tuple[int, int] | None = None  # Where the call's name is written, the column in characters; None where none is
 
 
 # ---------------------------------------------------------------------------
@@ -180,11 +182,11 @@ def trace_calls(
                     if unless is not None:
                         made_unless.append([edge.source_id, edge.target_id, *unless, dict(edge.metadata or {})])
                 if call.for_def is not None and call.for_def != edge.target_id:
-                    built = {"call_line": call.call_line, "built_by": True}
+                    built = {"call_line": call.call_line, **_place(call), "built_by": True}
                     graph.add_edge(replace(edge, source_id=call.for_def, type=EdgeType.REFERENCES, metadata=built))
             if is_open:  # a subclass that comes later can answer, too, whatever a checker says now
                 made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
-                made.append([call.call_name, call.call_line, call.arg_count, *sorted((said or {}).keys() - {call.caller_node_id})])
+                made.append([call.call_name, call.call_line, call.arg_count, call.call_at, *sorted((said or {}).keys() - {call.caller_node_id})])
         # Even a file that lost its last call must forget its old dependencies.
         graph.set_type_sources(path, reads)
         kept = {k: v for k, v in (file_node.metadata or {}).items() if k not in (_OPEN_SELF_CALLS, _MADE_UNLESS)}
@@ -229,7 +231,7 @@ _DISPATCH_IF = "dispatch_if"
 #: name: [caller, target, class of the value, [[class, member], ...], the link's metadata]. Override dispatch decides on every build.
 _MADE_UNLESS = "made_unless"
 #: File node metadata: its ``self.x(...)`` calls that no method of the class or its bases answers, for each caller
-#: [caller, class, [[x, line, argument count], ...]]. Override dispatch reads them on every build, for a subclass that
+#: [caller, class, [[x, line, argument count, place], ...]]. Override dispatch reads them on every build, for a subclass that
 #: comes later answers one.
 _OPEN_SELF_CALLS = "open_self_calls"
 _PROPERTY_DECORATORS = frozenset({"property", "cached_property", "getter", "setter", "deleter"})
@@ -429,7 +431,7 @@ def _add_override_dispatch(
         return descendants[class_id]
 
     added: list[Edge] = []
-    seen_edges: set[tuple[str, str, int]] = set()
+    seen_edges: set[tuple[str, str, int, tuple[int, ...]]] = set()  # with the place: two calls on one line are two
 
     def reach(caller: str, target: str, origin: str, meta: dict[str, Any]) -> None:
         name = target.rsplit(":", 2)[1].rsplit(".", 1)[-1]
@@ -437,7 +439,7 @@ def _add_override_dispatch(
             return
         for sub in below(origin):
             override = class_method_index.get((sub, name))
-            key = (caller, override or "", meta.get("call_line") or 0)
+            key = (caller, override or "", meta.get("call_line") or 0, tuple(meta.get("call_at") or ()))
             if override is None or override == target or key in seen_edges:
                 continue
             seen_edges.add(key)
@@ -459,14 +461,15 @@ def _add_override_dispatch(
                 reach(caller, target, origin, meta)
     for file_node in graph.iter_nodes():
         open_calls = (file_node.metadata or {}).get(_OPEN_SELF_CALLS, ())
-        for caller, owner, name, line, args, *said in ((*who, *call) for *who, made in open_calls for call in made):
+        for caller, owner, name, line, args, at, *said in ((*who, *call) for *who, made in open_calls for call in made):
             for target in (*_open_targets(owner, below(owner), name, classes, name in held), *said):  # said: by the type checker
-                if (caller, target, line) in seen_edges or graph.get_node(target) is None:
+                key = (caller, target, line, tuple(at or ()))
+                if key in seen_edges or graph.get_node(target) is None:
                     continue
-                seen_edges.add((caller, target, line))
+                seen_edges.add(key)
                 added.append(Edge(source_id=caller, target_id=target, type=EdgeType.CALLS, confidence=MAY_RUN, metadata={
                     "call_line": line, "resolution_tier": _DISPATCH_TIER, "call_type": "self_method", "arg_count": args,
-                    "is_method": True, "source_line": line}))
+                    "is_method": True, "source_line": line, **({"call_at": list(at)} if at else {})}))
     for edge in added:
         graph.add_edge(edge)
     return len(added)
@@ -800,6 +803,11 @@ def _extract_calls_from_file(
             if raw.call_type == "attribute" and raw.receiver_hint is None:
                 raw.receiver_hint = module_hints.get(raw.receiver or "")
 
+    lines = None if source.isascii() else source.split(b"\n")
+    for raw in calls:
+        if (place := raw.written or raw.at) is not None:
+            line, column = place
+            raw.call_at = (line, column if lines is None else len(lines[line - 1][:column].decode("utf-8", errors="replace")))
     return calls
 
 
@@ -3577,6 +3585,7 @@ def _alias_calls(
         )
         if raw is not None:
             raw.via_alias = name
+            raw.written = (func.start_point[0] + 1, func.start_point[1])
             raws.append(raw)
     return raws
 
@@ -3680,6 +3689,12 @@ def _count_call_args(call_node: Any) -> int:
     return len(args_node.named_children)
 
 
+def _place(call: RawCall) -> dict[str, Any]:
+    """``call_at``: [line, column] where the name of the call begins, as it is written there (an alias has its own). ``call_line`` is
+    where the whole call begins, which two calls on one line, or in one chain, have in common."""
+    return {"call_at": list(call.call_at)} if call.call_at is not None else {}
+
+
 def _build_edge_metadata(call: RawCall, resolution_tier: str) -> dict[str, Any]:
     """Build standard metadata dict for a CALLS edge.
 
@@ -3695,6 +3710,7 @@ def _build_edge_metadata(call: RawCall, resolution_tier: str) -> dict[str, Any]:
         "is_method": call.call_type != "simple",
         "source_line": call.call_line,
     }
+    meta |= _place(call)
     if call.via_alias:
         meta["via_alias"] = call.via_alias
     if call.caller_node_id.endswith(f":{NodeKind.FILE}"):
