@@ -4,6 +4,7 @@ Layout of a state directory (default ``.code-intel/``)::
 
     CURRENT              {"rev", "sha", "published_at"}: the revision readers use; replaced atomically
     build.lock           held by the one build that may run at a time
+    .gitignore           "*": the repository's git leaves the folder out (:func:`make_state_dir`)
     graphs/<rev>/        graph.db, graph.pickle, manifest.json, search sidecars, caches
     graphs/.staging-*/   a build in progress, never read
 
@@ -178,6 +179,20 @@ def refuse_links(state_dir: Path) -> None:
             raise LinkedState(f"{link} is a link, and code-intel writes nothing where a link leads")
 
 
+def make_state_dir(state_dir: Path, ours: bool = False) -> None:
+    """Make ``state_dir``, or LinkedState (:func:`refuse_links`).
+
+    ``.code-intel`` keeps itself out of the repository's git, as ``.venv`` and ``.mypy_cache`` do, and so does a folder that is
+    ``ours``. A ``.gitignore`` that is there stays as it is. A folder that the user named with ``--db`` gets none, even
+    if its name ends like ours: it would hide the user's own files.
+    """
+    refuse_links(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    if ours or state_dir.name == STATE_DIR:
+        with contextlib.suppress(FileExistsError), open(state_dir / ".gitignore", "x") as f:
+            f.write("*\n")
+
+
 @dataclass(frozen=True)
 class Revision:
     rev: str
@@ -189,8 +204,10 @@ class Revision:
 class RevisionStore:
     """Revisions of one state directory (:func:`state_of`)."""
 
-    def __init__(self, state_dir: str | Path) -> None:
+    def __init__(self, state_dir: str | Path, ours: bool = False) -> None:
+        """``ours``: :func:`state_of` made its name, so the folder is not one that the user named."""
         self.state_dir = Path(state_dir)
+        self._ours = ours
         self.graphs = self.state_dir / GRAPHS_DIR
         self._name = self.state_dir.name.removesuffix(STATE_DIR) if self.state_dir.name.endswith(STATE_DIR) else ""
 
@@ -324,8 +341,7 @@ class RevisionStore:
     def lock(self) -> Iterator[None]:
         """Hold the build lock (non-blocking); raise BuildLocked if another build has it, LinkedState
         (:func:`refuse_links`) before anything is written."""
-        refuse_links(self.state_dir)
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        make_state_dir(self.state_dir, self._ours)
         f = open(self.state_dir / LOCK_FILE, "a+")
         try:
             _try_lock(f)

@@ -19,7 +19,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from code_intel.freshness.revisions import LinkedState, refuse_links
+from code_intel.freshness.revisions import LinkedState, make_state_dir, refuse_links
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.staleness import check_staleness
 
@@ -286,8 +286,7 @@ def _setup_prompt_once(project_dir: str) -> str | None:
     marker = Path(project_dir) / ".code-intel" / ".hook_prompted"
     if marker.exists():
         return None
-    refuse_links(marker.parent)
-    marker.parent.mkdir(parents=True, exist_ok=True)
+    make_state_dir(marker.parent)
     marker.touch()
     return "Code intelligence graph not found. Run `code-intel build` to enable."
 

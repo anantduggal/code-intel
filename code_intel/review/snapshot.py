@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
 
-from code_intel.freshness.revisions import LinkedState, refuse_links
+from code_intel.freshness.revisions import LinkedState, make_state_dir
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
 from code_intel.review.cache_versions import compatible_versions
@@ -418,8 +418,8 @@ def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path 
     source = seed or _nearest(repo, sha, cache_dir, version)
     graph = _derive(repo, sha, root, files, source, log)
     try:
-        refuse_links(cache_dir.parent)
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        make_state_dir(cache_dir.parent)
+        cache_dir.mkdir(exist_ok=True)
         # Concurrent PRs can share a base. Never share a half-written temporary file.
         with tempfile.TemporaryDirectory(dir=cache_dir) as folder:
             tmp = Path(folder) / "graph"

@@ -144,9 +144,11 @@ def freshness_status(repo: Path, state_dir: Path, window: int = 20) -> dict[str,
     status["lag_s"] = lag_s  # how long the oldest commit not in the graph has waited
     status["layer2"] = layer2 or "complete"
 
+    status["building"] = False
     try:
-        with store.lock():
-            status["building"] = False
+        if state_dir.is_dir():  # to take the lock would make it, and a question makes no folder
+            with store.lock():
+                pass
     except BuildLocked:
         status["building"] = True
     except OSError:

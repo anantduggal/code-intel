@@ -13,6 +13,7 @@ code-intel keeps the graph current as the code changes, without blocking the age
   graphs/.staging-*/         # a build in progress (never read)
   build.lock                 # one build at a time
   freshness.jsonl            # one record per publish (see "Freshness SLO")
+  .gitignore                 # "*": git leaves the folder out; nothing in it is meant to be committed
 ```
 
 - `<rev>` is `<UTC timestamp>-<commit sha12>`. The 3 newest revisions are kept, and CURRENT is never removed.
