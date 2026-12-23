@@ -250,7 +250,7 @@ def _result(target: str, scope: Scope, tally: _Tally, limit: int) -> OverviewRes
         query=target,
         scope=scope,
         files=len({n.file_path for n in nodes}),
-        kinds=dict(Counter(n.kind for n in symbols).most_common()),
+        kinds=dict(sorted(Counter(n.kind for n in symbols).items(), key=lambda kind: (-kind[1], kind[0]))),
         entry_points=entry,
         most_called=most,
         hubs=_hubs(listed, tally, limit, shown),

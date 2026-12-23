@@ -161,7 +161,7 @@ def enrich_symbols(adapter: KuzuAdapter, symbol_ids: list[str]) -> dict[str, dic
         callers = adapter.query(
             "MATCH (other:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
             "WHERE target.id = $symbol_id AND r.type = 'CALLS' "
-            "RETURN other.name ORDER BY r.confidence DESC LIMIT 3",
+            "RETURN other.name ORDER BY r.confidence DESC, other.file_path, other.start_line, other.id LIMIT 3",
             {"symbol_id": sid},
         )
 
@@ -169,19 +169,19 @@ def enrich_symbols(adapter: KuzuAdapter, symbol_ids: list[str]) -> dict[str, dic
         callees = adapter.query(
             "MATCH (source:CodeNode)-[r:CodeRelation]->(other:CodeNode) "
             "WHERE source.id = $symbol_id AND r.type = 'CALLS' "
-            "RETURN other.name ORDER BY r.confidence DESC LIMIT 3",
+            "RETURN other.name ORDER BY r.confidence DESC, other.file_path, other.start_line, other.id LIMIT 3",
             {"symbol_id": sid},
         )
 
         # Processes (STEP_IN_PROCESS edges)
         processes = adapter.query(
-            "MATCH (sym:CodeNode)-[r:CodeRelation]->(proc:CodeNode) WHERE sym.id = $symbol_id AND r.type = 'STEP_IN_PROCESS' RETURN proc.name",
+            "MATCH (sym:CodeNode)-[r:CodeRelation]->(proc:CodeNode) WHERE sym.id = $symbol_id AND r.type = 'STEP_IN_PROCESS' RETURN proc.name ORDER BY proc.name, proc.id",
             {"symbol_id": sid},
         )
 
         # Community (MEMBER_OF edge, LIMIT 1)
         community = adapter.query(
-            "MATCH (sym:CodeNode)-[r:CodeRelation]->(comm:CodeNode) WHERE sym.id = $symbol_id AND r.type = 'MEMBER_OF' RETURN comm.name LIMIT 1",
+            "MATCH (sym:CodeNode)-[r:CodeRelation]->(comm:CodeNode) WHERE sym.id = $symbol_id AND r.type = 'MEMBER_OF' RETURN comm.name ORDER BY comm.id LIMIT 1",
             {"symbol_id": sid},
         )
 

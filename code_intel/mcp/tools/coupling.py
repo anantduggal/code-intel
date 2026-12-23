@@ -39,7 +39,7 @@ def _query_coupling(
         f"WHERE r.type = 'COUPLED_WITH' AND (a.file_path = $fp OR b.file_path = $fp)"
         f"{scope_clause_a}{scope_clause_b} "
         "RETURN a.file_path, b.file_path, r.confidence, r.metadata "
-        "ORDER BY r.confidence DESC"
+        "ORDER BY r.confidence DESC, a.file_path, b.file_path"
     )
     params: dict[str, Any] = {"fp": file_path}
     params.update(scope_params_a)

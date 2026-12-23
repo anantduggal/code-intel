@@ -24,6 +24,7 @@ from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
     _batch_process_lookup,
     _filter_tiers_by_scope,
+    surest_first,
 )
 from code_intel.pr.change_impact import Change, dependents, read_change
 
@@ -220,11 +221,11 @@ def _affected_line(sym: dict[str, Any]) -> str:
 
 
 def _tier_lists(merged_tiers: dict[str, list[dict[str, Any]]]) -> list[str]:
-    """A ``##`` list of the affected symbols per non-empty tier."""
+    """A ``##`` list of the affected symbols per non-empty tier, in the ``impact`` tool's order."""
     lines: list[str] = []
     for tier_name in _TIER_ORDER:
         if tier_syms := merged_tiers[tier_name]:
-            lines += [f"## {tier_name} ({len(tier_syms)})\n", *[_affected_line(s) for s in tier_syms], ""]
+            lines += [f"## {tier_name} ({len(tier_syms)})\n", *[_affected_line(s) for s in sorted(tier_syms, key=surest_first)], ""]
     return lines
 
 

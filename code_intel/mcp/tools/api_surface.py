@@ -233,7 +233,7 @@ def _endpoints_matching(adapter: KuzuAdapter, path: str, scope: ScopeType) -> li
     cypher = (
         f"MATCH (ep:CodeNode) WHERE ep.kind = '{NodeKind.ENDPOINT.value}' "
         f"AND {match_clause}{scope_clause} "
-        f"RETURN ep.id, ep.name, ep.file_path, ep.start_line LIMIT {_MAX_ENDPOINTS}"
+        f"RETURN ep.id, ep.name, ep.file_path, ep.start_line ORDER BY ep.file_path, ep.start_line, ep.id LIMIT {_MAX_ENDPOINTS}"
     )
     try:
         rows = adapter.query(cypher, {**match_params, **scope_params})

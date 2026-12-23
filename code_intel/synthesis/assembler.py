@@ -446,7 +446,7 @@ def _classify_and_fetch_code(
         "MATCH (n:CodeNode) WHERE n.id IN $ids "
         "RETURN n.id, n.name, n.kind, n.file_path, n.source, n.parameters, "
         "n.docstring, n.decorators, n.start_line, n.end_line "
-        "ORDER BY n.file_path, n.start_line",
+        "ORDER BY n.file_path, n.start_line, n.id",
         {"ids": symbol_ids},
     )
 

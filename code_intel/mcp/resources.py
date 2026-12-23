@@ -230,7 +230,7 @@ def register_resources(
     async def communities_resource() -> str:
         """List of detected communities with metadata."""
         rows = adapter.query(
-            "MATCH (comm:CodeNode) WHERE comm.kind = 'Community' RETURN comm.id, comm.name, comm.metadata ORDER BY comm.name",
+            "MATCH (comm:CodeNode) WHERE comm.kind = 'Community' RETURN comm.id, comm.name, comm.metadata ORDER BY comm.name, comm.id",
         )
         if not rows:
             return "# Communities\n\nNo communities detected."
@@ -257,7 +257,7 @@ def register_resources(
     async def processes_resource() -> str:
         """List of detected processes with entry points and step counts."""
         rows = adapter.query(
-            "MATCH (proc:CodeNode) WHERE proc.kind = 'Process' RETURN proc.id, proc.name, proc.file_path, proc.metadata ORDER BY proc.name",
+            "MATCH (proc:CodeNode) WHERE proc.kind = 'Process' RETURN proc.id, proc.name, proc.file_path, proc.metadata ORDER BY proc.name, proc.id",
         )
         if not rows:
             return "# Processes\n\nNo processes detected."
