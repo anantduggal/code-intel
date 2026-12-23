@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.review import snapshot
+from code_intel.review.backend import export_tree
 from code_intel.review.engine import review
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder
 
@@ -113,6 +114,21 @@ def test_an_lfs_file_is_read_as_its_pointer_so_the_review_still_runs(git_repo, t
     snapshot.extract(repo.path, head, tmp_path / "out")
     assert (tmp_path / "out/assets/logo.bin").read_text() == POINTER
     assert [c.name for c in review(repo.path, "HEAD~1..HEAD").changed] == ["total"]
+
+
+def test_the_model_gets_an_lfs_file_as_its_pointer_too(git_repo, tmp_path):
+    """Its files were laid out by a second copy of the same steps, without this one: the review failed, or fetched large files."""
+    repo, head = _filtered(git_repo, "*.bin filter=lfs -text\n", "assets/logo.bin")
+    assert (export_tree(repo.path, head, tmp_path / "out") / "assets/logo.bin").read_text() == POINTER
+
+
+def test_a_file_that_can_be_run_can_be_run_in_the_copy_too(git_repo, tmp_path):
+    repo = git_repo("scripts")
+    for name in ("bin/show", "notes.txt"):
+        repo.write(name, "#!/bin/sh\necho shown\n")
+    (repo.path / "bin/show").chmod(0o755)
+    there = export_tree(repo.path, repo.commit("scripts"), tmp_path / "out")
+    assert [os.access(there / name, os.X_OK) for name in ("bin/show", "notes.txt")] == [True, False]
 
 
 def test_a_side_git_cannot_read_raises_with_gits_reason(git_repo, tmp_path):

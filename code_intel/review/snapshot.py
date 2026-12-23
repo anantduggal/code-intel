@@ -120,9 +120,18 @@ def tracked_at(repo: Path, sha: str) -> list[str]:
 LFS_AS_STORED = ("-c", "filter.lfs.required=false", "-c", "filter.lfs.smudge=cat", "-c", "filter.lfs.process=")
 
 
-def extract(repo: Path, sha: str, dest: Path) -> None:
-    """Write the files of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks,
-    nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's own reason."""
+def _inside(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
+    """*member* as Python's own rule for archives takes it, or None, which leaves it out, where it leads out of *dest*."""
+    try:
+        return tarfile.data_filter(member, dest)
+    except tarfile.FilterError:
+        return None
+
+
+def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> None:
+    """Write the files of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks, or with
+    *links* those that stay inside; nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's
+    own reason."""
     errors = tempfile.TemporaryFile()  # not a pipe: git's stderr is read after the archive, so it can never block
     proc = subprocess.Popen(["git", *LFS_AS_STORED, "archive", "--format=tar", sha], cwd=repo, stdout=subprocess.PIPE,
                             stderr=errors, env=os.environ | {"GIT_LFS_SKIP_SMUDGE": "1"})
@@ -131,6 +140,8 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
             for m in tar:
+                if links and m.issym():
+                    tar.extract(m, root, filter=_inside)
                 if not m.isfile():
                     continue
                 target = (root / m.name).resolve()
@@ -142,6 +153,8 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with open(target, "wb") as out:
                     shutil.copyfileobj(src, out)
+                if m.mode & 0o100:  # git holds of a file's mode only whether it can be run
+                    target.chmod(0o755)
         while proc.stdout.read(1 << 16):  # git pads past tar's end marker; closing early kills it with SIGPIPE
             pass
     except Exception as exc:  # noqa: BLE001 -- held, then re-raised as it is unless git's own reason says why
