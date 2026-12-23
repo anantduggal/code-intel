@@ -11,6 +11,7 @@ import time
 import tomllib
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from click.testing import CliRunner
@@ -125,7 +126,7 @@ def test_no_model_is_an_error_with_what_to_do_never_a_quiet_fall_back(shop, monk
     monkeypatch.setattr("code_intel.review.engine.review", lambda *_a, **_kw: pytest.fail("built before it was said"))
     code, out, err = run(shop)
     assert (code, out) == (2, "")
-    assert "Error: no model backend: set ANTHROPIC_API_KEY, install the claude CLI, or pass --backend codex" in err
+    assert "Error: no model backend: run `codex login` with the Codex CLI, set ANTHROPIC_API_KEY, or install the claude CLI" in err
     for name in ("claude", "claude-agent", "api"):
         code, out, err = run(shop, "--backend", name)
         assert (code, out) == (2, "") and f"Error: the {name} backend needs" in err
@@ -847,6 +848,196 @@ def test_the_codex_backend_without_the_codex_cli_is_an_error_with_what_to_do(sho
     monkeypatch.setattr(backend.shutil, "which", lambda _name: None)
     code, out, err = run(shop, "--backend", "codex")
     assert (code, out) == (2, "") and "Error: the codex backend needs the codex CLI on PATH" in err
+
+
+def _machine(monkeypatch, tmp_path, *, codex: bool, claude: bool, old: bool = False) -> None:
+    """A machine with these programs, each with its login."""
+    here = {name for name, there in (("codex", codex), ("claude", claude)) if there}
+    monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name in here else None)
+    for name in ("ANTHROPIC_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    (home := tmp_path / "codex-home").mkdir(exist_ok=True)
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    (home / "auth.json").write_text('{"tokens": {"access_token": "made-up"}}')
+    monkeypatch.setattr(backend, "_hands_left", lambda _env, _cwd: ["shell_tool"] if old else [])
+
+
+NEEDS_MORE = ["--fail-on", "major"]
+
+
+@pytest.mark.parametrize(
+    ("there", "asked", "who"),
+    [
+        ({"codex": True, "claude": True}, [], "codex"),
+        ({"codex": True, "claude": True}, ["--max-issues", "3", "--checker", "none", "--draws", "1"], "codex"),
+        ({"codex": True, "claude": True}, NEEDS_MORE, "claude"),  # it needs a severity: as before
+        ({"codex": True, "claude": True}, ["--draws", "2"], "claude"),
+        ({"codex": True, "claude": True}, ["--model", "claude-sonnet-5-6"], "claude"),
+        ({"codex": True, "claude": True}, ["--backend", "claude"], "claude"),
+        ({"codex": True, "claude": False}, NEEDS_MORE, "codex"),
+        ({"codex": True, "claude": True}, ["--checker", "claude"], "codex"),  # what the review itself advises
+        ({"codex": True, "claude": True}, ["--checker", "codex"], "claude"),
+        ({"codex": False, "claude": True}, [], "claude"),
+        ({"codex": True, "claude": True, "old": True}, [], "claude"),  # it cannot give up its shell
+    ],
+)
+def test_without_a_backend_a_review_goes_to_codex_where_the_user_is_logged_in(shop, monkeypatch, tmp_path, there, asked, who):
+    calls: list[dict[str, object]] = []
+    _codex_and_claude(monkeypatch, calls)
+    _machine(monkeypatch, tmp_path, **there)
+    code, _out, err = run(shop, *asked)
+    assert code in (0, 1), err
+    assert calls[0]["cli"] == who
+    said = next(line for line in err.splitlines() if " reads this change, at " in line)
+    assert said.startswith(f"Note: {backend.CODEX_MODEL if who == 'codex' else asked[-1] if '--model' in asked else backend.CLAUDE_MODEL} ")
+    assert ("at OpenAI, through your codex" in said) == any(c["cli"] == "codex" for c in calls)  # also when it only checks
+    assert ("Anthropic" in said) == any(c["cli"] == "claude" for c in calls)
+
+
+@pytest.mark.parametrize(
+    ("claude", "key", "advice"),
+    [
+        (True, "", " With --backend claude --checker none only Claude gets it."),
+        (False, "made-up", " With --backend api --checker none only Claude gets it."),
+        (True, "made-up", " With --backend api --checker none only Claude gets it."),  # what a review took before
+        (False, "", ""),
+    ],
+)
+def test_the_way_to_keep_a_change_with_claude_is_one_that_works_here(monkeypatch, tmp_path, claude, key, advice):
+    _machine(monkeypatch, tmp_path, codex=True, claude=claude)
+    monkeypatch.setattr(backend, "find_spec", lambda _name: object())
+    if key:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", key)
+    assert backend.who_reads("codex", "m", "none") == f"m reads this change, at OpenAI, through your codex.{advice}"
+    if advice:
+        assert backend.who_reads("auto", "m", "auto").endswith(advice)
+        backend.ready(advice.split()[2])
+
+
+@pytest.mark.parametrize(
+    ("codex", "asked", "line"),
+    [
+        (False, [], "claude-opus-5-5 checks what it says, at models.example.org"),
+        (True, [], "gpt-6.3-astra checks what it says, at OpenAI, through your codex; claude-opus-5-5 does where that fails, at models"),
+        (False, ["--checker", "none"], "at Anthropic, or the service that your claude command is set up for."),
+    ],
+)
+def test_the_line_names_whoever_checks_where_the_other_family_is_missing_or_fails(shop, monkeypatch, tmp_path, codex, asked, line):
+    calls: list[dict[str, object]] = []
+    _codex_and_claude(monkeypatch, calls)
+    run_cli = backend.subprocess.run
+
+    def codex_fails(argv, **kw):
+        if argv[0] == "codex" and argv[1] != "features":
+            calls.append({"cli": "codex"})
+            raise OSError("no connection")
+        return run_cli(argv, **kw)
+
+    def api(_prompt, model):
+        calls.append({"cli": f"{model} at the address"})
+        return '{"verdicts": []}'
+
+    monkeypatch.setattr(backend.subprocess, "run", codex_fails)
+    monkeypatch.setattr(backend, "api_complete", api)
+    monkeypatch.setattr(backend, "find_spec", lambda _name: object())
+    _machine(monkeypatch, tmp_path, codex=codex, claude=True)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "made-up")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://models.example.org")
+    code, _out, err = run(shop, "--backend", "claude", "--model", "claude-sonnet-5-6", *asked)
+    assert code in (0, 1), err
+    said = next(at for at in err.splitlines() if " reads this change, at " in at)
+    assert said.startswith("Note: claude-sonnet-5-6 reads this change, at Anthropic") and line in said
+    assert ("models.example.org" in said) == any(c["cli"] == "claude-opus-5-5 at the address" for c in calls)
+    assert ("OpenAI" in said) == ({"cli": "codex"} in calls)
+
+
+def test_a_codex_that_does_not_say_what_it_can_is_named_but_not_chosen(monkeypatch, tmp_path):
+    _machine(monkeypatch, tmp_path, codex=True, claude=True)
+
+    def silent(_env, _cwd):
+        raise backend.subprocess.TimeoutExpired("codex", 60)
+
+    monkeypatch.setattr(backend, "_hands_left", silent)
+    assert backend.first_choice(alone=True) == "auto"
+    assert "checks what it says, at OpenAI" in backend.who_reads("auto", "m", "auto")  # the check may still reach it
+
+
+def test_the_setting_for_the_accounts_data_is_neither_the_models_place_nor_a_login(monkeypatch, tmp_path):
+    _machine(monkeypatch, tmp_path, codex=True, claude=True)
+    home = tmp_path / "codex-home"
+    (home / "config.toml").write_text('chatgpt_base_url = "https://account.example.org/backend-api"\n')
+    said = backend.who_reads("codex", "m", "none")
+    assert said.startswith("m reads this change, at OpenAI, through your codex.") and "account.example.org" not in said
+    assert backend.first_choice(alone=True) == "codex"
+    (home / "auth.json").unlink()
+    assert backend.first_choice(alone=True) == "auto"
+
+
+@pytest.mark.parametrize(
+    ("address", "named"),
+    [
+        ("https://me:{}@models.example.org/v1", " (models.example.org)"),
+        ("models.example.org:80/v1", " (models.example.org)"),
+        ("http://[bad", ""),
+    ],
+)
+def test_the_line_names_a_service_of_the_users_own_by_its_host_alone(monkeypatch, tmp_path, address, named):
+    word = uuid4().hex
+    address = address.replace("{}", word)
+    _machine(monkeypatch, tmp_path, codex=True, claude=False)
+    monkeypatch.setenv("OPENAI_BASE_URL", address)
+    assert backend.who_reads("codex", "m", "none").startswith("m reads this change, at OpenAI, through your codex")
+    (tmp_path / "codex-home" / "config.toml").write_text(f'openai_base_url = "{address}"\n')
+    said = backend.who_reads("codex", "m", "none", also="another")
+    assert (
+        f"at the service in your Codex config{named}; another reads it too, at Anthropic" in said
+        and word not in said
+        and "OpenAI" not in said
+    )
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", address)
+    said = backend.who_reads("api", "m", "none")
+    assert word not in said and ("at models.example.org, as ANTHROPIC_BASE_URL says" in said) == bool(named)
+
+
+@pytest.mark.parametrize(
+    ("codex", "asked", "why"),
+    [
+        (False, ["--checker", "codex"], "the codex checker needs the codex CLI"),
+        (False, ["--checker", "claude"], "a review by Claude is checked by the other family"),
+        (True, ["--backend", "claude", "--checker", "claude"], "a review by Claude is checked by the other family"),
+        (True, ["--model", "claude-sonnet-5-6", "--checker", "claude"], "a review by Claude is checked by the other family"),
+        (True, ["--backend", "claude", "--units", "--units-only", "--checker", "claude"], "a review by Claude is checked"),
+    ],
+)
+def test_a_checker_that_cannot_check_this_review_is_refused_before_anything_is_sent(shop, monkeypatch, tmp_path, codex, asked, why):
+    calls: list[dict[str, object]] = []
+    _codex_and_claude(monkeypatch, calls)
+    _machine(monkeypatch, tmp_path, codex=codex, claude=True)
+    code, out, err = run(shop, *asked)
+    assert (code, out, calls) == (2, "", []) and why in err and "reads this change" not in err
+
+
+def test_a_model_named_without_a_backend_never_takes_the_change_to_codex(shop, monkeypatch, tmp_path):
+    calls: list[dict[str, object]] = []
+    _codex_and_claude(monkeypatch, calls)
+    _machine(monkeypatch, tmp_path, codex=True, claude=False)
+    code, out, err = run(shop, "--model", "claude-sonnet-5-6")
+    assert (code, out, calls) == (2, "", []) and "--model without --backend is a Claude model" in err
+
+
+def test_codex_is_not_taken_by_itself_where_it_is_to_run_commands(shop, monkeypatch, tmp_path):
+    calls: list[dict[str, object]] = []
+    _codex_and_claude(monkeypatch, calls)
+    _machine(monkeypatch, tmp_path, codex=True, claude=True)
+    monkeypatch.setenv(backend.EXEC_ENV, str(tmp_path))
+    assert run(shop, "--checker", "none")[0] == 0 and {c["cli"] for c in calls} == {"claude"}
+
+
+def test_with_no_model_at_all_every_way_to_get_one_is_named(shop, monkeypatch, tmp_path):
+    _machine(monkeypatch, tmp_path, codex=False, claude=False)
+    code, out, err = run(shop)
+    assert (code, out) == (2, "") and all(way in err for way in ("codex login", "ANTHROPIC_API_KEY", "claude CLI", "--no-model"))
+    assert "reads this change" not in err
 
 
 def test_a_codex_without_a_login_is_told_what_to_do_before_anything_is_built_or_sent(shop, tmp_path, monkeypatch):

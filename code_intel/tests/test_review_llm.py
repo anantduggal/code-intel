@@ -102,6 +102,21 @@ def test_the_cli_passes_both_switches(cart, monkeypatch):
     model = _model(_answer(("tax", 6)))
     monkeypatch.setattr("code_intel.review.llm._anthropic_complete", lambda p, m: prompts.append(p) or model(p, m))
     args = ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(cart.path), "--format", "json", "--no-cache", "--llm"]
-    out = json.loads(CliRunner().invoke(cli, [*args, "--llm-findings", "3", "--llm-draws", "2"]).output)
+    out = json.loads(CliRunner().invoke(cli, [*args, "--llm-findings", "3", "--llm-draws", "2"]).stdout)
     assert len(prompts) == 2 and all("Report at most 3 findings" in p for p in prompts)
     assert any("2 of 2 draws" in n for n in out["notes"])
+
+
+@pytest.mark.parametrize("llm", [True, False])
+def test_the_model_of_the_pass_is_named_before_it_is_asked(cart, monkeypatch, llm):
+    import click
+    from click.testing import CliRunner
+
+    from code_intel.cli import cli
+
+    model = _model(_answer(("tax", 6)))
+    monkeypatch.setattr("code_intel.review.llm._anthropic_complete", lambda p, m: click.echo("ASKED", err=True) or model(p, m))
+    args = ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(cart.path), "--no-cache", *(["--llm", "--llm-draws", "1"] if llm else [])]
+    lines = CliRunner().invoke(cli, args).stderr.splitlines()
+    named = [i for i, line in enumerate(lines) if " reads this change, at Anthropic" in line]
+    assert len(named) == lines.count("ASKED") == int(llm) and (not llm or named[0] < lines.index("ASKED"))

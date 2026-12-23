@@ -65,13 +65,15 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
               help="The plain-model control of an evaluation: the same model, prompt and answer, with no code-intel "
                    "(no graph, no facts, no grounding)")
 @click.option("--backend", type=click.Choice(["auto", "api", "claude", "claude-agent", "codex"]), default="auto", show_default=True,
-              help="The model: auto = the Anthropic API when ANTHROPIC_API_KEY is set, else the claude CLI; "
+              help="The model: auto = codex when you are logged in there, else the Anthropic API when ANTHROPIC_API_KEY is set, "
+                   "else the claude CLI; with an option that needs the graph, a severity or a second answer, Claude comes "
+                   "first, and with --model Claude reviews it; "
                    "claude-agent = the claude CLI that may also read the repository at the change's head (read-only "
                    "tools, many turns): slower and costlier, it follows callers and callees the prompt does not show; "
                    "codex = the codex CLI, which reads the change's head with code-intel's own read-only tools and runs no "
                    "command: one model, asked once, unless --draws or --checker say more")
 @click.option("--model", "review_model", default=None,
-              help="Model for the review [default: claude-opus-5-5; with --backend codex, the codex model]")
+              help="Model for the review [default: claude-opus-5-5, or the codex model with codex]")
 @click.option("--max-issues", type=int, default=10, show_default=True, help="Most issues the model reports")
 @click.option("--graph-tools", "graph_tools", is_flag=True, default=False,
               help="With --backend codex: give the model code-intel's graph of the change's head as read-only tools it "
@@ -81,10 +83,10 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
               help="Ask the model with this prompt instead of the review's own: its {diff}, {evidence}, {base}, {head} "
                    "and {description} are filled in (code-intel's evidence block follows the text when it has no "
                    "{evidence}); the answer may list issues, or findings with path, line, title and body")
-@click.option("--draws", type=int, default=None, show_default="2; with --backend codex 1",
+@click.option("--draws", type=int, default=None, show_default="2; with codex 1",
               help="Ask the model this many times; every place any answer reports is kept once")
 @click.option("--checker", type=click.Choice(["auto", "codex", "claude", "none"]), default=None,
-              show_default="auto; with --backend codex none",
+              show_default="auto; with codex none",
               help="The other model family that checks every candidate issue against the code at base and head and "
                    "the code its cited facts point at; one it rejects moves to NOTES with the reason (auto: codex when "
                    "on PATH, else the issues say UNVERIFIED). With --verify, auto checks each finding with the family "
@@ -205,9 +207,27 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, each with a
     severity the evidence decides, its place, one sentence, code-intel's evidence and a fix. With --backend codex and no
     option that needs the graph or a severity, codex reads the files itself, and all it says is shown, unranked."""
-    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, CODEX_REACH, EXEC_ENV, NoBackend, ready
+    from code_intel.review.backend import (
+        CLAUDE_MODEL,
+        CODEX_MODEL,
+        CODEX_REACH,
+        EXEC_ENV,
+        NoBackend,
+        checking,
+        first_choice,
+        gets_it,
+        ready,
+        who_reads,
+    )
 
     started = time.perf_counter()
+    ctx = click.get_current_context()
+    given = {name for name in ctx.params if ctx.get_parameter_source(name) is not click.core.ParameterSource.DEFAULT}
+    nothing_more = checker in (None, "none") and draws in (None, 1) and not given - _ASKS_NOTHING_MORE
+    # codex checks what Claude wrote, not itself; and who names a model without a backend means Claude, as ever: Claude reviews
+    # it, and codex checks it where it is installed
+    if backend == "auto" and checker != "codex" and not (review_model or no_model or dump_units or verify_path):
+        backend = first_choice(nothing_more or checker == "claude")
     review_model = review_model or (CODEX_MODEL if backend == "codex" else CLAUDE_MODEL)
     one_call = backend == "codex" and not units and not verify_path  # one model, asked once; both options still add to it
     draws, unnamed = (1 if one_call else 2) if draws is None else draws, checker is None
@@ -230,15 +250,16 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
             click.echo(f"Note: {CODEX_REACH}", err=True)
         try:
             ready(backend)
+            if checker in ("codex", "claude"):  # a checker that cannot check is said before anything is sent
+                checking(checker, "codex" if backend == "codex" else "claude", [])
         except NoBackend as exc:
-            click.echo(f"Error: {exc}", err=True)
+            also = "; --model without --backend is a Claude model" if backend == "auto" and "review_model" in given else ""
+            click.echo(f"Error: {exc}{also}", err=True)
             sys.exit(2)
     log = (lambda m: click.echo(f"  {m}", err=True)) if verbose else (lambda _m: None)
     # codex opens the files of the head itself and finds as much without code-intel's facts in its question, for less. Asked
     # with nothing else, it gets the question alone, and all it says is shown. Every other option works on the graph as before.
-    ctx = click.get_current_context()
-    given = {name for name in ctx.params if ctx.get_parameter_source(name) is not click.core.ParameterSource.DEFAULT}
-    alone = backend == "codex" and checker == "none" and draws == 1 and not given - _ASKS_NOTHING_MORE
+    alone = backend == "codex" and nothing_more
     graphs = not plain and not no_graph_context and not alone
     if run_tests_here:
         # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
@@ -263,6 +284,10 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     report = _review(repo_path, range_spec, cache=cache, graphs=graphs, log=log,
                      note=lambda m: click.echo(f"Note: {m}", err=True))
     _exit_if_nothing_to_review(report, fmt, out_path)  # before any model call: never after minutes of drafts
+    if not (no_model or dump_units or verify_path):
+        click.echo("Note: " + who_reads(backend, review_model, checker, llm_model if llm else ""), err=True)
+    elif llm and not (dump_units or verify_path):
+        click.echo("Note: " + gets_it("api", llm_model), err=True)
     report.findings = [f for f in report.findings if f.rule not in rules_off]
     packages = _packages(report, repo_path, site_packages, log) if package_contracts or "contracts" in reach_sections else None
     report.stats["peers"] = peers
@@ -612,10 +637,6 @@ def _check(repo: Path, report: Report, answer: Answer, name: str | None, *, revi
     from code_intel.review.crosscheck import crosscheck, unchecked
     from code_intel.review.llm import diff_text
 
-    if name == "claude" and reviewer != "codex":
-        click.echo("Error: a review by Claude is checked by the other family (--checker codex or auto); --checker claude "
-                   "is for --verify, to check another family's findings", err=True)
-        sys.exit(2)
     try:
         check = checking(name, reviewer, _calls(report))
     except NoBackend as exc:
@@ -646,19 +667,28 @@ def _checked_by(report: Report, answer: Answer, check: Any, done: Any = None) ->
 def _checkers(name: str, model: str, backend: str) -> Any:
     """``--verify``'s stage 4: for a finding's family, ``(complete, model)`` of the model that checks it. ``auto``: the
     other family (Claude checks an OpenAI-family finding, Codex checks the rest); ``codex`` / ``claude``: that one for
-    all. A checker that is needed and missing stops the review with the reason (exit 2)."""
-    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, NoBackend, codex_complete, pick
+    all. A checker that is needed and missing stops the review with the reason (exit 2). Each is named on stderr when it is
+    chosen, which is before any of them is asked."""
+    from code_intel.review.backend import CLAUDE_MODEL, CODEX_MODEL, NoBackend, codex_complete, gets_it, pick
+
+    told: set[str] = set()
 
     def get(who: str) -> tuple[Any, str]:
         try:
             if who == "claude":  # with --backend codex, *model* is the codex one: Claude checks with its own
-                return pick("claude" if backend in ("auto", "claude-agent", "codex") else backend)[1], CLAUDE_MODEL if backend == "codex" else model
-            if shutil.which("codex") is None:
+                at, complete = pick("claude" if backend in ("auto", "claude-agent", "codex") else backend)
+                by = CLAUDE_MODEL if backend == "codex" else model
+            elif shutil.which("codex") is None:
                 raise NoBackend("checking a finding needs the codex CLI on PATH; --checker none skips stage 4")
-            return codex_complete, CODEX_MODEL
+            else:
+                at, complete, by = "codex", codex_complete, CODEX_MODEL
         except NoBackend as exc:
             click.echo(f"Error: {exc}", err=True)
             sys.exit(2)
+        if who not in told:
+            told.add(who)
+            click.echo("Note: " + gets_it(at, by, "checks the findings and gets this change"), err=True)
+        return complete, by
 
     forced = name if name in ("codex", "claude") else None
     return lambda family: get(forced or ("claude" if family == "openai" else "codex"))

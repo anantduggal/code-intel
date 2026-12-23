@@ -45,9 +45,10 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
 - **Why it is this way:** `code-intel why <symbol>` cites the history behind a symbol's current lines: the commit
   that introduced them, the commits and PRs that changed them, issue references and the reasons their messages give.
   It reads local git, with no network and no build step ([Why](docs/why.md)).
-- **Code review:** `code-intel review main...HEAD` builds the graph of both sides of a diff and reports broken calls,
+- **Code review:** `code-intel review main...HEAD --no-model` builds the graph of both sides of a diff and reports broken calls,
   removed-but-used symbols, API breaks, override drift, logic flips and new dead code, each with `path:line`
-  evidence. The same findings appear in the pull-request comment ([Code review](docs/review.md)).
+  evidence. The same findings appear in the pull-request comment. Without `--no-model` a model reviews the diff
+  ([Code review](docs/review.md)).
 - **Companion files:** before you commit, `code-intel companions` lists up to three tracked files that often change
   with your staged paths or have similar filenames, each shared change with the commit to inspect. Pass paths to ask
   before staging. It needs only local git, no graph ([Companion files](docs/companions.md)).

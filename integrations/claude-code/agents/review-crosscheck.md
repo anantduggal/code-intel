@@ -19,7 +19,7 @@ Every finding starts unconfirmed.
    error on a path with many callers (graph fan-in), warning on a rare one. Untested hub change → warning. Dead code,
    names, notes → info.
 5. **De-duplicate by (shape, symbol)**, keeping all the evidence. For each confirmed shape, sweep the change for its
-   other sites (`code-intel review`, Grep of its tokens) and decide every one.
+   other sites (`code-intel review --no-model`, Grep of its tokens) and decide every one.
 
 Output `.code-intel/review/final.json` (the finding shape in the skill, ranked: severity, then confidence, then
 fan-in) and a table `severity | path:line | finding | evidence | fix | test`, then the tests to run, then what could

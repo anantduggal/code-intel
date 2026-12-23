@@ -17,8 +17,8 @@ graph knows those exactly. This skill makes every reviewer start from those fact
 ## 1. Graph checks first (always; seconds on a mid-size repository, the base side is cached)
 
 ```bash
-code-intel review BASE...HEAD --format json --out .code-intel/review.json --description pr.md
-code-intel review BASE...HEAD --context      # the same, readable, plus the graph context per changed symbol
+code-intel review BASE...HEAD --no-model --format json --out .code-intel/review.json --description pr.md
+code-intel review BASE...HEAD --no-model --context   # the same, readable, plus the graph context per changed symbol
 ```
 `--description` takes the PR description (title and body) and adds the description checks: claims the diff
 contradicts, changes the text never mentions, removed lines whose original reason it does not address.
@@ -34,7 +34,7 @@ confidence (a text match the graph did not resolve, a call through a receiver ty
 ## 2. Pick the depth (by rule, not by preference)
 
 **Light**: no error or warning finding, at most ~150 changed lines, no hub and no public symbol among the changed
-symbols. Review it yourself in one pass: read the diff with `code-intel review RANGE --context` next to it, and go
+symbols. Review it yourself in one pass: read the diff with `code-intel review RANGE --no-model --context` next to it, and go
 to step 4.
 
 **Heavy**: anything else. Run the reviewers in step 3, in parallel, each in its own context.
@@ -67,7 +67,7 @@ For every finding (the graph's and the reviewers'):
 - Severity from impact, not from the reviewer's label: breaks at import or call time → error; wrong behaviour on a
   path with callers (fan-in from the graph) → error if common, warning if rare; an untested hub change → warning;
   dead code, naming, notes → info.
-- De-duplicate by (shape, symbol). When a shape is confirmed once, sweep for it: `code-intel review` plus a Grep of its
+- De-duplicate by (shape, symbol). When a shape is confirmed once, sweep for it: `code-intel review --no-model` plus a Grep of its
   characteristic tokens over the change, and decide every site.
 
 Report one table, most severe first: `severity | path:line | finding | evidence | fix | test`. Then the tests to run
