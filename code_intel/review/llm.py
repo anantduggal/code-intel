@@ -351,9 +351,8 @@ will fail, or behaviour that is now wrong for some input, caller or state.
 
 First, before any issue, walk the changed functions, the riskiest first, at most {walk}, and write each down in \
 "walk": what the callers {callers}, and its tests, pass it and rely on getting back (values, None, empty, exceptions, \
-order, state left behind); what the new code returns, raises, mutates or requires differently from the old, also \
-through the functions it calls, followed two or three calls down; and which caller, invariant or stored state that \
-difference breaks, or "nothing". If checks are listed at the end of this prompt, ask them in the walk too. Then \
+order, state left behind);{reach} what the new code returns, raises, mutates or requires differently from the old, also \
+through the functions it calls, followed two or three calls down; and {broken} If checks are listed at the end of this prompt, ask them in the walk too. Then \
 report the issues: each break the walk found, and any other problem it did not reach.
 
 Report a problem only when all of these hold:
@@ -375,9 +374,8 @@ problems in this change until you have {fill}, each with its honest confidence (
 than {fill} only if the change cannot fail in more ways.{graph}
 
 Answer with one JSON object and nothing else{one_line}, "walk" first:
-{{"walk": [{{"symbol": "<function>", "path": "<file>", "callers": "<what callers pass and rely on>", \
-"now": "<what differs now, and through which callee>", "breaks": "<the caller, invariant or state it breaks, or \
-nothing>"}}], "issues": [{{"path": "<file>", "line": <line in the new file, or the old file for removed code>, \
+{{"walk": [{{"symbol": "<function>", "path": "<file>", "callers": "<what callers pass and rely on>", {reaches}\
+"now": "<what differs now, and through which callee>", "breaks": {breaks}}}], "issues": [{{"path": "<file>", "line": <line in the new file, or the old file for removed code>, \
 "symbol": "<function or class>", "what": "<ONE sentence: the worst that goes wrong, and for which input or \
 caller (an ordinary one, if there is one)>", \
 {severity_key}"confidence": <0-10>, "new": <true, or false when the base already had it>, \
@@ -388,14 +386,25 @@ about code not shown; 5-6 = plausible but unverified; below 5 = a suspicion the 
 {how} {severity_ask}{design_ask} If nothing is wrong, "issues" is []."""
 
 #: How the evidence is written: the code copied, or (*short*, for a model that opens the files itself) its place alone,
-#: in an answer without line breaks. Both spare the model words that the program does not need.
+#: in an answer without line breaks. Both spare the model words that the program does not need. The short form also has the
+#: walk name every kind of input, state and order that can reach a function, and then every way the change breaks it for these:
+#: with room for one break a function, a model that has found one goes on to the next function, and it never asks about a kind
+#: that it did not name.
 _COPY = "Copy evidence from {source}, with their paths and lines."
 _COPIED = {
+    "reach": "",
+    "reaches": "",
+    "broken": 'which caller, invariant or stored state that difference breaks, or "nothing".',
+    "breaks": '"<the caller, invariant or state it breaks, or nothing>"',
     "one_line": "",
     "evidence": '{"kind": "caller|callee|test|diff", "path": "<file>", "line": <line>, "symbol": "<name>", '
     '"text": "<the line of code or test that shows it>", "fact": "<the [id] of a listed fact that shows it, if any>"}',
 }
 _SHORT = {
+    "reach": " every kind of input, state and order that can reach it, a few words each;",
+    "reaches": '"reach": ["<one kind of input, state or order>", "<the next>"], ',
+    "broken": "for each of these kinds, every way that difference breaks a caller, an invariant or stored state, one line each.",
+    "breaks": '["<one way it breaks, and which caller, invariant or state>", "<the next way>"]',
     "one_line": ", all on one line without line breaks or indents",
     "evidence": f"{cited.PLACE}, ...",
     "how": cited.HOW.format(source="the diff above"),
@@ -516,9 +525,10 @@ def parse_walk(text: str) -> list[dict[str, Any]]:
 
 
 def _breaks(step: dict[str, Any]) -> bool:
-    """Whether a walk step names something the change breaks (not empty, not "nothing" or "none")."""
-    said = str(step.get("breaks") or "").strip()
-    return bool(said) and not re.match(r"\W*(?:nothing|none)\b|\W*no\W*$", said, re.I)
+    """Whether a walk step names something the change breaks (not empty, not "nothing" or "none"), alone or in a list."""
+    breaks = step.get("breaks")
+    said = [str(b or "").strip() for b in (breaks if isinstance(breaks, list) else [breaks])]
+    return any(b and not re.match(r"\W*(?:nothing|none)\b|\W*no\W*$", b, re.I) for b in said)
 
 
 _LISTS = ("issues", "findings", "comments", "bugs")  # the key an answer's list of problems may have
