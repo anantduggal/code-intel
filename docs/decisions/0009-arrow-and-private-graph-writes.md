@@ -16,7 +16,14 @@ to the row limit in `code_intel/db.py`. Explicit column types preserve nulls eve
 a field. For repeated edges with the same source, target and type, keep the highest confidence and the first
 row on a tie. Skip edges with missing endpoints.
 
-For a small change, `KuzuAdapter.apply_delta` expects a private copy of the matching base database, a fresh
+*Amended 2026-12-22:* the way for a small change, below, is gone. Every build writes a new file, an update too. Kuzu 0.11.3
+keeps deleted rows in the file, so a file that was changed in place grew with each update: code-intel's own graph had
+2.2 GB after 40 builds and more, and has 66 MB in a new file. In some files Kuzu ended with a segmentation fault when it
+deleted links. A new file costs a small update more processor time: 5.9 s instead of 5.2 on code-intel and 4.6 instead of
+3.9 on libc (73,000 nodes). On GitHub CLI it was 3.0 instead of 2.8, within the noise. These are medians of 6 on a busy
+Mac, for edits that only add code.
+
+For a small change, `KuzuAdapter.apply_delta` expected a private copy of the matching base database, a fresh
 writer and a normalized target graph. For up to 16 inserts or updates without deletions, use parameterized
 `MERGE` by node ID and by relationship triple. Set all stored fields, including nulls. This preserves callers
 and recursive edges without scanning the target graph to reconstruct them. Each operation requires a round
@@ -63,11 +70,8 @@ uv run python -m eval.perf.bulk_copy "$STATE" "$OUT/small" --rows 65536
 uv run python -m eval.perf.bulk_copy "$STATE" "$OUT/large" --rows 1000000
 ```
 
-The bulk-copy test forces small batches and checks nullable fields, integer precision and tied
-edges. Writer tests check a recursive call, two replaced endpoints and ten successive private revisions in
-one process. The repeated-update test fails if a bulk reload masks a broken patch path.
-`test_two_replaced_endpoints_preserve_relationship_count` checks the corrected writer against the expected
-count and actual rows. It exercises the workaround without invoking the faulty detach operation.
+The bulk-copy test forces small batches and checks nullable fields, integer precision and tied edges.
+`test_the_database_does_not_grow_with_updates` compares the file after each of 20 updates with that of a full build.
 
 ```sh
 uv run python -m pytest -q code_intel/tests/test_bulk_copy.py code_intel/tests/test_storage_writers.py
@@ -75,23 +79,6 @@ uv run python -m pytest -q code_intel/tests/test_bulk_copy.py code_intel/tests/t
 
 The [loader comparison](../perf.md#storage-and-serving) reopens each database and compares stored rows
 including edge endpoints. Compare the same trusted graph and memory settings across batch sizes.
-
-### Reproduce a small private write
-
-Use a trusted local build of Click 8.1.8. The probe reads the build pickle and prepares the target graph
-before timing. It updates the file size and adds one function and its definition edge. Each invocation uses
-a new process and a separate output. Verification reopens the databases and compares every stored column.
-
-```sh
-work=$(mktemp -d)
-git clone -q --branch 8.1.8 --depth 1 https://github.com/pallets/click "$work/click"
-python -m code_intel.cli build --repo "$work/click" --db "$work/base/graph.db"
-python -m eval.perf.storage_delta "$work/base" src/click/__init__.py "$work/full" --full
-python -m eval.perf.storage_delta "$work/base" src/click/__init__.py "$work/edit" --verify "$work/full"
-```
-
-The timer includes the private copy, database open, write and close. Search, parsing, revision publication
-and server startup are separate costs. The probe also reports whether the writer selected a patch.
 
 ## Consequences
 

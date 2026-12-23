@@ -321,8 +321,7 @@ def _publish_build(
     bootstrap = store.input_dir() is None  # nothing was queryable before this build
     try:
         with store.lock():
-            # An incremental build patches a private copy of the current database (StorageDelta + apply_delta).
-            staging = store.stage(seed_from=store.input_dir(), seed_db=incremental)
+            staging = store.stage(seed_from=store.input_dir())
             try:
                 went_incremental = _build_into(
                     repo, str(staging / Path(db).name), verbose, enrich, full_enrichment, incremental, frontend,
@@ -485,7 +484,6 @@ def _build_into(
     from code_intel.db import KuzuAdapter
 
     adapter = KuzuAdapter(db_path)
-    adapter.init_db()
     adapter.drop_and_recreate()
 
     # ── Languages: skeleton, then parse → imports → calls for every (repository, plug-in) ──

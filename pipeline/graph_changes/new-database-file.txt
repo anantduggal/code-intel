@@ -1,0 +1,3 @@
+Every build writes its database into a new file. Before, rows were changed in a copy of the last graph's file, or it was
+emptied and filled again, and what that file had held stayed inside. A graph from before may lie in such a file, so it is
+built once more.

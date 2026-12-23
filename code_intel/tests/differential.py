@@ -295,8 +295,8 @@ class StepResult:
     incremental_path_taken: bool
     incremental_search: SearchSidecars
     full_search: SearchSidecars
-    db_diff: str = ""  # the databases themselves (incremental builds patch a copy): "" when every row is equal
-    db_patched: bool = False  # the incremental build patched the database in place (not a full rewrite)
+    db_diff: str = ""  # the databases themselves: "" when every row is equal
+    db_sizes: tuple[int, int] = (0, 0)  # bytes of the database file: after the updates, and of the full build
     diff: Layer1Diff = field(init=False)
     coupling_missing: Counter = field(init=False)
     coupling_stale: Counter = field(init=False)
@@ -362,9 +362,8 @@ def build(repo: Path, db: Path, *, incremental: bool) -> str:
 def stored_db_rows(db: Path) -> tuple[Counter, Counter]:
     """Every row the database at ``db`` holds: nodes and edges with all their columns, as comparable tuples.
 
-    The pickles say what a build meant to store; this reads what the database holds. An incremental build patches a
-    copy of the previous revision's database (KuzuAdapter.apply_delta), so only the database itself can show that the
-    patch landed exactly. Edges are a multiset: a duplicate row is a difference.
+    The pickles say what a build meant to store; this reads what the database holds. Edges are a multiset: a duplicate
+    row is a difference.
     """
     from code_intel.db import KuzuAdapter
 
@@ -451,7 +450,7 @@ def run_replay(
                 incremental_search=load_search(inc_db),
                 full_search=load_search(full_db),
                 db_diff=stored_db_diff(inc_db, full_db),
-                db_patched="Database: patched" in out,
+                db_sizes=(resolve_graph(inc_db).stat().st_size, resolve_graph(full_db).stat().st_size),
             )
         )
         prev = sha

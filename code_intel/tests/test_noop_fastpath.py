@@ -110,6 +110,37 @@ def test_a_graph_format_bump_rebuilds_in_full(built, monkeypatch: pytest.MonkeyP
     assert FAST in _build(repo, db, "--incremental").output  # the full build recorded the new format
 
 
+def test_a_small_update_indexes_only_what_it_changed(built, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The search indexes are updated in place, unlike the database: both get the ids that an update changed."""
+    import search.build
+
+    repo, db = built
+    write, asked = search.build.write_segments, []
+
+    def spy(path, documents, *, incremental, dirty, **more):
+        asked.append((path.name, incremental, len(dirty or ()), len(documents)))
+        return write(path, documents, incremental=incremental, dirty=dirty, **more)
+
+    monkeypatch.setattr(search.build, "write_segments", spy)
+    repo.write("shop/cart/discount.py", "def apply_discount(total):\n    return total\n")
+    repo.commit("add discount")
+    assert "Storage delta:" in _assert_rebuilds(repo, db)
+    assert [name for name, *_ in asked] == ["bm25_index.json", "bm25_body.json"]
+    assert all(incremental and 0 < changed < total / 2 for _, incremental, changed, total in asked), asked
+
+
+def test_a_graph_of_another_format_is_built_into_a_new_database_file(built, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not into a copy of the old file, where the old graph would stay."""
+    import pipeline
+
+    repo, db = built
+    monkeypatch.setattr(pipeline, "GRAPH_FORMAT", pipeline.GRAPH_FORMAT + 1)
+    _assert_rebuilds(repo, db)
+    fresh = tmp_path / "empty" / "graph.db"
+    _build(repo, fresh)
+    assert (graph_dir(db) / "graph.db").stat().st_size == (graph_dir(fresh) / "graph.db").stat().st_size
+
+
 def test_a_graph_whose_manifest_has_no_format_rebuilds_in_full(built) -> None:
     """A graph built before the format was recorded may be of any older shape."""
     repo, db = built

@@ -210,7 +210,6 @@ def _write_outputs(
     output_dir.mkdir(parents=True, exist_ok=True)
     log("Saving to KuzuDB...")
     adapter = KuzuAdapter(db_path)
-    adapter.init_db()
     adapter.drop_and_recreate()
     adapter.bulk_load(graph)
     log("Serializing graph pickle...")

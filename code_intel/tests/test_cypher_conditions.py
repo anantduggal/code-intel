@@ -16,7 +16,6 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.cypher_conditions import with_safe_conditions
 from code_intel.db import KuzuAdapter
 from code_intel.explorer.app import create_serve_app
-from code_intel.freshness.delta import compute_storage_delta, storage_fingerprint
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.impact import _batch_query_callers
 from code_intel.models import Edge, Node
@@ -93,21 +92,13 @@ def test_the_explorer_page_shows_the_links_that_are_stored(tmp_path: Path, one_w
 
 
 @pytest.mark.parametrize("removed", [[LAST], ["1", LAST]])
-@pytest.mark.parametrize("patch_with", ["apply_delta", "delta_load"])
-def test_an_update_deletes_the_node_that_left_and_no_other(
-    tmp_path: Path, one_writer: None, monkeypatch: pytest.MonkeyPatch, patch_with: str, removed: list[str]
-) -> None:
-    """The symbols have no links, so the count of the links, which an update checks, cannot show the wrong delete."""
+def test_a_delta_deletes_the_node_that_left_and_no_other(tmp_path: Path, one_writer: None, removed: list[str]) -> None:
     before, after = _graph(), _graph()
     after.remove_nodes(set(removed))
     with KuzuAdapter(tmp_path / "graph.db") as db:
         db.init_db()
         db.bulk_load(before)
-        monkeypatch.setattr(db, "_rewrite", lambda graph: pytest.fail("the tables were written anew"))
-        if patch_with == "apply_delta":
-            db.apply_delta(after, compute_storage_delta(storage_fingerprint(before), after)[0])
-        else:
-            db.delta_load(after.diff(before), after)
+        db.delta_load(after.diff(before), after)
         left = {row[0] for row in db.query("MATCH (n:CodeNode) RETURN n.id")}
     assert (left - after.node_ids(), after.node_ids() - left) == (set(), set())
 

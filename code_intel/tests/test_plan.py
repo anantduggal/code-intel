@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -178,7 +179,8 @@ def test_published_revision_keeps_graph_search_and_history_together(shop: Path, 
     from eval.contextpack.plans import predict
 
     store = RevisionStore(tmp_path)
-    staging = store.stage(seed_from=shop / ".code-intel", seed_db=True)
+    staging = store.stage(seed_from=shop / ".code-intel")
+    shutil.copyfile(shop / ".code-intel" / "graph.db", staging / "graph.db")
     sha = json.loads((staging / "manifest.json").read_text())["be_commit_sha"]
     published = store.publish(staging, sha)
     db = tmp_path / "graph.db"
