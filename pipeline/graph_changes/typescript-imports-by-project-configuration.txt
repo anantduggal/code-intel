@@ -1,0 +1,2 @@
+A TypeScript or JavaScript import leads where tsconfig.json, jsconfig.json and package.json say: through an alias, baseUrl
+or a package of an npm, yarn or pnpm workspace. The imports and the calls through them had no link before.

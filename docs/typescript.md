@@ -9,7 +9,7 @@ its maturity. Graph paths start with `frontend/`.
 | Level | Graph content |
 |---|---|
 | L1 symbols | One File node per source file. Functions (declarations, function expressions, generators, arrows, including ones wrapped in `as` / `satisfies`), classes (abstract too) and their methods, components, hooks, interfaces, type aliases, enums, and exported constants. Also functions and classes inside a function (`outer.inner`), functions written in the object a function returns (`make.save`), class fields that hold a function, and the methods of an interface. Each has line spans and `is_test`. |
-| L2 imports | IMPORTS through relative paths, `tsconfig` `paths` / `baseUrl` (JSONC, with relative `extends` followed), and workspace packages (`pnpm-workspace.yaml`). `export … from`, `import('./m')` and `require('./m')` link files too. |
+| L2 imports | IMPORTS through relative paths, `paths` / `baseUrl` of the nearest `tsconfig.json` or `jsconfig.json` (JSONC, with relative `extends` and `references` followed), `imports` of `package.json`, and packages of the same repository (`pnpm-workspace.yaml`, `workspaces` in `package.json`, `file:` and `link:`). `export … from`, `import('./m')` and `require('./m')` link files too. |
 | L3 calls | CALLS from inside function, method and arrow bodies (and from top-level code, owned by the File). RENDERS for JSX tags and USES_HOOK for `useX()` calls. Each edge records `resolution_tier`, `call_line` and `call_kind` (`call`, `new`, `super`, `jsx`, `possible`). |
 | L3 values | REFERENCES from what reads a module-level constant to the constant, and from the constant to the function that built its value (`const api = make()`, with `built_by`). They are no calls, but `impact` can follow them. |
 
@@ -48,8 +48,7 @@ are declaration files (`.d.ts`), `node_modules`, and minified JavaScript: `.min.
 file whose lines average more than 110 bytes with under a tenth of its bytes whitespace, such as a bundler's
 `assets/index-<hash>.js` committed next to its source. Its names are the minifier's.
 
-Tests add build time (on TanStack query, 153 test files next to 510 others double the TS phases' CPU, to about
-1.9 s). To leave them out, pass `--exclude '__tests__/' --exclude '*.test.*' --exclude '*.spec.*'`, or put those
+Tests add build time. To leave them out, pass `--exclude '__tests__/' --exclude '*.test.*' --exclude '*.spec.*'`, or put those
 patterns under `[exclude]` in `.code-intel.toml`.
 
 ## Files with a syntax error
@@ -68,6 +67,9 @@ target is in the repository (tests, examples and benchmarks included):
 | hono | f740898a | 14,928 | 92% | 2 |
 | TanStack query | 40991b16 | 27,301 | 91% | 2 |
 | ky | 1feef4d0 | 4,239 | 61% | 0 |
+| taxonomy, a Next.js app | 298a8857 | 472 | 81% | 0 |
+
+In taxonomy, 372 more calls have no answer from the compiler, because its packages were not installed.
 
 ## Not handled yet
 

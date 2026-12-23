@@ -16,7 +16,7 @@ from tree_sitter import Parser
 
 from code_intel.constants import NodeKind
 from code_intel.models import Node
-from pipeline.ts_import_resolver import _resolve_relative
+from pipeline.ts_modules import relative_import
 from pipeline.ts_parser import _TS_EXTENSIONS, _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
 
 Answer = Literal["broken", "unclear"]
@@ -47,11 +47,6 @@ class TsFiles:
     text: Callable[[str], str]
     extensions: frozenset[str] = _TS_EXTENSIONS
     _read: dict[str, _File] = field(default_factory=dict)
-
-    def get_node(self, node_id: str) -> str | None:
-        """For the import resolver, which looks a file up by its node."""
-        path = node_id.rsplit(":", 2)[0]
-        return path if path in self.files else None
 
     def uses(self, path: str, gone: Node, home: str) -> Iterator[tuple[int, Answer]]:
         """The lines of the file at *path* that use *gone*, which the file *home* lost."""
@@ -90,7 +85,7 @@ class TsFiles:
         """The module that *specifier* names in *path* had *name* from *home* and no longer has it."""
         if not specifier.startswith("."):
             return None if self._outside(specifier) else "unclear"
-        target = _resolve_relative(specifier, path, self)  # type: ignore[arg-type]
+        target = relative_import(specifier, path, self.files)
         if target is None:
             return "broken" if self._meant(path, specifier, home) else None
         if target in seen:
@@ -122,20 +117,12 @@ class TsFiles:
 
     def _meant(self, path: str, specifier: str, home: str) -> bool:
         """The import named *home*, a file that is gone."""
-        return home not in self.files and _resolve_relative(specifier, path, _Only(home)) == home  # type: ignore[arg-type]
+        return home not in self.files and relative_import(specifier, path, {home}) == home
 
     def _file(self, path: str) -> _File:
         if path not in self._read:
             self._read[path] = _read_file(path, self.text(path).encode())
         return self._read[path]
-
-
-@dataclass(frozen=True)
-class _Only:
-    path: str
-
-    def get_node(self, node_id: str) -> str | None:
-        return self.path if node_id.rsplit(":", 2)[0] == self.path else None
 
 
 def _text(node: Any) -> str:

@@ -299,6 +299,18 @@ def test_no_edge_for_locals_ambiguous_stars_any_or_third_party(built) -> None:
     assert not dangling, dangling[:3]  # <Button /> from a library leaves no __unresolved__ edge
 
 
+def test_a_tag_or_hook_of_a_library_is_not_linked_to_one_of_the_same_name(tmp_path: Path) -> None:
+    page = 'import {{ Button, useCart, useQuery }} from "{}"\nexport function Page() {{ useCart(); useQuery("/x"); return <Button /> }}\n'
+    files = {
+        "own.tsx": "export function Button() { return <b /> }\nexport function useCart() {}\nexport function useQuery(url: string) {}\n",
+        "library.tsx": page.format("some-ui"),
+        "here.tsx": page.format("./own"),
+    }
+    uses = (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK)
+    links = {(e.source_id.split(":")[0], e.target_id.split(":")[1]) for e in build_graph(tmp_path, files).iter_edges() if e.type in uses}
+    assert links == {("here.tsx", name) for name in ("Button", "useCart", "useQuery")}
+
+
 def test_module_level_initialisers_belong_to_the_file(built) -> None:
     calls = _call_edges(built[3])
     assert calls[("core/src/cart.ts:cart.ts:File", CART + "Cart:Class")][1] == "new"
@@ -338,7 +350,7 @@ def test_strip_jsonc_and_extends(tmp_path: Path) -> None:
         },
     )
     config = read_tsconfig(tmp_path, tmp_path / "pkg/tsconfig.json")
-    assert config is not None and config["compilerOptions"] == {"baseUrl": ".", "strict": False}
+    assert config is not None and config["compilerOptions"] == {"baseUrl": str(tmp_path), "strict": False}
 
 
 def test_truth_scorer(tmp_path: Path, built) -> None:
