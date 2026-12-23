@@ -58,7 +58,7 @@ class BuildManifest:
     path_filter: str | None = None
     # The languages switched off, by a flag or the configuration; None when the build did not record them.
     languages_off: list[str] | None = None
-    # The type checkers it asked, with their versions (:func:`pipeline.checker.asked`).
+    # The type checkers that answered, with their versions (:func:`pipeline.checker.answered`).
     checkers: list[str] = field(default_factory=list)
     # Files left out per pattern, by repo side ("be"/"fe").
     excluded: dict[str, dict[str, int]] = field(default_factory=dict)

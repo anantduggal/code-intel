@@ -74,6 +74,8 @@ class KnowledgeGraph:
     _import_digests: dict[str, str] = field(default_factory=dict)
     # File -> what a type checker said of it, as two digests: what it declares, and where its names lead (pipeline.checker).
     _checked: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # The languages whose type checker was asked and gave no answer: the links of their code are those of our own rules alone.
+    _unanswered: frozenset[str] = frozenset()
     _sources_kept: bool = True  # False: unpickled from a build made before both were kept
 
     def __setstate__(self, state: dict[str, object]) -> None:
@@ -81,6 +83,7 @@ class KnowledgeGraph:
             state.pop("_type_sources_kept", None)
             state.update(_import_sources={}, _type_sources={}, _sources_kept=False)
         state.setdefault("_checked", {})
+        state.setdefault("_unanswered", frozenset[str]())
         state.setdefault("_import_digests", {})  # none kept: every import counts as moved
         self.__dict__.update(state)
 
@@ -163,6 +166,16 @@ class KnowledgeGraph:
     def checked(self) -> Mapping[str, tuple[str, str]]:
         """File -> the digests of what it declares and of where its names lead, as a type checker said last."""
         return self._checked
+
+    def set_answered(self, language: str, answered: bool) -> None:
+        """Record whether the type checker of a language gave an answer when it was asked last."""
+        self._unanswered = self._unanswered - {language} if answered else self._unanswered | {language}
+
+    @property
+    def unanswered(self) -> frozenset[str]:
+        """The languages whose type checker was asked and gave no answer. A build of the same files can still give more links, so
+        such a graph is never kept as what it would give."""
+        return self._unanswered
 
     def set_type_sources(self, file_path: str, sources: Iterable[str]) -> None:
         """Record the other files whose declarations or imports typed ``file_path``'s calls (replacing what was

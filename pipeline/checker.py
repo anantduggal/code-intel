@@ -83,6 +83,17 @@ def asked() -> list[str]:
     return sorted(f"{language} {_version(language, program)}" for language, program in programs if program is not None)
 
 
+def note_answer(graph: KnowledgeGraph, language: str, answers: Answers | None) -> None:
+    """Keep in the graph whether the checker of a language that was asked has answered."""
+    graph.set_answered(language, answers is not None or native_program(language) is None)
+
+
+def answered(graph: KnowledgeGraph) -> list[str]:
+    """Those of ``asked`` whose answers the graph holds. A checker that was ended before it had answered is not among them, so the
+    next build asks it again, though no file has changed."""
+    return [said for said in asked() if said.partition(" ")[0] not in graph.unanswered]
+
+
 def _version(language: str, program: Path) -> str:
     """By the installed package, without a start of the program; for one that is no package (a checkout), by its file."""
     try:
