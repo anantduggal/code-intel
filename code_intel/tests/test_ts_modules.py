@@ -1,6 +1,8 @@
 """Which file an import means, read from the project's own configuration."""
 
 import json
+import shutil
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -8,7 +10,7 @@ import pytest
 
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_graph
-from pipeline.ts_modules import ModuleResolver, relative_import
+from pipeline.ts_modules import _NODE, ModuleResolver, relative_import
 
 
 def _resolver(root: Path, files: Mapping[str, object]) -> ModuleResolver:
@@ -440,3 +442,27 @@ def test_the_nearest_package_file_says_what_its_own_names_mean(tmp_path: Path) -
         "map/deep/entry.js": None,
     }
     assert _answers(_resolver(tmp_path, files), "map/deep/entry.js", ["#util"]) == ["map/util.js"]
+
+
+@pytest.mark.parametrize("covers", [{}, {"baseUrl": "."}, {"paths": {"*": ["./types/*"]}}], ids=["nothing", "baseUrl", "alias"])
+def test_a_name_without_a_file_is_a_package_only_where_it_can_be_nothing_else(tmp_path: Path, covers: dict) -> None:
+    files = {
+        "tsconfig.json": {"compilerOptions": {"paths": {"made/*": ["./out/*"]}, **covers}},
+        "package.json": {"name": "shop", "workspaces": ["own"], "dependencies": {"axios": "^1.0.0", "@scope/kit": "^1.0.0"}},
+        "own/package.json": {"name": "own", "main": "./missing.js"},
+        "own/other.ts": None,
+        "use.ts": None,
+    }
+    modules = _resolver(tmp_path, files)
+    sure = ["axios", "axios/lib/core", "@scope/kit", "node:fs/promises", "http"]
+    found = {name for name in [*sure, "generated/client", "path/made", "own", "./gone", "~/far"] if modules.is_package(name, "use.ts")}
+    # where the tsconfig covers them, these two may be files that are not written yet
+    assert found == {*sure} | (set() if covers else {"generated/client", "path/made"})
+    assert covers or not modules.is_package("made/here", "use.ts")
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_every_module_of_node_that_needs_no_prefix_is_known() -> None:
+    asked = ["node", "-p", "require('module').builtinModules.join(' ')"]
+    installed = subprocess.run(asked, capture_output=True, text=True, check=True, timeout=60).stdout.split()
+    assert installed and not {name for name in installed if not name.startswith(("_", "node:"))} - _NODE

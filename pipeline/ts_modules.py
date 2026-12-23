@@ -37,6 +37,19 @@ _COMPILED = {
 }
 _ENTRY_FIELDS = ("types", "typings", "main", "module")
 GUESSED = 0.5  # the confidence of the link of an import that is a guess
+# A package's name (npm's rules for package.json, "name"), or a module of Node by its full name.
+_PACKAGE = re.compile(r"(?:node:|@[\w.-]+/)?[\w-][\w.-]*(?=/|$)", re.ASCII)
+# Node's own modules that need no ``node:`` before the name (its documentation, "module.builtinModules"). They come before
+# any file; a test compares them with the Node that is installed.
+_NODE = frozenset(
+    """
+    assert assert/strict async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns
+    dns/promises domain events fs fs/promises http http2 https inspector inspector/promises module net os path path/posix
+    path/win32 perf_hooks process punycode querystring readline readline/promises repl stream stream/consumers stream/iter
+    stream/promises stream/web string_decoder sys timers timers/promises tls trace_events tty url util util/types v8 vm wasi
+    worker_threads zlib zlib/iter
+    """.split()
+)
 _DEPENDENCIES = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
 
 
@@ -75,6 +88,22 @@ class ModuleResolver:
         if key not in self._found:
             self._found[key] = self._resolve(specifier, folder, loaded_by)
         return self._found[key]
+
+    def is_package(self, specifier: str, importing: str) -> bool:
+        """Whether a specifier that leads to no file here means a package from outside, or a module of Node.
+        A package of this repository of which the entry is not found does not. What an alias or a ``baseUrl`` of the tsconfig
+        covers may be a file that another program writes, so there a package.json has to name the package."""
+        folder = posixpath.dirname(importing)
+        configs = self._governing(folder)
+        aliases = (alias for options in configs if isinstance(paths := options.get("paths"), dict) for alias in paths)
+        name = _PACKAGE.match(specifier)
+        if name is None or self._home(name[0], folder) is not None:
+            return False
+        based = any(isinstance(options.get("baseUrl"), str) for options in configs)
+        if name[0].startswith("node:") or specifier in _NODE or not (based or any(_matches(alias, specifier) for alias in aliases)):
+            return True
+        named = (package.get(field) for _, package in self._around(folder) for field in _DEPENDENCIES)
+        return any(isinstance(packages, dict) and name[0] in packages for packages in named)
 
     def _resolve(self, specifier: str, folder: str, loaded_by: str | None) -> Resolved | None:
         if specifier.startswith("."):

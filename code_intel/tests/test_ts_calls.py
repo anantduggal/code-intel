@@ -5,16 +5,18 @@ from __future__ import annotations
 import json
 import subprocess
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from tree_sitter import Node
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph_diff import load_graph
 from code_intel.tests.graph_fixture import build_graph
-from pipeline.languages.ts_calls import TsCallTracer
+from pipeline.languages.ts_calls import TsCallTracer, _Walker
 from pipeline.tsconfig import read_tsconfig, strip_jsonc
 
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
@@ -1799,4 +1801,75 @@ export function Tree({ deep }: any) { return deep ? <Tree /> : <b /> }
         ("useBoth", "useCount"): ("USES_HOOK", 11, "import_resolved"),
         ("Kept", "Row"): ("RENDERS", 12, "import_resolved"),
         ("helper", "useCount"): ("CALLS", 13, "import_resolved"),  # neither a component nor a hook
+    }
+
+
+def test_a_call_that_leaves_the_repository_says_where_its_function_comes_from(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    files = {
+        "tsconfig.json": '{"compilerOptions": {"paths": {"made/*": ["./generated/*"]}}}',
+        "api.ts": 'import axios from "axios"\nconst api = axios.create({ baseURL: "/v1" })\nexport default api\n',
+        "index.ts": 'export { default as client } from "./api"\nexport * from "ky"\nexport * from "./own"\n',
+        "own.ts": "export function own() {}\n",
+        "use.ts": """import { client, get as read, own } from "./index"
+import * as z from "zod"
+import { readFile } from "node:fs/promises"
+import { Client } from "pg"
+import { made } from "made/here"
+import { far } from "~/far"
+class Shop {
+  http = client
+  load() { return this.http.post("/shop") }
+}
+export async function use(fetched: any) {
+  const db = new Client()
+  client.get("/x"); read("/y"); own(); z.string().min(1); readFile("a"); db.query("q"); made(); far()
+  fetch("/z"); globalThis.fetch("/g"); JSON.stringify({}); fetched.get("/any")
+  const answer = await read("/w")
+  answer.json()
+  const late = await import("pino")
+  new EventSource("/e"); new Shop()
+  late.info("hi"); (JSON)
+    .parse("1")
+}
+export function shadow(fetch: any) { fetch("/s") }
+""",
+    }
+    found: dict[str, tuple[str, str] | None] = {}
+
+    def notes(said: Callable[[_Walker, Node], None]) -> Callable[[_Walker, Node], None]:
+        def visit(self: _Walker, node: Node) -> None:
+            if self.m.path.endswith("use.ts"):
+                found[(node.text or b"").decode()] = self.origin(node)
+            said(self, node)
+
+        return visit
+
+    monkeypatch.setattr(_Walker, "call", notes(_Walker.call))
+    monkeypatch.setattr(_Walker, "new", notes(_Walker.new))
+    calls = _calls(tmp_path, files, "own.ts")
+    assert calls == {"use": {"own"}}
+    assert found == {
+        'client.get("/x")': ("axios", "default.create().get"),
+        'this.http.post("/shop")': ("axios", "default.create().post"),
+        'read("/y")': ("ky", "get"),
+        'read("/w")': ("ky", "get"),
+        "z.string()": ("zod", "string"),
+        "z.string().min(1)": ("zod", "string().min"),
+        'readFile("a")': ("node:fs/promises", "readFile"),
+        "new Client()": ("pg", "Client"),
+        'db.query("q")': ("pg", "new Client().query"),
+        'new EventSource("/e")': ("", "EventSource"),
+        "new Shop()": None,
+        'fetch("/z")': ("", "fetch"),
+        'globalThis.fetch("/g")': ("", "fetch"),
+        "JSON.stringify({})": ("", "JSON.stringify"),
+        '(JSON)\n    .parse("1")': ("", "JSON.parse"),
+        'late.info("hi")': ("pino", "info"),
+        'import("pino")': None,
+        "own()": None,  # of the repository
+        "made()": None,  # an alias to a file that another program writes
+        "far()": None,  # no name a package can have
+        'fetched.get("/any")': None,
+        "answer.json()": None,
+        'fetch("/s")': None,  # a parameter
     }
