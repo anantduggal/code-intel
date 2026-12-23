@@ -400,6 +400,7 @@ class GoPlugin(BaseLanguagePlugin):
         self.twins: dict[str, Twins] = {}  # node of a function or a type -> it and the other declarations of its name
         self._declared_twice: list[tuple[str, ...]] = []  # the nodes of each such name, and of each such method
         self._dispatch_by_name: dict[str, list[tuple[TypeRef, str]]] = defaultdict(list)
+        self._selected: dict[tuple[str, str, str, str | None, int], tuple[Selected, ...]] = {}  # see select
 
     # -- ownership ---------------------------------------------------------------------------------------------
     def owns(self, rel_path: str) -> bool:
@@ -858,6 +859,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._dispatch_by_name.clear()
         self._unalias_signatures()
         self._unalias_receivers()
+        self._selected.clear()  # from here on the types of the packages stay as they are
         self._link_twins(graph)
         declared: dict[str, list[tuple[TypeRef, str]]] = defaultdict(list)  # as _dispatch_by_name, test files included
         for pkg in self._packages.values():
@@ -1225,13 +1227,27 @@ class GoPlugin(BaseLanguagePlugin):
 
     def select(self, t: GoType | None, name: str, seen_from: GoFile | None = None) -> tuple[Selected, ...]:
         """What ``x.name`` is on a value of type ``t``, at the shallowest depth as in Go. Where declarations for different
-        builds make that differ there are several, for the builds of the file that says it (``seen_from``) or for any."""
+        builds make that differ there are several, for the builds of the file that says it (``seen_from``) or for any.
+
+        The answer is kept for a type that a package declares. Not for one with type arguments, which two equal TypeRefs may
+        have differently, nor for a function's own type or type parameter: the next block or function may have another of
+        that name."""
         if isinstance(t, EitherOf):
             return tuple(s for x in t.types for s in self.select(x, name, seen_from))
+        condition, release = (seen_from.condition, seen_from.release) if seen_from is not None else (None, 0)
+        if not isinstance(t, TypeRef) or t.args or t.keys or t.pkg == TYPE_PARAMETER or "#" in t.name:
+            return self._select(t, name, condition, release)
+        asked = t.pkg, t.name, name, condition, release
+        known = self._selected.get(asked)
+        if known is None:
+            known = self._selected[asked] = self._select(t, name, condition, release)
+        return known
+
+    def _select(self, t: GoType | None, name: str, condition: str | None, release: int) -> tuple[Selected, ...]:
+        """``select`` for the builds of a file with this build_condition, or for any."""
         found, needed = self._candidates(t, name)
         if len(found) == 1 and not found[0][0].way:
             return (found[0][1],)
-        condition, release = (seen_from.condition, seen_from.release) if seen_from is not None else (None, 0)
         likely, every = nearest(condition, tuple(candidate for candidate, _hit in found), needed, release)
         return tuple(replace(found[i][1], likely=i in likely) for i in every) or (Selected(t),)
 
