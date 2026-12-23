@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Security
+- **A change that you hide from git stays on your machine.** You can edit a file and tell git not to see the edit
+  (`git update-index --skip-worktree` or `--assume-unchanged`), as people do with a password in a settings file. A
+  `code-intel review` of uncommitted changes still read the file from the disk: a line of it that uses what you changed, or a
+  function or test that calls it, was sent to Codex or Claude and could stand in the report. That was so since a review
+  can ask a model (16 December 2026). Now a review reads what git holds of such a file. `--docs-root` with a folder of your
+  project also read files that git ignores; now it leaves them out. If a password stood in such a file and you have reviewed
+  uncommitted changes with a model, or used `--docs-root`, change the password.
 - **`code-intel review --backend codex` has no shell any more.** It ran commands to read the change, and such a command could
   read your other files and see your tokens. Now it reads the change with three tools of code-intel's own, which look
   nowhere else. It needs codex 0.147 or newer.
@@ -227,6 +234,30 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Adding lines above repeated definitions no longer makes review report a rename.** Rust, Java, Kotlin, C and
+  C++ now number those definitions in file order. Removing one still shows up in review.
+- **`code-intel review` no longer calls a right Python call broken because another call of that name is on its line.** In
+  `goods.price(2) + shipping.price(2, 3)` a change to one `price` was held against both calls. Each link of a call in Python code now
+  has the place of its own call, and the review looks up that one. The first build after the update reads the repository anew.
+- **`CODE_INTEL_EMBED_MODEL=off` turns the local model off for searches, too.** It kept a build from embedding, but a graph
+  that had been built with the model was still searched with it: the server took the model's name from the graph and never
+  asked the setting. Without `off` the same graph is searched by meaning again. With `off`, a graph that also holds a Gemini
+  index is searched with Gemini, where the `embeddings` extra is installed and its credentials are set.
+- **Python: a method whose name is given to its own object has a user.** `self.call_method("_render", ...)` in Jinja had no link to `_render`,
+  nor `self.helper("_saferepr", ...)` in pytest one to the function beside the class. Both were called dead. `callers` and `impact` show such
+  a call now as a possible use (0.6).
+- **Python: who uses a class as a type, however the type is written.** `"Order"` in quotes, `t.Optional[Order]` after `import typing as t`,
+  `shop.Box[Order]` and the arguments of a `Callable` had no link to the class. A private class that is a type only in quotes was dead.
+- **A review tells every problem that the model finds.** The question asked for ten at most, so a change with more real
+  problems lost the others, and nothing said so. There is no such number any more; `--max-issues N` still sets one.
+  With an API key, an answer may now be as long as the model can write; 8,000 tokens ended the review of a change with
+  many problems.
+- **A review of a change with many functions starts sooner, and a large project no longer ends it.** `code-intel review` searched the
+  whole project once for each changed Python function, to show the model who calls them. The searches for what still uses a removed
+  name, for the uses of a changed field and for the documents that name a function tried each name on every line: with Apple's git, 80
+  names in a project of 6,000 Python files took over two minutes, and then the review ended with an error. Now one search finds all
+  names: there in 1.3 seconds with Apple's git and 0.22 with Homebrew's. With git's setting `submodule.recurse` on, a
+  review of open edits showed the model no callers at all; now that setting changes no search.
 - **A link that leads out of the project no longer ends a review.** Where git holds a symbolic link to an absolute path, or
   past the top of the project, `code-intel review main...HEAD` with Codex (the default) or `--backend claude-agent` ended with
   "the model review failed" before any model was asked. The model now gets the project without such links. Files in Git LFS
@@ -566,6 +597,16 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Every command works in any folder of a repository, on the graph of the repository it is about.** Typed below the top, `code-intel build`
+  said that this is no git repository, and every question found no graph. Now the repository is the nearest `.code-intel.toml` that lists
+  some, else git's, and a file that is typed is the one that lies there: `dead routes.py`, `impact ../cart.py`. And `--repo OTHER` without
+  `--db` means OTHER's own graph, wherever you stand: `build --repo OTHER` wrote it into the folder it was typed in, over the graph of
+  another repository, which then answered with OTHER's code. A graph that was built that way has to be built once more; the commands and the
+  MCP server no longer answer from it, they name both repositories and say what to type. The servers and `explore`, which read
+  `CODE_INTEL_REPO`, take that repository's graph for it. `--db` is taken as it is typed.
+- **`build --incremental` has nothing to do when the uncommitted edits are in the graph already.** It went by "git says clean", so
+  with any uncommitted edit each run built an update again. It compares the files with what the graph was built from now. An edit
+  undone finds the graph from before it, without a build.
 - **`code-intel review` says in one line what is true of many names.** A large change got a line in NOTES for each new public
   function without a caller, more than a thousand of them, and what mattered stood in between. Up to five have a line each as before;
   more have one together, with the first three, the number, and the options that show each one with its place.

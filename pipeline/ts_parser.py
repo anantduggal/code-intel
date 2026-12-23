@@ -21,6 +21,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.source import read_source
+from pipeline.symbol_names import by_turn
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_files import frontend_files
@@ -430,9 +431,9 @@ def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str,
         if owner is not None and owner.kind != NodeKind.CONSTANT:
             qual = f"{owner.id.rsplit(':', 2)[1]}.{path}"
         else:
-            qual = _by_turn(path, taken, turns, 1) if inside else path
+            qual = by_turn(path, taken, turns, 1) if inside else path
         if qual in taken:  # the same name in another block of the same function
-            qual = _by_turn(qual, taken, turns, 2)
+            qual = by_turn(qual, taken, turns, 2)
         taken.add(qual)
         holder_id = owner.id if owner is not None else file_id
         meta = {"exported": False, "default_export": False, "repo": "fe"}
@@ -446,14 +447,6 @@ def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str,
         edges.extend((Edge(source_id=holder_id, target_id=symbol.id, type=EdgeType.DEFINES), *method_edges))
         for n in (symbol, *methods):
             at.setdefault((n.start_line, n.name), n)
-
-
-def _by_turn(path: str, taken: set[str], turns: Counter[str], first: int) -> str:
-    """The id of one more symbol of a name: ``run#2`` for the second ``run``. Not the line, or each line above would rename it."""
-    turns[path] = max(turns[path] + 1, first)
-    while f"{path}#{turns[path]}" in taken:
-        turns[path] += 1
-    return f"{path}#{turns[path]}"
 
 
 def _member_name(node: Any) -> str | None:

@@ -36,15 +36,17 @@ if TYPE_CHECKING:
 
 import click
 import uvicorn
+from click.core import ParameterSource
 
 from code_intel.commands import cli
 from code_intel.extras import has_extra
-from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh, worktrees_clean
+from code_intel.freshness.refresh import inputs_digest, matching_revision, refresh
 from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, graph_dir, resolve_graph, state_of
 from code_intel.freshness.status import record_update
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
 from code_intel.repo_config import find_config
+from code_intel.repo_top import CODE_OR_FOLDER, how_to_build, repository_of
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
 from code_intel.synthesis.frontmatter import parse_frontmatter
 from code_intel.synthesis.index import FeatureIndex
@@ -77,7 +79,7 @@ from search.build import default_source_roots, write_embedding_index, write_sear
 from search.local_embed import DEFAULT_MODEL as DEFAULT_EMBED_MODEL
 from search.local_embed import MODEL_ENV as EMBED_MODEL_ENV
 from search.local_embed import MODELS as EMBED_MODELS
-from search.local_embed import load_local_embedder
+from search.local_embed import load_local_embedder, turned_off
 from search.text_repr import generate_text_representations
 
 DEFAULT_DB_PATH = ".code-intel/graph.db"
@@ -97,7 +99,7 @@ def _validate_db(db: str) -> Path:
     """Resolve ``--db`` to the published revision and check it exists, exit with a helpful message if not."""
     db_path = resolve_graph(db)
     if not db_path.exists():
-        _fail(f"no graph at '{db_path}'.", f"build it first: code-intel build --repo <repo> --db {db}")
+        _fail(f"no graph at '{db_path}'.", f"build it first: {how_to_build(db)}")
     return db_path
 
 
@@ -164,9 +166,9 @@ def _semantic_search_off_note() -> str:
     Empty when the user turned local embeddings off (CODE_INTEL_EMBED_MODEL=off): they chose it, so no note.
     The checks are the ones ``load_local_embedder`` makes, without loading anything.
     """
-    name = os.environ.get(EMBED_MODEL_ENV, DEFAULT_EMBED_MODEL)
-    if name.lower() in ("", "none", "off"):
+    if turned_off(os.environ):
         return ""
+    name = os.environ.get(EMBED_MODEL_ENV, DEFAULT_EMBED_MODEL)
     if name not in EMBED_MODELS:
         why, step = f"{EMBED_MODEL_ENV}={name!r} is not a supported model", "code-intel models list"
     elif importlib.util.find_spec("fastembed") is None:
@@ -218,7 +220,7 @@ def _ts_source(
 
 
 @click.command()
-@click.option("--repo", default=".", show_default=True, help="Repository root path")
+@click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: all of it is built")
 @click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Output KuzuDB path")
 @click.option("--verbose", is_flag=True, default=False, help="Show progress for each stage")
 @click.option("--enrich", is_flag=True, default=False, help="Run Notion + Linear enrichment after graph build")
@@ -259,7 +261,13 @@ def build(
     """
     from pipeline.languages import load_plugins
 
-    repo_path = Path(repo).resolve()
+    asked = Path(repo).resolve()
+    repo_path = asked if config else repository_of(asked)
+    if click.get_current_context().get_parameter_source("repo") is ParameterSource.DEFAULT:
+        asked = Path.cwd()
+    if repo_path != asked:
+        click.echo(f"{asked} is a folder of the repository {repo_path}: all of it is built", err=True)
+        repo = str(repo_path)
     # Fail before any state is created when --repo can be nothing we build. A folder with a config may list [[repos]]
     # and need not be a repository itself; _build_into decides once the config is read.
     if not (config or find_config(repo_path)):
@@ -354,7 +362,7 @@ def _stored_graph_serves(
     if match == store.input_dir():
         no_op()  # --profile reports mode "noop"
         if verbose:
-            click.echo("  [  0.0s] Nothing changed since the last build (same commit, inputs and clean worktree) -- graph kept")
+            click.echo("  [  0.0s] Nothing changed since the last build (same commit, inputs and files) -- graph kept")
             click.echo("  [  0.0s] Incremental build complete")
         current = store.current()
         click.echo(f"Graph is current (revision {match.name}); nothing to build")
@@ -435,9 +443,7 @@ def _build_into(
             click.echo(f"  {not_read}")
 
     # ── Incremental build (Phase 46) ──
-    digest: str | None = inputs_digest(scan, frontend_root, no_language)
-    if not worktrees_clean(status, frontend_root):
-        digest = None  # a graph read from uncommitted edits is never the base of a no-op
+    digest = inputs_digest(scan, frontend_root, no_language) if status else None  # None where git gives no answer: never reused
 
     incremental_succeeded = False
     if incremental:
@@ -943,11 +949,11 @@ def check(
     def _load(path: str) -> KnowledgeGraph:
         pickle_path = graph_dir(path) / "graph.pickle"
         if not pickle_path.exists():
-            _fail(f"{pickle_path} not found.", f"build the graph first: code-intel build --repo <repo> --db {path}", code=2)
+            _fail(f"{pickle_path} not found.", f"build the graph first: {how_to_build(path)}", code=2)
         try:
             graph, _ = KnowledgeGraph.deserialize(pickle_path)
         except UnreadableGraph as exc:
-            _fail(f"{pickle_path} cannot be read: {exc}.", f"build the graph again: code-intel build --repo <repo> --db {path}", code=2)
+            _fail(f"{pickle_path} cannot be read: {exc}.", f"build the graph again: {how_to_build(path)}", code=2)
         return graph
 
     graph = _load(db)
@@ -993,7 +999,7 @@ def _report_check(
 @click.option("--repo", default=".", show_default=True, help="Repository root the graph was built from")
 @click.option("--db", default=None, help="Graph to document (default: <repo>/.code-intel/graph.db)")
 @click.option("--out", default="docs/code-intel", show_default=True, help="Output folder, relative to --repo unless absolute")
-@click.option("--module", "modules", multiple=True, metavar="PATH", help="Only this folder and its subfolders (repeatable)")
+@click.option("--module", "modules", multiple=True, metavar="PATH", type=CODE_OR_FOLDER, help="Only this folder and its subfolders (repeatable)")
 @click.option("--include-tests", is_flag=True, default=False, help="Also write pages for test folders")
 @click.option("--no-git", is_flag=True, default=False, help="Leave out owners and recent changes (no git log)")
 @click.option("--frontend", default="", help="Frontend repo root the graph mounted at frontend/ (for its docstrings and history)")
@@ -1017,9 +1023,10 @@ def docs(
     from code_intel.synthesis.module_docs import DocsOptions, LinkedFolder, generate_docs, load_graph
 
     repo_path = Path(repo).resolve()
-    db_path = resolve_graph(Path(db) if db else repo_path / DEFAULT_DB_PATH)
+    asked = Path(db) if db else repo_path / DEFAULT_DB_PATH
+    db_path = resolve_graph(asked)
     if not (graph_dir(db_path) / "graph.pickle").exists():
-        _fail(f"no graph at {graph_dir(db_path) / 'graph.pickle'}.", f"build it first: code-intel build --repo {repo} --db {db_path}")
+        _fail(f"no graph at {graph_dir(db_path) / 'graph.pickle'}.", f"build it first: {how_to_build(asked, repo_path)}")
     out_dir = (Path(out) if Path(out).is_absolute() else repo_path / out).resolve()
     if leads_out(repo_path, out):
         _fail(f"{out} is a link that leads out of the repository, to {out_dir}.", f"code-intel docs --repo {repo} --out {out_dir}, if you want the pages there")
@@ -1030,7 +1037,7 @@ def docs(
     try:
         graph = load_graph(db_path)
     except UnreadableGraph as exc:
-        _fail(f"{graph_dir(db_path) / 'graph.pickle'} cannot be read: {exc}.", f"build it again: code-intel build --repo {repo} --db {db_path}")
+        _fail(f"{graph_dir(db_path) / 'graph.pickle'} cannot be read: {exc}.", f"build it again: {how_to_build(asked, repo_path)}")
     try:
         result = generate_docs(graph, repo_path, out_dir, opts)
     except LinkedFolder as exc:

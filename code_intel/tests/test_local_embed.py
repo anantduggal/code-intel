@@ -117,6 +117,21 @@ def test_semantic_search_uses_the_index_model_only(shop):
     assert load_local_semantic(index_dir, embedder=_embedder(name="fake/other")) is None  # other model's vectors
 
 
+@pytest.mark.parametrize("off", ["off", "OFF", "none", ""])
+def test_off_is_off_for_a_graph_that_was_built_with_the_model(shop, monkeypatch, off):
+    """The graph names the model that a question has to be embedded with; it does not turn the model on again."""
+    root, index_dir, graph = shop
+    embedder = _embedder()
+    _index(root, graph, index_dir, embedder)
+    monkeypatch.setattr(local_embed, "load_local_embedder", lambda env: embedder)
+    monkeypatch.delenv(local_embed.MODEL_ENV, raising=False)
+    assert load_local_semantic(index_dir) is not None
+    assert load_local_semantic(index_dir, env={"CODE_INTEL_EMBED_MODEL": "potion"}) is not None  # another model: the graph's own is used
+    assert load_local_semantic(index_dir, env={"CODE_INTEL_EMBED_MODEL": off}) is None
+    monkeypatch.setenv(local_embed.MODEL_ENV, off)
+    assert load_local_semantic(index_dir) is None
+
+
 def test_hybrid_engine_with_local_semantic(shop):
     root, index_dir, graph = shop
     embedder = _embedder()
@@ -145,6 +160,37 @@ def test_server_prefers_the_local_index(shop, monkeypatch):
     out = asyncio.run(create_mcp_server(index_dir / "graph.db").call_tool("search", {"query": "apply a discount code"}))
     content = out[0] if isinstance(out, tuple) else out
     assert "apply_discount" in "".join(getattr(c, "text", "") for c in content)
+
+
+@pytest.mark.parametrize("setting", [None, "off"])
+def test_a_question_goes_to_gemini_only_where_the_local_model_is_off(shop, monkeypatch, setting):
+    """A graph with both indexes, and Gemini's key set: the local model answers and nothing leaves the machine; ``off``
+    leaves the search to the Gemini index, as in a graph that was built with ``off``."""
+    import asyncio
+
+    from code_intel.db import KuzuAdapter
+    from code_intel.explorer import app
+    from search.embeddings import EmbeddingIndex
+
+    root, index_dir, graph = shop
+    embedder = _embedder()
+    _index(root, graph, index_dir, embedder)
+    ids = embeddable_ids(graph)
+    EmbeddingIndex(doc_ids=ids, matrix=np.eye(len(ids), DIM, dtype=np.float32)).save(index_dir / "embedding_index")
+    with KuzuAdapter(index_dir / "graph.db") as w:
+        w.init_db()
+        w.bulk_load(graph)
+    asked: list[str] = []
+    monkeypatch.setattr(app, "_init_genai_client", object)
+    monkeypatch.setattr(app, "make_cached_embed_query", lambda client: lambda q: asked.append(q) or np.eye(1, DIM, dtype=np.float32)[0])
+    monkeypatch.setattr(local_embed, "load_local_embedder", lambda env=None: embedder)
+    monkeypatch.delenv("CODE_INTEL_TOOLS", raising=False)
+    if setting is None:
+        monkeypatch.delenv(local_embed.MODEL_ENV, raising=False)
+    else:
+        monkeypatch.setenv(local_embed.MODEL_ENV, setting)
+    asyncio.run(app.create_mcp_server(index_dir / "graph.db").call_tool("search", {"query": "apply a discount code"}))
+    assert asked == ([] if setting is None else ["apply a discount code"])
 
 
 def test_no_fastembed_or_off_means_no_embedder(monkeypatch):

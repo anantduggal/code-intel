@@ -18,7 +18,7 @@ Graph model (ids follow the ``{path}:{symbol}:{kind}`` shape; in-file nesting is
 
 Qualified names are Rust paths, ``{crate}::{module}::{item}`` (``{crate}::{module}::<{Type} as {Trait}>::{name}``
 for trait-impl methods), so the symbol table's bare name is the item name. A second definition with the same id in
-one file (``#[cfg(unix)]`` / ``#[cfg(windows)]`` twins) gets a ``#<line>`` suffix.
+one file (``#[cfg(unix)]`` / ``#[cfg(windows)]`` twins) gets a ``#2`` suffix, the next ``#3``.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ from pipeline import repo_files
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.source import read_source
+from pipeline.symbol_names import DefinitionIds
 
 logger = logging.getLogger(__name__)
 
@@ -1012,7 +1013,7 @@ class _Emitter:
 
     def __init__(self, plugin: RustPlugin, graph, symtab, st: _RepoState, rf: RustFile, fnode: Node, source: bytes):
         self.p, self.graph, self.symtab, self.st, self.rf, self.fnode, self.src = plugin, graph, symtab, st, rf, fnode, source
-        self.seen: set[str] = set()
+        self.ids = DefinitionIds(rf.path)
         self.file_cfg: list[str] = []
         self.locals_of = st.locals_of  # fn node id -> items declared in its body
 
@@ -1074,12 +1075,7 @@ class _Emitter:
 
     def _add(self, *, kind: NodeKind, symbol: str, name: str, qual: str, decl, parent_id: str, is_test: bool,
              meta: dict, item: Item | None, params: str | None = None, is_async: bool | None = None) -> Node:
-        node_id = f"{self.rf.path}:{symbol}:{kind}"
-        if node_id in self.seen:  # cfg twins, or two impls of one trait for one type (generic arguments differ)
-            line = decl.start_point[0] + 1
-            node_id = f"{self.rf.path}:{symbol}#{line}:{kind}"
-            qual = f"{qual}#{line}"
-        self.seen.add(node_id)
+        node_id, qual = self.ids.add(symbol, kind, qual)
         attrs, doc = self._leading(decl)
         cfgs = self._cfgs(decl)
         # `#[test]`, or `#[cfg(test)]` on the item itself (as on a module or an impl): test code, in the test build only

@@ -15,6 +15,8 @@ from typing import Any
 
 import click
 
+from code_intel.repo_top import CODE, CODE_OR_FOLDER, how_to_build
+
 _DEFAULT_DB = ".code-intel/graph.db"
 EXIT_AMBIGUOUS = 2
 
@@ -25,7 +27,7 @@ def open_graph(db: str) -> Any:
 
     db_path = resolve_graph(db)  # the published revision (or the legacy layout)
     if not db_path.exists():
-        click.echo(f"Error: no graph at '{db}'. Run `code-intel build` first (or pass --db).", err=True)
+        click.echo(f"Error: no graph at '{db}'. Run `{how_to_build(db)}` first (or pass --db).", err=True)
         sys.exit(1)
     adapter = KuzuAdapter(db_path)
     adapter.init_db(read_only=True)
@@ -94,7 +96,7 @@ def _note(db: str, repo: str, as_json: bool) -> None:
 
 
 @click.command()
-@click.argument("symbol")
+@click.argument("symbol", type=CODE)
 @click.option("--depth", type=int, default=None, help="Dependency hops to follow (default: all)")
 @click.option("--limit", default=20, show_default=True, help="Rows shown per tier")
 @click.option("--pick", type=int, default=None, help="Choose candidate N when the name is ambiguous")
@@ -118,7 +120,7 @@ def impact(symbol: str, depth: int | None, limit: int, pick: int | None, db: str
 
 
 @click.command()
-@click.argument("symbol")
+@click.argument("symbol", type=CODE)
 @click.option("--limit", default=50, show_default=True, help="Rows shown")
 @click.option("--pick", type=int, default=None, help="Choose candidate N when the name is ambiguous")
 @_common
@@ -158,7 +160,7 @@ def where(name: str, limit: int, db: str, repo: str, as_json: bool) -> None:
 
 
 @click.command()
-@click.argument("path", required=False)
+@click.argument("path", required=False, type=CODE_OR_FOLDER)
 @click.option("--possibly", is_flag=True, default=False, help="Also list possibly-dead (suspected) symbols")
 @click.option("--tests", "include_tests", is_flag=True, default=False, help="Include symbols in test files")
 @click.option("--limit", default=50, show_default=True, help="Rows shown per tier")

@@ -8,12 +8,14 @@ A command's module is imported when the command is looked up, so ``code-intel ca
 from __future__ import annotations
 
 import pkgutil
-from collections.abc import Iterable, Iterator, MutableMapping
+from collections.abc import Callable, Iterable, Iterator, MutableMapping
 from dataclasses import dataclass
+from functools import wraps
 
 import click
 
 from code_intel.git_settings import for_reading
+from code_intel.repo_top import ANY_GRAPH, as_meant
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,7 @@ class _Row:
     at: str  # "module:command"
     summary: str  # the first sentence of the command's help, up to where click ends it
     options: tuple[str, ...] = ()  # "module:function": another feature's option on this command, added in this order
+    any_graph: bool = False  # it does not answer from the graph: another repository's in its place is no obstacle
 
 
 _ROWS = (
@@ -33,6 +36,7 @@ _ROWS = (
         "code_intel.cli:build",
         "Build the code graph of a repository into .code-intel/ (or --db): parse, resolve, analyse, index.",
         ("code_intel.scip.cli:add_scip_option",),
+        any_graph=True,
     ),
     _Row(
         "callers",
@@ -129,6 +133,7 @@ _ROWS = (
         "code_intel.agent.setup_cli:setup",
         "Connect this repository's graph to coding agents: register the MCP server and write the trigger rules.",
         ("code_intel.review.cli:add_review_option", "code_intel.skills.cli:add_skills_option"),
+        any_graph=True,
     ),
     _Row(
         "sites",
@@ -178,6 +183,8 @@ class _Commands(MutableMapping[str, click.Command]):
             command: click.Command = pkgutil.resolve_name(row.at)
             for option in row.options:
                 pkgutil.resolve_name(option)(command)
+            if command.callback is not None:
+                command.callback = _called_as_meant(command.callback)
             self._commands[name] = command
         return self._commands[name]
 
@@ -200,6 +207,21 @@ class _Group(click.Group):
     def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         """The list in ``--help``, as click writes it, from the summaries: no command is imported for it."""
         click.Group(commands=[click.Command(row.name, help=row.summary) for row in _ROWS]).format_commands(ctx, formatter)
+
+    def resolve_command(self, ctx: click.Context, args: list[str]) -> tuple[str | None, click.Command | None, list[str]]:
+        name, command, rest = super().resolve_command(ctx, args)
+        ctx.meta[ANY_GRAPH] = any(row.name == name and row.any_graph for row in _ROWS)
+        return name, command, rest
+
+
+def _called_as_meant(run: Callable[..., object]) -> Callable[..., object]:
+    """*run*, the function of a command, with what is typed as it is meant where one stands (:func:`code_intel.repo_top.as_meant`)."""
+
+    @wraps(run)
+    def called(*args: object, **given: object) -> object:
+        return run(*args, **given | as_meant(click.get_current_context()))
+
+    return called
 
 
 @click.group(cls=_Group, commands=_Commands(_ROWS))

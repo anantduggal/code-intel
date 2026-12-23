@@ -16,14 +16,16 @@ Edge semantics:
 
 from __future__ import annotations
 
+import functools
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import tree_sitter_python
 from tree_sitter import Language, Parser
 
-from code_intel.constants import BUILTIN_TYPE_SKIP, TYPE_WRAPPERS, EdgeType, NodeKind
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
 from pipeline.parse_cache import cached_parse
@@ -34,6 +36,8 @@ from pipeline.type_names import TypeNames
 logger = logging.getLogger(__name__)
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
+
+Wrapper = Callable[[str], str | None]  # `TypeNames.wrapper` for one file
 
 
 # ---------------------------------------------------------------------------
@@ -89,11 +93,12 @@ def analyze_types(
         if func_ast is None:
             continue
 
+        wrapper = functools.partial(names.wrapper, file_path=node.file_path)
         # Extract type names from parameters and return type
         seen_edges: set[tuple[str, str]] = set()  # (target_id, context) dedup
 
         # Parameter types
-        param_types = _extract_param_types(func_ast)
+        param_types = _extract_param_types(func_ast, wrapper)
         for type_name in param_types:
             for target_id, confidence in names.resolve(type_name, node).items():
                 if target_id == node.id:
@@ -114,7 +119,7 @@ def analyze_types(
                 uses_type_count += 1
 
         # Return type
-        return_types = _extract_return_types(func_ast)
+        return_types = _extract_return_types(func_ast, wrapper)
         for type_name in return_types:
             for target_id, confidence in names.resolve(type_name, node).items():
                 if target_id == node.id:
@@ -204,7 +209,7 @@ def _index_functions(root: Any) -> dict[tuple[str, int, int], Any]:
 # ---------------------------------------------------------------------------
 
 
-def _extract_param_types(func_node: Any) -> list[str]:
+def _extract_param_types(func_node: Any, wrapper: Wrapper) -> list[str]:
     """Extract type names from function parameter annotations.
 
     Handles both typed_parameter (x: Type) and typed_default_parameter
@@ -229,105 +234,66 @@ def _extract_param_types(func_node: Any) -> list[str]:
         # Get the type annotation
         type_node = child.child_by_field_name("type")
         if type_node is not None:
-            type_names.extend(_extract_type_names(type_node))
+            type_names.extend(_extract_type_names(type_node, wrapper))
 
     return type_names
 
 
-def _extract_return_types(func_node: Any) -> list[str]:
+def _extract_return_types(func_node: Any, wrapper: Wrapper) -> list[str]:
     """Extract type names from function return type annotation."""
     return_type = func_node.child_by_field_name("return_type")
     if return_type is None:
         return []
-    return _extract_type_names(return_type)
+    return _extract_type_names(return_type, wrapper)
 
 
-def _extract_type_names(type_node: Any) -> list[str]:
-    """Recursively extract concrete type names from a tree-sitter type node.
-
-    Unwraps generics: Optional[X] -> ["X"], Union[X, Y] -> ["X", "Y"]
-    Skips builtins: str, int, float, bool, etc.
-    Returns the inner type names that represent actual class dependencies.
-    """
-    if type_node is None:
-        return []
-
-    result: list[str] = []
-
-    # Walk actual content children
-    for child in type_node.children:
-        result.extend(_extract_from_type_child(child))
-
-    # If no children matched, the type node itself may be the content
-    if not result and type_node.type == "identifier":
-        name = type_node.text.decode("utf-8", errors="replace")
-        if name not in BUILTIN_TYPE_SKIP and name not in TYPE_WRAPPERS:
-            result.append(name)
-
-    if not result and type_node.type == "attribute":
-        result.append(type_node.text.decode("utf-8", errors="replace"))
-
-    if not result and type_node.type == "generic_type":
-        result.extend(_extract_from_type_child(type_node))
-
-    if not result and type_node.type in ("union_type", "binary_operator"):
-        result.extend(_extract_from_type_child(type_node))
-
-    if not result and type_node.type == "none":
-        return []
-
-    return result
+def _extract_type_names(type_node: Any, wrapper: Wrapper) -> list[str]:
+    """The names a type is written with, each once, but for the wrappers around them: ``Order`` and ``shop.Item`` of
+    ``t.Optional["Order | shop.Item"]``. What stands in quotes is read as the type it is; the arguments of ``Literal`` are values, and
+    those of ``Annotated`` behind the first are remarks. ``wrapper``: what a name is in the language of types, by the file's imports."""
+    found: dict[str, None] = {}
+    todo: list[tuple[Any, int]] = [(type_node, 0)]
+    while todo:
+        node, quotes = todo.pop(0)
+        if node is None or node.type == "call":
+            continue
+        name = _dotted_name(node)
+        if name is not None:
+            if wrapper(name) is None:
+                found[name] = None
+        elif node.type == "string":
+            if quotes < _QUOTES:  # a quoted type can hold another
+                todo.append((_type_in_quotes(node), quotes + 1))
+        elif node.type in ("generic_type", "subscript"):
+            head, *arguments = node.named_children
+            if len(arguments) == 1 and arguments[0].type == "type_parameter":
+                arguments = arguments[0].named_children
+            special = wrapper(_dotted_name(head) or "")
+            todo += [(each, quotes) for each in (head, *(arguments[: _TYPES_IN.get(special or "")]))]
+        else:
+            todo += [(child, quotes) for child in node.named_children]
+    return list(found)
 
 
-def _extract_from_type_child(node: Any) -> list[str]:
-    """Extract type names from a child of a type node."""
+_QUOTES = 3
+#: How many of its arguments are types, where not all are.
+_TYPES_IN = {"Literal": 0, "Annotated": 1}
+
+
+def _dotted_name(node: Any) -> str | None:
+    """``Order``, ``shop.Order``; None for any other expression."""
     if node.type == "identifier":
-        name = node.text.decode("utf-8", errors="replace")
-        if name in BUILTIN_TYPE_SKIP or name in TYPE_WRAPPERS:
-            return []
-        return [name]
+        return node.text.decode("utf-8", errors="replace")
+    if node.type != "attribute":
+        return None
+    before, last = _dotted_name(node.child_by_field_name("object")), node.child_by_field_name("attribute")
+    return f"{before}.{last.text.decode('utf-8', errors='replace')}" if before is not None else None
 
-    if node.type == "generic_type":
-        outer_name = ""
-        for c in node.children:
-            if c.type == "identifier":
-                outer_name = c.text.decode("utf-8", errors="replace")
-            elif c.type == "type_parameter":
-                if outer_name in TYPE_WRAPPERS or outer_name in BUILTIN_TYPE_SKIP:
-                    # Unwrap: extract inner types
-                    inner: list[str] = []
-                    for tc in c.named_children:
-                        inner.extend(_extract_type_names(tc))
-                    return inner
-                else:
-                    # Non-wrapper generic: the outer IS the type (e.g., MyGeneric[T])
-                    result: list[str] = [outer_name] if outer_name not in BUILTIN_TYPE_SKIP else []
-                    for tc in c.named_children:
-                        result.extend(_extract_type_names(tc))
-                    return result
-        if outer_name and outer_name not in BUILTIN_TYPE_SKIP and outer_name not in TYPE_WRAPPERS:
-            return [outer_name]
-        return []
 
-    if node.type in ("union_type", "binary_operator"):
-        # X | Y syntax (PEP 604): extract both sides
-        result = []
-        for c in node.children:
-            if c.type == "type":
-                result.extend(_extract_type_names(c))
-            elif c.type == "identifier":
-                name = c.text.decode("utf-8", errors="replace")
-                if name not in BUILTIN_TYPE_SKIP:
-                    result.append(name)
-            elif c.type in ("generic_type", "attribute", "none", "union_type", "binary_operator"):
-                result.extend(_extract_type_names(c))
-        return result
-
-    if node.type == "attribute":
-        # module.Type -> use the full dotted name
-        return [node.text.decode("utf-8", errors="replace")]
-
-    if node.type == "none":
-        return []  # None is in skip list
-
-    return []
+def _type_in_quotes(node: Any) -> Any | None:
+    """The type that a string in an annotation is."""
+    text = b"".join(child.text for child in node.named_children if child.type == "string_content")
+    statement = Parser(PY_LANGUAGE).parse(b"x: " + b" ".join(text.split())).root_node
+    if statement.has_error or statement.named_child_count != 1:
+        return None
+    return statement.named_children[0].named_children[0].child_by_field_name("type")
