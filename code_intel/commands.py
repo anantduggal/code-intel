@@ -10,10 +10,13 @@ from __future__ import annotations
 import pkgutil
 from collections.abc import Iterable, Iterator, MutableMapping
 from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
 
 import click
 
 from code_intel.git_settings import for_reading
+from code_intel.repo_top import Here, repository_of
 
 
 @dataclass(frozen=True)
@@ -22,6 +25,7 @@ class _Row:
     at: str  # "module:command"
     summary: str  # the first sentence of the command's help, up to where click ends it
     options: tuple[str, ...] = ()  # "module:function": another feature's option on this command, added in this order
+    folder: str = ""  # its parameter that can be a folder, typed by its bare name
 
 
 _ROWS = (
@@ -43,6 +47,7 @@ _ROWS = (
         "changes",
         "code_intel.advanced.cli:changes_cmd",
         "What changed in and around TARGET (a symbol, a file, a folder; none: the repo) since --since?",
+        folder="target",
     ),
     _Row("check", "code_intel.cli:check", "Check graph invariants; exit 1 on any violation."),
     _Row(
@@ -54,13 +59,14 @@ _ROWS = (
         "dead",
         "code_intel.cli_graph.commands:dead",
         "Unreachable code, optionally under PATH (a file or folder prefix), with the evidence for each verdict.",
+        folder="path",
     ),
     _Row(
         "diff-impact",
         "code_intel.cli_graph.commands:diff_impact",
         "Blast radius of a diff: changed symbols, dependents by tier, callers outside the diff, tests to run.",
     ),
-    _Row("docs", "code_intel.cli:docs", "Write Markdown docs for the indexed repo: one page per module plus an index."),
+    _Row("docs", "code_intel.cli:docs", "Write Markdown docs for the indexed repo: one page per module plus an index.", folder="modules"),
     _Row(
         "explore",
         "code_intel.explorer.command:explore",
@@ -81,6 +87,7 @@ _ROWS = (
         "overview",
         "code_intel.advanced.cli:overview_cmd",
         "What is TARGET? The shape of a folder, a file or a community (its id or name); with no TARGET, the repo.",
+        folder="target",
     ),
     _Row("pack", "code_intel.contextpack.cli:pack", "Give an agent a compact map of non-test callers of SYMBOL."),
     _Row("plan", "code_intel.contextpack.cli:plan", "Propose a fix order for ISSUE with functions, callers, tests and local history."),
@@ -178,6 +185,9 @@ class _Commands(MutableMapping[str, click.Command]):
             command: click.Command = pkgutil.resolve_name(row.at)
             for option in row.options:
                 pkgutil.resolve_name(option)(command)
+            for param in command.params:
+                if isinstance(param, click.Argument) or param.name == row.folder:
+                    param.callback = partial(_as_the_graph_names_it, param.name == row.folder)
             self._commands[name] = command
         return self._commands[name]
 
@@ -200,6 +210,31 @@ class _Group(click.Group):
     def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         """The list in ``--help``, as click writes it, from the summaries: no command is imported for it."""
         click.Group(commands=[click.Command(row.name, help=row.summary) for row in _ROWS]).format_commands(ctx, formatter)
+
+    def resolve_command(self, ctx: click.Context, args: list[str]) -> tuple[str | None, click.Command | None, list[str]]:
+        """In a folder of a repository ``--repo`` and ``--db`` stand for the repository's own, and a file that is typed for the one that
+        lies there, as git's commands take it."""
+        name, command, rest = super().resolve_command(ctx, args)
+        defaults = {p.name: p.default for p in command.params} if command is not None else {}
+        if name is not None and defaults.keys() & {"repo", "db"}:
+            folder = Path.cwd()
+            here = ctx.meta[_HERE] = Here(folder, repository_of(folder))
+            if here.repository != folder:
+                own = {"db": here.graph} if "db" in defaults else {}
+                ctx.default_map = {name: own | ({"repo": str(here.repository)} if defaults.get("repo") == "." else {})}
+        return name, command, rest
+
+
+_HERE = "code_intel.here"
+
+
+def _as_the_graph_names_it(folders: bool, ctx: click.Context, _param: click.Parameter, value: object) -> object:
+    here = ctx.meta.get(_HERE)
+    if not isinstance(here, Here) or not here.is_meant(ctx):
+        return value
+    if isinstance(value, tuple):
+        return tuple(here.path(v, folders=folders) if isinstance(v, str) else v for v in value)
+    return here.path(value, folders=folders) if isinstance(value, str) else value
 
 
 @click.group(cls=_Group, commands=_Commands(_ROWS))

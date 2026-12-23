@@ -74,6 +74,8 @@ def setup(
     except ValueError as e:
         raise click.UsageError(str(e)) from e
     root = repo.resolve()
+    if root != Path.cwd():
+        click.echo(f"In {root}:")
     for ch in changes:
         click.echo(("[dry-run] " if dry_run else "") + ch.line(root))
     db_path = Path(db) if Path(db).is_absolute() else root / db

@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 import click
 import uvicorn
+from click.core import ParameterSource
 
 from code_intel.commands import cli
 from code_intel.extras import has_extra
@@ -45,6 +46,7 @@ from code_intel.freshness.status import record_update
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
 from code_intel.repo_config import find_config
+from code_intel.repo_top import repository_of
 from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
 from code_intel.synthesis.frontmatter import parse_frontmatter
 from code_intel.synthesis.index import FeatureIndex
@@ -217,7 +219,7 @@ def _ts_source(
 
 
 @click.command()
-@click.option("--repo", default=".", show_default=True, help="Repository root path")
+@click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: all of it is built")
 @click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Output KuzuDB path")
 @click.option("--verbose", is_flag=True, default=False, help="Show progress for each stage")
 @click.option("--enrich", is_flag=True, default=False, help="Run Notion + Linear enrichment after graph build")
@@ -258,7 +260,13 @@ def build(
     """
     from pipeline.languages import load_plugins
 
-    repo_path = Path(repo).resolve()
+    asked = Path(repo).resolve()
+    repo_path = asked if config else repository_of(asked)
+    if click.get_current_context().get_parameter_source("repo") is ParameterSource.DEFAULT_MAP:
+        asked = Path.cwd()
+    if repo_path != asked:
+        click.echo(f"{asked} is a folder of the repository {repo_path}: all of it is built", err=True)
+        repo = str(repo_path)
     # Fail before any state is created when --repo can be nothing we build. A folder with a config may list [[repos]]
     # and need not be a repository itself; _build_into decides once the config is read.
     if not (config or find_config(repo_path)):
