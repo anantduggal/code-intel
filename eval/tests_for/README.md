@@ -63,6 +63,5 @@ On the same truth:
 
   On click: 365 of 365 identical. MemoryView indexes the graph in 1.2 ms, and a call takes 33 ms at p50 against
   103 ms through Kuzu.
-- **Not measured yet:**
-  - Go and Rust against coverage (unit tests only);
-  - JS/TS, whose test files the build does not keep yet.
+- **Not measured yet.** The coverage benchmark has not run on JavaScript, TypeScript, Go or Rust projects.
+  `tests-for` selects JavaScript and TypeScript tests by file. Unit tests check Go and Rust on a built repository.
