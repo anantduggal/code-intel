@@ -111,7 +111,9 @@ Follow the TypeScript pattern in `pipeline/ts_parser.py` and `pipeline/ts_file_w
 1. Add a tree-sitter grammar dependency to `pyproject.toml`.
 2. Create a `<lang>_file_walker.py` that discovers source files in the target layout (workspace file, module roots, etc.).
 3. Create a `<lang>_parser.py` that emits nodes using the shared `NodeKind` enum (extend with new kinds if the language has concepts the graph doesn't yet model).
-4. Create a `<lang>_import_resolver.py` that produces `IMPORTS` edges and patches `__unresolved__` targets on later passes.
+4. Create a `<lang>_import_resolver.py` that produces `IMPORTS` edges, and a call tracer (`pipeline/languages/ts_calls.py`) that
+   links each call through what its file declares and imports. A name that leads nowhere gets no link: do not search the
+   project for it.
 5. Wire the new stages into `build` behind a language-specific CLI flag.
 6. Update `_derive_repo` in `code_intel/db.py` if the new language lives in its own sibling repo.
 

@@ -22,7 +22,7 @@ from it, coupling runs `git log` there, and dead code reads the repository's all
 - Its graph is then **moved under its mount** and merged (`pipeline/workspace_graph.py`). A graph path becomes
   `<mount><path in the repository>`, for every language. TypeScript loses the `frontend/` segment, so a file has one
   path pattern whatever its language.
-- **Scheme ids are not moved**: `flag:…`, `endpoint:…`, `<external>:…`, `__unresolved__:…`. Equal ids from two
+- **Scheme ids are not moved**: `flag:…`, `endpoint:…`, `<external>:…`. Equal ids from two
   repositories become one node, stamped `shared`. A folder that holds two mounts (`svc` for `svc/a/` and `svc/b/`)
   is one node, shared, too.
 - **Feature flags are not detected yet.** The detector pairs one frontend with one backend through fixed flag files

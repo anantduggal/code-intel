@@ -1,0 +1,2 @@
+In TypeScript and JavaScript, the link of a JSX tag or a hook has its line and its tier also where only one symbol of the
+project has that name. It was first guessed by that name, and a right guess was stored as it was.

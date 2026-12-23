@@ -99,3 +99,39 @@ def test_an_update_equals_a_build(tmp_path: Path, name: str) -> None:
         assert fresh != known, "the step changes nothing, so this proves nothing"
         assert updated == fresh, sorted(set(updated) ^ set(fresh))
         known = fresh
+
+
+SECOND = {
+    "src/a/Row.tsx": "export function Row() {\n  return <b>x</b>\n}\n",
+    "src/a/useCount.ts": "export function useCount() {\n  return 1\n}\n",
+}
+
+
+@pytest.mark.parametrize("path", SECOND)
+@pytest.mark.parametrize("comes", [True, False], ids=["comes", "goes"])
+@pytest.mark.parametrize("own", [True, False], ids=["the repository's own", "--frontend"])
+def test_a_second_component_or_hook_of_a_name_changes_no_link_of_the_first(tmp_path: Path, path: str, comes: bool, own: bool) -> None:
+    """The page does not import the second one, so nothing of the page's links may depend on it."""
+    repo, web = Repo(tmp_path / "repo"), Repo(tmp_path / "web")
+    repo.write("a.py", "def f():\n    return 1\n")
+    repo.commit("base")
+    page = 'import { Row } from "./b/Row"\nimport { useCount } from "./b/useCount"\n\nexport function Page() {\n  return <Row n={useCount()} />\n}\n'
+    first = {name.replace("/a/", "/b/"): text for name, text in SECOND.items()}
+    for name, text in {**FILES, **first, "src/Page.tsx": page, **({} if comes else {path: SECOND[path]})}.items():
+        web.write(name, text)
+    web.commit("base")
+    sides = ["--repo", str(web.path)] if own else ["--repo", str(repo.path), "--frontend", str(web.path)]
+
+    def rows(db: str, *options: str) -> list[str]:
+        out = tmp_path / db / "graph.db"
+        done = CliRunner().invoke(cli, ["build", *sides, "--db", str(out), *options])
+        assert done.exit_code == 0, done.output
+        graph = load_graph(graph_dir(out))
+        return sorted(map(repr, chain(graph.iter_nodes(), graph.iter_edges())))
+
+    before = rows("kept")
+    (_writes(path, SECOND[path]) if comes else _removes(path))(web)
+    updated, fresh = rows("kept", "--incremental"), rows("fresh")
+    assert updated == fresh, sorted(set(updated) ^ set(fresh))
+    links = [{row for row in side if "Page:Component" in row and ("RENDERS" in row or "USES_HOOK" in row)} for side in (before, fresh)]
+    assert links[0] == links[1] and len(links[0]) == 2

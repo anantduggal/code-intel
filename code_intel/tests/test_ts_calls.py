@@ -296,7 +296,7 @@ def test_no_edge_for_locals_ambiguous_stars_any_or_third_party(built) -> None:
     ids = {n.id for n in built[3].iter_nodes()}
     assert ("web/src/app.tsx:App:Component", "web/src/widget.tsx:Widget:Component") in calls  # aliased JSX import
     dangling = [e for e in built[3].iter_edges() if e.target_id not in ids]
-    assert not dangling, dangling[:3]  # <Button /> from a library leaves no __unresolved__ edge
+    assert not dangling, dangling[:3]  # <Button /> from a library leaves no edge
 
 
 def test_a_tag_or_hook_of_a_library_is_not_linked_to_one_of_the_same_name(tmp_path: Path) -> None:
@@ -1646,3 +1646,42 @@ def test_a_name_is_followed_through_any_number_of_modules(tmp_path: Path) -> Non
     files = {f"m{n}.ts": f'export * from "./m{n + 1}"\n' for n in range(150)}
     files |= {"m150.ts": "export function make() {}\n", "use.ts": 'import { make } from "./m0"\nexport function use() { make() }\n'}
     assert _calls(tmp_path, files, "m150.ts") == {"use": {"make"}}
+
+
+@pytest.mark.parametrize("elsewhere", [False, True], ids=["one of each name", "two of each name"])
+def test_a_tag_and_a_hook_have_a_line_and_a_tier_whatever_else_has_the_name(tmp_path: Path, elsewhere: bool) -> None:
+    """How a tag stands in the code makes no difference: in a fragment, after a condition, for each item, inside another."""
+    parts = "".join(f"export function {name}(p: any) {{ return <b>{{p.children}}</b> }}\n" for name in ("Row", "Cell", "Box", "Item", "Old"))
+    hooks = "export function useCount() { return 1 }\nexport function useQuery(url: string) { return url }\n"
+    files = {
+        "parts.tsx": parts + "export const useStore = (pick: any) => pick\n" + hooks,
+        "page.tsx": """import * as ui from "./parts"
+import { Box, Cell, Item, Old, Row, useCount, useQuery, useStore as usePicked } from "./parts"
+export function Page({ items, flag }: any) {
+  const n = useCount()
+  usePicked(useQuery("/x"))
+  return <><Row n={n} />
+    {flag && <Cell />}
+    {flag ? <Box><Item /></Box> : <Old />}
+    {items.map((i: any) => <ui.Item key={i} />)}</>
+}
+export const useBoth = () => useCount()
+export const Kept = memo(() => <Row />)
+export function helper() { return useCount() }
+export function Tree({ deep }: any) { return deep ? <Tree /> : <b /> }
+""",
+    }
+    if elsewhere:
+        files["another.tsx"] = files["parts.tsx"]
+    found = {}
+    for e in build_graph(tmp_path, files).iter_edges():
+        if e.source_id.startswith("page.tsx:") and (e.type in (EdgeType.RENDERS, EdgeType.USES_HOOK) or e.metadata.get("call_line")):
+            assert e.target_id.startswith("parts.tsx:"), e
+            found[e.source_id.split(":")[1], e.target_id.split(":")[1]] = (e.type.value, e.metadata.get("call_line"), e.metadata.get("resolution_tier"))
+    renders = {("Page", name): ("RENDERS", line, "import_resolved") for name, line in (("Row", 6), ("Cell", 7), ("Box", 8), ("Item", 8), ("Old", 8))}
+    uses = {("Page", name): ("USES_HOOK", line, "import_resolved") for name, line in (("useCount", 4), ("useStore", 5), ("useQuery", 5))}
+    assert found == renders | uses | {
+        ("useBoth", "useCount"): ("USES_HOOK", 11, "import_resolved"),
+        ("Kept", "Row"): ("RENDERS", 12, "import_resolved"),
+        ("helper", "useCount"): ("CALLS", 13, "import_resolved"),  # neither a component nor a hook
+    }

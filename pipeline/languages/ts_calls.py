@@ -35,6 +35,7 @@ from code_intel.models import Edge
 from pipeline.languages import ts_builtins as builtin
 from pipeline.source import read_source
 from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS
+from pipeline.ts_parser import is_hook_name
 from pipeline.ts_recover import POSTFIX, parse_ts, prefixed
 from pipeline.ts_recover import called as _called
 
@@ -59,6 +60,7 @@ _DECLARATIONS = frozenset(
         "abstract_class_declaration",
     }
 )
+_REACT = frozenset({NodeKind.COMPONENT, NodeKind.HOOK})  # what may call a hook, by React's rules
 _READS = frozenset({"identifier", "shorthand_property_identifier"})
 # Where a name is bound or passed through, and in which field it is used nevertheless.
 _BINDS = {
@@ -232,9 +234,6 @@ class TsCallTracer:
             if e.type in (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK) and e.source_id.startswith("frontend/"):
                 self.pairs.add((e.source_id, e.target_id))
         self.stats: Counter = Counter()
-        # (caller, local name) -> what a JSX tag / hook call of that name resolved to (None: not a repo symbol)
-        self.site_names: dict[tuple[str, str], str | None] = {}
-        self.dropped: list[tuple[Edge, Any]] = []
 
     # -- modules ---------------------------------------------------------------------------------------------------
 
@@ -1134,7 +1133,6 @@ class TsCallTracer:
             added += len(w.edges)
         added += self._link_module_values()
         self._link_constructors()
-        self._drop_name_placeholders(files)
         return added
 
     def _link_module_values(self) -> int:
@@ -1224,29 +1222,6 @@ class TsCallTracer:
             info.node_id = node_id
             info.methods = dict(m.methods.get(node_id[len(m.path) + 1 :].rsplit(":", 1)[0], {}))
         return info
-
-    def _drop_name_placeholders(self, files: set[str] | None) -> None:
-        """The parser links JSX tags and hook calls by bare name (``__unresolved__:Name``, then the first node
-        of that name anywhere). One stays only where the import-aware resolution of that name from that caller finds
-        the same symbol."""
-
-        def keep(e: Edge) -> bool:
-            if e.type not in (EdgeType.RENDERS, EdgeType.USES_HOOK, EdgeType.CALLS):
-                return True
-            name = (e.metadata or {}).get("placeholder_name")
-            if name is None:
-                return True
-            src_file = e.source_id.split(":", 1)[0]
-            if files is not None and src_file not in files:
-                return True
-            key = (e.source_id, name)
-            ok = self.site_names.get(key) == e.target_id
-            if not ok:
-                self.stats["placeholder_dropped"] += 1
-                self.dropped.append((e, self.site_names.get(key, "unseen")))
-            return ok
-
-        self.graph._edges = [e for e in self.graph._edges if keep(e)]
 
 
 def _names_own_parameter(ann: Any) -> bool:
@@ -2155,10 +2130,9 @@ class _Walker:
                         self.pending[(a.start_byte, a.end_byte)] = [ot[1]]
                         break
         target, tier = self._resolved(fn)
-        if fn.type == "identifier":
-            self.note_site(node, _text(fn), target)
         if target is not None:
-            self.edge(node, target, tier, "call")
+            hook = fn.type == "identifier" and is_hook_name(_text(fn)) and self.kinds.get(self.owner(self.line_of(node))) in _REACT
+            self.edge(node, target, tier, "call", EdgeType.USES_HOOK if hook else EdgeType.CALLS)
             return
         self.tr.stats["unresolved"] += 1
         if fn.type == "member_expression" and ot and ot[0] == "one of":
@@ -2186,20 +2160,12 @@ class _Walker:
         if name is None or (name.type == "identifier" and not _text(name)[:1].isupper()):
             return
         target, tier = self._resolved(name) if name.type in ("identifier", "member_expression") else (None, "")
-        if name.type == "identifier":
-            self.note_site(node, _text(name), target)
         if target is not None:
             self.edge(node, target, tier, "jsx", EdgeType.RENDERS)
 
-    def note_site(self, site: Any, name: str, target: str | None) -> None:
-        caller = self.owner(site.start_point[0] + 1)
-        prev = self.tr.site_names.get((caller, name), "unset")
-        if prev == "unset" or prev is None:
-            self.tr.site_names[(caller, name)] = target
-
 
 def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: set[str] | None = None) -> dict:
-    """Add CALLS / RENDERS edges for call sites inside TS/JS files (all files, or only ``changed_files``)."""
+    """Add CALLS / RENDERS / USES_HOOK edges for call sites inside TS/JS files (all files, or only ``changed_files``)."""
     if not frontend_root or not Path(frontend_root).exists():
         return {}
     from pipeline.ts_parser import PARSED
