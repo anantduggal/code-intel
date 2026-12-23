@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import re
 from collections.abc import Generator, Iterator
+from functools import lru_cache
 from typing import TYPE_CHECKING, TypeAlias, TypeVar
 
 from pipeline.languages.engine import Grammar, text
-from pipeline.languages.go_types import type_param_nodes
 
 if TYPE_CHECKING:
     from tree_sitter import Node, Tree
 
-_TOKEN = re.compile(  # Go spec, "Comments", "Rune literals" and "String literals": what stands in one is no code
-    rb"""//[^\n]*|/\*.*?\*/|`[^`]*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])+'|\bnew(?=\s*\()|[()]""", re.S
-)
+# Go spec, "Comments", "String literals" and "Rune literals": what stands in one is no code
+_NO_CODE = rb"""//[^\n]*|/\*.*?\*/|`[^`]*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])+'"""
+_TOKEN = re.compile(_NO_CODE + rb"|\b(?:new|make)(?=\s*\()|[()]", re.S)
+_LETTERS = rb"[\w\x80-\xff]"  # of names, also those beyond ASCII (Go spec, "Letters and digits")
+_WORDS = re.compile(_NO_CODE + rb"|" + _LETTERS + rb"+|[^\s\w]", re.S)
+_WORD = re.compile(_LETTERS)
 
 
 _Answer = TypeVar("_Answer")
@@ -44,16 +47,19 @@ def settled(asking: Asking[_Answer]) -> _Answer:
 
 
 def parse_go(grammar: Grammar, source: bytes) -> Tree:
-    """The syntax tree of a file or a part of one. ``new`` takes any expression since Go 1.26 (Go spec, "Allocation"),
-    but the grammar reads only a type there: a call it cannot read is read as one of a function with a name as long, so
-    the tree's positions are those of ``source``."""
+    """The syntax tree of a file or a part of one, its positions those of ``source``. ``new`` takes any expression since Go 1.26
+    (Go spec, "Allocation"), but the grammar reads only a type there, as in ``make``, whose name a local function may have:
+    a call it cannot read is read as one of a function with a name as long. A method has type parameters of its own since Go 1.27 ("Method declarations"): it is read without them, and
+    :func:`own_type_parameters` gives them."""
     tree = grammar.parse(source)
     if not tree.root_node.has_error:
         return tree
     read = source
+    for start, end in _own_type_parameters(source):
+        read = read[:start] + re.sub(rb"[^\n]", b" ", read[start:end]) + read[end:]
     for start, end in _calls_of_new(source):
         call = read[start:end]
-        as_function = b"neu" + call[3:]
+        as_function = b"_" + call[1:]
         if _fails(grammar, call) and not _fails(grammar, as_function):
             read = read[:start] + as_function + read[end:]
     return tree if read == source else grammar.parse(read)
@@ -67,7 +73,7 @@ def declarations(grammar: Grammar, source: bytes) -> bytes:
     """A file without what says nothing about types: the bodies of its functions, and lists of constants that are numbers
     or strings. The whole file where the rest cannot be read."""
     short = _NUMBERS.sub(b"", _BODY.sub(rb"\1}", source))
-    return source if grammar.parse(short).root_node.has_error else short
+    return source if parse_go(grammar, short).root_node.has_error else short
 
 
 def imports_of(root: Node, source: bytes) -> list[tuple[str, str]]:
@@ -114,7 +120,7 @@ def in_scope(root: Node, source: bytes) -> Iterator[tuple[Node, list[dict[str, N
             if node.type in ("type_spec", "type_alias"):  # the type sees its own name
                 blocks[-1][text(part(node, "name"), source)] = part(node, "name")
             if node.type in _BLOCKS:
-                blocks.append({text(name, source): name for name, _constraint in type_param_nodes(node)})
+                blocks.append({text(name, source): name for name, _constraint in type_param_nodes(node, source)})
                 todo.append(None)
             todo += reversed(_in_order(node))
 
@@ -170,12 +176,71 @@ def top_level(root: Node, source: bytes, *, types_only: bool = False) -> set[str
     return out
 
 
+def _own_type_parameters(source: bytes) -> Iterator[tuple[int, int]]:
+    """Where each method declares type parameters: the `[K any]` in `func (s *Shelf) Find[K any](key K)`."""
+    words = [m for m in _WORDS.finditer(source) if not m[0].startswith((b"//", b"/*"))]
+
+    def closed(i: int) -> int:
+        """The place after the bracket that closes the one at ``i``."""
+        depth = 0
+        for j in range(i, len(words)):
+            depth += (words[j][0] in (b"(", b"[", b"{")) - (words[j][0] in (b")", b"]", b"}"))
+            if not depth:
+                return j + 1
+        return len(words)
+
+    for i, word in enumerate(words[:-1]):
+        if word[0] == b"func" and words[i + 1][0] == b"(":
+            name = closed(i + 1)
+            opened = name + 1
+            if opened < len(words) and words[opened][0] == b"[" and _WORD.match(words[name][0]):
+                after = closed(opened)
+                if after < len(words) and words[after][0] == b"(" and after > opened + 2:
+                    yield words[opened].start(), words[after - 1].end()
+
+
+def type_param_nodes(decl, source: bytes) -> list[tuple[Node, Node | None]]:
+    """The type parameters a declaration introduces: the node of each name and of its constraint. A method's are the
+    names its receiver gives to those of its type, and then its own."""
+    receiver, params = decl.child_by_field_name("receiver"), decl.child_by_field_name("type_parameters")
+    declared, out = params.named_children if params is not None else [], []
+    if receiver is not None:
+        declared, stack = own_type_parameters(decl, source), [receiver]
+        while stack:
+            n = stack.pop()
+            if n.type == "type_arguments":
+                out = [(next(iter(a.named_children), a), None) for a in n.named_children]
+                break
+            stack.extend(n.named_children)
+    return [*out, *((name, d.child_by_field_name("type")) for d in declared for name in d.children_by_field_name("name"))]
+
+
+def own_type_parameters(method: Node, source: bytes) -> list[Node]:
+    """The declarations between the name and the parameters of a method, which its tree leaves out: read where they stand, as those of a function."""
+    name, params = part(method, "name"), part(method, "parameters")
+    written = source[name.end_byte : params.start_byte]
+    return _type_parameters(written, name.end_byte, name.end_point, params.start_point) if b"[" in written else []
+
+
+@lru_cache(maxsize=4096)
+def _type_parameters(written: bytes, at: int, begins: tuple[int, int], ends: tuple[int, int]) -> list[Node]:
+    import tree_sitter_go  # as in engine.py: only where Go is read
+    from tree_sitter import Language, Parser, Range
+
+    before, after = b"func _", b"()"  # the first stands where the receiver and the name are, which are longer
+    start, function = at - len(before), before + written + after
+    ranges = [Range((0, 0), (0, len(before)), start, at), Range(begins, (ends[0], ends[1] + len(after)), at, start + len(function))]
+    tree = Parser(Language(tree_sitter_go.language()), included_ranges=ranges).parse(lambda byte, _point: function[byte - start :])
+    declared = tree.root_node.named_children[0].child_by_field_name("type_parameters")
+    return [d for d in declared.named_children if d.type == "type_parameter_declaration"] if declared is not None else []
+
+
 def _calls_of_new(source: bytes) -> Iterator[tuple[int, int]]:
-    """Where each `new(...)` starts and ends, one inside another first."""
+    """Where each `new(...)` and `make(...)` starts and ends, one inside another first."""
     start: int | None = None
-    opened: list[int | None] = []  # for each parenthesis that is open, where the `new` before it starts
+    opened: list[int | None] = []  # for each parenthesis that is open, where the word before it starts
     for m in _TOKEN.finditer(source):
-        if m[0] == b"new":
+        if m[0] in (b"new", b"make"):
             start = m.start()
         elif m[0] == b"(":
             opened.append(start)
@@ -199,6 +264,6 @@ def instantiated(call: Node) -> Node | None:
     """The type that a call with type arguments is read to convert to. `*f[T](x)` is read as a conversion to a pointer,
     but that one has parentheses (Go spec, "Conversions"): it takes what the call returns."""
     written = call.child_by_field_name("type")
-    while written is not None and written.type == "pointer_type":
+    while written is not None and written.type in ("pointer_type", "parenthesized_type"):
         written = written.named_children[0]
     return written

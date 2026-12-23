@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.languages.go_build import build_condition, build_rank, head_of
-from pipeline.languages.go_parse import part
+from pipeline.languages.go_parse import parse_go, part
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -71,7 +71,7 @@ def read_release(goroot: Path) -> dict:
             places.add(where.as_posix())
             if build_rank(condition):  # not what only `-tags` compiles, such as a script
                 names[where.as_posix()] = name
-                files.append(_File(where.as_posix(), grammar.parse(source).root_node, source, condition))
+                files.append(_File(where.as_posix(), parse_go(grammar, source).root_node, source, condition))
     aliases = [alias for file in files for alias in file.aliases()]
     interfaces = _with_aliases({_ERROR, *(name for file in files for name in file.interfaces())}, aliases)
     askers = _with_aliases({name for file in files for name in file.askers(interfaces)}, aliases)

@@ -75,7 +75,7 @@ def test_new_in_a_comment_or_a_string_is_not_looked_at(monkeypatch: pytest.Monke
     monkeypatch.setattr(go_parse, "_fails", lambda _grammar, expression: tried.append(expression) or expression.startswith(b"new"))
     source = b"package p\n" + b"// new(x\n" * 1000 + b'var s = "new("\nvar a = new(new(1 + 2))\nvar b = (new(3 + /* ) */ 4))\n'
     parse_go(Grammar(SPEC), source)
-    assert [t for t in tried if t.startswith(b"new")] == [b"new(1 + 2)", b"new(neu(1 + 2))", b"new(3 + /* ) */ 4)"]
+    assert [t for t in tried if t.startswith(b"new")] == [b"new(1 + 2)", b"new(_ew(1 + 2))", b"new(3 + /* ) */ 4)"]
 
 
 def test_a_file_is_read_without_what_says_nothing_about_types() -> None:
