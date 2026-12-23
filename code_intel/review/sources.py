@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from code_intel.graph import KnowledgeGraph
+from pipeline.repo_files import LookedFor
 from pipeline.scan import read_file
 
 WORKTREE = "WORKTREE"
@@ -39,6 +40,7 @@ class Snapshot:
     graph: KnowledgeGraph
     files: list[str] = field(default_factory=list)
     repo: Path | None = None  # the git repository, to read a file back once the scratch copy is gone
+    asked: LookedFor = field(default_factory=LookedFor, repr=False)  # the files besides its source that decided links
     _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
     _known: frozenset[str] | None = field(default=None, repr=False, compare=False)  # self.files, to test membership
 

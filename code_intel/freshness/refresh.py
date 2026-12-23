@@ -350,14 +350,14 @@ def refresh(
 
 
 def refresh_sources(
-    work: SourceState, changed: ChangedFileSet, root: Path, ts: TsSource, log: Log, disabled: AbstractSet[str]
+    work: SourceState, python: ChangedFileSet, typescript: ChangedFileSet, root: Path, ts: TsSource, log: Log, disabled: AbstractSet[str]
 ) -> Fallback | None:
     """Update a private review graph. The caller owns global analysis and publication.
 
     The exported tree is authoritative even for a non-Python edit, which can
     affect File nodes without invalidating a single definition.
     """
-    changes = _Changes(changed, ChangedFileSet(), be_head="")
+    changes = _Changes(python, typescript, be_head="")
     return _update_sources(work, changes, root, None, ts.scan, log, disabled, ts.real_paths)
 
 
@@ -462,9 +462,9 @@ def _find_changes(
     now = noted().at_start = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
     links, whole_graph = manifest.looked_for.links, manifest.looked_for.whole_graph
-    if (decides := _decides_links(changed, links) or _asked(beside, links)) is not None:
+    if (decides := decides_links(changed, links) or asked(beside, links)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
-    be, fe, other = _by_language(changed)
+    be, fe, other = by_language(changed)
     if other:
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
     be_head = history.head if history else _git_rev_parse(repo_path)
@@ -472,7 +472,7 @@ def _find_changes(
     too_far = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head, history)
     if too_far is not None:
         return too_far
-    changes = _Changes(be, fe, be_head, whole_graph=any(_asked(files, whole_graph) for files in (changed, beside)))
+    changes = _Changes(be, fe, be_head, whole_graph=any(asked(files, whole_graph) for files in (changed, beside)))
     too_broad = _too_broad(changes, work.graph)
     if too_broad is not None:
         return too_broad
@@ -480,26 +480,26 @@ def _find_changes(
     return changes
 
 
-def _asked(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
+def asked(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
     """A changed file whose text, or whose being there, one of these stages asked for."""
     read = (path for path in changed.modified if looked_for.reads(path))
     there = (path for path in changed.added + changed.removed if looked_for.asks_whether_exists(path))
     return next(chain(read, there), None)
 
 
-def _decides_links(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
+def decides_links(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
     """A changed file of git's that decides links of unchanged ones. A new or removed module is no such file: the cascade finds
     the files that import it. A ``setup.py`` is one, though it is a module too."""
     sources = [path for path in changed.added + changed.removed if _is_source(path) and not looked_for.reads(path)]
     others = ChangedFileSet(*([p for p in paths if p not in sources] for paths in (changed.added, changed.modified, changed.removed)))
-    return _asked(others, looked_for)
+    return asked(others, looked_for)
 
 
 def _is_source(path: str) -> bool:
     return any(plugin.owns(path) for plugin in load_plugins())
 
 
-def _by_language(changed: ChangedFileSet) -> tuple[ChangedFileSet, ChangedFileSet, list[str]]:
+def by_language(changed: ChangedFileSet) -> tuple[ChangedFileSet, ChangedFileSet, list[str]]:
     """The changed Python files, the changed TS/JS, and the files of every language with no incremental path here."""
 
     def only(keep: Callable[[str], bool]) -> ChangedFileSet:
