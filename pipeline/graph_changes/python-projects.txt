@@ -1,0 +1,3 @@
+A Python package is found in each project of a repository, from the folders that the project's settings name, and as one
+package where it lies in several projects without an __init__.py. The same source has more import and call links, and a
+link to a package under an unnamed lib/ is possible where it was certain.
