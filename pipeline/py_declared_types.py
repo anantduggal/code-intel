@@ -34,7 +34,12 @@ _DEFINITIONS = frozenset({"function_definition", "class_definition", "decorated_
 
 
 def name_text(node: Any) -> str:
-    """The text of an expression; of ``a.b`` its names and the dot, without what may stand between them: a line break, a comment."""
+    """The text of an expression, of a type or an expression in parentheses that of what stands in them; of ``a.b`` its names and the
+    dot, without what may stand between them: a line break, a comment."""
+    if node.type in ("type", "parenthesized_expression"):
+        inside = [child for child in node.named_children if child.type != "comment"]
+        if len(inside) == 1:
+            return name_text(inside[0])
     if node.type == "attribute":
         parts = node.child_by_field_name("object"), node.child_by_field_name("attribute")
         if None not in parts:
