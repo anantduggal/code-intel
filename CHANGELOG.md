@@ -301,6 +301,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review no longer calls a variable a use of a method that you removed.** `untracked = files() | seen` was reported as "still uses
+  `untracked`" when a method of that name went in the same change. A name that is only set or declared there is no use of it now, in every
+  language that code-intel reads. All else is told as before.
 - **Python: a field stands where its class names it first.** When several methods set `self.total`, its line and its default were by chance
   those of any of them, and could be others after each build. Existing graphs are rebuilt once.
 - **Python: a type that is written with a variable uses the classes behind it.** After `Reply = Order | Item` a function with
