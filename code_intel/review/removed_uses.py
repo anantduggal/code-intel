@@ -394,6 +394,17 @@ _NOT_SAID: _Things = frozenset({None})
 _PARSER, _OPTIONS = (f"{c.__module__}.{c.__name__}" for c in (argparse.ArgumentParser, argparse.Namespace))
 
 
+def _folder_of(file: str, module: str) -> PurePosixPath:
+    """Where Python found the first word of the *module* that this *file* is; a setting can give a module a folder of another name."""
+    return PurePosixPath(file.removesuffix(".py").removesuffix("/__init__").removesuffix(module.replace(".", "/")))
+
+
+def _is_around(file: str, module: str, path: str) -> bool:
+    """The file at *path* is itself in the package that *module*, which the *file* has, starts with: ``app.db`` in ``backend/app/main.py``.
+    So Python looks in the folder above that package, or the import has never worked."""
+    return PurePosixPath(path).is_relative_to(_folder_of(file, module) / module.partition(".")[0])
+
+
 def _other_form(path: str) -> str:
     """The other file that the same module can be in: ``core/__init__.py`` for ``core.py``."""
     file = PurePosixPath(path)
@@ -535,27 +546,38 @@ class _Head:
         there = None if dots else self._modules_by_name.beside(path, module)
         if there is not None and found in ([], [there]):
             return self._file_beside(there, module)
-        return found if certain or not found else [*found, ""]
+        if not certain and len(own := [file for file in found if _is_around(file, module, path)]) == 1:
+            return own
+        by_python = (
+            not dots and module.partition(".")[0] in sys.stdlib_module_names and not all(self._has_the_name(at, module) for at in found)
+        )
+        return found if (certain and not by_python) or not found else [*found, ""]
 
     def _file_beside(self, there: str, module: str) -> list[str]:
         """What an import of the absolute *module* means in the folder of the file *there*, which has the name. Python looks first in the
         folder of the program that was started, and for a module of a package in the folder above that."""
-        folder = str(PurePosixPath(there.removesuffix("/__init__.py").removesuffix(".py")).parents[module.count(".")])
+        folder = str(_folder_of(there, module))
         if self._takes_from(there, module):
             return []  # nothing takes a name from itself: a library has the name, too
         if BuiltinImporter.find_spec(top := module.partition(".")[0]) or FrozenImporter.find_spec(top):
             return []  # ``time``, ``io``: Python has it before it looks into any folder
         if f"{folder}/__init__.py" in self.files:
             return []
-        if self._starts_in(folder) or not self._modules_by_name.is_a_package(folder.replace("/", ".")):
-            return [there]
-        return [] if top in sys.stdlib_module_names else [there, ""]
+        first = self._starts_in(folder) or not self._modules_by_name.is_a_package(folder.replace("/", "."))
+        return [there] if first and self._has_the_name(there, module) else [there, ""]  # what the file gave can come from a library now
+
+    def _has_the_name(self, file: str, module: str) -> bool:
+        """The first word of the *module*, whose *file* this is or was, still means something there: the file, or others in its folder."""
+        package = f"{_folder_of(file, module) / module.partition('.')[0]}/"
+        return file in self.files or any(path.startswith(package) for path in self.files)
 
     def _takes_from(self, path: str, module: str) -> bool:
-        """The file at *path* takes a name from a *module*, or did before the change."""
+        """The file at *path* takes a name from a *module*, or did before the change. A package can: its parts have its name."""
+        if path.endswith("/__init__.py"):
+            return False
         now = self.module(path)
         bound = [*now.bound_in(now.tree).values()] if now is not None else []
-        return any(by is not None and by.module == module for names in (*bound, *self._before(path).values()) for by in names)
+        return any(by is not None and by.module == module for each in (*bound, *self._before(path).values()) for by in each)
 
     def _starts_in(self, folder: str) -> bool:
         """A program is started in the *folder*: a file there says what it does as one, and takes nothing by the folder's name, which it

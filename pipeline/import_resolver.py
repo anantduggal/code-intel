@@ -596,15 +596,17 @@ class ModuleFiles:
         return any(self._goes_through(folder, path, rec) for path, rec in self._imports)
 
     def _goes_through(self, folder: str, importing_file: str, rec: PyImport) -> bool:
-        module, parts = rec.get("module_path", ""), folder.split(".")
+        """What it takes stands in the *folder*: ``import click`` in ``examples/click/app.py`` has only the word."""
+        module = rec.get("module_path", "")
+        names = [module, *(f"{module}.{n[0]}".lstrip(".") for n in rec.get("names", ()))]
         if dots := rec.get("dot_count", 0):
-            around = importing_file.split("/")[:-dots]  # the package that the dots stand for
-            asked = [*around, *(module.split(".") if module else ())]
-            return parts[: len(around)] == around and asked[: len(parts)] == parts
-        if f"{folder}.{module}" in self.files:
-            return False  # ``site/site/urls.py``: what stands in the folder has its name
-        ends = [f"{'.'.join(parts[n:])}." for n in range(len(parts))]
-        return any(f"{name}.".startswith(end) for end in ends for name in (module, *(f"{module}.{n[0]}" for n in rec.get("names", ()))))
+            around = ".".join(importing_file.split("/")[:-dots])  # the package that the dots stand for
+            inside = [f"{around}.{name}" for name in names] if f"{folder}.".startswith(f"{around}.") else []
+            return any(name.startswith(f"{folder}.") for name in inside)
+        parts = folder.split(".")
+        ends = [f"{'.'.join(parts[n:])}." for n in range(len(parts))]  # any folder above it can be the one that Python looks in
+        inside = [f"{folder}.{name.removeprefix(end).partition('.')[0]}" for name in names for end in ends if name.startswith(end)]
+        return any(name in self.files or name in self._folders for name in inside)
 
     def name_by_name(self, imp: RawImport) -> list[RawImport]:
         """The import as it is; of names from a package that is only folders, one import for each: they may lie in different

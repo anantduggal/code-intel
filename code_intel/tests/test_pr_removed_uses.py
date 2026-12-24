@@ -502,51 +502,123 @@ def test_a_module_that_is_in_another_file_now_has_the_names_that_it_gives(tmp_pa
 
 
 RUNS = '\n\nif __name__ == "__main__":\n    print(fetch_rate(1))\n'
-#: Another file of the last name that an import has: where it stood, who takes the name and how, whether that is the one that Python finds,
-#: and what else is there.
+INIT = {"app/tools/__init__.py": ""}
+OF_ITS_OWN = "import kit.core\nfrom kit import data\n\ntry:\n    from kit import _speed\nexcept ImportError:\n    _speed = None\n\n\n"
+#: Another file of the last name that an import has: where it stood, who takes the name and how, what is told of that line, and what else is
+#: there. The file loses the name; where it is not there itself after the change, it is deleted.
 LAST_NAMES = {
-    "of Python's own library": ("app/tools/enum.py", "app/bill.py", "from enum import fetch_rate\n", False, {"app/tools/__init__.py": ""}),
-    "of an installed one": ("app/tools/click.py", "app/bill.py", "from click import fetch_rate\n", False, {"app/tools/__init__.py": ""}),
-    "of a project beside it": (
-        "parts/bills/src/bills/rates.py",
-        "app/bill.py",
-        "from bills.rates import fetch_rate\n",
-        True,
-        {"parts/bills/pyproject.toml": '[project]\nname = "bills"\n', "parts/bills/src/bills/__init__.py": ""},
-    ),
-    "of an installed one, beside it in a package without __init__.py": (
+    "of Python's own library": ("app/tools/enum.py", "app/bill.py", "from enum import fetch_rate\n", None, INIT),
+    "of an installed one": ("app/tools/click.py", "app/bill.py", "from click import fetch_rate\n", None, INIT),
+    "beside it in a package, as an installed one": (
         "web/pay/redis.py",
         "web/pay/bill.py",
         "from redis import fetch_rate\n",
-        False,
+        "unclear",
         {"web/pay/run.py": 'from web.pay.redis import keep\n\nif __name__ == "__main__":\n    keep(1)\n'},
     ),
-    "beside a script, as one of Python's own": ("tools/statistics.py", "tools/run.py", "from statistics import fetch_rate\n", True, {}),
+    "beside it in a package that says so by a dot": (
+        "web/pay/redis.py",
+        "web/pay/bill.py",
+        "from redis import fetch_rate\n",
+        "unclear",
+        {"web/pay/run.py": "from .redis import keep\n"},
+    ),
+    "beside it in a folder of packages that have no file of their own": (
+        "web/redis.py",
+        "web/bill.py",
+        "from redis import fetch_rate\n",
+        "unclear",
+        {"web/pay/rates.py": "keep = 1\n", "run.py": "from web.pay.rates import keep\n"},
+    ),
+    "that takes from the library of its name itself": (
+        "web/redis.py",
+        "web/bill.py",
+        "from redis import fetch_rate\n",
+        None,
+        {"web/redis.py": "from redis import Redis\n\n\n" + LIB},
+    ),
+    "of the package that the user is in": (
+        "backend/store/db.py",
+        "backend/store/main.py",
+        "from store.db import fetch_rate\n",
+        "broken",
+        {},
+    ),
+    "of a folder that no setting names": ("backend/store/db.py", "jobs/run.py", "from store.db import fetch_rate\n", "unclear", {}),
+    "beside a script": ("tools/statistics.py", "tools/run.py", "from statistics import fetch_rate\n", "broken", {}),
     "beside a script, as one that Python has before it looks in any folder": (
         "tools/io.py",
         "tools/run.py",
         "from io import fetch_rate\n",
-        False,
+        None,
         {},
     ),
     "beside a script that a test takes from a package": (
         "tools/ab/rates.py",
         "tools/ab/run.py",
         f"from rates import fetch_rate\n{RUNS}",
-        True,
+        "broken",
         {"tests/test_run.py": "from tools.ab import run\n"},
     ),
+    "beside a script that a test takes by its folder, as one of Python's own": (
+        "tools/statistics.py",
+        "tools/run.py",
+        "from statistics import fetch_rate\n",
+        "unclear",
+        {"tests/test_run.py": "from tools import run\n"},
+    ),
+    "beside a script in a folder that has the name of a library": (
+        "examples/click/rates.py",
+        "examples/click/run.py",
+        "from click import echo\n\nfrom rates import fetch_rate\n",
+        "broken",
+        {},
+    ),
+    "beside a script, a package that takes its own parts by its name": (
+        "tools/kit/__init__.py",
+        "tools/run.py",
+        "from kit import fetch_rate\n",
+        "broken",
+        {"tools/kit/core.py": "", "tools/kit/data/rates.py": "", "tools/kit/__init__.py": OF_ITS_OWN + LIB},
+    ),
+    "beside a script in a package": ("app/tools/rates.py", "app/tools/run.py", "from rates import fetch_rate\n", "unclear", INIT),
 }
 
 
-@pytest.mark.parametrize(("file", "user", "text", "found", "others"), LAST_NAMES.values(), ids=LAST_NAMES)
-def test_an_import_means_the_file_that_python_finds(tmp_path, file, user, text, found, others):
-    report = _impact(tmp_path, {**others, file: LIB, user: text}, {file: GONE})
-    places = {
-        (ref["file_path"], line) for x in report["removed"] if x["file_path"] == file for ref in x["referenced_by"] for line in ref["lines"]
-    }
-    told = {(e.path, e.line) for f in review(tmp_path / "repo", "HEAD~1..HEAD").findings for e in f.evidence if e.path == user}
-    assert (user, 1) in places & told if found else not places | told
+@pytest.mark.parametrize(("file", "user", "text", "told", "others"), LAST_NAMES.values(), ids=LAST_NAMES)
+def test_an_import_means_the_file_that_python_finds(tmp_path, file, user, text, told, others):
+    base = {file: LIB, user: text, **others}
+    report = _impact(tmp_path, base, {file: base[file].replace(LIB, GONE)})
+    line = text.splitlines().index(next(at for at in text.splitlines() if "import fetch_rate" in at)) + 1
+    assert (_said_of(report, file, user, line), _is_reviewed(tmp_path, user, line)) == (told, told == "broken" or user == "jobs/run.py")
+
+
+#: A file that is deleted, who takes the name from its module, and what stays in its folder.
+DELETED = {
+    "beside a script": ("tools/statistics.py", "tools/run.py", "statistics", None),
+    "at the top": ("statistics.py", "run.py", "statistics", None),
+    "out of a folder beside a script": ("backend/store/db.py", "backend/run.py", "store.db", "backend/store/api.py"),
+    "out of a package at the top that has a name of Python's": ("platform/rates.py", "run.py", "platform.rates", "platform/__init__.py"),
+}
+
+
+@pytest.mark.parametrize(("file", "user", "module", "stays"), DELETED.values(), ids=DELETED)
+def test_a_file_that_is_deleted_leaves_its_name_to_a_library_where_nothing_else_has_it(tmp_path, file, user, module, stays):
+    base = {file: LIB, user: f"from {module} import fetch_rate\n", **({stays: "keep = 1\n"} if stays is not None else {})}
+    report = _impact(tmp_path, base, {file: None})
+    assert _said_of(report, file, user, 1) == ("broken" if stays is not None else "unclear")
+    assert _is_reviewed(tmp_path, user, 1) == (stays is not None or "/" not in file)
+
+
+def _said_of(report: dict, file: str, user: str, line: int) -> str | None:
+    """What ``diff-impact`` says of a line of *user* that has the name that *file* lost."""
+    of = [x for x in report["removed"] if x["file_path"] == file]
+    said = {kind: [x for each in of for x in each[key]] for kind, key in (("broken", "referenced_by"), ("unclear", "unclear"))}
+    return next((kind for kind, refs in said.items() if any(x["file_path"] == user and line in x["lines"] for x in refs)), None)
+
+
+def _is_reviewed(tmp_path, user: str, line: int) -> bool:
+    return any((e.path, e.line) == (user, line) for f in review(tmp_path / "repo", "HEAD~1..HEAD").findings for e in f.evidence)
 
 
 PAYS, ADDS = "    def pay(self):\n        return 1\n\n", "    def add(self):\n        return 2\n"
