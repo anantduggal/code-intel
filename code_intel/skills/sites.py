@@ -540,7 +540,10 @@ def _code_use(m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Col
         fields = {reached for reached in res.reached if reached.endswith(f":{NodeKind.FIELD}")}
         res = res._replace(reached=frozenset(fields), exact=True) if fields and edges.target not in res.reached else res
     to_target = edges.target in res.reached
-    if not res.reached or (shape is Shape.OTHER and not to_target and not res.exact):  # a bare mention beside an edge is not that edge
+    by_name = not edges.target  # then each line that says the word is wanted, also one whose edge says what is meant
+    if not res.reached or (
+        shape is Shape.OTHER and not to_target and (by_name or not res.exact)
+    ):  # a bare mention beside an edge is not it
         return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)
     cls = ("decorator" if shape is Shape.DECORATOR else "calls-target") if to_target else "calls-other"
     note = f"the graph credits the outer def {outer}" if outer else ""

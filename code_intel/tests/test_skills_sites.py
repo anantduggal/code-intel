@@ -211,6 +211,13 @@ def test_cli_name_mode_searches_a_word_with_no_graph_symbol(shop: tuple[Path, Pa
     assert run.exit_code == 0 and "Name mode" in run.output and "shop/cart.py:6" in run.output
 
 
+def test_name_mode_prints_the_line_where_a_symbol_is_handed_on(tmp_path: Path) -> None:
+    """The graph knows whose name stands there, but asked for the word alone, each line that has it is wanted."""
+    db = built(tmp_path / "repo", {"a.py": "def price(n):\n    return n\n\n\nbest = max([1], key=price)\n"})
+    run = CliRunner().invoke(cli, ["sites", "--name", "price", "--db", str(db), "--repo", str(tmp_path / "repo")])
+    assert run.exit_code == 0 and "a.py:5  at module level  best = max([1], key=price)" in run.output
+
+
 # ------------------------------------------------------------------------------------------------ closed only when settled
 # A use is closed only when the graph or the text settles it; each spec below is a way a use could be closed wrongly.
 
