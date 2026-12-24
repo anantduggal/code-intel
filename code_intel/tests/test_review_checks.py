@@ -204,6 +204,25 @@ def test_rename_with_references_updated_is_clean(shop):
 
 #: file -> its text before and after. ``price`` leaves run.py; the numbers are the lines that no longer find it.
 MOVES = {
+    "py: gone from inside a method, and another thing has its name": (
+        {
+            "shop/goods.py": (
+                "class Goods:\n    def sign(self, package):\n        def kinds(x):\n            return x\n\n        return kinds(package.kinds)\n\n    def all(self, package):\n        return package.kinds\n",
+                "class Goods:\n    def sign(self, package):\n        return package.kinds\n\n    def all(self, package):\n        return package.kinds\n",
+            ),
+            "shop/use.py": ("import shop.goods\n\n\ndef use(package):\n    return shop.goods.Goods().sign(package), package.kinds\n",) * 2,
+        },
+        set(),
+    ),
+    "py: gone from inside a function that still uses it": (
+        {
+            "shop/goods.py": (
+                "def sign(x):\n    def kinds(y):\n        return y\n\n    return kinds(x)\n\n\ndef other(package):\n    return package.kinds\n",
+                "def sign(x):\n    return kinds(x)\n\n\ndef other(package):\n    return package.kinds\n",
+            ),
+        },
+        {("shop/goods.py", 2)},
+    ),
     "py: moved, and the old file imports it back": (
         {
             "shop/run.py": ("def price(x):\n    return x * 2\n\n\ndef run(x):\n    return price(x)\n",
