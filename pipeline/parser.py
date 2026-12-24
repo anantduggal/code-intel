@@ -217,7 +217,7 @@ def _extract_symbols(
     edges: list[Edge] = []
     file_node_id = f"{file_path}:{Path(file_path).name}:File"
     constants: dict[str, Node] = {}
-    imports = functools.cache(lambda: _extract_import_metadata(tree, file_path))
+    imports = functools.cache(lambda: _extract_import_metadata(tree, Places(source)))
     others, imported = other_names(tree.root_node, lambda written: typing_name(imports(), written))
 
     for child, top_level in scope_statements(tree.root_node):
