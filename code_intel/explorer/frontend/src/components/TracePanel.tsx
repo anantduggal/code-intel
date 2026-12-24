@@ -1,7 +1,7 @@
 import { ArrowDown, ArrowLeftRight, Loader2, Route, X } from "lucide-react";
 import { PATH_COLORS } from "@/lib/colors";
-import type { TracePath, TraceResult } from "@/lib/types";
-import { basename, cn } from "@/lib/utils";
+import type { Place, TracePath, TraceResult } from "@/lib/types";
+import { basename, cn, linesOf } from "@/lib/utils";
 import { ScrollArea } from "./ui/scroll-area";
 
 interface End {
@@ -26,12 +26,12 @@ interface Props {
 }
 
 /** How a step was reached, in words: the tool's edge type, or its two synthetic hops. */
-function viaLabel(via: string | null, callLine: number | null): string {
+function viaLabel(via: string | null, calledAt: Place[]): string {
   if (!via) return "";
   if (via === "constructs") return "constructs";
   if (via === "override") return "may dispatch to (override)";
   const verb = via === "CALLS" ? "calls" : via.toLowerCase().replace(/_/g, " ");
-  return callLine ? `${verb} at line ${callLine}` : verb;
+  return calledAt.length ? `${verb} at ${linesOf(calledAt)}` : verb;
 }
 
 function Steps({ path, onSelect }: { path: TracePath; onSelect: (id: string) => void }) {
@@ -45,7 +45,7 @@ function Steps({ path, onSelect }: { path: TracePath; onSelect: (id: string) => 
             {i > 0 && (
               <div className="flex items-center gap-1.5 py-0.5 pl-[5px] text-[10.5px] text-muted-foreground">
                 <ArrowDown className="size-3 shrink-0" />
-                <span>{viaLabel(s.via, s.call_line)}</span>
+                <span>{viaLabel(s.via, s.called_at)}</span>
                 {s.edge_confidence < 1 && <span className="font-mono">· {s.edge_confidence.toFixed(2)}</span>}
               </div>
             )}

@@ -200,7 +200,7 @@ def test_callers_are_who_calls_it_and_the_rest_only_refer_to_it(tmp_path):
     assert ({c["id"] for c in data["callers"]}, data["count"]) == ({file, call, both}, 3)
     assert {c["id"] for c in data["references"]} == {store, api, sub}
     text = CliRunner().invoke(cli, ["callers", "make", "--db", db]).stdout
-    calling, referring = text.split("3 refer to it without calling it")
+    calling, referring = text.split("3 refer to it in other ways")
     assert "3 callers" in calling and "store" not in calling
     assert "store" in referring and "both" not in referring
 
@@ -216,7 +216,7 @@ def test_each_table_of_a_class_s_dependents_says_what_its_last_column_is(tmp_pat
     ):  # fmt: skip
         graph.add_edge(Edge(source_id=source, target_id=target, type=how, confidence=1.0))
     db = str(load_graph_db(graph, tmp_path / "graph.db"))
-    calling, referring = CliRunner().invoke(cli, ["callers", "Cart", "--db", db]).stdout.split("1 refer to it without calling it")
+    calling, referring = CliRunner().invoke(cli, ["callers", "Cart", "--db", db]).stdout.split("1 refer to it in other ways")
     assert "calls" in calling and "refers to" not in calling
     assert "refers to" in referring and "calls" not in referring
 

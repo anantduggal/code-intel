@@ -1,0 +1,1 @@
+Rust resolves calls after await from the future's output, including pinned futures and async blocks.

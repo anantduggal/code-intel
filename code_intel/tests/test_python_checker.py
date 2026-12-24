@@ -3,6 +3,7 @@ project is run."""
 
 from __future__ import annotations
 
+import json
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -296,7 +297,8 @@ class _Again:
 
 @pytest.fixture(scope="module")
 def reported(tmp_path_factory) -> tuple[Path, dict[str, bytes]]:
-    """A small project, and pyrefly's reports for it: ``--report-scip`` is the names, ``--report-pysa/...`` each file of the calls."""
+    """A small project, and pyrefly's reports for it: ``--report-scip`` is the names, ``--report-pysa/...`` each file of the calls.
+    Only those of the project: it writes over 7,000 more, one for each module of Python's own library, and nobody reads them."""
     root, kept = tmp_path_factory.mktemp("reported"), dict[str, bytes]()
     (root / "lib.py").write_text(LIB)
     (root / "app.py").write_text("from lib import Cart\n\n\ndef use():\n    return Cart().total()\n")
@@ -307,8 +309,13 @@ def reported(tmp_path_factory) -> tuple[Path, dict[str, bytes]]:
         made.wait()
         flag = next(part for part in command if part in ("--report-scip", "--report-pysa"))
         there = Path(command[command.index(flag) + 1])
-        files = [there] if there.is_file() else [file for file in there.rglob("*") if file.is_file()]
-        kept.update({flag + str(file).removeprefix(str(there)): file.read_bytes() for file in files})
+        if flag == "--report-scip":
+            kept[flag] = there.read_bytes()
+            return made
+        modules = json.loads((there / "pyrefly.pysa.json").read_bytes())["modules"].values()
+        names = [module["info_filename"] for module in modules if "FileSystem" in module["source_path"]]
+        for file in ("pyrefly.pysa.json", *(f"{folder}/{name}" for folder in ("definitions", "call_graphs") for name in names)):
+            kept[f"{flag}/{file}"] = (there / file).read_bytes()
         return made
 
     with pytest.MonkeyPatch.context() as patch:

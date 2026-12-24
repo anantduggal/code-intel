@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import re
 from collections import Counter
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -20,14 +21,14 @@ from tree_sitter_typescript import language_tsx, language_typescript
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from pipeline.references import is_script, names_read, shared_lines
+from pipeline.references import NAMED, declares, is_script, names_read, places_of, shared_lines
 from pipeline.source import read_source
 from pipeline.symbol_names import by_turn
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_files import frontend_files
 from pipeline.ts_recover import parse_ts
-from pipeline.ts_scopes import FUNCTIONS, in_one_case_only, is_rebound
+from pipeline.ts_scopes import FUNCTIONS, in_one_case_only, is_rebound, parameters
 
 # The TypeScript grammar is used only for TS files without JSX; .tsx and every JavaScript file (which may hold
 # JSX) use the TSX grammar, which parses plain JavaScript as well.
@@ -228,16 +229,17 @@ def parse_ts_repo(
         except OSError:
             continue
 
-        grammar, parser = (TS_LANGUAGE, ts_parser_obj) if real_path.suffix in _TS_GRAMMAR_EXTENSIONS else (TSX_LANGUAGE, tsx_parser)
+        parser = ts_parser_obj if real_path.suffix in _TS_GRAMMAR_EXTENSIONS else tsx_parser
         tree = parse_ts(parser, source)
         PARSED[file_path] = (source, tree)
 
-        _update_file_metadata(node, tree, source)
-        symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path)
+        found = found_in(tree)
+        _update_file_metadata(node, tree, source, found)
+        symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path, found)
         own: dict[str, bool] = {}
         for sym_node in symbol_nodes:
             own[sym_node.name] = own.get(sym_node.name, False) or sym_node.id != f"{file_path}:{sym_node.name}:{sym_node.kind}"
-        facts = {"name_reads": names_read(tree, grammar, source, own), "shared_lines": shared_lines(tree.root_node), "script": is_script(tree.root_node)}
+        facts = {"name_reads": names_read(tree, source, own, found), "shared_lines": shared_lines(tree.root_node), "script": is_script(tree.root_node)}
         kept = {key: held for key, held in (node.metadata or {}).items() if key not in facts}
         node.metadata = {**kept, **{key: held for key, held in facts.items() if held or key == "name_reads"}}
 
@@ -252,12 +254,25 @@ def parse_ts_repo(
     return graph, symbol_table
 
 
-def _update_file_metadata(node: Node, tree: Tree, source: bytes) -> None:
+_Found = Mapping[str, list[SyntaxNode]]  # capture name -> nodes, in no order
+
+
+def found_in(tree: Tree) -> _Found:
+    """The definitions inside functions and objects, the loads of modules and the names of members, all in one walk through a file."""
+    return QueryCursor(_file_query(tree.language)).captures(tree.root_node)
+
+
+@functools.cache
+def _file_query(language: Language) -> Query:
+    return Query(language, " ".join((_NESTED, _LOADS, *NAMED)))
+
+
+def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found) -> None:
     # Valid declarations around a syntax error remain useful. Keep them and
     # expose the partial parse to callers that check the file's completeness.
     if tree.root_node.has_error:
         node.metadata = {**(node.metadata or {}), "parse_error": True}
-    imports = _extract_imports(tree, source)
+    imports = _extract_imports(tree, source, found)
     if imports:
         if node.metadata is None:
             node.metadata = {}
@@ -268,6 +283,7 @@ def _extract_ts_symbols(
     tree: Any,
     source: bytes,
     file_path: str,
+    found: _Found | None = None,
 ) -> tuple[list[Node], list[Edge]]:
     """Extract all symbol nodes and DEFINES edges from a parsed TS tree."""
     nodes: list[Node] = []
@@ -344,11 +360,22 @@ def _extract_ts_symbols(
             nodes.extend(lexical_nodes)
             edges.extend(lexical_edges)
 
-    _add_nested_symbols(tree, source, file_path, file_node_id, nodes, edges)
+    named = _exported_by_name(tree.root_node)
+    for node in nodes:
+        if node.name in named and node.kind != NodeKind.METHOD:
+            node.metadata = {**(node.metadata or {}), "exported": True}
+    _add_nested_symbols((found or found_in(tree)).get("definition", ()), source, file_path, file_node_id, nodes, edges)
     return nodes, edges
 
 
-_NESTED_QUERY = """[
+def _exported_by_name(root: Any) -> set[str]:
+    """The names of the file in its lines ``export { quote, total as sum }``."""
+    lines = (child for child in root.children if child.type == "export_statement" and child.child_by_field_name("source") is None)
+    clauses = (clause for line in lines for clause in line.named_children if clause.type == "export_clause")
+    return {_node_text(spec.child_by_field_name("name")) for clause in clauses for spec in clause.named_children if spec.type == "export_specifier"}
+
+
+_NESTED = """[
   (function_declaration) @definition (generator_function_declaration) @definition
   (class_declaration) @definition (abstract_class_declaration) @definition
   (variable_declarator name: (identifier) value: (_)) @definition
@@ -356,12 +383,9 @@ _NESTED_QUERY = """[
 ]"""
 
 
-@functools.cache
-def _nested_query(language: Language) -> Query:
-    return Query(language, _NESTED_QUERY)
-
-
-def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str, nodes: list[Node], edges: list[Edge]) -> None:
+def _add_nested_symbols(
+    definitions: Iterable[SyntaxNode], source: bytes, file_path: str, file_id: str, nodes: list[Node], edges: list[Edge]
+) -> None:
     """Named functions and classes inside a function become symbols of the definition that holds them, named
     ``outer.inner``, with ``nested_in`` as in Python (pipeline/parser.py). One inside unnamed functions only, as in a
     test's callback, belongs to the file and is named ``inner#1``, by its turn, because a file repeats such names.
@@ -372,8 +396,7 @@ def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str,
     constants = {n.name: n for n in nodes if n.kind == NodeKind.CONSTANT}
     taken = {n.id.rsplit(":", 2)[1] for n in nodes}
     turns: Counter[str] = Counter()
-    found = QueryCursor(_nested_query(tree.language)).captures(tree.root_node).get("definition", [])
-    for node in sorted(found, key=lambda n: n.start_byte):
+    for node in sorted(definitions, key=lambda n: n.start_byte):
         function = unwrap_expression(node.child_by_field_name("value")) if node.type in ("variable_declarator", "pair") else node
         if function is None or (function.type not in _FUNCTION_VALUES and function is not node):
             continue
@@ -565,6 +588,8 @@ def _build_class_node(
     qname = f"{file_path}:{cls_name}"
 
     metadata = dict(meta_base)
+    if any(clause.type == "extends_clause" for child in cls_node.named_children for clause in child.named_children):
+        metadata["has_base"] = True
 
     cls_node_obj = Node(
         id=f"{file_path}:{cls_name}:{NodeKind.CLASS}",
@@ -628,6 +653,8 @@ def _build_method_node(
 
     method_meta = dict(meta_base)
     method_meta["is_static"] = is_static
+    if name_node.type == "private_property_identifier" or any(c.type == "accessibility_modifier" and c.text == b"private" for c in method_node.children):
+        method_meta["private"] = True  # only the class itself can use it
 
     return Node(
         id=f"{file_path}:{qualified_method_name}:{NodeKind.METHOD}",
@@ -934,11 +961,12 @@ def _capture_source(node: Any, source: bytes) -> str:
     return full_source[:first_line_end]
 
 
-def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
+def _extract_imports(tree: Any, source: bytes, found: _Found | None = None) -> list[dict[str, Any]]:
     """Extract import metadata from a TS file for downstream Phase 38.
 
-    Returns a list of dicts with keys: source, specifiers, type_only; ``reexport`` marks ``export ... from`` and
-    ``deferred`` marks ``import(...)``, which runs only when the code around it does.
+    Returns a list of dicts with keys: source, specifiers, type_only; ``reexport`` marks ``export ... from``,
+    ``deferred`` marks ``import(...)``, which runs only when the code around it does, and ``whole`` a module that is
+    used other than by the names of its exports.
     """
     imports: list[dict[str, Any]] = []
     own_require = replaces_require(tree.root_node)
@@ -953,6 +981,18 @@ def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
         # Detect statement-level type import: import type { ... } from '...'
         stmt_type_only = any(c.type == "type" for c in child.children)
 
+        # ``import all = require("./x")``, as ``const all = require("./x")``
+        if (clause := next((c for c in child.named_children if c.type == "import_require_clause"), None)) is not None:
+            name = next((_node_text(c) for c in clause.named_children if c.type == "identifier"), "")
+            imports.append({
+                "source": _node_text(clause.child_by_field_name("source")).strip("'\""),
+                "specifiers": [{"name": name, "type_only": stmt_type_only}],
+                "type_only": stmt_type_only,
+                "loaded_by": "require",
+                **_whole(_used_as_a_whole(name, tree.root_node, source)),
+            })
+            continue
+
         # Extract source module path
         source_node = child.child_by_field_name("source")
         if not source_node:
@@ -961,6 +1001,7 @@ def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
 
         # Extract specifiers
         specifiers: list[dict[str, Any]] = []
+        whole = False
         for sub in child.children:
             if sub.type == "import_clause":
                 for clause_child in sub.children:
@@ -993,16 +1034,90 @@ def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
                                     "name": f"* as {spec_name}",
                                     "type_only": stmt_type_only,
                                 })
+                                whole = _used_as_a_whole(spec_name, tree.root_node, source)
 
         imports.append({
             "source": module_path,
             "specifiers": specifiers,
             "type_only": stmt_type_only,
+            **_whole(whole),
         })
 
-    if b"import" in source or b"require" in source:
-        imports.extend(_extract_loads(tree, own_require))
+    imports.extend(_extract_loads((found or found_in(tree)).get("load", ()), tree.root_node, own_require, source))
     return imports
+
+
+def _whole(taken: bool) -> dict[str, bool]:
+    return {"whole": True} if taken else {}
+
+
+def _used_as_a_whole(name: str, inside: Any, source: bytes) -> bool:
+    """Whether the variable that stands for a module is used other than for one export or another by its name: ``Object.values(all)``,
+    ``{ ...all }``, ``all[key]``. Another variable of that name counts, too: that keeps more alive, never less."""
+    clauses = ("namespace_import", "import_require_clause")
+    places = (node for node in places_of(name, inside, source) if not declares(node) and node.parent.type not in clauses)
+    return not all(map(_says_what_it_takes, places))
+
+
+def _says_what_it_takes(module: Any) -> bool:
+    """Whether the code around a module names the exports that it takes: ``all.quote``, ``all["quote"]``, ``const { quote } = all``."""
+    while module.parent.type in ("await_expression", *_TRANSPARENT_EXPRESSIONS):
+        module = module.parent
+    holder = module.parent
+    if holder.type == "subscript_expression":
+        index = holder.child_by_field_name("index")
+        return holder.child_by_field_name("object") == module and index is not None and index.type == "string"
+    if holder.type in _GIVES_A_NAME:
+        name = holder.child_by_field_name(_GIVES_A_NAME[holder.type])
+        return name == module or _names_every_key(name)
+    return holder.type in _MEMBERS or holder.type == "expression_statement"
+
+
+_MEMBERS = {"member_expression": "property", "nested_identifier": "property", "nested_type_identifier": "name"}
+_GIVES_A_NAME = {"variable_declarator": "name", "assignment_expression": "left"}
+
+
+def _names_every_key(pattern: SyntaxNode | None) -> bool:
+    """``{ a, b: c, d = 1 }``, without ``...rest`` and without a computed key."""
+    if pattern is None or pattern.type != "object_pattern":
+        return False
+    keys = [part.child_by_field_name("key") or part for part in pattern.named_children]
+    return not any(key.type in ("rest_pattern", "computed_property_name") for key in keys)
+
+
+def _loads_a_whole(load: SyntaxNode, is_require: bool, root: SyntaxNode, source: bytes) -> bool:
+    """The same for ``require("./x")`` and for ``import("./x")``, which gives a promise of the module."""
+    value, is_module = load, is_require
+    while value.parent is not None and value.parent.type in ("await_expression", *_TRANSPARENT_EXPRESSIONS):
+        value = value.parent
+        is_module |= value.type == "await_expression"
+    holder = value.parent
+    if holder is None:
+        return True
+    if not is_module:
+        return holder.type != "expression_statement" and not _then_says_what_it_takes(holder, source)
+    name = holder.child_by_field_name(_GIVES_A_NAME.get(holder.type, ""))
+    if name is not None and name.type == "identifier":
+        return _used_as_a_whole(_node_text(name), root, source)
+    return not _says_what_it_takes(load)
+
+
+def _then_says_what_it_takes(holder: SyntaxNode, source: bytes) -> bool:
+    """``import("./x").then((m) => m.quote)``, and in a type ``typeof import("./x").quote``. *holder*: what stands around the promise."""
+    member, call = holder.child_by_field_name(_MEMBERS.get(holder.type, "")), holder.parent
+    if member is None or call is None:
+        return False
+    if (name := _node_text(member)) != "then":
+        return name not in ("catch", "finally")
+    given = call.child_by_field_name("arguments") if call.child_by_field_name("function") == holder else None
+    then = next((a for a in given.named_children if a.type != "comment"), None) if given is not None else None
+    if then is None or then.type not in _FUNCTION_VALUES:
+        return False
+    taken = next(iter(parameters(then)), None)
+    pattern = taken and (taken.child_by_field_name("pattern") or taken)
+    if pattern is None:
+        return True
+    return not _used_as_a_whole(_node_text(pattern), then, source) if pattern.type == "identifier" else _names_every_key(pattern)
 
 
 def _extract_reexport(stmt: Any) -> dict[str, Any] | None:
@@ -1018,24 +1133,19 @@ def _extract_reexport(stmt: Any) -> dict[str, Any] | None:
         for spec in clause.named_children
         if spec.type == "export_specifier"
     ]
-    return {"source": _node_text(module).strip("'\""), "specifiers": specifiers, "type_only": type_only, "reexport": True}
+    named = any(clause.type == "namespace_export" for clause in stmt.named_children)  # ``* as ns``: who takes ``ns`` is not followed
+    return {"source": _node_text(module).strip("'\""), "specifiers": specifiers, "type_only": type_only, "reexport": True, **_whole(named)}
 
 
-@functools.cache
-def _loads_query(language: Language) -> Query:
-    return Query(
-        language,
-        """(call_expression function: (import)) @call
-        ((call_expression function: (identifier) @name) @call (#eq? @name "require"))""",
-    )
+_LOADS = """(call_expression function: (import)) @load
+((call_expression function: (identifier) @_called) @load (#eq? @_called "require"))"""
 
 
-def _extract_loads(tree: Tree, own_require: bool) -> list[dict[str, Any]]:
+def _extract_loads(loads: Iterable[SyntaxNode], root: SyntaxNode, own_require: bool, source: bytes) -> list[dict[str, Any]]:
     """Every ``import('./m')`` and ``require('./m')`` with a fixed specifier, wherever it stands, and the names taken from it:
     ``const { a } = require('./m')``, ``require('./m').a``."""
     out: list[dict[str, Any]] = []
-    calls = QueryCursor(_loads_query(tree.language)).captures(tree.root_node).get("call", [])
-    for node in sorted(calls, key=lambda n: n.start_byte):
+    for node in sorted(loads, key=lambda n: n.start_byte):
         function, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
         if function is None or arguments is None:
             continue
@@ -1049,7 +1159,7 @@ def _extract_loads(tree: Tree, own_require: bool) -> list[dict[str, Any]]:
         record["loaded_by"] = "require" if is_require else "import"
         if not is_require or _runs_later(node):
             record["deferred"] = True
-        out.append(record)
+        out.append({**record, **_whole(_loads_a_whole(node, is_require, root, source))})
     return out
 
 
@@ -1095,6 +1205,8 @@ _NODE_MODULE = ("module", "node:module")
 def replaces_require(root: Any) -> bool:
     """Whether a file has its own top-level ``require``, which then loads no module. One made by Node's
     ``createRequire`` (node:module) does load."""
+    if b"require" not in root.text:  # nearly always
+        return False
     loaders: set[str] = set()
     own = False
     for child in root.named_children:

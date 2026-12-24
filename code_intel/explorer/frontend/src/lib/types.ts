@@ -122,6 +122,9 @@ export interface FocusRequest {
 
 export type ImpactTier = "WILL BREAK" | "LIKELY AFFECTED" | "MAY NEED TESTING";
 
+/** Where a call or use stands: its line, then its column (null or absent: not known) and, where the call there is only possible, how sure it is. */
+export type Place = [line: number, column?: number | null, confidence?: number];
+
 export interface ImpactSymbol {
   id: string;
   name: string;
@@ -133,6 +136,8 @@ export interface ImpactSymbol {
   via: string;
   is_test: boolean;
   tier: ImpactTier;
+  /** The places of its calls, for one that uses the symbol directly. */
+  called_at?: Place[];
 }
 
 export interface ImpactResult {
@@ -232,8 +237,8 @@ export interface TraceSymbol {
 export interface TraceStep extends TraceSymbol {
   /** Edge type into this step: CALLS, IMPORTS, ..., or the tool's "constructs" (class -> constructor) / "override". */
   via: string | null;
-  /** Line, in the previous step's file, of the call into this step. */
-  call_line: number | null;
+  /** The places, in the previous step's file, of the calls into this step. */
+  called_at: Place[];
   edge_confidence: number;
 }
 

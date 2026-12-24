@@ -18,6 +18,7 @@ from pipeline.frameworks.route_match import ANY
 from pipeline.languages.http_clients import GLOBALS, PACKAGES, VERBS, Client
 from pipeline.languages.ts_changed import Changes
 from pipeline.ts_modules import is_node_module
+from pipeline.ts_parser import unwrap_expression
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -45,8 +46,6 @@ def _unwrap(node: Node) -> Node: ...
 @overload
 def _unwrap(node: None) -> None: ...
 def _unwrap(node: Node | None) -> Node | None:
-    from pipeline.ts_parser import unwrap_expression
-
     return unwrap_expression(node)
 
 
@@ -215,7 +214,7 @@ class Requests:
         if bound is not None and bound[0] == "local":
             _, at, name = bound
             value = _unwrap(at.variables.get(name, (None, None))[1])
-            return (at, value) if value is not None and name not in self.tr.assigned_in(at, at.tree.root_node) else None
+            return (at, value) if value is not None and name not in at.assigned else None
         if node.type != "member_expression":
             return None
         held = self.declared(m, _unwrap(node.child_by_field_name("object")))

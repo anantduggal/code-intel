@@ -22,6 +22,7 @@ from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
+from code_intel.review.go_release import GoReleases, declared
 from code_intel.review.libraries import RULE_PACKS, own_names
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.model import ChangedSymbol, Evidence, Finding
@@ -388,6 +389,9 @@ class Context:
     hub_min: int
     unknown_authors: set[tuple[str, int]] = field(default_factory=set)  # removed lines that the history check looked at and
     # that are older than a shallow clone's history: (base path, line)
+    go_releases: GoReleases | None = None  # made on the first question
+    unreleased: set[str] = field(default_factory=set)  # removed Go definitions of which this clone cannot tell whether a release has them
+    go_packages: dict[str, frozenset[str]] = field(default_factory=dict)  # folder -> the names its package declares in head
 
     @cached_property
     def names(self) -> _Head:
@@ -796,6 +800,8 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         sites = [_broken_use(ctx, bn, path, line) for path, line in sorted(broken)]
         site_conf = [0.95] * len(sites)
         seen_sites = {(s.path, s.line or 0) for s in sites}
+        # what is defined inside a function has its name only there, and no other: ``package.kinds`` is another thing
+        written = re.compile(rf"(?<![\w$.]){re.escape(bn.name)}(?![\w$])") if _is_in_a_function(ctx.bix, bn) else _word(bn.name)
         for e in ctx.bix.incoming.get(sid, []):
             if e.source_id == sid or e.source_id.startswith(sid.rsplit(":", 1)[0] + "."):
                 continue  # a symbol's own members
@@ -817,14 +823,14 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                 # the referencing line was edited: still broken only if its new text keeps the old name
                 fd = ctx.diff.by_old().get(src_b.file_path)
                 h = fd.hunk_for_old(bline) if fd else None
-                hit = next((ln for ln, t in sorted((h.added if h else {}).items()) if _word(bn.name).search(t)), None)
+                hit = next((ln for ln, t in sorted((h.added if h else {}).items()) if written.search(t)), None)
                 if hit is None:
                     continue
                 hline, conf = hit, 0.8
             else:
                 conf = 0.95
             text = ctx.head.line(hpath, hline)
-            if not _word(bn.name).search(text) or (hpath, hline) in found:
+            if not written.search(text) or (hpath, hline) in found:
                 continue
             hline_owner = src_h_id
             if _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None, bn):
@@ -889,6 +895,8 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
     name = bn.name
     if len(name) < 4 or name in _COMMON_NAMES or name in BUILTIN_BLOCKLIST or ctx.hix.by_name.get(name):
         return []
+    if _is_in_a_function(ctx.bix, bn):
+        return []  # nobody else can name it, and a use of it in that function has a link in the base
     importers: set[str] = {bn.file_path}
     file_id = f"{bn.file_path}:{PurePosixPath(bn.file_path).name}:{NodeKind.FILE}"
     for e in ctx.bix.incoming.get(file_id, []) + ctx.bix.incoming.get(bn.id, []):
@@ -910,6 +918,13 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
             if len(out) >= 10:
                 return out
     return out
+
+
+def _is_in_a_function(ix: Index, n: Node) -> bool:
+    """Whether *n* is defined inside a function or a method: then its name stands for it only there."""
+    path, qual = n.file_path, qual_of(n.id)
+    around = qual.rpartition(".")[0]
+    return any(f"{path}:{around}:{kind}" in ix.nodes for kind in (NodeKind.FUNCTION, NodeKind.METHOD))
 
 
 def code_uses(lines: list[str], name: str, python: bool) -> list[int]:
@@ -1173,6 +1188,35 @@ def _base_with_same_break(ctx: Context, hn: Node, breaking: dict[str, list[str]]
     return same[-1] if same else None
 
 
+def _still_in_go_package(ctx: Context, bn: Node) -> bool:
+    """The package of *bn* still has its name: others name a Go definition by its package, not by its file, so another file of the
+    folder keeps it, also as an alias, and another folder does not."""
+    folder = bn.file_path.rpartition("/")[0]
+    if folder not in ctx.go_packages:
+        paths = [path for path in ctx.hix.walked if path.endswith(".go") and path.rpartition("/")[0] == folder]
+        ctx.go_packages[folder] = declared((path, "\n".join(ctx.head.lines(path)).encode()) for path in paths)
+    return bn.name in ctx.go_packages[folder]
+
+
+def _promised_in_go(ctx: Context, bn: Node) -> bool:
+    """A release of its module promised others that *bn* stays. That another module could import it is no promise yet. Where this
+    clone cannot say so, it is kept for :func:`missing_tags_note`."""
+    if ctx.go_releases is None and ctx.base.repo is not None:
+        ctx.go_releases = GoReleases(ctx.base.repo, ctx.base.sha, ctx.head.sha, lambda path: "\n".join(ctx.head.lines(path)))
+    promised = ctx.go_releases.promised(bn.file_path, bn.name) if ctx.go_releases is not None else None
+    if promised is None:
+        ctx.unreleased.add(bn.id)
+    return bool(promised)
+
+
+def missing_tags_note(ctx: Context) -> str:
+    """What :func:`check_public_api` could not tell without the releases; "" when it could."""
+    if not (n := len(ctx.unreleased)):
+        return ""
+    why = f": {ctx.go_releases.unknown}" if ctx.go_releases is not None else ""
+    return f"for {n} removed Go definition(s) that another module could import it is not known whether a release promised them{why}"
+
+
 def check_public_api(ctx: Context) -> list[Finding]:
     """One finding per break: a removed class carries the members removed with it, and a base method carries the
     overrides that change the same way."""
@@ -1182,7 +1226,10 @@ def check_public_api(ctx: Context) -> list[Finding]:
         bn = ctx.bix.symbols[sid]
         if not ctx.bix.is_public(bn) or bn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS):
             continue
-        if sid in ctx.moved and ctx.hix.is_public(ctx.hix.symbols[ctx.moved[sid]]):
+        if bn.file_path.endswith(".go"):  # one that cgo exports or the linker binds has no users who import it
+            if not bn.name[:1].isupper() or _still_in_go_package(ctx, bn) or not _promised_in_go(ctx, bn):
+                continue
+        elif sid in ctx.moved and ctx.hix.is_public(ctx.hix.symbols[ctx.moved[sid]]):
             continue
         if _inherited_in_head(ctx, bn):
             continue
@@ -1198,6 +1245,8 @@ def check_public_api(ctx: Context) -> list[Finding]:
         if class_id_of(bn) in classes:
             continue  # it goes with its class
         what = f"renamed to `{ctx.hix.symbols[ctx.renamed[sid]].name}`" if sid in ctx.renamed else "removed"
+        if bn.file_path.endswith(".go") and sid in ctx.moved:
+            what = "removed from its package"  # another one has a function of that name, which need not be this one
         with_it = f" Its {members[sid]} public member(s) go with it." if members[sid] else ""
         out.append(Finding(
             rule="public-api-break", severity="warning", confidence=0.8,

@@ -18,7 +18,7 @@ import json
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Protocol
 
-from code_intel.advanced.resolve import NodeInfo, edge_line, node_infos
+from code_intel.advanced.resolve import NodeInfo, node_infos
 from code_intel.advanced.trace import (
     _CLASS_KINDS,
     _CONSTRUCTORS,
@@ -33,6 +33,7 @@ from code_intel.advanced.trace import (
 )
 from code_intel.db import KuzuAdapter
 from code_intel.dispatch import HeldFits, groups_through
+from code_intel.graph import places_at
 from code_intel.mcp.tools.impact import dependent_weight
 
 if TYPE_CHECKING:
@@ -395,7 +396,7 @@ class MemoryView:
                 if etype in wanted:
                     kinds[e.source_id] = self._kind(e.source_id)
                     conf = 1.0 if e.confidence is None else float(e.confidence)
-                    out.append((e.source_id, dst, EdgeInfo(_via(etype, e.metadata), conf, edge_line(e.metadata))))
+                    out.append((e.source_id, dst, EdgeInfo(_via(etype, e.metadata), conf, places_at(conf, e.metadata))))
         return out
 
     def _overrides_into(self, ids: list[str], kinds: dict[str, str]) -> list[tuple[str, str, EdgeInfo]]:

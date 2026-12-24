@@ -36,7 +36,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, ClassVar
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, in_order
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.languages.base import BaseLanguagePlugin
@@ -60,7 +60,7 @@ from pipeline.languages.go_build import (
 )
 from pipeline.languages.go_handover import Handover
 from pipeline.languages.go_modules import OtherModules
-from pipeline.languages.go_parse import declarations, imports_of, instantiated, not_declared, parse_go, part
+from pipeline.languages.go_parse import declarations, imports_of, instantiated, not_declared, parse_go, part, top_level
 from pipeline.languages.go_roots import mark_roots
 from pipeline.languages.go_std import std_declarations, std_name
 from pipeline.languages.go_types import (
@@ -401,6 +401,7 @@ class GoPlugin(BaseLanguagePlugin):
         self.twins: dict[str, Twins] = {}  # node of a function or a type -> it and the other declarations of its name
         self._declared_twice: list[tuple[str, ...]] = []  # the nodes of each such name, and of each such method
         self._dispatch_by_name: dict[str, list[tuple[TypeRef, str]]] = defaultdict(list)
+        self._selected: dict[tuple[str, str, str, str | None, int], tuple[Selected, ...]] = {}  # see select
 
     # -- ownership ---------------------------------------------------------------------------------------------
     def owns(self, rel_path: str) -> bool:
@@ -495,14 +496,7 @@ class GoPlugin(BaseLanguagePlugin):
 
     def _top_level(self, source: bytes, *, types_only: bool = False) -> set[str]:
         """The names a file declares at package level."""
-        out: set[str] = set()
-        for decl in parse_go(self._grammar, source).root_node.named_children:
-            if decl.type == "type_declaration" or (not types_only and decl.type in ("var_declaration", "const_declaration")):
-                specs = [s for c in decl.named_children for s in (c.named_children if c.type == "var_spec_list" else [c])]
-                out.update(text(name, source) for spec in specs for name in spec.children_by_field_name("name"))
-            elif decl.type == "function_declaration" and not types_only:
-                out.add(text(decl.child_by_field_name("name"), source))
-        return out
+        return top_level(parse_go(self._grammar, source).root_node, source, types_only=types_only)
 
     def _add_dot_import(self, gf: GoFile, path: str, source: bytes) -> None:
         """Learn what the names of ``import . "path"`` mean in a file. Where its package declares one of them as well, the
@@ -859,6 +853,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._dispatch_by_name.clear()
         self._unalias_signatures()
         self._unalias_receivers()
+        self._selected.clear()  # from here on the types of the packages stay as they are
         self._link_twins(graph)
         declared: dict[str, list[tuple[TypeRef, str]]] = defaultdict(list)  # as _dispatch_by_name, test files included
         for pkg in self._packages.values():
@@ -1226,13 +1221,27 @@ class GoPlugin(BaseLanguagePlugin):
 
     def select(self, t: GoType | None, name: str, seen_from: GoFile | None = None) -> tuple[Selected, ...]:
         """What ``x.name`` is on a value of type ``t``, at the shallowest depth as in Go. Where declarations for different
-        builds make that differ there are several, for the builds of the file that says it (``seen_from``) or for any."""
+        builds make that differ there are several, for the builds of the file that says it (``seen_from``) or for any.
+
+        The answer is kept for a type that a package declares. Not for one with type arguments, which two equal TypeRefs may
+        have differently, nor for a function's own type or type parameter: the next block or function may have another of
+        that name."""
         if isinstance(t, EitherOf):
             return tuple(s for x in t.types for s in self.select(x, name, seen_from))
+        condition, release = (seen_from.condition, seen_from.release) if seen_from is not None else (None, 0)
+        if not isinstance(t, TypeRef) or t.args or t.keys or t.pkg == TYPE_PARAMETER or "#" in t.name:
+            return self._select(t, name, condition, release)
+        asked = t.pkg, t.name, name, condition, release
+        known = self._selected.get(asked)
+        if known is None:
+            known = self._selected[asked] = self._select(t, name, condition, release)
+        return known
+
+    def _select(self, t: GoType | None, name: str, condition: str | None, release: int) -> tuple[Selected, ...]:
+        """``select`` for the builds of a file with this build_condition, or for any."""
         found, needed = self._candidates(t, name)
         if len(found) == 1 and not found[0][0].way:
             return (found[0][1],)
-        condition, release = (seen_from.condition, seen_from.release) if seen_from is not None else (None, 0)
         likely, every = nearest(condition, tuple(candidate for candidate, _hit in found), needed, release)
         return tuple(replace(found[i][1], likely=i in likely) for i in every) or (Selected(t),)
 
@@ -1681,7 +1690,7 @@ class _CallWalker:
         self.pkg = gf.package
         self.file_id = f"{gf.path}:{gf.path.rsplit('/', 1)[-1]}:File"
         self.scopes = _Scopes()
-        self.used: set[tuple[str, str]] = set()  # (user, type) links made
+        self.used: dict[tuple[str, str], tuple[list[Edge], set[int]]] = {}  # (user, type) -> the links made, and the lines
         self._known: dict[tuple[int, int], tuple[object, _Gives]] = {}  # place of an expression -> the names as they were, and what it gives
         self.handover = Handover(self)
 
@@ -1714,6 +1723,10 @@ class _CallWalker:
                     if spec.type in ("type_spec", "type_alias"):
                         self.scopes = _Scopes()
                         self._walk_type(spec)
+        for links, lines in self.used.values():
+            if len(lines) > 1:
+                for link in links:
+                    link.metadata["places"] = in_order([line] for line in lines)
 
     def _node_at(self, decl) -> str | None:
         line = decl.start_point[0] + 1
@@ -1848,12 +1861,22 @@ class _CallWalker:
                 refs.append(target)
 
     def _type_edge(self, user: str, target: str, context: str, n) -> None:
-        if target != user and (user, target) not in self.used:
-            self.used.add((user, target))
-            for to, confidence, twin in self._builds(target, 1.0):
-                self._refer(user, to)
-                self.graph.add_edge(Edge(source_id=user, target_id=to, type=EdgeType.USES_TYPE, confidence=confidence, metadata={
-                    "context": context, "language": "go", "source_line": n.start_point[0] + 1, **twin}))
+        """One link for a user and a type, which `run` gives every line at the end: types are named so often that a link for each
+        place would be work for all that reads the links before they are joined."""
+        if target == user:
+            return
+        line = n.start_point[0] + 1
+        if (user, target) not in self.used:
+            links = [
+                Edge(source_id=user, target_id=to, type=EdgeType.USES_TYPE, confidence=confidence,
+                     metadata={"context": context, "language": "go", "source_line": line, **twin})
+                for to, confidence, twin in self._builds(target, 1.0)
+            ]
+            for link in links:
+                self._refer(user, link.target_id)
+                self.graph.add_edge(link)
+            self.used[user, target] = links, set()
+        self.used[user, target][1].add(line)
 
     def _bind_params(self, decl) -> None:
         """Declare the parameters and named results of a function. They begin with its body (Go spec, "Declarations and

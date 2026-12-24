@@ -6,7 +6,7 @@ Each import is looked up in the files it can name; no name is searched for acros
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections import defaultdict
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
@@ -56,11 +56,10 @@ def resolve_ts_imports(
     modules = LOADED[frontend_root.resolve()] = module_resolver(graph, frontend_root)
 
     before = graph.edge_count
-    # the methods of an exported class carry its marks
-    defaults = {n.file_path: n.id for n in graph.iter_nodes() if n.kind != NodeKind.METHOD and n.metadata and n.metadata.get("default_export")}
+    exports = _Exports(graph, modules)
     for node in frontend_files(graph, changed_files):
         if node.metadata and "imports" in node.metadata:
-            _link_imports(graph, node, node.metadata["imports"], modules, defaults)
+            _link_imports(graph, node, node.metadata["imports"], modules, exports)
     logger.info("TS import resolver created %d edges", graph.edge_count - before)
 
     return graph
@@ -74,6 +73,7 @@ class _Specifier(TypedDict):
 
 class _Import(TypedDict):
     source: str
+    whole: NotRequired[bool]  # used other than by the names of its exports
     type_only: NotRequired[bool]
     specifiers: NotRequired[list[_Specifier]]
     reexport: NotRequired[bool]
@@ -81,12 +81,43 @@ class _Import(TypedDict):
     loaded_by: NotRequired[str]
 
 
+class _Exports:
+    """What the files of a graph export."""
+
+    def __init__(self, graph: KnowledgeGraph, modules: ModuleResolver) -> None:
+        self._graph, self._modules = graph, modules
+        self.default: dict[str, str] = {}
+        self._of: dict[str, set[str]] = defaultdict(set)
+        for node in graph.iter_nodes():
+            marks = node.metadata or {}
+            if node.kind == NodeKind.METHOD:  # it carries the marks of its class
+                continue
+            if marks.get("default_export"):
+                self.default[node.file_path] = node.id
+            if marks.get("exported"):
+                self._of[node.file_path].add(node.id)
+
+    def every(self, file: str) -> set[str]:
+        """All that a file exports, with what ``export * from`` passes on."""
+        reached, todo = {file}, [file]
+        while todo:
+            path = todo.pop()
+            node = self._graph.get_node(f"{path}:{Path(path).name}:File")
+            for item in (node.metadata or {}).get("imports", ()) if node is not None else ():
+                if item.get("reexport") and not item.get("specifiers"):
+                    found = self._modules.resolve(item["source"], path.removeprefix("frontend/"), None)
+                    if found is not None and (passed := f"frontend/{found.path}") not in reached:
+                        reached.add(passed)
+                        todo.append(passed)
+        return set().union(*(self._of.get(path, ()) for path in reached))
+
+
 def _link_imports(
     graph: KnowledgeGraph,
     node: Node,
     imports: list[_Import],
     modules: ModuleResolver,
-    defaults: Mapping[str, str],
+    exports: _Exports,
 ) -> None:
     # One file-level edge per destination. Named specifiers in subsequent
     # imports of the same module can still contribute new symbol edges.
@@ -112,8 +143,10 @@ def _link_imports(
             seen[target].confidence = max(seen[target].confidence, confidence)  # one sure way to a file is enough
             # What another import of the same file uses can still have come by a guess.
             seen[target].metadata.update({mark: True for mark in ("reexport", "guess") if mark in marks})
-        if target in defaults and _takes_the_default(item):
-            used.add(defaults[target])
+        if target in exports.default and _takes_the_default(item):
+            used.add(exports.default[target])
+        if item.get("whole"):
+            used |= exports.every(target)
         for spec in item.get("specifiers", []):
             symbol = _find_symbol_in_file(spec["name"], target, graph)
             if symbol is None:

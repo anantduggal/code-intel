@@ -1,0 +1,125 @@
+"""In the middle of an edit a file has a syntax error. The answers have it as it was when Python could read it last, and say so."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from code_intel.commands import cli as commands
+from code_intel.freshness.ask import up_to_date
+from code_intel.tests.differential import Repo, build, stored_db_diff
+
+A = "from shop.b import far\n\n\ndef near(a):\n    return far(a)\n"
+B = "def far(a):\n    return a\n\n\ndef old():\n    return 0\n"
+USER = "from shop.a import near\n\n\ndef user():\n    return near(1)\n"
+#: ``main.py`` mounts the routes of another file, so their paths come from it.
+MAIN = 'from fastapi import FastAPI\n\nfrom shop.routes import router\n\napp = FastAPI()\napp.include_router(router, prefix="/v1")\n'
+ROUTES = 'from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n@router.get("/items")\ndef items():\n    return []\n'
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repo:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    repo = Repo(tmp_path / "repo")
+    files = {"a": A, "b": B, "user": USER, "main": MAIN, "routes": ROUTES, **{f"pad{n}": f"pad = {n}\n" for n in range(9)}}
+    for name, text in files.items():
+        repo.write(f"shop/{name}.py", text)
+    repo.write(".gitignore", ".code-intel/\n")
+    repo.commit("shop")
+    monkeypatch.chdir(repo.path)
+    build(repo.path, _db(repo), incremental=False)
+    return repo
+
+
+def _db(repo: Repo) -> Path:
+    return repo.path / ".code-intel/graph.db"
+
+
+def _callers(name: str) -> tuple[set[str], str]:
+    """Who calls it, and what is said beside the answer."""
+    asked = CliRunner().invoke(commands, ["callers", name, "--json"], catch_exceptions=False)
+    assert asked.exit_code == 0, asked.output
+    return {row["name"] for row in json.loads(asked.stdout)["callers"]}, asked.stderr
+
+
+def _break(repo: Repo, name: str) -> None:
+    repo.write(f"shop/{name}.py", "def broken(:\n\n\n" + (repo.path / f"shop/{name}.py").read_text())
+
+
+def _equals_a_fresh_build(repo: Repo, tmp_path: Path) -> None:
+    build(repo.path, tmp_path / "fresh/graph.db", incremental=False)
+    assert not stored_db_diff(up_to_date(_db(repo)), tmp_path / "fresh/graph.db")
+
+
+def test_its_functions_and_calls_stay_until_it_can_be_read_again(repo: Repo, tmp_path: Path) -> None:
+    before = up_to_date(_db(repo))
+    _break(repo, "a")
+    for name, caller in {"near": "user", "far": "near"}.items():
+        found, said = _callers(name)
+        assert found == {caller}
+        assert "shop/a.py cannot be read now, line 1 has a syntax error" in said and "line numbers of then" in said
+    assert up_to_date(_db(repo)) == before  # nothing was built
+    repo.write("shop/a.py", A.replace("near", "nearer"))
+    repo.write("shop/user.py", USER.replace("near", "nearer"))
+    found, said = _callers("far")
+    assert found == {"nearer"} and "cannot be read" not in said
+    _equals_a_fresh_build(repo, tmp_path)
+
+
+def test_other_files_change_meanwhile(repo: Repo, tmp_path: Path) -> None:
+    """The text that counts is the last one that could be read, also when nobody committed it."""
+    repo.write("shop/a.py", A + "\n\ndef added(a):\n    return far(a)\n")
+    assert _callers("far")[0] == {"near", "added"}
+    _break(repo, "a")
+    _break(repo, "main")
+    repo.write("shop/b.py", "\n\n" + B.replace("def old():\n    return 0\n", "def new():\n    return far(1)\n"))
+    repo.write("shop/routes.py", ROUTES.replace("items", "goods"))
+    found, said = _callers("far")
+    assert found == {"near", "added", "new"} and "shop/a.py" in said and "shop/main.py" in said
+    repo_as_read, kept = Repo(tmp_path / "as_read"), up_to_date(_db(repo))
+    for file in sorted((repo.path / "shop").glob("*.py")):
+        repo_as_read.write(f"shop/{file.name}", file.read_text().removeprefix("def broken(:\n\n\n"))
+    repo_as_read.write(".gitignore", ".code-intel/\n")
+    repo_as_read.commit("as it could be read last")
+    build(repo_as_read.path, tmp_path / "fresh/graph.db", incremental=False)
+    assert _links(kept) == _links(tmp_path / "fresh/graph.db")  # the routes under /v1 and the lines too, and no ghost of old()
+
+
+def _links(db: Path) -> set[tuple[str, str, str, str]]:
+    from code_intel.tests.differential import load
+
+    graph = load(db)
+    return {
+        (e.source_id, e.target_id, e.type.value, json.dumps(e.metadata, sort_keys=True))
+        for e in graph.iter_edges()
+        if e.type.value != "COUPLED_WITH"
+    }
+
+
+def test_one_that_could_never_be_read_is_named(repo: Repo) -> None:
+    repo.write("shop/new.py", "from shop.b import old\n\n\ndef caller(:\n    return old()\n")
+    found, said = _callers("old")
+    assert found == set() and "shop/new.py cannot be read, line 4 has a syntax error: nothing of it is in the answer" in said
+    build(repo.path, _db(repo), incremental=False)  # a build by hand has read it, too
+    assert "shop/new.py cannot be read, line 4" in _callers("old")[1]
+    repo.commit("test data")
+    assert "cannot be read" not in _callers("old")[1]
+    (repo.path / "shop/new.py").unlink()
+    assert _callers("old")[0] == set()
+
+
+def test_what_only_it_calls_is_not_dead(repo: Repo) -> None:
+    repo.write("shop/run.py", 'from shop.a import near\n\nif __name__ == "__main__":\n    near(1)\n')
+
+    def dead() -> tuple[object, str]:
+        asked = CliRunner().invoke(commands, ["dead", "shop/a.py", "--json"], catch_exceptions=False)
+        return json.loads(asked.stdout), asked.stderr
+
+    before, _ = dead()
+    _break(repo, "run")
+    repo.write("shop/b.py", B + "\n\ndef more():\n    return 1\n")
+    after, said = dead()
+    assert after == before and "shop/run.py cannot be read now" in said

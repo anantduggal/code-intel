@@ -198,7 +198,7 @@ def register_advanced_tools(
 
             Ranked by hop distance from the code: tests that reach it in the graph first (pytest fixtures included),
             then tests that hold an object of a class whose method reaches it (marked "may"), then tests named after
-            it. Python, Go, Rust and JS/TS; the pytest / go test / cargo test / vitest command comes for the closest
+            it. Python, Go, Rust and JS/TS; the pytest / go test / cargo test / npm script command comes for the closest
             25 and for all of them.
 
             Args:

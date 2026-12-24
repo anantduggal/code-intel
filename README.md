@@ -127,7 +127,7 @@ Each core tool takes a symbol name or an id. Each answers in plain text, or fail
 |------|-------------|
 | `search` | Where is X defined or handled? Exact names first, then literal strings, then BM25 (and semantic, with [local embeddings](docs/local-embeddings.md)). A pasted issue, traceback or long question works too ([docs](docs/issue-search.md)) |
 | `callers` | Who calls X? Direct callers with file:line |
-| `context` | Tell me about X: signature, docstring, callers, callees (`include` for more) |
+| `context` | Tell me about X, or X, Y, Z: the code as the file is now, callers, callees (`include` for more) |
 | `impact` | What breaks if I change X? Ranked production callers by file, plus the tests to run |
 | `cypher` | Any other question about the graph: read-only Cypher (MATCH ... RETURN only) |
 
@@ -147,7 +147,7 @@ These keep the optional `scope` parameter (`fe` / `be` / null).
 | `why` | Why is this code like this? The commits, PRs, issues and stated reasons behind a symbol's current lines, from local git history ([docs](docs/why.md)) |
 | `overview` | What is this part of the codebase? A folder's, file's or community's entry points, hubs, dependencies both ways and packages, counted from the graph ([docs](docs/overview.md)) |
 | `changes` | What changed in and around a symbol, a file or a folder since a date or a ref: the commits (PRs and reasons), the symbols changed with lines added and removed, and a symbol's callers and callees that changed too ([docs](docs/changes.md)) |
-| `tests_for` | Which tests exercise this? The tests that reach a symbol, a file or a diff, closest first, with the pytest / go test / cargo test / vitest command that runs them ([docs](docs/tests-for.md)) |
+| `tests_for` | Which tests exercise this? The tests that reach a symbol, a file or a diff, closest first, with the pytest / go test / cargo test command that runs them, in JavaScript and TypeScript the project's own ([docs](docs/tests-for.md)) |
 | `review_skills` | Which review skills apply to this change? The skills whose triggers fire on a ref, with where and why, one line each ([docs](docs/review.md)) |
 | `review_skill` | What does a review skill check? One skill's checks and the views it reads ([docs](docs/review.md)) |
 | `review_view` | What does a view show for this symbol? One view of one symbol of the change, by the review's fact ids ([docs](docs/review.md)) |

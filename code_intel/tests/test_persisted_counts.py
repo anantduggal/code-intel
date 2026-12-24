@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
@@ -61,7 +62,7 @@ def test_normalized_order_keeps_first_winner_without_encoding_metadata(monkeypat
     monkeypatch.setattr("code_intel.graph.json.dumps", unexpected_dump)
     graph.canonicalize_order(normalize=True)
     assert [n.id for n in graph.iter_nodes()] == ["a", "b"]
-    assert graph.edges() == [first, other, reverse]
+    assert graph.edges() == [replace(first, metadata={"line": 9, "places": [[1], [9]]}), other, reverse]  # with every place
 
 
 def _summary_edges(output: str) -> dict[str, int]:

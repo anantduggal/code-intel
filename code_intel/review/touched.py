@@ -220,7 +220,7 @@ def _side(repo: Path, sha: str, paths: list[str], root: Path) -> Index:
         files = [p for p in paths if (repo / p).is_file() and p not in gone]
         listed = WorkingFiles(files, hidden_files(repo))
         if all(listed.is_hidden(repo, p) is None for p in files):  # a link can lead to a hidden one
-            return Index.of(Snapshot(sha, sha, repo, _parsed(repo, files), files))
+            return Index.of(Snapshot(sha, sha, repo, parsed_files(repo, files), files))
     files = []
     root.mkdir()
     for path in paths:
@@ -231,11 +231,11 @@ def _side(repo: Path, sha: str, paths: list[str], root: Path) -> Index:
             target.write_bytes(source)
             files.append(path)
     copied = repo if sha == WORKTREE else None
-    return Index.of(Snapshot(sha, sha, root, _parsed(root, files), files, copied=copied, hidden=listed.hidden))
+    return Index.of(Snapshot(sha, sha, root, parsed_files(root, files), files, copied=copied, hidden=listed.hidden))
 
 
 @with_parse_session
-def _parsed(root: Path, files: list[str]) -> KnowledgeGraph:
+def parsed_files(root: Path, files: list[str]) -> KnowledgeGraph:
     """The symbols of *files*, with the ids a build of the whole repository gives them."""
     ts, plans = _plans(root, files)
     return ts.build_languages([replace(p, plugins=[_ParseOnly(plugin) for plugin in p.plugins]) for p in plans]).graph

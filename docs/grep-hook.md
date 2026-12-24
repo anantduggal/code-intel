@@ -18,7 +18,8 @@ other setting and hook in the file is kept.
 
 After each Grep, the agent's context also gets:
 - **per hit line:** the symbol the hit is in, and the callee the graph resolves for a call on that line. So
-  `self.fail(` in `Choice.convert` shows as `-> calls ParamType.fail`, not `Context.fail`.
+  `self.fail(` in `Choice.convert` shows as `-> calls ParamType.fail`, not `Context.fail`. A callee that the call may reach, but
+  not surely, has `(uncertain)` behind it.
 - **per identifier in the pattern:** its definitions, and the callers the graph resolved for each, including calls
   through `self`, `super()` and subclasses.
 
@@ -47,11 +48,14 @@ That command replays every Grep call in the batch's transcripts through the hook
 
 ## Correctness and freshness
 
-- A hit gets graph data only if its file still matches the index: same size and mtime, or else the same sha1.
-- In a file edited since the build, a hit gets only its enclosing symbol, from a fresh parse, and is marked as such.
-  It never gets stale callees.
-- After `code-intel build` rewrites the graph, the next Grep starts a background refresh of the index (at most one
-  per 10 minutes) and says the counts may lag until it is done.
+- The hook answers for the code as it is now. At each Grep it asks whether every indexed file still is what the graph's build read
+  (size and mtime, or else the digest) and whether git holds the same files.
+- Where not, it has the graph [brought up to date](freshness.md#a-question-brings-the-graph-up-to-date), then its index, and waits for
+  both. So the first Grep after an edit takes as long as an update.
+- It waits for edits in Python, TypeScript and JavaScript. For an edited file of another language it says nothing of the lines in it
+  until the next build.
+- An update that takes longer than 8 seconds goes on without the hook: that Grep gets nothing, and the next one has it. Greps that
+  run together share one update.
 - The hook is silent when it has nothing to add, and on any error. It always exits 0, so it can't break a Grep.
 - It knows only what the graph knows. Two known gaps:
   - A call inside a nested function is credited to the outer function. Nested defs are 2.5–5.8% of the defs in

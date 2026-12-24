@@ -447,8 +447,10 @@ def _add_override_dispatch(
             if override is None or override == target or key in seen_edges:
                 continue
             seen_edges.add(key)
-            extra = {k: v for k, v in meta.items() if k != "dispatch_from"}
+            extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places", "dispatch_places")}
             extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target)
+            if len(places := meta.get("dispatch_places") or meta.get("places") or ()) > 1:  # a stored link: several calls
+                extra["places"] = [at[:2] for at in places]
             added.append(Edge(source_id=caller, target_id=override, type=EdgeType.CALLS, confidence=MAY_RUN, metadata=extra))
 
     def has_its_own(class_id: str, member: str) -> bool:
@@ -673,7 +675,7 @@ def _build_import_name_index(
     lines = {(n.file_path, rec.get("dot_count") or 0, rec.get("module_path") or "", name): rec.get("line", 0)
              for n in file_nodes for rec in (n.metadata or {}).get("py_imports") or () if not rec.get("deferred")
              for name in _bound_by_record(rec)}
-    for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
+    for edge in import_edges(graph):
         # source_id format: "{file_path}:{filename}:File"
         source_parts = edge.source_id.rsplit(":", 2)
         for local_name, target in import_bindings(edge, files) if len(source_parts) == 3 else ():
@@ -689,6 +691,15 @@ def _build_import_name_index(
         if target is not None:
             index.setdefault(key, target)
     return index
+
+
+def import_edges(graph: KnowledgeGraph) -> Iterator[Edge]:
+    """The IMPORTS edges, with every way a file imports one target (``import Box`` and ``import Box as Default``): a stored
+    graph holds one edge for each target, and the File node the others (``imported_twice``)."""
+    yield from graph.get_edges(edge_type=EdgeType.IMPORTS)
+    for node in graph.iter_nodes():
+        for target, way in (node.metadata or {}).get("imported_twice") or () if node.kind == NodeKind.FILE else ():
+            yield Edge(source_id=node.id, target_id=target, type=EdgeType.IMPORTS, metadata=way)
 
 
 def _import_line(lines: dict[tuple[str, int, str, str], int], key: tuple[str, str], edge: Edge) -> int:
@@ -1567,11 +1578,15 @@ def _add_value_ref(node: Any, out: list[RawCall], source_node_id: str, file_path
 
 def _path_in(string: Any) -> str | None:
     """The name that a string is, whole, or the path, in one of the two forms that ``pkgutil.resolve_name`` reads: ``"shop.cart.total"``,
-    or ``"shop.cart:total"`` with a colon after the module."""
+    or ``"shop.cart:total"`` with a colon after the module. With the colon, a call may stand behind it: ``"shop.web:create_app('prod')"``, as
+    WSGI servers write a factory (Gunicorn's settings, ``wsgi_app``)."""
     parts = string.named_children
-    if len(parts) != 3 or parts[1].type != "string_content" or parts[1].named_child_count:
+    if len(parts) != 3 or parts[1].type != "string_content":
         return None
     text = name_text(parts[1])
+    path, _, call = text.partition("(")
+    if ":" in path and call.endswith(")"):
+        text = path
     parts = text.replace(":", ".", 1).split(".")
     return text if all(part.isidentifier() for part in parts) else None
 
@@ -2514,16 +2529,28 @@ class _ClassResolver:
     def typing_name(self, file_path: str, written: str) -> str | None:
         """The name in ``typing``, ``typing_extensions`` or ``collections.abc`` that ``written`` (``Literal``, ``t.Literal``) is by the
         file's imports."""
+        return next((name for module, name in self.imported_as(file_path, written) if module in _TYPING and "." not in name), None)
+
+    def imported_as(self, file_path: str, written: str) -> Iterator[tuple[str, str]]:
+        """Which name of which module outside ``written`` is by the file's imports: (``functools``, ``wraps``) for ``ft.wraps``; more
+        than one where a star import may bind it, too."""
         node = self.graph.get_node(_file_id(file_path))
-        head, _, name = written.rpartition(".")
+        root, _, rest = written.partition(".")
         for imp in ((node.metadata or {}).get("py_imports") if node is not None else None) or ():
-            if imp.get("dot_count") or imp.get("module_path") not in _TYPING:
+            module = imp.get("module_path") or ""
+            if imp.get("dot_count"):
                 continue
-            if head and imp.get("style") == "import" and head in _bound_by_record(imp):
-                return name
-            if not head and imp.get("style") != "import" and (original := name if imp.get("is_star") else _imported_name(imp, name)):
-                return original
-        return None
+            if imp.get("is_star"):
+                yield module, written
+            elif imp.get("style") != "import":
+                if (original := _imported_name(imp, root)) is not None:
+                    yield module, f"{original}.{rest}" if rest else original
+            elif rest and root in _bound_by_record(imp):
+                plain = root == module.partition(".")[0]
+                if not plain:
+                    yield module, rest
+                elif written.startswith(f"{module}."):
+                    yield module, written.removeprefix(f"{module}.")
 
     def _uses_of_alias(self, file_path: str, name: str) -> list[RawCall]:
         if self.repo_path is None or (self.imports.get((file_path, name)) or "").endswith(f":{NodeKind.CLASS}"):
@@ -2637,7 +2664,7 @@ class _ClassResolver:
         """The repository file an import of ``module_path`` in ``file_path`` resolved to (its module File edge)."""
         if self._imports_by_file is None:
             self._imports_by_file = {}
-            for edge in self.graph.get_edges(edge_type=EdgeType.IMPORTS):
+            for edge in import_edges(self.graph):
                 self._imports_by_file.setdefault(edge.source_id.rsplit(":", 2)[0], []).append(edge)
         for edge in self._imports_by_file.get(file_path, ()):
             if (edge.metadata or {}).get("import_path") == module_path and edge.target_id.endswith(f":{NodeKind.FILE}"):

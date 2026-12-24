@@ -101,14 +101,23 @@ def test_a_hook_leaves_no_mark_where_a_link_leads(tmp_path, monkeypatch, where):
     assert not _all(away) and not list((repo / ".code-intel").glob(".[hs]*"))
 
 
-@pytest.mark.parametrize("where", ["itself", "graphs/old/more", "grep_hook.refreshing"])
-def test_the_search_index_is_not_made_where_a_link_leads(tmp_path, monkeypatch, capsys, where):
+def _updates_started(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """The hook's updates from here on, in whose place something runs that does nothing."""
     started, start = [], subprocess.Popen
 
-    def popen(argv, **kw):  # the hook's refresh alone is caught; git is asked as ever
-        return started.append(argv) if argv[0] == sys.executable else start(argv, **kw)
+    def popen(argv, **options):
+        if "code_intel.agent.grep_index" in argv:
+            started.append(argv)
+            argv = [sys.executable, "-c", "import time; time.sleep(1)"]
+        return start(argv, **options)
 
     monkeypatch.setattr(subprocess, "Popen", popen)
+    return started
+
+
+@pytest.mark.parametrize("where", ["itself", "graphs/old/more", "grep_hook.refreshing"])
+def test_the_search_index_is_not_made_where_a_link_leads(tmp_path, monkeypatch, capsys, where):
+    started = _updates_started(monkeypatch)
     repo, db = _repo(tmp_path)
     index = Path(grep_index.build_index(db, repo)["index"])
     pickle = db.parent / "graph.pickle"
@@ -118,8 +127,7 @@ def test_the_search_index_is_not_made_where_a_link_leads(tmp_path, monkeypatch, 
 
     grep = {"tool_name": "Grep", "cwd": str(repo), "tool_input": {"pattern": "fail"}, "tool_response": {"mode": "content", "content": ""}}
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
-    text, _stats = grep_hook.annotate(grep, str(index))
-    assert "`fail`: 2 definition(s)" in text and f"{link} is a link" in text and not started  # read, and not refreshed
+    assert grep_hook.annotate(grep, str(index)) == ("", {"behind": True}) and not started  # nothing old is said, nothing written
     with pytest.raises(SystemExit):
         grep_index.main(["--db", str(db), "--repo", str(repo)])
     assert f"{link} is a link" in capsys.readouterr().err
@@ -132,8 +140,7 @@ def test_the_search_index_is_not_made_where_a_link_leads(tmp_path, monkeypatch, 
 
 
 def test_in_a_folder_that_the_user_named_the_hook_asks_its_own_files_only(tmp_path, monkeypatch):
-    started = []
-    monkeypatch.setattr(subprocess, "Popen", lambda argv, **_kw: started.append(argv))
+    started = _updates_started(monkeypatch)
     repo, db = _repo(tmp_path)
     mine = tmp_path / "mine"
     db.parent.rename(mine)
@@ -144,9 +151,10 @@ def test_in_a_folder_that_the_user_named_the_hook_asks_its_own_files_only(tmp_pa
     named = str(tmp_path / "graphs-of-mine" / index.name)
     lock = mine / "grep_hook.refreshing"
     lock.symlink_to(tmp_path / "away")
-    assert "is a link" in grep_hook.maybe_refresh(grep_hook.Index(named, str(repo)), named) and not started
+    monkeypatch.setattr(grep_hook, "WAIT_S", 0)
+    assert not grep_hook.bring_up_to_date(grep_hook.Index(named, str(repo)), named) and not started
     lock.unlink()
-    assert "is refreshing" in grep_hook.maybe_refresh(grep_hook.Index(named, str(repo)), named)
+    assert not grep_hook.bring_up_to_date(grep_hook.Index(named, str(repo)), named)
     assert len(started) == 1 and lock.is_file() and not (tmp_path / "away").exists()
 
 

@@ -13,6 +13,7 @@ from code_intel.contextpack.history import Fix, past_fixes
 from code_intel.contextpack.suites import suite_hints
 from code_intel.db import KuzuAdapter
 from code_intel.freshness.revisions import is_a_copy
+from code_intel.mcp.formatting import format_places
 from search.build import load_source_roots
 from search.engine import load_search_engine, search_of
 from search.hybrid import SearchResult
@@ -287,7 +288,7 @@ def _target_lines(rank: int, target: Target) -> list[str]:
     terms = ", ".join(target.matched_terms)
     lines = [f"{rank}. {target.file}:{target.start}-{target.end} {target.name} [{sources}] {terms}".rstrip()]
     for call in target.callers:
-        site = f"call {call.line}" if call.line else f"definition {call.definition or '?'}"
+        site = f"call {at}" if (at := format_places(call.called_at)) else f"definition {call.definition or '?'}"
         lines.append(f"   Check {call.name} in {call.path} ({site}, confidence {call.confidence:.2f})")
     if not target.callers:
         lines.append("   No direct production caller found. Check dispatch and external users.")
