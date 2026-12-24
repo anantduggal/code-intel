@@ -247,6 +247,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer calls TypeScript and JavaScript code dead that is used without a call:** a function
+  that is passed on, put in an object, exported by name or written as a tag, a member that is read
+  (`module.operations` after an `import()` of a computed path), a getter, an override that its base calls, a default
+  export that another file imports under a name of its own. "Confirmed" promised that no other code names the symbol,
+  and for these languages nobody had looked. Existing graphs are built once more, by the next build or update.
 - **A TypeScript or JavaScript function that calls itself is no longer linked to another one of the same name.** In `const use = function f(n) { return f(n - 1) }` the
   call led to a different `f` of the file, as certain. The same held for a class written as a value, and for what a `namespace` exports: inside it, its own
   `f` is meant and not the one around it. Existing graphs are rebuilt once.
@@ -674,7 +679,8 @@
   way the change breaks it for these. Together with the severity that every issue now has, on 36 changes of 200 lines or more from
   open source projects, one review each, it named 196 different real problems of the change where the question before named 161.
   There is a fifth more to read: of 354 remarks (295 before) 31 were wrong (26), 53 right but harmless (48), and 68 about older
-  problems (57). A long change takes about 13 seconds longer, and a review costs 7 % more.
+  problems (57). A long change takes about 15 seconds longer (the middle of the 35 of the 36 that were
+  answered both times) and costs 9 % more; over all 48 changes, the short ones with them, a review costs 7 % more.
 - **Every issue of `code-intel review` says how severe it is, and the worst come first.** High: a wrong result
   without a word, a crash, lost data or a security hole, in an ordinary use. Medium: one of these in a special but real use,
   or an error message, a refused valid input or a clear slowdown in an ordinary one. Low: the rest. Each issue is shown whole.
