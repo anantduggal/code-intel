@@ -316,7 +316,10 @@ def reported(tmp_path_factory) -> tuple[Path, dict[str, bytes]]:
             return made
         modules = json.loads((there / "pyrefly.pysa.json").read_bytes())["modules"].values()
         names = [module["info_filename"] for module in modules if "FileSystem" in module["source_path"]]
-        for file in ("pyrefly.pysa.json", *(f"{folder}/{name}" for folder in ("definitions", "call_graphs") for name in names)):
+        for file in (
+            "pyrefly.pysa.json",
+            *(f"{folder}/{name}" for folder in ("definitions", "call_graphs", "type_of_expressions") for name in names),
+        ):
             kept[f"{flag}/{file}"] = (there / file).read_bytes()
         return made
 
@@ -352,7 +355,7 @@ def test_an_index_that_ends_anywhere_is_no_index(monkeypatch, reported, caplog):
 
 
 @needs_pyrefly
-@pytest.mark.parametrize("which", ["/pyrefly.pysa.json", "/call_graphs/app", "/definitions/lib"])
+@pytest.mark.parametrize("which", ["/pyrefly.pysa.json", "/call_graphs/app", "/definitions/lib", "/type_of_expressions/app"])
 def test_a_part_of_the_calls_is_no_report(monkeypatch, reported, caplog, which):
     root, reports = reported
     assert [name for name in reports if which in name]
