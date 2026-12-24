@@ -255,6 +255,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A build or a review of a TypeScript project with Apache licence headers no longer parses every file in search of Express routes.** A file counted as soon as
+  its text contained "express", as "either express or implied" does. Now it counts when it imports one of the packages, or reads a type such as `Router`,
+  wherever that comes from. Routes in files that import the package by a path, as the examples of koa-router do, are found, too.
 - **Python: a name under a decorator is what the decorator makes of it.** After `@command() def cli(): ...` in click's own code and tests,
   `cli.make_context()`, `@cli.command()` and `cli.add_command()` had no link, so "who calls `Command.make_context`?" left them out. Now the
   type that the decorator is declared to give back is read as it is written: `Command | Callable[[F], Command | CmdType]`, the class handed
