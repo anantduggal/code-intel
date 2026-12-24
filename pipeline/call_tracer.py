@@ -118,6 +118,7 @@ class RawCall:
     postponed: bool = False  # Nothing calls it here: in an annotation the file does not evaluate, or in a type alias's value
     written: tuple[int, int] | None = None  # The place of the variable, for a call through one: ``at`` is that of its value
     call_at: tuple[int, int] | None = None  # Where the call's name is written, the column in characters; None where none is
+    set_anew: bool = False  # The receiver is a parameter with a written type that the function sets to another value, too
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +198,8 @@ def trace_calls(
             found, unsure = classes.ways.each(link) if not call.unread else ([], False)
             undecided = _NOBODY_KNOWS in classes.beside
             others = classes.beside - {_NOBODY_KNOWS}
-            unsure = unsure or (call.receiver is not None and any(_has_method(t, call.call_name) for t in others))
+            # ``def f(x: str | Cart): x = Cart(x)``: that it was declared to be a text, too, says nothing of what it is now
+            unsure = unsure or (call.receiver is not None and not call.set_anew and any(_has_method(t, call.call_name) for t in others))
             links = _links(found, unsure)
             is_open = not links and _is_open_self_call(call)
             said = _said(call, answers, symbol, classes) if answers is not None and symbol is not None else None
@@ -1260,6 +1262,7 @@ class _Closure:
     defs: dict[str, str] = field(default_factory=dict)
     reads: _FileReads | None = None  # the file's, for the collectors of each def scope
     own: str = ""  # the name of the method's own object (``_own_object``)
+    set_anew: frozenset[str] = frozenset()  # the parameters with a written type that are set to another value, too
 
 
 def _trace_def_scope(
@@ -1309,12 +1312,37 @@ def _trace_def_scope(
         {**{k: v for k, v in outer.defaults.items() if k not in local_names}, **_named_defaults(func_ts, outer.names, found)}, aliases,
         {**{k: v for k, v in outer.defs.items() if k not in local_names}, **inner_ids}, outer.reads,
         _own_object(func_ts) if _in_class_body(func_ts) else outer.own if outer.own not in local_names | local_imports else "",
+        (outer.set_anew - local_names) | _set_anew(func_ts, found),
     )
     _apply_closure(out[start:], closure)
     _type_comprehension_calls(comps, out)
 
     for defn, nid in placed:
         _trace_nested(defn, nid, out, caller_id, file_path, enclosing_class_id, graph, closure)
+
+
+def _set_anew(func_ts: Any, found: list[Any]) -> frozenset[str]:
+    """``x`` of ``def f(x: str | Cart): x = Cart(x)``; not where the new value can be a text itself (``x = x or ""``, ``x = str(x)``)."""
+    parameters, body = func_ts.child_by_field_name("parameters"), func_ts.child_by_field_name("body")
+    typed = [p for p in (parameters.named_children if parameters is not None else ()) if p.type in ("typed_parameter", "typed_default_parameter")]
+    if not typed or body is None:
+        return frozenset()
+    names = {name_text(p.child_by_field_name("name") or p.named_children[0]) for p in typed}
+    made: dict[str, bool] = {}
+    for node in _own_nodes(body, ("assignment",), _HINT_FENCES, found):
+        name, value = name_text(node.child_by_field_name("left")), _unparenthesized(node.child_by_field_name("right"))
+        if name in names and value is not None and _written_head(value) != name:  # ``x = x.strip()`` says neither
+            called = name_text(value.child_by_field_name("function")) if value.type == "call" else ""
+            made[name] = made.get(name, True) and called != "" and not hasattr(builtins, called)
+    return frozenset(name for name, is_made in made.items() if is_made)
+
+
+def _written_head(value: SyntaxNode) -> str:
+    """The name at the start of ``x.strip().lines``, ``x[0]``; "" for a value that starts otherwise."""
+    node: SyntaxNode | None = value
+    while node is not None and node.type in ("attribute", "call", "subscript"):
+        node = node.child_by_field_name({"attribute": "object", "call": "function"}.get(node.type, "value"))
+    return name_text(node) if node is not None and node.type == "identifier" and node.id != value.id else ""
 
 
 def _seen_inside(func_ts: Any, hints: dict[str, tuple[str, str]], imports: frozenset[str]) -> dict[str, tuple[str, str]]:
@@ -1521,6 +1549,7 @@ def _apply_closure(raws: list[RawCall], closure: _Closure) -> None:
         raw.local_defs = closure.defs or None
         if raw.call_type == "attribute" and raw.receiver_hint is None and raw.receiver not in (None, "self", "cls"):
             raw.receiver_hint = closure.hints.get(raw.receiver)
+        raw.set_anew = raw.receiver in closure.set_anew
         raw.on_own = raw.call_type in ("attribute", "self_method", "named") and raw.receiver == closure.own != ""
 
 
@@ -1968,6 +1997,14 @@ def _yields(func: Any | None) -> bool:
             return True
         stack.extend(node.named_children if node is not None and node.type not in _SCOPE_NODES else ())
     return False
+
+
+def _name_in_scope(definition: SyntaxNode) -> tuple[int, str]:
+    """The name of a def or class, with the place of the block that it stands in."""
+    around = definition.parent
+    if around is not None and around.type == "decorated_definition":
+        around = around.parent
+    return around.start_byte if around is not None else 0, name_text(definition.child_by_field_name("name"))
 
 
 def _returned_hint(value: Any, scope: dict[str, tuple[str, str]]) -> tuple[str, str] | None:
@@ -3001,6 +3038,7 @@ class _ClassResolver:
         self._alias_uses: dict[tuple[str, str], tuple[list[RawCall], frozenset[str]]] = {}
         self._hints_cache: dict[str, dict[str, tuple[str, str]]] = {}
         self._defs_cache: dict[str, dict[int, Any]] = {}
+        self._overloads: dict[str, set[tuple[int, str]]] = {}
         self._type_variables_of: dict[str, dict[str, tuple[str, ...]]] = {}
         self._assigned_cache: dict[str, dict[str, tuple[str, str]]] = {}
         self._returned_cache: dict[tuple[str, str | None], _Kept] = {}
@@ -4256,8 +4294,25 @@ class _ClassResolver:
                 owner_name = owner.rsplit(":", 2)[1].rsplit(".", 1)[-1]
                 if name in _SELF_TYPES or name == owner_name:
                     return owner
-            return self.class_ref(ret, fn.file_path)
+            outer = set(self.beside)
+            found = self.class_ref(ret, fn.file_path)
+            if self._is_overloaded(fn):
+                self.beside = outer
+            return found
         return self._memo(self._returned_cache, (fn.id, owner), None, self._returned, fn, owner)
+
+    def _is_overloaded(self, fn: Node) -> bool:
+        """Whether ``@overload`` defs stand before it: who calls it sees these, and not the wider type of the body (``Cart | Any``)."""
+        path = fn.file_path
+        if path not in self._overloads:
+            self._overloads[path] = {_name_in_scope(definition) for definition in self._defs(path).values() if self._is_an_overload(definition, path)}
+        definition = self._defs(path).get(fn.start_line or 0)
+        return definition is not None and _name_in_scope(definition) in self._overloads[path]
+
+    def _is_an_overload(self, definition: SyntaxNode, path: str) -> bool:
+        around = definition.parent
+        decorators = [c for c in around.children if c.type == "decorator"] if around is not None and around.type == "decorated_definition" else []
+        return any(self.typing_name(path, name_text(c.named_children[0])) == "overload" for c in decorators if c.named_children)
 
     def _returned(self, fn: Node, owner: str | None) -> str | None:
         """The class an unannotated def returns, read from its body: every value its ``return`` statements give,

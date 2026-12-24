@@ -509,3 +509,47 @@ def test_where_each_of_several_classes_has_the_same_method_it_is_the_one(tmp_pat
         if user in ("use", "K.use") and edge.target_id.endswith((".go:Method", ".own:Method")):
             found[[*SHARED_USES][int(path.removeprefix("app").removesuffix(".py"))]][edge.target_id.split(":")[1]] = edge.confidence
     assert found == {name: links for name, (_, links) in SHARED_USES.items()}
+
+
+ANEW = """from typing import Any, overload
+
+
+class A:
+    def __init__(self, x): ...
+    def strip(self): ...
+    def keys(self): ...
+
+
+@overload
+def over(x: int) -> A: ...
+@overload
+def over(x: str) -> A: ...
+def over(x) -> A | Any: ...
+def wide(x) -> A | Any: ...
+
+
+"""
+STRIP = {"A.strip": 0.8}
+ANEW_USES = {
+    "set anew": ("def use(x: str | A):\n    x = A(x)\n    x.strip()\n", STRIP),
+    "set anew where it is a text": ("def use(x: str | A):\n    if isinstance(x, str):\n        x = A(x)\n    x.strip()\n", STRIP),
+    "a dict or ours": ("def use(x: dict | A):\n    x = A(x)\n    x.keys()\n", {"A.keys": 0.8}),
+    "set anew, then from itself": ("def use(x: str | A):\n    x = A(x)\n    x = x.strip()\n    return x\n", STRIP),
+    "from itself alone": ("def use(x: str | A):\n    x = x.strip()\n    return x\n", {"A.strip": MAY_RUN}),
+    "a text again": ("def use(x: str | A):\n    x = str(x)\n    x.strip()\n", {"A.strip": MAY_RUN}),
+    "not set anew": ("def use(x: str | A): x.strip()\n", {"A.strip": MAY_RUN}),
+    "overloads": ("def use(): over(1).strip()\n", STRIP),
+    "none": ("def use(): wide(1).strip()\n", {"A.strip": MAY_RUN}),
+}
+
+
+def test_what_a_name_was_declared_to_be_does_not_count_after_it_is_set_anew(tmp_path):
+    """Nor does the wide type of a body behind ``@overload``: who calls it sees the overloads."""
+    files = {f"app{n}.py": ANEW + use for n, (use, _) in enumerate(ANEW_USES.values())}
+    graph = build_python_graph(tmp_path, files, dead_code=False)
+    found = {name: {} for name in ANEW_USES}
+    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+        path, user, _ = edge.source_id.split(":")
+        if user == "use" and edge.target_id.endswith((".strip:Method", ".keys:Method")):
+            found[[*ANEW_USES][int(path.removeprefix("app").removesuffix(".py"))]][edge.target_id.split(":")[1]] = edge.confidence
+    assert found == {name: links for name, (_, links) in ANEW_USES.items()}
