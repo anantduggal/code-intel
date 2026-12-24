@@ -1,17 +1,13 @@
-"""Create USES_TYPE edges from function/method type annotations.
+"""Create USES_TYPE edges from Python's type annotations.
 
-Pipeline stage: takes a KnowledgeGraph enriched with IMPORTS edges (Phase 4)
-and function/method nodes (Phase 3), re-parses source files with tree-sitter
-to extract parameter and return type annotations, resolves type names to
-target nodes through pipeline.type_names (as heritage resolves base classes), and
-creates USES_TYPE edges.
+Pipeline stage: takes a KnowledgeGraph enriched with IMPORTS edges (Phase 4), re-parses source files with tree-sitter to find each type
+that is written, resolves the names in it to target nodes through pipeline.type_names (as heritage resolves base classes), and creates
+USES_TYPE edges from the symbol that writes it.
 
 Edge semantics:
-  - USES_TYPE with metadata {"context": "param"} for parameter annotations
-  - USES_TYPE with metadata {"context": "return"} for return type annotations
-  - Confidence always 1.0 (structural facts)
+  - metadata {"context": ...}: "param" and "return" of a function, "field" of a class, "variable" of a function or a file
   - Generic types unwrapped: Optional[X] -> X, Union[X, Y] -> X, Y
-  - Primitive types skipped (str, int, float, bool, bytes, None, Any, type)
+  - Builtin types skipped (str, int, float, bool, bytes, None, Any, type)
 """
 
 from __future__ import annotations
@@ -23,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import tree_sitter_python
-from tree_sitter import Language, Parser
+from tree_sitter import Language, Parser, Query, QueryCursor
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -51,13 +47,14 @@ def analyze_types(
     repo_path: Path,
     changed_files: set[str] | None = None,
 ) -> KnowledgeGraph:
-    """Create USES_TYPE edges from function/method type annotations.
+    """Create USES_TYPE edges from what is written with a type: a function's parameters and result, a class's fields, and the annotated
+    variables of a function or a file. ``context`` in the edge's metadata says which: param, return, field or variable.
 
     Args:
         graph: KnowledgeGraph with nodes + IMPORTS edges from Phases 2-4.
         symbol_table: SymbolTable mapping qualified_name -> Node.
         repo_path: Absolute path to the repository root.
-        changed_files: If provided, only create edges for functions in these files.
+        changed_files: If provided, only create edges for what stands in these files.
             Unchanged files' type edges are preserved from the previous build.
 
     Returns:
@@ -65,79 +62,28 @@ def analyze_types(
     """
     # Resolution reads the whole graph: a type can be defined anywhere
     names = TypeNames(graph, repo_path)
-
-    # Cache parsed files to avoid re-parsing the same file for multiple functions
-    parsed_cache: dict[str, Any] = {}
-    definitions: dict[str, dict[tuple[str, int, int], Any]] = {}
+    written: dict[str, dict[_Place, list[tuple[str, Any]]]] = {}
     parser = Parser(PY_LANGUAGE)
-
     uses_type_count = 0
 
     for node in list(graph.iter_nodes()):  # snapshot: loop creates ExternalModule nodes
-        if node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
-            continue
-        if not node.file_path.endswith(".py"):  # annotations are read with the Python grammar only
+        if node.kind not in _WRITE_TYPES or not node.file_path.endswith(".py"):  # annotations are read with the Python grammar only
             continue
         if changed_files is not None and node.file_path not in changed_files:
             continue
-        if node.start_line is None or node.end_line is None:
-            continue
-
-        tree = _get_parsed_tree(node.file_path, repo_path, parser, parsed_cache)
-        if tree is None:
-            continue
-
-        if node.file_path not in definitions:
-            definitions[node.file_path] = _index_functions(tree.root_node)
-        func_ast = definitions[node.file_path].get((node.name, node.start_line, node.end_line))
-        if func_ast is None:
-            continue
-
+        if node.file_path not in written:
+            written[node.file_path] = _written_types(node.file_path, repo_path, parser)
+        place = None if node.kind == NodeKind.FILE else (node.name, node.start_line, node.end_line)
         wrapper = functools.partial(names.wrapper, file_path=node.file_path)
-        # Extract type names from parameters and return type
-        seen_edges: set[tuple[str, str]] = set()  # (target_id, context) dedup
-
-        # Parameter types
-        param_types = _extract_param_types(func_ast, wrapper)
-        for type_name in param_types:
-            for target_id, confidence in names.resolve(type_name, node).items():
-                if target_id == node.id:
-                    continue
-                edge_key = (target_id, "param")
-                if edge_key in seen_edges:
-                    continue
-                seen_edges.add(edge_key)
-                graph.add_edge(
-                    Edge(
-                        source_id=node.id,
-                        target_id=target_id,
-                        type=EdgeType.USES_TYPE,
-                        confidence=confidence,
-                        metadata={"context": "param"},
-                    )
-                )
-                uses_type_count += 1
-
-        # Return type
-        return_types = _extract_return_types(func_ast, wrapper)
-        for type_name in return_types:
-            for target_id, confidence in names.resolve(type_name, node).items():
-                if target_id == node.id:
-                    continue
-                edge_key = (target_id, "return")
-                if edge_key in seen_edges:
-                    continue
-                seen_edges.add(edge_key)
-                graph.add_edge(
-                    Edge(
-                        source_id=node.id,
-                        target_id=target_id,
-                        type=EdgeType.USES_TYPE,
-                        confidence=confidence,
-                        metadata={"context": "return"},
-                    )
-                )
-                uses_type_count += 1
+        seen: set[tuple[str, str]] = set()  # (target_id, context)
+        for context, type_node in written[node.file_path].get(place, ()):
+            for type_name in _extract_type_names(type_node, wrapper):
+                for target_id, confidence in names.resolve(type_name, node).items():
+                    if target_id == node.id or (target_id, context) in seen:
+                        continue
+                    seen.add((target_id, context))
+                    graph.add_edge(Edge(node.id, target_id, EdgeType.USES_TYPE, confidence, {"context": context}))
+                    uses_type_count += 1
 
     names.record_sources()
     logger.info("Type analysis complete: %d USES_TYPE edges created", uses_type_count)
@@ -146,105 +92,56 @@ def analyze_types(
 
 
 # ---------------------------------------------------------------------------
-# File parsing and function node lookup
+# What is written with a type
 # ---------------------------------------------------------------------------
 
+_WRITE_TYPES = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.FILE})
+_Place = tuple[str, int | None, int | None] | None  # a definition's name and lines; None for the file itself
+_TYPED = (
+    "(assignment type: (type) @variable) (function_definition return_type: (type) @return)"
+    " (parameters [(typed_parameter type: (type) @param) (typed_default_parameter type: (type) @param)])"
+)
 
-def _get_parsed_tree(
-    file_path: str,
-    repo_path: Path,
-    parser: Parser,
-    cache: dict[str, Any],
-) -> Any | None:
-    """Parse a file and cache the result. Returns None on error."""
-    if file_path in cache:
-        return cache[file_path]
 
+@functools.cache
+def _typed_query() -> Query:
+    return Query(PY_LANGUAGE, _TYPED)
+
+
+def _written_types(file_path: str, repo_path: Path, parser: Parser) -> dict[_Place, list[tuple[str, Any]]]:
+    """Each definition of a file, and the file itself -> what it writes with a type: (context, the type), in source order."""
     try:
-        source = read_source(repo_path / file_path)
+        root = cached_parse(parser, read_source(repo_path / file_path)).root_node
     except OSError:
-        cache[file_path] = None
+        return {}
+    if root.has_error:
+        return {}
+    found: dict[_Place, list[tuple[str, Any]]] = {}
+    captures = QueryCursor(_typed_query()).captures(root)
+    for context, type_node in sorted(((c, n) for c, nodes in captures.items() for n in nodes), key=lambda each: each[1].start_byte):
+        owner = _definition_around(type_node.parent)
+        kind = "field" if context == "variable" and owner is not None and owner.type == "class_definition" else context
+        found.setdefault(_place(owner), []).append((kind, type_node))
+    return found
+
+
+def _definition_around(node: Any) -> Any | None:
+    """The function or class that a node belongs to; None: the file."""
+    while node is not None and node.type not in ("function_definition", "class_definition"):
+        node = node.parent
+    return node
+
+
+def _place(definition: Any | None) -> _Place:
+    name = definition.child_by_field_name("name") if definition is not None else None
+    if definition is None or name is None:
         return None
-
-    tree = cached_parse(parser, source)
-    if tree.root_node.has_error:
-        cache[file_path] = None
-        return None
-
-    cache[file_path] = tree
-    return tree
-
-
-def _index_functions(root: Any) -> dict[tuple[str, int, int], Any]:
-    """Index the same top-level and class definitions in source order, once per file."""
-    result = {}
-    for child in root.children:
-        actual = child
-        if child.type == "decorated_definition":
-            definition = child.child_by_field_name("definition")
-            if definition is None:
-                continue
-            actual = definition
-
-        if actual.type == "function_definition":
-            name_node = actual.child_by_field_name("name")
-            if name_node is None:
-                continue
-            name = name_node.text.decode("utf-8", errors="replace")
-            node_start = actual.start_point[0] + 1
-            node_end = actual.end_point[0] + 1
-            result.setdefault((name, node_start, node_end), actual)
-
-        elif actual.type == "class_definition":
-            # Recurse into class body for methods
-            body = actual.child_by_field_name("body")
-            if body:
-                for key, function in _index_functions(body).items():
-                    result.setdefault(key, function)
-    return result
+    return name.text.decode("utf-8", errors="replace"), definition.start_point[0] + 1, definition.end_point[0] + 1
 
 
 # ---------------------------------------------------------------------------
 # Type annotation extraction
 # ---------------------------------------------------------------------------
-
-
-def _extract_param_types(func_node: Any, wrapper: Wrapper) -> list[str]:
-    """Extract type names from function parameter annotations.
-
-    Handles both typed_parameter (x: Type) and typed_default_parameter
-    (x: Type = default). Skips 'self' and 'cls' parameters.
-    """
-    params_node = func_node.child_by_field_name("parameters")
-    if params_node is None:
-        return []
-
-    type_names: list[str] = []
-    for child in params_node.children:
-        if child.type not in ("typed_parameter", "typed_default_parameter"):
-            continue
-
-        # Get parameter name — skip self and cls
-        name_node = child.child_by_field_name("name")
-        if name_node is not None:
-            param_name = name_node.text.decode("utf-8", errors="replace")
-            if param_name in ("self", "cls"):
-                continue
-
-        # Get the type annotation
-        type_node = child.child_by_field_name("type")
-        if type_node is not None:
-            type_names.extend(_extract_type_names(type_node, wrapper))
-
-    return type_names
-
-
-def _extract_return_types(func_node: Any, wrapper: Wrapper) -> list[str]:
-    """Extract type names from function return type annotation."""
-    return_type = func_node.child_by_field_name("return_type")
-    if return_type is None:
-        return []
-    return _extract_type_names(return_type, wrapper)
 
 
 def _extract_type_names(type_node: Any, wrapper: Wrapper) -> list[str]:

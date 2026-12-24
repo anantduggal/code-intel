@@ -143,6 +143,14 @@ def _no_settings_of_the_runner() -> Iterator[None]:
         yield
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _no_cache_of_the_user(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """A question in a project without a graph builds one in the user's cache."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("cache")))
+        yield
+
+
 MODEL_PROGRAMS = ("claude", "codex")
 FULL_PATH = os.environ.get("PATH", os.defpath)
 

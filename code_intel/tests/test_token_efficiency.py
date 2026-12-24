@@ -8,11 +8,10 @@ and that all 8 tool docstrings contain required descriptive elements.
 from __future__ import annotations
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.context import format_context
 from code_intel.mcp.tools.coupling import format_coupling
-from code_intel.mcp.tools.cypher import format_cypher
 from code_intel.mcp.tools.dead_code import format_dead_code
 from code_intel.mcp.tools.detect_changes import format_detect_changes
 from code_intel.mcp.tools.impact import format_impact
@@ -59,7 +58,7 @@ class TestHintsSuppression:
             type=EdgeType.CALLS, confidence=0.9,
         ))
 
-        adapter = KuzuAdapter(db_path)
+        adapter = GraphStore(db_path)
         adapter.init_db()
         adapter.bulk_load(graph)
         return adapter
@@ -118,7 +117,7 @@ class TestHintsSuppression:
             kind=NodeKind.FUNCTION, file_path="a.py", start_line=1,
             metadata={"dead_status": "dead", "dead_reason": "no callers"},
         ))
-        adapter = KuzuAdapter(tmp_path / "db_dc_false")
+        adapter = GraphStore(tmp_path / "db_dc_false")
         adapter.init_db()
         adapter.bulk_load(graph)
         output = format_dead_code(adapter, None, "", include_hints=False)
@@ -132,7 +131,7 @@ class TestHintsSuppression:
             kind=NodeKind.FUNCTION, file_path="a.py", start_line=1,
             metadata={"dead_status": "dead", "dead_reason": "no callers"},
         ))
-        adapter = KuzuAdapter(tmp_path / "db_dc_true")
+        adapter = GraphStore(tmp_path / "db_dc_true")
         adapter.init_db()
         adapter.bulk_load(graph)
         output = format_dead_code(adapter, None, "", include_hints=True)
@@ -148,7 +147,7 @@ class TestHintsSuppression:
             id="a.py:foo:Function", name="foo",
             kind=NodeKind.FUNCTION, file_path="a.py", start_line=1,
         ))
-        adapter = KuzuAdapter(tmp_path / "db_dtc_false")
+        adapter = GraphStore(tmp_path / "db_dtc_false")
         adapter.init_db()
         adapter.bulk_load(graph)
         # Use a nonexistent repo path so git diff returns nothing
@@ -161,7 +160,7 @@ class TestHintsSuppression:
             id="a.py:foo:Function", name="foo",
             kind=NodeKind.FUNCTION, file_path="a.py", start_line=1,
         ))
-        adapter = KuzuAdapter(tmp_path / "db_dtc_true")
+        adapter = GraphStore(tmp_path / "db_dtc_true")
         adapter.init_db()
         adapter.bulk_load(graph)
         output = format_detect_changes(adapter, "/nonexistent/repo", None, "", include_hints=True)
@@ -175,7 +174,7 @@ class TestHintsSuppression:
             id="a.py:foo:Function", name="foo",
             kind=NodeKind.FUNCTION, file_path="a.py", start_line=1,
         ))
-        adapter = KuzuAdapter(tmp_path / "db_coup_false")
+        adapter = GraphStore(tmp_path / "db_coup_false")
         adapter.init_db()
         adapter.bulk_load(graph)
         # File exists but no coupling data -> still has hints section by default
@@ -188,36 +187,10 @@ class TestHintsSuppression:
             id="a.py:foo:Function", name="foo",
             kind=NodeKind.FUNCTION, file_path="a.py", start_line=1,
         ))
-        adapter = KuzuAdapter(tmp_path / "db_coup_true")
+        adapter = GraphStore(tmp_path / "db_coup_true")
         adapter.init_db()
         adapter.bulk_load(graph)
         output = format_coupling(adapter, "a.py", "", include_hints=True)
-        assert "Next Steps" in output
-
-    # -- cypher --
-
-    def test_cypher_hints_false(self, tmp_path):
-        graph = KnowledgeGraph()
-        graph.add_node(Node(
-            id="a.py:foo:Function", name="foo",
-            kind=NodeKind.FUNCTION, file_path="a.py", start_line=1,
-        ))
-        adapter = KuzuAdapter(tmp_path / "db_cyp_false")
-        adapter.init_db()
-        adapter.bulk_load(graph)
-        output = format_cypher(adapter, "MATCH (n:CodeNode) RETURN n.id LIMIT 1", "", include_hints=False)
-        assert "Next Steps" not in output
-
-    def test_cypher_hints_true(self, tmp_path):
-        graph = KnowledgeGraph()
-        graph.add_node(Node(
-            id="a.py:foo:Function", name="foo",
-            kind=NodeKind.FUNCTION, file_path="a.py", start_line=1,
-        ))
-        adapter = KuzuAdapter(tmp_path / "db_cyp_true")
-        adapter.init_db()
-        adapter.bulk_load(graph)
-        output = format_cypher(adapter, "MATCH (n:CodeNode) RETURN n.id LIMIT 1", "", include_hints=True)
         assert "Next Steps" in output
 
 
@@ -326,7 +299,7 @@ class TestScopedContext:
             type=EdgeType.USES_TYPE, confidence=1.0,
         ))
 
-        adapter = KuzuAdapter(db_path)
+        adapter = GraphStore(db_path)
         adapter.init_db()
         adapter.bulk_load(graph)
         return adapter
@@ -375,7 +348,7 @@ class TestScopedContext:
             type=EdgeType.STEP_IN_PROCESS, confidence=1.0,
         ))
 
-        adapter = KuzuAdapter(db_path)
+        adapter = GraphStore(db_path)
         adapter.init_db()
         adapter.bulk_load(graph)
         return adapter
@@ -608,7 +581,7 @@ class TestScopedDeadCode:
                 metadata={"dead_status": "suspected", "dead_reason": "entry point exemption"},
             ))
 
-        adapter = KuzuAdapter(db_path)
+        adapter = GraphStore(db_path)
         adapter.init_db()
         adapter.bulk_load(graph)
         return adapter
@@ -668,21 +641,15 @@ class TestToolDescriptions:
     """Verify all 8 tool docstrings contain enriched content markers."""
 
     def _get_tool_docstrings(self) -> dict[str, str]:
-        """Extract tool docstrings from app.py source using AST.
-
-        The cypher tool uses an f-string docstring (for schema injection),
-        which the AST parser sees as a JoinedStr rather than a Constant.
-        For cypher, we extract the raw f-string text from source instead.
-        """
+        """Extract tool docstrings from app.py source using AST."""
         import ast
-        import re
         from pathlib import Path
 
         app_path = Path(__file__).parent.parent / "explorer" / "app.py"
         source = app_path.read_text()
         tree = ast.parse(source)
 
-        # The core tools (search, callers, impact, context, cypher) carry short descriptions instead: see
+        # The core tools (search, callers, impact, context, sql) carry short descriptions instead: see
         # test_tool_surface.py. The long-form contract below still holds for the opt-in tools.
         tool_names = {"query", "detect_changes", "diff_impact", "dead_code", "coupling"}
         docstrings: dict[str, str] = {}
@@ -692,14 +659,6 @@ class TestToolDescriptions:
                 doc = ast.get_docstring(node)
                 if doc:
                     docstrings[node.name] = doc
-                elif node.name == "cypher":
-                    # f-string docstring: extract from source lines
-                    func_source = ast.get_source_segment(source, node)
-                    if func_source:
-                        # Find content between f""" and """
-                        match = re.search(r'f"""(.*?)"""', func_source, re.DOTALL)
-                        if match:
-                            docstrings["cypher"] = match.group(1).strip()
         return docstrings
 
     def test_all_seven_tools_have_docstrings(self):

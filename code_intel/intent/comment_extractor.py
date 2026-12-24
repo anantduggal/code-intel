@@ -2,7 +2,7 @@
 
 Parses Python files for inline ``#`` comments using tree-sitter, merges
 consecutive comment lines, filters trivial annotations, maps comments to
-enclosing symbols via KuzuDB, and batch-upserts IntentRecords to Pinecone.
+enclosing symbols in the graph, and batch-upserts IntentRecords to Pinecone.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from typing import Any
 import tree_sitter_python
 from tree_sitter import Language, Parser
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.intent.models import IntentRecord
 from code_intel.intent.store import IntentStore
 from pipeline.scan import read_file
@@ -49,25 +49,25 @@ _ANNOTATION_PREFIXES = ["TODO", "FIXME", "HACK", "NOTE"]
 
 def extract_comments(
     repo_path: Path,
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     store: IntentStore,
     file_paths: list[str] | None = None,
 ) -> int:
     """Extract inline comments from Python files and upsert to Pinecone.
 
     Pipeline:
-    1. Get file list from KuzuDB graph or use provided paths
+    1. Get file list from the graph or use provided paths
     2. Parse each file with tree-sitter for ``comment`` nodes
     3. Merge consecutive comment lines into single records
     4. Filter trivial comments (license, bare TODO, pragma, etc.)
-    5. Map each comment to its enclosing symbol via KuzuDB
+    5. Map each comment to its enclosing symbol in the graph
     6. Tag annotation types (TODO, FIXME, HACK, NOTE)
     7. Git blame for commit SHA provenance
     8. Build IntentRecords and batch upsert
 
     Args:
         repo_path: Absolute path to the repository root.
-        adapter: KuzuAdapter for symbol lookup.
+        adapter: GraphStore for symbol lookup.
         store: IntentStore for Pinecone upsert.
         file_paths: Optional list of file paths to process. If None, queries graph.
 
@@ -126,10 +126,10 @@ def extract_comments(
     return total
 
 
-def _get_python_files_from_graph(adapter: KuzuAdapter) -> list[str]:
+def _get_python_files_from_graph(adapter: GraphStore) -> list[str]:
     """Get all Python file paths from the structural graph."""
     try:
-        rows: list[list[Any]] = adapter.query("MATCH (n:CodeNode) WHERE n.kind = 'File' AND n.file_path ENDS WITH '.py' RETURN n.file_path")
+        rows = adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File' AND ends_with(file_path, '.py')")
         return [row[0] for row in rows if row[0]]
     except Exception as exc:  # noqa: BLE001 - best effort: with no file list there are no comments to mine
         logger.warning("Failed to query Python files from graph: %s", exc)
@@ -262,21 +262,19 @@ def _detect_annotation_type(text: str) -> str:
     return ""
 
 
-def _find_enclosing_symbol(adapter: KuzuAdapter, file_path: str, line: int) -> str | None:
+def _find_enclosing_symbol(adapter: GraphStore, file_path: str, line: int) -> str | None:
     """Find the most specific enclosing symbol for a given line.
 
-    Queries KuzuDB for the smallest-range Function/Method/Class that
+    Asks the graph for the smallest-range Function/Method/Class that
     contains the given line number.
 
     Returns:
         Symbol ID or None if at module level.
     """
     try:
-        rows: list[list[Any]] = adapter.query(
-            "MATCH (s:CodeNode) "
-            "WHERE s.file_path = $path AND s.start_line <= $line AND s.end_line >= $line "
-            "AND s.kind IN ['Function', 'Method', 'Class'] "
-            "RETURN s.id ORDER BY (s.end_line - s.start_line) ASC, s.id LIMIT 1",
+        rows = adapter.query(
+            "SELECT id FROM CodeNode WHERE file_path = :path AND start_line <= :line AND end_line >= :line "
+            "AND kind IN ('Function', 'Method', 'Class') ORDER BY end_line - start_line, id LIMIT 1",
             {"path": file_path, "line": line},
         )
         return rows[0][0] if rows else None

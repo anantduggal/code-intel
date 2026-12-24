@@ -18,6 +18,8 @@ PROMISES = frozenset({"Promise", "PromiseLike"})
 ARRAY_CALLBACKS = frozenset({
     "every", "filter", "find", "findIndex", "findLast", "findLastIndex", "flatMap", "forEach", "map", "some", "sort", "toSorted",
 })  # fmt: skip
+#: The methods that read an array and leave it as it is, or only in another order.
+ARRAY_READS = ARRAY_CALLBACKS | {"at", "concat", "entries", "includes", "indexOf", "join", "keys", "slice", "values"}
 ARRAY_ELEMENT = frozenset({"at", "find", "findLast", "pop", "shift"})
 ARRAY_SAME = frozenset({
     "concat", "copyWithin", "fill", "filter", "reverse", "slice", "sort", "splice", "toReversed", "toSorted", "toSpliced", "with",
@@ -27,6 +29,14 @@ ARRAY_SAME = frozenset({
 MAP_CALLBACKS = frozenset({"forEach"})
 MAP_VALUE = frozenset({"get", "getOrInsert", "getOrInsertComputed"})
 MAP_SAME = frozenset({"set"})
+
+# Functions of the platform that read an object they are given and write nothing on it; the second ones give back what it holds, so that
+# an object in it goes on. The same test calls each one in Node. (https://tc39.es/ecma262, https://webidl.spec.whatwg.org/#idl-dictionaries)
+ONLY_READ = frozenset({
+    "Array.isArray", "Boolean", "Headers", "JSON.stringify", "Object.hasOwn", "Object.keys", "Request", "Response", "String", "URLSearchParams",
+    "structuredClone",
+})  # fmt: skip
+GIVE_WHAT_IT_HOLDS = frozenset({"Object.entries", "Object.freeze", "Object.values"})
 
 # Functions that write members of the object given as their first argument.
 WRITES_FIRST_ARGUMENT = frozenset(

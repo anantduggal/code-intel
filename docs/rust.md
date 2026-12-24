@@ -47,12 +47,17 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   `BTreeMap::new()`, `HashSet::new()`), the first `v.push(x)`, `insert(..)` or `entry(k)` gives the element, key and
   value types, as rust-analyzer infers them, so `v.iter()` and closures over the elements resolve further down.
   A type written on the `let` is never replaced.
+- **Awaiting a value** uses the output of its resolved standard `IntoFuture` or `Future` implementation.
+  Awaiting an async function once yields its declared return type, even when that type can itself be awaited.
+  For an async block the tail expression supplies the output. Pinning or boxing a future preserves it.
 - **A block's value is its last expression, read with the block's own `let`s:** so a closure such as
   `|| { let mut c = dir.command(); c.set(); c }`, or `let made = { let c = make(); c };`, gives `c`'s type to what
   calls it or reads it.
 - **Generic and trait-object receivers** (`T: Trait`, `impl Trait`, `dyn Trait`) link to the trait's declaration of
-  the method, with `metadata.dispatch = "trait"`, as rust-analyzer does. Ask `impact` on the trait method to reach
-  those callers.
+  the method, with `metadata.dispatch = "trait"`, as rust-analyzer does. Such a call may run each impl, so `callers`,
+  `impact` and `trace` of an impl's method show it as possible, in one step, also when only one impl is known: a macro,
+  an impl for a type parameter or another crate can add one. `metadata.dispatches` and `dispatches_open` mark the
+  trait's method.
 - **Function items** can receive methods from blanket implementations constrained by a callable
   trait and from traits that extend those implementations. The receiver must resolve to a function
   and the argument count must match. A unique visible candidate stays possible (0.5) because

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.agent.augmentation import _NAMES_FILE, augment_tool_call, symbol_words
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.tests.shop_fixture import build_shop_repo
 from search.build import NAMES_FILE
 
@@ -23,7 +23,7 @@ GENERIC_GREP = ["TODO", "import os", "def test_", "return None", "print(", "logg
 @pytest.fixture()
 def repo(tmp_path: Path) -> Path:
     repo, index_dir, graph = build_shop_repo(tmp_path)
-    adapter = KuzuAdapter(index_dir / "graph.db")
+    adapter = GraphStore(index_dir / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     adapter.close()
@@ -81,12 +81,12 @@ def test_an_index_without_names_keeps_the_old_behaviour(repo):
     assert _hook(repo, "Grep", pattern="apply_discount") is not None
 
 
-def test_a_gated_out_call_imports_neither_kuzu_nor_pandas(repo):
+def test_a_gated_out_call_imports_neither_pyarrow_nor_pandas(repo):
     code = (
         "import json, sys\n"
         "from code_intel.agent.augmentation import augment_tool_call\n"
         f"out = augment_tool_call({{'tool_name': 'Bash', 'tool_input': {{'command': 'git status'}}}}, {str(repo)!r})\n"
-        "print(json.dumps({'out': out, 'heavy': sorted(m for m in ('kuzu', 'pandas', 'bm25s') if m in sys.modules)}))\n"
+        "print(json.dumps({'out': out, 'heavy': sorted(m for m in ('pyarrow', 'pandas', 'bm25s') if m in sys.modules)}))\n"
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                          cwd=Path(__file__).resolve().parents[2])

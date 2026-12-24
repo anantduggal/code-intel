@@ -37,16 +37,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# The words that TypeScript lets stand before a declaration or a class member.
+_TS_MODIFIERS = r"((export|default|declare|abstract|async|public|private|protected|static|override|readonly|accessor|get|set)\s+)*"
+
+
 def _def_patterns(name: str) -> list[re.Pattern[str]]:
     n = re.escape(name)
     return [
         re.compile(rf"^\s*(async\s+)?def\s+{n}\b"),
         re.compile(rf"^\s*class\s+{n}\b"),
-        re.compile(rf"^\s*{n}\s*(:[^=]+)?="),  # constants, aliases
-        re.compile(rf"^\s*(export\s+)?(default\s+)?(async\s+)?(function\*?|class|interface|type|enum|const|let|var)\s+{n}\b"),
+        re.compile(rf"^\s*{_TS_MODIFIERS}{n}\s*(:[^=]+)?="),  # constants, aliases, TS class fields
+        re.compile(rf"^\s*{_TS_MODIFIERS}(function\*?|class|interface|type|enum|const|let|var)\s+{n}\b"),
         re.compile(rf"^\s*func\s+(\([^)]*\)\s*)?{n}\b"),  # Go functions / methods
         re.compile(rf"^\s*(type\s+)?{n}\s+(struct|interface)\b"),  # Go types
-        re.compile(rf"^\s*(public|private|protected|static|readonly|async|\s)*{n}\s*[(<]"),  # TS methods
+        re.compile(rf"^\s*{_TS_MODIFIERS}\*?\s*{n}\s*[(<]"),  # TS methods
     ]
 
 

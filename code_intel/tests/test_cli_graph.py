@@ -27,9 +27,9 @@ def shop(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def adapter(shop):
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
-    a = KuzuAdapter(shop[1])
+    a = GraphStore(shop[1])
     a.init_db(read_only=True)
     return a
 
@@ -42,7 +42,7 @@ def run(shop, *args: str):
 def run_json(shop, *args: str):
     res = run(shop, *args, "--json")
     assert res.exit_code == 0, res.output
-    return json.loads(res.output)
+    return json.loads(res.stdout)
 
 
 # -- diff parsing ------------------------------------------------------------------------------------------
@@ -130,11 +130,11 @@ def many_runs(tmp_path_factory):
 
 def test_the_best_of_many_definitions_is_chosen_from_all_of_them(many_runs):
     from code_intel.cli_graph.resolve import resolve
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.mcp.resolve import resolve_symbol
     from code_intel.mcp.serving import ServingGraph
 
-    with KuzuAdapter(many_runs[1]) as adapter:
+    with GraphStore(many_runs[1]) as adapter:
         adapter.init_db(read_only=True)
         for name in ("run", "RUN"):
             found = resolve(adapter, name)
@@ -147,7 +147,7 @@ def test_the_best_of_many_definitions_is_chosen_from_all_of_them(many_runs):
 
 def test_a_name_that_two_classes_have_is_not_clear_however_many_methods_share_it(tmp_path):
     from code_intel.cli_graph.resolve import resolve
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
     g = KnowledgeGraph()
     first, second = "app/one.py:Job:Class", "app/two.py:Job:Class"
@@ -156,7 +156,7 @@ def test_a_name_that_two_classes_have_is_not_clear_however_many_methods_share_it
         path, _, kind = node_id.split(":")
         g.add_node(Node(id=node_id, name="Job", kind=NodeKind(kind), file_path=path, start_line=1, end_line=2))
     load_graph_db(g, tmp_path / "graph.db")
-    with KuzuAdapter(tmp_path / "graph.db") as adapter:
+    with GraphStore(tmp_path / "graph.db") as adapter:
         adapter.init_db(read_only=True)
         found = resolve(adapter, "Job")
     assert found.node_id is None and [c["id"] for c in found.candidates[:2]] == [first, second]
@@ -200,7 +200,7 @@ def test_callers_are_who_calls_it_and_the_rest_only_refer_to_it(tmp_path):
     assert ({c["id"] for c in data["callers"]}, data["count"]) == ({file, call, both}, 3)
     assert {c["id"] for c in data["references"]} == {store, api, sub}
     text = CliRunner().invoke(cli, ["callers", "make", "--db", db]).stdout
-    calling, referring = text.split("3 refer to it without calling it")
+    calling, referring = text.split("3 refer to it in other ways")
     assert "3 callers" in calling and "store" not in calling
     assert "store" in referring and "both" not in referring
 
@@ -216,7 +216,7 @@ def test_each_table_of_a_class_s_dependents_says_what_its_last_column_is(tmp_pat
     ):  # fmt: skip
         graph.add_edge(Edge(source_id=source, target_id=target, type=how, confidence=1.0))
     db = str(load_graph_db(graph, tmp_path / "graph.db"))
-    calling, referring = CliRunner().invoke(cli, ["callers", "Cart", "--db", db]).stdout.split("1 refer to it without calling it")
+    calling, referring = CliRunner().invoke(cli, ["callers", "Cart", "--db", db]).stdout.split("1 refer to it in other ways")
     assert "calls" in calling and "refers to" not in calling
     assert "refers to" in referring and "calls" not in referring
 
@@ -276,14 +276,13 @@ def test_missing_graph_is_a_clean_error(tmp_path):
 def test_a_fully_dotted_method_path_resolves(tmp_path):
     """`pkg.mod.Class.method` is stored as `pkg.mod:Class.method`; the split point is found, the package may be left out."""
     from code_intel.cli_graph.resolve import resolve
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.tests.graph_fixture import build_python_graph, write_repo
 
     files = {"src/shop/__init__.py": "", "src/shop/cart.py": "class Cart:\n    def add_item(self, x):\n        return x\n"}
     root = write_repo(tmp_path / "repo", files)
-    a = KuzuAdapter(tmp_path / "g.db")
+    a = GraphStore(tmp_path / "g.db")
     a.init_db()
-    a.drop_and_recreate()
     a.bulk_load(build_python_graph(root, files))
     want = "src/shop/cart.py:Cart.add_item:Method"
     for typed in ("Cart.add_item", "src.shop.cart.Cart.add_item", "shop.cart.Cart.add_item"):

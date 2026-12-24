@@ -3,11 +3,9 @@
 A fresh install must work on every Python that ``requires-python`` admits, so the
 pins below must not drift silently:
 
-- ``kuzu`` ships wheels for cp311-cp313 only (0.11.3, the last release), so the
-  Python range is capped and the version is pinned exactly.
 - ``mcp`` 2.x removed ``mcp.server.fastmcp``, which the server imports.
 
-And a licence gate: code-intel is MIT, so nothing GPL-family may be in the core install
+And a licence gate: code-intel is MIT + NO CLAUDE, so nothing GPL-family may be in the core install
 (the dependency closure of ``[project].dependencies``, extras excluded).
 """
 
@@ -57,13 +55,6 @@ def test_python_version_file_inside_range() -> None:
     upper = int(re.search(r"<\s*3\.(\d+)", _project()["requires-python"]).group(1))
     lower = int(re.search(r">=\s*3\.(\d+)", _project()["requires-python"]).group(1))
     assert lower <= minor < upper
-
-
-def test_kuzu_pinned_exactly_and_locked() -> None:
-    spec = _dep("kuzu")
-    m = re.fullmatch(r"kuzu==([\d.]+)", spec)
-    assert m, f"kuzu must be pinned with ==, got {spec!r}"
-    assert _locked_version("kuzu") == m.group(1)
 
 
 def test_locked_numpy_has_a_wheel_for_this_runner() -> None:

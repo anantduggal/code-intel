@@ -1,6 +1,8 @@
 # 0014. The explorer reads the graph through the read-only bridge, lays it out in the browser, and ships built
 
-**Status:** Accepted (`d482d41`, `b2e0146`, `1ba469c`, `6931986`).
+**Status:** Accepted (`d482d41`, `b2e0146`, `1ba469c`, `6931986`). Since
+[0155](0155-the-graph-is-stored-in-sqlite.md) the page sends no queries. The layout and the stars are replaced by
+[0167](0167-the-explorer-is-one-drawing-that-answers-three-questions.md).
 
 ## Context
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ from code_intel.advanced.budget import estimate_tokens
 from code_intel.advanced.mcp import register_advanced_tools
 from code_intel.advanced.overview import Place, format_overview, overview
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.models import Edge, Node
 from code_intel.tests.graph_fixture import build_python_graph
 
@@ -68,7 +69,7 @@ def shop_db(tmp_path_factory) -> Path:
             graph.add_edge(Edge(member, cid, EdgeType.MEMBER_OF))
     db = root / "repo" / ".code-intel" / "graph.db"
     db.parent.mkdir(parents=True, exist_ok=True)
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db()
     adapter.bulk_load(graph)
     del adapter
@@ -76,8 +77,8 @@ def shop_db(tmp_path_factory) -> Path:
 
 
 @pytest.fixture(scope="module")
-def adapter(shop_db) -> KuzuAdapter:
-    a = KuzuAdapter(shop_db)
+def adapter(shop_db) -> GraphStore:
+    a = GraphStore(shop_db)
     a.init_db(read_only=True)
     return a
 
@@ -175,13 +176,15 @@ def test_json_holds_every_section(adapter):
     assert data["entry_points"][0]["id"] == CART_TOTAL and data["tested_by"] == {"name": "tests", "uses": 7, "files": 1}
 
 
-def test_the_cli_and_the_mcp_tool_give_the_answer_the_function_gives(adapter, shop_db):
+def test_the_cli_and_the_mcp_tool_give_the_answer_the_function_gives(adapter, shop_db, tmp_path):
     from code_intel.advanced.cli import overview_cmd
 
+    db = shutil.copytree(shop_db.parent, tmp_path / "by-hand") / shop_db.name  # in the project's folder it would be built again
+
     text = format_overview(overview(adapter, "shop/core"))
-    cli = CliRunner().invoke(overview_cmd, ["shop/core", "--db", str(shop_db)])
+    cli = CliRunner().invoke(overview_cmd, ["shop/core", "--db", str(db)])
     assert (cli.exit_code, cli.output) == (0, text + "\n")
-    assert CliRunner().invoke(overview_cmd, ["carts", "--db", str(shop_db)]).exit_code == 2
+    assert CliRunner().invoke(overview_cmd, ["carts", "--db", str(db)]).exit_code == 2
 
     tools = {}
 

@@ -1,0 +1,2 @@
+In TypeScript and JavaScript, a method that others take the place of has the mark `dispatches`, and each method that may run for it is linked to
+it (IMPLEMENTS, confidence 0.9), over several steps and where a class inherits it.

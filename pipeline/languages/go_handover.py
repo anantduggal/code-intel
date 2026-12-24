@@ -1,7 +1,7 @@
 """Where Go code hands a value over as an interface: `return &NotFound{}` as an `error`, `serve(store)` for a `Store`.
 
 The place stops compiling when the type no longer has the methods the interface asks for, so it depends on each of them:
-a REFERENCES link to the method, and to the interface's own, with the interface in ``via_interface``. The places are
+a REFERENCES link to the method, and to the interface's own, with the interface in ``via_interface``, for each place. The places are
 those where the language assigns a value to a type (Go spec, "Assignability"), asserts one or satisfies a constraint. An
 interface of another module is left out, unless it is the standard library's: its methods cannot be seen.
 """
@@ -27,7 +27,7 @@ class Handover:
     def __init__(self, walker: _CallWalker) -> None:
         self.w, self.p = walker, walker.p
         self._results: list[tuple[GoType | None, ...]] = []  # of the functions being walked, innermost last
-        self._done: set[tuple[str, str]] = set()  # (user, method)
+        self._done: set[tuple[str, str, int]] = set()  # (user, method, the byte where the place begins)
 
     def visit(self, n, user: str) -> None:
         look = self._PLACES.get(n.type)
@@ -57,8 +57,8 @@ class Handover:
         for name in self.p.method_set(wanted):
             offered, asked = self.w.meant(given, name), self.w.meant(wanted, name)
             for method, sure, _twin in [*offered, *asked] if offered != asked else ():
-                if (user, method) not in self._done:
-                    self._done.add((user, method))
+                if (user, method, n.start_byte) not in self._done:
+                    self._done.add((user, method, n.start_byte))
                     certain = 0.8 if sure and (not twin or any(method == m for m, _sure, _twin in asked)) else 0.5
                     twin_of = {"build_twin": True} if certain < 0.8 else {}
                     self.w.method_reference(user, method, certain, n, via_interface=via, **twin_of)

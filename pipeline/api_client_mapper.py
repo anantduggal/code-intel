@@ -14,7 +14,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from code_intel.constants import INSIDE, SET_BASES, UNLISTED_CLIENTS, EdgeType, NodeKind
+from code_intel.constants import INSIDE, LOADS, SET_BASES, UNLISTED_CLIENTS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.frameworks.route_match import ANY, OWN_TEXT, Route, RouteTable, path_parts, segment_score
@@ -23,12 +23,13 @@ logger = logging.getLogger(__name__)
 
 TIER = "request"  # of the CALLS links drawn here
 
-_NOTES = (UNLISTED_CLIENTS, SET_BASES, INSIDE)
+_NOTES = (UNLISTED_CLIENTS, SET_BASES, INSIDE, LOADS)
 _FRONTEND = "frontend/"  # where the TS stages put a frontend beside the repository
 _COMPUTED = ":param"  # a computed part of an address, as url_path shows it
 _HOST_RE = re.compile(r"(?:https?:)?//([^/?#]*)")
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "[::1]"})  # this machine (RFC 6761, 6.3): which service, the port says at best
 _MAX_POSSIBLE = 3  # routes that a call may reach; more say nothing
+_POSSIBLE = 0.6
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ class Request:
     column: int  # requests on one line may differ in their host only
     caller: str  # the id of the function that sends it, or of the file
     settable: tuple[str, ...] = ()  # the clients whose base address, set later, would be this request's
+    unsure: tuple[str, ...] = ()  # "address", "method": it is read from an object that may hold another one when the request is sent
 
 
 def place_requests(
@@ -116,6 +118,8 @@ def _node(request: Request) -> Node:
         metadata["open_start"] = True
     if request.settable:
         metadata["settable"] = list(request.settable)
+    if request.unsure:
+        metadata["unsure"] = list(request.unsure)
     return Node(
         id=f"apicall:{request.method}:{address.path}:{request.file.removeprefix('frontend/')}:{request.line}:{request.column}",
         name=f"{request.method} {address.host or ''}{address.path}",
@@ -162,6 +166,9 @@ def match_api_calls(graph: KnowledgeGraph) -> int:
         call = {key: value for key, value in (node.metadata or {}).items() if key != "matched"}
         address = _address(node, by_any if (sender := files.get(node.file_path)) is not None and sender.is_test else by_app)
         found = _reached(routes, call["http_method"], address) if address.host is None else []
+        if unsure := call.get("unsure", ()):  # what the code says stays possible, and beside it the routes of the other methods
+            others = _reached(routes, "ANY", address) if "method" in unsure and address.host is None else []
+            found = [(endpoint, _POSSIBLE) for endpoint in dict.fromkeys(endpoint for endpoint, _ in [*found, *others])]
         node.metadata = {**call, "matched": bool(found)} if address.host is None else call
         for endpoint, sure in found:
             links.append(Edge(source_id=node.id, target_id=endpoint, type=EdgeType.CALLS_ENDPOINT, confidence=sure))
@@ -203,7 +210,7 @@ def _handlers(request: Node, handlers: list[str], sure: float, open_start: bool,
     if len(own) == 1:
         return [(own[0], sure)]
     several = own or handlers
-    return [(handler, 0.6) for handler in several] if len(several) <= _MAX_POSSIBLE else []
+    return [(handler, _POSSIBLE) for handler in several] if len(several) <= _MAX_POSSIBLE else []
 
 
 def _runs(request: Node, handler: str, sure: float) -> Edge:
@@ -240,7 +247,7 @@ def _reached(routes: RouteTable[_Endpoint], method: str, address: Address) -> li
     if len(best) == 1 and read and not best[0].open_prefix and all(map(_in_place, best[0].parts, asked)):
         return [(best[0].id, 0.85 if address.computed else 0.95)]
     possible = [route for route in best if OWN_TEXT in _fits(route, asked)]
-    return [(route.id, 0.6) for route in possible] if len(possible) <= _MAX_POSSIBLE else []
+    return [(route.id, _POSSIBLE) for route in possible] if len(possible) <= _MAX_POSSIBLE else []
 
 
 def _in_place(want: str, got: str) -> bool:

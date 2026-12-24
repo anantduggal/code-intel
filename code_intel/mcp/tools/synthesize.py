@@ -14,7 +14,7 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
 from code_intel.agent.setup import leads_out
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.synthesis.assembler import assemble_context
 from code_intel.synthesis.index import FEATURES_DIR, FeatureIndex
 from code_intel.synthesis.store import FeatureStore, write_feature_doc
@@ -23,12 +23,12 @@ from code_intel.synthesis.synthesizer import DEFAULT_MODEL, synthesize_feature
 logger = logging.getLogger(__name__)
 
 
-def register_synthesize_tool(mcp: FastMCP, adapter: KuzuAdapter) -> None:
+def register_synthesize_tool(mcp: FastMCP, adapter: GraphStore) -> None:
     """Register the synthesize_feature tool on the given MCP server.
 
     Args:
         mcp: The FastMCP server instance.
-        adapter: KuzuAdapter for Cypher graph queries.
+        adapter: The stored graph.
     """
 
     @mcp.tool()

@@ -103,19 +103,18 @@ def make_shop_pr_repo(root: Path) -> Path:
 
 
 def build_head_db(root: Path, db_dir: Path):
-    """Build the head-side graph, commit the head, and load the graph into a Kuzu DB; return the DB path."""
+    """Build the head-side graph, commit the head, and load the graph into a store; return its path."""
     graph = build_python_graph(root, HEAD_FILES)
     git(root, "commit", "-q", "-am", "feature: discounted prices")
     return load_graph_db(graph, db_dir / "graph.db")
 
 
 def load_graph_db(graph, db_path: Path) -> Path:
-    """Load *graph* into a fresh Kuzu DB at *db_path* (its folder must exist); return the path."""
-    from code_intel.db import KuzuAdapter
+    """Load *graph* into a new store at *db_path* (its folder must exist); return the path."""
+    from code_intel.db import GraphStore
 
-    adapter = KuzuAdapter(db_path)
+    adapter = GraphStore(db_path)
     adapter.init_db()
-    adapter.drop_and_recreate()
     adapter.bulk_load(graph)
     del adapter  # closes the DB, so the CLI under test can open it
     return db_path

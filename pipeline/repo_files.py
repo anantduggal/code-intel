@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import ParamSpec, TypeVar
 
 from pipeline.file_state import MIXED, UNREAD, FileState, file_state
-from pipeline.scan import Scanner, files_named, leads_out
+from pipeline.scan import Scanner, files_named, leads_out, tracked_files
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -87,6 +87,10 @@ class RepoReads:
     late: set[Path] = field(default_factory=set)  # of the files in ``states``, those that changed or came after that
     at_start: Mapping[str, FileState] | None = None  # by graph path, what an update found when it looked for changes
     folders: dict[str, str] = field(default_factory=dict)  # folder that no scan lists -> its state, see `look_in`
+    unparsed: set[Path] = field(default_factory=set)  # the Python files that have a syntax error
+    as_before: dict[str, FileState | None] = field(
+        default_factory=dict
+    )  # by graph path, those read as an earlier build read them, if any did
 
     def includes(self, path: str, in_git: bool = True) -> bool:
         return any(notes.asks_whether_exists(path, in_git) for notes in (self.links, self.whole_graph))
@@ -164,6 +168,12 @@ def look_for(*names: str, endings: Iterable[str] = ()) -> None:
     notes = _notes()
     notes.names.update(map(folded, names))
     notes.endings.update(endings)
+
+
+def all_files(root: Path) -> list[str]:
+    """The files of the repository at ``root``, from the build's own list; outside a build git is asked for one."""
+    scanner = noted().scanner
+    return scanner.files(root) if scanner is not None else tracked_files(root)
 
 
 def named(root: Path, name: str) -> list[Path]:

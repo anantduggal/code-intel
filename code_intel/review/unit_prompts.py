@@ -116,11 +116,12 @@ NO_EVIDENCE = "Nothing from code-intel is shown for this finding: judge from the
 #: the change's removed lines
 NO_BASE_BODY = "(not shown: the unit is new, or its old lines are only the change's removed lines)"
 
+#: The description's part never holds one: the author's words are for the step after the search (:mod:`code_intel.review.accepted`).
 UNIT_PROMPT = """You review ONE unit of a pull request: {unit}. Decide whether this change introduces a bug in this \
 unit, or through it in code that uses it.
 
 The pull request's description:
-{description}
+(none given)
 
 The change to this unit (its hunks, head line numbers):
 {diff}
@@ -201,7 +202,6 @@ def unit_prompt(
     unit: str,
     diff: str,
     body: str,
-    description: str,
     callers: str | None,
     callees: str | None,
     tests: str | None,
@@ -225,7 +225,6 @@ def unit_prompt(
     questions = "\n".join(f"{n}. {text}" for n, (_, text) in enumerate(UNIT_QUESTIONS, 1))
     return UNIT_PROMPT.format(
         unit=unit,
-        description=description.strip() or "(none given)",
         diff=diff,
         body=body,
         context=context,
