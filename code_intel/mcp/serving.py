@@ -122,7 +122,8 @@ class ServingGraph:
         self.constructs = {(a, b) for a, b in built}
         links = db.query("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'IMPLEMENTS' RETURN a.id, b.id, r.confidence")
         ends = sorted({i for link in links for i in link[:2]})
-        self.fits = HeldFits(StoredFits(db).marks(ends) if ends else {}, [(a, b, sure) for a, b, sure in links])
+        marks, others = StoredFits(db).marked(ends) if ends else ({}, frozenset())
+        self.fits = HeldFits(marks, [(a, b, sure) for a, b, sure in links], others)
 
     def _row(self, index: int) -> Row:
         # The starting symbol of a query may have been reached as a neighbour

@@ -5,7 +5,8 @@ Such a call is stored as one certain link to the method M that the interface dec
 has an IMPLEMENTS link into G. Each method that a type has for M has an IMPLEMENTS link into G too, and no mark.
 
 So "the caller of M may run X" is read from two links and is ONE step. It is sure only where the build says that nobody else can
-fit: a single link into G, of confidence 1.0. Any other step is only possible. A store of links says what its links are
+fit: a single link into G, of confidence 1.0, and no mark ``dispatches_open`` on G (others can fit that the build does not know,
+though each link into G is sure). Any other step is only possible. A store of links says what its links are
 (``Fits``); nothing else about the rule depends on the store.
 
 Every search asks ``groups_through`` and goes through G: a call counts once, and so does a method. Never list each caller
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from code_intel.db import KuzuAdapter
 
 DISPATCHES = "dispatches"
+OTHERS_FIT = "dispatches_open"
 #: The links into M that lead to what it may run: a call, and M given as a value (``s.Load`` without a call).
 _PASSED_ON = (EdgeType.CALLS, EdgeType.REFERENCES)
 
@@ -35,7 +37,7 @@ class Fit(NamedTuple):
     source: str
     target: str
     marked: bool  # the source carries one too
-    confidence: float
+    confidence: float  # that no other can fit; MAY_RUN at most where the target says that others can
 
 
 class Fits(Protocol):
@@ -187,8 +189,12 @@ class StoredFits:
 
     def marks(self, ids: Collection[str]) -> dict[str, str]:
         """See :meth:`Fits.marks`."""
+        return self.marked(ids)[0]
+
+    def marked(self, ids: Collection[str]) -> tuple[dict[str, str], frozenset[str]]:
+        """The marks of ``ids``, and those of them for which others can fit that the build does not know."""
         rows = self._query("MATCH (n:CodeNode) WHERE n.id IN $ids RETURN n.id, n.metadata", {"ids": list(ids)})
-        return {i: mark for i, metadata in rows if (mark := _mark(metadata))}
+        return _marked((i, _mark(metadata)) for i, metadata in rows)
 
     def implements(self, ids: Collection[str], *, into: bool) -> list[Fit]:
         """See :meth:`Fits.implements`."""
@@ -197,32 +203,54 @@ class StoredFits:
             "AND r.type = 'IMPLEMENTS' RETURN a.id, b.id, a.metadata, b.metadata, r.confidence",
             {"ids": list(ids)},
         )
-        return [Fit(a, b, _mark(of_a) is not None, sure if sure is not None else MAY_RUN) for a, b, of_a, of_b, sure in rows if _mark(of_b)]
+        return [Fit(a, b, _mark(of_a) is not None, _only(sure, mark.others)) for a, b, of_a, of_b, sure in rows if (mark := _mark(of_b))]
 
 
-def _mark(metadata: str | None) -> str | None:
-    """The mark in a node's metadata, which the database holds as JSON text."""
-    return json.loads(metadata).get(DISPATCHES) if metadata and DISPATCHES in metadata else None
+class _Mark(NamedTuple):
+    group: str
+    others: bool  # others can fit that the build does not know
+
+    @classmethod
+    def read(cls, metadata: Mapping[str, Any] | None) -> _Mark | None:
+        """The mark in a node's metadata: the one place that knows its keys."""
+        group = (metadata or {}).get(DISPATCHES)
+        return cls(group, bool((metadata or {}).get(OTHERS_FIT))) if group else None
+
+
+def _mark(metadata: str | None) -> _Mark | None:
+    """The same, from the JSON text that the database holds."""
+    return _Mark.read(json.loads(metadata)) if metadata and DISPATCHES in metadata else None
+
+
+def _marked(found: Iterable[tuple[str, _Mark | None]]) -> tuple[dict[str, str], frozenset[str]]:
+    marks = {i: mark for i, mark in found if mark is not None}
+    return {i: mark.group for i, mark in marks.items()}, frozenset(i for i, mark in marks.items() if mark.others)
+
+
+def _only(sure: float | None, others: bool) -> float:
+    """How sure it is that no other method fits: what the link says, unless others can fit that the build does not know."""
+    return min(sure, MAY_RUN) if sure is not None and others else sure if sure is not None else MAY_RUN
 
 
 class HeldFits:
-    """:class:`Fits` of links in memory: every mark, and the IMPLEMENTS links as (source, target, confidence)."""
+    """:class:`Fits` of links in memory: every mark, the IMPLEMENTS links as (source, target, confidence), and the marked methods
+    for which others can fit."""
 
-    def __init__(self, marks: dict[str, str], links: Iterable[tuple[str, str, float | None]]) -> None:
+    def __init__(self, marks: dict[str, str], links: Iterable[tuple[str, str, float | None]], others: Collection[str] = ()) -> None:
         self._marks = marks
         self._out: dict[str, list[Fit]] = {}
         self._into: dict[str, list[Fit]] = {}
         for a, b, sure in links if marks else ():
             if b in marks:
-                fit = Fit(a, b, a in marks, sure if sure is not None else MAY_RUN)
+                fit = Fit(a, b, a in marks, _only(sure, b in others))
                 self._out.setdefault(a, []).append(fit)
                 self._into.setdefault(b, []).append(fit)
 
     @classmethod
     def of(cls, graph: KnowledgeGraph) -> HeldFits:
         """Those of a graph."""
-        marks = {n.id: mark for n in graph.iter_nodes() if (mark := (n.metadata or {}).get(DISPATCHES))}
-        return cls(marks, ((e.source_id, e.target_id, e.confidence) for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS)))
+        marks, others = _marked((n.id, _Mark.read(n.metadata)) for n in graph.iter_nodes())
+        return cls(marks, ((e.source_id, e.target_id, e.confidence) for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS)), others)
 
     def marks(self, ids: Collection[str]) -> dict[str, str]:
         """See :meth:`Fits.marks`."""

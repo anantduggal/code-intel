@@ -54,8 +54,10 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   `|| { let mut c = dir.command(); c.set(); c }`, or `let made = { let c = make(); c };`, gives `c`'s type to what
   calls it or reads it.
 - **Generic and trait-object receivers** (`T: Trait`, `impl Trait`, `dyn Trait`) link to the trait's declaration of
-  the method, with `metadata.dispatch = "trait"`, as rust-analyzer does. Ask `impact` on the trait method to reach
-  those callers.
+  the method, with `metadata.dispatch = "trait"`, as rust-analyzer does. Such a call may run each impl, so `callers`,
+  `impact` and `trace` of an impl's method show it as possible, in one step, also when only one impl is known: a macro,
+  an impl for a type parameter or another crate can add one. `metadata.dispatches` and `dispatches_open` mark the
+  trait's method.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.
