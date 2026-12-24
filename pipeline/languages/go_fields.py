@@ -20,7 +20,7 @@ from pipeline.languages.go_parse import part
 from pipeline.languages.go_types import EitherOf, GoType, StructOf, TypeRef, embedded_name, repeated
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Iterator
 
     from tree_sitter import Node as SyntaxNode
 
@@ -39,29 +39,26 @@ class Members:
     def __init__(self) -> None:
         self.declared: dict[Name, list[tuple[str, str]]] = defaultdict(list)
 
-    def struct(self, spec: SyntaxNode, source: bytes, gf: GoFile, type_id: str, type_key: str, add: Callable[[Node], str]) -> None:
-        """The fields of a type that is declared as a struct."""
-        shape = spec.child_by_field_name("type")
-        for body in shape.named_children if shape is not None and shape.type == "struct_type" else ():
-            for decl in body.named_children:
-                if decl.type != "field_declaration":
-                    continue
-                written = decl.child_by_field_name("type")
-                names = [text(n, source) for n in decl.children_by_field_name("name")] or [embedded_name(written, source)]
-                for name in names:
-                    if name != "_":
-                        at = f"{type_id.rsplit(':', 1)[0]}.{name}"
-                        # `owner`, no DEFINES link: fields are no members to those who walk these
-                        made = _symbol(at, NodeKind.FIELD, name, decl, source, gf, {"owner": type_id}, type=written)
-                        self.declared[gf.package.import_path, type_key, name].append((add(made), gf.condition))
 
-    def value(self, name: str, spec: SyntaxNode, source: bytes, gf: GoFile, value: SyntaxNode | None, add: Callable[[Node], str]) -> None:
-        """A constant, or a variable, of the package."""
-        given = repeated(spec) if spec.type == "const_spec" else spec
-        made = _symbol(
-            f"{gf.path}:{name}", NodeKind.CONSTANT, name, spec, source, gf, {}, type=given.child_by_field_name("type"), default=value
-        )
-        self.declared[gf.package.import_path, "", name].append((add(made), gf.condition))
+def fields_of(spec: SyntaxNode, source: bytes, gf: GoFile, type_id: str) -> Iterator[Node]:
+    """The fields of a type that is declared as a struct."""
+    shape = spec.child_by_field_name("type")
+    for body in shape.named_children if shape is not None and shape.type == "struct_type" else ():
+        for decl in body.named_children:
+            if decl.type != "field_declaration":
+                continue
+            written = decl.child_by_field_name("type")
+            for name in [text(n, source) for n in decl.children_by_field_name("name")] or [embedded_name(written, source)]:
+                if name != "_":
+                    at = f"{type_id.rsplit(':', 1)[0]}.{name}"
+                    yield _symbol(at, NodeKind.FIELD, name, decl, source, gf, {"owner": type_id}, type=written)
+
+
+def value_of(name: str, spec: SyntaxNode, source: bytes, gf: GoFile, value: SyntaxNode | None) -> Node:
+    """A constant, or a variable, of the package."""
+    given = repeated(spec) if spec.type == "const_spec" else spec
+    written = given.child_by_field_name("type")
+    return _symbol(f"{gf.path}:{name}", NodeKind.CONSTANT, name, spec, source, gf, {}, type=written, default=value)
 
 
 def _symbol(

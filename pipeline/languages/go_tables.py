@@ -15,10 +15,12 @@ method: each file keeps what it asked so, and is followed again if an answer is 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 from pipeline.languages.go_types import TYPE_PARAMETER, TypeRef
@@ -27,7 +29,7 @@ if TYPE_CHECKING:
     from pipeline.languages.go import Given, GoFile, GoPackage, GoPlugin
 
 #: To be raised when the tables, or how they are spelled here, mean something else: then an update follows all files once.
-VERSION = 1
+VERSION = 3
 _ENTRIES = (
     "funcs",
     "tagged_funcs",
@@ -90,12 +92,25 @@ class Tables:
         )
 
 
+Told = tuple[str, str]  # of a package: the key of all that its entries come from, and what each of them refers to, as a text
+
+
 @dataclass
 class Compared:
     """The tables of this build, and what each entry refers to."""
 
     tables: Tables
-    refers: dict[Entry, set[Entry]]
+    told: dict[str, Told]  # by import path; the key "" is that of none
+
+    @cached_property
+    def refers(self) -> dict[Entry, set[Entry]]:
+        """Read only when an entry differs: after most edits none does."""
+        out: dict[Entry, set[Entry]] = {}
+        for path, (_key, text) in self.told.items():
+            others, of = json.loads(text)
+            entries = [(package, name) for package, name in others]
+            out |= {(path, name): {entries[i] for i in found} for name, found in of.items()}
+        return out
 
 
 def top(name: str) -> str:
@@ -165,33 +180,58 @@ class _Speller:
         return hashlib.blake2b("".join(self.out).encode("utf-8", errors="surrogatepass"), digest_size=8).hexdigest()
 
 
-def compared(plugin: GoPlugin) -> Compared:
-    """The tables as `parse` left them: before anything is worked out that waits for a question."""
-    tables, refers = Tables(), {}
+def spelled(value: Any) -> str:
+    speller = _Speller()
+    speller.spell(value)
+    return "".join(speller.out)
+
+
+def _entries_of(plugin: GoPlugin, path: str, package: GoPackage) -> tuple[dict[str, str], str]:
+    """A digest for each name of a package, and what each refers to, as `Compared.refers` reads it."""
+    said, refers = {}, {}
+    of: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> the tables and keys that say something of it
+    for table in _ENTRIES:
+        for key in getattr(package, table):
+            of[top(key)].append((table, key))
+    for name, places in of.items():
+        speller = _Speller()
+        for table, key in places:
+            held = getattr(package, table)[key]
+            speller.spell((table, key, held))
+            if table == "declared":
+                speller.spell([plugin._sigs.get(node) for node, _condition in held])
+        speller.spell(plugin._alias_keys.get(f"{path}.{name}", ()))
+        said[name], refers[name] = speller.digest(), speller.refers - {(path, name)}
+    said[""] = ""
+    others = {entry: i for i, entry in enumerate(sorted(set().union(*refers.values())))}
+    return said, json.dumps(
+        [list(others), {name: sorted(others[entry] for entry in found) for name, found in refers.items()}], separators=(",", ":")
+    )
+
+
+def compared(
+    plugin: GoPlugin, keys: Mapping[str, str], entries: Mapping[str, dict[str, str]], told: Mapping[str, Sequence[str]]
+) -> Compared:
+    """The tables as `parse` left them: before anything is worked out that waits for a question. ``keys``: of all that the entries of a
+    package come from; where the last build had the same one, its ``entries`` and what was ``told`` of them are taken over."""
+    out = Compared(Tables(), {})
+    tables = out.tables
     unsure = sorted((word, meant) for word, meant in plugin._meant.items() if "|" in word)  # see `_unalias_signatures`
     for path, package in plugin._packages.items():
-        said = tables.entries[path] = {}
-        of: dict[str, list[tuple[str, str]]] = defaultdict(list)  # name -> the tables and keys that say something of it
-        for table in _ENTRIES:
-            for key in getattr(package, table):
-                of[top(key)].append((table, key))
-        for name, places in of.items():
-            speller = _Speller()
-            for table, key in places:
-                held = getattr(package, table)[key]
-                speller.spell((table, key, held))
-                if table == "declared":
-                    speller.spell([plugin._sigs.get(node) for node, _condition in held])
-            speller.spell(plugin._alias_keys.get(f"{path}.{name}", ()))
-            said[name], refers[path, name] = speller.digest(), speller.refers - {(path, name)}
-        said[""] = ""
+        key = keys.get(path, "")
+        was, text = told.get(path, ("", ""))
+        if key and key == was:
+            tables.entries[path], out.told[path] = entries[path], (key, text)
+        else:
+            tables.entries[path], text = _entries_of(plugin, path, package)
+            out.told[path] = key, text
     for path, file in plugin._files.items():
         speller = _Speller()
         speller.spell(_meaning(plugin, file))
         if "|" in file.unlisted:
             speller.spell(unsure)
         tables.files[path] = speller.digest()
-    return Compared(tables, refers)
+    return out
 
 
 def _meaning(plugin: GoPlugin, file: GoFile) -> tuple[object, ...]:
@@ -227,7 +267,7 @@ def to_follow(
     follow = (follow | set(changed) | before.always) & files.keys()
     hit = set(_differing(now.tables.entries, before.entries))
     users: dict[Entry, list[Entry]] = defaultdict(list)
-    for entry, others in now.refers.items():
+    for entry, others in now.refers.items() if hit else ():
         for other in others:
             users[other].append(entry)
     todo = list(hit)

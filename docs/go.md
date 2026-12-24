@@ -98,8 +98,10 @@ These places stop compiling when the function or method changes, so each has a c
 
 ## What an update does
 
-After an edit, `code-intel build --incremental` and a review read again what every Go file declares, and compare it name by name with the
-last build. They follow the calls again in:
+After an edit, `code-intel build --incremental` and a review read again the packages in which a file changed, or in which something means
+something else now: the name of a package that it imports, what a dot import brings, for which builds a file is compiled. What the other
+packages declare is taken over from the last build, as the `go` command does with its build cache; the same holds for the packages of other
+modules. Then all of it is compared name by name with the last build, and calls are followed again in:
 
 - the files that changed;
 - a file that says a name which means something else now: its signature, its type, the packages it is looked up in, or a name that it

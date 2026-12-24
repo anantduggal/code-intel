@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterator, Mapping
 from functools import lru_cache
-from typing import TYPE_CHECKING, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
 
 from pipeline.languages.engine import Grammar, text
 
@@ -221,6 +222,53 @@ def top_level(root: Node, source: bytes, *, types_only: bool = False) -> set[str
         elif decl.type == "function_declaration" and not types_only:
             out.add(text(part(decl, "name"), source))
     return out
+
+
+class Texts:
+    """What each text says by itself, wherever it stands and whatever is beside it, for whoever asks. It is known by the text alone, so
+    nothing else can make it wrong: a file that has the same one under another name, in another folder or beside others says the same,
+    and an update reads only the texts that are new."""
+
+    def __init__(self, grammar: Grammar) -> None:
+        self._grammar = grammar
+        self._before: Mapping[str, Mapping[str, Any]] = {"names": {}, "uses": {}}
+        self._names: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+        self._uses: dict[str, tuple[tuple[tuple[str, str], ...], frozenset[str]]] = {}
+
+    def names(self, source: bytes) -> tuple[frozenset[str], frozenset[str]]:
+        """What it declares, see `top_level`: all names, and those of types."""
+        key = _key(source)
+        if key not in self._names:
+            if (said := self._before["names"].get(key)) is None:
+                root = declarations(self._grammar, source, own=True).root_node
+                said = top_level(root, source), top_level(root, source, types_only=True)
+            self._names[key] = frozenset(said[0]), frozenset(said[1])
+        return self._names[key]
+
+    def uses(self, source: bytes) -> tuple[tuple[tuple[str, str], ...], frozenset[str]]:
+        """What it imports, see `imports_of`, and the names before a dot that it does not declare, see `not_declared`."""
+        key = _key(source)
+        if key not in self._uses:
+            if (said := self._before["uses"].get(key)) is None:
+                root = parse_go(self._grammar, source).root_node
+                said = imports_of(root, source), not_declared(root, source)
+            self._uses[key] = tuple([(name, path) for name, path in said[0]]), frozenset(said[1])
+        return self._uses[key]
+
+    def go_by(self, data: Mapping[str, Any]) -> None:
+        """Take over what the last build kept."""
+        self._before = data
+
+    def as_data(self) -> dict[str, Any]:
+        """What was asked for in this build, as a database can keep it: text, lists, and mappings by text."""
+        return {
+            "names": {key: [sorted(declared), sorted(types)] for key, (declared, types) in self._names.items()},
+            "uses": {key: [[list(each) for each in imports], sorted(free)] for key, (imports, free) in self._uses.items()},
+        }
+
+
+def _key(source: bytes) -> str:
+    return hashlib.blake2b(source, digest_size=16).hexdigest()
 
 
 def _own_type_parameters(source: bytes) -> Iterator[tuple[int, int]]:
