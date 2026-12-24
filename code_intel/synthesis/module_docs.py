@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from code_intel.agent.setup import _write
-from code_intel.constants import DEFINITION_KINDS, EdgeType, NodeKind
+from code_intel.constants import DEFINITION_KINDS, MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.languages.of_file import as_written, is_python_text
@@ -420,7 +420,7 @@ class _Index:
         self.extends_out: dict[str, list[str]] = defaultdict(list)
         self.uses_type_in: dict[str, set[str]] = defaultdict(set)
         self.imports_out: dict[str, list[Edge]] = defaultdict(list)
-        self.routes: list[tuple[Node, Node]] = []
+        self.routes: list[tuple[Node, Node, bool]] = []  # route, handler, whether it only may be the handler
         self.coupled: list[Edge] = []
         self.members: dict[str, list[str]] = defaultdict(list)  # community -> symbols
         for e in graph.iter_edges():
@@ -443,7 +443,7 @@ class _Index:
             elif t == EdgeType.ROUTES_TO:
                 ep, handler = graph.get_node(e.source_id), graph.get_node(e.target_id)
                 if ep is not None and handler is not None:
-                    self.routes.append((ep, handler))
+                    self.routes.append((ep, handler, e.confidence <= MAY_RUN))
             elif t == EdgeType.COUPLED_WITH:
                 self.coupled.append(e)
             elif t == EdgeType.MEMBER_OF:
@@ -766,10 +766,10 @@ def _kinds_note(symbols: list[Node]) -> str:
     return " (" + ", ".join(f"{v} {k.lower()}" for k, v in sorted(kinds.items())) + ")" if kinds else ""
 
 
-def _routes_into(mod: Module, idx: _Index) -> list[tuple[Node, Node]]:
-    """(route, handler) for each route whose handler is in the module, sorted by route name."""
+def _routes_into(mod: Module, idx: _Index) -> list[tuple[Node, Node, bool]]:
+    """(route, handler, whether it only may be so) for each route whose handler is in the module, sorted by route name."""
     sym_ids = {s.id for s in mod.symbols}
-    return sorted(((ep, h) for ep, h in idx.routes if h.id in sym_ids), key=lambda pair: pair[0].name)
+    return sorted((route for route in idx.routes if route[1].id in sym_ids), key=lambda route: route[0].name)
 
 
 def _cross_module_calls(mod: Module, idx: _Index) -> tuple[Counter[str], Counter[str]]:
@@ -888,8 +888,8 @@ def _entry_points(p: _ModulePage) -> None:
         return
     limit = p.list_limit
     w.add("## Entry points", "")
-    for ep, h in routes[:limit]:
-        w.add(f"- {_code(ep.name)} → {_code(_display(h, idx))} ({_code(_loc(h))})")
+    for ep, h, only_may in routes[:limit]:
+        w.add(f"- {_code(ep.name)} → {'possibly ' if only_may else ''}{_code(_display(h, idx))} ({_code(_loc(h))})")
         w.facts.append(_sym_fact(h, idx, "entry"))
     for s in framework[:limit]:
         deco = _alive_reason(s).split(":", 1)[-1].strip()
@@ -1314,19 +1314,19 @@ def _write_index(
     w.add("")
 
     # entry points
-    eps: list[tuple[str, Node]] = []
-    for ep, h in idx.routes:
+    eps: list[tuple[str, Node, bool]] = []
+    for ep, h, only_may in idx.routes:
         if not is_test_path(h.file_path):
-            eps.append((ep.name, h))
+            eps.append((ep.name, h, only_may))
     for n in idx.symbols.values():
         reason = str((n.metadata or {}).get("alive_reason", ""))
         if reason.startswith("alive_framework") and not is_test_path(n.file_path):
-            eps.append((reason.split(":", 1)[-1].strip(), n))
+            eps.append((reason.split(":", 1)[-1].strip(), n, False))
     if eps:
         eps.sort(key=lambda p: (p[1].file_path, p[1].start_line or 0))
         w.add(f"## Entry points ({len(eps)})", "", "| Entry | Handler | Defined at |", "|---|---|---|")
-        for label, h in eps[: top * 2]:
-            w.add(f"| {_code(_one_line(label, 70))} | {_code(_display(h, idx))} | {_code(_loc(h))} |")
+        for label, h, only_may in eps[: top * 2]:
+            w.add(f"| {_code(_one_line(label, 70))} | {'possibly ' if only_may else ''}{_code(_display(h, idx))} | {_code(_loc(h))} |")
             w.facts.append(_sym_fact(h, idx, "entry"))
         if len(eps) > top * 2:
             w.add("", f"… and {len(eps) - top * 2} more; see the module pages.")

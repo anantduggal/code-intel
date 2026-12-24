@@ -151,9 +151,9 @@ def match_api_calls(graph: KnowledgeGraph) -> int:
     if not calls:
         return 0
     routes = RouteTable(_endpoints(graph.iter_nodes()))
-    handlers: dict[str, list[str]] = defaultdict(list)
+    handlers: dict[str, dict[str, float]] = defaultdict(dict)  # route -> its handlers, with how sure each is one
     for edge in graph.get_edges(EdgeType.ROUTES_TO):
-        handlers[edge.source_id].append(edge.target_id)
+        handlers[edge.source_id][edge.target_id] = edge.confidence
     files = {n.file_path: n for n in graph.iter_nodes() if n.kind == NodeKind.FILE}
     # what a test sets counts for tests only
     by_any, by_app = (
@@ -172,7 +172,8 @@ def match_api_calls(graph: KnowledgeGraph) -> int:
         node.metadata = {**call, "matched": bool(found)} if address.host is None else call
         for endpoint, sure in found:
             links.append(Edge(source_id=node.id, target_id=endpoint, type=EdgeType.CALLS_ENDPOINT, confidence=sure))
-            for handler, certain in _handlers(node, handlers[endpoint], sure, address.open_start, files):
+            for handler, certain in _handlers(node, list(handlers[endpoint]), sure, address.open_start, files):
+                certain = min(certain, handlers[endpoint][handler])
                 edge = _runs(node, handler, certain)
                 known = runs.get((edge.source_id, handler))
                 if edge.source_id != handler and (known is None or known.confidence < certain):
