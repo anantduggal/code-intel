@@ -246,7 +246,7 @@ def test_a_field_and_the_method_of_its_name_are_answered_together(tmp_path: Path
     )
     asked = ["--repo", str(repo), "--db", str(repo / ".code-intel" / "graph.db")]
     assert CliRunner().invoke(cli, ["build", *asked]).exit_code == 0
-    for name in ("Price.rate", "src/main.rs:Price.rate"):
+    for name in ("Price.rate", "src/main.rs:Price.rate", "Price::rate", "t::Price::rate", "crate::Price::rate"):
         for command in ("callers", "impact"):
             told, said = _tool(repo, name, command), CliRunner().invoke(cli, [command, name, *asked]).stdout
             assert "pay" in told and "raise" in told, (command, told)
@@ -258,6 +258,11 @@ def test_a_field_and_the_method_of_its_name_are_answered_together(tmp_path: Path
         assert whole["lines_without_a_link"] == []
         about = _tool(repo, name, "context")  # one symbol: the method, and how to ask for the field
         assert "`src/main.rs:Price.rate:Field`" in about and "pub fn rate" in about
+    for name in ("Price.cost", "Price::cost", "t::Price::cost", "crate::Price::cost"):  # a field alone
+        said = json.loads(CliRunner().invoke(cli, ["callers", name, "--json", *asked]).stdout)
+        assert said.get("symbol", {}).get("id") == "src/main.rs:Price.cost:Field", (name, said)
+        assert [c["name"] for c in said["callers"]] == ["pay"], (name, said)
+        assert "pay" in _tool(repo, name, "callers") and "pay" in _tool(repo, name, "impact"), name
     alone = json.loads(CliRunner().invoke(cli, ["callers", "Price.raise", "--json", *asked]).stdout)
     assert "fields" not in alone
     assert "raise" in _tool(repo, "src/main.rs:Price.rate:Field", "callers")
