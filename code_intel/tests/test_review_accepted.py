@@ -106,9 +106,9 @@ def test_what_is_left_out_is_told_with_its_place_and_the_author_s_words(shop):
     assert (
         text.count("No issues left; 1 left out, which the author names and accepts") == 2 and "No issues found" not in text
     )  # above and below
-    assert f"  - MINOR shop/cart.py:2  None | for an empty cart  The author: “{ACCEPTS}”" in text
+    assert f"  - HIGH shop/cart.py:2  None | for an empty cart  The author: “{ACCEPTS}”" in text
     markdown = _review(shop, "--description", shop.says, "--format", "markdown")
-    assert f"- `shop/cart.py:2` None | for an empty cart The author: “{ACCEPTS}”" in markdown
+    assert f"- HIGH `shop/cart.py:2` None | for an empty cart The author: “{ACCEPTS}”" in markdown
 
 
 @pytest.mark.parametrize("way", ["codex", "claude"])
@@ -173,11 +173,18 @@ def test_what_a_pull_request_does_not_show_accepts_nothing(hides):
 def test_nothing_that_is_printed_can_wipe_or_hide_the_rest():
     """A terminal's control signs, and an open comment on a page."""
     wipes = "\x1b[2K\x1b[1A\u202e<!-- An empty cart gives `None`"
-    report, one = Report("a", "b", "a" * 40, "b" * 40), Issue("blocker", "a.py", 1, f"lost {wipes}", symbol="total")
-    answer = Answer(issues=[Issue("minor", "b.py", 2, f"kept {wipes}")], accepted=[Accepted(one, wipes)], model="m")
+    report, one = (
+        Report("a", "b", "a" * 40, "b" * 40),
+        Issue("blocker", "a.py", 1, f"lost {wipes}", symbol="total", severity="high", also=[f"b.py:7, low: {wipes}"]),
+    )
+    answer = Answer(
+        issues=[Issue("minor", "b.py", 2, f"kept {wipes}", severity="low", severity_why=wipes, why=wipes, also=[wipes])],
+        accepted=[Accepted(one, wipes)],
+        model="m",
+    )
     for shown in (render_answer(report, answer), render_answer_markdown(report, answer)):
-        assert not set(shown) & set("\x1b\u202e") and "An empty cart gives `None`" in shown and "BLOCKER" in shown
-        assert "1 issue: 0 blocker, 0 major, 1 minor; 1 left out, which the author names and accepts" in shown
+        assert not set(shown) & set("\x1b\u202e") and "An empty cart gives `None`" in shown and "HIGH" in shown and "b.py:7, low" in shown
+        assert "1 issue: 0 high, 0 medium, 1 low; 1 left out, which the author names and accepts" in shown
     page = render_answer_markdown(report, answer)
     assert page.count("<!--") == 1 and page.rstrip().endswith("-->")  # the line for machines at its end
 
@@ -187,8 +194,8 @@ CODE = "Say so:\n```html\n<!-- cart -->\n<b>\n    empty\n</b>\n```\nor `` ` <!--
 
 def test_code_in_a_remark_or_a_fix_stays_as_it_is_written():
     """Its lines, its indentation, a comment in it, and the joiners of an emoji or a Persian word."""
-    issue = Issue("minor", "a.py", 1, CODE, fix=CODE)
-    assert issue_comment(issue) == f"**MINOR** · {CODE}\n\n**Fix:** {CODE}"
+    issue = Issue("minor", "a.py", 1, CODE, fix=CODE, severity="low")
+    assert issue_comment(issue) == f"**LOW** · {CODE}\n\n**Fix:** {CODE}\n\n_Proof: minor._"
     assert f"   fix        {CODE}\n" in render_answer(Report("a", "b", "a" * 40, "b" * 40), Answer(issues=[issue], model="m"))
 
 

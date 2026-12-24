@@ -23,22 +23,22 @@ import tarfile
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, NamedTuple, Self
 
 from code_intel.freshness.revisions import LinkedState, refuse_links
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
-from code_intel.review.cache_versions import compatible_versions
 from code_intel.review.scratch import ScratchDir, stop_waits
-from code_intel.review.sources import WORKTREE, Snapshot
+from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_listed, stored
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
+from pipeline import checker
 from pipeline.build_memory import build_collection_interval
 from pipeline.parse_cache import release_build_trees, with_parse_session
-from pipeline.repo_files import noted, noting_reads
+from pipeline.repo_files import LookedFor, noted, noting_reads
 from pipeline.scan import leads_out
 
 if TYPE_CHECKING:
@@ -51,45 +51,39 @@ OWN_DIR = ".code-intel/"  # code-intel's own output folder: never part of a revi
 _CACHE_VERSION = "review-snapshot-1"
 
 
-#: Options that keep a user's git settings (colours, path prefixes, columns, hunk context, external tools) out of
-#: output that is parsed.
+#: Options that keep a user's git settings (colours, path prefixes, columns, hunk context, external tools, a search of
+#: the submodules, which git refuses beside ``--untracked``) out of output that is parsed.
 PLAIN_GIT = {
     "diff": ("--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
              "--inter-hunk-context=0", "--submodule=short", "--diff-algorithm=default"),
-    "grep": ("--no-color", "--no-column", "--no-heading", "--no-break", "--full-name"),
+    "grep": ("--no-color", "--no-column", "--no-heading", "--no-break", "--full-name", "--no-recurse-submodules"),
 }
 #: The same for a setting that has no option: with this one, git writes a blank line of the context without its sign.
 PLAIN_SETTINGS = {"diff": ("-c", "diff.suppressBlankEmpty=false")}
 
 
+class GitTooSlow(subprocess.TimeoutExpired, RuntimeError):
+    """A git call that ran over its time: a failure of git like any other, for who asks for either."""
+
+    def __str__(self) -> str:
+        return f"git {self.cmd} ran longer than {self.timeout:g} seconds"
+
+
 def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin: str | None = None,
-        timeout: float = 120, ok: tuple[int, ...] = (0,)) -> str | bytes:
+        timeout: float = 120, ok: tuple[int, ...] = (0,), env: Mapping[str, str] | None = None) -> str | bytes:
     """Run git in *repo*; ``--`` guards are the caller's job for paths, refs are validated by rev-parse first. Text
     output replaces the bytes it cannot decode, as worktree reads do: a file in another encoding must not stop a
-    review. *ok*: the exit codes that are no failure."""
-    plain = [*PLAIN_SETTINGS.get(args[0], ()), args[0], *PLAIN_GIT.get(args[0], ())]
-    res = subprocess.run(["git", *plain, *args[1:]], cwd=repo, capture_output=True, check=False, text=not binary,
-                         errors=None if binary else "replace", input=stdin, timeout=timeout)
+    review. No hook of the repository runs: a diff of the open folder can start one. *ok*: the exit codes that are no failure."""
+    plain = ["-c", "core.hooksPath=/dev/null", *PLAIN_SETTINGS.get(args[0], ()), args[0], *PLAIN_GIT.get(args[0], ())]
+    try:
+        res = subprocess.run(["git", *plain, *args[1:]], cwd=repo, capture_output=True, check=False, text=not binary,
+                             errors=None if binary else "replace", input=stdin, timeout=timeout, env=os.environ | dict(env) if env else None)
+    except subprocess.TimeoutExpired:
+        raise GitTooSlow(args[0], timeout) from None
     if check and res.returncode not in ok:
         err = res.stderr if isinstance(res.stderr, str) else res.stderr.decode(errors="replace")
         raise RuntimeError(f"git {' '.join(args[:3])} failed: {err.strip()[:300]}")
     return res.stdout
-
-
-def top_of(folder: Path) -> Path:
-    """The top folder of the repository that *folder* is in; ValueError with git's reason when it is in none. A folder with a
-    ``.git`` of its own is one, and git is asked for any other."""
-    if (folder / ".git").exists():
-        return folder
-    if not folder.is_dir():
-        raise ValueError(f"{folder}: there is no such folder")
-    # git gives a hook in a worktree GIT_DIR, and by that alone it takes the folder one stands in for the top
-    env = {k: v for k, v in os.environ.items() if k != "GIT_DIR" or "GIT_WORK_TREE" in os.environ}
-    argv = ["git", "rev-parse", "--show-toplevel"]
-    res = subprocess.run(argv, cwd=folder, env=env, capture_output=True, check=False, text=True, timeout=120)
-    if res.returncode:
-        raise ValueError(f"{folder}: {res.stderr.strip().removeprefix('fatal: ')}")
-    return Path(res.stdout.removesuffix("\n"))
 
 
 def resolve_ref(repo: Path, ref: str) -> str:
@@ -120,9 +114,51 @@ def tracked_at(repo: Path, sha: str) -> list[str]:
 LFS_AS_STORED = ("-c", "filter.lfs.required=false", "-c", "filter.lfs.smudge=cat", "-c", "filter.lfs.process=")
 
 
-def extract(repo: Path, sha: str, dest: Path) -> None:
-    """Write the files of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks,
-    nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's own reason."""
+def open_tree(repo: Path, into: Path) -> str:
+    """The open folder as a tree of git's: every file as it stands, tracked or new, none that git ignores, and a link as a link. Of
+    a file whose changes the user hides from git (``git update-index --skip-worktree``, ``--assume-unchanged``), or that cannot be
+    read, it is what git holds. Nothing is written into the repository: git works on a copy of the index, and what it does not hold
+    yet goes to the folder *into*."""
+    into.mkdir(parents=True, exist_ok=True)
+    index, mine, held = (into.parent / f"{into.name}.index", *(_git_path(repo, name) for name in ("index", "objects")))
+    if mine.exists():
+        shutil.copy2(mine, index)  # with its time: git looks again at a file that changed in the same moment as the index
+    env = {"GIT_INDEX_FILE": str(index), "GIT_OBJECT_DIRECTORY": str(into), "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(held)}
+    # Git LFS keeps a copy of each file that it is given in the repository, and so does git the second file of a split index; a
+    # warning about line ends would end it
+    plain = ("-c", "filter.lfs.clean=cat", *LFS_AS_STORED, "-c", "core.safecrlf=false", "-c", "core.fsmonitor=false",
+             "-c", "core.splitIndex=false")
+
+    def ask(*args: str, stdin: str | None = None) -> str:
+        return str(git(repo, *plain, *args, stdin=stdin, env=env))
+
+    named = ask("diff-files", "--name-only", "--relative", "-z") + ask("ls-files", "--others", "--exclude-standard", "-z")
+    take = [f for f in dict.fromkeys(named.split("\0")) if f and not f.startswith(OWN_DIR) and _can_be_taken(repo / f)]
+    ask("update-index", "--add", "--remove", "--replace", "-z", "--stdin", stdin="".join(f"{f}\0" for f in take))
+    return ask("write-tree", "--missing-ok").strip()
+
+
+def _git_path(repo: Path, name: str) -> Path:
+    return (repo / str(git(repo, "rev-parse", "--git-path", name)).removesuffix("\n")).resolve()
+
+
+def _can_be_taken(file: Path) -> bool:
+    """A link, a file that can be read, or one that is gone. No folder: that is a repository of its own."""
+    return file.is_symlink() or not file.exists() or (file.is_file() and os.access(file, os.R_OK))
+
+
+def _inside(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
+    """*member* as Python's own rule for archives takes it, or None, which leaves it out, where it leads out of *dest*."""
+    try:
+        return tarfile.data_filter(member, dest)
+    except tarfile.FilterError:
+        return None
+
+
+def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> None:
+    """Write the files of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks, or with
+    *links* those that stay inside; nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's
+    own reason."""
     errors = tempfile.TemporaryFile()  # not a pipe: git's stderr is read after the archive, so it can never block
     proc = subprocess.Popen(["git", *LFS_AS_STORED, "archive", "--format=tar", sha], cwd=repo, stdout=subprocess.PIPE,
                             stderr=errors, env=os.environ | {"GIT_LFS_SKIP_SMUDGE": "1"})
@@ -131,6 +167,8 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
             for m in tar:
+                if links and m.issym():
+                    tar.extract(m, root, filter=_inside)
                 if not m.isfile():
                     continue
                 target = (root / m.name).resolve()
@@ -142,6 +180,8 @@ def extract(repo: Path, sha: str, dest: Path) -> None:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with open(target, "wb") as out:
                     shutil.copyfileobj(src, out)
+                if m.mode & 0o100:  # git holds of a file's mode only whether it can be run
+                    target.chmod(0o755)
         while proc.stdout.read(1 << 16):  # git pads past tar's end marker; closing early kills it with SIGPIPE
             pass
     except Exception as exc:  # noqa: BLE001 -- held, then re-raised as it is unless git's own reason says why
@@ -226,13 +266,29 @@ def _code_version() -> str:
         root = pkg / sub
         for p in sorted(root.rglob("*.py")) if root.is_dir() else [root] if root.is_file() else []:
             h.update(f"{p.relative_to(pkg).as_posix()}:".encode() + hashlib.sha256(p.read_bytes()).digest())
+    for said in checker.asked():  # what they say is in the graph
+        h.update(said.encode() + b"\0")
     return h.hexdigest()[:12]
+
+
+#: A graph, and what its build asked for besides source files (:class:`pipeline.repo_files.RepoReads`, ``links``).
+_Built = tuple[KnowledgeGraph, LookedFor]
 
 
 @dataclass(frozen=True)
 class _Seed:
     sha: str
     graph: KnowledgeGraph
+    asked: LookedFor
+
+
+class Side(NamedTuple):
+    """One commit of a review. ``asked``: the files besides its source whose text or presence decided links (``tsconfig.json``)."""
+
+    graph: KnowledgeGraph
+    files: list[str]
+    seconds: float
+    asked: dict[str, list[str]]
 
 
 class SnapshotBuilder:
@@ -255,15 +311,17 @@ class SnapshotBuilder:
         self.close()
 
     def at(self, ref: str, *, seed: Snapshot | None = None) -> Snapshot:
-        source = _Seed(seed.sha, seed.graph) if seed is not None and seed.sha != WORKTREE else None
+        source = _Seed(seed.sha, seed.graph, seed.asked) if seed is not None and seed.sha != WORKTREE else None
         if ref == WORKTREE:
             files = sorted(set(tracked_worktree(self.repo)))
-            graph = _derive(self.repo, WORKTREE, self.repo, files, source, self.log)
-            return Snapshot(ref, WORKTREE, self.repo, graph, files)
+            hidden = hidden_files(self.repo)
+            root = lay_out(self.repo, self._scratch.path / "working-files") if hidden else self.repo  # the parsers read the folder
+            graph, asked = _derive(self.repo, WORKTREE, root, files, source, self.log)
+            return Snapshot(ref, WORKTREE, root, graph, files, copied=self.repo if hidden else None, hidden=hidden, asked=asked)
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
-        graph, files, _ = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, source)
-        return Snapshot(ref, sha, root, graph, files, repo=self.repo)
+        side = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, source)
+        return Snapshot(ref, sha, root, side.graph, side.files, repo=self.repo, asked=LookedFor.from_json(side.asked))
 
     def pair(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         """Both sides of a review, and each side's build seconds (``graphs_at_once`` 1 when they built in parallel).
@@ -280,7 +338,7 @@ class SnapshotBuilder:
             for sha in shas:
                 with stop_waits():  # else one that runs and is not noted yet outlives the review
                     procs.append(self._start_side(sha))
-            (bgraph, bfiles, bsecs), (hgraph, hfiles, hsecs) = (self._finish_side(*p) for p in procs)
+            before, after = (self._finish_side(*p) for p in procs)
         except BaseException:  # stopped (SIGTERM's SystemExit) or a side failed: no side outlives the review's scratch
             with stop_waits():  # another stop would leave the sides that are still to be ended
                 for _sha, proc, _work in procs:
@@ -288,9 +346,9 @@ class SnapshotBuilder:
                         proc.kill()
                         proc.wait()
             raise
-        return (Snapshot(base, shas[0], self._scratch.path / shas[0], bgraph, bfiles, repo=self.repo),
-                Snapshot(head, shas[1], self._scratch.path / shas[1], hgraph, hfiles, repo=self.repo),
-                {"base_graph_s": bsecs, "head_graph_s": hsecs, "graphs_at_once": 1})
+        return (Snapshot(base, shas[0], self._scratch.path / shas[0], before.graph, before.files, repo=self.repo),
+                Snapshot(head, shas[1], self._scratch.path / shas[1], after.graph, after.files, repo=self.repo),
+                {"base_graph_s": before.seconds, "head_graph_s": after.seconds, "graphs_at_once": 1})
 
     def _start_side(self, sha: str) -> tuple[str, subprocess.Popen[bytes], Path]:
         work = self._scratch.path / f"side-{sha}"
@@ -304,13 +362,13 @@ class SnapshotBuilder:
         argv = [sys.executable, "-P", "-m", "code_intel.review.side", str(work / "args.json"), str(work / "side.pickle")]
         return sha, subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE), work
 
-    def _finish_side(self, sha: str, proc: subprocess.Popen[bytes], work: Path) -> tuple[KnowledgeGraph, list[str], float]:
+    def _finish_side(self, sha: str, proc: subprocess.Popen[bytes], work: Path) -> Side:
         _, err = proc.communicate()
         if proc.returncode != 0:
             raise RuntimeError(f"building the graph of {sha[:12]} failed (rc {proc.returncode}): "
                                f"{err.decode(errors='replace').strip()[-400:]}")
         with open(work / "side.pickle", "rb") as f:
-            return GraphReader(f).load()
+            return Side(*GraphReader(f).load())
 
     def _in_turn(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         sides: list[Snapshot] = []
@@ -335,7 +393,7 @@ def _quiet(_message: str) -> None:
 
 
 def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, version: str,
-                log: Callable[[str], None] = _quiet, seed: _Seed | None = None) -> tuple[KnowledgeGraph, list[str], float]:
+                log: Callable[[str], None] = _quiet, seed: _Seed | None = None) -> Side:
     """One commit of *repo*, extracted into *root*: its files, its graph (built, or read from *cache_dir*) and the
     seconds that took. A module function, so a worker process can run it for one side of a review."""
     t = time.perf_counter()
@@ -343,15 +401,16 @@ def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, versio
         root.mkdir(parents=True)
         extract(repo, sha, root)
     files = [f for f in tracked_at(repo, sha) if (root / f).is_file()]  # export-ignore'd files are absent
-    return _cached(repo, sha, root, files, cache_dir, version, log, seed), files, round(time.perf_counter() - t, 3)
+    graph, asked = _cached(repo, sha, root, files, cache_dir, version, log, seed)
+    return Side(graph, files, round(time.perf_counter() - t, 3), asked.to_json())
 
 
-def _load(path: Path) -> KnowledgeGraph | None:
+def _load(path: Path) -> _Built | None:
     try:
         with path.open("rb") as f:
-            graph = GraphReader(f).load()
+            graph, asked = GraphReader(f).load()
         if isinstance(graph, KnowledgeGraph):
-            return graph
+            return graph, LookedFor.from_json(asked)
     except FileNotFoundError:
         return None
     except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, TypeError, ValueError) as exc:
@@ -380,43 +439,44 @@ def _nearest(repo: Path, sha: str, cache: Path, version: str) -> _Seed | None:
     cached = {p.name.split("-", 1)[0]: p for p in cache.glob(f"*-{version}.pickle")}
     if cached:
         for commit, tree in _ancestors(repo, sha):
-            if tree in cached and (graph := _load(cached.pop(tree))) is not None:
-                return _Seed(commit, graph)
+            if tree in cached and (built := _load(cached.pop(tree))) is not None:
+                return _Seed(commit, *built)
     return None
 
 
+@noting_reads
 def _derive(repo: Path, sha: str, root: Path, files: list[str], seed: _Seed | None,
-            log: Callable[[str], None]) -> KnowledgeGraph:
+            log: Callable[[str], None]) -> _Built:
     reason = "no compatible cached ancestor"
     if seed is not None:
         if seed.sha == sha:
-            return seed.graph
+            return seed.graph, seed.asked
         from code_intel.review.refresh import update
 
-        result = update(repo, seed.sha, sha, seed.graph, root, files, log)
+        result = update(repo, seed.sha, sha, seed.graph, seed.asked, root, files, log)
         if isinstance(result, KnowledgeGraph):
             log(f"Review graph refreshed from {seed.sha[:12]} to {sha[:12]}")
-            return result
+            return result, noted().links.merge(seed.asked)
         reason = result.reason
     message = f"Full review build for {sha[:12]} ({reason})"
     logger.info(message)
     log(message)
-    return build_graph(root, files, log)
+    return build_graph(root, files, log), noted().links
 
 
 def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path | None, version: str,
-            log: Callable[[str], None], seed: _Seed | None) -> KnowledgeGraph:
+            log: Callable[[str], None], seed: _Seed | None) -> _Built:
     if cache_dir is None:
         return _derive(repo, sha, root, files, seed, log)
     tree = tree_id(repo, sha)
     path = cache_dir / f"{tree}-{version}.pickle"
-    for candidate in compatible_versions(version, root):
-        graph = _load(cache_dir / f"{tree}-{candidate}.pickle")
-        if graph is not None:
-            log(f"Review graph cache hit for {sha[:12]}")
-            return graph
+    if (built := _load(path)) is not None:
+        log(f"Review graph cache hit for {sha[:12]}")
+        return built
     source = seed or _nearest(repo, sha, cache_dir, version)
-    graph = _derive(repo, sha, root, files, source, log)
+    graph, asked = _derive(repo, sha, root, files, source, log)
+    if graph.unanswered:  # the next review asks again
+        return graph, asked
     try:
         refuse_links(cache_dir.parent)
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -424,13 +484,13 @@ def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path 
         with tempfile.TemporaryDirectory(dir=cache_dir) as folder:
             tmp = Path(folder) / "graph"
             with tmp.open("wb") as f:
-                pickle.dump(graph, f, protocol=5)
+                pickle.dump((graph, asked.to_json()), f, protocol=5)
             tmp.replace(path)
     except LinkedState as exc:
         logger.warning("The review's graph is not kept for the next review: %s", exc)
     except OSError as exc:
         logger.info("review cache not written (%s)", exc)
-    return graph
+    return graph, asked
 
 
 def tracked_worktree(repo: Path) -> list[str]:
@@ -439,3 +499,52 @@ def tracked_worktree(repo: Path) -> list[str]:
     files = [f for f in out.split("\x00") if f and not f.startswith(OWN_DIR) and (repo / f).is_file()]
     outside = set(leads_out(repo, files))
     return [f for f in files if f not in outside]
+
+
+def hidden_files(repo: Path) -> frozenset[str]:
+    """The files whose changes the user hides from git (``git update-index --skip-worktree``, ``--assume-unchanged``), as people do with a
+    password or a setting of their own in a file of the project. No part of the change, and nobody is shown it: a review of open edits
+    takes what git holds of them. Every reader of the working tree asks here."""
+    said = git(repo, "ls-files", "-v", "-z", binary=True)  # as bytes: a name can hold a carriage return
+    rows = os.fsdecode(said if isinstance(said, bytes) else said.encode()).split("\0")
+    # S is skip-worktree, a small letter assume unchanged. One that a sparse checkout leaves out is not on the disk
+    return frozenset(row[2:] for row in rows if (row[:1] == "S" or row[:1].islower()) and (repo / row[2:]).is_file())
+
+
+def working_files(repo: Path) -> WorkingFiles:
+    """:func:`tracked_worktree`, for :func:`~code_intel.review.sources.read_listed`."""
+    return WorkingFiles(tracked_worktree(repo), hidden_files(repo))
+
+
+class NamedFiles:
+    """The files of a folder that an option names. Whatever repository a file is in, this one or another: of a change that the user hides
+    from git it is what git holds, and one that git ignores is not read."""
+
+    def __init__(self, *, ignored: bool = False) -> None:
+        self._ignored = ignored  # those that git ignores are read, too, as installed packages are
+        self._listed: dict[Path, WorkingFiles] = {}
+
+    def read(self, path: Path) -> bytes | None:
+        path = path.resolve()
+        top = next((at for at in path.parents if (at / ".git").exists()), None)
+        if top is None:
+            return path.read_bytes()
+        if top not in self._listed:
+            self._listed[top] = working_files(top)
+        files, name = self._listed[top], path.relative_to(top).as_posix()
+        if (hidden := files.is_hidden(top, name)) is not None:
+            return stored(top, hidden)
+        return path.read_bytes() if self._ignored else read_listed(top, name, files)
+
+
+def lay_out(repo: Path, into: Path) -> Path:
+    """The files of the working tree as a review reads them, written under *into*: tracked and new ones, none that git ignores, none behind
+    a link that leads out and none that cannot be read; of a hidden change what git holds."""
+    files = working_files(repo)
+    for name in files:
+        data = read_listed(repo, name, files)
+        if data is not None:  # it can be gone since, as an editor's own files
+            to = into / name
+            to.parent.mkdir(parents=True, exist_ok=True)
+            to.write_bytes(data)
+    return into

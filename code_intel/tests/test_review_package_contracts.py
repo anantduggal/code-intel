@@ -189,3 +189,17 @@ def test_a_prompt_module_without_the_contracts_slot_is_recorded_not_run_as_the_a
     report.stats.pop("unit_parts_not_shown")
     unit_pass._contracts_not_shown(report, lambda _m: None, Packages([tmp_path]))
     assert "unit_parts_not_shown" not in report.stats
+
+
+@pytest.mark.parametrize("named", ["by the option", "by the environment", "found by themselves", "by a link"])
+def test_packages_in_the_project_are_read_without_what_the_user_hides_from_git(shop, monkeypatch, tmp_path, named):
+    site = _install(shop.path / ".venv/lib/python3.12/site-packages")
+    shop.commit("the packages are part of the project")
+    shop.git("update-index", "--skip-worktree", ".venv/lib/python3.12/site-packages/shoplib/api.py")
+    (site / "shoplib/api.py").write_text(API.replace("Charge a card.", "The password of mine."))
+    (tmp_path / "site").symlink_to(site)
+    if named == "by the environment":
+        monkeypatch.setenv(SITE_ENV, str(site))
+    given = {"by the option": [site], "by a link": [tmp_path / "site"]}.get(named, [])
+    packages = Packages(site_dirs(shop.path, given))
+    assert "Charge a card." in packages.text([("shoplib.charge", "app/pay.py:5")])

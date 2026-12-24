@@ -10,6 +10,8 @@ on purpose. The ablation reads the same text otherwise, so the two arms differ i
 
 from __future__ import annotations
 
+from code_intel.review import severity
+
 #: what a review asks of every unit, in the order it reads the code: the unit's own logic, then what crosses its edge
 #: (callers, errors), then what it shares (state, concurrency), then what should have changed along with it
 UNIT_QUESTIONS: tuple[tuple[str, str], ...] = (
@@ -142,12 +144,12 @@ One defect per issue.
 Answer with one JSON object and nothing else, "answers" first:
 {schema}
 Confidence: 9-10 = you traced it in the code shown, with a concrete trigger; 7-8 = it needs one reasonable \
-assumption about code not shown; 5-6 = plausible but unverified; below 5 = a suspicion. "verdict" is "bug" exactly \
+assumption about code not shown; 5-6 = plausible but unverified; below 5 = a suspicion. {severity_ask} "verdict" is "bug" exactly \
 when "issues" is not empty. Copy each evidence line from the code shown, with its path and line."""
 
 _ISSUE = (
     '{{"path": "<file>", "line": <head line>, "symbol": "<function or class>", "what": "<ONE sentence: the trigger '
-    '(input, caller or interleaving), then the wrong result>", "confidence": <0-10>, "evidence": [{{"kind": '
+    '(input, caller or interleaving), then the wrong result>", ' + severity.KEY + '"confidence": <0-10>, "evidence": [{{"kind": '
     '"caller|callee|test|diff", "path": "<file>", "line": <line>, "text": "<the line, copied>"}}], "fix": "<one '
     'sentence if you know it, else empty>"}}'
 )
@@ -228,6 +230,7 @@ def unit_prompt(
         context=context,
         questions=questions,
         schema=_schema(),
+        severity_ask=severity.ask(),
     )
 
 

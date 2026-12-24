@@ -2,8 +2,12 @@
 
 A shell can do whatever its user can: read their other files, their environment, what the rest of the machine shows. A
 review needs three things of it: which files there are, where a text stands, and what a file says. So the model gets these
-three (:data:`TOOLS`) and nothing else. codex starts :func:`serve` (``python -P -m code_intel.review.folder_tools FOLDER``) as
-an MCP server. Each path is looked up inside *FOLDER* and nowhere else, also behind a link.
+three (:data:`TOOLS`) and nothing else. codex starts :func:`serve` (``python -P -m code_intel.review.folder_tools ...``) as
+an MCP server.
+
+They read what git holds (:class:`Head`), a commit or a tree, and no folder: of a large project a review opens a few dozen
+places, and writing every file for that took minutes. So what git ignores or does not hold is not there, a link is followed
+only to another file of the same tree, and a file in Git LFS is its pointer.
 
 Each reply is capped and says how much it left out.
 """
@@ -13,11 +17,12 @@ from __future__ import annotations
 import fnmatch
 import os
 import sys
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from code_intel.advanced.gitutil import GitError, run_git
+from code_intel.advanced.gitutil import GitError, run_git, run_git_bytes
 
 if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
@@ -28,6 +33,7 @@ MAX_LINES = 800
 MAX_CHARS = 40_000
 MAX_LINE = 1_000
 SEARCH_TIMEOUT_S = 30.0
+MAX_LINKS = 40  # that one path goes through: more is a circle, as for the system
 #: What codex waits for the server to start, and for one call (longer than a search may take).
 STARTUP_TIMEOUT_S = 30
 TOOL_TIMEOUT_S = 60
@@ -51,41 +57,119 @@ def _lines(text: str) -> list[str]:
     return text.removesuffix("\n").split("\n") if text else []
 
 
+@dataclass(frozen=True)
+class Head:
+    """What the tools read: *tree*, a commit or a tree of the repository at *repo*. For changes that are not committed it is made of
+    the open folder (:func:`code_intel.review.snapshot.open_tree`), and what git did not hold yet lies in *objects*."""
+
+    repo: Path
+    tree: str
+    objects: Path | None = None
+
+    def args(self) -> list[str]:
+        return [str(self.repo), self.tree, *([str(self.objects)] if self.objects else [])]
+
+    @classmethod
+    def of(cls, args: list[str]) -> Head:
+        """The head that :meth:`args` wrote."""
+        return cls(Path(args[0]), args[1], Path(args[2]) if len(args) > 2 else None)
+
+    def env(self) -> dict[str, str]:
+        """What git needs beside its own. The user's settings are not read, so the one that trusts a repository of another user is
+        said here: the review has read this one already."""
+        trust = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*"}
+        return trust | ({"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(self.objects)} if self.objects else {})
+
+    def git(self, *args: str, ok: tuple[int, ...] = (0,)) -> str:
+        return run_git(self.repo, *args, timeout=SEARCH_TIMEOUT_S, ok=ok, more_env=self.env())
+
+    def content(self, oid: str) -> str:
+        said = run_git_bytes(self.repo, "cat-file", "blob", oid, timeout=SEARCH_TIMEOUT_S, more_env=self.env())
+        return said.decode(errors="replace")
+
+
 @cache
-def _names(folder: Path) -> list[str]:
-    """Every file under *folder*, by its path from there. Folders behind a link are not walked."""
-    return sorted(os.path.relpath(os.path.join(at, name), folder) for at, _dirs, names in os.walk(folder) for name in names)
+def _held(head: Head) -> dict[str, tuple[bool, str]]:
+    """Every file of the tree by its path: whether it is a link, and the name of its content. A submodule is no file of it."""
+    rows = (row.partition("\t") for row in head.git("ls-tree", "-r", "-z", head.tree).split("\0") if row)
+    return {path: (mode == "120000", oid) for said, _, path in rows for mode, kind, oid in [said.split()] if kind == "blob"}
 
 
-def files(folder: Path, path: str = "") -> str:
+def _end(head: Head, path: str) -> str | None:
+    """Where *path* leads to in the tree, as in a folder: through links, but never out of it. None: out of it, or in a circle."""
+    if path.startswith("/"):
+        return None
+    held, todo, at, links = _held(head), path.split("/")[::-1], [], 0
+    while todo:
+        part = todo.pop()
+        if part == ".." and not at:
+            return None
+        if part == "..":
+            at.pop()
+        elif part not in ("", "."):
+            at.append(part)
+            is_link, oid = held.get("/".join(at), (False, ""))
+            if is_link:
+                links, target = links + 1, head.content(oid)
+                if links > MAX_LINKS or target.startswith("/"):
+                    return None
+                at.pop()
+                todo += target.split("/")[::-1]
+    return "/".join(at)
+
+
+def _file(head: Head, path: str) -> str | None:
+    """The file that *path* leads to; None: there is none."""
+    name = _end(head, path)
+    return name if name in _held(head) else None
+
+
+@cache
+def _names(head: Head) -> list[str]:
+    """Every file by its path. A link is one where it leads to a file inside."""
+    return sorted(name for name, (is_link, _) in _held(head).items() if not is_link or _file(head, name))
+
+
+def files(head: Head, path: str = "") -> str:
     """The files below a folder, or whose path matches a pattern."""
     want = path.strip().removeprefix("./").rstrip("/")
-    names = [n for n in _names(folder) if want in ("", ".") or n == want or n.startswith(f"{want}/") or fnmatch.fnmatch(n, want)]
+    names = [n for n in _names(head) if want in ("", ".") or n == want or n.startswith(f"{want}/") or fnmatch.fnmatch(n, want)]
     return _capped(names, "files: ask for a folder or a narrower pattern") or f"no file matches {path!r}"
 
 
-def read(folder: Path, path: str, first: int = 1, last: int | None = None) -> str:
+def read(head: Head, path: str, first: int = 1, last: int | None = None) -> str:
     """The lines *first* to *last* of a file, each with its number."""
-    root = folder.resolve()
-    file = (root / path).resolve()
-    if not file.is_relative_to(root) or not file.is_file():
+    if (name := _file(head, path)) is None:
         return f"no file {path!r} here: `files` lists what there is"
-    lines = _lines(file.read_bytes().decode(errors="replace"))
+    lines = _lines(head.content(_held(head)[name][1]))
     first = max(first, 1)
     asked = [f"{n}: {line}" for n, line in enumerate(lines[first - 1 : last], first)]
     return _capped(asked, f"lines: read on with `first` (the file has {len(lines)})") or f"{path} has {len(lines)} lines"
 
 
-def search(folder: Path, pattern: str, path: str = "") -> str:
+def _where(head: Head, path: str) -> list[str]:
+    """*path*, a folder or a pattern, for git, and where the links in it lead: git searches no link, and a model names one, since the
+    list has it."""
+    want = path.strip().removeprefix("./").rstrip("/")
+    if want in ("", "."):
+        return ["."]  # every place that a link can lead to is in it
+    links = [
+        n for n, (is_link, _) in _held(head).items() if is_link and (n == want or n.startswith(f"{want}/") or fnmatch.fnmatch(n, want))
+    ]
+    ends = {end for name in (want, *links) if (end := _end(head, name)) and end != name}
+    return [path, *(f":(literal){end}" for end in sorted(ends))]
+
+
+def search(head: Head, pattern: str, path: str = "") -> str:
     """Each line that matches a regular expression, as ``path:line: text``."""
     if os.path.isabs(path) or ".." in Path(path).parts or path.startswith(":"):
         return f"{path!r} is not a folder or pattern in here"
-    args = ("grep", "--no-index", "--no-color", "--no-column", "--no-heading", "--no-break", "-I", "-n", "-z", "-P", "-e", pattern, "--")
+    how = ("--no-recurse-submodules", "--no-full-name", "--no-color", "--no-column", "--no-heading", "--no-break", "-I", "-n", "-z", "-P")
     try:
-        found = run_git(folder, *args, path or ".", timeout=SEARCH_TIMEOUT_S, ok=(0, 1))  # 1: nothing matches
+        found = head.git("grep", *how, "-e", pattern, head.tree, "--", *_where(head, path), ok=(0, 1))  # 1: nothing matches
     except GitError as exc:
         return str(exc)
-    rows = [row.split("\0", 2) for row in _lines(found) if row.count("\0") >= 2]
+    rows = [row.removeprefix(f"{head.tree}:").split("\0", 2) for row in _lines(found) if row.count("\0") >= 2]
     return (
         _capped([f"{name}:{line}: {text}" for name, line, text in rows], "lines: narrow the pattern or name a folder") or "nothing matches"
     )
@@ -108,12 +192,12 @@ NOTE = (
 )
 
 
-def server(folder: Path) -> dict[str, object]:
-    """The table under ``mcp_servers`` of a codex config that gives one run these tools on *folder*."""
+def server(head: Head) -> dict[str, object]:
+    """The table under ``mcp_servers`` of a codex config that gives one run these tools on *head*."""
     package_root = str(Path(__file__).resolve().parents[2])  # so the server imports this code-intel
     return {
         "command": sys.executable,
-        "args": ["-P", "-m", __name__, str(folder)],  # -P: no file of the folder it starts in stands in for a module of ours
+        "args": ["-P", "-m", __name__, *head.args()],  # -P: no file of the folder it starts in stands in for a module of ours
         "env": {"PYTHONPATH": package_root},
         "enabled_tools": list(TOOLS),
         "default_tools_approval_mode": "approve",  # ``codex exec`` can ask no one, and rejects a call that needs a yes
@@ -123,8 +207,8 @@ def server(folder: Path) -> dict[str, object]:
     }
 
 
-def serve(folder: Path) -> FastMCP:
-    """The MCP server that codex starts: :data:`TOOLS` on *folder*."""
+def serve(head: Head) -> FastMCP:
+    """The MCP server that codex starts: :data:`TOOLS` on *head*."""
     from mcp.server.fastmcp import FastMCP  # here: the review itself never needs the library
     from mcp.types import ToolAnnotations
 
@@ -133,18 +217,18 @@ def serve(folder: Path) -> FastMCP:
 
     @mcp.tool(name="files", description=TOOLS["files"], annotations=read_only)
     def _files(path: str = "") -> str:
-        return files(folder, path)
+        return files(head, path)
 
     @mcp.tool(name="search", description=TOOLS["search"], annotations=read_only)
     def _search(pattern: str, path: str = "") -> str:
-        return search(folder, pattern, path)
+        return search(head, pattern, path)
 
     @mcp.tool(name="read", description=TOOLS["read"], annotations=read_only)
     def _read(path: str, first: int = 1, last: int | None = None) -> str:
-        return read(folder, path, first, last)
+        return read(head, path, first, last)
 
     return mcp
 
 
 if __name__ == "__main__":
-    serve(Path(sys.argv[1])).run(transport="stdio")
+    serve(Head.of(sys.argv[1:])).run(transport="stdio")

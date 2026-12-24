@@ -11,6 +11,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 SCHEMA = "code-intel.review/1"
+#: Of the JSON that ``code-intel review`` prints: this report, with the issues before it. In ``/1`` an issue's ``severity`` was its ``proof``.
+ISSUES_SCHEMA = "code-intel.review/2"
 SEVERITIES = ("error", "warning", "info")
 _SEV_RANK = {"error": 3, "warning": 2, "info": 1}
 

@@ -13,8 +13,9 @@ code-intel dead shop/ --possibly             # confirmed and suspected dead code
 code-intel diff-impact main...HEAD           # what this branch changes, and what to check before merging
 ```
 
-Every command takes `--json` (for scripts and agents), `--db` (default `.code-intel/graph.db`) and `--repo`. Each
-warns when the graph was built at a commit other than `HEAD`, because answers from an old graph can be wrong.
+Every command takes `--json` (for scripts and agents), `--db` (default: the graph of `--repo`) and `--repo` (default: the
+repository you stand in, from any folder of it). Each warns when the graph was built at a commit other than `HEAD`,
+because answers from an old graph can be wrong.
 
 ## What the answers look like
 

@@ -17,7 +17,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
-from pipeline.py_declared_types import class_attr_types, return_annotation
+from pipeline.py_declared_types import class_attr_types, name_text, return_annotation, scope_statements
 from pipeline.py_recover import Gap, recovered
 from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
@@ -184,7 +184,7 @@ def _extract_symbols(
     edges: list[Edge] = []
     file_node_id = f"{file_path}:{Path(file_path).name}:File"
 
-    for child, top_level in _module_scope_statements(tree.root_node):
+    for child, top_level in scope_statements(tree.root_node):
         actual = child
         decorators: list[str] = []
 
@@ -224,30 +224,6 @@ def _extract_symbols(
             seen_edges.add((e.source_id, e.target_id))
             unique_edges.append(e)
     return list(by_id.values()), unique_edges
-
-
-# Module-level compound statements whose blocks still define module-scope names (``if sys.platform ...: def
-# getchar()``, ``try: ... except ImportError: def fallback()``). Their defs are ordinary module functions and
-# classes: before 2026-12-16 they were not extracted, so their calls were credited to the File and they had no
-# node at all (click: getchar, raw_terminal; rich: ColorBox under ``if __name__``).
-_MODULE_BLOCKS = frozenset({
-    "if_statement", "elif_clause", "else_clause", "try_statement", "except_clause", "except_group_clause",
-    "finally_clause", "with_statement", "for_statement", "while_statement", "block",
-})
-
-
-def _module_scope_statements(root: Any) -> list[tuple[Any, bool]]:
-    """(statement, directly at module level) for module-scope statements, including those inside module-level
-    if/try/with blocks (never inside def/class bodies). Constants are only taken directly at module level."""
-    out: list[tuple[Any, bool]] = []
-    stack = [(c, True) for c in reversed(root.children)]
-    while stack:
-        node, top = stack.pop()
-        if node.type in _MODULE_BLOCKS:
-            stack.extend((c, False) for c in reversed(node.children))
-        else:
-            out.append((node, top))
-    return out
 
 
 def _add_nested_symbols(
@@ -423,7 +399,7 @@ def _build_class_node(
     method_edges: list[Edge] = []
 
     if body_node:
-        for child in body_node.children:
+        for child, _ in scope_statements(body_node):
             actual = child
             child_decorators: list[str] = []
 
@@ -612,7 +588,7 @@ def _extract_base_classes(cls_node: Any) -> list[str]:
     superclasses = cls_node.child_by_field_name("superclasses")
     if not superclasses:
         return []
-    return [c.text.decode("utf-8", errors="replace") for c in superclasses.named_children]
+    return [name_text(c) for c in superclasses.named_children]
 
 
 def _extract_class_metadata(
@@ -643,7 +619,7 @@ def _extract_class_metadata(
         body = cls_node.child_by_field_name("body")
         fields: dict[str, str] = {}
         if body:
-            for stmt in body.named_children:
+            for stmt, _ in scope_statements(body):
                 if stmt.type == "expression_statement" and stmt.named_children:
                     assignment = stmt.named_children[0]
                     if assignment.type == "assignment":

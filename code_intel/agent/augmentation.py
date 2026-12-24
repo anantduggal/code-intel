@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from code_intel.freshness.revisions import LinkedState, refuse_links
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.staleness import check_staleness
+from code_intel.repo_top import not_of
 
 if TYPE_CHECKING:  # imported lazily: only calls that pass the gate pay for them
     from code_intel.db import KuzuAdapter
@@ -275,6 +276,8 @@ def _augment(event: dict[str, Any], project_dir: str) -> str | None:
     hits = _top_hits(bm25_path, *gated)  # AGENT-002
     if not hits:
         return None
+    if not_of(Path(project_dir), db_path):  # another repository's, which `build --repo OTHER` wrote here before
+        return _setup_prompt_once(project_dir)
     banner = _staleness_banner(project_dir, db_path)  # AGENT-005, before the graph is read
     context = _graph_context(db_path, [doc_id for doc_id, _ in hits])  # AGENT-003
     return banner + context if context else None

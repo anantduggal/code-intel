@@ -15,6 +15,7 @@ from typing import Any, NamedTuple, TypeVar
 
 from code_intel.constants import CONSTRUCTOR_INIT
 from code_intel.db import KuzuAdapter
+from code_intel.dispatch import Dependent, HeldFits, StoredFits, called_through
 from code_intel.mcp.scope import SCOPE_VALUES, ScopeType
 
 logger = logging.getLogger(__name__)
@@ -116,6 +117,9 @@ class ServingGraph:
             f"AND r.metadata CONTAINS '{CONSTRUCTOR_INIT}' RETURN a.id, b.id"
         )
         self.constructs = {(a, b) for a, b in built}
+        links = db.query("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'IMPLEMENTS' RETURN a.id, b.id, r.confidence")
+        ends = sorted({i for link in links for i in link[:2]})
+        self.fits = HeldFits(StoredFits(db).marks(ends) if ends else {}, [(a, b, sure) for a, b, sure in links])
 
     def _row(self, index: int) -> Row:
         # The starting symbol of a query may have been reached as a neighbour
@@ -261,7 +265,7 @@ class ServingGraph:
         members = (n for n, _, _ in self._edges(community, self.incoming, {"MEMBER_OF"}, project=self._row) if n[0] != sid)
         return [{"id": n[0], "name": n[1], "kind": n[2], "file_path": n[3]} for n in sorted(members, key=_location)[:limit]]
 
-    def dependents(self, targets, weights):
+    def dependents(self, targets, weights) -> list[Dependent]:
         """One entry per incoming edge of a type in ``weights`` into each of ``targets``, in that order. Its confidence is
         the edge's (1.0 when it has none) times the weight of its type."""
         return [
@@ -290,20 +294,19 @@ class ServingGraph:
         return [item for sid in dict.fromkeys(ids) for item, _, _ in self._edges(sid, self.outgoing, {"DEFINES"}, project=identity)]
 
     def callees(self, seeds):
-        """``(id, name, kind, file_path, start_line, confidence)`` per CALLS edge out of each seed (each seed taken once),
-        external modules left out. The confidence is the edge's own: None when it has none."""
+        """``(id, name, kind, file_path, start_line, confidence)`` per CALLS edge out of each seed (each seed taken once).
+        The confidence is the edge's own: None when it has none."""
         return [
             (*n[:5], conf)
             for sid in dict.fromkeys(seeds)
             for n, _, conf in self._edges(sid, self.outgoing, {"CALLS"}, project=self._impact_symbol)
-            if n.kind != "ExternalModule"
         ]
 
     def more_callers(self, frontier, seen):
         """True when a node in ``frontier`` has a caller that is not in ``seen``."""
         return any(
             caller not in seen
-            for sid in frontier
+            for sid in {*frontier, *called_through(frontier, self.fits)}
             for caller, _, _ in self._edges(sid, self.incoming, {"CALLS"}, project=self.ids.__getitem__)
         )
 
