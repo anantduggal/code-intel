@@ -183,7 +183,7 @@ class Marks:
         if t == "try_statement":
             handler, final = node.child_by_field_name("handler"), self.outcomes(node.child_by_field_name("finalizer"))
             found = body if handler is None else body - {("throw", "")} | self.outcomes(handler)
-            return found | final if final >= _GOES_ON else final
+            return found | final - _GOES_ON if final >= _GOES_ON else final  # a ``finally`` that ends, or none, adds no way on
         return self._one_after_the_other(node)
 
     def _one_after_the_other(self, node: Node) -> frozenset[Outcome]:
