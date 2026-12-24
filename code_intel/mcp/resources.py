@@ -37,7 +37,7 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
         "1.0 direct resolved | 0.8 re-export/alias | 0.5 fuzzy match",
     ),
     "CALLS": (
-        "Function/method invocation; a constructed class to the __init__ it runs (tier constructor_init). Metadata places: each "
+        "Function/method invocation; a constructed class to the methods that making it runs (tier constructor_init). Metadata places: each "
         "call as [line, column] or [line], where there are several; else call_at and call_line",
         "Created by call_tracer from AST call-expression analysis",
         "1.0 same-file/import-resolved | 0.8 receiver method | 0.5 global fuzzy",
