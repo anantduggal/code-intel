@@ -362,7 +362,9 @@ class _Edges:
         under the searched root."""
         rows = adapter.query(
             f"SELECT a.id, a.file_path, r.metadata, r.confidence, r.type, b.id, a.is_test FROM {LINKS} "
-            f"WHERE (b.name {among('names')} OR b.id = :id) AND r.type {among('types')} ORDER BY a.id, r.type",
+            # The symbols first: asked of the two ends of a link in one condition, SQLite walks through every link there is.
+            f"WHERE r.target IN (SELECT num FROM CodeNode WHERE name {among('names')} OR id = :id) AND r.type {among('types')} "
+            "ORDER BY a.id, r.type",
             {"names": names or [target.name], "id": target.id, "types": list(DEPENDENT_EDGES)},
         )
         by_symbol = partial(defaultdict, set)
