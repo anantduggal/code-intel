@@ -59,6 +59,7 @@ Each `CALLS` edge records how it was resolved (`resolution_tier`) and a confiden
 | `import_resolved` | 1.0 | a call through an import the resolver followed to its definition |
 | `receiver_method` | 0.8 | a method call on `self`/`cls`, or on a receiver whose type the code declares: an annotation, `x = T(...)`, a return annotation (`make().m()`), a typed attribute (`self.console.print()`), a test's parameter by the pytest fixture of its name |
 | `override_dispatch` | 0.6 | the same call also reaching each in-repo override of the method in a subclass of the declared type; and `self.m()` where no base has `m`, reaching each subclass's `m`, or the class that the attribute `m` holds (`storage_class = FileStorage`) |
+| `fixture` | 1.0; 0.6 for one of several that `request.getfixturevalue(name)` can name | a test, or a pytest fixture, to each fixture that pytest runs for it: a parameter of its name, `@pytest.mark.usefixtures`, `request.getfixturevalue`, or `autouse=True` |
 | `global_fuzzy` | 0.5 | a last-resort match on the name alone |
 
 A call the resolver cannot place is left out rather than guessed. `eval/jedi_calls.py` grades every edge

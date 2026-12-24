@@ -10,7 +10,7 @@ from __future__ import annotations
 import ast
 import functools
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import PurePosixPath
 
 from code_intel.constants import NodeKind
@@ -19,6 +19,8 @@ from code_intel.models import Node
 from pipeline.py_imports import bound_by, bound_names, records
 from pipeline.source import python_tree
 
+#: ``resolution_tier`` of the CALLS edge from a test or a fixture to each fixture that pytest runs for it.
+FIXTURE = "fixture"
 _DECORATOR = re.compile(r"@?\s*([\w.]+)\s*(\(.*\))?\s*$", re.DOTALL)
 #: What gives a test a mock as its next parameter -> the place of the argument ``new``, with which it gives none.
 #: https://docs.python.org/3/library/unittest.mock.html#patch
@@ -38,6 +40,7 @@ class Fixtures:
         self._source = source
         self._held: dict[tuple[str, str], str] = {}
         self._names: dict[str, str] = {}
+        self.always: dict[str, list[tuple[str, Node]]] = {}  # file -> its fixtures with ``autouse=True``, each with what holds it
         self._asked: dict[str, frozenset[str]] = {}
         self._variables = functools.cache(self._read_variables)
         self._marks = functools.cache(self._read_marks)
@@ -45,6 +48,12 @@ class Fixtures:
             if node.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and node.decorators and (name := self._name(node)) is not None:
                 self._held[_holder(node), name] = node.id
                 self._names[node.id] = name
+                if any(k.arg == "autouse" and _is_true(k.value) for call in _written_on(node) for k in call.keywords):
+                    around = _holder(node)
+                    holder = (
+                        around if around != node.file_path else f"{node.file_path}:{PurePosixPath(node.file_path).name}:{NodeKind.FILE}"
+                    )
+                    self.always.setdefault(node.file_path, []).append((holder, node))
 
     def is_one(self, node: Node) -> bool:
         return node.id in self._names
@@ -54,12 +63,56 @@ class Fixtures:
     ) -> Node | None:
         """The fixture that ``node`` gets as ``name``. ``above``: a class and those above it. ``named``: what a name is in a file by its
         imports. ``read``: told of each file whose fixtures can change the answer, there or not yet."""
-        if node.id not in self._asked:
-            self._asked[node.id] = self._asked_by(node, above)
-        if name not in self._asked[node.id]:
-            return None
-        places = [each for cls in self._classes(node) for each in above(cls.id)]
-        files = [node.file_path, *(str(folder / "conftest.py") for folder in PurePosixPath(node.file_path).parents)]
+        return self.found(node, name, above, named, read) if name in self._parameters(node, above) else None
+
+    def used_by(self, node: Node, above: Callable[[str], list[str]], read: Callable[[str], None]) -> list[tuple[str, bool]]:
+        """The names of the fixtures that pytest runs for a test or a fixture, each with whether it always does: by its parameters and by
+        ``request.getfixturevalue("db")``; for a test also by ``pytest.mark.usefixtures("db")`` on it, on a class around it or for the whole
+        file; but none that ``parametrize`` gives a value, and none that runs for each test there is (``always``): that says nothing of
+        this one. ``read``: see ``given``."""
+        names = set(self._parameters(node, above))
+        chosen = self._asked_in_the_body(node) if "request" in names else set[tuple[str, bool]]()
+        if self._is_test(node):
+            for path in self._places(node, above)[1]:
+                read(path)
+            used = [call for call in self._marks_of(node) if _dotted(call.func).endswith(".usefixtures")]
+            names.update(name for call in used for part in call.args for name in _names_in(part))
+        by_name = dict((*sorted(chosen), *((name, True) for name in names)))  # the last word on a name holds
+        given = set().union(
+            *map(_parametrized, self._marks_of(node))
+        )  # a value of its own stands in place of the fixture, however it is asked for
+        return sorted((name, sure) for name, sure in by_name.items() if name not in given)
+
+    def _asked_in_the_body(self, node: Node) -> set[tuple[str, bool]]:
+        """The names that ``request.getfixturevalue(...)`` can be called with, where the text says them: written there, in a variable of the
+        function or of the file, or by ``parametrize``, for which the test runs with each."""
+        source = self._source(node.file_path)
+        if b"getfixturevalue" not in source:
+            return set()
+        defs = (each for each in ast.walk(_module(source)) if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef)))
+        body = next((each for each in defs if each.lineno == node.start_line), None)
+        if body is None:
+            return set()
+        found = set[tuple[str, bool]]()
+        for call in ast.walk(body):
+            if not (isinstance(call, ast.Call) and _dotted(call.func) == "request.getfixturevalue"):
+                continue
+            name = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "argname"), None)
+            given = {text for mark in self._marks_of(node) for text in _values_for(mark, name.id)} if isinstance(name, ast.Name) else set()
+            said = given or _texts(name, [body, _module(source)])
+            found.update((each, bool(given) or len(said) == 1) for each in said)
+        return found
+
+    def _places(self, node: Node, above: Callable[[str], list[str]]) -> tuple[list[str], list[str]]:
+        """The classes, and the files, in which pytest looks for the fixtures of a function, in this order; a file may not be there yet."""
+        classes = [each for cls in self._classes(node) for each in above(cls.id)]
+        return classes, [node.file_path, *(str(folder / "conftest.py") for folder in PurePosixPath(node.file_path).parents)]
+
+    def found(
+        self, node: Node, name: str, above: Callable[[str], list[str]], named: Callable[[str, str], str | None], read: Callable[[str], None]
+    ) -> Node | None:
+        """The fixture that pytest finds from where ``node`` stands, see ``given``."""
+        places, files = self._places(node, above)
         for path in files:
             read(path)
         for found in (*(self._held.get((place, name)) for place in places), *self._in_files(files, name, named)):
@@ -73,13 +126,28 @@ class Fixtures:
             found = named(path, name) if self._is_imported_at_the_top(path, name) else None
             yield found if found in self._names else None
 
+    def _parameters(self, node: Node, above: Callable[[str], list[str]]) -> frozenset[str]:
+        if node.id not in self._asked:
+            self._asked[node.id] = self._asked_by(node, above)
+        return self._asked[node.id]
+
+    def _is_test(self, node: Node) -> bool:
+        return bool(node.is_test) and node.name.startswith("test")
+
+    def _marks_of(self, node: Node) -> list[ast.Call]:
+        classes = list(self._classes(node))
+        scopes = ("", *(each.id.rsplit(":", 2)[1] for each in classes))
+        return [
+            *(call for each in (node, *classes) for call in _written_on(each)),
+            *(call for scope in scopes for call in self._marks(node.file_path, scope)),
+        ]
+
     def _asked_by(self, node: Node, above: Callable[[str], list[str]]) -> frozenset[str]:
         """The parameters for which pytest looks for a fixture, by its own rule (``getfuncargnames``): those that must be given, but for
         the object itself and those that a mock takes from the left; and none that ``parametrize`` gives a value. A method of a
         ``unittest.TestCase`` gets none."""
-        is_test = bool(node.is_test) and node.name.startswith("test")
         classes = list(self._classes(node))
-        if not (is_test or self.is_one(node)) or (classes and self._is_unittest(above(classes[0].id))):
+        if not (self._is_test(node) or self.is_one(node)) or (classes and self._is_unittest(above(classes[0].id))):
             return frozenset()
         arguments = _arguments(node.parameters or "()")
         by_place = [*arguments.posonlyargs, *arguments.args]
@@ -89,9 +157,7 @@ class Fixtures:
             del names[:1]
         patches = [call for each in (node, *classes[:1]) for call in _written_on(each)]  # one on the class is for each of its tests
         del names[: sum(self._gives_a_mock(node.file_path, call) for call in patches)]
-        marks = [call for each in (node, *classes) for call in _written_on(each)]
-        marks += [call for scope in ("", *(each.id.rsplit(":", 2)[1] for each in classes)) for call in self._marks(node.file_path, scope)]
-        return frozenset(names).difference(*map(_parametrized, marks))
+        return frozenset(names).difference(*map(_parametrized, self._marks_of(node)))
 
     def _gives_a_mock(self, path: str, call: ast.Call) -> bool:
         place = _PATCHES.get(self._origin(path, _dotted(call.func)))
@@ -189,7 +255,51 @@ def _parametrized(call: ast.Call) -> set[str]:
     keywords = {keyword.arg: keyword.value for keyword in call.keywords}
     names = _names_in(call.args[0] if call.args else keywords.get("argnames"))
     indirect = call.args[2] if len(call.args) > 2 else keywords.get("indirect")
-    return set() if isinstance(indirect, ast.Constant) and indirect.value is True else names - _names_in(indirect)
+    return set() if indirect is not None and _is_true(indirect) else names - _names_in(indirect)
+
+
+def _values_for(call: ast.Call, name: str) -> set[str]:
+    """The texts that ``parametrize("a, name", [(1, "text"), pytest.param(2, "more")])`` hands to a parameter."""
+    if name not in _parametrized(call):
+        return set()
+    keywords = {keyword.arg: keyword.value for keyword in call.keywords}
+    names = call.args[0] if call.args else keywords.get("argnames")
+    texts = [part.value for part in ast.walk(names) if isinstance(part, ast.Constant)] if names is not None else []
+    place = [each.strip() for text in texts for each in str(text).split(",") if each.strip()].index(name)
+    rows = call.args[1] if len(call.args) > 1 else keywords.get("argvalues")
+    found = set()
+    for row in rows.elts if isinstance(rows, (ast.List, ast.Tuple)) else ():
+        parts = row.args if isinstance(row, ast.Call) else row.elts if isinstance(row, (ast.List, ast.Tuple)) else [row]
+        if place < len(parts) and isinstance(part := parts[place], ast.Constant) and isinstance(part.value, str):
+            found.add(part.value)
+    return found
+
+
+def _texts(value: ast.expr | None, scopes: Sequence[ast.AST]) -> set[str]:
+    """The texts that an expression can be: written there, one of two, or what a variable is set to in the first of the ``scopes`` that sets
+    it, also by a loop over some of them."""
+    if isinstance(value, ast.Constant):
+        return {value.value} if isinstance(value.value, str) else set()
+    if isinstance(value, (ast.IfExp, ast.List, ast.Tuple, ast.Set)):
+        parts = [value.body, value.orelse] if isinstance(value, ast.IfExp) else value.elts
+        return {text for part in parts for text in _texts(part, scopes)}
+    if not isinstance(value, ast.Name):
+        return set()
+    for at, scope in enumerate(scopes):
+        sets = [
+            each.iter if isinstance(each, ast.For) else each.value
+            for each in (ast.walk(scope) if at == 0 else scope.body if isinstance(scope, ast.Module) else ())
+            if isinstance(each, (ast.Assign, ast.AnnAssign, ast.For))
+            for target in (each.targets if isinstance(each, ast.Assign) else [each.target])
+            if isinstance(target, ast.Name) and target.id == value.id
+        ]
+        if sets:
+            return {text for each in sets for text in _texts(each, scopes[at + 1 :])}
+    return set()
+
+
+def _is_true(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value is True
 
 
 def _names_in(node: ast.expr | None) -> set[str]:
