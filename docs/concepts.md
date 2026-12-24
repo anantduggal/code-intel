@@ -28,7 +28,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 | `CALLS` | caller → callee, with a resolution tier and the call line |
 | `EXTENDS`, `IMPLEMENTS` | subclass → base; class → protocol or interface |
 | `USES_TYPE` | symbol → type used in its annotations |
-| `READS`, `WRITES` | who takes the value of a field, and who sets a field or a constant, with every line and the value as written. Search, callers, impact and dead code leave them and `Field` out |
+| `READS`, `WRITES` | who takes the value of a field, and who sets a field or a constant, with every line and the value as written. Search, callers, impact and dead code leave them and `Field` out; the [explorer](explorer.md) finds a field and shows them |
 | `ROUTES_TO` | endpoint → handler |
 | `MEMBER_OF`, `STEP_IN_PROCESS` | symbol → community; symbol → process |
 | `COUPLED_WITH` | files that change together in git history |

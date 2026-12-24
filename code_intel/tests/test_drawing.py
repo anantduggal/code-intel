@@ -243,6 +243,67 @@ def test_a_constant_is_no_row_but_can_be_found_and_opened(tmp_path: Path) -> Non
         assert _labels(draw(project, {"at": found["at"]}, {})) == ["total", "LIMIT"]
 
 
+def _with_a_value(
+    kind: str, named: str, at: int, touches: Sequence[tuple[str, EdgeType, list[int], list[tuple[int, str]]]]
+) -> KnowledgeGraph:
+    """Thirteen functions whose names end in "total", a class with a method, and a field or a constant that some of them read and set."""
+    graph = _graph({"till.go": " ".join(f"f{n}_total" for n in range(13))})
+    for name, what, line in (("Till", NodeKind.CLASS, 20), ("Till.add", NodeKind.METHOD, 24), ("setMode", NodeKind.FUNCTION, 30)):
+        graph.add_node(Node(f"till.go:{name}:{what}", name.rpartition(".")[2], what, "till.go", line, line + 5))
+    value = f"till.go:{named}:{kind}"
+    graph.add_node(Node(value, named.rpartition(".")[2], NodeKind(kind), "till.go", at, at))
+    for user, how, lines, values in touches:
+        graph.add_edge(
+            Edge(
+                f"till.go:{user}",
+                value,
+                how,
+                1.0,
+                {"lines": lines, "source_line": lines[0], **({"values": [list(v) for v in values]} if values else {})},
+            )
+        )
+    return graph
+
+
+def test_a_field_is_found_behind_the_functions_and_its_page_says_who_reads_and_who_sets_it(tmp_path: Path) -> None:
+    read, sets = EdgeType.READS, EdgeType.WRITES
+    touches = [
+        ("Till.add:Method", read, [25], []),
+        ("Till.add:Method", sets, [25], [(25, "t.total += n")]),
+        ("setMode:Function", sets, [31, 33, 34], [(31, "0"), (33, "1")]),
+        ("f0_total:Function", read, [1, 2], []),
+    ]
+    (tmp_path / "with").mkdir()
+    with _project(tmp_path / "with", _with_a_value("Field", "Till.total", 21, touches)) as project:
+        found = [each["name"] for each in find(project, None, "total")]
+        whole, page = find(project, None, "till.total"), draw(project, {"at": "till.go:Till.total:Field"}, {})
+        drawn, field = draw(project, {}, {}), "till.go:Till.total:Field"
+        [way] = trace_payload(project.store, {"source": "till.go:setMode:Function", "target": field})["paths"]
+        back = trace_payload(project.store, {"source": field, "target": "till.go:setMode:Function"})
+    assert [step["how"] for step in way["steps"]] == ["", "sets it in line 31"] and not back["paths"] and back["reverse"]
+    assert found == [*sorted((f"f{n}_total" for n in range(13)), key=lambda name: (len(name), name))[:12], "Till.total"]
+    assert whole[0] == {"name": "Till.total", "kind": "field", "where": "till.go, line 21", "at": "till.go:Till.total:Field"}
+    assert {row["label"]: (row["sub"], row["names"][0]["why"]) for row in page["rows"] if row["names"]} == {
+        "f0_total": ("till.go, line 1", "reads it in lines 1, 2"),
+        "Till.add": ("till.go, line 25", "sets it in line 25: t.total += n; reads it in line 25"),
+        "setMode": ("till.go, line 31", "sets it in line 31: 0; in line 33: 1; in line 34"),
+    }
+    assert page["one"]["kind"] == "Field" and page["one"]["users"] == 3
+    without = _with_a_value("Field", "Till.total", 21, [])
+    without.remove_nodes({"till.go:Till.total:Field"})
+    (tmp_path / "without").mkdir()
+    with _project(tmp_path / "without", without) as project:
+        assert draw(project, {}, {}) == drawn
+
+
+def test_the_page_of_a_constant_names_who_sets_it(tmp_path: Path) -> None:
+    touches = [("setMode:Function", EdgeType.WRITES, [31], [(31, '"fast"')]), ("Till.add:Method", EdgeType.REFERENCES, [25], [])]
+    with _project(tmp_path, _with_a_value("Constant", "Mode", 18, touches)) as project:
+        page = draw(project, {"at": "till.go:Mode:Constant"}, {})
+    said = {row["label"]: row["names"][0]["why"] for row in page["rows"] if row["names"]}
+    assert said == {"Till.add": "refers to it", "setMode": 'sets it in line 31: "fast"'}
+
+
 def test_dead_code_has_the_commands_grades_and_numbers(tmp_path: Path) -> None:
     graph = _graph(SHOP | {"flags.py": ""}, SHOP_LINKS, dead="spare")
     for name, detail, status in (("OLD", "confirmed", "dead"), ("MAYBE", "low_confidence", "suspected")):

@@ -34,7 +34,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
 from code_intel.advanced.trace import DEFAULT_MAX_HOPS, DEFAULT_MAX_PATHS, TRACE_EDGE_TYPES
 from code_intel.advanced.trace import trace as trace_paths
-from code_intel.constants import RUNS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, RUNS, EdgeType, NodeKind
 from code_intel.db import LINKS, SYMBOL_COLUMNS, BadQuestion, GraphStore, UnreadableDatabase, among, by_place
 from code_intel.explorer.changes import changes_payload
 from code_intel.explorer.drawing import draw, how
@@ -712,8 +712,11 @@ def trace_payload(adapter: GraphStore, args: dict[str, Any]) -> dict[str, Any]:
 
     Served to the local page whether or not the opt-in MCP tool is enabled, since it only reads. `all_edges` means
     the tool's whole TRACE_EDGE_TYPES list, so the page keeps no copy of it. Without it a path follows what runs what, as "calls only"
-    does in a drawing, and leads from a route to its handler."""
+    does in a drawing, and leads from a route to its handler. To a field it leads by who reads or sets it, the only links that a field has."""
     types = tuple(TRACE_EDGE_TYPES) if args.get("all_edges") else (args.get("edge_types") or (*RUNS, EdgeType.ROUTES_TO))
+    ends = {"ids": [str(args.get("source", "")), str(args.get("target", ""))], "kinds": list(ASIDE_KINDS)}
+    if adapter.query(f"SELECT id FROM CodeNode WHERE id {among('ids')} AND kind {among('kinds')}", ends):
+        types = tuple(dict.fromkeys([*types, *ASIDE_EDGES]))
     result = trace_paths(
         adapter, str(args.get("source", "")), str(args.get("target", "")),
         max_hops=max(1, min(int(args.get("max_hops", DEFAULT_MAX_HOPS)), 8)),

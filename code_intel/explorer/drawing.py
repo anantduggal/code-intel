@@ -16,6 +16,7 @@ import contextlib
 import hashlib
 import json
 import math
+import textwrap
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -24,10 +25,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from code_intel.advanced.trace import _CONSTRUCTS, _DISPATCH, _INTERFACE, _NESTED, _OVERRIDE
-from code_intel.constants import RUNS, SCOPE_KINDS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, RUNS, SCOPE_KINDS, EdgeType, NodeKind
 from code_intel.explorer.changes import changes_payload
 from code_intel.explorer.looked_at import looked_at
-from code_intel.explorer.project import ENTRIES, GROUPS_OF, NO_GROUP, SURE, USES, Mark, Project, Source, Symbol
+from code_intel.explorer.project import ENTRIES, GROUPS_OF, NO_GROUP, SURE, USES, Mark, Project, Source, Symbol, Touch
 from code_intel.gitref import BadRef, check_ref
 from code_intel.graph import Place
 from code_intel.mcp.formatting import format_places
@@ -44,6 +45,8 @@ MOST_ROWS = 300
 #: So few functions are shown with their code.
 WITH_CODE = 4
 CODE_LINES = 12
+#: Characters of what is written into a field: more would push the lines off the row.
+LONGEST_VALUE = 60
 #: Names on one page of the list; the counts are always complete.
 MOST_NAMES = 2000
 #: What a person calls them.
@@ -67,6 +70,8 @@ _VIA: dict[str, str] = {
     EdgeType.ROUTES_TO: "route to it",
     EdgeType.CALLS_ENDPOINT: "send a request to it",
     EdgeType.IMPORTS: "import it",
+    EdgeType.READS: "read it",
+    EdgeType.WRITES: "set it",
     # the trace tool's own words for a step
     _CONSTRUCTS: "run it when one is made",
     _NESTED: "hold it",
@@ -94,6 +99,18 @@ def how(kind: str, sure: float, places: Sequence[Place] = ()) -> str:
 def in_lines(places: Sequence[Place]) -> list[str]:
     """ "in line 5", or "in lines 5, 8 (2 times)", in the words of every other answer; nothing where no place is known."""
     return [f"in line{'s' * (len({line for line, *_ in places}) > 1)} {format_places(places)}"] if places else []
+
+
+def _how(kind: str, sure: float, places: Sequence[Place], touches: Iterable[Touch]) -> str:
+    """How a user hangs on a thing, and what it does with its value: "sets it in line 5: 0; in line 9: n += 1; reads it in line 9". What
+    is written there stands as the code has it, a value or a whole statement."""
+    said = [] if kind in ASIDE_EDGES else [how(kind, sure, places)]
+    for touch in touches:
+        written = [(line, f": {textwrap.shorten(value, LONGEST_VALUE, placeholder=' …')}") for line, value in touch.values]
+        bare = sorted(set(touch.lines) - {line for line, _ in written})
+        each = [*(f"in line {line}{value}" for line, value in written), *in_lines([[line] for line in bare])]
+        said.append(f"{how(touch.kind, touch.sure)} {'; '.join(each)}".rstrip())
+    return "; ".join(said)
 
 
 @dataclass(slots=True)
@@ -467,13 +484,16 @@ def _breaks(project: Project, subject: str, reached: Mapping[str, Reached] | Non
     the answer of :func:`_reached`, if it is there already."""
     one = project.thing(subject)
     reached = _reached(project, subject) if reached is None else reached
-    leads = _leads(project, _own(project, one))
+    leads, touched = _leads(project, _own(project, one)), project.touched(subject)
     entry = _ENTRY.get(one.kind if one.kind in ENTRIES else next((project.thing(i).kind for i in leads), ""), "")
     note = "" if reached or entry else f"{UNSEEN}{_public_api_note(project.said_of(subject)[1])}"
     said = {"subject": {"id": one.id, "name": one.name, "short": one.short, "file": one.file, "line": one.line}}
     mark = Mark("break", ends={subject}, said={**said, "entry": entry, "entries": len(leads), "note": note})
     for i, (steps, kind, sure, places) in reached.items():
-        (mark.hits if sure >= SURE else mark.perhaps)[i] = (steps, how(kind, sure, places) if steps == 1 else f"{steps} steps away")
+        (mark.hits if sure >= SURE else mark.perhaps)[i] = (
+            steps,
+            _how(kind, sure, places, touched.get(i, ())) if steps == 1 else f"{steps} steps away",
+        )
     return mark
 
 
@@ -495,10 +515,21 @@ def _reached(project: Project, subject: str) -> dict[str, Reached]:
     """Who uses *subject*, one step away, and who uses those: the ``impact`` tool's answer, followed to the end. Of a route it is who sends
     a request to it and what hangs on them, of something from outside the project who uses it. What a page says of the users, their number
     and what can break comes from here alone."""
+    touched: dict[str, Reached] = {
+        user: (
+            1,
+            touches[0].kind,
+            max(each.sure for each in touches),
+            [[line] for line in sorted({n for each in touches for n in each.lines})],
+        )
+        for user, touches in project.touched(subject).items()
+    }
+    if project.thing(subject).kind in ASIDE_KINDS:
+        return touched
     if project.thing(subject).kind not in ENTRIES and subject not in project.outside:
         tiers = _batch_bfs(project.graph, subject)
         name_places(project.graph, tiers)
-        return {
+        found: dict[str, Reached] = {
             row["id"]: (
                 row["depth"],
                 _link(project, row, subject),
@@ -507,7 +538,8 @@ def _reached(project: Project, subject: str) -> dict[str, Reached]:
             )
             for row in _without_imports(project, [row for tier in tiers.values() for row in tier], {subject})
         }
-    found: dict[str, Reached] = {}
+        return found | {user: way for user, way in touched.items() if user not in found or found[user][0] > 1}
+    found = {}
     for a, b, kind, sure in [*project.links, *project.links_out]:
         if b == subject and (a not in found or _nearer((1, kind, sure, ()), found[a])):
             line = project.request_line.get((a, b))
@@ -807,7 +839,7 @@ def _one(project: Project, at: str, keep: dict[str, str], names: int) -> dict[st
     with the line of code that does. *keep*: the filters of the page that it was opened from."""
     one, thing = project.thing(at), project.thing
     own = _own(project, one)
-    reached = _reached(project, at)
+    reached, touched = _reached(project, at), project.touched(at)
     users = {i: way for i, way in reached.items() if way[0] == 1}  # a function inside it that calls it is one, too
     entries, uses = _leads(project, own), dict[str, Reached]()
     for a, b, kind, sure in project.links:
@@ -839,7 +871,7 @@ def _one(project: Project, at: str, keep: dict[str, str], names: int) -> dict[st
         line, text = line_of(thing(i), one, kind, places)
         # One line stands beside its name already; that the call there is only possible does not
         more = len(places) > 1 or (sure >= SURE and any(len(at) > 2 for at in places))
-        above.append(show(i, line, [text], why=how(kind, sure, places if more else ()), red=i in mark.hits))
+        above.append(show(i, line, [text], why=_how(kind, sure, places if more else (), touched.get(i, ())), red=i in mark.hits))
     stands: dict[str, list[Place]] = {}  # what it uses, or what a method of the class does
     for (_, b), places in project.places(own).items():
         stands.setdefault(b, places)
