@@ -865,6 +865,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- The tests of the Python checker's updates, of a checker that was killed and of what an update stores build and ask much less
+  and check the same.
 - **`code-intel explore` shows at one look what a project is made of, what hangs on what, and what breaks if you change something.** In
   place of a cloud of dots in space there is one drawing: every part with its name and size, users at the top, what they rest on at the
   bottom, and in red what can break, by name. A click opens a folder, a file or a function; a function stands between what uses it, with
