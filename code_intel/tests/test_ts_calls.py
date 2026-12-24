@@ -1481,7 +1481,8 @@ export function c() { return passed.set() }
 export function d(x = passed) { return x }
 """,
     }
-    assert _references(tmp_path, files) == {(user, "make", True) for user in ("inside", "a", "b", "c", "d")}
+    taken = {("make.ts", "make.set", False), ("make.ts", "make.reset", False)}  # the file takes both out of what ``make`` gives
+    assert _references(tmp_path, files) == {(user, "make", True) for user in ("inside", "a", "b", "c", "d")} | taken
 
 
 def test_members_of_joined_types_and_of_several_bases(tmp_path: Path) -> None:
@@ -1923,6 +1924,8 @@ export function changed() { changing() }
     }  # fmt: skip
     assert links[EdgeType.REFERENCES] == {
         "second": {"add"}, "third": {"append"}, "space": {"add"}, "built": {"Line"}, "append": {"add"}, "Sub": {"Line"},
+        "add": insert, "typed": insert,  # what they are made of
+        "one.ts": insert, "changed": insert,  # by the two `let`, which are no symbols
     }  # fmt: skip
     assert not [n.id for n in g.iter_nodes() if n.name in ("add", "append", "Line") and (n.metadata or {}).get("dead_status") == "dead"]
 
@@ -2347,4 +2350,43 @@ show(new Bill())
     graph = build_graph(tmp_path, {"a.ts": code})
     assert {n.id.split(":")[1] for n in graph.iter_nodes() if (n.metadata or {}).get("dead_status") in ("dead", "suspected")} == {
         "Bill.other", "Unused", "Unused.total",
+    }  # fmt: skip
+
+
+def test_a_function_that_is_named_without_a_call_is_used_there(tmp_path: Path) -> None:
+    files = {
+        "core.ts": """export class Core {
+  save() { return 1 }
+  static make() { return new Core() }
+}
+export function check(x: number) { return x }
+export const kit = { cut(x: number) { return x } }
+export function never() { return 0 }
+function second() { return 0 }
+export { second as other }
+""",
+        "use.ts": """import { check, Core, kit } from "./core"
+import * as all from "./core"
+export function hands() { return [1].map(check) }
+export function binds(core: Core) { setTimeout(core.save.bind(core), 1) }
+export function through() { return [2].map(all.check) }
+export function by_other_name() { return [2].map(all.other) }
+export function of_object() { return [2].map(kit.cut) }
+export function held(core: Core) { const f = core.save; return f }
+export function apart(core: Core) { const { save } = core; return save }
+export function by_a_text(core: Core) { return [2].map(core["save"]) }
+export function replaces(core: Core) { core.save = () => 2; core["save"] = () => 3; (core.save) = () => 4 }
+export function calls(core: Core) { return check(core.save()) }
+export function shadows(check: number) { return check }
+export const table = { check, make: Core.make }
+""",
+    }
+    graph = build_graph(tmp_path, files)
+    used: dict[str, set[str]] = {}
+    for e in graph.iter_edges():
+        if e.type == EdgeType.REFERENCES and e.target_id.rsplit(":", 1)[1] in ("Function", "Method"):
+            used.setdefault(e.source_id.split(":")[1], set()).add(e.target_id.split(":")[1])
+    assert used == {
+        "hands": {"check"}, "binds": {"Core.save"}, "through": {"check"}, "by_other_name": {"second"}, "of_object": {"kit.cut"}, "held": {"Core.save"}, "apart": {"Core.save"}, "by_a_text": {"Core.save"},
+        "table": {"check", "Core.make"},
     }  # fmt: skip

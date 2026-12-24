@@ -248,7 +248,7 @@ class TsCallTracer:
         self.reads: dict[tuple[str, tuple[str, str]], list[_Read]] = defaultdict(list)
         self.walked: set[str] = set()
         self.called: dict[tuple[str, str], list[Place]] = defaultdict(list)  # (caller, what it calls, renders or uses as a hook) -> where
-        self.used: list[tuple[_Place, str, str]] = []  # (where, user, constant) where a call uses the name of the constant
+        self.used: list[tuple[_Place, str, str]] = []  # (where, user, symbol): a constant whose name a call uses, a function that is named
         for e in graph.iter_edges():
             if e.type in (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK) and e.source_id.startswith("frontend/"):
                 self.called[e.source_id, e.target_id] += places_of(e.metadata)
@@ -1017,8 +1017,9 @@ class TsCallTracer:
 
     @cached_property
     def used_uncalled(self) -> set[str]:
-        """The names that getters and setters have anywhere: only a member with one of them is looked up where nothing calls it."""
-        return {n.name for nodes in self.nodes_by_file.values() for n in nodes if "accessor" in (n.metadata or {})}
+        """The names that functions and methods have anywhere: only a member with one of them is looked up where nothing calls it."""
+        kinds = (NodeKind.METHOD, NodeKind.FUNCTION)
+        return {n.name for nodes in self.nodes_by_file.values() for n in nodes if n.kind in kinds}
 
     def of_that_name(self, method: str, *, static: bool, written: bool = False) -> str:
         """The one that is meant of a getter, a setter and a static member with the same name in a class."""
@@ -2242,9 +2243,12 @@ class _Walker:
             self.visit(node, depth)
 
     def used_member(self, node: Any) -> None:
-        """``a.name`` and ``a["name"]`` that are not called: a getter runs when it is read, and a setter when it is written."""
+        """``a.name`` and ``a["name"]`` that are not called: a getter runs when it is read, and a setter when it is written. A method
+        or function that is handed on, ``run(this.save.bind(this))``, is used there."""
         taken = _taken(node)
-        if taken is None or taken[1] not in self.tr.used_uncalled or _is_called(node):
+        holder = _text(taken[0]) if taken is not None else ""
+        by_other_name = holder in self.m.imports and self.m.imports[holder][1] == "*"  # ``export { check as verify }``: ``all.verify``
+        if taken is None or not (by_other_name or taken[1] in self.tr.used_uncalled) or _is_called(node):
             return
         found = self._resolved(node) if node.type == "member_expression" else self.member(self.infer(taken[0]), taken[1])
         self.used_without_a_call(node, *found, _uses(node))
@@ -2279,11 +2283,23 @@ class _Walker:
     def used_without_a_call(self, node: Any, target: str | None, tier: str, uses: tuple[bool, ...]) -> None:
         """*uses*: as `_uses` gives them, False for each time it is read and True for each time it is written."""
         used = self.tr.graph.get_node(target) if target is not None else None
-        meta = (used.metadata or {}) if used is not None else {}
-        if used is None or used.kind != NodeKind.METHOD or "accessor" not in meta:
+        if used is None or used.kind not in (NodeKind.METHOD, NodeKind.FUNCTION):
+            return
+        meta = used.metadata or {}
+        if "accessor" not in meta:
+            if False in uses:  # ``b.save = other`` puts another one there and runs none
+                self.hand_on(node, used.id)
             return
         for written in uses:
             self.edge(node, node, self.tr.of_that_name(used.id, static=bool(meta.get("is_static")), written=written), tier, "accessor")
+
+    def hand_on(self, named: Any, function: str) -> None:
+        """Code names a function without calling it: a constant whose value it stands in depends on it, or else who names it does."""
+        place = self.place(named, named)
+        for built in self.building:
+            self.tr.built[self.m.path, built].append((function, 1.0, place))
+        if self.functions or not any(self.tr.constant((self.m.path, built)) for built in self.building):
+            self.tr.used.append((place, self.owner(place["call_line"]), function))
 
     def read(self, node: Any) -> None:
         """A module-level name that code uses, its own module's or an imported one."""
@@ -2294,9 +2310,9 @@ class _Walker:
             return
         if (name, "") not in self._bound:
             self._bound[name, ""] = self.tr.bind_module_name(self.m, name)
-        b = self._bound[name, ""]
+        b, whole = self._bound[name, ""], node
         if b is not None and b[0] == "ns" and parent.type == "member_expression":
-            node = parent.child_by_field_name("property")
+            node, whole = parent.child_by_field_name("property"), parent
             member = _text(node)
             if (name, member) not in self._bound:
                 self._bound[name, member] = self.tr.resolve_export(b[1], member)
@@ -2304,6 +2320,8 @@ class _Walker:
         if b is None or b[0] != "local":
             return
         used = (b[1].path, b[2])
+        if b[2] in b[1].functions and (function := b[1].decls.get(b[2])) is not None and not _is_called(whole):
+            self.hand_on(node, function)  # ``fetchChunks(all, assertCoversKeys)``
         for built in self.building:
             if (self.m.path, built) != used:
                 self.tr.built[self.m.path, built].append((used, 1.0, self.place(node, node)))
