@@ -865,6 +865,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The tests of what `include` opens, and of the "Next Steps" that can be left out, read one graph.** 38 cases are 30, 701 lines
+  are 160, and each section has a row of its own. Nothing changes in how code-intel behaves.
 - The tests of the Python checker's updates, of a checker that was killed and of what an update stores build and ask much less
   and check the same.
 - **`code-intel explore` shows at one look what a project is made of, what hangs on what, and what breaks if you change something.** In
