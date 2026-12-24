@@ -50,9 +50,11 @@ class Answers:
     def at(self, file: str, line: int, column: int) -> Sequence[Declaration] | None:
         return self.places.get((file, line, column))
 
-    def called(self, file: str, span: Span) -> Sequence[Declaration] | None:
-        """What the call expression at ``span`` can run, where the checker says that beside where the name leads: each part of a
-        union has its own. A declaration that is only one of several, one outside among them, is not ``everywhere``."""
+    def called(self, file: str, span: Span, later: bool = False) -> Sequence[Declaration] | None:
+        """What the call expression at ``span`` can run, or an attribute that is taken there without a call, where the checker says that
+        beside where the name leads: each part of a union has its own. ``later``: what a call of the attribute's value runs (``run = x.run;
+        run()``), which for a property is not the property. A declaration that is only one of several, one outside among them, is not
+        ``everywhere``."""
         return None
 
 

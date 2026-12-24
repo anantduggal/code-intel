@@ -111,12 +111,12 @@ def unparenthesized(node: Any | None) -> Any | None:
 
 
 def can_be(expression: Any) -> tuple[list[Any], bool]:
-    """The plain names (``_len = cell_len``) and attributes of a name or of ``self.<attr>`` (``combine = Style.combine``) whose value an
+    """The plain names (``_len = cell_len``) and attributes (``combine = Style.combine``, ``run = Net().run``) whose value an
     *expression* can be, and whether it surely is the one: a call ``name(...)`` can be read as a call of them. None for a call, say."""
     if expression is None:
         return [], False
     kind = expression.type
-    if kind == "identifier" or (kind == "attribute" and _is_alias_head(expression.child_by_field_name("object"))):
+    if kind in ("identifier", "attribute"):
         return [expression], True
     if kind in ("named_expression", "assignment"):
         return can_be(expression.child_by_field_name("value" if kind == "named_expression" else "right"))
@@ -128,14 +128,6 @@ def can_be(expression: Any) -> tuple[list[Any], bool]:
     elif kind != "boolean_operator":
         parts = []
     return [value for part in parts for value in can_be(part)[0]], False
-
-
-def _is_alias_head(obj: Any) -> bool:
-    """``x`` or ``self.x``: the object of an attribute an alias may name (``x.m``, ``self.x.m``)."""
-    if obj is not None and obj.type == "identifier":
-        return True
-    inner = obj.child_by_field_name("object") if obj is not None and obj.type == "attribute" else None
-    return inner is not None and inner.type == "identifier" and inner.text == b"self"
 
 
 def call_hint(value: Any | None) -> list[str] | None:

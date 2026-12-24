@@ -123,7 +123,7 @@ class RawCall:
     local_defs: dict[str, str] | None = None  # Nested defs and classes visible from the caller: name -> node
     on_own: bool = False  # The receiver is proven to be the method's own object, or its class (``_own_object``)
     at: tuple[int, int] | None = None  # The place of the called name: line from 1, column from 0 in bytes
-    span: Span | None = None  # The whole call expression, for a call
+    span: Span | None = None  # The whole call expression; of an attribute that is taken without a call, its own (``x.run``)
     unread: bool = False  # Our rules cannot tell what it is called on (``(a or b).run()``): only a checker can
     for_def: str | None = None  # The def or class whose decorators or header the call is in: it runs with that statement
     no_type_if: tuple[tuple[str, str], ...] = ()  # For a name in an annotation: see ``_names_in_type``
@@ -190,6 +190,7 @@ def trace_calls(
             calls = []
         open_calls: dict[tuple[str, str | None], list[list[Any]]] = {}  # by caller and its class
         made_unless: list[list[Any]] = []
+        of_several: set[tuple[Any, ...]] = set()  # the links of calls that are read in more than one way: two can say the same
         for call in _through_aliases(calls, classes):
             classes.imports.own = classes.own_imports.seen_from(call.caller_node_id)
             for edge in _links(*classes.ways.answers(functools.partial(_use_before_the_dot, call, classes))):
@@ -239,6 +240,13 @@ def trace_calls(
                 fields.note_built(call, links)
             links = constants + links
             for edge in links:
+                if call.one_of:
+                    link_at = (edge.type, edge.source_id, edge.target_id, call.call_line, call.call_at)
+                    said_too = edge.metadata or {}  # and what it says of the overrides that it reaches
+                    overrides = str(said_too.get("dispatch_from") or said_too.get(_DISPATCH_IF) or "")
+                    if (link_at, overrides) in of_several:
+                        continue
+                    of_several |= {(link_at, ""), (link_at, overrides)}
                 unless = (edge.metadata or {}).pop(_DISPATCH_IF, None)
                 if not call.postponed or call.as_value:
                     graph.add_edge(edge)
@@ -558,7 +566,7 @@ def _said(
     declared = answers.at(call.caller_file, *call.at)
     if declared is None:
         return None
-    if call.span is not None and (called := answers.called(call.caller_file, call.span)) is not None:
+    if call.span is not None and (called := answers.called(call.caller_file, call.span, later=call.via_alias is not None)) is not None:
         declared = called
     targets = {node_id: all(d.everywhere for d in declared if symbol(d) == node_id) for d in declared if (node_id := symbol(d)) is not None}
     if len(targets) < len({(d.file, d.line) for d in declared}) or any(classes.is_replaced(t, call.caller_file) for t in targets):
@@ -738,7 +746,13 @@ def _add_override_dispatch(
         return descendants[class_id]
 
     added: list[Edge] = []
-    seen_edges: set[tuple[str, str, int, tuple[int, ...]]] = set()  # with the place: two calls on one line are two
+    direct = graph.get_edges(edge_type=EdgeType.CALLS)
+    # with the place: two calls on one line are two, and a call that leads to an override by itself needs no second link to it
+    seen_edges: set[tuple[str, str, int, tuple[int, ...]]] = {
+        (e.source_id, e.target_id, e.metadata["call_line"], tuple(e.metadata.get("call_at") or ()))
+        for e in direct
+        if e.metadata and e.metadata.get("call_line")
+    }
 
     def reach(caller: str, target: str, origin: str, meta: dict[str, Any]) -> None:
         name = target.rsplit(":", 2)[1].rsplit(".", 1)[-1]
@@ -761,7 +775,7 @@ def _add_override_dispatch(
         kept = (node.metadata or {}) if node is not None else {}
         return (class_id, member) in class_method_index or any(member in (kept.get(key) or ()) for key in ("attr_types", "fields"))
 
-    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+    for edge in direct:
         if origin := (edge.metadata or {}).get("dispatch_from"):
             reach(edge.source_id, edge.target_id, origin, edge.metadata or {})
     for file_node in graph.iter_nodes():
@@ -5164,9 +5178,6 @@ def _alias_calls(
     name = func.text.decode("utf-8", errors="replace")
     raws = []
     values, certain = aliases[name].held_at(node) if name in aliases else ([], True)
-    if values and not certain and (own := _parse_call_node(node, source_node_id, file_path, enclosing_class_id)) is not None:
-        own.one_of = True  # a ``def`` or an import of that name, if it has one
-        raws.append(own)
     for target in values:
         raw = _parse_callee(
             target, node.start_point[0] + 1, _count_call_args(node), source_node_id, file_path, enclosing_class_id
@@ -5175,6 +5186,9 @@ def _alias_calls(
             raw.via_alias, raw.one_of = name, not certain
             raw.written = (func.start_point[0] + 1, func.start_point[1])
             raws.append(raw)
+    if values and not certain and (own := _parse_call_node(node, source_node_id, file_path, enclosing_class_id)) is not None:
+        own.one_of = True  # a ``def`` or an import of that name, if it has one; last, for the values say more of the same link
+        raws.append(own)
     return raws
 
 
@@ -5446,8 +5460,7 @@ def _parse_call_node(
         source_node_id, file_path, enclosing_class_id,
     )
     if raw is not None:
-        (line, column), (end_line, end_column) = call_node.start_point, call_node.end_point
-        raw.span = (line + 1, column, end_line + 1, end_column)
+        raw.span = _span(call_node)
     return raw
 
 
@@ -5643,7 +5656,13 @@ def _parse_callee(
         )
     if raw is not None and name is not None:
         raw.at = (name.start_point[0] + 1, name.start_point[1])
+        raw.span = _span(func_node) if name is not func_node else None
     return raw
+
+
+def _span(node: Any) -> Span:
+    (line, column), (end_line, end_column) = node.start_point, node.end_point
+    return line + 1, column, end_line + 1, end_column
 
 
 def _read_callee(
