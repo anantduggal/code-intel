@@ -27,7 +27,7 @@ from collections.abc import Callable, Collection, Iterator
 from itertools import combinations
 from typing import ClassVar, Literal, TypeGuard
 
-from code_intel.constants import EdgeType
+from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import in_order
 from code_intel.models import Edge
 from pipeline.languages.rust import Item, Resolved
@@ -137,12 +137,19 @@ _TWIN_SUFFIX = re.compile(r"#\d+(?=:[A-Za-z]+$)")
 
 class Ty:
     """A resolved type: kind "item" (a workspace type, ``item``), "ext" (a path outside the workspace or a
-    primitive), "bound" (a generic parameter, ``impl Trait`` or ``dyn Trait``: workspace ``traits``), "tuple"."""
+    primitive), "bound" (a generic parameter, ``impl Trait`` or ``dyn Trait``: workspace ``traits``), "tuple". ``likely``: read
+    through a type whose fields are not known, so that a call on it is possible and not sure."""
 
-    __slots__ = ("args", "item", "kind", "path", "traits")
+    __slots__ = ("args", "item", "kind", "likely", "path", "traits")
 
-    def __init__(self, kind: str, item=None, path: tuple = (), args: tuple = (), traits: tuple = ()) -> None:
-        self.kind, self.item, self.path, self.args, self.traits = kind, item, path, args, traits
+    def __init__(self, kind: str, item=None, path: tuple = (), args: tuple = (), traits: tuple = (), likely: bool = False) -> None:
+        self.kind, self.item, self.path, self.args, self.traits, self.likely = kind, item, path, args, traits, likely
+
+    def as_likely(self) -> Ty:
+        """The same type, and each of its arguments, as no more than likely."""
+        if self.likely:
+            return self
+        return Ty(self.kind, self.item, self.path, tuple(a.as_likely() if isinstance(a, Ty) else a for a in self.args), self.traits, likely=True)
 
     @property
     def last(self) -> str:
@@ -437,6 +444,8 @@ class CallTracer:
         # which say "calls here" and are scored against rust-analyzer, but liveness for dead code (dead_code_refs)
         self.refs: dict[str, set[str]] = defaultdict(set)
         self.ref_only = False
+        self.in_a_likely = False  # a value whose type is only likely is taken apart: so are the types of its parts
+        self.on_a_likely = False  # a type that is only likely has been read for the expression that is inferred
         self.in_own_form = False  # in the tokens of a macro call that are no Rust expressions: a bare name there can be anything
         self.takes_values = False  # the macro call that is read takes expressions, so a struct's name in it is a value
         # the names that can stand for a type where a value is built or matched: its own, a variant's, and those that a `use` gives them
@@ -480,6 +489,7 @@ class CallTracer:
             caller = spans.get((start, -neg_end)) if spans else None
             if caller is not None and (name == "body" or name == "macro"):
                 w.frame = self.push(caller, -neg_end, w.frame)
+                self._bind_parameters(node, src, w.frame)
             if name == "mdef":
                 self.on_macro_def(node, src, line0, spans)
             elif w.frame is not None:
@@ -606,6 +616,15 @@ class CallTracer:
             if name:
                 frame.env[name] = self.ty_text(text, scope) if text else None
         return frame
+
+    def _bind_parameters(self, function, src: bytes, frame: Frame) -> None:
+        """The names in the patterns of a function's parameters, `State(app): State<App>`, `(key, app): (Key, App)`, bound as a `let` binds
+        them, with the type written beside them."""
+        params = function.child_by_field_name("parameters") if function.type == "function_item" else None
+        for prm in params.named_children if params is not None else []:
+            pat, ty = prm.child_by_field_name("pattern"), prm.child_by_field_name("type")
+            if pat is not None and ty is not None and pat.type != "identifier":
+                self.bind(pat, self.ty_text(_t(ty, src), frame.scope), src, frame)
 
     def _self_type(self, item) -> Ty | None:
         """What ``self`` is in a function: its trait as a bound, its impl's type, or the type an impl for a generic
@@ -826,7 +845,7 @@ class CallTracer:
         if found is None:
             self.stats["method_unresolved_known_receiver" if recv.kind in ("item", "bound") else "method_external"] += 1
             return _NO_CALL
-        out = (found[0], "receiver_method", {"dispatch": "trait"} if found[1] else {})
+        out = (found[0], "receiver_method", {**({"dispatch": "trait"} if found[1] else {}), **({"receiver": "likely"} if recv.likely else {})})
         self.hint_from_signature(node, found[0], recv, cache)
         return out
 
@@ -912,6 +931,8 @@ class CallTracer:
         confidence = 0.8 if tier == "receiver_method" else 1.0
         if extra.get("callable_impl"):
             confidence = 0.5
+        if extra.get("receiver") == "likely":
+            confidence = MAY_RUN
         for target in self.twins.get(id(callee), (callee,)):
             key = (caller, target.node_id, line)
             if key in self.seen or not target.node_id:
@@ -1502,7 +1523,14 @@ class CallTracer:
         if node is None or depth > 40:
             return None
         read = self._INFER.get(node.type)
-        return read(self, node, src, frame, cache, depth) if read is not None else None
+        if read is None:
+            return None
+        outside, self.on_a_likely = self.on_a_likely, False
+        ty = read(self, node, src, frame, cache, depth)
+        if ty is not None and (self.on_a_likely or ty.likely):
+            ty, self.on_a_likely = ty.as_likely(), True
+        self.on_a_likely = self.on_a_likely or outside
+        return ty
 
     def _infer_identifier(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
         name = _t(node, src)
@@ -1927,10 +1955,12 @@ class CallTracer:
         if depth > 8:
             return
         read = self._BIND.get(pat.type)
+        outside, self.in_a_likely = self.in_a_likely, self.in_a_likely or (ty is not None and ty.likely)
         if read is None:
             self._bind_untyped(pat, src, frame, saved)
         else:
             read(self, pat, ty, src, frame, depth, saved)
+        self.in_a_likely = outside
 
     def _bind_name(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
         self.set(frame, _t(pat, src), ty, saved)
@@ -1952,6 +1982,11 @@ class CallTracer:
         kids = [c for c in pat.named_children if c != head]
         if ty is not None and ty.kind == "ext" and name in ("Some", "Ok", "Err", "Ready"):
             self._bind_wrapped(kids, ty.arg(1) if name == "Err" else ty.arg(0), src, frame, depth, saved)
+            return
+        one = len(kids) == 1 and not any(c.type == "_" for c in pat.children)
+        if one and ty is not None and ty.kind == "ext" and name == ty.last and len(ty.args) == 1 and ty.args[0] is not None:
+            # A type of another crate. A type parameter is used in the type (rustc, E0392), so its one field is a T or holds one
+            self.bind(kids[0], ty.args[0].as_likely(), src, frame, depth + 1, saved)
             return
         fields, owner = self.pattern_fields(head, ty, src, frame)
         for i, c in _by_place([c for c in pat.children if c != head], len(fields) if fields else None):
@@ -2012,11 +2047,10 @@ class CallTracer:
         "struct_pattern": _bind_struct,
     }
 
-    @staticmethod
-    def set(frame: Frame, name: str, ty, saved: dict | None) -> None:
+    def set(self, frame: Frame, name: str, ty, saved: dict | None) -> None:
         if saved is not None and name not in saved:
             saved[name] = frame.env.get(name, _MISSING)
-        frame.env[name] = ty
+        frame.env[name] = ty.as_likely() if self.in_a_likely and ty is not None else ty
 
     def pattern_fields(self, head, ty: Ty | None, src: bytes, frame: Frame) -> tuple[dict | None, Ty | None]:
         """Field types (by name or index) of the struct or enum variant a pattern names, and its owner type."""
