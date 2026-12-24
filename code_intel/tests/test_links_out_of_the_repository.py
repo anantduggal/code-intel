@@ -486,7 +486,7 @@ def test_the_notes_for_agents_that_git_ignores_are_not_read(ignoring):
         ignoring.write(f"{folder}/AGENTS.md", f"# Notes\n\nLegacy: {word}.\n")
     (ignoring.path / "AGENTS.md").symlink_to("private/AGENTS.md")
     for module in (community, dead_code):
-        assert module._load_agents_intents(ignoring.path) == {"kept": "Legacy: ours.", "new": "Legacy: ours too."}
+        assert module.folder_purposes(ignoring.path) == {"kept": "Legacy: ours.", "new": "Legacy: ours too."}
 
 
 def _repo(path, ignore: str, files: list[str], links: dict[str, str], force: tuple[str, ...] = ()) -> GitRepo:

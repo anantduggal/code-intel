@@ -6,10 +6,16 @@ import json
 import stat
 import tomllib
 
+import pytest
 from click.testing import CliRunner
 
 from code_intel.agent import setup as st
 from code_intel.cli import cli
+from code_intel.freshness.revisions import RevisionStore
+from code_intel.graph_diff import diff_graphs
+from code_intel.skills.install import index_block
+from code_intel.tests.differential import Repo, build, load
+from pipeline.agent_guides import folder_purposes
 
 
 def _run(repo, *extra):
@@ -117,3 +123,53 @@ def test_the_tools_go_into_every_registration_and_the_rules_follow_them(tmp_path
     assert tomllib.loads((tmp_path / ".codex" / "config.toml").read_text())["mcp_servers"][st.SERVER_NAME]["env"] == want
     assert "detect_changes" in (tmp_path / "AGENTS.md").read_text()
     assert st.ENV_TOOLS == ENV_VAR
+
+
+GUIDE = "# Shop\n\nWhat the shop sells.\n"
+
+
+def test_what_setup_writes_is_no_purpose_of_the_folder(tmp_path):
+    for block in (st.rules_block(["callers"], "g.db"), index_block([], ".agents/skills")):
+        (tmp_path / "AGENTS.md").write_text(block)
+        assert folder_purposes(tmp_path) == {}
+        (tmp_path / "AGENTS.md").write_text(f"{GUIDE}\n{block}")
+        assert folder_purposes(tmp_path) == {".": "What the shop sells."}
+
+
+@pytest.mark.parametrize("guide", ["", GUIDE], ids=["no guide", "a guide"])
+def test_after_setup_no_answer_calls_the_graph_old(tmp_path, guide):
+    """The graph has read AGENTS.md, and each form of setup writes there."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("go.mod", "module shop\n\ngo 1.22\n")  # of Go a question brings in no change by itself: an update takes longer
+    repo.write("shop.go", "package shop\n\nfunc price(n int) int { return n }\n\nfunc total(n int) int { return price(n) + 1 }\n")
+    if guide:
+        repo.write("AGENTS.md", guide)
+    repo.commit("shop")
+    db = repo.path / ".code-intel" / "graph.db"
+    build(repo.path, db, incremental=False)
+
+    def told() -> str:
+        return CliRunner().invoke(cli, ["callers", "price", "--db", str(db), "--repo", str(repo.path)], catch_exceptions=False).output
+
+    before, graph, guides = told(), load(db), repo.path / "AGENTS.md"
+    assert "AGENTS.md" not in before
+    for form, blocks in (((), 1), (("--skills",), 2), (("--skills", "--remove"), 0)):
+        run = _run(repo.path, *form)
+        assert run.exit_code == 0 and "bringing the graph up to date with these files" in run.output
+        assert (guides.read_text() if guides.exists() else "").count(":start -->") == blocks
+        assert told() == before, form
+        now = diff_graphs(graph, load(db), all_columns=True)
+        assert not (now.nodes_only_a or now.nodes_changed or now.edges_only_a or now.edges_changed)  # only what setup made is new
+    guides.write_text(GUIDE.replace("sells", "buys"))
+    assert "AGENTS.md changed since the graph was built" in told()
+
+
+def test_setup_leaves_the_graph_to_a_build_that_runs(tmp_path):
+    repo = Repo(tmp_path / "repo")
+    repo.write("go.mod", "module shop\n\ngo 1.22\n")
+    repo.write("shop.go", "package shop\n\nfunc price(n int) int { return n }\n")
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    with RevisionStore(repo.path / ".code-intel").lock():
+        run = _run(repo.path)
+    assert run.exit_code == 0 and "`code-intel build --incremental` does it" in run.output and "another build is running" in run.output

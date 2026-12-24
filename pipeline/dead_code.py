@@ -32,6 +32,7 @@ from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, EdgeType, NodeKin
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
+from pipeline.agent_guides import folder_purposes
 from pipeline.handed_over import handed_over
 from pipeline.languages.ts_given import given_paths
 from pipeline.languages.ts_loads import loaded_exports
@@ -955,49 +956,6 @@ def _detect_suspected(
 # ---------------------------------------------------------------------------
 
 
-def _load_agents_intents(repo_path: Path) -> dict[str, str]:
-    """Parse first-paragraph intents from AGENTS.md files in the repository.
-
-    Duplicated from pipeline/community.py for module independence
-    (consistent with project pattern of duplicating small helpers).
-
-    Returns:
-        Mapping of directory (relative to repo_path) to intent paragraph text.
-    """
-    intents: dict[str, str] = {}
-    guides = repo_files.named(repo_path, "AGENTS.md")
-    repo_files.look_for_listed(repo_path, "AGENTS.md")
-    for agents_file in guides:
-        try:
-            text = repo_files.read_text(repo_path, agents_file)
-        except OSError:
-            continue
-
-        directory = str(agents_file.parent.relative_to(repo_path))
-        lines = text.splitlines()
-
-        # Skip title line (starts with #) and any blank lines after it
-        para_lines: list[str] = []
-        past_title = False
-        for line in lines:
-            if not past_title:
-                if line.startswith("#"):
-                    past_title = True
-                continue
-            # Skip blank lines between title and first paragraph
-            if not para_lines and not line.strip():
-                continue
-            # Stop at next blank line or heading after collecting paragraph
-            if para_lines and (not line.strip() or line.startswith("##")):
-                break
-            para_lines.append(line.strip())
-
-        if para_lines:
-            intents[directory] = " ".join(para_lines)
-
-    return intents
-
-
 # Patterns that indicate a directory IS deprecated/legacy (strict matching)
 _DEPRECATED_DIR_RE: re.Pattern[str] = re.compile(r"\b(legacy|deprecated)\b", re.IGNORECASE)
 
@@ -1023,7 +981,7 @@ def _detect_deprecated(
             deprecated[nid] = "deprecated_warning: DeprecationWarning in source"
 
     # AGENTS.md directory-level deprecated detection
-    intents = _load_agents_intents(repo_path)
+    intents = folder_purposes(repo_path)
     deprecated_dirs: dict[str, str] = {}
     for directory, intent_text in intents.items():
         if _DEPRECATED_DIR_RE.search(intent_text):
