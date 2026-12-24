@@ -42,10 +42,12 @@ from code_intel.review.listed import DEFS
 from code_intel.review.py_names import Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
 from code_intel.review.snapshot import working_files
 from code_intel.review.sources import WORKTREE, WorkingFiles, read_blob, read_listed
-from code_intel.review.ts_names import TsFiles
+from code_intel.review.ts_names import TsFiles, either
 from code_intel.review.word_search import lines_naming
 from pipeline.import_resolver import ModuleFiles
-from pipeline.languages import code_that_can_use
+from pipeline.languages import code_that_can_use, load_plugins
+from pipeline.languages.base import BaseLanguagePlugin
+from pipeline.languages.engine import lines_with_name
 from pipeline.languages.of_file import as_text_says, as_written, is_python, is_python_text, suffix
 from pipeline.py_imports import PyImport, records
 
@@ -341,7 +343,7 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
         )
     if not is_python(gone):
         return [Use(p, ln, Verdict.UNCLEAR) for p in sorted(hits) for ln in code_uses(head.text(p).splitlines(), gone.name, python=False)]
-    now = replace(gone, file_path=home, id=home + gone.id.removeprefix(gone.file_path))
+    now = _where_it_was(head, gone)
     out: set[Use] = set()
     read: list[tuple[Module, list[Ref]]] = []
     for path in sorted(hits):
@@ -359,6 +361,12 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
     if any(v.verdict is Verdict.BROKEN for v in out) and any(head.may_set(m, now) for m, _ in read):
         out = {replace(u, verdict=Verdict.UNCLEAR) if u.verdict is Verdict.BROKEN else u for u in out}
     return sorted(out, key=lambda u: (u.path, u.line))
+
+
+def _where_it_was(head: _Head, gone: Node) -> Node:
+    """The definition under the path that its file has now."""
+    home = head.moved.get(gone.file_path, gone.file_path)
+    return replace(gone, file_path=home, id=home + gone.id.removeprefix(gone.file_path))
 
 
 def _may_name_a_member(lines: Iterable[str], name: str) -> bool:
@@ -495,6 +503,7 @@ class _Head:
     diff: Diff
     gone: set[str]  # the ids of everything the diff removed
     _modules: dict[str, Module | None] = field(default_factory=dict)
+    _named: dict[tuple[str, str], dict[int, bool | None]] = field(default_factory=dict)
     _old: dict[str, Module | None] = field(default_factory=dict)
     _lines: dict[str, dict[str, dict[int, str]]] = field(default_factory=dict)
     _set: dict[str, set[str]] = field(default_factory=dict)  # a variable -> the files that another file sets it in
@@ -549,6 +558,80 @@ class _Head:
             found = self.side.lines_with(new)
             self._lines |= {name: found.get(name, {}) for name in new}
         return {name: self._lines[name] for name in names}
+
+    def is_anothers(self, path: str, line: int, gone: Node) -> bool:
+        """Whether each use of the name of a removed definition, on a line that is as it was, is of another thing now. Not in a file that is as it
+        was: there the line means what it meant."""
+        touched = path in self.diff.by_new() and self.knows_lines(path)
+        return touched and self.named(path, gone).get(line) is False
+
+    def knows_lines(self, path: str) -> bool:
+        """Whether a file says of a line alone what a name on it can be: only Python and TypeScript do."""
+        return PurePosixPath(path).suffix in self.ts.extensions or is_python_text(path, self.text(path))
+
+    def named(self, path: str, gone: Node) -> dict[int, bool | None]:
+        """The lines of a file whose code has the name of a removed definition, no comment and no text, and whether it can be that one. None: it is
+        read from an object of which the code does not say what it is."""
+        if (path, gone.id) not in self._named:
+            self._named[path, gone.id] = self._read_names(path, gone)
+        return self._named[path, gone.id]
+
+    def _read_names(self, path: str, gone: Node) -> dict[int, bool | None]:
+        source, name = self.text(path), gone.name
+        if PurePosixPath(path).suffix in self.ts.extensions:
+            f = self.diff.by_new().get(path)
+            before = source if f is None else self.side.before(f.old_path) if f.old_path else None
+            return self.ts.named(path, gone, self.moved.get(gone.file_path, gone.file_path), before or "")
+        if not is_python_text(path, source):
+            plugin = next((p for p in load_plugins() if p.owns(path)), None)
+            tree = plugin.tree(path, source.encode()) if isinstance(plugin, BaseLanguagePlugin) else None
+            there = lines_with_name(tree.root_node, name) if tree is not None else code_uses(source.splitlines(), name, python=False)
+            return dict.fromkeys(there, True)
+        module = self.module(path)
+        if module is not None and (gone.metadata or {}).get("nested_in"):
+            return self._names_inside(module, gone)
+        if module is None:
+            lines = {i: text for i, text in enumerate(source.splitlines(), 1) if name in text}
+            return dict.fromkeys((use.line for use in _by_text(self, path, gone, lines)), True)
+        out: dict[int, bool | None] = dict.fromkeys(module.in_quotes(name), True)
+        refs, now = list(module.references(name)), _where_it_was(self, gone)
+        self.find_setters(sorted({n for ref in refs for n in module.variables_in(ref.on, ref.at)}))
+        for ref in refs:
+            said = _verdict(self, module, ref, now)
+            can_be = self._may_be_left(module, ref, gone) if said is None else said is not Verdict.FOUND
+            out[ref.line] = either(out.get(ref.line, False), can_be)
+        return out
+
+    def _names_inside(self, module: Module, gone: Node) -> dict[int, bool | None]:
+        """The same for what was defined in a function: only its bare name can mean it, and not where that surely stands for something else
+        now (bound_again.py)."""
+        found = {use.line for use in _bound_again(self, gone)}
+        return {ref.line: ref.line not in found for ref in module.references(gone.name) if ref.bare == gone.name}
+
+    def _may_be_left(self, module: Module, ref: Ref, gone: Node) -> bool | None:
+        """Whether a use that leads to no definition of today can be one of the removed definition; None: the code does not say."""
+        if ref.path:
+            return None
+        if ref.on is not None:
+            thing = self.type_of(module, ref.on, ref.at)
+            if thing is None or thing.what == "unsure":
+                return None
+            if thing.what == "module" and self._was(thing.id, gone.name, gone):  # which holds something else by that name today
+                return True
+            return None if self._given_as_before(module, {n.id for n in ast.walk(ref.on) if isinstance(n, ast.Name)}, ref.at) else False
+        if class_id_of(gone) is not None:
+            return False
+        if ref.imported is None:
+            return True  # what has the name today is no definition: `rate = None`
+        name, bound = next((n, by) for n, by in module.bound_in(ref.at.scopes[-1]).items() if ref.imported in by)
+        if self.all_of(module.path, bound, gone, defined=name in module.defined) is not _Found.HERE:
+            return True
+        return None if self._given_as_before(module, {name}, ref.at) else False
+
+    def _given_as_before(self, module: Module, names: set[str], at: Place) -> bool:
+        """The same imports of the file give all these names as before the change."""
+        given, before = {name: module.binding(name, at) for name in names}, self._before(module.path)
+        return bool(names) and all(by is not None and None not in by[0] and by[0] == before.get(name) for name, by in given.items())
 
     def module(self, path: str) -> Module | None:
         """The parsed file; None when it is not there or this Python cannot parse it."""

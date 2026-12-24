@@ -80,13 +80,13 @@ def type_stays(ctx: Context, method: Node) -> bool:
     return bool(of) and any(meaning.kind == "type" for meaning in _package(ctx, method, method.file_path).means.get(of, {}).values())
 
 
-def lost_to(ctx: Context, gone: Node, path: str, line: int) -> str | None:
+def lost_to(ctx: Context, gone: Node, path: str, line: int, user: str = "") -> str | None:
     """What a line lost with a Go definition that is gone from its place: None for nothing, "" for all of it, and in words where, if
-    other builds still have it."""
+    other builds still have it. ``user``: the function around the line, where it is known."""
     name, (base, head) = _name(gone), sides(ctx)
     before, after = base.seen_from(_folder(gone.file_path), _called(ctx, gone), gone.file_path), _package(ctx, gone, path)
     had, has = base.meanings(before, name), head.meanings(after, name)
-    uses = _uses(ctx, gone, path).get(line)
+    uses = _without_other_types(ctx, gone, path, line, user)
     if not uses:  # the word is one of something else
         return None
     calls = _calls_in(ctx, path)
@@ -110,16 +110,25 @@ def lost_to(ctx: Context, gone: Node, path: str, line: int) -> str | None:
     return where_taken(taken) if taken is not None else None
 
 
-def of_another_type(ctx: Context, method: Node, user: str, line: int) -> bool:
-    """Whether a line now calls a method of that name on a value of another type, which the graph of the change knows for certain."""
-    return "." in _name(method) and any(
-        e.confidence >= 0.7
+def _without_other_types(ctx: Context, method: Node, path: str, line: int, user: str) -> list[Tree]:
+    """The uses of a method on a line of a function but for those on a value of another type, which the graph of the change knows for
+    certain: each by its place, as a line can call both."""
+    uses = _uses(ctx, method, path).get(line, [])
+    if not user or "." not in _name(method):
+        return uses
+    others = [
+        e
+        for e in ctx.hix.outgoing.get(user, ())
+        if e.confidence >= 0.7
         and line == (e.metadata or {}).get("call_line")
         and (called := ctx.hix.symbols.get(e.target_id)) is not None
         and called.name == method.name
         and (_name(called), _folder(called.file_path)) != (_name(method), _folder(method.file_path))  # as one that only the tests have now
-        for e in ctx.hix.outgoing.get(user, ())
-    )
+    ]
+    places = {at[1] if (at := (e.metadata or {}).get("call_at")) else None for e in others}
+    if None in places and len(uses) == 1:  # a method that is taken as a value: the link knows its line alone
+        return []
+    return [use for use in uses if _calls_in(ctx, path).characters_before(use) not in places]
 
 
 def _built_in(release: int) -> frozenset[str]:

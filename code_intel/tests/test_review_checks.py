@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -194,6 +195,619 @@ def test_rename_without_updating_references(shop):
     assert ("shop/orders.py", 1) in sites  # the import
     assert ("shop/orders.py", 5) in sites and ("shop/pricing.py", 16) in sites
     assert f.facts["sites_outside_diff"] >= 3
+
+
+RATES = "def rate(x):\n    return x * 2\n\n\ndef other(x):\n    return x\n"
+BILL = "from lib.rates import rate\n\n\ndef bill(x):\n    total = x + 1\n    tax = rate(total)\n    return total + tax\n"
+WALK = "def walk(node):\n    seen = [node]\n    for child in node.children:\n        seen += walk(child)\n    return seen\n"
+TREE = "class Tree:\n    def __init__(self, of):\n        self.of = of\n\n    def copy(self):\n        return Tree(self.of)\n"
+CHANGED_CALLERS = {  # {path: text} before, after (None: gone), and where the removed name is still used
+    "renamed": (
+        {"app/bill.py": BILL},
+        {"app/bill.py": BILL.replace("def bill", "def invoice")},
+        "rate",
+        {("app/bill.py", 1), ("app/bill.py", 6)},
+    ),
+    "moved": (
+        {"app/bill.py": BILL + "\n\ndef stays():\n    return 1\n"},
+        {"app/bill.py": "def stays():\n    return 1\n", "app/new.py": "# bills\n" + BILL},
+        "rate",
+        {("app/new.py", 7)},
+    ),
+    "moved and edited": (
+        {"app/bill.py": BILL + "\n\ndef stays():\n    return 1\n"},
+        {"app/bill.py": "def stays():\n    return 1\n", "app/new.py": BILL.replace("tax = rate(total)", "tax = rate(total, 1)")},
+        "rate",
+        {("app/new.py", 6)},
+    ),
+    "in a renamed file": (
+        {"app/bill.py": BILL},
+        {"app/bill.py": None, "app/bills.py": BILL},
+        "rate",
+        {("app/bills.py", 1), ("app/bills.py", 6)},
+    ),
+    "itself renamed": ({"app/walk.py": WALK}, {"app/walk.py": WALK.replace("def walk", "def visit")}, "walk", {("app/walk.py", 4)}),
+    "a method of the renamed class": (
+        {"app/tree.py": TREE},
+        {"app/tree.py": TREE.replace("class Tree", "class Forest")},
+        "Tree",
+        {("app/tree.py", 6)},
+    ),
+}
+
+
+@pytest.mark.parametrize("how", CHANGED_CALLERS)
+def test_a_caller_that_changed_its_name_or_place_still_uses_what_is_gone(git_repo, how):
+    before, after, name, wanted = CHANGED_CALLERS[how]
+    repo = git_repo("callers")
+    packages = {"pyproject.toml": PYPROJECT, "lib/__init__.py": "", "app/__init__.py": ""}
+    for path, text in {**packages, "lib/rates.py": RATES, **before}.items():
+        repo.write(path, text)
+    repo.commit("before")
+    for path, text in {"lib/rates.py": RATES.split("\n\n\n")[1], **after}.items():
+        repo.write(path, text) if text is not None else repo.remove(path)
+    repo.commit("after")
+    found = {f.symbol.split(":")[1]: f for f in _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")}
+    assert list(found) == [name]
+    assert wanted <= {(e.path, e.line) for e in found[name].evidence}
+    assert found[name].severity == "error"
+    for path, text in after.items():  # and with every use brought up to date nothing is told
+        if text is not None:
+            new = {"rate": "other", "walk": "visit", "Tree": "Forest"}[name]
+            repo.write(path, re.sub(rf"\b{name}\b", new, text))
+    repo.commit("all of it")
+    assert not _by_rule(review(repo.path, "HEAD~2..HEAD"), "removed-still-referenced")
+
+
+def test_a_typescript_caller_that_was_renamed_with_its_file(git_repo):
+    repo = git_repo("web")
+    rates = "export function rate(x: number) {\n  return x * 2\n}\n"
+    bill = 'import { rate } from "./rates"\n\nexport function bill(x: number) {\n  const total = x + 1\n  return total + rate(total)\n}\n'
+    for path, text in {
+        "package.json": '{"name": "web"}\n',
+        "tsconfig.json": "{}\n",
+        "src/rates.ts": rates + "export const one = 1\n",
+        "src/bill.ts": bill,
+    }.items():
+        repo.write(path, text)
+    repo.commit("before")
+    repo.write("src/rates.ts", "export const one = 1\n")
+    repo.remove("src/bill.ts")
+    repo.write("src/invoice.ts", bill)
+    repo.commit("after")
+    [found] = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    assert found.severity == "error"
+    assert ("src/invoice.ts", 5) in {(e.path, e.line) for e in found.evidence}
+
+
+SHOP = {
+    ".py": "def rate(x):\n    return x * 2\n\n\ndef other(x):\n    return x\n",
+    ".ts": "export function rate(x: number) {\n  return x * 2\n}\n\nexport function other(x: number) {\n  return x\n}\n",
+    ".go": "package app\n\nfunc rate(x int) int { return x * 2 }\n\nfunc other(x int) int { return x }\n",
+    ".java": "class Shop {\n  static int rate(int x) { return x * 2; }\n  static int other(int x) { return x; }\n}\n",
+    ".rs": "pub fn rate(x: i32) -> i32 {\n    x * 2\n}\n\npub fn other(x: i32) -> i32 {\n    x\n}\n",
+    ".c": "int rate(int x) {\n  return x * 2;\n}\n\nint other(int x) {\n  return x;\n}\n",
+}
+BILLS = {  # NAME: of the caller, HERE: the line that is edited
+    ".py": "from app.shop import other, rate\n\n\ndef NAME(total, x):\n    HERE\n    first = total + 1\n    second = first * 3\n    third = second - total\n    fourth = third % 7\n    fifth = fourth or 2\n    return tax + fifth\n",
+    ".ts": 'import { other, rate } from "./shop"\n\nexport function NAME(total: number, x: any) {\n  HERE\n  const first = total + 1\n  const second = first * 3\n'
+    "  const third = second - total\n  return tax + third\n}\n",
+    ".go": "package app\n\nfunc NAME(total int, x T) int {\n\tHERE\n\tfirst := total + 1\n\tsecond := first * 3\n\tthird := second - total\n\treturn tax + third\n}\n",
+    ".java": "class Bill {\n  static int NAME(int total, T x) {\n    HERE\n    int first = total + 1;\n    int second = first * 3;\n    int third = second - total;\n"
+    "    return tax + third;\n  }\n}\n",
+    ".rs": "use crate::shop::{other, rate};\n\npub fn NAME(total: i32, x: T) -> i32 {\n    HERE\n    let first = total + 1;\n    let second = first * 3;\n"
+    "    let third = second - total;\n    tax + third\n}\n",
+    ".c": "int rate(int x);\nint other(int x);\n\nint NAME(int total) {\n  HERE\n  int first = total + 1;\n  int second = first * 3;\n  int third = second - total;\n"
+    "  return tax + third;\n}\n",
+}
+CALL = {
+    ".py": "tax = rate(total)",
+    ".ts": "const tax = rate(total)",
+    ".go": "tax := rate(total)",
+    ".java": "int tax = Shop.rate(total);",
+    ".rs": "let tax = rate(total);",
+    ".c": "int tax = rate(total);",
+}
+EDITED = {  # what the line became, and whether it still uses the removed `rate`
+    "a comment": {
+        ".py": "tax = other(total)  # was rate(total)",
+        ".ts": "const tax = other(total) // was rate(total)",
+        ".go": "tax := other(total) // was rate(total)",
+        ".java": "int tax = Shop.other(total); // was Shop.rate(total)",
+        ".rs": "let tax = other(total); // was rate(total)",
+        ".c": "int tax = other(total); /* was rate(total) */",
+    },
+    "a text": {
+        ".py": 'tax = other(total, "rate(total)", "rate")',
+        ".ts": 'const tax = other(total, "rate(total)", "rate")',
+        ".go": 'tax := other(total, "rate(total)", `rate`)',
+        ".java": 'int tax = Shop.other(total, "rate(total)", "rate");',
+        ".rs": 'let tax = other(total, "rate(total)", "rate");',
+        ".c": 'int tax = other(total, "rate(total)", "rate");',
+    },
+    "another object's": {
+        ".py": "tax = other(x.rate(total))",
+        ".ts": "const tax = other(x.rate(total))",
+        ".go": "tax := other(x.rate(total))",
+    },
+    "a name of its own": {
+        ".py": "rate = other; tax = rate(total)",
+        ".ts": "const rate = other, tax = rate(total)",
+        ".go": "rate := other; tax := rate(total)",
+    },
+}
+
+
+@pytest.mark.parametrize("caller", ["bill", "invoice"])
+@pytest.mark.parametrize(("ext", "what"), [(ext, what) for what, texts in EDITED.items() for ext in texts])
+def test_what_an_edited_line_says_beside_its_code_is_no_use(git_repo, ext, what, caller):
+    folder = "app" if ext != ".rs" else "src"
+    build = {
+        ".go": {"go.mod": "module app\n\ngo 1.24\n"},
+        ".py": {"pyproject.toml": PYPROJECT, "app/__init__.py": ""},
+        ".ts": {"tsconfig.json": "{}\n"},
+    }
+    names = {".java": ("Shop", "Bill")}.get(ext, ("shop", "bill"))
+    shop, bill = (f"{folder}/{name}{ext}" for name in names)
+    repo = git_repo("edited")
+    crate = {"Cargo.toml": '[package]\nname = "app"\nversion = "1.0.0"\n', "src/lib.rs": "mod shop;\nmod bill;\n"} if ext == ".rs" else {}
+    text = BILLS[ext].replace("NAME", "bill")
+    for path, source in {**build.get(ext, {}), **crate, shop: SHOP[ext], bill: text.replace("HERE", CALL[ext])}.items():
+        repo.write(path, source)
+    repo.commit("before")
+    start = SHOP[ext].index(
+        {
+            ".py": "def other",
+            ".ts": "export function other",
+            ".go": "func other",
+            ".java": "  static int other",
+            ".rs": "pub fn other",
+            ".c": "int other",
+        }[ext]
+    )
+    repo.write(shop, {".go": "package app\n\n", ".java": "class Shop {\n"}.get(ext, "") + SHOP[ext][start:])
+    now = BILLS[ext].replace("NAME", caller).replace("other, rate", "other").replace("int rate(int x);\n", "")
+    repo.write(bill, now.replace("HERE", EDITED[what][ext]))
+    repo.commit("after")
+    assert not _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    indent = now.split("HERE")[0].rpartition("\n")[2]
+    repo.write(bill, now.replace("HERE", f"{EDITED['a comment'][ext]}\n{indent}{CALL[ext].replace('tax', 'more')}"))
+    repo.commit("the comment, and under it a use")
+    [found] = _by_rule(review(repo.path, "HEAD~2..HEAD"), "removed-still-referenced")
+    line = now.split("HERE")[0].count("\n") + 2
+    assert found.severity == "error" and line in {e.line for e in found.evidence if e.path == bill}
+
+
+IN_TS = "{0}\n\nexport async function {1}(x: any) {{\n  const total = x + 1\n  {2}\n  return total\n}}\n"
+IN_PY = "{0}\n\n\ndef {1}(x):\n    total = x + 1\n    {2}\n    return total\n"
+_FROM_SHOP, _SHOP = 'import { rate } from "./shop"', 'import * as shop from "./shop"'
+#: How a file got `rate` from app/shop and used it, how it gets the name now, and whether that is still the removed one. X: another argument in the line or none.
+TAKEN_OVER = {
+    "a package has it": (".py", "from app.shop import rate", "tax = rate(totalX)", "from taxes import rate", False),
+    "a package, and a function behind it": (
+        ".py",
+        "from app.shop import rate",
+        "tax = rate(totalX)",
+        "try:\n    from taxes import rate\nexcept ImportError:\n\n    def rate(x, more=1):\n        return x",
+        False,
+    ),
+    "a package, and nothing behind it": (
+        ".py",
+        "from app.shop import rate",
+        "tax = rate(totalX)",
+        "try:\n    from taxes import rate\nexcept ImportError:\n    pass",
+        True,
+    ),
+    "another file has it": (".py", "from app.shop import rate", "tax = rate(totalX)", "from app.vat import rate", False),
+    "a package as the object": (".py", "from app import shop", "tax = shop.rate(totalX)", "import taxes as shop", False),
+    "the same import": (".py", "from app.shop import rate", "tax = rate(totalX)", "from app.shop import rate", True),
+    "a package's": (".ts", _FROM_SHOP, "const tax = rate(totalX)", 'import { rate } from "taxes"', False),
+    "what a package is": (".ts", _FROM_SHOP, "const tax = rate(totalX)", 'import rate from "taxes"', False),
+    "another file's": (".ts", _FROM_SHOP, "const tax = rate(totalX)", 'import { rate } from "./vat"', False),
+    "a package is the object": (".ts", _SHOP, "const tax = shop.rate(totalX)", 'import * as shop from "taxes"', False),
+    "another file is the object": (".ts", _SHOP, "const tax = shop.rate(totalX)", 'import * as shop from "./vat"', False),
+    "another file, required": (
+        ".ts",
+        'const { rate } = require("./shop")',
+        "const tax = rate(totalX)",
+        'const { rate } = require("./vat")',
+        False,
+    ),
+    "the import as it was": (".ts", _FROM_SHOP, "const tax = rate(totalX)", _FROM_SHOP, True),
+    "the object as it was": (".ts", _SHOP, "const tax = shop.rate(totalX)", _SHOP, True),
+    "where the object may be none": (".ts", _SHOP, "const tax = shop?.rate(totalX)", _SHOP, True),
+    "required in the function": (".ts", "", 'const { rate } = require("./shop"); rate(totalX)', "", True),
+    "the module required in the function": (".ts", "", 'const shop = require("./shop"); shop.rate(totalX)', "", True),
+    "what an import promises": (".ts", "", 'await import("./shop").then((m) => m.rate(totalX))', "", True),
+    "taken out of what it promises": (".ts", "", 'await import("./shop").then(({ rate }) => rate(totalX))', "", True),
+    "what a function promises that has a word for it": (
+        ".ts",
+        "",
+        'await import("./shop").then(function (m) { return m.rate(totalX) })',
+        "",
+        True,
+    ),
+    "a parameter in another function": (
+        ".ts",
+        "const own = (rate: any) => rate(1)",
+        'const { rate } = require("./shop"); rate(totalX)',
+        "const own = (rate: any) => rate(2)",
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("caller", ["bill", "invoice"])
+@pytest.mark.parametrize("more", ["", ", 1"], ids=["as it was", "edited"])
+@pytest.mark.parametrize("what", TAKEN_OVER)
+def test_a_name_that_another_thing_has_now_is_not_the_removed_one(git_repo, what, more, caller):
+    ext, head, line, now, told = TAKEN_OVER[what]
+    form = {".py": IN_PY, ".ts": IN_TS}[ext]
+    repo = git_repo("taken")
+    for path, text in {
+        "pyproject.toml": PYPROJECT,
+        "package.json": '{"name": "web", "dependencies": {"taxes": "1"}}\n',
+        "tsconfig.json": "{}\n",
+        "app/__init__.py": "",
+        f"app/shop{ext}": SHOP[ext],
+        **({f"app/vat{ext}": SHOP[ext]} if "vat" in now else {}),
+        f"app/bill{ext}": form.format(head, "bill", line.replace("X", "")),
+    }.items():
+        repo.write(path, text)
+    repo.commit("before")
+    repo.write(f"app/shop{ext}", SHOP[ext][SHOP[ext].index({".py": "def other", ".ts": "export function other"}[ext]) :])
+    text = form.format(now, caller, line.replace("X", more))
+    repo.write(f"app/bill{ext}", text)
+    repo.commit("after")
+    at = (f"app/bill{ext}", text[: text.rindex("rate(")].count("\n") + 1)
+    found = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    assert [at in {(e.path, e.line) for e in f.evidence} for f in found] == [True] * told
+
+
+INNER = {  # a function with one inside, what is inside, and the line that uses it
+    ".py": ("def bill(shop, x):\n", "    def rate(y):\n        return y * 2\n\n", "    total = x + 1\n    return LINE\n"),
+    ".ts": (
+        "export function bill(shop: any, x: number) {\n",
+        "  function rate(y: number, more = 1) {\n    return y * 2\n  }\n",
+        "  const total = x + 1\n  return LINE\n}\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("ext", INNER)
+@pytest.mark.parametrize(
+    ("line", "told"),
+    [("shop.rate(total)", False), ("shop.rate.get(total)", False), ("rate(total)", True), ("rate(total, 1)", True), ("[rate(total)]", True), ("[total].map(rate)", True), ("shop.map(shop.rate)", False)],
+)
+def test_a_function_inside_another_is_used_by_its_bare_name_alone(git_repo, ext, line, told):
+    head, inner, rest = INNER[ext]
+    repo = git_repo("inner")
+    for path, text in {"pyproject.toml": PYPROJECT, "tsconfig.json": "{}\n", f"app/bill{ext}": head + inner + rest.replace("LINE", "rate(total)")}.items():
+        repo.write(path, text)
+    repo.commit("before")
+    repo.write(f"app/bill{ext}", head + rest.replace("LINE", line))
+    repo.commit("after")
+    found = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    assert [{(e.path, e.line) for e in f.evidence} for f in found] == [{(f"app/bill{ext}", 3)}] * told
+
+
+#: What gives `rate` in the function once the one inside it is gone: what comes before it, in it before and after, and whether the use is lost.
+CALLED = "where it is called"
+INNER_GIVEN: dict[str, tuple[str, str, str, bool | str]] = {
+    "nothing": ("", "", "", True),
+    "a new import of a package": ("from taxes import rate\n\n\n", "", "", False),
+    "a new import of the project": ("from app.shop import rate\n\n\n", "", "", False),
+    "an import that it hid": ("IMPORT", "", "", False),
+    "a new variable": ("", "", "    rate = int\n", False),
+    "a variable that was beside it": ("", "    rate = None\n", "    rate = None\n", CALLED),
+    "a variable that came after it": ("", "INNER    rate = int\n", "    rate = int\n", False),  # the function never gave it there
+    "a new variable of the file": ("rate = int\n\n\n", "", "", False),
+    "a new name for nothing": ("", "", "    rate = None\n", CALLED),
+    "a new name for a number": ("from app import more\n\n\n", "", "    rate = more.LIMIT\n", CALLED),
+    "an import of a number": ("from app.more import LIMIT as rate\n\n\n", "", "", CALLED),
+    "a number in one of two": ("", "", "    rate = 1\n    if x:\n        rate = int\n", CALLED),
+}
+
+
+@pytest.mark.parametrize("use", ["rate(total)", "list(map(rate, [total]))"])
+@pytest.mark.parametrize("more", ["", "  # yes"], ids=["as it was", "edited"])
+@pytest.mark.parametrize("what", INNER_GIVEN)
+def test_a_function_inside_another_is_gone_only_where_nothing_new_gives_its_name(git_repo, what, more, use):
+    top, was, now, lost = INNER_GIVEN[what]
+    hid = top == "IMPORT"
+    top = "from taxes import rate\n\n\n" if hid else top
+    head, inner, rest = INNER[".py"]
+    repo = git_repo("given")
+    body = rest.replace("LINE", use)
+    inner = was.replace("INNER", inner) if "INNER" in was else was + inner
+    for path, text in {"pyproject.toml": PYPROJECT, "app/__init__.py": "", "app/shop.py": SHOP[".py"], "app/more.py": "LIMIT = 3\n", "app/bill.py": top * hid + head + inner + body}.items():
+        repo.write(path, text)
+    repo.commit("before")
+    text = top + head + now + body.replace("\n", more + "\n") if more else top + head + now + body
+    repo.write("app/bill.py", text)
+    repo.commit("after")
+    found = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    at = ("app/bill.py", text[: text.rindex("rate")].count("\n") + 1)
+    assert [{(e.path, e.line) for e in f.evidence} for f in found] == [{at}] * (use == "rate(total)" if lost == CALLED else bool(lost))
+
+
+HOOK = "export function useShop() {\n  const items: number[] = []\n  function other(x: number) { items.push(x) }\n  REMOVED\n  return { other, rate }\n}\n"
+CLASS = "export class Shop {\n  other(x: number) { return x }\n  rate(x: number) { return x * 2 }\n}\n"
+_GONE_CLASS = CLASS.replace("  rate(x: number) { return x * 2 }\n", "")
+
+
+def _hook(function: str) -> tuple[str, str]:
+    return HOOK.replace("REMOVED", function), HOOK.replace("  REMOVED\n", "").replace("other, rate", "other")
+
+
+MEMO = """export function useShop() {
+  function other(x: number) { return x }
+  function rate(x: number) { return x }
+  return useMemo(() => ({ other, rate }), [])
+}
+"""
+
+
+def _context(function: str) -> tuple[str, str]:
+    provider = """import { createContext } from "react"
+
+export const ShopContext = createContext<any>(null)
+
+export function ShopProvider({ children }: any) {
+  function other(x: number) { return x }
+REMOVED  return <ShopContext.Provider value={{ other, rate }}>{children}</ShopContext.Provider>
+}
+"""
+    return provider.replace("REMOVED", function), provider.replace("REMOVED", "").replace("other, rate", "other")
+
+
+#: What hands `rate` out, before and after, and how another file uses it: the line of the use, `X` where it is edited, comes last.
+HANDED_OUT = {
+    "a hook's function, taken apart": (
+        _hook("function rate(x: number) { return x }"),
+        'import { useShop } from "./shop"\n\nexport function Page() {\n  const { other, rate } = useShop()\n  other(1)\n  return rate(1X)\n}\n',
+    ),
+    "a hook's arrow function, with a dot": (
+        _hook("const rate = (x: number) => x * 2"),
+        'import { useShop } from "./shop"\n\nexport function Page() {\n  const shop = useShop()\n  return shop.rate(1X)\n}\n',
+    ),
+    "taken apart for the whole file": (
+        _hook("function rate(x: number) { return x }"),
+        'import { useShop } from "./shop"\n\nconst { rate } = useShop()\n\nexport const page = () => rate(1X)\n',
+    ),
+    "a context, taken apart": (
+        _context("  function rate(x: number) { return x }\n"),
+        'import { useContext } from "react"\nimport { ShopContext } from "./shop"\n\nexport function Page() {\n  const { other, rate } = useContext(ShopContext)\n  other(1)\n  return rate(1X)\n}\n',
+    ),
+    "a context, with a dot": (
+        _context("  const rate = (x: number) => x * 2\n"),
+        'import { useContext } from "react"\nimport { ShopContext } from "./shop"\n\nexport function Page() {\n  const shop = useContext(ShopContext)\n  return shop.rate(1X)\n}\n',
+    ),
+    "a hook's function, handed out by useMemo": (
+        (
+            'import { useMemo } from "react"\n' + MEMO,
+            'import { useMemo } from "react"\n' + MEMO.replace("  function rate(x: number) { return x }\n", "").replace("other, rate", "other"),
+        ),
+        'import { useShop } from "./shop"\n\nexport function Page() {\n  const { other, rate } = useShop()\n  other(1)\n  return rate(1X)\n}\n',
+    ),
+    "a method, taken out of its object": (
+        (CLASS, _GONE_CLASS),
+        'import { Shop } from "./shop"\n\nexport function page(shop: Shop) {\n  const { rate } = shop\n  return rate(1X)\n}\n',
+    ),
+    "a method, taken out in the parameter": (
+        (CLASS, _GONE_CLASS),
+        'import { Shop } from "./shop"\n\nexport function page({ rate }: Shop) {\n  return rate(1X)\n}\n',
+    ),
+}
+
+
+@pytest.mark.parametrize("touched", ["", "// a page\n"], ids=["the file as it was", "another line of it edited"])
+@pytest.mark.parametrize("more", ["", " + 1"], ids=["as it was", "edited"])
+@pytest.mark.parametrize("what", HANDED_OUT)
+def test_what_an_object_hands_out_is_told_when_it_is_gone(git_repo, what, more, touched):
+    (before, after), page = HANDED_OUT[what]
+    repo = git_repo("web")
+    for path, text in {"tsconfig.json": "{}\n", "app/shop.tsx": before, "app/page.tsx": page.replace("X", "")}.items():
+        repo.write(path, text)
+    repo.commit("before")
+    repo.write("app/shop.tsx", after)
+    text = page.replace("X", more) + touched
+    repo.write("app/page.tsx", text)
+    repo.commit("after")
+    found = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    assert ("app/page.tsx", text[: text.rindex("rate(")].count("\n") + 1) in {(e.path, e.line) for f in found for e in f.evidence}
+
+
+#: What gives `rate` in the caller's file now, for a call that nobody touched, and whether that is certainly another thing.
+GIVEN_ANEW = {
+    "a parameter": ("export function bill(total: number, rate: any) {\n  return rate(total)\n}\n", True),
+    "a variable": ("export function bill(total: number) {\n  const rate = Math.abs\n  return rate(total)\n}\n", True),
+    "a number, which nobody can call": ("export function bill(total: number) {\n  const rate = 4\n  return rate(total)\n}\n", False),
+    "a function of the file": ("const rate = (x: number) => x\n\nexport function bill(total: number) {\n  return rate(total)\n}\n", True),
+    "one more name in the import": ('import { other, rate } from "./shop"\n\nexport function bill(total: number) {\n  return rate(total)\n}\n', False),
+    "nothing": ("export function bill(total: number) {\n  return rate(total)\n}\n", False),
+}
+
+
+@pytest.mark.parametrize("what", GIVEN_ANEW)
+def test_a_call_that_nobody_touched_means_another_thing_only_where_something_new_gives_the_name(git_repo, what):
+    now, anothers = GIVEN_ANEW[what]
+    repo = git_repo("web")
+    was = 'import { rate } from "./shop"\n\nexport function bill(total: number) {\n  return rate(total)\n}\n'
+    for path, text in {"tsconfig.json": "{}\n", "app/shop.ts": SHOP[".ts"], "app/bill.ts": was}.items():
+        repo.write(path, text)
+    repo.commit("before")
+    repo.write("app/shop.ts", SHOP[".ts"][SHOP[".ts"].index("export function other") :])
+    repo.write("app/bill.ts", now)
+    repo.commit("after")
+    found = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    line = now[: now.index("return rate")].count("\n") + 1
+    assert (("app/bill.ts", line) in {(e.path, e.line) for f in found for e in f.evidence}) is not anothers
+
+
+#: What a TypeScript file had and has now, where shop.ts loses `rate`, and whether the edited line can still mean it.
+TS_EDITS = {
+    "recursion that an import takes": (
+        "export function rate(n: any): any {\n  return n.map(rate)\n}\n",
+        'import { rate } from "a-tree"\n\nexport function visit(n: any): any {\n  return n.map(rate, 1)\n}\n',
+        False,
+    ),
+    "recursion under the old name": (
+        "export function rate(n: any): any {\n  return n.map((c: any) => rate(c))\n}\n",
+        "export function visit(n: any): any {\n  return n.map((c: any) => rate(c))\n}\n",
+        True,
+    ),
+    "the same name in another function": (
+        'import { rate } from "./shop"\n\nconst own = (rate: any) => rate(1)\n\nexport const bill = (n: number) => rate(n)\n',
+        'import { rate } from "./shop"\n\nconst own = (rate: any) => rate(1)\n\nexport const bill = (n: number) => rate(n + 1)\n',
+        True,
+    ),
+    "a module as one name": (
+        'import * as shop from "./shop"\n\nexport const bill = (n: number) => shop.rate(n)\n',
+        'import * as shop from "./shop"\n\nexport const bill = (n: number) => shop.rate(n + 1)\n',
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("what", TS_EDITS)
+def test_a_typescript_name_is_what_its_scope_makes_it(git_repo, what):
+    before, after, told = TS_EDITS[what]
+    repo = git_repo("web")
+    own = "export function rate" in before
+    for path, text in {
+        "tsconfig.json": "{}\n",
+        "src/shop.ts": SHOP[".ts"] if not own else "export const one = 1\n",
+        "src/bill.ts": before,
+    }.items():
+        repo.write(path, text)
+    repo.commit("before")
+    if not own:
+        repo.write("src/shop.ts", SHOP[".ts"][SHOP[".ts"].index("export function other") :])
+    repo.write("src/bill.ts", after)
+    repo.commit("after")
+    found = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    line = after[: after.rindex("rate")].count("\n") + 1
+    assert [("src/bill.ts", line) in {(e.path, e.line) for e in f.evidence} for f in found] == [True] * told
+
+
+MODEL = {
+    ".py": "class Rate:\n    def total(self):\n        return 1\n\n\nclass Other:\n    def total(self):\n        return 2\n",
+    ".ts": "export class Rate {\n  total(): number {\n    return 1\n  }\n  other(): number {\n    return 2\n  }\n}\n",
+}
+STILL = {  # what is removed, a line that uses it, what that line became, which uses it as well
+    "a type in quotes": (".py", "Rate", "def bill(rate: Rate): return rate", 'def bill(rate: "Rate", more=1): return rate'),
+    "in quotes in a list": (".py", "Rate", "def bill() -> list[Rate]: return []", 'def bill(more=1) -> "list[Rate]": return []'),
+    "as a value": (".py", "Rate", "def bill(): return Rate()", "def bill(): return map(Rate, [1])"),
+    "taken out of an object": (
+        ".ts",
+        "total",
+        "export const bill = (rate: Rate) => rate.total()",
+        "export const bill = (rate: Rate) => { const { total } = rate; return 1 }",
+    ),
+    "under another name": (
+        ".ts",
+        "total",
+        "export const bill = (rate: Rate) => rate.total()",
+        "export const bill = (rate: Rate) => { const { total: sum } = rate; return sum() }",
+    ),
+    "by a text": (
+        ".ts",
+        "total",
+        "export const bill = (rate: Rate) => rate.total()",
+        'export const bill = (rate: Rate) => rate["total"]()',
+    ),
+    "as a value there": (".ts", "Rate", "export const bill = () => new Rate()", "export const bill = () => [Rate]"),
+}
+
+
+@pytest.mark.parametrize("how", STILL)
+def test_an_edited_line_that_uses_it_in_another_way_is_told(git_repo, how):
+    ext, name, before, after = STILL[how]
+    take = {".py": "from app.model import Rate\n\n\n", ".ts": 'import { Rate } from "./model"\n\n'}[ext]
+    model = MODEL[ext]
+    without = (
+        model[model.index("class Other") :]
+        if ext == ".py"
+        else model.replace("  total(): number {\n    return 1\n  }\n", "")
+        if name == "total"
+        else "export const one = 1\n"
+    )
+    repo = git_repo("still")
+    for path, text in {
+        "tsconfig.json": "{}\n",
+        "pyproject.toml": PYPROJECT,
+        "app/__init__.py": "",
+        f"app/model{ext}": model,
+        f"app/bill{ext}": f"{take}{before}\n",
+    }.items():
+        repo.write(path, text)
+    repo.commit("before")
+    repo.write(f"app/model{ext}", without)
+    repo.write(f"app/bill{ext}", f"{take}{after}\n")
+    repo.commit("after")
+    lines = {(e.path, e.line) for f in _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced") for e in f.evidence}
+    assert (f"app/bill{ext}", take.count("\n") + 1) in lines
+
+
+SCANNER = {
+    ".py": "class Scanner:\n    def untracked(self, root):\n        return {root}\n\n    def tracked(self, root):\n        return {root}\n",
+    ".ts": "export class Scanner {\n  untracked(root: string) {\n    return [root]\n  }\n\n  tracked(root: string) {\n    return [root]\n  }\n}\n",
+}
+USERS = {  # HERE: the lines that are edited
+    ".py": "from app.scan import Scanner\n\n\ndef prints(root, ignored):\n    scanner = Scanner()\n    HERE\n    return sorted(found)\n",
+    ".ts": 'import { Scanner } from "./scan"\n\nexport function prints(root: string, ignored: string[]) {\n  const scanner = new Scanner()\n  HERE\n  return found\n}\n',
+}
+OF_ITS_OWN = {  # what the line `found = scanner.untracked(root)` became, and whether the method is still asked for
+    "a variable of that name": {
+        ".py": ("untracked = ignored | {root}\n    untracked |= scanner.tracked(root)\n    found = untracked", False),
+        ".ts": ("let untracked = [...ignored, root]\n  untracked = scanner.tracked(root)\n  const found = untracked", False),
+    },
+    "the method after it": {
+        ".py": ("untracked = ignored | {root}\n    found = untracked | scanner.untracked(root)", True),
+        ".ts": ("const untracked = [...ignored, root]\n  const found = [...untracked, ...scanner.untracked(root)]", True),
+    },
+}
+
+
+@pytest.mark.parametrize("ext", SCANNER)
+@pytest.mark.parametrize("what", OF_ITS_OWN)
+def test_a_variable_with_the_name_of_a_removed_method_is_no_use_of_it(git_repo, what, ext):
+    now, told = OF_ITS_OWN[what][ext]
+    call = {".py": "found = scanner.untracked(root)", ".ts": "const found = scanner.untracked(root)"}[ext]
+    repo = git_repo("prints")
+    for path, text in {
+        "pyproject.toml": PYPROJECT,
+        "tsconfig.json": "{}\n",
+        "app/__init__.py": "",
+        f"app/scan{ext}": SCANNER[ext],
+        f"app/prints{ext}": USERS[ext].replace("HERE", call),
+    }.items():
+        repo.write(path, text)
+    repo.commit("before")
+    gone = SCANNER[ext].index("  tracked" if ext == ".ts" else "    def tracked")
+    repo.write(f"app/scan{ext}", SCANNER[ext][: SCANNER[ext].index("\n") + 1] + SCANNER[ext][gone:])
+    repo.write(f"app/prints{ext}", USERS[ext].replace("HERE", now))
+    repo.commit("after")
+    found = _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
+    last = USERS[ext].split("HERE")[0].count("\n") + now.count("\n") + 1
+    assert [{(e.path, e.line) for e in f.evidence} for f in found] == ([{(f"app/prints{ext}", last)}] if told else [])
+
+
+def test_a_function_that_moves_takes_its_calls_of_itself_along(git_repo):
+    repo = git_repo("walk")
+    for path, text in {
+        "pyproject.toml": PYPROJECT,
+        "app/__init__.py": "",
+        "app/walk.py": WALK + "\n\n" + TREE,
+        "app/new.py": "x = 1\n",
+    }.items():
+        repo.write(path, text)
+    repo.commit("before")
+    repo.write("app/walk.py", "y = 1\n")
+    repo.write("app/new.py", "x = 1\n\n\n" + WALK + "\n\n" + TREE)
+    repo.commit("moved")
+    assert not _by_rule(review(repo.path, "HEAD~1..HEAD"), "removed-still-referenced")
 
 
 def test_rename_with_references_updated_is_clean(shop):
@@ -2101,6 +2715,8 @@ def test_code_uses_skips_strings_comments_and_definitions():
     ]
     assert code_uses(lines, "round_price", python=True) == [3, 8]
     assert code_uses(["// round_price()", "x = api.round_price(1)"], "round_price", python=False) == [2]
+    defined = ["func round_price(n int) int { return n }", "func (c Cart) round_price() int {", "func tax(n int) int { return round_price(n) }"]
+    assert code_uses(defined, "round_price", python=False) == [3]
 
 
 @pytest.mark.parametrize(

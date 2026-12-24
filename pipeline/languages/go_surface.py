@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 from pipeline.languages.engine import Grammar, text
 from pipeline.languages.go_build import build_condition, build_rank, head_of
 from pipeline.languages.go_modules import OtherModules, module_path, oldest_go, read_mod_file
-from pipeline.languages.go_parse import in_scope, parse_go, part, type_param_nodes
+from pipeline.languages.go_parse import FUNCTIONS, in_scope, names_declared, parse_go, part, type_param_nodes
 from pipeline.languages.go_std import std_declarations, std_fields, std_name
 from pipeline.languages.go_types import ERROR_METHODS, GO_BASIC_TYPES, TYPE_ALIASES, UNKNOWN, array_length, unquoted
 
@@ -563,11 +563,15 @@ class Surface:
             file = _File(path, self._read(path), Package(""), "")
             root, source = file.root, file.source
             bound: dict[int, Node | None] = {}
+            declares: dict[int, Node] = {}
             for node, blocks in in_scope(root, source):
+                if len(blocks) > 1 or node.type in FUNCTIONS:
+                    declares |= {name.start_byte: name for name in names_declared(node)}
                 if node.type in ("identifier", "type_identifier", "package_identifier"):
                     bound[node.start_byte] = next(
                         (block[name] for block in reversed(blocks[1:]) if (name := text(node, source)) in block), None
                     )
+            bound |= {at: name for at, name in declares.items() if bound.get(at) is None}  # `price := 1` uses no other `price`
             self._syntax[path] = Syntax(root, source, bound, lambda written: file.words_of(written, {}))
         return self._syntax[path]
 

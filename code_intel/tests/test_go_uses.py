@@ -1437,3 +1437,57 @@ def test_a_new_name_for_a_parameter_breaks_nothing(git_repo) -> None:
         )
         == []
     )
+
+
+@pytest.mark.parametrize(
+    ("after", "line"),
+    [
+        ({"bill.go": USER.replace("func bill", "func invoice")}, "bill.go:3"),
+        ({"bill.go": None, "invoice.go": USER}, "invoice.go:3"),
+        ({"bill.go": "package shop\n", "invoice.go": "package shop\n\n// bills\n" + USER.partition("\n\n")[2]}, "invoice.go:4"),
+    ],
+    ids=["renamed", "in a renamed file", "moved"],
+)
+def test_a_caller_that_changed_its_name_or_place(git_repo, after: dict[str, str | None], line: str) -> None:
+    lost = {"order.go": ORDER.replace(PRICE, "")}
+    [found] = _findings(git_repo, lost | after)
+    assert (found.symbol, found.severity) == ("order.go:Price:Function", "error")
+    assert line in {f"{e.path}:{e.line}" for e in found.evidence}
+
+
+def test_a_function_that_was_renamed_and_calls_its_old_name(git_repo) -> None:
+    walk = "package shop\n\nfunc fib(n int) int {\n\tif n < 2 {\n\t\treturn n\n\t}\n\treturn fib(n-1) + fib(n-2)\n}\n"
+    [found] = _findings(git_repo, {"fib.go": walk.replace("func fib", "func sum")}, {"fib.go": walk})
+    assert [(e.path, e.line) for e in found.evidence] == [("fib.go", 7)]
+    assert found.severity == "error"
+
+
+PARAMS = """package shop
+
+type Context struct{}
+
+func (c *Context) Param(key string) string { return key }
+
+type Other struct{}
+
+func (o Other) Param(key string) string { return key }
+"""
+MIXED = "package shop\n\nfunc mixed(c *Context, o Other, key string) string {\n\treturn %s\n}\n"
+
+
+@pytest.mark.parametrize("edited", [True, False], ids=["an edited line", "a line as it was"])
+@pytest.mark.parametrize(
+    ("call", "told"),
+    [
+        ("c.Param(key) + o.Param(key)", True),
+        ("o.Param(key) + c.Param(key)", True),
+        ('o.Param("é") + c.Param(key) + o.Param(key)', True),
+        ("o.Param(key) + o.Param(key)", False),
+    ],
+    ids=["before it", "behind it", "between two", "the other alone"],
+)
+def test_a_method_of_that_name_on_another_type_beside_it(git_repo, call: str, told: bool, edited: bool) -> None:
+    """Each call on a line is one of its own: Go refuses the one and takes the other."""
+    before = {"params.go": PARAMS, "mixed.go": MIXED % ("c.Param(key)" if edited else call)}
+    found = _findings(git_repo, {"params.go": PARAMS.replace("(c *Context) Param", "(c *Context) Value"), "mixed.go": MIXED % call}, before)
+    assert [(e.path, e.line) for f in found for e in f.evidence] == ([("mixed.go", 4)] if told else [])

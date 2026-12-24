@@ -87,6 +87,7 @@ WHY = {
     "code_intel/review/removed_uses.py:_who_can_take": BY_NAME,
     "code_intel/review/removed_uses.py:passed_on": BY_NAME,
     "code_intel/review/removed_uses.py:_submodule": BY_NAME,
+    "code_intel/review/removed_uses.py:_read_names": IS_ASKED,
     "code_intel/review/snapshot.py:_code_version": "the files of code-intel itself",
     "code_intel/review/verify.py:__init__": MODULE,
     "code_intel/scip/overlay.py:_LANGUAGES": "what the indexers of other tools read: files with an ending",
