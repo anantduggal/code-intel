@@ -96,7 +96,9 @@ _TESTS = re.compile(
     r"\b(adds?|added|adding|new|with|includes?|included|write|wrote|written)\s+(a\s+|an\s+|unit\s+|regression\s+|more\s+|"
     r"some\s+)?tests?\b|\btested\s+(by|in|with)\b|\bcovered\s+by\s+(a\s+)?tests?\b|\btests?\s+(added|included)\b",
     re.IGNORECASE)
-_TEST_NAME = re.compile(r"\b(test_\w+|tests?/[\w/.-]+\.py(::\w+)?|[\w/.-]+_test\.py)\b")
+#: A test file with its folders and what is named in it, another file of a test folder, or the name of a test alone.
+_TEST_NAME = re.compile(
+    r"(?<![\w/.-])(?:\./)?((?:[\w.-]+/)*(?:test_\w+|\w+_test)\.py\b(?:::\w+)*)|\b(tests?/[\w/.-]+\.py\b(?:::\w+)*)|\b(test_\w+)\b(?!\.py)")
 _REF = re.compile(r"(?<![\w&])#(\d{1,6})\b")
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 _REASON = re.compile(r"\b(fix(es|ed)?|bug|regression|workaround|work around|race|security|cve-\d|crash|leak|deadlock|"
@@ -202,7 +204,7 @@ def parse(text: str, source: str) -> Description:
         if targets := _removes(s):
             d.claims.append(Claim("remove", s, targets, confidence=0.7))
         if _TESTS.search(s) or _TEST_NAME.search(s):
-            d.claims.append(Claim("tests", s, [m.group(1) for m in _TEST_NAME.finditer(s)]))
+            d.claims.append(Claim("tests", s, ["".join(m) for m in _TEST_NAME.findall(s)]))
     return d
 
 
