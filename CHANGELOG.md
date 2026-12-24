@@ -963,6 +963,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Fewer tests for search modes, scopes, the schema and impact, each for one behaviour.** 87 tests are 35 now and catch the same
+  faults. Two functions that nothing called are gone.
+  Nothing changes in how code-intel behaves.
 - **Tests of the programs that we measure code-intel with have a mark of their own, `measuring`.** They are in `eval/` and `tools/`,
   which no installed code-intel has. Nothing changes in how code-intel behaves.
 - **Builds and updates look for dead code faster.** Every script, workflow and YAML file was taken apart to see whether it starts a Python
