@@ -4,11 +4,15 @@ receivers are exact (no dispatch); dunders never dispatch."""
 
 from __future__ import annotations
 
+import textwrap
 from pathlib import Path
 
 import pytest
 
+from code_intel.constants import EdgeType
+from code_intel.graph import dispatched_calls, one_for_each_pair
 from code_intel.graph_diff import load_graph
+from code_intel.models import Edge
 from code_intel.tests.differential import Repo, build, run_replay
 from code_intel.tests.graph_fixture import alive_reason, build_python_graph, dead_status
 from pipeline import call_tracer
@@ -424,3 +428,54 @@ def test_an_update_gives_the_links_to_subclasses_that_a_full_build_does(tmp_path
     done = run_replay(tmp_path, steps, initial_files={"shop/base.py": base, "shop/redis.py": SUBCLASS_FILE, **CALLER_FILES, **beside})
     assert all(step.incremental_path_taken for step in done)
     assert [step.name for step in done if step.db_diff] == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "super().invoke()\n            return other.invoke()",
+        "other.invoke()\n            return super().invoke()",
+        "return super().invoke(), other.invoke()",
+        "return other.invoke(), self.invoke(), super().invoke()",
+    ],
+    ids=["the surer one first", "the surer one last", "on one line", "on two classes"],
+)
+def test_overrides_stay_where_a_surer_call_leads_to_the_same_method(tmp_path: Path, body: str) -> None:
+    """``super().invoke()`` and a call on what may be one of several lead to ``Command.invoke``, and storage keeps one link of the two."""
+    commands = f"""
+    class Command:
+        def invoke(self): return 1
+
+
+    class Late(Command):
+        def invoke(self): return 2
+
+
+    class Thing:
+        def invoke(self): return 3
+
+
+    class Group(Command):
+        def invoke(self, other: Command | Thing = None):
+            {body}
+
+
+    class Below(Group):
+        def invoke(self): return 4
+    """
+    files = {"shop/commands.py": textwrap.dedent(commands).lstrip(), "shop/apart.py": "PAD = 1\n"}
+    steps = [("elsewhere", lambda repo: repo.write("shop/apart.py", "PAD = 2\n"))]
+    [step] = run_replay(tmp_path, steps, initial_files=files | {f"pad/m{n}.py": "PAD = 1\n" for n in range(9)})
+    called = {edge.target_id for edge in step.full.iter_edges() if edge.type == "CALLS" and "Group.invoke" in edge.source_id}
+    assert "shop/commands.py:Late.invoke:Method" in called
+    assert step.incremental_path_taken and step.db_diff == ""
+
+
+def test_a_stored_link_that_is_joined_once_more_keeps_its_marks() -> None:
+    sure = Edge("a", "b", EdgeType.CALLS, 0.8, {"call_at": [1, 0]})
+    may = Edge("a", "b", EdgeType.CALLS, 0.6, {"call_at": [2, 0], "dispatch_from": "Base"})
+    once, *_ = one_for_each_pair([sure, may], {"a", "b"})
+    again, *_ = one_for_each_pair([*once.values(), Edge("a", "b", EdgeType.CALLS, 0.6, {"call_at": [3, 0]})], {"a", "b"})
+    [link] = again.values()
+    assert dispatched_calls(link.metadata) == [may.metadata]
+    assert link.metadata["places"] == [[1, 0], [2, 0, 0.6], [3, 0, 0.6]]
