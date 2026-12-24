@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import ParamSpec, TypeVar
 
 from pipeline.file_state import MIXED, UNREAD, FileState, file_state
-from pipeline.scan import Scanner, files_named, leads_out
+from pipeline.scan import Scanner, files_named, leads_out, tracked_files
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -173,6 +173,18 @@ def named(root: Path, name: str) -> list[Path]:
         with contextlib.suppress(subprocess.CalledProcessError, OSError):  # no repository
             return [root / path for path in scanner.files(root) if path.rpartition("/")[2] == name]
     return files_named(name, root)
+
+
+def ending_with(root: Path, *endings: str) -> list[Path]:
+    """The files with one of these endings anywhere under *root*, without those that git ignores; none outside a repository.
+    Each is read with the functions below."""
+    look_for(endings=endings)
+    scanner = noted().scanner
+    try:
+        listed = scanner.files(root) if scanner is not None else tracked_files(root)
+    except (subprocess.CalledProcessError, OSError):
+        return []
+    return [root / path for path in listed if path.endswith(endings)]
 
 
 def look_for_listed(root: Path, *names: str) -> None:
