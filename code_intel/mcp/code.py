@@ -54,14 +54,14 @@ class Code(NamedTuple):
     first: int  # the number of the first line
     lines: list[str]
 
-    def shown(self, room: int, whole: str = "") -> str:
+    def shown(self, room: int, whole: str = "", weigh: Callable[[str], int] = len) -> str:
         """The lines with their numbers under a heading. Of more than ``room`` characters the first lines, where the others are, and
         what gives the ``whole``."""
         last = self.first + len(self.lines) - 1
         out = [f"## Code {self.path}:{self.first}-{last}"]
         for number, line in enumerate(self.lines, self.first):
             shown = f"{number} | {cut(line)}".rstrip()
-            room -= len(shown) + 1
+            room -= weigh(f"{shown}\n")
             if room < 0 and len(out) > 1:
                 out.append(f"… {last - number + 1} more lines: {self.path}:{number}-{last}{whole}")
                 break

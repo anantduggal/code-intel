@@ -119,13 +119,14 @@ Over HTTP, `code-intel serve --db .code-intel/graph.db` binds localhost and open
 
 ## MCP server
 
-The default surface is five tools, so an agent loads about 1.1k tokens of tool definitions rather than about 4k.
+The default surface is six tools, so an agent loads about 1.1k tokens of tool definitions rather than about 4k.
 Each core tool takes a symbol name or an id. Each answers in plain text, or fails with `isError` and a `status`:
 `not_found`, `ambiguous_id` (with `candidates`), `index_missing`, `rejected`, `bad_input` or `bad_ref`.
 
 | Tool | Description |
 |------|-------------|
 | `search` | Where is X defined or handled? Exact names first, then literal strings, then BM25 (and semantic, with [local embeddings](docs/local-embeddings.md)). A pasted issue, traceback or long question works too ([docs](docs/issue-search.md)) |
+| `explain` | How does X work? In your own words ("messages and bells"): the way through it in one answer, function by function, with the code |
 | `callers` | Who calls X? Every direct user that the graph has, with its line of code, and every other line in the files that names X: no text search is needed after it |
 | `context` | Tell me about X, or X, Y, Z: the code as the file is now, callers, callees (`include` for more) |
 | `impact` | What breaks if I change X? Ranked production callers by file, plus the tests to run |

@@ -242,6 +242,7 @@ def test_mcp_reference_covers_every_registered_tool(monkeypatch: pytest.MonkeyPa
 # What each core tool's example reply must name, so an error or an empty answer fails the build of the MCP page.
 EXAMPLE_REPLY_NAMES = {
     "search": "format_price",
+    "explain": "bulk_discount",
     "callers": "quick_buy",
     "impact": "quick_buy",
     "context": "shop/cart.py",
@@ -259,8 +260,9 @@ def test_every_core_tool_shows_a_real_reply_on_the_mcp_page() -> None:
     for name in CORE_TOOLS:
         assert EXAMPLE_REPLY_NAMES[name] in replies[name], (name, replies[name])
     page = gen.mcp_reference()
-    # A tool's section runs to the next tool's header (a bare lowercase name): a reply may hold "## " headings itself.
-    sections = dict(re.findall(r"^## ([a-z_]+)\n(.*?)(?=^## [a-z_]+\n|\Z)", page, re.MULTILINE | re.DOTALL))
+    # A tool's section runs to the next tool's header (a bare lowercase name): a reply may hold such headings itself, in its fence.
+    section = r"^## ([a-z_]+)\n((?:^````text\n.*?^````|.)*?)(?=^## [a-z_]+\n|\Z)"
+    sections = dict(re.findall(section, page, re.MULTILINE | re.DOTALL))
     for name in CORE_TOOLS:
         assert f"````text\n{replies[name]}\n````" in sections[name], name
 

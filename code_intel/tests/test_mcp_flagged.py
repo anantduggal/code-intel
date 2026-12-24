@@ -103,7 +103,7 @@ def test_given_a_review_context_the_server_answers_review_context_from_it_with_e
 
     db = build_mcp_db(tmp_path)
     monkeypatch.delenv(ENV, raising=False)
-    monkeypatch.delenv("CODE_INTEL_TOOLS", raising=False)  # the default surface, the five core tools
+    monkeypatch.delenv("CODE_INTEL_TOOLS", raising=False)  # the default surface, the six core tools
     assert "review_context" not in names(create_mcp_server(db))
     full = {"flags": [_full_flag("f1", 1, PAGE + 2), _full_flag("f2", 2, 1)], "budget": {"every": True}, "notes": []}
     rc = tmp_path / "rc.json"

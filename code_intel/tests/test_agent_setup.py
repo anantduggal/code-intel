@@ -117,6 +117,53 @@ def test_the_review_rule_starts_from_code_intels_review_context_and_asks_for_cit
     assert "**Reviewing a change" not in st.rules_block(["search", "callers", "context"], "g.db")
 
 
+@pytest.mark.parametrize("where", ["behind_the_block", "in_the_block", "before_any_setup"])
+def test_a_tool_that_the_user_always_allows_in_codex_stays_allowed(tmp_path, where):
+    """Codex writes the yes into a table of the tool. A second one for the limit of its answers made a file that nobody can read."""
+    path, entry = tmp_path / "config.toml", {"command": "/p", "args": ["-m", "x"], "env": {}}
+    yes = '[mcp_servers.codeintel.tools.context]  # asked once\napproval_mode = "approve"\n\n[tui]\ntheme = "dark"\n'
+    if where != "before_any_setup":
+        assert st.apply_codex(path, entry, dry_run=False).action == "created"
+        block = path.read_text().replace(
+            "[mcp_servers.codeintel.tools.context]\noutput_token_limit", "[mcp_servers.codeintel.tools.sql]\nx"
+        )
+        path.write_text(
+            block.replace(st.TOML_END, yes[: yes.index("\n[tui]")] + st.TOML_END) if where == "in_the_block" else f"{block}\n{yes}"
+        )
+    else:
+        path.write_text(yes)
+    before = path.read_text()
+    assert st.apply_codex(path, entry, dry_run=False).action == "updated"
+    tools = tomllib.loads(path.read_text())["mcp_servers"][st.SERVER_NAME]["tools"]
+    assert tools["context"] == {"approval_mode": "approve", "output_token_limit": st.LIMITS["context"]}
+    assert tools["explain"] == {"output_token_limit": st.LIMITS["explain"]}
+    assert st.apply_codex(path, entry, dry_run=False).action == "unchanged"
+    st.apply_codex(path, None, dry_run=False)
+    assert (path.read_text() if path.exists() else "") == (
+        before if where == "before_any_setup" else yes if where == "behind_the_block" else ""
+    )
+
+
+@pytest.mark.parametrize(
+    "own",
+    [
+        "[mcp_servers.codeintel.tools.context]\noutput_token_limit = 9000 # mine\n",
+        "[mcp_servers.codeintel.tools]\ncontext = { approval_mode = 'approve' }\n",
+    ],
+    ids=["a_limit_of_their_own", "written_in_one_line"],
+)
+def test_where_the_users_file_has_less_for_a_tool_the_server_is_not_told_that_it_has_all(tmp_path, own):
+    path, entry = tmp_path / "config.toml", {"command": "/p", "args": ["-m", "x"], "env": {}}
+    path.write_text(own)
+    assert st.apply_codex(path, entry, dry_run=False).action == "updated"
+    text = path.read_text()
+    server = tomllib.loads(text)["mcp_servers"][st.SERVER_NAME]
+    assert text.startswith(own) and st.ENV_LONG_ANSWERS not in server.get("env", {})
+    assert st.apply_codex(path, entry, dry_run=False).action == "unchanged"
+    st.apply_codex(path, None, dry_run=False)
+    assert path.read_text() == own
+
+
 def test_db_inside_the_repo_is_written_relative(tmp_path):
     changes, _ = st.run_setup(tmp_path, str(tmp_path / ".code-intel" / "graph.db"), ["claude"], python="/p")
     args = json.loads((tmp_path / ".mcp.json").read_text())["mcpServers"][st.SERVER_NAME]["args"]
@@ -131,7 +178,7 @@ def test_the_tools_go_into_every_registration_and_the_rules_follow_them(tmp_path
     want = {ENV_VAR: "core,detect_changes"}  # the agent starts the server: a variable in setup's shell never reaches it
     assert json.loads((tmp_path / ".mcp.json").read_text())["mcpServers"][st.SERVER_NAME]["env"] == want
     assert json.loads((tmp_path / ".cursor" / "mcp.json").read_text())["mcpServers"][st.SERVER_NAME]["env"] == want
-    assert tomllib.loads((tmp_path / ".codex" / "config.toml").read_text())["mcp_servers"][st.SERVER_NAME]["env"] == want
+    assert tomllib.loads((tmp_path / ".codex" / "config.toml").read_text())["mcp_servers"][st.SERVER_NAME]["env"].items() >= want.items()
     assert "detect_changes" in (tmp_path / "AGENTS.md").read_text()
     assert st.ENV_TOOLS == ENV_VAR
 
