@@ -260,6 +260,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- For contributors: the tests of what a command means where it is typed no longer start a new Python for each command, only
+  where the program itself is tested.
 - A test's server no longer goes on watching its graph after the test: its warning could land in the log of another test, which failed.
 - **`context` no longer shows the first half of a function as if it were all of it** when the file has a syntax error of three kinds: a
   `}` too many in a TypeScript method whose next lines begin with `this.`, a line of Python left at the margin in the middle of a function,
