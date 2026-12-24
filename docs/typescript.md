@@ -47,8 +47,11 @@ A call links only to the definition its name binds to. Nothing is matched by nam
   the file writes to `book.seal` later, the link is only `possible`.
 - **`instanceof` says the class** where the code runs only if the check holds: the true side of `if`, `? :`, `&&` and a loop, the other
   side of a negated check, and the rest of a block after a negated one that leaves it. A new value ends it.
+- **A name for a type stands for that type:** `type Db = Repo<Schema>` with its arguments, `typeof store`, `ReturnType<typeof make>`,
+  `Awaited`, `Partial` and the like, and `Entity` for `x: T` in a function with `<T extends Entity>`. Of `A | B`, and of a
+  conditional type, every member that can be there is linked: certain when they are one type, `possible` when they are several.
 - **Tiers:** `same_file` (confidence 1.0), `import_resolved` (1.0), `receiver_method` (0.8). Where only the type
-  checker could choose, for example between two overloads, each candidate gets a `possible` link (0.5) and none a
+  checker could choose, for example between two overloads, each candidate gets a `possible` link (0.6) and none a
   certain one. There is no class-hierarchy fan-out: a call on a base type links to the base method, and `impact`
   widens from there.
 

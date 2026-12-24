@@ -855,10 +855,10 @@ export const own = () => { app.get("/", (c: any) => c.json()) }
         if e.type == EdgeType.CALLS and e.target_id.split(":")[1] in ("Ctx.json", "Row.save"):
             calls.setdefault(e.source_id.split(":")[1], set()).add(e.target_id.split(":")[1])
     json = {"Ctx.json"}
-    # `disagree`: its overloads give two types, and only the compiler says which one, so its link is not certain
+    # `disagree`: the first overload that takes the function gives its parameter the type, as in TypeScript itself
     assert {
         e.confidence for e in g.iter_edges() if e.type == EdgeType.CALLS and ":disagree:" in e.source_id and ":Ctx." in e.target_id
-    } == {0.5}
+    } == {0.8}
     del calls["disagree"]
     assert calls == {"path.app.get#1": json, "only": json, "pair": json, "typed": json, "returned": json, "option": json, "arity": {"Row.save"}}
 
@@ -1060,6 +1060,7 @@ function both(f) { let x = new Shop(); if (f) { x = new Order() } else { x = new
 function other() { let x = new Shop(); { let x = new Order(); x.next() } return x.save() }
 function gone(f) { let x = new Shop(); if (f) { x = new Order(); return x.next() } return x.save() }
 function late() { let x; const go = () => { x = new Order() }; go(); return x.save() }
+function apart(o) { let x = new Shop(); ({ x } = { x: new Order() }); return x.save() }
 function swapped() { let x = new Shop(), y = new Order(); [x, y] = [y, x]; return x.save() }
 function round(n) { let x = new Order(), y; while (n--) { y = x; x = y } return x.save() }
 function unless() { let x; x ??= new Order(); return x.save() }
@@ -1085,13 +1086,22 @@ def test_a_variable_that_is_set_again_is_what_it_holds_where_it_is_read(tmp_path
         {k: {u for u in v if u.endswith(".save")} for k, v in _calls(tmp_path / str(s), {name: _SET_AGAIN}, name, sure=s).items()}
         for s in (True, False)
     )
-    order = {"plain", "empty", "none", "given", "both", "late", "swapped", "round", "unless", "use"}
+    order = {"plain", "empty", "none", "given", "both", "late", "apart", "swapped", "round", "unless", "use"}
     assert {k: v for k, v in sure.items() if v} == {
         **{k: {"Order.save"} for k in order},
         **{k: {"Shop.save"} for k in ("before", "other", "gone")},
     }
     several = ("some", "loop", "again", "and", "caught", "chosen", "called", "ofFile")
     assert possible == {k: {"Shop.save", "Order.save"} for k in several}
+
+
+def test_an_object_that_takes_the_place_of_a_value_has_the_members_of_its_type(tmp_path: Path) -> None:
+    """``form = { ...all, stop }`` shows stop itself, and what comes from the rest is as the type of the variable says."""
+    code = """interface Form { send(): void; stop(): void }
+function stop() {}
+export function take(all: Form) { let form = {} as Form; form = { ...all, stop }; form.send(); form.stop() }
+"""
+    assert _calls(tmp_path, {"a.ts": code}, "a.ts") == {"take": {"Form.send", "stop"}}
 
 
 _FIELDS = """class Shop { save() {} }
@@ -1303,9 +1313,13 @@ export function three() { return deep().inner.go() }
 """,
     }
     graph = build_graph(tmp_path, files)
-    calls = {(e.source_id.split(":")[1], e.target_id) for e in graph.iter_edges() if e.type == EdgeType.CALLS and "use.ts" in e.source_id}
-    assert {(user, used) for user, used in calls if "." in used.split(":")[1]} == {
-        ("one", "make.ts:pick.go#2:Function"), ("three", "make.ts:deep.inner.go:Function"),
+    calls = {
+        (e.source_id.split(":")[1], e.target_id, e.confidence >= 0.8)
+        for e in graph.iter_edges()
+        if e.type == EdgeType.CALLS and "use.ts" in e.source_id and "." in e.target_id.split(":")[1]
+    }
+    assert calls == {
+        ("one", "make.ts:pick.go#2:Function", True), ("three", "make.ts:deep.inner.go:Function", True),
     }  # fmt: skip
 
 
@@ -1522,7 +1536,35 @@ export function same(x: Seen & Seen) { x.see() }
         "same": {"Seen.see"},
     }
     # both parts of Twice have it: two overloads, of which only the type checker can choose
-    assert _calls(tmp_path / "again", files, "types.ts", sure=False) == {"twice": {"Seen.see", "Held.see"}}
+    assert _calls(tmp_path / "again", files, "types.ts", sure=False) == {
+        "twice": {"Seen.see", "Held.see"},
+        "partly": {"Seen.see"},  # the other part is not known and may have one, too
+        "unsure": {"Unsure.show"},
+    }
+
+
+def test_a_field_that_several_parts_of_a_joined_type_have_is_what_each_says(tmp_path: Path) -> None:
+    """``Params & { files: Files }`` where Params has ``files?: Files`` too: TypeScript gives the field both types at once."""
+    files = {
+        "files.ts": "export class Files { undo() {} }\nexport class Log { undo() {} print() {} }\n",
+        "use.ts": """import { Files, Log } from "./files"
+interface Params { items: string[]; files?: Files }
+interface Counted { files: { count: number } }
+interface Logged { files: Log }
+type With = Params & { files: Files }
+export function same(p: Params & { files: Files }) { p.files.undo() }
+export function named(p: With) { p.files.undo() }
+export function apart({ files }: With) { files.undo() }
+export function more(p: Counted & { files: Files }) { p.files.undo() }
+export function three(p: Params & Counted & { files: Files }) { p.files.undo() }
+export function both(p: Logged & { files: Files }) { p.files.undo() }
+export function one(p: Logged & { files: Files }) { p.files.print() }
+export function optional(p: Params & { files?: Files }) { p.files?.undo() }
+""",
+    }
+    undo, called = {"Files.undo"}, _calls(tmp_path / "sure", files, "files.ts")
+    assert called == {**dict.fromkeys(("same", "named", "apart", "more", "three", "optional"), undo), "one": {"Log.print"}}
+    assert _calls(tmp_path / "possible", files, "files.ts", sure=False) == {"both": {"Files.undo", "Log.undo"}}
 
 
 def test_every_part_that_has_a_member_counts_however_the_types_are_joined(tmp_path: Path) -> None:
@@ -1559,7 +1601,7 @@ export function mine(x: Unsure) { x.mine() }
         "alone": {"C.load"},
         "mine": {"Partly.mine"},
     }
-    possible = {"flat": every, "nested": every, "named": every - {"C.load"}, "deep": every}
+    possible = {"flat": every, "nested": every, "named": every - {"C.load"}, "deep": every, "unsure": {"C.load", "C.only"}}
     assert _calls(tmp_path / "again", files, "types.ts", sure=False) == possible
 
 
@@ -2029,7 +2071,7 @@ export async function held() { const row = await from<Row>().then<Row>((row) => 
     }
     found = _calls(tmp_path, files, "a.ts")
     assert found["typed"] == {"from"} and found["extended"] == {"later"}
-    assert found["held"] == {"from", "Query.then"}
+    assert found["held"] == {"from", "Query.then", "Row.first"}  # ``Promise<R>`` with the R that the call says
 
 
 def test_an_operator_does_not_move_a_call_or_end_it_early(tmp_path: Path) -> None:
@@ -2101,7 +2143,9 @@ def test_a_name_is_followed_through_any_number_of_modules(tmp_path: Path) -> Non
 @pytest.mark.parametrize("elsewhere", [False, True], ids=["one of each name", "two of each name"])
 def test_a_tag_and_a_hook_have_a_line_and_a_tier_whatever_else_has_the_name(tmp_path: Path, elsewhere: bool) -> None:
     """How a tag stands in the code makes no difference: in a fragment, after a condition, for each item, inside another."""
-    parts = "".join(f"export function {name}(p: any) {{ return <b>{{p.children}}</b> }}\n" for name in ("Row", "Cell", "Box", "Item", "Old"))
+    parts = "".join(
+        f"export function {name}(p: any) {{ return <b>{{p.children}}</b> }}\n" for name in ("Row", "Cell", "Box", "Item", "Old")
+    )
     hooks = "export function useCount() { return 1 }\nexport function useQuery(url: string) { return url }\n"
     files = {
         "parts.tsx": parts + "export const useStore = (pick: any) => pick\n" + hooks,
@@ -2127,8 +2171,15 @@ export function Tree({ deep }: any) { return deep ? <Tree /> : <b /> }
     for e in build_graph(tmp_path, files).iter_edges():
         if e.source_id.startswith("page.tsx:") and (e.type in (EdgeType.RENDERS, EdgeType.USES_HOOK) or e.metadata.get("call_line")):
             assert e.target_id.startswith("parts.tsx:"), e
-            found[e.source_id.split(":")[1], e.target_id.split(":")[1]] = (e.type.value, e.metadata.get("call_line"), e.metadata.get("resolution_tier"))
-    renders = {("Page", name): ("RENDERS", line, "import_resolved") for name, line in (("Row", 6), ("Cell", 7), ("Box", 8), ("Item", 8), ("Old", 8))}
+            found[e.source_id.split(":")[1], e.target_id.split(":")[1]] = (
+                e.type.value,
+                e.metadata.get("call_line"),
+                e.metadata.get("resolution_tier"),
+            )
+    renders = {
+        ("Page", name): ("RENDERS", line, "import_resolved")
+        for name, line in (("Row", 6), ("Cell", 7), ("Box", 8), ("Item", 8), ("Old", 8))
+    }
     uses = {("Page", name): ("USES_HOOK", line, "import_resolved") for name, line in (("useCount", 4), ("useStore", 5), ("useQuery", 5))}
     assert found == renders | uses | {
         ("useBoth", "useCount"): ("USES_HOOK", 11, "import_resolved"),
@@ -2395,3 +2446,323 @@ export const table = { check, make: Core.make }
         "hands": {"check"}, "binds": {"Core.save"}, "through": {"check"}, "by_other_name": {"second"}, "of_object": {"kit.cut"}, "held": {"Core.save"}, "apart": {"Core.save"}, "by_a_text": {"Core.save"},
         "table": {"check", "Core.make"},
     }  # fmt: skip
+
+
+_NAMED_TYPES = {
+    "own.ts": """export class Repo<T> { from(): number { return 1 } }
+export class Other { from() { return 2 } save() { return 1 } }
+export interface Entity { check(): boolean }
+export class User implements Entity { check() { return true } }
+export function createStore(): Repo<string> { return new Repo<string>() }
+export function makeBus() { return { emit() { return 1 } } }
+export function same<T extends Entity>(x: T): T { return x }
+export const shared = createStore()
+export type Db = Repo<number>
+export type Maybe<T> = T | null
+export type Pick1<T, F = Other> = [T] extends [string] ? Maybe<F> : [T] extends [number] ? F : never
+export type Shop = { db: Db; bus: ReturnType<typeof makeBus> }
+""",
+    "use.ts": """import type { Db, Entity, Maybe, Pick1, Shop } from "./own"
+import { createStore, makeBus, Other, Repo, same, shared, User } from "./own"
+export function alias(db: Db) { return db.from() }
+export function alias_of_union(db: Maybe<Db>) { return db!.from() }
+export function branches(x: Pick1<string>) { return x!.save() }
+export function argument(x: Pick1<string, Repo<1>>) { return x!.from() }
+export function both_of_one(x: Repo<1> | Repo<2>) { return x.from() }
+export function either(x: Repo<1> | Other) { return x.from() }
+export function returned(s: ReturnType<typeof createStore>) { return s.from() }
+export function returned_object(b: ReturnType<typeof makeBus>) { return b.emit() }
+export function type_of(x: typeof shared) { return x.from() }
+export function instance(x: InstanceType<typeof Other>) { return x.save() }
+export function utility(x: Readonly<Partial<Other>>) { return x.save?.() }
+export async function awaited(x: Awaited<Promise<Other>>) { return x.save() }
+export function fields(s: Shop) { return s.db.from() }
+export function bound<T extends Entity>(x: T) { return x.check() }
+export function each_call_decides() { return same(new User()).check() }
+export function own_name<Db extends Entity>(x: Db) { return x.check() }
+""",
+}
+
+
+def test_a_name_for_a_type_leads_to_the_methods_of_that_type(tmp_path: Path) -> None:
+    """``type Db = Repo<number>``, a union, both ends of a conditional type, ``typeof``, ``ReturnType`` and its like."""
+    found: dict[str, set[tuple[str, bool]]] = {}
+    for e in build_graph(tmp_path, _NAMED_TYPES).iter_edges():
+        caller, target = e.source_id.split(":")[1], e.target_id.split(":")[1]
+        if e.type == EdgeType.CALLS and e.source_id.startswith("use.ts:") and target.partition(".")[2]:
+            found.setdefault(caller, set()).add((target, e.confidence >= 0.7))
+    repo, save, check = {("Repo.from", True)}, {("Other.save", True)}, {("Entity.check", True)}
+    assert found == {
+        "alias": repo, "alias_of_union": repo, "argument": repo, "both_of_one": repo, "returned": repo, "type_of": repo, "fields": repo,
+        "branches": save, "instance": save, "utility": save, "awaited": save,
+        "either": {("Repo.from", False), ("Other.from", False)},
+        "returned_object": {("makeBus.emit", True)},
+        "bound": check, "own_name": check, "each_call_decides": {("User.check", True)},
+    }  # fmt: skip
+
+
+_THEMSELVES = {
+    "own.ts": """export class Leaf { grow() { return 1 } }
+export class Twig { grow() { return 2 } }
+export type Maybe<T> = T | null
+export type List<T> = T[]
+export type End<T> = T extends 0 ? End<1> : T extends 1 ? End<[T]> : Leaf
+export type Tree = Leaf | Tree[]
+export type Nil = null
+export type Loop = Loop | Leaf
+export type Either<T> = T | Promise<T>
+""",
+    "use.ts": """import type { Either, End, Leaf, List, Loop, Maybe, Nil, Tree, Twig } from "./own"
+export function one_end(x: End<0>) { x.grow() }
+export function maybe_in_maybe(x: Maybe<Maybe<Maybe<Maybe<Leaf>>>>) { x!.grow() }
+export function no_value_by_name(x: Leaf | Nil) { x!.grow() }
+export function list_of_lists(x: List<List<List<Leaf>>>) { x[0][0][0].grow() }
+export function names_itself(x: Loop) { x.grow() }
+export async function promise_of_promise(x: Awaited<Promise<Promise<Leaf>>>) { x.grow() }
+export function two_uses(x: Maybe<Leaf> | Maybe<Twig>) { x!.grow() }
+export function apart(x: Maybe<Leaf> | Maybe<Twig>[]) { x.grow() }
+export function lists_of_both(x: Leaf[] | List<Twig>) { for (const one of x) one.grow() }
+export function awaited_union(x: Awaited<Promise<Leaf> | Twig>) { x.grow() }
+export function tree(x: Tree) { x.grow() }
+export function each_other<T extends U, U extends T>(x: T) { x.grow() }
+export function what_other_returns(): ReturnType<typeof what_first_returns> { return what_first_returns() }
+export function what_first_returns(): ReturnType<typeof what_other_returns> { return what_other_returns() }
+export function after(x: ReturnType<typeof what_first_returns>) { x.grow() }
+""",
+}
+
+
+def test_a_type_that_names_itself_or_one_name_twice_is_read_to_its_ends(tmp_path: Path) -> None:
+    """What a type adds to itself is nothing new, and one name used twice stands for both; the build ends for each of them."""
+    found: dict[str, set[tuple[str, bool]]] = {}
+    for e in build_graph(tmp_path, _THEMSELVES).iter_edges():
+        if e.type == EdgeType.CALLS and e.target_id.startswith("own.ts:"):
+            found.setdefault(e.source_id.split(":")[1], set()).add((e.target_id.split(":")[1].split(".")[0], e.confidence >= 0.7))
+    leaf, both = {("Leaf", True)}, {("Leaf", False), ("Twig", False)}
+    assert found == {
+        "one_end": leaf, "maybe_in_maybe": leaf, "no_value_by_name": leaf, "list_of_lists": leaf, "names_itself": leaf,
+        "promise_of_promise": leaf, "two_uses": both, "lists_of_both": both, "awaited_union": both,
+        "tree": {("Leaf", False)}, "apart": {("Leaf", False)},
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize("kind", ["branches", "containers"])
+def test_a_type_costs_its_length_and_not_all_the_ways_through_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """A type that names itself in twelve branches, and eight types that hold each other in lists, promises and maps."""
+    branches = "type Deep<T, U> = " + "".join(f"T extends {i} ? Deep<{i + 1}, [T, U]> : " for i in range(12)) + "Leaf"
+    rows = (f"T | Hold{(i + 1) % 8}<T>[] | Promise<Hold{(i + 3) % 8}<T>> | Map<string, Hold{(i + 5) % 8}<T>>" for i in range(8))
+    containers = "\n".join(f"type Hold{i}<T> = {row}" for i, row in enumerate(rows))
+    source, use = (branches, "Deep<0, 1>") if kind == "branches" else (containers, "Hold0<Leaf>")
+    asked, real = [], TsCallTracer.class_named
+    monkeypatch.setattr(TsCallTracer, "class_named", lambda self, m, ref: asked.append(ref) or real(self, m, ref))
+    files = {"use.ts": f"class Leaf {{ grow() {{ return 1 }} }}\n{source}\nexport function use(x: {use}) {{ x.grow() }}\n"}
+    assert _calls(tmp_path, files, "use.ts", sure=kind == "branches") == {"use": {"Leaf.grow"}}
+    assert len(asked) < (100 if kind == "branches" else 10_000), len(asked)
+def test_a_member_with_a_name_in_quotes_and_one_of_a_readonly_type_are_symbols(tmp_path: Path) -> None:
+    """``schema["~run"]()`` as valibot writes it, and ``const Node1: Factory = freeze(...)`` with ``type Factory = Readonly<{...}>``."""
+    files = {
+        "own.ts": """export interface Schema { '~run': (x: string) => number; "check"(x: number): boolean }
+export type NodeFactory = Readonly<{ create(name: string): number; clone: (x: number) => number }>
+function freeze<T>(x: T): Readonly<T> { return Object.freeze(x) }
+export const Node1: NodeFactory = freeze<NodeFactory>({ create(name) { return 1 }, clone: (x) => x })
+export class Kept { '~go'() { return 1 } ["stay"]() { return 2 } run = () => this['~go']() }
+export const plain = { '~do'() { return 1 }, 'x-y': () => 2, run() { return plain['~do']() + plain["x-y"]() } }
+export const byName: Record<string, Kept> = {}
+""",
+        "use.ts": """import { byName, type Schema, Node1, Kept, plain } from "./own"
+export function quoted(s: Schema) { return s['~run']("a") }
+export function plainly(s: Schema) { return s.check(1) }
+export function factory() { return Node1.create("a") + Node1.clone(1) }
+export function of_class(k: Kept) { return k['~go']() + k["stay"]() + k.stay() }
+export function of_object() { return plain['~do']() }
+export function by_index() { return byName["one"]["stay"]() }
+export function not_known(k: Kept, name: "stay") { return k[name]() }
+""",
+    }
+    calls = {k: v - {"freeze"} for k, v in _calls(tmp_path, files, "own.ts").items()}
+    assert {k: v for k, v in calls.items() if v} == {
+        "quoted": {"Schema.~run"},
+        "plainly": {"Schema.check"},
+        "factory": {"NodeFactory.create", "NodeFactory.clone"},
+        "of_class": {"Kept.~go", "Kept.stay"},
+        "of_object": {"plain.~do"},
+        "by_index": {"Kept.stay"},
+        "Kept.run": {"Kept.~go"},
+        "plain.run": {"plain.~do", "plain.x-y"},
+    }
+
+
+def test_a_method_of_a_type_that_is_only_partly_known(tmp_path: Path) -> None:
+    """A member that a conditional type makes a function, and one of ``A & T`` where nobody can say what ``T`` has."""
+    files = {
+        "own.ts": """import type { Gone } from "elsewhere"
+type Sender<T> = T extends string ? (value: T) => number : () => number
+export interface Sink { push: Sender<string> }
+export interface Labelled { label(): string }
+type Sku<T> = Labelled & { stock: number } & T
+export function box<T>(x: T): Sku<T> & { valid: true } { return x as any }
+export type Mixed = Labelled & Gone
+""",
+        "use.ts": """import { box, type Mixed, type Sink } from "./own"
+export function store(s: Sink) { return s.push("blue") }
+export function read() { return box(5).label() }
+export function mixed(m: Mixed) { return m.label() }
+""",
+    }
+    assert _calls(tmp_path / "sure", files, "own.ts") == {"store": {"Sink.push"}, "read": {"box"}}
+    assert _calls(tmp_path / "possible", files, "own.ts", sure=False) == {"read": {"Labelled.label"}, "mixed": {"Labelled.label"}}
+
+
+
+def test_a_part_that_a_condition_decides_and_the_first_overload_that_fits(tmp_path: Path) -> None:
+    """``Postage & (T extends number ? Heavy : Full)``: both ends are known, so who has ``price`` is, too."""
+    files = {
+        "own.ts": """export interface Postage { price(): number }
+export interface Heavy { weigh(): number }
+export interface Full { fill(): number }
+type Ticket<T> = Postage & (T extends number ? Heavy : Full)
+type Twice<T> = Postage & (T extends number ? Postage : { price(): number })
+export function wrap<T>(x: T): Ticket<T>
+export function wrap(x: unknown): unknown
+export function wrap(x: unknown): any { return x }
+export function pick(x: string): Heavy
+export function pick(x: number): Full
+export function pick(x: any): any { return x }
+export function pair<T>(a: T, b: T): Heavy
+export function pair(a: unknown, b: unknown): Full
+export function pair(a: any, b: any): any { return a }
+export function twice<T>(x: T): Twice<T> { return x as any }
+""",
+        "use.ts": """import { pair, pick, twice, wrap } from "./own"
+export function part() { return wrap(2).price() }
+export function end() { return wrap(2).weigh() }
+export function literal() { return pick("a").weigh() + pick(1).fill() }
+export function not_seen(n: number) { return pick(n).fill() }
+export function one_type_for_two(n: number) { return pair(n, "a").fill() }
+export function both() { return twice(1).price() }
+""",
+    }
+    functions = {"wrap", "pick", "pair", "twice"}
+    sure, possible = (_calls(tmp_path / str(s), files, "own.ts", sure=s) for s in (True, False))
+    assert {k: v - functions for k, v in sure.items() if v - functions} == {
+        "part": {"Postage.price"}, "end": {"Heavy.weigh"}, "literal": {"Heavy.weigh", "Full.fill"},
+        "not_seen": {"Full.fill"}, "one_type_for_two": {"Full.fill"},  # Heavy has none
+    }  # fmt: skip
+    assert possible == {"both": {"Postage.price"}}
+
+
+def test_a_call_on_one_of_several_types_goes_to_the_one_that_has_the_member(tmp_path: Path) -> None:
+    files = {
+        "own.ts": """export interface Cart { price(): number }
+export interface Blue { dye(): number }
+export interface Red { dry(): string }
+type Order<T> = Cart & (T extends string ? { code: T } : { count: number })
+export function checkout<T>(...args: T extends never ? [string] : []): void
+export function checkout<T>(item: T): Order<T>
+export function checkout(...items: unknown[]): unknown { return items[0] }
+export function mix<T>(p: T): T extends string ? Blue : Red
+export function mix(p: unknown): unknown { return p }
+export interface Box<T> { item: T }
+type Inner<T> = T extends Box<infer U> ? U : never
+export type Held = Inner<Box<Cart>>
+export type Same = Cart extends infer U ? U : never
+export type Of<T> = T extends readonly (infer U)[] ? U : never
+export type Second<T> = T extends [unknown, infer U] ? U : never
+export type Deep<T> = T extends Box<infer U> ? Deep<U> : T
+export type Both = Blue | (Red & { dye(): number })
+""",
+        "use.ts": """import { type Blue, type Both, type Box, type Cart, type Deep, type Held, type Of, type Red, type Same, type Second } from "./own"
+import { checkout, mix } from "./own"
+export function nothing_first() { return checkout("a").price() }
+export function told() { return checkout<number>(7).price() }
+export function one_end() { return mix("blue").dye() }
+export function kept() { const b = mix("blue"); return b.dye() }
+export function narrowed(x: Blue | Red) { return "dye" in x ? x.dye() : x.dry() }
+export function inferred(x: Held) { return x.price() }
+export function itself(x: Same) { return x.price() }
+export function element(x: Of<Array<Cart>>) { return x.price() }
+export function second(x: Second<[Blue, Cart]>) { return x.price() }
+export function deep(x: Deep<Box<Box<Cart>>>) { return x.price() }
+export function both(x: Both) { return x.dye() }
+""",
+    }
+    sure, possible = (_calls(tmp_path / str(s), files, "own.ts", sure=s) for s in (True, False))
+    cart, blue = {"Cart.price"}, {"Blue.dye"}
+    assert {k: v - {"checkout", "mix"} for k, v in sure.items()} == {
+        "nothing_first": cart, "told": cart, "one_end": blue, "kept": blue, "narrowed": {"Blue.dye", "Red.dry"}, "inferred": cart, "itself": cart,
+        "element": cart, "second": cart,
+    }  # fmt: skip
+    assert possible == {"both": blue, "deep": cart}  # whether a Cart is a Box is not asked
+
+
+
+
+def test_typeof_names_what_is_known_where_it_is_written(tmp_path: Path) -> None:
+    files = {
+        "a.ts": """export class A { go() {} }
+export class B { go() {} }
+declare const some: any
+const base = new B()
+function make(): B { return new B() }
+export function hidden() { const base = new A(); const next: typeof base = some; next.go() }
+export function given(base: A) { let next: typeof base; next = some; next.go() }
+export function outer() { const next: typeof base = some; next.go() }
+export function copied() { const first = new A(); const next: typeof first = { ...first }; next.go() }
+export function returned() { const make = () => new A(); const r: ReturnType<typeof make> = some; r.go() }
+export function returnedOuter() { const r: ReturnType<typeof make> = some; r.go() }
+export function instance() { class B { go() {} }; const r: InstanceType<typeof B> = some; r.go() }
+export function circle() { let a: typeof b; let b: typeof a; a.go() }
+""",
+    }
+    calls = _calls(tmp_path, files, "a.ts")
+    assert {user: found for user, called in calls.items() if (found := called & {"A.go", "B.go"})} == {
+        "hidden": {"A.go"},
+        "given": {"A.go"},
+        "outer": {"B.go"},
+        "copied": {"A.go"},
+        "returnedOuter": {"B.go"},
+    }
+
+
+def test_a_link_is_certain_only_where_no_other_one_can_be_meant(tmp_path: Path) -> None:
+    files = {
+        "a.ts": """import type { Away } from "elsewhere"
+export class A { send() {} }
+export class B { go() {} }
+export class Far extends Away {}
+export class Untyped { send }
+interface Any { [name: string]: () => void }
+interface Twice { ok: true }
+interface Twice { send(): void }
+class Base { base() {} }
+class Both extends Base { own() {} }
+interface Both extends Twice { more(): void }
+export function narrowed(x: A | B) { if ("send" in x) x.send() }
+export function far(x: A | Far) { x.send() }
+export function untyped(x: A | Untyped) { x.send() }
+export function index(x: A | Any) { x.send() }
+export function twice(x: A | Twice) { x.send() }
+export function merged(x: Twice, y: Both) { x.send(); y.base(); y.own(); y.more() }
+export function near(quick: boolean) {
+  const walk = (to: string) => {}
+  const ride = (to: string) => {}
+  const go = (way: typeof walk) => { way("a") }
+  const apply = (way: typeof walk) => { way.apply(null, ["a"]) }
+  go(quick ? walk : ride)
+}
+""",
+    }
+    sure, possible = (_calls(tmp_path / str(s), files, "a.ts", sure=s) for s in (True, False))
+    assert sure == {
+        "narrowed": {"A.send"},
+        "merged": {"Twice.send", "Base.base", "Both.own", "Both.more"},
+        "near": {"near.go"},
+    }
+    assert possible == {
+        "far": {"A.send"},
+        "untyped": {"A.send"},
+        "index": {"A.send"},
+        "twice": {"A.send", "Twice.send"},
+        "near.go": {"near.walk"},  # ``typeof walk`` is the type of ride as well
+        "near.apply": {"near.walk"},
+    }
