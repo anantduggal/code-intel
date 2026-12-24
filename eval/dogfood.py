@@ -112,7 +112,6 @@ def main(argv: list[str] | None = None) -> int:
         with ThreadPoolExecutor(1) as beside:  # neither build needs the other
             base = beside.submit(_build_base, repo, args.base, work / "base", inc_db) if args.base else None
             rc, log, secs = _build(repo, full_db)
-            built_base = base.result() if base else None
         if rc != 0:
             out += [f"**Full build failed** (exit {rc}):", "", "```", log[-4000:], "```"]
             _emit(out, args.summary)
@@ -128,8 +127,8 @@ def main(argv: list[str] | None = None) -> int:
         if rc != 0:
             out += ["", "```", log[-4000:], "```"]
 
-        if built_base:
-            rc_b, log_b, secs_b = built_base
+        if base:
+            rc_b, log_b, secs_b = base.result()
             rc_i, log_i, secs_i = _build(repo, inc_db, incremental=True) if rc_b == 0 else (rc_b, log_b, 0.0)
             if rc_i != 0:
                 failed = True

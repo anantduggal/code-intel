@@ -3,7 +3,8 @@
     divide N               before the tests: gives each test file to one of N parts, by the seconds that it took in a run whose commit is on
                            main by now. All parts get their files from this one place, so two of them never divide by different seconds.
     report XML OUT FILE..  after the tests of one part: what it was given, what ran, and how long each file took.
-    gather N DIR OUT       after all parts: red when a part is missing, or when a file of the repository was in none of them, or in two.
+    gather N DIR OUT       after all parts: red when a part is missing, when a file of the repository was in none of them or in two, or when no
+                           test of it was reported.
 
 Plain Python: nothing is installed for it. The seconds only decide how even the parts are; without them a file counts by its size.
 """
@@ -32,8 +33,8 @@ Get = Callable[[str], bytes]
 
 
 def files_of(root: Path) -> list[str]:
-    """Every test file of the repository, as pytest finds them."""
-    return sorted(p.relative_to(root).as_posix() for p in (root / TESTS).rglob("test_*.py"))
+    """Every test file of the repository, by the two patterns that pytest has of its own (its setting python_files)."""
+    return sorted({p.relative_to(root).as_posix() for pattern in ("test_*.py", "*_test.py") for p in (root / TESTS).rglob(pattern)})
 
 
 def weights(files: Iterable[str], seconds: Mapping[str, float], size: Callable[[str], int]) -> dict[str, float]:
@@ -90,7 +91,11 @@ def problems(files: Iterable[str], reports: Mapping[str, Mapping[str, Any]], par
     said += [f"{f} ran in no part" for f in sorted(set(files) - ran.keys())]
     said += [f"{f} ran in {n} parts" for f, n in sorted(ran.items()) if n > 1]
     said += [f"{f} ran, and the repository has no such file" for f in sorted(ran.keys() - set(files))]
-    said += [f"part {n} ran no test" for n, report in sorted(reports.items()) if not report["tests"]]
+    said += [
+        f"{f} was given to part {n}, and no test of it is in the report"
+        for n, report in sorted(reports.items())
+        for f in sorted(set(report["given"]) - report["files"].keys())
+    ]
     return said
 
 
