@@ -109,11 +109,11 @@ and Cursor: start the agent in the folder `click`, approve the server `codeintel
 | Graph size (nodes / edges) | 2,099 / 8,673 | 3,624 / 16,904 | 32,090 / 151,953 |
 | CALLS precision, of the links that Jedi could judge | 0.996 | 0.999 | 0.999 |
 | impact F1@5 vs Jedi references | 0.739 | 0.789 | 0.670 |
-| Called dead by an older build, labelled by hand | 1 of 40 still flagged, 1 dead | no labelled row flagged (of 40) | – |
+| Symbols that an older build called dead: how many this one does | 1 of 40, and it is dead | none of 40 | – |
 | Generated-docs facts verified | 164/164 | 134/134 | 1621/1621 |
 <!-- --8<-- [end:numbers] -->
 
-Measured by `python eval/doc_numbers.py` at code-intel `d64cd5047` on Darwin arm64, 10 cores; commands and details in [docs/benchmarks.md](docs/benchmarks.md).
+Measured by `python eval/doc_numbers.py` at code-intel `d64cd5047` (with the measuring scripts that came with this page) on Darwin arm64, 10 cores; commands and details in [docs/benchmarks.md](docs/benchmarks.md).
 <!-- numbers:end -->
 
 ## Install

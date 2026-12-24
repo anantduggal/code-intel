@@ -68,6 +68,31 @@ def test_the_page_shows_a_go_project_beside_the_python_ones(tmp_path: Path) -> N
     assert _right({"linked": 4999, "possible": 0, "MISSING": 1}) == "4,999 of 5,000 (99.9%)"  # one is missing: not all
 
 
+def _commit(repo: Path, file: str) -> str:
+    (repo / file).parent.mkdir(parents=True, exist_ok=True)
+    (repo / file).write_text(file)
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", file], check=True)
+    return subprocess.run([*git, "rev-parse", "--short=9", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_the_page_names_a_commit_that_its_reader_can_check_out(tmp_path: Path) -> None:
+    sys.path.insert(0, str(ROOT))
+    from eval.doc_numbers import measured_commit
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    public = _commit(tmp_path, "code_intel/cli.py")
+    assert measured_commit(tmp_path) == {"sha": public, "beside": "a commit of this checkout alone, as far as git knows here"}
+    subprocess.run(["git", "-C", str(tmp_path), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    assert measured_commit(tmp_path) == {"sha": public, "beside": ""}
+    _commit(tmp_path, "eval/judge.py")
+    _commit(tmp_path, "code_intel/tests/test_judge.py")
+    assert measured_commit(tmp_path) == {"sha": public, "beside": "with the measuring scripts that came with this page"}
+    _commit(tmp_path, "pipeline/scan.py")
+    assert measured_commit(tmp_path) == {"sha": public, "beside": "with changes that are not public yet"}
+
+
 def test_the_verdicts_of_a_python_project_add_up_on_the_page() -> None:
     sys.path.insert(0, str(ROOT))
     from eval.doc_numbers import render_benchmarks
@@ -90,9 +115,28 @@ def test_the_verdicts_of_a_python_project_add_up_on_the_page() -> None:
         "docs": "code-intel docs",
         "docs_facts": "python eval/docs_facts.py",
     }
-    page = render_benchmarks([{**shop, "commands": commands}], {"code_intel": "abc", "machine": "Linux, 2 cores"})
+    beside = {"beside": "with the measuring scripts that came with this page"}
+    page = render_benchmarks([{**shop, **beside, "commands": commands}], {"code_intel": "abc", "machine": "Linux, 2 cores", **beside})
+    assert "Measured at code-intel `abc` (with the measuring scripts that came with this page) on public repos" in page
+    assert "| shop | `abc` (with the measuring scripts that came with this page) |" in page
     assert "| shop | 1,100 | 1,000 | 40 | 10 | 50 | 0.990 |" in page
     nearly = {"edges": 36388, "agree": 36383, "override": 0, "disagree": 5, "unknown": 0, "precision": 0.9999}
     page = render_benchmarks([{**shop, "calls": nearly, "commands": commands}], {"code_intel": "abc", "machine": "Linux, 2 cores"})
     assert "| shop | 36,388 | 36,383 | 0 | 5 | 0 | 0.999 |" in page  # five are wrong: 1.000 would say that none is
     assert "The middle of 3 builds on Linux, 2 cores" in page
+
+
+def test_the_readme_says_how_many_of_the_symbols_once_called_dead_still_are() -> None:
+    sys.path.insert(0, str(ROOT))
+    from eval.doc_numbers import render_readme_table
+
+    def row(still: int, right: float | None) -> str:
+        shop = {"subject": "shop", "build_s": 1.5, "nodes": 10, "edges": 20}
+        dead = {"dead": {"labelled": 40, "still_dead": still, "precision_on_still_dead": right}}
+        table = render_readme_table([{**shop, "labels": dead}], {"code_intel": "abc"})
+        return next(line for line in table.splitlines() if "called dead" in line)
+
+    label = "| Symbols that an older build called dead: how many this one does | "
+    assert row(0, None) == label + "none of 40 |"
+    assert row(1, 1.0) == label + "1 of 40, and it is dead |"
+    assert row(4, 0.75) == label + "4 of 40, 3 of them dead |"
