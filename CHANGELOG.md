@@ -1330,6 +1330,10 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A review is ready sooner.** For each changed function it asked git again whether the clone is cut, which formatting commits the project
+  lists, and for the message of commits it had read already. Now each thing is asked once a review, and the lines of one question go into
+  one `git blame`. The review says the same, but for a file that `.gitattributes` gives a `textconv`: who wrote a line is now asked of the
+  file's own lines, no longer of the converted ones.
 - **`callers`, `impact` and `sites` start no git where nothing changed.** Each of them asked git for the list of all files of the project. Now the note that
   says that the graph is up to date also says that the graph's directory of words has the very files that git lists. A question looks whether the folders,
   the lists of what is ignored, git's index, the branch and the settings are still as they were noted, and asks git only where one is not. A project with
