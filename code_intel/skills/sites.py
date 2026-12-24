@@ -32,7 +32,8 @@ from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import Place, places_at
 from code_intel.mcp.formatting import doubtful_lines
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
-from code_intel.skills.grammar import Stands
+from code_intel.skills.grammar import THROUGH_ITS_OWNER, Stands
+from code_intel.skills.reach import Reach
 from code_intel.skills.source import (
     Match,
     Shape,
@@ -139,6 +140,9 @@ KINDS: dict[str, Kind] = {
     "definition": Kind("DEFINITIONS of this name"),
     "alone": Kind("THE NAME ALONE: a method is only reached through what it belongs to; not the target", sample=True),
     "local": Kind("LOCAL NAMES: parameters, `name=` labels, locals that shadow it; not the target"),
+    "closes": Kind("THE END OF AN ELEMENT: its beginning is the use", sample=True),
+    "module": Kind("A MODULE OF THIS NAME, in the path of an import; not the target", sample=True),
+    "elsewhere": Kind("ANOTHER ONE BY THE RULES OF THE LANGUAGE: the target cannot be named there", sample=True),
     "text": Kind("IN STRINGS OR COMMENTS", sample=True),
     "unindexed": Kind("FILES THE GRAPH DOES NOT INDEX (docs, config, other languages)", sample=True),
 }
@@ -283,17 +287,23 @@ def find_sites_of_each(
     follow_import_aliases: bool = True,
     mounts: Mounts = NO_MOUNTS,
     most: int | None = None,
+    alike: Sequence[Sequence[str]] | None = None,
 ) -> list[Sites]:
     """`find_sites` of several symbols at the cost of little more than one: the graph is asked once for all of them, and each file is
     read and parsed once, one after the other, so that never more than one is held. ``most``: so many files are looked at for all,
-    those of the first symbols first; one whose files do not fit any more has no hits, and says so (`Sites.too_many`)."""
+    those of the first symbols first; one whose files do not fit any more has no hits, and says so (`Sites.too_many`). ``alike``:
+    for each symbol all of its name that are asked for with it: a use of one of them is none of another thing."""
     each = []
-    for node_id in node_ids:
-        target = Target.lookup(adapter, node_id)
-        target = dataclasses.replace(target, file_path=mounts.to_text(target.file_path))
+    for node_id, others in zip(node_ids, alike or [()] * len(node_ids), strict=True):
+        target, *more = (Target.lookup(adapter, i) for i in (node_id, *(other for other in others if other != node_id)))
+        target, *more = (dataclasses.replace(one, file_path=mounts.to_text(one.file_path)) for one in (target, *more))
         names = [n for n in dict.fromkeys([target.name, *aliases]) if is_a_name(n)]
         notes = [] if names else ["the target has no plain name to search for; graph edges only"]
-        each.append(_Question(Sites(target, names, notes=notes, mounts=mounts), _Edges(target.id, target.kind == "Method")))
+        each.append(
+            _Question(
+                Sites(target, names, notes=notes, mounts=mounts), _Edges(target.id, target.kind == "Method"), [*map(Reach, (target, *more))]
+            )
+        )
     _Edges.load(adapter, [(q.edges, {*q.sites.names, q.sites.target.name}) for q in each], mounts)
     files = _Files(adapter, root, mounts)
     holding, unknown = files_that_can_hold(adapter, root, mounts, {name for q in each for name in q.sites.names})
@@ -368,8 +378,9 @@ class _Question:
 
     sites: Sites
     edges: _Edges
+    reach: list[Reach]  # of it, and of those of its name that are asked for with it
     matches: dict[str, list[Match]] = field(default_factory=dict)  # by file
-    found: dict[str, tuple[list[Hit], set[str]]] = field(default_factory=dict)  # by file, what `_File.classify` says of them
+    found: dict[str, tuple[list[Hit], dict[int, str]]] = field(default_factory=dict)  # by file, what `_File.classify` says of them
     other_names: dict[str, set[str]] = field(default_factory=dict)  # by file, what an import calls it there
 
     @functools.cached_property
@@ -382,7 +393,8 @@ class _Question:
         here = [m for name in names for m in matches.get(name, ())]
         if here:
             self.matches[file.path] = sorted([*self.matches.get(file.path, ()), *here])
-            self.found[file.path] = file.classify(self.matches[file.path], self.edges)
+            self.reach = [one.read_in(file.view) if one.target.file_path == file.path else one for one in self.reach]
+            self.found[file.path] = file.classify(self.matches[file.path], self.edges, self.reach)
         return bool(here)
 
     def note_other_names(self, file: _File) -> None:
@@ -398,9 +410,10 @@ class _Question:
     def answer(self, indexed: Collection[str]) -> Sites:
         """``indexed``: the files that the graph has."""
         sites, covered = self.sites, set[str]()
-        for _, (hits, cover) in sorted(self.found.items()):
+        for _, (found, around) in sorted(self.found.items()):
+            hits = self._where_it_can_be_named(found)
             sites.hits += hits
-            covered |= cover
+            covered.update(around[hit.line] for hit in hits if KINDS[hit.cls].evidence)
         if self.other_names:
             others = sorted(set().union(*self.other_names.values()))
             sites.aliases = {path: sorted(names) for path, names in self.other_names.items()}
@@ -410,6 +423,18 @@ class _Question:
         sites.unknown = sorted(path for path in self.matches if _is_code(path) and path not in indexed)
         sites.notes += _coverage_notes(indexed, sites.unknown)
         return sites
+
+    def _where_it_can_be_named(self, hits: list[Hit]) -> list[Hit]:
+        """The hits of a file, those as ``elsewhere`` that stand where the language lets nobody name it: known once each file was read, for the
+        one that defines it can be the last."""
+        if not self.edges.target or all(one.home is None for one in self.reach):
+            return hits
+        said: dict[tuple[int, str], Hit] = {}
+        for hit in hits:
+            if hit.cls in _NAMES_IT and not any(one.holds(hit.path, hit.line) for one in self.reach):
+                hit = dataclasses.replace(hit, cls="elsewhere", note="")
+            said.setdefault((hit.line, hit.cls), hit)
+        return [*said.values()]
 
 
 def _coverage_notes(indexed: Collection[str], missing: list[str]) -> list[str]:
@@ -571,31 +596,29 @@ class _File:
             def_starts[s.start].add(short_name(s.name).rsplit(".", 1)[-1])
         return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view_of(root, path, def_starts), spans, fields)
 
-    def classify(self, matches: list[Match], edges: _Edges) -> tuple[list[Hit], set[str]]:
-        """One hit per (line, class), and the graph defs (or ``file:<path>`` at module level) whose code uses can
-        stand for their graph edges."""
+    def classify(self, matches: list[Match], edges: _Edges, reach: Sequence[Reach]) -> tuple[list[Hit], dict[int, str]]:
+        """One hit per (line, class), and by line the graph def around it (or ``file:<path>`` at module level): a code use there can stand for
+        the edge of that."""
         by_line: dict[int, list[Match]] = defaultdict(list)
         for m in matches:
             by_line[m.line].append(m)
         hits: list[Hit] = []
         seen: set[tuple[int, str]] = set()
-        covered: set[str] = set()
+        around: dict[int, str] = {}
         line_at = functools.cache(self._line_at)
         for m in matches:
             at = line_at(m.line, m.text)
-            graph_def = at.graph_def
-            hit = self._classify(m, at, edges, by_line)
-            if KINDS[hit.cls].evidence:
-                covered.add(graph_def or f"file:{self.path}")
+            hit = self._classify(m, at, edges, by_line, reach)
+            around[m.line] = at.graph_def or f"file:{self.path}"
             if (hit.line, hit.cls) not in seen:
                 seen.add((hit.line, hit.cls))
                 hits.append(hit)
-        return hits, covered
+        return hits, around
 
     def _line_at(self, line: int, text: str) -> _LineAt:
         return _LineAt(innermost(self.graph_spans, line), self.view.enclosing(line), text.strip()[:160])
 
-    def _classify(self, m: Match, at: _LineAt, edges: _Edges, by_line: Mapping[int, Collection[Match]]) -> Hit:
+    def _classify(self, m: Match, at: _LineAt, edges: _Edges, by_line: Mapping[int, Collection[Match]], reach: Sequence[Reach]) -> Hit:
         graph_def, scope, code = at
         outer = short_name(graph_def) if graph_def else ""
         enclosing = scope if scope is not None else outer
@@ -612,8 +635,12 @@ class _File:
             use = _Use("local")  # the target symbol (with no symbol, in name mode, the word itself is wanted)
         if use.cls in _SHADOWABLE or (use.cls == "import" and edges.of_method):  # what the grammar can call text, or no method
             stands = self.view.stands(m)
-            if stands is Stands.TEXT or (stands is Stands.ALONE and edges.of_method):
+            if stands is Stands.IMPORT and edges.of_method and suffix(self.path) in THROUGH_ITS_OWNER:
+                stands = Stands.ALONE  # what an import brings in is no method there
+            if stands not in (Stands.CODE, Stands.ALONE) or (stands is Stands.ALONE and edges.of_method):
                 use = _Use(stands.value)
+        if edges.target and use.cls in ("import", "name-string") and all(one.is_no_module for one in reach) and self.view.names_a_module(m):
+            use = _Use("module")
         return Hit(m.path, m.line, code, use.cls, m.name, enclosing, self.is_test, *use[1:])
 
     def _lexical_class(self, m: Match) -> str:
@@ -651,6 +678,7 @@ def _code_use(m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Col
 
 #: The open classes a local binding can settle: a bare name, never a string.
 _SHADOWABLE = frozenset({"reference", "unresolved-call"})
+_NAMES_IT = _SHADOWABLE | {"import"}
 
 
 def _scope_around_definition(enclosing: str, name: str) -> str:
