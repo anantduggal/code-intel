@@ -138,7 +138,7 @@ def render_answer(report: Report, answer: Answer) -> str:
     out += _design_text(answer)
     if answer.graph_flags:
         out += ["", "CODE-INTEL FLAGS (its checks' findings, not ranked with the issues)"]
-        out += [f"  - {_loc(i.path, i.line)}  {_flat(i.what)}" for i in answer.graph_flags]
+        out += [line for i in answer.graph_flags for line in (f"  - {_loc(i.path, i.line)}  {_flat(i.what)}", *_also(i, "    also  "))]
     out += ["", "NOTES", *(f"  - {n}" for n in answer.notes)] if answer.notes else []
     return "\n".join([*out, "", "SUMMARY", f"  {_summary(report, answer)}", *_prefixed("  ", _price(report))]) + "\n"
 
@@ -148,9 +148,15 @@ def _proof(issue: Issue) -> str:
     return issue.why if issue.proof == UNRANKED else f"{issue.proof}: {issue.why}" if issue.why else issue.proof
 
 
+def _also(issue: Issue, before: str) -> list[str]:
+    """What another answer says of the same failure, a line each: wherever an issue is shown, all that was said of it is."""
+    return [before + _flat(said) for said in issue.also]
+
+
 def _issue_text(n: int, issue: Issue) -> list[str]:
     grade = f"{issue.severity.upper():10} "
     out = ["", f"{n}  {grade}{_loc(issue.path, issue.line)}" + _sym(issue.symbol), f"   {_flat(issue.what)}"]
+    out += _also(issue, f"   {'also':10} ")
     out += [f"   {'evidence' if k == 0 else '':9} {c.kind:6}  {_cite(c)}" for k, c in enumerate(issue.evidence[:4])]
     out += [f"   fix        {issue.fix}"] if issue.fix else []
     out += [f"   {'severity':10} {issue.severity_why}"] if issue.severity_why else []
@@ -174,7 +180,7 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
     lines += _design_markdown(answer)
     if answer.graph_flags:
         lines += ["", "**Code-intel flags** (its checks' findings, not ranked with the issues)", ""]
-        lines += [f"- `{_loc(i.path, i.line)}` {_cell(i.what)}" for i in answer.graph_flags]
+        lines += [line for i in answer.graph_flags for line in (f"- `{_loc(i.path, i.line)}` {_cell(i.what)}", *_also(i, "  - also: "))]
     lines += ["", "**Notes**", "", *(f"- {n}" for n in answer.notes)] if answer.notes else []
     counts = answer.counts()
     return "\n".join([*lines, "", f"_{_summary(report, answer)}_", "", *_prefixed("", _price(report), end="\n"),
@@ -207,7 +213,7 @@ def _design_markdown(answer: Answer) -> list[str]:
 
 def issue_comment(issue: Issue) -> str:
     """One issue as a PR comment, inline at its line: severity and sentence, the evidence, the fix."""
-    lines = [f"**{issue.severity.upper()}** · {issue.what}"]
+    lines = [f"**{issue.severity.upper()}** · {issue.what}", *(f"\nAlso: {said}" for said in issue.also)]
     if issue.evidence:
         lines += ["", "Evidence" if issue.proof == UNRANKED else "Evidence (code-intel)", *(f"- {c.kind} {_cite(c, md=True)}" for c in issue.evidence)]
     lines += [f"\n**Fix:** {issue.fix}"] if issue.fix else []
@@ -270,7 +276,7 @@ def _summary(report: Report, answer: Answer) -> str:
         drops = ", ".join(f"{why}: {n}" for why, n in answer.dropped.most_common())
         parts.append(f"the model made {answer.claims} claim(s); {sum(answer.dropped.values())} moved to NOTES as not grounded"
                      + (f" ({drops})" if drops else "")
-                     + (f", {answer.repeats} folded into the issue they repeat" if answer.repeats else ""))
+                     + (f", {answer.repeats} shown with another one that reports the same failure" if answer.repeats else ""))
         parts.append(f"{answer.checked_by} disputed {answer.rejected} (kept, last), left {answer.unverified} unverified"
                      if answer.checked_by else "UNVERIFIED by a second model family")
     if answer.pre_existing:
