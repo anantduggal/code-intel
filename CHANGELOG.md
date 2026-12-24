@@ -339,6 +339,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **In a project with C++ and Python, the callers of a C++ override stay after an edit in Python.** Until now any edit of a Python file took
+  them out of the graph, until the next full build: `code-intel callers` said that nobody calls the override.
+  - Your next build builds the graph once in full, so what is missing today comes back.
 - **`callers` and `impact` name the line `self.price = getattr(shop, "price")` for the function `price` again.** The line where a field begins was left out whole,
   as another definition of the name, though it can have the name a second time.
 - `code-intel review` lost every issue of a model's answer that quotes a pattern such as `\d` or `\x1b` with a single
