@@ -334,6 +334,26 @@ HISTORIES: dict[str, tuple[dict[str, str], list[Callable[[Repo], object]]]] = {
             lambda web: web.write("src/b.ts", "export interface B {\n  other(): string\n}\n"),
         ],
     ),
+    "a getter and a setter of one name in a file that is not edited": (
+        {
+            "src/box.ts": """export class Box {
+  private kept = 1
+  get size() { return this.kept }
+  set size(n: number) { this.kept = check(n) }
+  get wide() { return 1 } set wide(n: number) { check(n) }
+}
+
+export function check(n: number) { return n }
+""",
+            "src/use.ts": 'import { Box } from "./box"\n\nexport function grow(b: Box) { b.size = 2 }\n',
+        },
+        [
+            lambda web: web.write("src/use.ts", 'import { Box } from "./box"\n\nexport function read(b: Box) { return b.size + b.wide }\n'),
+            lambda web: web.write(
+                "src/use.ts", 'import { Box } from "./box"\n\nexport function both(b: Box) { b.wide = b.size; b.size = 3 }\n'
+            ),
+        ],
+    ),
     "a module loaded by an exported require": (
         {
             "src/price.ts": "export function bill() { return 1 }\n",

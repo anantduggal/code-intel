@@ -283,16 +283,15 @@ class TsCallTracer:
     def _index(self, m: Module) -> None:
         ranked: dict[str, tuple[int, str]] = {}
         methods: dict[str, dict[str, str]] = defaultdict(dict)
+        numbered: list[tuple[int, str, str, str]] = []
         for n in self.nodes_by_file.get(m.path, ()):
             if n.kind == NodeKind.METHOD:
                 qual = n.id[len(m.path) + 1 :].rsplit(":", 1)[0]
                 cls, _, meth = qual.rpartition(".")
                 methods[cls].setdefault(meth, n.id)
-                shared, _, line = meth.rpartition("#")  # a private ``#name`` has nothing before its mark
-                if shared and line.isdigit():
-                    first = methods[cls][shared]
-                    self.namesakes[n.id] = self.namesakes.setdefault(first, [first])
-                    self.namesakes[n.id].append(n.id)
+                shared, _, number = meth.rpartition("#")  # a private ``#name`` has nothing before its mark
+                if shared and number.isdigit():
+                    numbered.append((int(number), cls, shared, n.id))
             elif (n.metadata or {}).get("member"):
                 at = (n.start_line, n.name)
                 m.members[at] = None if at in m.members else n.id  # two on one line: which is which is not known
@@ -302,6 +301,10 @@ class TsCallTracer:
                 r = _DECL_RANK[n.kind]
                 if n.name not in ranked or r < ranked[n.name][0]:
                     ranked[n.name] = (r, n.id)
+        for _number, cls, shared, member in sorted(numbered):  # a stored graph can have ``size#2`` before ``size``
+            first = methods[cls][shared]
+            self.namesakes[member] = self.namesakes.setdefault(first, [first])
+            self.namesakes[member].append(member)
         m.decls = {k: v for k, (_r, v) in ranked.items()}
         m.methods = methods
         m.own_require = self._replaces_require(m.tree.root_node)
