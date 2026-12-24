@@ -255,6 +255,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer lists `from tools import find as __getattr__` at the top of a module as an unused import.** Python itself reads
+  that name, and `__dir__`, when somebody asks the module for something that it does not have. Without the import that ends in an
+  AttributeError.
 - **Python: a function that imports a name itself uses that one.** With `from shop.b import price` at the top of the file and
   `from shop.a import price` in the function, its call led to `shop.b`, with certainty; and two functions that imported one name from two
   modules had no link. An object is followed out of such a function, too: what it returns and what it keeps in a field.
