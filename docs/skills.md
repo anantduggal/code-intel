@@ -29,11 +29,12 @@ real rename had to change) is planned; until then, no gain is shown for any task
 | Claude Code | `.claude/skills/code-intel-*/SKILL.md` | a managed block in `CLAUDE.md` |
 | Codex, Cursor and others | `.agents/skills/code-intel-*/SKILL.md` | a managed block in `AGENTS.md` |
 
-The index is about 380 tokens. For each kind of question it names the commands that start it and the file with
-its procedure. An issue or stack trace gets a one-line method instead (Grep the quoted messages and names, read
+The index names for each kind of question the command that prints its procedure, `code-intel skill NAME`. A skill file holds its name,
+when to use it, and the same command. So the agent always follows the procedure of the version that is installed, and nothing in the
+project gets old when code-intel is upgraded. That costs it one request more than a procedure in the file, which it read together with its
+first look at the code. An issue or stack trace gets a one-line method instead (Grep the quoted messages and names, read
 around the hits, `code-intel where` for a name Grep cannot place): a localize procedure cost tokens and changed
-nothing on 50 localization tasks, so the pack no longer has one. The agent runs both in its first message: reading the procedure then costs no request of its own,
-and every request re-sends the whole prompt. It then states five rules:
+nothing on 50 localization tasks, so the pack no longer has one. Behind each procedure stand five rules:
 
 1. A caller list is complete only when `code-intel sites` prints `Open: 0`, or when every open line has been read
    and decided.
@@ -55,6 +56,8 @@ skill was never invoked in 56 % of cases, while an always-loaded index was alway
 
 Each skill is a numbered procedure with the exact read-only commands. It lists what signals a gap in the graph and
 what to do about it, and ends with a checklist the agent ticks before answering.
+
+`code-intel skill` lists the procedures.
 
 Every installed file ends with a marker line. Running setup again rewrites only marked files, and `--remove` takes
 them out. A file there without the marker is someone else's. It is reported as `refused` and never touched, and

@@ -53,16 +53,16 @@ def test_every_command_a_skill_names_exists(skill: Skill) -> None:
 
 
 def test_issue_questions_get_a_method_line_not_a_procedure_file() -> None:
-    block = index_block(SKILLS, ".claude/skills")
+    block = index_block(SKILLS)
     issue = next(line for line in block.splitlines() if "stack trace" in line)
     assert "Grep" in issue and "code-intel where" in issue and "SKILL.md" not in issue
     assert all("localize" not in s.name for s in SKILLS)
 
 
-def test_index_is_small_and_points_at_every_skill() -> None:
-    block = index_block(SKILLS, ".claude/skills")
+def test_index_is_small_and_names_the_command_of_every_skill() -> None:
+    block = index_block(SKILLS)
     assert len(block) < 1600  # about 400 tokens, loaded on every request
-    assert all(f".claude/skills/{s.name}/SKILL.md" in block for s in SKILLS)
+    assert all(f"`code-intel skill {s.name.removeprefix(PREFIX)}`" in block for s in SKILLS)
 
 
 def test_install_writes_the_pack_with_a_marker_and_both_indexes(tmp_path: Path) -> None:
@@ -72,7 +72,7 @@ def test_install_writes_the_pack_with_a_marker_and_both_indexes(tmp_path: Path) 
     assert skill_md.rstrip().endswith(MARKER)
     assert (tmp_path / ".agents" / "skills" / "code-intel-impact" / "SKILL.md").is_file()
     assert BLOCK_START in (tmp_path / "CLAUDE.md").read_text()
-    assert ".agents/skills/code-intel-impact/SKILL.md" in (tmp_path / "AGENTS.md").read_text()
+    assert BLOCK_START in (tmp_path / "AGENTS.md").read_text()
 
 
 def test_a_second_install_changes_nothing(tmp_path: Path) -> None:

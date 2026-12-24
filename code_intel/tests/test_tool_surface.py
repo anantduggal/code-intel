@@ -15,8 +15,8 @@ from code_intel.mcp.surface import CORE_TOOLS, LONG_ANSWERS, OPTIONAL_TOOLS, com
 from code_intel.mcp.tools.context import CODE_ALONE
 from code_intel.tests.mcp_fixture import build_mcp_db
 
-#: Bytes of tools/list + instructions the default surface may use: about 425 tokens at the ~4.7 bytes/token
-#: measured by eval/agent_ab (the 12-tool base surface was 16.8 KB, 3,581 tokens).
+#: Bytes of tools/list the default surface may use: about 425 tokens at the ~4.7 bytes/token measured by eval/agent_ab (the 12-tool base
+#: surface was 16.8 KB, 3,581 tokens). The instructions have a limit of their own, by what clients hand on: test_rules_of_the_installed_version.
 SURFACE_BUDGET_BYTES = 2000
 
 
@@ -51,7 +51,7 @@ def _call(mcp, name: str, **args) -> str:
 def _surface_bytes(mcp) -> int:
     tools = asyncio.run(mcp.list_tools())
     listing = json.dumps({"tools": [t.model_dump(by_alias=True, exclude_none=True, exclude={"meta"}) for t in tools]})  # as a model reads them
-    return len(listing.encode()) + len((mcp.instructions or "").encode())
+    return len(listing.encode())
 
 
 # -- which tools are served ------------------------------------------------------------------------------------
@@ -60,7 +60,7 @@ def test_default_surface_is_the_six_core_tools(db, monkeypatch):
     mcp = _server(db, monkeypatch)
     assert {t.name for t in asyncio.run(mcp.list_tools())} == set(CORE_TOOLS)
     # the instructions say when to reach for the tools; the descriptions say what each one does
-    assert mcp.instructions and "grep" in mcp.instructions and len(mcp.instructions) < 120
+    assert mcp.instructions and "grep" in mcp.instructions[:120]
 
 
 def test_an_agent_sees_what_the_tools_are_for_before_it_searches_for_them(db, monkeypatch):
