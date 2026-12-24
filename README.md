@@ -105,15 +105,15 @@ and Cursor: start the agent in the folder `click`, approve the server `codeintel
 <!-- --8<-- [start:numbers] -->
 | | click | rich | code-intel |
 |---|---:|---:|---:|
-| Full build, wall time | 2.1 s | 2.8 s | 13.4 s |
-| Graph size (nodes / edges) | 1,847 / 4,895 | 2,790 / 10,146 | 10,997 / 41,585 |
-| CALLS precision vs Jedi | 1.000 | 1.000 | 1.000 |
-| impact F1@5 vs Jedi references | 0.723 | 0.811 | 0.731 |
-| Dead-code precision, labelled sample | 1.00 (1 of 40 still flagged) | no labelled row flagged (of 40) | – |
-| Generated-docs facts verified | 158/158 | 128/128 | 1486/1486 |
+| Full build, wall time | 2.3 s | 4.0 s | 44.1 s |
+| Graph size (nodes / edges) | 2,099 / 8,673 | 3,624 / 16,904 | 32,090 / 151,953 |
+| CALLS precision, of the links that Jedi could judge | 0.996 | 0.999 | 0.999 |
+| impact F1@5 vs Jedi references | 0.739 | 0.789 | 0.670 |
+| Called dead by an older build, labelled by hand | 1 of 40 still flagged, 1 dead | no labelled row flagged (of 40) | – |
+| Generated-docs facts verified | 164/164 | 134/134 | 1621/1621 |
 <!-- --8<-- [end:numbers] -->
 
-Measured by `python eval/doc_numbers.py` at code-intel `9146e9e12` on Linux x86_64, 2 cores; commands and details in [docs/benchmarks.md](docs/benchmarks.md).
+Measured by `python eval/doc_numbers.py` at code-intel `d64cd5047` on Darwin arm64, 10 cores; commands and details in [docs/benchmarks.md](docs/benchmarks.md).
 <!-- numbers:end -->
 
 ## Install

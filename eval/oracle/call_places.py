@@ -32,6 +32,8 @@ from typing import Any
 
 CERTAIN = 0.7  # impact's own line for WILL BREAK (code_intel/mcp/tools/impact.py)
 CALL_LINKS = frozenset({"CALLS", "RENDERS", "USES_HOOK"})
+# From a class to the constructor it runs, from a test to the fixture that pytest runs: links for which no call is written anywhere
+NO_CALL_WRITTEN = frozenset({"constructor_init", "fixture"})
 _RUNS_LATER = frozenset({"Function", "Method", "Class", "Component", "Hook"})  # code in one is not the file's own
 _CONTAINERS = frozenset({"File", "Folder", "ExternalModule", "Community", "Process", "Endpoint"})
 
@@ -57,8 +59,8 @@ class GraphIndex:
         # stored as a call of the file, but made from an import statement: true only when the file's own code calls it
         self.import_links: set[tuple[str, str]] = set()
         for e in graph.iter_edges():
-            if (e.metadata or {}).get("resolution_tier") in ("constructor_init", "fixture"):
-                continue  # from a class to the constructor it runs, from a test to the fixture that pytest runs: no call is written there
+            if (e.metadata or {}).get("resolution_tier") in NO_CALL_WRITTEN:
+                continue
             if str(e.type) in CALL_LINKS and self.kind.get(e.target_id, "File") not in _CONTAINERS:
                 key = (e.source_id, e.target_id)
                 if "source_specifier" in (e.metadata or {}):
@@ -140,10 +142,11 @@ def judge_links(places: Iterable[dict], index: GraphIndex) -> tuple[Counter, lis
 
 
 def summarise(rows: list[dict], links: Counter, is_test) -> dict:
-    """Counts by label (tests apart), the missing ones by shape and by what the graph lacks, and the link verdicts."""
+    """Counts by label (tests apart; ``linked`` by a certain link, ``possible`` by no other than a possible one), the missing ones by
+    shape and by what the graph lacks, and the link verdicts."""
     parts: dict[str, Counter] = {"code": Counter(), "tests": Counter()}
     for r in rows:
-        parts["tests" if is_test(r["file"]) else "code"][r["label"]] += 1
+        parts["tests" if is_test(r["file"]) else "code"]["possible" if r.get("possible") else r["label"]] += 1
     inside = [r for r in rows if r["label"] in ("linked", "MISSING")]
     shapes = Counter(r["shape"] for r in inside)
     missing = [r for r in rows if r["label"] == "MISSING"]
