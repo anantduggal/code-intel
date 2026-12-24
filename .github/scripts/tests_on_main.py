@@ -1,4 +1,7 @@
-"""Re-run a failed Tests run's failed jobs when GitHub never gave any of them a runner.
+"""Verify a full Tests run before reusing it on main. Handle unacquired jobs on failed pushes.
+
+The push workflow calls ``proof`` with read-only access to Actions. A successful dispatch of test.yml
+on the exact same commit runs the full suite. Otherwise the push calls test.yml itself.
 
 A hosted job that no runner picks up is cancelled about 15 minutes after it was queued, with no runner and no steps
 ("The job was not acquired by Runner of type hosted even after multiple attempts"; the macOS arm64 pool under
@@ -7,7 +10,7 @@ capacity limits). It tested nothing, yet its run, and so main, reads as failed. 
 EVERY failed job is such a job. A job that got a runner and failed is a real failure: then nothing is re-run and the
 run stays failed.
 
-Stdlib only. Environment: GH_TOKEN (the workflow's token, ``actions: write``), REPO (owner/name), RUN_ID.
+Only the re-run workflow has write access to Actions and supplies RUN_ID.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import os
 import sys
 import urllib.request
 from collections.abc import Callable
+from http.client import HTTPException
 from typing import Any
 
 API = "https://api.github.com"
@@ -48,11 +52,41 @@ def jobs_of(fetch: Fetch, repo: str, run_id: str) -> list[dict[str, Any]]:
     page = 1
     while True:
         got = fetch("GET", f"/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100&page={page}")
-        batch = got.get("jobs") or []
+        batch = got["jobs"]
         jobs += batch
         if len(batch) < 100:
+            if len(jobs) != got["total_count"]:
+                raise ValueError("incomplete list of jobs")
             return jobs
         page += 1
+
+
+def tested(fetch: Fetch, repo: str, sha: str) -> bool:
+    """Only the latest full run on this commit can supply the result for main."""
+    path = f"/repos/{repo}/actions/workflows/test.yml/runs?event=workflow_dispatch&head_sha={sha}&per_page=100"
+    reply = fetch("GET", path)
+    runs = reply["workflow_runs"]
+    if not runs or len(runs) != reply["total_count"]:
+        return False
+    latest = max(runs, key=lambda run: run["id"])
+    if (
+        latest["head_sha"] != sha
+        or latest["event"] != "workflow_dispatch"
+        or latest["status"] != "completed"
+        or latest["conclusion"] != "success"
+    ):
+        return False
+    jobs = jobs_of(fetch, repo, str(latest["id"]))
+    if not jobs or len({job["name"] for job in jobs}) != len(jobs):
+        return False
+    return all(
+        job["run_id"] == latest["id"]
+        and job["run_attempt"] == latest["run_attempt"]
+        and job["head_sha"] == sha
+        and job["status"] == "completed"
+        and job["conclusion"] == "success"
+        for job in jobs
+    )
 
 
 def run(fetch: Fetch, repo: str, run_id: str) -> str:
@@ -76,8 +110,18 @@ def _fetch(token: str) -> Fetch:
 
 
 def main() -> int:
-    token, repo, run_id = os.environ["GH_TOKEN"], os.environ["REPO"], os.environ["RUN_ID"]
-    print(run(_fetch(token), repo, run_id))
+    fetch, repo = _fetch(os.environ["GH_TOKEN"]), os.environ["REPO"]
+    if sys.argv[1:] == ["proof"]:
+        try:
+            passed = tested(fetch, repo, os.environ["GITHUB_SHA"])
+        except (OSError, HTTPException, KeyError, TypeError, ValueError):
+            print("Could not verify the earlier run. Running the full suite on main.")
+            return 0
+        if passed:
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print("tested=yes", file=output)
+    else:
+        print(run(fetch, repo, os.environ["RUN_ID"]))
     return 0
 
 

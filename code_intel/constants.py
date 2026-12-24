@@ -305,6 +305,9 @@ TYPE_WRAPPERS: frozenset[str] = frozenset(
 # Dead code detection constants -- used by pipeline/dead_code.py
 # ---------------------------------------------------------------------------
 
+#: The functions of a module that Python itself calls (PEP 562).
+MODULE_HOOKS: frozenset[str] = frozenset({"__getattr__", "__dir__"})
+
 DUNDER_METHODS: frozenset[str] = frozenset(
     {
         "__init__",

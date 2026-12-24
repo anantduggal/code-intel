@@ -167,3 +167,31 @@ def test_a_graph_pickled_before_import_sources_were_kept_is_no_incremental_base(
     monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
     result = refresh(repo_path=tmp_path, db_path=tmp_path / "graph.db", frontend_root=None, log=lambda msg: None)
     assert result == Fallback("The stored graph was built before its files' sources were kept")
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["a base class", "a class an attribute holds"])
+@pytest.mark.parametrize(
+    ("imports", "box"),
+    [
+        ("from shop.boxes import Box\nfrom shop.boxes import Box as Default", "Default"),
+        ("from shop.boxes import Box as Default\nfrom shop.boxes import Box", "Box"),
+        ("from shop import boxes\nimport shop.boxes as other", "other.Box"),
+        ("import shop.boxes as other\nfrom shop import boxes", "boxes.Box"),
+    ],
+    ids=["alias second", "alias first", "module alias second", "module alias first"],
+)
+def test_a_thing_imported_under_two_names_keeps_both_after_an_update(tmp_path: Path, imports: str, box: str, held: bool) -> None:
+    def base(repo: Repo) -> None:
+        repo.write("shop/__init__.py", "")
+        repo.write("shop/boxes.py", "class Box:\n    def __init__(self): pass\n")
+        user = f"class Maker:\n    box = {box}\n    def make(self): self.box()\n" if held else f"class Crate({box}): pass\nCrate()\n"
+        repo.write("maker.py", f"{imports}\n{user}")
+        for n in range(6):
+            repo.write(f"other{n}.py", "x = 1\n")
+
+    step = run_replay(tmp_path, [("base", base), ("elsewhere", lambda repo: repo.write("other1.py", "x = 2\n"))])[1]
+    assert step.incremental_path_taken
+    linked = {(e.source_id, e.target_id.split(":")[1]) for e in step.full.get_edges(EdgeType.CALLS)}
+    assert (("maker.py:Maker.make:Method", "Box") if held else ("maker.py:Crate:Class", "Box.__init__")) in linked
+    assert step.diff.empty, step.diff.summary()
+    assert step.strict == [], [str(v) for v in step.strict]

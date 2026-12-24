@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import ParamSpec, TypeVar
 
 from pipeline.file_state import MIXED, UNREAD, FileState, file_state
-from pipeline.scan import Scanner, files_named, leads_out
+from pipeline.scan import Scanner, files_named, leads_out, tracked_files
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -164,6 +164,12 @@ def look_for(*names: str, endings: Iterable[str] = ()) -> None:
     notes = _notes()
     notes.names.update(map(folded, names))
     notes.endings.update(endings)
+
+
+def all_files(root: Path) -> list[str]:
+    """The files of the repository at ``root``, from the build's own list; outside a build git is asked for one."""
+    scanner = noted().scanner
+    return scanner.files(root) if scanner is not None else tracked_files(root)
 
 
 def named(root: Path, name: str) -> list[Path]:

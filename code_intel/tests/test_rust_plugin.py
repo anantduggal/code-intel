@@ -270,6 +270,41 @@ FILES = {
             }
         }
 
+        use std::future::IntoFuture as Awaitable;
+        pub struct Pending<T>(T);
+        trait IntoFuture { type Output; }
+        impl<T> IntoFuture for Pending<T> { type Output = Cart; }
+        impl<T> Awaitable for Pending<T> {
+            type Output = T;
+            type IntoFuture = std::future::Ready<T>;
+            fn into_future(self) -> Self::IntoFuture { std::future::ready(self.0) }
+        }
+        impl<T> Pending<T> { pub fn price(&self) -> u32 { 0 } }
+        pub async fn finish(req: Pending<Item>) -> u32 {
+            let result = req.await;
+            result.price()
+        }
+        async fn make(req: Pending<Item>) -> Pending<Item> { req }
+        pub async fn once(req: Pending<Item>) -> u32 {
+            let first = make(req);
+            first.await.price()
+        }
+
+        async fn deliver() -> Cart { Cart::new() }
+        pub async fn pinned() -> u32 { Box::pin(deliver()).await.total() }
+        pub async fn borrowed() -> u32 {
+            let mut f = Box::pin(deliver());
+            (&mut f).await.total()
+        }
+        pub async fn twice(req: Pending<Item>) -> u32 {
+            Box::pin(make(req)).await.price()
+        }
+        pub async fn direct() -> u32 { async { Cart::new() }.await.total() }
+        pub async fn saved() -> u32 {
+            let f = async move { let cart = Cart::new(); cart };
+            f.await.total()
+        }
+
         pub fn charge<T: Priced>(thing: &T) -> u32 {
             thing.price()
         }
@@ -515,6 +550,15 @@ def _calls(g) -> dict[tuple[str, str], Edge]:
     return {(e.source_id, e.target_id): e for e in g.iter_edges() if e.type == EdgeType.CALLS}
 
 
+@pytest.mark.parametrize("caller", ["pinned", "borrowed", "direct", "saved", "twice"])
+def test_await_unwraps_one_future(built, caller: str) -> None:
+    calls = _calls(built[2])
+    path = "crates/orders/src/calls.rs"
+    target = (f"{path}:Pending.price:Method" if caller == "twice"
+              else "crates/cart/src/lib.rs:Cart.total:Method")
+    assert (f"{path}:{caller}:Function", target) in calls
+
+
 def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
     _repo_path, _db, g = built
     calls = _calls(g)
@@ -556,6 +600,9 @@ def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
     twins = [t for (s, t) in calls if s == f"{calls_rs}:handle:Function" and t.startswith(f"{lib}:platform")]
     assert len(twins) == 2 and all(calls[(f"{calls_rs}:handle:Function", t)].metadata["cfg_twin"] for t in twins)
     # no edge for an unrelated impl, a std receiver, or a closure variable
+    assert (f"{calls_rs}:finish:Function", f"{item}:Item.price:Method") in calls
+    assert (f"{calls_rs}:finish:Function", f"{calls_rs}:Pending.price:Method") not in calls
+    assert (f"{calls_rs}:once:Function", f"{calls_rs}:Pending.price:Method") in calls
     assert (f"{calls_rs}:handle:Function", f"{lib}:<Owner as From<u32>>.from:Method") not in calls
     assert not any(s == f"{calls_rs}:handle:Function" and t.endswith((":type_id:Method", ":total:Function"))
                    for s, t in calls)
@@ -1129,6 +1176,7 @@ def test_heritage_types_and_methods_to_their_traits(built) -> None:
         (f"{lib}:Cart:Class", f"{calls_rs}:Audited:Interface"): EdgeType.IMPLEMENTS,  # impl in another crate
         (f"{calls_rs}:<Cart as Audited>.audit:Method", f"{calls_rs}:Audited.audit:Method"): EdgeType.IMPLEMENTS,
         (f"{calls_rs}:Audited:Interface", f"{lib}:Priced:Interface"): EdgeType.EXTENDS,
+        (f"{calls_rs}:Pending:Class", f"{calls_rs}:IntoFuture:Interface"): EdgeType.IMPLEMENTS,
     }
     for pair, etype in expect.items():
         assert pair in edges and edges[pair].type == etype, pair

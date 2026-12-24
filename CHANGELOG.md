@@ -247,6 +247,45 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Dead code: "dead" is said only where there can be no use that the repository does not show.** A function under `@nox.session`, a method
+  that Python itself calls, Sphinx's `conf.py` and the public methods of Flask were called dead with confidence 1.0. They are alive now, or
+  suspected with the reason. Existing graphs are rebuilt once.
+- **`code-intel dead` says how it looked for uses in Go, Rust, C and C++.** The evidence of a dead function there read
+  "name reads not collected for this language", as if nobody had looked. Each use is resolved to the definition that it
+  means, which is the stronger proof, and the evidence says so now. A language plug-in from outside that traces calls and
+  does not say that it finds the other uses gets no verdict any more.
+- An update keeps the calls and base classes of a class that a Python file imports under two names (`from shop import Box`
+  and `from shop import Box as Default`). It lost those of one name until the next full build.
+- **Rust follows calls on the result of `.await`.** When a future and its output both have a method
+  with the same name, callers now point to the method on the output. Awaiting an async function
+  once keeps its declared result, even when that result can be awaited again.
+- **An unused class is listed as dead code also when it implements something.** In Python, TypeScript, JavaScript and Go, a class that implements a protocol
+  or an interface counted as in use for that alone, and so did a method that implements one of theirs. Now such a method lives as long as something uses its
+  class or a class built on it, and what a class implements says nothing about whether anybody uses it.
+- **git no longer shows `.code-intel/` as a new folder of your repository.** After a build it stood in `git status`, and
+  `git add -A` took the graph along. Now the folder has a `.gitignore` of its own, as `.venv` has. One that you put there stays
+  as it is, and a folder that you name with `--db` gets none, unless it is called `.code-intel`. A folder from before gets it
+  with the next build that has something to do.
+- **A test that a pull request's text names is looked for as pytest reads its name.** In `tests/test_cart.py::TestCart::test_total` the file, the
+  class and the test are each looked for in what stands before them, and `*` and `**/` stand for any letters and folders. Before, any test
+  of the last name in any file was enough, and for `test_go_*.py` the report said that a test `test_go_` is not in the repository.
+- **`code-intel review` and `code-intel pr` read two kinds of import as Python does.** A function that moved and is imported back only
+  under `if TYPE_CHECKING:` is not there when the program runs: whoever imports it from the old file is reported now. And where
+  a library's function takes the place of a project's own (`from json import dumps`), that import line is no longer reported as a
+  use of the removed one.
+- **A change from or to a commit without files is reviewed.** Where a repository begins with an empty commit, `code-intel review` of the
+  commit after it ended with a Python traceback. And a file marked `export-subst` is reviewed as it is stored, without the commit's id in it.
+- **`tests-for` runs JavaScript and TypeScript tests the project's own way.** It printed a command for vitest or jest, also where
+  the project tests with node, mocha, bun or a runner of its own. Now it is the project's `test` script. The chosen files are named
+  only where the program that gets them takes test files; elsewhere a file with `node:test` runs by itself, or the line says that
+  the whole script runs.
+- **A test file that a pull request's text names is looked for as a file.** For `test_cart.py` or `code_intel/tests/test_cart.py::test_total` the
+  report looked for a function `test_cart` and said that the test is not in the repository, although the file was there.
+- **A function that is defined inside another is looked for only there.** When one was removed, the report said that every other thing of its
+  name still uses it (`package.types` for a function `types` inside a method).
+- **Go: "where is this type used?" names every line.** A function that named `Order` in lines 12, 15 and 30 was told with line 12 alone, as if
+  that were all. `callers`, `impact` and `context` name all of them now, and so they do for a value that is handed over as an interface in
+  several places. Where one of these places is sure and the first is only possible, the answer is sure.
 - **"Who calls this, and where?" names every place in TypeScript and JavaScript.** The graph held one link from a function to another, with the line on
   which its first call starts. Each call, JSX tag and hook has a link of its own now, and the uses of a constant have one that holds them all, each with
   the line and column of the name that is written there. So `goods.price(2) + shipping.price(2, 3)` are two places on one line, and in a chain over
@@ -709,6 +748,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- Run Python 3.13 on owner pull requests and check all supported Python versions on the combined commit.
+- Main reuses a successful full test run on the same commit. Linux and macOS test logs show the slowest tests.
+- A build of a Go project works out what a method or field of a type means once, not at every place that names it.
 - **A build of a TypeScript or JavaScript project looks through each file once for its imports, inner functions and the
   names that it reads**, where it went through the file three times. The graph is the same, line by line.
 - **The Grep hook (`setup --grep-hook`) answers for the code as it is now.** The first Grep after an edit waits until the graph is up to

@@ -204,6 +204,25 @@ def test_rename_with_references_updated_is_clean(shop):
 
 #: file -> its text before and after. ``price`` leaves run.py; the numbers are the lines that no longer find it.
 MOVES = {
+    "py: gone from inside a method, and another thing has its name": (
+        {
+            "shop/goods.py": (
+                "class Goods:\n    def sign(self, package):\n        def kinds(x):\n            return x\n\n        return kinds(package.kinds)\n\n    def all(self, package):\n        return package.kinds\n",
+                "class Goods:\n    def sign(self, package):\n        return package.kinds\n\n    def all(self, package):\n        return package.kinds\n",
+            ),
+            "shop/use.py": ("import shop.goods\n\n\ndef use(package):\n    return shop.goods.Goods().sign(package), package.kinds\n",) * 2,
+        },
+        set(),
+    ),
+    "py: gone from inside a function that still uses it": (
+        {
+            "shop/goods.py": (
+                "def sign(x):\n    def kinds(y):\n        return y\n\n    return kinds(x)\n\n\ndef other(package):\n    return package.kinds\n",
+                "def sign(x):\n    return kinds(x)\n\n\ndef other(package):\n    return package.kinds\n",
+            ),
+        },
+        {("shop/goods.py", 2)},
+    ),
     "py: moved, and the old file imports it back": (
         {
             "shop/run.py": ("def price(x):\n    return x * 2\n\n\ndef run(x):\n    return price(x)\n",
@@ -350,7 +369,7 @@ MOVES = {
                 "try:\n    from extlib import price\nexcept ImportError:\n    pass\n\n\ndef total():\n    return price()\n",
             ),
         },
-        {("shop/run.py", 2), ("shop/run.py", 8)},
+        {("shop/run.py", 8)},
     ),
     "py: gone, and one whose absence alone is caught has the name": (
         {
@@ -359,7 +378,7 @@ MOVES = {
                 "try:\n    from extlib import price\nexcept ModuleNotFoundError:\n    pass\n\n\ndef total():\n    return price()\n",
             ),
         },
-        {("shop/run.py", 2), ("shop/run.py", 8)},
+        {("shop/run.py", 8)},
     ),
     "py: a library's takes over, with a function of the file's own behind it": (
         {
@@ -367,6 +386,308 @@ MOVES = {
                 "def price():\n    return 4\n\n\ndef total():\n    return price()\n",
                 "try:\n    from extlib import price\nexcept ImportError:\n    def price():\n        return 4\n\n\ndef total():\n    return price()\n",
             ),
+        },
+        set(),
+    ),
+    "py: moved, and imported back for type checkers only": (
+        {
+            "shop/run.py": (
+                "def price(x):\n    return x * 2\n",
+                "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\n",
+            ),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: moved, and imported back for type checkers and for the program": (
+        {
+            "shop/run.py": (
+                "def price(x):\n    return x * 2\n",
+                "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nelse:\n    from shop.quick import price\n",
+            ),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/quick.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and its user takes it for type checkers only": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from shop.prices import price\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/use.py": (
+                "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.run import price\n\n\ndef use(x: 'price'):\n    return x\n",
+            )
+            * 2,
+        },
+        set(),
+    ),
+    "py: moved, and taken back for type checkers, in a function's annotations": (
+        {
+            "shop/run.py": (
+                "from __future__ import annotations\n\nclass Till:\n    def add(self, x):\n        return x\n\n\ndef go(t: Till) -> Till:\n    return t\n",
+                "from __future__ import annotations\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import Till\n\n\ndef go(t: Till) -> Till:\n    return t\n",
+            ),
+            "shop/prices.py": ("", "class Till:\n    def add(self, x):\n        return x\n"),
+        },
+        set(),
+    ),
+    "py: moved, and taken back for type checkers, in the annotation of an attribute": (
+        {
+            "shop/run.py": (
+                "from __future__ import annotations\n\nclass Till:\n    def add(self, x):\n        return x\n\n\nclass Desk:\n    till: Till\n",
+                "from __future__ import annotations\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import Till\n\n\nclass Desk:\n    till: Till\n",
+            ),
+            "shop/prices.py": ("", "class Till:\n    def add(self, x):\n        return x\n"),
+        },
+        set(),
+    ),
+    "py: moved, and taken back for type checkers, inside a list and a choice": (
+        {
+            "shop/run.py": (
+                "from __future__ import annotations\n\nclass Till:\n    def add(self, x):\n        return x\n\n\ndef go(t: list[Till] | None = None):\n    return t\n",
+                "from __future__ import annotations\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import Till\n\n\ndef go(t: list[Till] | None = None):\n    return t\n",
+            ),
+            "shop/prices.py": ("", "class Till:\n    def add(self, x):\n        return x\n"),
+        },
+        set(),
+    ),
+    "py: moved, and taken back for type checkers, on a variable of a function, which Python never reads": (
+        {
+            "shop/run.py": (
+                "class Till:\n    def add(self, x):\n        return x\n\n\ndef go(t):\n    x: Till = t\n    return x\n",
+                "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import Till\n\n\ndef go(t):\n    x: Till = t\n    return x\n",
+            ),
+            "shop/prices.py": ("", "class Till:\n    def add(self, x):\n        return x\n"),
+        },
+        set(),
+    ),
+    "py: moved, and taken back for type checkers, and the function that runs it imports it itself": (
+        {
+            "shop/run.py": (
+                "class Till:\n    def add(self, x):\n        return x\n\n\ndef go():\n    return Till()\n",
+                "from __future__ import annotations\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import Till\n\n\ndef go() -> Till:\n    from shop.prices import Till\n\n    return Till()\n",
+            ),
+            "shop/prices.py": ("", "class Till:\n    def add(self, x):\n        return x\n"),
+        },
+        set(),
+    ),
+    "py: moved, and taken back for type checkers, and a call runs it": (
+        {
+            "shop/run.py": (
+                "class Till:\n    def add(self, x):\n        return x\n\n\ndef go():\n    return Till()\n",
+                "from __future__ import annotations\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import Till\n\n\ndef go() -> Till:\n    return Till()\n",
+            ),
+            "shop/prices.py": ("", "class Till:\n    def add(self, x):\n        return x\n"),
+        },
+        {("shop/run.py", 10)},
+    ),
+    "py: moved, and taken back for type checkers, in an annotation that Python reads": (
+        {
+            "shop/run.py": (
+                "class Till:\n    def add(self, x):\n        return x\n\n\ndef go(t: Till = None):\n    return t\n",
+                "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import Till\n\n\ndef go(t: Till = None):\n    return t\n",
+            ),
+            "shop/prices.py": ("", "class Till:\n    def add(self, x):\n        return x\n"),
+        },
+        {("shop/run.py", 7)},
+    ),
+    "py: moved, and taken back for type checkers, in an annotation that Python 3.14 does not read": (
+        {
+            "shop/run.py": (
+                "class Till:\n    def add(self, x):\n        return x\n\n\ndef go(t: Till = None):\n    return t\n",
+                "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import Till\n\n\ndef go(t: Till = None):\n    return t\n",
+            ),
+            "shop/prices.py": ("", "class Till:\n    def add(self, x):\n        return x\n"),
+            "pyproject.toml": ('[project]\nname = "shop"\nversion = "0.1"\nrequires-python = ">=3.14"\n',) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and its module puts another one in its place": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nelse:\n    import sys\n\n    from shop.lazy import Lazy\n\n    sys.modules[__name__] = Lazy(__name__)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and its module gives itself another class": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from sys import modules as loaded\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nloaded[__name__].__class__ = Lazy\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and its module puts another one in its place by its full name": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from sys import modules as loaded\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nloaded['shop.run'] = Lazy(__name__)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and its module takes itself by a variable": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "import sys\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nthis = sys.modules[__name__]\nthis.__class__ = Lazy\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and its module writes its names from outside": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "import sys\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nfor name in ('price',):\n    setattr(sys.modules[__name__], name, len)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and its module fills its own namespace": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "import sys\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nsys.modules[__name__].__dict__.update(price=len)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and its module puts another one in its place among several": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "import sys\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nsys.modules.update({__name__: Lazy(__name__)})\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and its module puts another one in its place by its spec": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "import sys\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nsys.modules[__spec__.name] = Lazy(__name__)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and its module adds one below itself by a written name": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "import sys\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nsys.modules[f'{__name__}.old'] = Lazy(__name__)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: moved, and its module puts another one in its place by its package and its name": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "import sys\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nsys.modules[__package__ + '.run'] = Lazy(__name__)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and its module puts another one in its place by its package and its name in one text": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "import sys\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nsys.modules[f'{__package__}.run'] = Lazy(__name__)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and its module adds one below itself by a sum": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "import sys\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nsys.modules[__name__ + '.old'] = Lazy(__name__)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: moved, and its module adds another one by its name": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "import sys\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nsys.modules['shop.old'] = Lazy(__name__)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: moved, and its module asks for another one that is loaded": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "import sys\n\nfrom shop.lazy import Lazy\n\nfast = name in sys.modules if (name := 'numpy') else None\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: moved, and back for type checkers by one part of a condition": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING and True:\n    from shop.prices import price\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: moved, and back for type checkers in the other branch": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from typing import TYPE_CHECKING\n\nif not TYPE_CHECKING:\n    pass\nelse:\n    from shop.prices import price\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: moved, and back where a program runs": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from typing import TYPE_CHECKING\n\nif not TYPE_CHECKING:\n    from shop.prices import price\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and back for type checkers or where something else says so": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "import os\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING or os.name:\n    from shop.prices import price\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        set(),
+    ),
+    "py: moved, and its module gives another module a second name": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from sys import modules as loaded\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nloaded['shop.old_prices'] = Lazy(__name__)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: moved, and its module adds a module below itself": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from sys import modules as loaded\n\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from shop.prices import price\nfrom shop.lazy import Lazy\n\nloaded[__name__ + '.old'] = Lazy(__name__)\n"),
+            "shop/prices.py": ("", "def price(x):\n    return x * 2\n"),
+            "shop/lazy.py": ("import importlib\nimport types\n\n\nclass Lazy(types.ModuleType):\n    def __getattr__(self, name):\n        return getattr(importlib.import_module('shop.prices'), name)\n",) * 2,
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
+        },
+        {("shop/use.py", 1), ("shop/use.py", 5)},
+    ),
+    "py: a library's takes over": (
+        {
+            "shop/run.py": ("def price(x):\n    return x * 2\n", "from extlib import price\n"),
+            "shop/use.py": ("from shop.run import price\n\n\ndef use(x):\n    return price(x)\n",) * 2,
         },
         set(),
     ),

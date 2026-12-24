@@ -12,8 +12,12 @@ from tree_sitter import Parser
 
 from code_intel.cli import cli
 from code_intel.constants import NodeKind
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Node
 from code_intel.review.snapshot import build_graph
 from code_intel.tests.differential import Repo, load
+from pipeline.dead_code import detect_dead_code
+from pipeline.languages.base import uses_are_resolved
 from pipeline.references import names_read
 from pipeline.ts_parser import TSX_LANGUAGE, found_in
 
@@ -86,6 +90,57 @@ def test_what_only_names_itself_is_confirmed(tmp_path: Path, language: str) -> N
     files = USED[language] | {path: text}
     dead = _dead(tmp_path, files)
     assert dead == {"unused": dead.get("unused", "not dead")} and dead["unused"] == "confirmed"
+
+
+NAMES, USES = "0 name reads outside its definition", "0 uses outside its definition (each use is resolved, not searched by its name)"
+PROOF = {
+    "python": ({"main.py": "def unused():\n    return 1\n"}, NAMES),
+    "typescript": ({"package.json": '{"name": "shop"}\n', "main.ts": "function unused() { return 1 }\n"}, NAMES),
+    "go": ({"go.mod": "module shop\n\ngo 1.22\n", "main.go": "package main\n\nfunc main() {}\n\nfunc unused() int { return 1 }\n"}, USES),
+    "rust": (
+        {
+            "Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
+            "src/main.rs": "fn main() {}\n\nfn unused() -> i32 { 1 }\n",
+        },
+        USES,
+    ),
+    "c": ({"main.c": "static int unused(void) { return 1; }\n\nint main(void) { return 0; }\n"}, USES),
+    "cpp": ({"main.cpp": "static int unused() { return 1; }\n\nint main() { return 0; }\n"}, USES),
+}
+
+
+@pytest.mark.parametrize("language", PROOF)
+def test_the_evidence_says_how_uses_were_looked_for(tmp_path: Path, language: str) -> None:
+    files, proof = PROOF[language]
+    repo = Repo(tmp_path / "repo")
+    for path, text in files.items():
+        repo.write(path, text)
+    repo.commit("base")
+    changed = list(files)[-1]
+    for more in ([], ["--incremental"]):
+        if more:  # another line in the file, and the proof is still there
+            repo.write(changed, files[changed] + "\n")
+            repo.commit("change")
+        done = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(tmp_path / "out" / "graph.db"), *more])
+        assert done.exit_code == 0, done.output
+        said = {n.name: (n.metadata or {}).get("dead_evidence", "") for n in load(tmp_path / "out" / "graph.db").iter_nodes()}
+        assert proof in said["unused"].split("; "), said["unused"]
+
+
+def test_without_a_proof_there_is_no_verdict(tmp_path: Path) -> None:
+    """A language plug-in from outside that traces calls, and does not say that it finds the other uses."""
+    graph = KnowledgeGraph()
+    for name, kind in (("a.zig", NodeKind.FILE), ("run", NodeKind.FUNCTION)):
+        graph.add_node(
+            Node(id=f"src/a.zig:{name}:{kind}", name=name, kind=kind, file_path="src/a.zig", start_line=1, end_line=2, metadata={})
+        )
+    run = graph.get_node(f"src/a.zig:run:{NodeKind.FUNCTION}")
+    assert run is not None
+    detect_dead_code(graph, tmp_path)
+    assert "dead_status" not in (run.metadata or {})
+    uses_are_resolved(graph, ["src/a.zig"])
+    detect_dead_code(graph, tmp_path)
+    assert (run.metadata or {})["dead_status"] == "dead"
 
 
 EXPORTED = {

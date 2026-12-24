@@ -185,10 +185,10 @@ PERHAPS = {  # the path says little or nothing: these files may be meant
 
 @pytest.mark.parametrize("name", PERHAPS)
 def test_a_file_that_a_load_may_mean_is_possibly_dead(tmp_path: Path, name: str) -> None:
-    """And what only such a file calls is not listed: it may run."""
+    """And so is what only such a file calls."""
     helper = OTHER.replace("return 1", "return help()") + "function help() {\n  return 1\n}\nfunction spare() {\n  return 2\n}\n"
     graph = _graph(tmp_path, {"src/other.ts": helper, "src/use.ts": PERHAPS[name]})
-    assert _said(graph) == {"lonely": "perhaps_loaded", "spare": "confirmed"}
+    assert _said(graph) == {"lonely": "perhaps_loaded", "help": "unseen_use", "spare": "confirmed"}
     reason = next((n.metadata or {})["dead_reason"] for n in graph.iter_nodes() if n.name == "lonely")
     assert "src/use.ts" in reason
 
@@ -218,7 +218,8 @@ def test_a_list_that_code_changes_may_hold_more_paths(tmp_path: Path, name: str,
     use = f"const all = {written}\n{CHANGED[name]}\nfor (const path of all) {{\n  const m = await import(path)\n  {RUN}}}\n"
     fill = "import { all } from './use'\nall.push('./other.js')\n"
     said = _dead(tmp_path, {"src/plugins/one.ts": PLUGIN, "src/other.ts": OTHER, "src/use.ts": use, "src/fill.ts": fill})
-    assert said == {"spare": "confirmed", "lonely": "perhaps_loaded"} | ({} if "one" in written else {"run": "perhaps_loaded"})
+    plugin = {} if "one" in written else {"run": "perhaps_loaded", "help": "unseen_use"}
+    assert said == {"spare": "confirmed", "lonely": "perhaps_loaded"} | plugin
 
 
 @pytest.mark.parametrize("where", ["there", "here"])
