@@ -25,7 +25,7 @@ from typing import Any, NamedTuple
 
 from mcp.types import CallToolResult
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore, among
 from code_intel.mcp.envelope import Status, tool_error
 from code_intel.mcp.hints import dead_code_hints
 from pipeline.unused_imports import DeadImport
@@ -81,7 +81,7 @@ def is_test_path(path: str) -> bool:
 
 
 def _query_dead_symbols(
-    adapter: KuzuAdapter, path: str | None, scope: str | None = None, kinds: tuple[str, ...] | None = None,
+    adapter: GraphStore, path: str | None, scope: str | None = None, kinds: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
     """Every symbol with a dead / suspected / deprecated status, optionally under a path prefix.
 
@@ -90,14 +90,14 @@ def _query_dead_symbols(
     console constants) never appeared in the tool.
     """
     kinds = kinds or tuple(KINDS.values())
-    where = "WHERE n.kind IN $kinds AND n.metadata CONTAINS '\"dead_status\"'"
+    where = f"WHERE kind {among('kinds')} AND instr(metadata, '\"dead_status\"') > 0"
     params: dict[str, Any] = {"kinds": list(kinds)}
     if path:
-        where += " AND starts_with(n.file_path, $path)"
+        where += " AND starts_with(file_path, :path)"
         params["path"] = path
     start = time.perf_counter()
     rows = adapter.query(
-        f"MATCH (n:CodeNode) {where} RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.metadata",
+        f"SELECT id, name, kind, file_path, start_line, end_line, metadata FROM CodeNode {where}",
         params,
     )
     logger.info("Dead code query returned %d rows in %.3fs", len(rows), time.perf_counter() - start)
@@ -114,15 +114,15 @@ def _query_dead_symbols(
     return results
 
 
-def _query_dead_imports(adapter: KuzuAdapter, path: str | None) -> list[dict[str, Any]]:
+def _query_dead_imports(adapter: GraphStore, path: str | None) -> list[dict[str, Any]]:
     """Imports nothing reads, as symbol-shaped rows (kind ``Import``). They are stored on their File node
     (``dead_imports``, pipeline/unused_imports.py); an import is not a graph node."""
-    where = "WHERE n.kind = 'File' AND n.metadata CONTAINS '\"dead_imports\"'"
+    where = "WHERE kind = 'File' AND instr(metadata, '\"dead_imports\"') > 0"
     params: dict[str, Any] = {}
     if path:
-        where += " AND starts_with(n.file_path, $path)"
+        where += " AND starts_with(file_path, :path)"
         params["path"] = path
-    rows = adapter.query(f"MATCH (n:CodeNode) {where} RETURN n.file_path, n.metadata", params)
+    rows = adapter.query(f"SELECT file_path, metadata FROM CodeNode {where}", params)
     results: list[dict[str, Any]] = []
     for file_path, raw in rows:
         for d in (DeadImport(*row) for row in (json.loads(raw) if raw else {}).get("dead_imports") or []):
@@ -155,7 +155,7 @@ def _languages(language: str | list[str] | None, scope: str | None) -> frozenset
 
 
 def dead_code_data(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     path: str | None = None,
     *,
     language: str | list[str] | None = None,
@@ -181,7 +181,7 @@ def dead_code_data(
 
 
 def _dead_symbols(
-    adapter: KuzuAdapter, path: str | None, kinds: tuple[str, ...] | None, langs: frozenset[str] | None
+    adapter: GraphStore, path: str | None, kinds: tuple[str, ...] | None, langs: frozenset[str] | None
 ) -> list[dict[str, Any]]:
     """Dead and possibly-dead symbols and unused imports under *path*, of *kinds* in *langs* (None: any)."""
     syms = _query_dead_symbols(adapter, path, kinds=kinds)
@@ -288,7 +288,7 @@ def _shown(symbols: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
 
 
 def format_dead_code(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     path: str | None,
     staleness_header: str,
     include_hints: bool = True,

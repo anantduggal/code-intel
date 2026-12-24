@@ -372,11 +372,18 @@ def test_a_name_in_a_type_hides_nothing(tmp_path: Path) -> None:
     assert _dead(tmp_path, {"package.json": '{"name": "shop"}\n', "src/make.ts": text}) == {}
 
 
+def _much_more(repo: Repo) -> None:
+    """Of a small project an update builds everything anew."""
+    for i in range(40):
+        repo.write(f"src/more{i}.ts", "console.log(1)\n")
+
+
 def test_an_update_reads_the_names_of_a_changed_file(tmp_path: Path) -> None:
     repo = Repo(tmp_path / "repo")
     repo.write("package.json", '{"name": "shop"}\n')
     repo.write("src/quote.ts", "export const quotes = { quote() { return 1 } }\nexport function spare() { return 2 }\n")
     repo.write("src/user.ts", "import { quotes } from './quote'\nconsole.log(quotes)\n")
+    _much_more(repo)
     repo.commit("base")
     said = []
     for text in (
@@ -388,9 +395,17 @@ def test_an_update_reads_the_names_of_a_changed_file(tmp_path: Path) -> None:
             repo.write("src/user.ts", text)
             repo.commit("change")
         done = CliRunner().invoke(
-            cli, ["build", "--repo", str(repo.path), "--db", str(tmp_path / "out" / "graph.db"), *(["--incremental"] if text else [])]
+            cli,
+            [
+                "build",
+                "--repo",
+                str(repo.path),
+                "--db",
+                str(tmp_path / "out" / "graph.db"),
+                *(["--incremental", "--verbose"] if text else []),
+            ],
         )
-        assert done.exit_code == 0, done.output
+        assert done.exit_code == 0 and "falling back" not in done.output, done.output
         nodes = load(tmp_path / "out" / "graph.db").iter_nodes()
         said.append(next((n.metadata or {})["dead_status"] for n in nodes if n.name == "spare"))
     assert said == ["dead", "alive", "dead"]
@@ -401,12 +416,11 @@ def test_an_update_knows_the_new_name_of_a_default_export(tmp_path: Path) -> Non
     repo = Repo(tmp_path / "repo")
     repo.write("package.json", '{"name": "shop"}\n')
     repo.write("src/use.ts", "import Home from './x'\nconsole.log([Home])\n")
-    for name, more in (("First", ""), ("Second", "--incremental")):
+    _much_more(repo)
+    for name, more in (("First", ()), ("Second", ("--incremental", "--verbose"))):
         repo.write("src/x.ts", f"export default function {name}() {{\n  return 1\n}}\n")
         repo.commit(name)
-        done = CliRunner().invoke(
-            cli, ["build", "--repo", str(repo.path), "--db", str(tmp_path / "out" / "graph.db"), *filter(None, [more])]
-        )
-        assert done.exit_code == 0, done.output
+        done = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(tmp_path / "out" / "graph.db"), *more])
+        assert done.exit_code == 0 and "falling back" not in done.output, done.output
         nodes = load(tmp_path / "out" / "graph.db").iter_nodes()
         assert {n.name: (n.metadata or {})["dead_status"] for n in nodes if n.kind == NodeKind.FUNCTION} == {name: "alive"}

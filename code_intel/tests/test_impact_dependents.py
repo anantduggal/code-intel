@@ -5,7 +5,7 @@ result "safe"."""
 from __future__ import annotations
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.impact import (
     _TIER_LIKELY_AFFECTED,
@@ -35,7 +35,7 @@ def _node(nid: str, kind: NodeKind, line: int = 1, is_test: bool = False) -> Nod
     return Node(id=nid, name=name.rsplit(".", 1)[-1], kind=kind, file_path=file_path, start_line=line, is_test=is_test)
 
 
-def _adapter(tmp_path) -> KuzuAdapter:
+def _adapter(tmp_path) -> GraphStore:
     g = KnowledgeGraph()
     for nid, kind in [
         (CART, NodeKind.CLASS), (TOTAL, NodeKind.METHOD), (MAKE_CART, NodeKind.FUNCTION), (PAY, NodeKind.FUNCTION),
@@ -56,7 +56,7 @@ def _adapter(tmp_path) -> KuzuAdapter:
         (TOTAL, ROUND, EdgeType.CALLS, 0.8),
     ]:
         g.add_edge(Edge(source_id=src, target_id=dst, type=etype, confidence=conf))
-    adapter = KuzuAdapter(tmp_path / "impact.db")
+    adapter = GraphStore(tmp_path / "impact.db")
     adapter.init_db()
     adapter.bulk_load(g)
     return adapter
@@ -128,7 +128,7 @@ def test_every_kind_of_use_and_the_methods_of_every_kind_of_type_count(tmp_path)
         (page, badge, EdgeType.RENDERS), (page, use_row, EdgeType.USES_HOOK),
     ]:
         g.add_edge(Edge(source_id=src, target_id=dst, type=etype, confidence=1.0))
-    adapter = KuzuAdapter(tmp_path / "impact.db")
+    adapter = GraphStore(tmp_path / "impact.db")
     adapter.init_db()
     adapter.bulk_load(g)
     for changed, user in ((parse, load), (write, run), (level, show), (badge, page), (use_row, page)):
@@ -148,7 +148,7 @@ def test_who_only_calls_an_interface_s_method_breaks_with_the_method_not_with_th
         (far, run, EdgeType.CALLS),
     ]:
         g.add_edge(Edge(source_id=src, target_id=dst, type=etype, confidence=1.0))
-    adapter = KuzuAdapter(tmp_path / "impact.db")
+    adapter = GraphStore(tmp_path / "impact.db")
     adapter.init_db()
     adapter.bulk_load(g)
 

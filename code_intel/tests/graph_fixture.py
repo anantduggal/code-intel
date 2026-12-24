@@ -12,7 +12,7 @@ import subprocess
 from pathlib import Path
 
 from code_intel.constants import EdgeType
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.pr.change_impact import Change
 from code_intel.pr.diff import symbols_in_files
@@ -21,7 +21,7 @@ from code_intel.pr.removed import RemovedImpact
 _GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
 
-def whole_files(adapter: KuzuAdapter, paths: list[str]) -> Change:
+def whole_files(adapter: GraphStore, paths: list[str]) -> Change:
     """The change that touched the code of every symbol of *paths*, for a graph with no repository behind it."""
     rows = [{**s, "change": "modified", "lines_changed": 1, "callers": 0} for s in symbols_in_files(adapter, paths)]
     return Change(rows, rows, RemovedImpact([], {}, {}), len(paths), [])
@@ -95,6 +95,14 @@ def build_python_graph(root: Path, files: dict[str, str], *, dead_code: bool = T
 def call_pairs(graph: KnowledgeGraph) -> set[tuple[str, str]]:
     """All (source_id, target_id) CALLS pairs."""
     return {(e.source_id, e.target_id) for e in graph.get_edges(edge_type=EdgeType.CALLS)}
+
+
+def called_by(graph: KnowledgeGraph, source_id: str) -> dict[str, list[float]]:
+    """What the source calls, and how sure each of its links to it is, the least sure first."""
+    found: dict[str, list[float]] = {}
+    for edge in graph.get_edges(edge_type=EdgeType.CALLS, source_id=source_id):
+        found.setdefault(edge.target_id, []).append(edge.confidence)
+    return {target: sorted(sure) for target, sure in found.items()}
 
 
 def call_edge(graph: KnowledgeGraph, source_id: str, target_id: str):

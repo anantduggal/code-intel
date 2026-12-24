@@ -1,0 +1,1 @@
+Rust trait methods with an impl are marked, so a call through the trait is a possible call of each impl.

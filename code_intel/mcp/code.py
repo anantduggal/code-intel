@@ -6,11 +6,13 @@ import functools
 import io
 import re
 import tokenize
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pipeline.fingerprint import BuildManifest
+from pipeline.source import python_tree
 from search.text_repr import resolve_source_path
 
 if TYPE_CHECKING:
@@ -23,12 +25,25 @@ if TYPE_CHECKING:
 #: What belongs to a definition and begins above it, by the names of the grammars: what stands around it, and what stands before it.
 _AROUND = frozenset({"decorated_definition", "export_statement", "template_declaration"})
 _BEFORE = frozenset({"decorator", "attribute_item", "annotated_expression"})
-
+_OVERLOADS = frozenset({"function_signature", "method_signature"})
+#: What stands in a Go file outside of all else (https://go.dev/ref/spec#Source_file_organization): the grammar takes statements there, too.
+_OF_A_GO_FILE = frozenset(
+    {
+        "comment",
+        "const_declaration",
+        "function_declaration",
+        "import_declaration",
+        "method_declaration",
+        "package_clause",
+        "type_declaration",
+        "var_declaration",
+    }
+)
 
 _LONGEST = 400  # characters shown of one line
 
-#: A symbol as the graph has it: a row of ``KuzuAdapter.find_node``, and the columns that are read here.
-Row = list[Any]
+#: A symbol as the graph has it: a row of ``GraphStore.find_node``, and the columns that are read here.
+Row = Sequence[Any]
 _ID, _NAME, _PATH, _LINE, _END, _DOCSTRING, _PARAMETERS = 0, 1, 3, 4, 5, 6, 11
 
 
@@ -84,8 +99,14 @@ class Source:
             node = _parsed_again(row[_ID].removeprefix(prefix), self.roots[prefix], file_path.removeprefix(prefix)) if there else None
             if node is None or node.start_line is None:
                 return None
-            row = list(row)
-            row[_LINE], row[_END], row[_DOCSTRING], row[_PARAMETERS] = node.start_line, node.end_line, node.docstring, node.parameters
+            again = list(row)
+            again[_LINE], again[_END], again[_DOCSTRING], again[_PARAMETERS] = (
+                node.start_line,
+                node.end_line,
+                node.docstring,
+                node.parameters,
+            )
+            row = again
         return row if path is None or not there or _is_certain(path.read_bytes(), path.suffix, row) else None
 
     def why_gone(self, row: Row) -> str:
@@ -194,11 +215,25 @@ def _ends_there(definition: Node) -> bool:
             begins.add(_first_leaf(node).type)
     if _is_edge(below, definition):
         return True
-    if below.is_error:
-        return _first_leaf(below).type in begins
     if below.start_point.column > node.start_point.column:
         return False
-    return below.start_point.row - _last_row(node) > 1 or below.type == node.type
+    if below.is_error:
+        return _first_leaf(below).type in begins
+    return below.type == node.type or (below.start_point.row - _last_row(node) > 1 and not _goes_on_after(below, node))
+
+
+def _goes_on_after(below: Node, node: Node) -> bool:
+    """Whether lines that stand further in follow before the next definition: ``print(x)`` at the margin, left in the middle of a function."""
+    while below.next_sibling is not None and below.child_by_field_name("body") is None and below.type not in _AROUND:
+        above, below = below, below.next_sibling
+        if (
+            below.is_named
+            and "comment" not in below.type
+            and _last_row(above) < below.start_point.row
+            and below.start_point.column > node.start_point.column
+        ):
+            return True
+    return False
 
 
 def _is_edge(token: Node, definition: Node) -> bool:
@@ -217,20 +252,35 @@ def _first_leaf(node: Node) -> Node:
 
 @functools.lru_cache(maxsize=4)
 def _fault(source: bytes, extension: str) -> int | None:
-    """The line of the first syntax error. In Python also of a line that is one column out, which the grammar takes. Python's own reader
-    of words says so; its parser would refuse what a later Python has."""
+    """The line of the first syntax error, also of one that the grammar takes: a line of Python that stands out of its block, a ``{`` of
+    Go on a line of its own below its function."""
     tree = _tree(source, extension)
-    if tree is not None and tree.has_error:
-        return min((node.start_point.row + 1 for node in _nodes(tree) if node.is_error or node.is_missing), default=1)
-    if extension != ".py":
-        return None
+    line = _out_of_line(source) if extension == ".py" else None
+    if line is None and tree is not None and tree.has_error:
+        try:
+            python_tree(source) if extension == ".py" else None
+        except SyntaxError as error:  # it knows the line, where the grammar only knows what it could not read
+            line = error.lineno
+        return line or min((node.start_point.row + 1 for node in _nodes(tree) if node.is_error or node.is_missing), default=1)
+    if extension == ".go" and tree is not None:
+        return next((node.start_point.row + 1 for node in tree.named_children if node.type not in _OF_A_GO_FILE), None)
+    return line
+
+
+def _out_of_line(source: bytes) -> int | None:
+    """The first line of Python that no block can have where it stands: further in than the one before it, which does not end in ``:``, or
+    as no line around it. Python's own reader of words says where; its parser would refuse what a later Python has."""
+    before = ""
     try:
-        for _ in tokenize.tokenize(io.BytesIO(source).readline):
-            pass
+        for token in tokenize.tokenize(io.BytesIO(source).readline):
+            if token.type == tokenize.INDENT and before != ":":
+                return token.start[0]
+            if token.type not in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT):
+                before = token.string
     except IndentationError as error:
         return error.lineno or 1
     except (SyntaxError, tokenize.TokenError):
-        return None
+        pass
     return None
 
 
@@ -289,7 +339,11 @@ def _head(tree: Node, source: bytes, first: int, last: int) -> Node | None:
         if around.start_point.row < node.start_point.row and around.type not in _AROUND:
             break
         node = around
-    while (before := _before(node)) is not None and node.start_point.row - _last_row(before) <= 1 and _is_head(before):
+    name = next((_name(one) for one in _nodes(node) if _name(one) is not None), None)
+    while (before := _before(node)) is not None and node.start_point.row - _last_row(before) <= 1:
+        before = before.prev_sibling if before.type == ";" else before
+        if before is None or not (_is_head(before) or _is_overload(before, name)):
+            break
         node = before
     return node
 
@@ -306,6 +360,12 @@ def _is_head(node: Node) -> bool:
     if "comment" not in node.type:
         return node.type in _BEFORE
     return (before := _before(node)) is None or _last_row(before) < node.start_point.row
+
+
+def _is_overload(node: Node, name: Node | None) -> bool:
+    """Whether it is one more signature of the function with this name: ``open(a: string): string;`` above the ``open`` with the code."""
+    node = node.child_by_field_name("declaration") or node
+    return node.type in _OVERLOADS and name is not None and _text(node.child_by_field_name("name")) == name.text
 
 
 def _last_row(node: Node) -> int:

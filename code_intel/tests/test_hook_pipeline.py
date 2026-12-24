@@ -79,7 +79,7 @@ def engines(monkeypatch: pytest.MonkeyPatch, calls: Calls) -> dict[str, Any]:
         return knobs["context"]
 
     monkeypatch.setattr(search.bm25, "BM25Index", BM25)
-    monkeypatch.setattr(code_intel.db, "KuzuAdapter", Adapter)
+    monkeypatch.setattr(code_intel.db, "GraphStore", Adapter)
     monkeypatch.setattr(aug, "check_staleness", staleness)
     monkeypatch.setattr(aug, "enrich_symbols", enrich)
     monkeypatch.setattr(aug, "format_augmented_context", fmt)

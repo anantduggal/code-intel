@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.tests.graph_fixture import build_python_graph
 
 SHOP = {
@@ -35,7 +35,7 @@ BOX, NESTED_BOX = "shop/boxes.py:Box:Class", "shop/packing.py:pack.Box:Class"
 def built(tmp_path_factory):
     root = tmp_path_factory.mktemp("nested-resolve")
     graph = build_python_graph(root / "repo", SHOP, dead_code=False)
-    adapter = KuzuAdapter(root / "graph.db")
+    adapter = GraphStore(root / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     return graph, adapter

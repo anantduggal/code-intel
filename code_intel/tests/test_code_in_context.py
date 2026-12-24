@@ -9,16 +9,13 @@ from pathlib import Path
 import pytest
 from mcp.types import CallToolResult
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.explorer.app import create_mcp_server
 from code_intel.freshness.revisions import graph_dir, resolve_graph
 from code_intel.mcp.code import Source
 from code_intel.mcp.tools.context import format_context
 from code_intel.tests.graph_fixture import build_graph
-from code_intel.tests.mcp_fixture import release_databases  # noqa: F401
 from search.build import load_source_roots
-
-pytestmark = pytest.mark.usefixtures("release_databases")
 
 PRICE = '''import functools
 
@@ -70,9 +67,9 @@ def ask(shop: Path, symbol: str, **more: list[str]) -> str:
 def ask_as_built(shop: Path, symbol: str) -> str:
     """The answer from the graph as it was before an edit. A server brings its graph up to date first, as far as a file can be read."""
     path = resolve_graph(shop / "out" / "graph.db")
-    with contextlib.closing(KuzuAdapter(path)) as adapter:
+    with contextlib.closing(GraphStore(path)) as adapter:
         adapter.init_db(read_only=True)
-        ids = [row[0] for row in adapter.query("MATCH (n:CodeNode) RETURN n.id")]
+        ids = [row[0] for row in adapter.query("SELECT id FROM CodeNode")]
         node_id = next(i for i in ids if i == symbol or i.rsplit(":", 1)[0].split(":", 1)[-1] == symbol)
         source = Source(load_source_roots(graph_dir(path), shop / "repo"), graph_dir(path))
         return format_context(node_id, adapter, "", include_hints=False, include=["code", "callers", "callees"], source=source)
@@ -358,6 +355,30 @@ INSIDE = {  # a function with a fault in it: before it, the function as it was, 
         "  f(a: number) {\n    a = 1;\n    }\n    // And more.\n    b = a;\n  }\n",
         "}\n",
     ),
+    "members/a.ts": (
+        "class A {\n",
+        "  f(a: number) {\n    this.a = a;\n    this.b = a;\n    this.c = a;\n  }\n",
+        "  f(a: number) {\n    this.a = a;\n    }\n    this.b = a;\n    this.c = a;\n  }\n",
+        "}\n",
+    ),
+    "margin/a.py": (
+        "",
+        "def f(a):\n    x = 1\n    return x\n",
+        "def f(a):\n    x = 1\nprint(x)\n    return x\n",
+        "\n\ndef g():\n    return 1\n",
+    ),
+    "margin/b.py": (
+        "class A:\n",
+        "    def f(self):\n        x = 1\n\n        return x\n",
+        "    def f(self):\n        x = 1\n\nimport pdb; pdb.set_trace()  # look\n\n        return x\n",
+        "\n    def g(self):\n        return 1\n",
+    ),
+    "brace/a.go": (
+        "package a\n\n",
+        "func f(a int) int {\n\treturn a\n}\n",
+        "func f(a int) int\n{\n\treturn a\n}\n",
+        "",
+    ),
     "end/a.go": (
         "package a\n\n",
         "func f(a int) int {\n\tif a > 1 {\n\t\ta = 1\n\t}\n\treturn a\n}\n",
@@ -393,6 +414,16 @@ def test_a_function_with_a_fault_in_it_is_not_cut_short(inside: Path, path: str)
     out = ask_as_built(inside, f"{path}:{'A.f:Method' if 'class' in before else 'f:Function'}")
     whole = "\n".join(f"{n} | {line}".rstrip() for n, line in enumerate(now.splitlines(), before.count("\n") + 1))
     assert f"{whole}\n" in out if "## Code" in out else "its parser cannot read line " in out, out
+
+
+@pytest.mark.filterwarnings("error")
+def test_the_line_of_the_fault_is_the_one_that_is_named(tmp_path: Path) -> None:
+    text = "def f(a):\n    if a:\n        x = 1\n    else:\n        x = '\\d'\n    return x\n"  # Python warns of such a text
+    build_graph(tmp_path, {"a.py": text})
+    edit(tmp_path, text.replace("    else:", "   else:"), "a.py")
+    assert "its parser cannot read line 4" in ask_as_built(tmp_path, "a.py:f:Function")
+    edit(tmp_path, text.replace("return x", "return x x"), "a.py")
+    assert "its parser cannot read line 6" in ask_as_built(tmp_path, "a.py:f:Function")
 
 
 def test_one_of_two_with_a_name_is_not_shown_for_the_other(tmp_path: Path) -> None:
@@ -503,6 +534,16 @@ LANGUAGES = {
         "export class Till {\n  a = 1;\n  @log({\n    deep: true,\n  })\n  open(): number {\n    return 1;\n  }\n}\n",
         "Till.open",
         (3, 8),
+    ),
+    "n.ts": (
+        "const x = 1;\n/** Doc. */\nexport function one(a: string): string;\nexport function one(a: number): number;\nexport function one(a: any) {\n  return a;\n}\n",
+        "one",
+        (2, 7),
+    ),
+    "o.ts": (
+        "class Till {\n  /** Doc. */\n  open(a: string): string;\n  open(a: number): number;\n  open(a: any) {\n    return a;\n  }\n}\n",
+        "Till.open",
+        (2, 7),
     ),
     "e.go": ("package a\n\nvar one = 1\n\n// Total is all of it.\nfunc Total(n int) int {\n\treturn n\n}\n", "Total", (5, 8)),
     "f.rs": ("struct One;\n\n/// Doc.\n#[inline]\npub fn total(n: u8) -> u8 {\n    n\n}\n", "total", (3, 7)),

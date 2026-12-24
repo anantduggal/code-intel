@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.dispatch import DISPATCHES, OTHERS_FIT
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.languages.base import BaseLanguagePlugin
@@ -295,6 +296,7 @@ class RustPlugin(BaseLanguagePlugin):
     extensions = SPEC.extensions
     maturity = "L3"
     grammar_module = SPEC.grammar_module
+    import_statements = frozenset({"use_declaration"})
 
     def __init__(self) -> None:
         self._grammar = Grammar(SPEC)
@@ -643,7 +645,10 @@ class RustPlugin(BaseLanguagePlugin):
 
         A call through a generic or `dyn` receiver resolves to the trait's declaration (L3, as rust-analyzer does), so
         without these edges nothing links `Sink::matched` to the impls a signature change breaks, and an impl method
-        looks uncalled. Impls of std or dependency traits (`Display`, `From`) have no declaration node: no edge."""
+        looks uncalled. Impls of std or dependency traits (`Display`, `From`) have no declaration node: no edge.
+
+        The declaration is marked: a call to it may run each impl (code_intel/dispatch.py). None is sure, a single one neither: a
+        macro, an impl for a type parameter or another crate can add one, and the declaration's own body can run."""
         seen: set[tuple[str, str, EdgeType]] = set()
 
         def add(src: str | None, dst: str | None, etype: EdgeType) -> None:
@@ -674,6 +679,8 @@ class RustPlugin(BaseLanguagePlugin):
             decl = next((m for m in tr.members.get(item.name, ()) if m.kind == "method" and m.owner_item is tr), None)
             if decl is not None:
                 add(method_id, decl.node_id, EdgeType.IMPLEMENTS)
+                node = graph.get_node(decl.node_id)
+                node.metadata = {**(node.metadata or {}), DISPATCHES: node.id, OTHERS_FIT: True}
         for item in st.items.values():
             if item.kind != "trait" or not item.supertraits:
                 continue

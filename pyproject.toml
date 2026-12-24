@@ -8,8 +8,7 @@ license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 dependencies = [
     # CLI
     "click>=8.0",
-    # Graph database (KuzuDB is archived upstream: pin the last release; wheels exist for cp311-cp313 only)
-    "kuzu==0.11.3",
+    # The server keeps the graph in memory as columns
     "pyarrow>=24,<27",
     # NumPy 2.1 is the first release with Python 3.13 wheels.
     "numpy>=1.24,<2.1; python_version < '3.13'",
@@ -29,8 +28,8 @@ dependencies = [
     "fastapi>=0.100",
     "uvicorn>=0.20",
     "starlette>=0.27",
-    # Community detection: Leiden (MIT, Rust). 1.2.x has no dependencies and abi3 wheels for every platform kuzu
-    # has; 1.3 adds a scipy requirement (~33 MB) for wheels kuzu lacks anyway (musl, win-arm64).
+    # Community detection: Leiden (MIT, Rust). 1.2.x has no dependencies and abi3 wheels for every platform we
+    # support; 1.3 adds a scipy requirement (~33 MB) for wheels of others (musl, win-arm64).
     "graspologic-native>=1.2.5,<1.3",
     # Retry helper (used by the optional vendor integrations)
     "backoff>=2.0",
@@ -146,7 +145,6 @@ exclude = [
     "code_intel/cli_graph/queries.py",
     "code_intel/cli_graph/render.py",
     "code_intel/cli_graph/resolve.py",
-    "code_intel/db.py",
     "code_intel/explorer/app.py",
     "code_intel/gitref.py",
     "code_intel/graph.py",
@@ -159,7 +157,6 @@ exclude = [
     "code_intel/mcp/tools/api_surface.py",
     "code_intel/mcp/tools/context.py",
     "code_intel/mcp/tools/coupling.py",
-    "code_intel/mcp/tools/cypher.py",
     "code_intel/mcp/tools/dead_code.py",
     "code_intel/mcp/tools/diff_impact.py",
     "code_intel/mcp/tools/impact.py",
@@ -213,7 +210,6 @@ exclude = [
     "code_intel/tests/test_diff_impact.py",
     "code_intel/tests/test_docs_site.py",
     "code_intel/tests/test_eval_oracle.py",
-    "code_intel/tests/test_explorer_ui.py",
     "code_intel/tests/test_forward_bfs.py",
     "code_intel/tests/test_frameworks_python.py",
     "code_intel/tests/test_go_plugin.py",
@@ -284,12 +280,9 @@ exclude = [
     "eval/oracle/java_scip.py",
     "eval/oracle/ts_truth.py",
     "eval/perf/bench.py",
-    "eval/perf/bulk_copy.py",
     "eval/perf/probe.py",
     "eval/perf/replay_delta.py",
     "eval/perf/report.py",
-    "eval/perf/storage.py",
-    "eval/perf/storage_report.py",
     "eval/retrieval/run.py",
     "eval/review/describe_bench.py",
     "eval/review/seeded.py",

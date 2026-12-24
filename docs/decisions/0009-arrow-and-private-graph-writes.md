@@ -1,7 +1,7 @@
 # 0009. Load typed Arrow tables and edit only private graph copies
 
-**Status:** Accepted for the Kuzu writer in `cc2ae93`. Extends [0001](0001-kuzu-and-the-graphstore-seam.md).
-The GraphStore interface remains proposed.
+**Status:** Accepted for the Kuzu writer in `cc2ae93`, until [0155](0155-the-graph-is-stored-in-sqlite.md) replaced that writer.
+Private copies of the graph for each build remain. Extends [0001](0001-kuzu-and-the-graphstore-seam.md).
 
 ## Context
 
@@ -55,6 +55,9 @@ they open on every revision swap, which is the startup cost this paragraph limit
   deltas, larger edits above the file or node thresholds, a self-loop on an endpoint about to be deleted, or count drift.
 
 ## Evidence
+
+The commands and tests below belong to the Kuzu writer and left with it ([0155](0155-the-graph-is-stored-in-sqlite.md)): run them on
+a commit before that one.
 
 The production loader in `cc2ae93` was tested on a fixed Django 5.1.4 graph. Increasing the row limit
 from 65,536 to 1,000,000 reduced relationship copies from three to one. The node table fit in one copy

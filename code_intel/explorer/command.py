@@ -1,4 +1,4 @@
-"""`code-intel explore`: serve the graph on localhost and open the 3D explorer (/explorer/) in a browser.
+"""`code-intel explore`: serve the graph on localhost and open the explorer (/explorer/) in a browser.
 
 ``--changes``, ``--dead`` and ``--path`` open the page with that overlay drawn, through the same URL a person can share
 (see ``overlay_fragment``).
@@ -24,7 +24,7 @@ BUILD_HINT = "cd code_intel/explorer/frontend && npm ci && npm run build"
 
 
 def overlay_fragment(changes: str | None = None, dead: bool = False, path: tuple[str, str] | None = None) -> str:
-    """The page's URL fragment for one overlay, as src/lib/hash.ts writes and reads it.
+    """The page's URL fragment for one overlay, as src/lib/place.ts writes and reads it.
 
     ``#/?changes=<ref>`` (an empty ref: uncommitted work), ``#/?dead``, ``#/?path=<from>&to=<to>``; "" for none.
     A path's ends may be symbol names: the trace tool resolves them. Escaped like the page's ``enc``
@@ -60,7 +60,7 @@ def free_port(port: int) -> int | None:
 
 @click.command()
 @click.option("--port", default=DEFAULT_PORT, show_default=True, help="Port to listen on (the next ones are tried if busy)")
-@click.option("--db", default=".code-intel/graph.db", show_default=True, help="Path to KuzuDB database")
+@click.option("--db", default=".code-intel/graph.db", show_default=True, help="Path to the graph database")
 @click.option("--no-browser", is_flag=True, default=False, help="Print the URL without opening a browser")
 @click.option(
     "--changes",
@@ -89,7 +89,7 @@ def free_port(port: int) -> int | None:
 def explore(
     port: int, db: str, no_browser: bool, changes: str | None, dead: bool, repo: str | None, path_ends: tuple[str, str] | None
 ) -> None:
-    """Open the 3D graph explorer: serve the graph on localhost and open /explorer/ in a browser."""
+    """Open the graph explorer: serve the graph on localhost and open /explorer/ in a browser."""
     from code_intel.cli import _validate_db
     from code_intel.explorer.app import create_serve_app
     from code_intel.freshness.ask import up_to_date

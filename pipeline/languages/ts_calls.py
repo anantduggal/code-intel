@@ -31,12 +31,14 @@ from typing import Any, NotRequired, TypedDict
 
 from tree_sitter import Node
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import GIVEN, LOADS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
 from pipeline.api_client_mapper import place_requests
 from pipeline.languages import ts_builtins as builtin
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch
+from pipeline.languages.ts_given import Given
+from pipeline.languages.ts_loads import Loads
 from pipeline.languages.ts_requests import Requests
 from pipeline.source import read_source
 from pipeline.ts_components import Code
@@ -254,6 +256,8 @@ class TsCallTracer:
         self.guessed_ways = self._guessed_ways()
         self.stats: Counter = Counter()
         self.requests = Requests(self)
+        self.loads = Loads(self)
+        self.given = Given(self)
 
     # -- modules ---------------------------------------------------------------------------------------------------
 
@@ -280,16 +284,15 @@ class TsCallTracer:
     def _index(self, m: Module) -> None:
         ranked: dict[str, tuple[int, str]] = {}
         methods: dict[str, dict[str, str]] = defaultdict(dict)
+        numbered: list[tuple[int, str, str, str]] = []
         for n in self.nodes_by_file.get(m.path, ()):
             if n.kind == NodeKind.METHOD:
                 qual = n.id[len(m.path) + 1 :].rsplit(":", 1)[0]
                 cls, _, meth = qual.rpartition(".")
                 methods[cls].setdefault(meth, n.id)
-                shared, _, line = meth.rpartition("#")  # a private ``#name`` has nothing before its mark
-                if shared and line.isdigit():
-                    first = methods[cls][shared]
-                    self.namesakes[n.id] = self.namesakes.setdefault(first, [first])
-                    self.namesakes[n.id].append(n.id)
+                shared, _, number = meth.rpartition("#")  # a private ``#name`` has nothing before its mark
+                if shared and number.isdigit():
+                    numbered.append((int(number), cls, shared, n.id))
             elif (n.metadata or {}).get("member"):
                 at = (n.start_line, n.name)
                 m.members[at] = None if at in m.members else n.id  # two on one line: which is which is not known
@@ -301,6 +304,10 @@ class TsCallTracer:
                 r = _DECL_RANK[n.kind]
                 if n.name not in ranked or r < ranked[n.name][0]:
                     ranked[n.name] = (r, n.id)
+        for _number, cls, shared, member in sorted(numbered):  # a stored graph can have ``size#2`` before ``size``
+            first = methods[cls][shared]
+            self.namesakes[member] = self.namesakes.setdefault(first, [first])
+            self.namesakes[member].append(member)
         m.decls = {k: v for k, (_r, v) in ranked.items()}
         m.methods = methods
         m.own_require = self._replaces_require(m.tree.root_node)
@@ -1356,7 +1363,9 @@ class TsCallTracer:
             if m is None:
                 continue
             self.requests.file(path)
+            self.loads.file(path, next(((n.metadata or {}).get("imports", ()) for n in self.nodes_by_file[path] if n.kind == NodeKind.FILE), ()))
             w = self._walk(m)
+            self.given.exported(w)
             w.link_possible()
             for e in w.edges:
                 self.graph.add_edge(e)
@@ -1364,7 +1373,8 @@ class TsCallTracer:
         added += self._link_module_values()
         self._link_constructors()
         link_dispatch(self.graph)
-        place_requests(self.graph, files, self.requests.found, self.requests.notes())
+        self.given.finish()
+        place_requests(self.graph, files, self.requests.found, {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found})
         return added
 
     def _walk(self, m: Module) -> _Walker:
@@ -2907,11 +2917,15 @@ class _Walker:
         if target is not None:
             hook = fn.type == "identifier" and is_hook_name(_text(fn)) and self.kinds.get(self.owner(self.line_of(node))) in _REACT
             self.edge(node, fn, target, tier, "call", EdgeType.USES_HOOK if hook else EdgeType.CALLS)
+            self.tr.given.inside(self, node, target)
             if target in self.tr.constants:  # a constant may hold a client of a package: ``const api = ofetch.create()``
                 self.tr.requests.call(self, node, _arguments(node))
             return
         self.tr.stats["unresolved"] += 1
-        self.tr.requests.call(self, node, _arguments(node))
+        arguments = _arguments(node)
+        self.tr.requests.call(self, node, arguments)
+        self.tr.loads.call(self, node, arguments)
+        self.tr.given.outside(self, node, arguments)
         found: list[str | None] = []
         if fn.type == "identifier" and (held := self.here(fn)) is not None and held[0] == "one of":
             found = [option[1] if option[0] == "held" else None for option in held[1]]
@@ -2939,6 +2953,7 @@ class _Walker:
             self.edge(node, made, c.node_id, self._tier(c.module), "new")
         elif c is None:
             self.tr.requests.new(self, node, _arguments(node))
+            self.tr.given.outside(self, node, _arguments(node))
             target, tier = self._resolved(made) if made is not None else (None, "")
             component = self.tr.graph.get_node(target) if target is not None else None
             if component is not None and component.kind == NodeKind.COMPONENT:

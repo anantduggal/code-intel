@@ -67,6 +67,7 @@ from pipeline.fingerprint import (
     BuildManifest,
     _git_rev_parse,
     create_manifest,
+    listed,
     source_states,
 )
 from pipeline.git_head import WorktreeStatus, damaged_branch, no_commit_yet, worktree_status
@@ -224,7 +225,7 @@ def _ts_source(
 
 @click.command()
 @click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: all of it is built")
-@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Output KuzuDB path")
+@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Where the graph is written")
 @click.option("--verbose", is_flag=True, default=False, help="Show progress for each stage")
 @click.option("--enrich", is_flag=True, default=False, help="Run Notion + Linear enrichment after graph build")
 @click.option("--full-enrichment", is_flag=True, default=False, help="Force complete re-enrichment (ignore incremental state)")
@@ -330,7 +331,8 @@ def _publish_build(
     bootstrap = store.input_dir() is None  # nothing was queryable before this build
     try:
         with store.lock(wait):
-            staging = store.stage(seed_from=store.input_dir())
+            # An incremental build patches a private copy of the current database (StorageDelta + apply_delta).
+            staging = store.stage(seed_from=store.input_dir(), seed_db=incremental)
             try:
                 went_incremental, history = _build_into(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
@@ -425,8 +427,10 @@ def _build_into(
     except ConfigError as exc:
         _fail(str(exc))
     noted().scanner = scan.scanner
-    if for_a_question:
-        read_as_before(Path(db).parent, scan.scanner, mounts(scan, repo_path))
+    if for_a_question or incremental:
+        cannot_be_read = read_as_before(Path(db).parent, scan.scanner, mounts(scan, repo_path))
+        for why in cannot_be_read.values() if not for_a_question else ():
+            click.echo(f"  {why}")
     plugins = load_plugins()
     disabled = _disabled_languages(plugins, no_language, scan)
     if len(scan.config.repos) > 1:  # [[repos]]: --repo names the folder that holds the config, not a repository
@@ -499,12 +503,6 @@ def _build_into(
             elapsed = time.time() - start
             click.echo(printable(f"  [{elapsed:5.1f}s] {msg}"))
 
-    # Initialize KuzuDB (clean build)
-    from code_intel.db import KuzuAdapter
-
-    adapter = KuzuAdapter(db_path)
-    adapter.drop_and_recreate()
-
     # ── Languages: skeleton, then parse → imports → calls for every (repository, plug-in) ──
     from pipeline.build import legacy_plans
 
@@ -569,13 +567,16 @@ def _build_into(
 
     build_stats = compute_build_stats(graph)
 
-    # ── Persist graph to KuzuDB ──
-    _log("Saving to KuzuDB...")
+    # ── Persist the graph ──
+    from code_intel.db import GraphStore
+
+    _log("Saving the graph...")
     stage("database")
+    db_path.unlink(missing_ok=True)  # in the staging folder: a copy of the graph before, when an update became a full build
+    adapter = GraphStore(db_path)
+    adapter.init_db()
     adapter.bulk_load(graph)
-    if not enrich:
-        # Only enrichment queries the database again. Release its native buffers
-        # before pickle and search allocate their own graph-sized structures.
+    if not enrich:  # only enrichment asks the database again
         adapter.close()
 
     # ── Serialize pickle for incremental builds (Phase 46) ──
@@ -738,6 +739,7 @@ def _build_into(
     keep_texts(output_dir, manifest_out.read_files, {"": repo_path})
     manifest_out.ts_at_real_paths = ts.real_paths
     manifest_out.excluded = scan.excluded()
+    manifest_out.listed = listed(scan.scanner, [repo_path, *([frontend_root] if frontend_root else [])])
     manifest_out.save(output_dir)
     _log(f"Manifest saved: {output_dir / 'manifest.json'}")
     _say_what_was_left_out()
@@ -750,7 +752,7 @@ _LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})
 @click.command()
 @click.option("--port", default=DEFAULT_PORT, show_default=True, help="Port to listen on")
 @click.option("--host", default="127.0.0.1", show_default=True, help="Address to bind; widen (e.g. 0.0.0.0) explicitly")
-@click.option("--db", envvar="CODE_INTEL_DB", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database (env CODE_INTEL_DB)")
+@click.option("--db", envvar="CODE_INTEL_DB", default=DEFAULT_DB_PATH, show_default=True, help="Path to the graph database (env CODE_INTEL_DB)")
 @click.option("--repo", envvar="CODE_INTEL_REPO", default=None, help="Repository the graph was built from (env CODE_INTEL_REPO; default: recorded at build time)")
 @click.option("--token", envvar="CODE_INTEL_TOKEN", default=None, help="Require 'Authorization: Bearer <token>' (env CODE_INTEL_TOKEN)")
 @click.option("--allowed-host", "allowed_hosts", multiple=True, help="Extra Host header name to accept (repeatable)")
@@ -798,7 +800,7 @@ def serve(
 
 
 @click.command()
-@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database")
+@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to the graph database")
 @click.option("--model", default=DEFAULT_MODEL, show_default=True, help="Claude model for synthesis")
 @click.option("--recent", is_flag=True, default=False, help="Synthesize all changes since last run")
 @click.argument("scope", required=False)
@@ -833,10 +835,10 @@ def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
     scope_str = "recent" if recent else scope
     assert scope_str is not None  # guaranteed by validation above
 
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
-    adapter = KuzuAdapter(db_path)
-    adapter.init_db()
+    adapter = GraphStore(db_path)
+    adapter.init_db(read_only=True)
 
     # Create IntentStore if Pinecone key available (graceful degradation)
     intent_store = None

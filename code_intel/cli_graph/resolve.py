@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.constants import DEFINITION_KINDS, RUNS, SCOPE_KINDS
+from code_intel.db import LINKS, among
 from code_intel.dispatch import StoredFits, groups_through
 from code_intel.models import is_nested_def
 
@@ -45,16 +46,16 @@ def _rows_to_dicts(rows: list[list[Any]]) -> list[dict[str, Any]]:
     ]
 
 
-_RETURN = "RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.is_test, n.qualified_name"
+_DEFINITIONS = f"SELECT id, name, kind, file_path, start_line, end_line, is_test, qualified_name FROM CodeNode WHERE kind {among('kinds')} AND "
 
 
 def _file_paths_matching(adapter: Any, path: str) -> list[str]:
     path = path.lstrip("./") if path.startswith("./") else path
-    rows = adapter.query("MATCH (n:CodeNode) WHERE n.kind = 'File' AND n.file_path = $p RETURN n.file_path", {"p": path})
+    rows = adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File' AND file_path = :p", {"p": path})
     if rows:
         return [rows[0][0]]
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.kind = 'File' AND ends_with(n.file_path, $s) RETURN n.file_path ORDER BY n.file_path",
+        "SELECT file_path FROM CodeNode WHERE kind = 'File' AND ends_with(file_path, :s) ORDER BY file_path",
         {"s": "/" + path},
     )
     return [r[0] for r in rows]
@@ -62,8 +63,7 @@ def _file_paths_matching(adapter: Any, path: str) -> list[str]:
 
 def _innermost_at(adapter: Any, file_path: str, line: int) -> dict[str, Any] | None:
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.file_path = $f AND n.kind IN $kinds "
-        "AND n.start_line <= $l AND n.end_line >= $l " + _RETURN,
+        _DEFINITIONS + "file_path = :f AND start_line <= :l AND end_line >= :l",
         {"f": file_path, "l": line, "kinds": sorted(SCOPE_KINDS)},
     )
     syms = _rows_to_dicts(rows)
@@ -78,8 +78,7 @@ def caller_counts(adapter: Any, ids: list[str], types: tuple[str, ...] = RUNS) -
     if not ids:
         return {}
     rows = adapter.query(
-        "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type IN $types "
-        "RETURN t.id, count(c)",
+        f"SELECT b.id, count(*) FROM {LINKS} WHERE b.id {among('ids')} AND r.type {among('types')} GROUP BY b.id",
         {"ids": ids, "types": list(types)},
     )
     counts = {r[0]: r[1] for r in rows}
@@ -92,7 +91,7 @@ def caller_counts(adapter: Any, ids: list[str], types: tuple[str, ...] = RUNS) -
         own: dict[str, set[str]] = {x: set() for x in of}
         through: dict[str, set[str]] = {g: set() for g in run}
         for target, caller in adapter.query(
-            "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type IN $types RETURN t.id, c.id",
+            f"SELECT b.id, a.id FROM {LINKS} WHERE b.id {among('ids')} AND r.type {among('types')}",
             {"ids": sorted({*group, *of}), "types": list(types)},
         ):
             if target in group:
@@ -114,20 +113,18 @@ def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
     if "::" in name and not name.endswith(":"):
         # Rust qualified names are paths (`mini_redis::db::Db::get`); people type the tail (`Db::get`, `db::Db::get`).
         rows = adapter.query(
-            "MATCH (n:CodeNode) WHERE n.kind IN $k AND (n.qualified_name = $q OR ends_with(n.qualified_name, $s)) "
-            + _RETURN,
-            {"k": kinds, "q": name, "s": "::" + name},
+            _DEFINITIONS + "(qualified_name = :q OR ends_with(qualified_name, :s))",
+            {"kinds": kinds, "q": name, "s": "::" + name},
         )
         if rows:
             return _rows_to_dicts(rows), "qualified"
     if "." in name and not name.endswith("."):
         # Class.method or module.func: match the tail of the qualified name ("module.path:Class.method").
         rows = adapter.query(
-            "MATCH (n:CodeNode) WHERE n.kind IN $k AND (ends_with(n.qualified_name, $colon) "
-            "OR ends_with(n.qualified_name, $dot) OR n.qualified_name = $q OR ends_with(n.qualified_name, $path)) "
-            + _RETURN,
-            # $path: the Rust form (`Db.get` -> `..::Db::get`); Python qualified names never contain `::`
-            {"k": kinds, "colon": ":" + name, "dot": "." + name, "q": name, "path": "::" + name.replace(".", "::")},
+            _DEFINITIONS + "(ends_with(qualified_name, :colon) OR ends_with(qualified_name, :dot) OR qualified_name = :q "
+            "OR ends_with(qualified_name, :path))",
+            # :path: the Rust form (`Db.get` -> `..::Db::get`); Python qualified names never contain `::`
+            {"kinds": kinds, "colon": ":" + name, "dot": "." + name, "q": name, "path": "::" + name.replace(".", "::")},
         )
         # Dots all the way: the graph stores "pkg.mod:Class.method", but people type "pkg.mod.Class.method", and
         # nothing in the text says where the module ends. Try each split, rightmost first: "pkg.mod:func" is the
@@ -140,21 +137,20 @@ def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
                 break
             split = ".".join(parts[:i]) + ":" + ".".join(parts[i:])
             rows = adapter.query(
-                "MATCH (n:CodeNode) WHERE n.kind IN $k AND (n.qualified_name = $q OR ends_with(n.qualified_name, $dq)) "
-                + _RETURN,
-                {"k": kinds, "q": split, "dq": "." + split},
+                _DEFINITIONS + "(qualified_name = :q OR ends_with(qualified_name, :dq))",
+                {"kinds": kinds, "q": split, "dq": "." + split},
             )
         if rows:
             return _rows_to_dicts(rows), "qualified"
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.kind IN $k AND n.name = $q " + _RETURN,
-        {"k": kinds, "q": name},
+        _DEFINITIONS + "name = :q",
+        {"kinds": kinds, "q": name},
     )
     if rows:
         return _rows_to_dicts(rows), "name"
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.kind IN $k AND lower(n.name) = $q " + _RETURN,
-        {"k": kinds, "q": name.lower()},
+        _DEFINITIONS + "lower(name) = :q",
+        {"kinds": kinds, "q": name.lower()},
     )
     return _rows_to_dicts(rows), "name-ci"
 
@@ -207,7 +203,7 @@ def resolve(adapter: Any, arg: str, pick: int | None = None) -> Resolution:
     if "/" in q or (re.search(r"\.[A-Za-z]{1,5}$", q) and not re.search(r"\.[A-Za-z_]\w*\.[A-Za-z_]", q)):
         paths = _file_paths_matching(adapter, q)
         if len(paths) == 1:
-            rows = adapter.query("MATCH (n:CodeNode) WHERE n.kind = 'File' AND n.file_path = $p RETURN n.id", {"p": paths[0]})
+            rows = adapter.query("SELECT id FROM CodeNode WHERE kind = 'File' AND file_path = :p", {"p": paths[0]})
             if rows:
                 return Resolution(rows[0][0], how="file")
         elif len(paths) > 1:

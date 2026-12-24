@@ -1,5 +1,5 @@
 from code_intel.constants import NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.code import Source
 from code_intel.mcp.skills import scoped_guidance
@@ -15,7 +15,7 @@ def _write(path):
 def test_context_limits_guidance_to_ancestors_nearest_first(tmp_path):
     graph = KnowledgeGraph()
     graph.add_node(Node("cart", "cart", NodeKind.FUNCTION, "shop/cart.py"))
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     for name in ("AGENTS.md", "shop/AGENTS.md", ".agents/skills/orders/SKILL.md",

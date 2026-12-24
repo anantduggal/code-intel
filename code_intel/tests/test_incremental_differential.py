@@ -13,14 +13,19 @@ xfail: any drift that no known class explains fails immediately.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 import pytest
 
 from code_intel.constants import EdgeType
-from code_intel.tests.differential import Repo, StepResult, run_replay
+from code_intel.freshness.delta import StorageDelta, _stored_edges, compute_storage_delta, consume_normalized_delta, storage_fingerprint
+from code_intel.graph import KnowledgeGraph
+from code_intel.tests.differential import Repo, StepResult, build, load, run_replay
 from pipeline.invariants import check_invariants
+from search.text_repr import generate_body_representations, generate_text_representations
 
 # ---------------------------------------------------------------------------
 # Known drift classes
@@ -131,8 +136,13 @@ def _unexplained(step: StepResult) -> list[str]:
 
 
 @pytest.fixture(scope="module")
-def replay(tmp_path_factory) -> list[StepResult]:
-    return run_replay(tmp_path_factory.mktemp("differential"))
+def folder(tmp_path_factory) -> Path:
+    return tmp_path_factory.mktemp("differential")
+
+
+@pytest.fixture(scope="module")
+def replay(folder: Path) -> list[StepResult]:
+    return run_replay(folder)
 
 
 # ---------------------------------------------------------------------------
@@ -233,10 +243,11 @@ def test_all_rows_after_a_module_joins_and_leaves_a_larger_project(tmp_path) -> 
         assert step.db_diff == "", (step.name, step.db_diff)
 
 
-def test_the_database_does_not_grow_with_updates(replay: list[StepResult]) -> None:
-    """Each update writes a new file. Changed in place, a file kept what was deleted: 2.2 GB in the end, not 66 MB."""
-    grown = {step.name: step.db_sizes for step in replay if step.db_sizes[0] > 1.2 * step.db_sizes[1]}
-    assert len(replay) >= 10 and not grown
+def test_updates_change_rows_and_the_database_does_not_grow(replay: list[StepResult]) -> None:
+    """SQLite writes new rows where deleted ones were. Kuzu, before it, kept those in the file, which grew to 2.2 GB."""
+    # A thrown away edit writes nothing: the graph from before it is published again.
+    assert len(replay) >= 10 and [step.name for step in replay if not step.db_patched] == ["dirty_reverted"]
+    assert not {step.name: step.db_sizes for step in replay if step.db_sizes[0] > 1.2 * step.db_sizes[1]}
 
 
 def test_non_source_commit_refreshes_file_rows(replay: list[StepResult]) -> None:
@@ -287,3 +298,64 @@ def test_search_index_has_no_ghosts(replay) -> None:
 
 def test_search_index_layer2_matches_full(replay) -> None:
     assert _search_drift(replay, _is_layer2_id) == []
+
+
+# ---------------------------------------------------------------------------
+# The delta that is written in place of the whole graph, over the same builds
+# ---------------------------------------------------------------------------
+
+
+def _stored(graph: KnowledgeGraph) -> tuple[dict, dict]:
+    nodes = {n.id: copy.deepcopy(n) for n in graph.iter_nodes()}
+    edges = {k: copy.deepcopy(e) for k, e in _stored_edges(graph).items()}
+    return nodes, edges
+
+
+def _apply(base: tuple[dict, dict], delta: StorageDelta) -> tuple[dict, dict]:
+    """What a delta writer does to the base revision's rows."""
+    nodes, edges = dict(base[0]), dict(base[1])
+    for node_id in delta.nodes_delete:
+        del nodes[node_id]
+    for n in delta.nodes_upsert:
+        nodes[n.id] = n
+    for key in delta.edges_delete:
+        del edges[key]
+    for e in delta.edges_upsert:
+        edges[(e.source_id, e.target_id, e.type.value)] = e
+    return nodes, edges
+
+
+def _rows(stored: tuple[dict, dict]) -> tuple[dict, dict]:
+    nodes = {i: repr(n) for i, n in stored[0].items()}
+    edges = {k: (e.confidence, repr(e.metadata)) for k, e in stored[1].items()}
+    return nodes, edges
+
+
+def test_base_plus_delta_is_the_new_stored_graph_and_dirty_docs_are_exact(folder: Path, replay: list[StepResult]) -> None:
+    """From each commit's full build to the next one's. The graphs are read anew, as the delta may change them."""
+    git = Repo(folder / "repo").git
+    git("checkout", "-q", f"{replay[0].sha}~1")
+    build(folder / "repo", folder / "full_0" / "graph.db", incremental=False)
+    committed = [0, *(number for number, step in enumerate(replay, 1) if not step.name.startswith("dirty_"))]
+    for number, earlier in zip(committed[1:], committed, strict=False):
+        name = replay[number - 1].name
+        git("checkout", "-q", replay[number - 1].sha)
+        base, new = (load(folder / f"full_{n}" / "graph.db") for n in (earlier, number))
+        changed = set(git("diff", "--name-only", "--no-renames", "HEAD~1", "HEAD").splitlines())
+        before = storage_fingerprint(base)
+        delta, after = compute_storage_delta(before, new, files_changed=changed, base_rev="r")
+        # A refresh owns the base fingerprint. Compare every field including row order
+        # and the search invalidation set before checking the patched rows below.
+        private = storage_fingerprint(base, normalized=True)
+        assert private == before, name
+        assert consume_normalized_delta(private, new, changed) == replace(delta, base_rev=None), name
+        assert not delta.full
+        assert _rows(_apply(_stored(base), delta)) == _rows(_stored(new)), name
+        assert after.nodes == storage_fingerprint(new).nodes and after.edges == storage_fingerprint(new).edges
+
+        # Search documents: regenerating only search_dirty (others kept from the base) == regenerating everything.
+        for gen in (generate_text_representations, lambda g: generate_body_representations(g, {"": folder / "repo"})):
+            old_docs, new_docs = gen(base), gen(new)
+            patched = {k: v for k, v in old_docs.items() if k not in delta.search_delete}
+            patched.update({k: new_docs[k] for k in delta.search_dirty if k in new_docs})
+            assert patched == new_docs, (name, sorted(k for k in new_docs if patched.get(k) != new_docs[k])[:5])

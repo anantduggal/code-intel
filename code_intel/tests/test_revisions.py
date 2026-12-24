@@ -11,7 +11,7 @@ import pytest
 
 from code_intel.agent.augmentation import _setup_prompt_once
 from code_intel.commands import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore, UnreadableDatabase
 from code_intel.explorer.app import create_mcp_server
 from code_intel.freshness.revisions import (
     CURRENT_FILE,
@@ -88,10 +88,29 @@ def test_staging_clones_every_seeded_file_including_those_in_segment_folders(tmp
         return clone(src, dst)
 
     monkeypatch.setattr(revisions, "clone_or_copy", spy)
-    staging = RevisionStore(state).stage(seed_from=before)
+    staging = RevisionStore(state).stage(seed_from=before, seed_db=True)
 
-    assert sorted(cloned) == ["bm25_index.parts/seg-0001.json", "graph.pickle"]  # each build writes its own database
+    assert sorted(cloned) == ["bm25_index.parts/seg-0001.json", "graph.db", "graph.pickle"]
     assert (staging / "bm25_index.parts" / "seg-0001.json").read_text() == "{}"
+
+
+@pytest.mark.parametrize("name", ["graph.db", "shop.db"])
+def test_only_an_update_starts_with_a_copy_of_the_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """A full build writes a new one, whatever ``--db`` calls it."""
+    from code_intel.freshness import revisions
+
+    repo = _shop(tmp_path)
+    db = tmp_path / "state" / name
+    assert _build(repo, db).exit_code == 0
+    clone, copied = revisions.clone_or_copy, []
+    monkeypatch.setattr(revisions, "clone_or_copy", lambda src, dst: copied.append(dst.name) or clone(src, dst))
+    assert _build(repo, db).exit_code == 0
+    assert "graph.pickle" in copied and "graph.db" not in copied
+    copied.clear()
+    repo.write("shop/added_here.py", "def added_here():\n    return 1\n")
+    repo.commit("one more file")
+    assert _build(repo, db, "--incremental").exit_code == 0
+    assert copied.count("graph.db") == 1
 
 
 def test_crash_before_publish_keeps_current_and_gc_cleans_up(tmp_path: Path) -> None:
@@ -323,9 +342,9 @@ def _build(repo: Repo, db: Path, *extra: str):
 
 
 def _symbols(db_file: Path) -> set[str]:
-    adapter = KuzuAdapter(db_file)
+    adapter = GraphStore(db_file)
     adapter.init_db(read_only=True)
-    return {row[0] for row in adapter.query("MATCH (n:CodeNode) RETURN n.name")}
+    return {row[0] for row in adapter.query("SELECT n.name FROM CodeNode n")}
 
 
 @pytest.fixture(autouse=True)
@@ -335,7 +354,7 @@ def _no_embedding_keys(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_build_succeeds_while_readers_hold_the_graph(tmp_path: Path) -> None:
-    """The Kuzu lock bar: two read-only servers stay open across an incremental build."""
+    """No lock between readers and a writer: two read-only servers stay open across an incremental build."""
     repo = _shop(tmp_path)
     db = tmp_path / ".code-intel" / "graph.db"
     res = _build(repo, db)
@@ -344,7 +363,7 @@ def test_build_succeeds_while_readers_hold_the_graph(tmp_path: Path) -> None:
 
     readers = []
     for _ in range(2):
-        adapter = KuzuAdapter(first)
+        adapter = GraphStore(first)
         adapter.init_db(read_only=True)
         readers.append(adapter)
 
@@ -358,7 +377,7 @@ def test_build_succeeds_while_readers_hold_the_graph(tmp_path: Path) -> None:
     assert second != first
     assert "apply_discount" in _symbols(second)
     for adapter in readers:  # old readers keep serving their revision
-        names = {row[0] for row in adapter.query("MATCH (n:CodeNode) RETURN n.name")}
+        names = {row[0] for row in adapter.query("SELECT n.name FROM CodeNode n")}
         assert "apply_discount" not in names and "Cart" in names
 
 
@@ -489,15 +508,20 @@ def _grows(repo: Repo, what: str) -> None:
     repo.commit(what)
 
 
-def _seen(db: Path) -> tuple[str, set[str]]:
-    """The project that a graph is of, and the functions that the search beside it knows: the graph has the same."""
+def _beside(db: Path) -> tuple[str, set[str]]:
+    """What lies beside a graph: the project that it is of, and the functions that the search knows."""
     manifest = BuildManifest.load(graph_dir(db))
     assert manifest is not None and manifest.repo_root is not None
     found = {name for _, _, name, kind, *_ in json.loads((graph_dir(db) / "symbols.json").read_text())["entries"] if kind == "Function"}
-    with KuzuAdapter(db) as adapter:
-        adapter.init_db(read_only=True)
-        assert found == {row[0] for row in adapter.query("MATCH (n:CodeNode) WHERE n.kind = 'Function' RETURN n.name")}
     return Path(manifest.repo_root).name, found
+
+
+def _seen(db: Path) -> tuple[str, set[str]]:
+    """The same, and the graph has these functions, too."""
+    with GraphStore(db) as store:
+        store.init_db(read_only=True)
+        assert _beside(db)[1] == {row[0] for row in store.query("SELECT name FROM CodeNode WHERE kind = 'Function'")}
+    return _beside(db)
 
 
 def test_two_projects_have_their_graphs_in_one_folder(tmp_path: Path) -> None:
@@ -526,17 +550,19 @@ def test_graphs_from_when_all_names_shared_one_state(tmp_path: Path) -> None:
         assert _build(repo, db).exit_code == 0
     before = {repo: _seen(db) for repo, db in dbs.items()}
     as_it_was(folder, "one.db", "two.db")
-    assert {repo: _seen(db) for repo, db in dbs.items()} == before  # one.db by its own last build, not by the copy in the other
+    assert {repo: _beside(db) for repo, db in dbs.items()} == before  # one.db by its own last build, not by the copy in the other
     for repo, db in dbs.items():
         _grows(repo, "more")
         built = _build(repo, db, "--incremental", "--verbose")
         assert "Incremental build complete" in built.output and "falling back" not in built.output, built.output
-        assert {each: (_seen(at)[0], _seen(at)[1] - {"more"}) for each, at in dbs.items()} == before
+        assert "more" in _seen(db)[1]
+        assert {each: (_beside(at)[0], _beside(at)[1] - {"more"}) for each, at in dbs.items()} == before
     assert list((folder / GRAPHS_DIR).iterdir()) == []  # both have a state of their own, so nothing waits here
 
 
 def test_a_graph_of_which_only_a_copy_is_left(tmp_path: Path) -> None:
-    """Three builds of another name had removed its own revision. It is read, and goes only when the name has a new one."""
+    """Three builds of another name had removed its own revision. It is found, which no version since can read, and goes only
+    when the name has a new one. What lies beside it is never taken for its own."""
     one, two = _project(tmp_path, "one"), _project(tmp_path, "two")
     for repo in (one, two):  # both have a price, each with a test of its own
         repo.write("shop.py", "def price():\n    return 1\n")
@@ -545,11 +571,9 @@ def test_a_graph_of_which_only_a_copy_is_left(tmp_path: Path) -> None:
     folder = tmp_path / "graphs"
     for repo in (one, two):
         assert _build(repo, folder / f"{repo.path.name}.db").exit_code == 0
-    functions = _seen(folder / "one.db")[1]
     own, other = as_it_was(folder, "one.db", "two.db")
     shutil.rmtree(own)
     assert resolve_graph(folder / "one.db") == other / "one.db"
-    assert functions <= _symbols(resolve_graph(folder / "one.db"))
     assert RevisionStore(state_of(folder / "one.db")).input_dir() is None  # what lies beside the copy is of the other one
     for db in (folder / "one.db", other / "one.db"):  # by its name, and as a reader has it that opened it
         assert not (graph_dir(db) / "manifest.json").exists() and resolve_repo_root(db) != two.path.resolve()
@@ -557,15 +581,17 @@ def test_a_graph_of_which_only_a_copy_is_left(tmp_path: Path) -> None:
         if failed:
             with (store := RevisionStore(state_of(folder / "one.db"))).lock():
                 store.discard(store.stage())
-        server = create_mcp_server(folder / "one.db")
-        known, foreign = (str(asyncio.run(server.call_tool("search", {"query": name}))) for name in ("one_1", "two_1"))
-        assert "one_1 [m1.py:1]" in known and "two_1 [m1.py:1]" not in foreign
+        with pytest.raises(UnreadableDatabase, match="Run `code-intel build`"):
+            create_mcp_server(folder / "one.db")
         planned = _runner().invoke(cli, ["plan", "one_1 is wrong", "--db", str(folder / "one.db")])
-        assert planned.exit_code == 0 and "one_1" in planned.output, planned.output
+        assert planned.exit_code == 1 and "Run `code-intel build`" in planned.output, planned.output
     assert _build(two, folder / "two.db").exit_code == 0 and (other / "one.db").exists()
     one.write("shop.py", "def price():\n    return 7\n")
     impact = _runner().invoke(cli, ["diff-impact", "--db", str(folder / "one.db"), "--repo", str(one.path)])
     assert "tests/test_one.py" in impact.output and "test_two" not in impact.output, impact.output
+    server = create_mcp_server(folder / "one.db", repo_path=one.path)
+    known, foreign = (str(asyncio.run(server.call_tool("search", {"query": name}))) for name in ("one_1", "two_1"))
+    assert "one_1 [m1.py:1]" in known and "two_1 [m1.py:1]" not in foreign
     assert _build(one, folder / "one.db").exit_code == 0 and not other.exists()
 
 

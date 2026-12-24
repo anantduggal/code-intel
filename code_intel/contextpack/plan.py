@@ -11,11 +11,10 @@ from code_intel.advanced.tests_for import SelectedTest, is_test_case, is_test_fi
 from code_intel.contextpack.callers import Call, direct_callers
 from code_intel.contextpack.history import Fix, past_fixes
 from code_intel.contextpack.suites import suite_hints
-from code_intel.db import KuzuAdapter
-from code_intel.freshness.revisions import is_a_copy
+from code_intel.db import GraphStore
 from code_intel.mcp.formatting import format_places
 from search.build import load_source_roots
-from search.engine import load_search_engine, search_of
+from search.engine import load_search_engine
 from search.hybrid import SearchResult
 from search.text_repr import resolve_source_path
 
@@ -57,7 +56,7 @@ class Plan:
     steps: list[str]
 
 
-def _definitions(adapter: KuzuAdapter, results: list[SearchResult], limit: int) -> list[NodeInfo]:
+def _definitions(adapter: GraphStore, results: list[SearchResult], limit: int) -> list[NodeInfo]:
     # Use graph spans by exact node ID. A class range would give credit for every method it contains.
     ids = list(dict.fromkeys(result.node_id for result in results))
     nodes = node_infos(adapter, ids)
@@ -74,7 +73,7 @@ def _definitions(adapter: KuzuAdapter, results: list[SearchResult], limit: int) 
     return selected
 
 
-def _targets(adapter: KuzuAdapter, nodes: list[NodeInfo], results: list[SearchResult]) -> list[Target]:
+def _targets(adapter: GraphStore, nodes: list[NodeInfo], results: list[SearchResult]) -> list[Target]:
     matches = {r.node_id: r for r in results}
     impacts = direct_callers(adapter, [n.id for n in nodes])
     targets = []
@@ -250,15 +249,13 @@ def _outline(issue: str, target: Target, checks: list[Check], repo: Path) -> lis
     return steps
 
 
-def make_plan(adapter: KuzuAdapter, index: Path, repo: Path, issue: str, limit: int = 5) -> Plan:
+def make_plan(adapter: GraphStore, index: Path, repo: Path, issue: str, limit: int = 5) -> Plan:
     """Expand one local issue search in its original order, using the same index for all evidence."""
     if not issue.strip() or not 1 <= limit <= 10:
         raise ValueError("Supply an issue and a limit from 1 to 10.")
-    indexed = (index / "bm25_index.json").is_file()
-    if not indexed and not is_a_copy(adapter.path):
+    if not (index / "bm25_index.json").is_file():
         raise FileNotFoundError("Missing search index. Run code-intel build first.")
-    engine = load_search_engine(index, repo) if indexed else search_of(adapter.nodes())
-    results = engine.search(issue.strip(), top_k=100)
+    results = load_search_engine(index, repo).search(issue.strip(), top_k=100)
     nodes = _definitions(adapter, results, limit)
     if not nodes:
         return Plan([], [], [], [], "", ["No matching function. Try an identifier, traceback or error message."])

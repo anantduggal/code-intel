@@ -1,6 +1,6 @@
 """``trace``: how does A reach B? The call paths from one symbol to another, shortest first.
 
-Search: a bidirectional breadth-first search over CALLS edges (one batched Cypher query per level, always growing
+Search: a bidirectional breadth-first search over CALLS edges (one batched query per level, always growing
 the smaller frontier), stopped once the explored radius covers the shortest path plus ``slack`` hops or
 ``max_hops``. Every path of that length or less lies in the edges it saw, so the paths listed are exact for that
 bound. They are then listed by a best-first walk over those edges: fewest hops first, then highest confidence.
@@ -33,7 +33,7 @@ from code_intel.advanced.resolve import (
     resolve,
 )
 from code_intel.constants import MAY_RUN
-from code_intel.db import KuzuAdapter
+from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import StoredFits, groups_through, may_run
 from code_intel.graph import Place, joined_places, places_at, sure_places
 from code_intel.mcp.formatting import format_places, qualified_name_of
@@ -167,7 +167,7 @@ class TraceResult:
 
 
 def _expand(
-    adapter: KuzuAdapter, ids: set[str], forward: bool, edge_types: tuple[str, ...], kinds: dict[str, str]
+    adapter: GraphStore, ids: set[str], forward: bool, edge_types: tuple[str, ...], kinds: dict[str, str]
 ) -> list[tuple[str, str, EdgeInfo]]:
     """Edges leaving (``forward``) or entering the frontier ``ids``, as (src, dst, info). Without the calls through an
     interface (``calls_through``, ``_calls_out``)."""
@@ -175,8 +175,8 @@ def _expand(
         return []
     near, far = ("a", "b") if forward else ("b", "a")
     rows = adapter.query(
-        f"MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE {near}.id IN $ids AND r.type IN $types "
-        f"RETURN a.id, b.id, r.type, r.confidence, r.metadata, {far}.kind",
+        f"SELECT a.id, b.id, r.type, r.confidence, r.metadata, {far}.kind FROM {LINKS} "
+        f"WHERE {near}.id {among('ids')} AND r.type {among('types')}",
         {"ids": list(ids), "types": list(edge_types)},
     )
     out: list[tuple[str, str, EdgeInfo]] = []
@@ -189,10 +189,11 @@ def _expand(
     if "CALLS" in edge_types:
         if forward:
             rows = adapter.query(
-                "MATCH (c:CodeNode)-[d:CodeRelation]->(m:CodeNode), (sub:CodeNode)-[e:CodeRelation]->(c), "
-                "(sub)-[d2:CodeRelation]->(m2:CodeNode) WHERE m.id IN $ids AND d.type = 'DEFINES' AND "
-                "e.type = 'EXTENDS' AND d2.type = 'DEFINES' AND m2.name = m.name AND m2.id <> m.id "
-                "RETURN m.id, m2.id, m2.kind",
+                # a method, its class, the classes that extend it, their methods
+                "SELECT m.id, m2.id, m2.kind FROM CodeNode m JOIN Link d ON d.target = m.num AND d.type = 'DEFINES' "
+                "JOIN Link e ON e.target = d.source AND e.type = 'EXTENDS' "
+                "JOIN Link d2 ON d2.source = e.source AND d2.type = 'DEFINES' JOIN CodeNode m2 ON m2.num = d2.target "
+                f"WHERE m.id {among('ids')} AND m2.name = m.name AND m2.num <> m.num",
                 {"ids": list(ids)},
             )
             for src, dst, kind in rows:
@@ -200,10 +201,11 @@ def _expand(
                 out.append((src, dst, EdgeInfo(_OVERRIDE, OVERRIDE_CONFIDENCE, None)))
         else:
             rows = adapter.query(
-                "MATCH (sub:CodeNode)-[d2:CodeRelation]->(m2:CodeNode), (sub)-[e:CodeRelation]->(c:CodeNode), "
-                "(c)-[d:CodeRelation]->(m:CodeNode) WHERE m2.id IN $ids AND d2.type = 'DEFINES' AND "
-                "e.type = 'EXTENDS' AND d.type = 'DEFINES' AND m.name = m2.name AND m2.id <> m.id "
-                "RETURN m.id, m2.id, m.kind",
+                # a method, its class, the classes it extends, their methods
+                "SELECT m.id, m2.id, m.kind FROM CodeNode m2 JOIN Link d2 ON d2.target = m2.num AND d2.type = 'DEFINES' "
+                "JOIN Link e ON e.source = d2.source AND e.type = 'EXTENDS' "
+                "JOIN Link d ON d.source = e.target AND d.type = 'DEFINES' JOIN CodeNode m ON m.num = d.target "
+                f"WHERE m2.id {among('ids')} AND m.name = m2.name AND m2.num <> m.num",
                 {"ids": list(ids)},
             )
             for src, dst, kind in rows:
@@ -217,8 +219,8 @@ def _expand(
         weight = dependent_weight("DEFINES")  # the weight impact gives the same link
         if forward:
             rows = adapter.query(
-                "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE a.id IN $ids AND r.type = 'DEFINES' "
-                "AND a.kind IN $def_kinds AND b.kind IN $nested_kinds RETURN a.id, b.id, b.kind",
+                f"SELECT a.id, b.id, b.kind FROM {LINKS} WHERE a.id {among('ids')} AND r.type = 'DEFINES' "
+                f"AND a.kind {among('def_kinds')} AND b.kind {among('nested_kinds')}",
                 {"ids": list(ids), "def_kinds": list(_DEF_KINDS), "nested_kinds": list(NESTED_KINDS)},
             )
             for src, dst, kind in rows:
@@ -226,8 +228,8 @@ def _expand(
                 out.append((src, dst, EdgeInfo(_NESTED, weight, None)))
         else:
             rows = adapter.query(
-                "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE b.id IN $ids AND r.type = 'DEFINES' "
-                "AND a.kind IN $def_kinds AND b.kind IN $nested_kinds RETURN a.id, b.id, a.kind",
+                f"SELECT a.id, b.id, a.kind FROM {LINKS} WHERE b.id {among('ids')} AND r.type = 'DEFINES' "
+                f"AND a.kind {among('def_kinds')} AND b.kind {among('nested_kinds')}",
                 {"ids": list(ids), "def_kinds": list(_DEF_KINDS), "nested_kinds": list(NESTED_KINDS)},
             )
             for src, dst, kind in rows:
@@ -239,8 +241,7 @@ def _expand(
         classes = [i for i in ids if kinds.get(i) in _CLASS_KINDS]
         if classes:
             rows = adapter.query(
-                "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE a.id IN $ids AND r.type = 'DEFINES' "
-                "AND b.name IN $ctors RETURN a.id, b.id, b.kind",
+                f"SELECT a.id, b.id, b.kind FROM {LINKS} WHERE a.id {among('ids')} AND r.type = 'DEFINES' AND b.name {among('ctors')}",
                 {"ids": classes, "ctors": list(_CONSTRUCTORS)},
             )
             for src, dst, kind in rows:
@@ -248,8 +249,8 @@ def _expand(
                 out.append((src, dst, EdgeInfo(_CONSTRUCTS, 1.0, None)))
     else:
         rows = adapter.query(
-            "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE b.id IN $ids AND r.type = 'DEFINES' "
-            "AND b.name IN $ctors AND a.kind IN $class_kinds RETURN a.id, b.id, a.kind",
+            f"SELECT a.id, b.id, a.kind FROM {LINKS} WHERE b.id {among('ids')} AND r.type = 'DEFINES' "
+            f"AND b.name {among('ctors')} AND a.kind {among('class_kinds')}",
             {"ids": list(ids), "ctors": list(_CONSTRUCTORS), "class_kinds": list(_CLASS_KINDS)},
         )
         for src, dst, kind in rows:
@@ -259,7 +260,7 @@ def _expand(
 
 
 def _calls_out(
-    adapter: KuzuAdapter, links: Iterable[tuple[str, str, EdgeInfo]], kinds: dict[str, str]
+    adapter: GraphStore, links: Iterable[tuple[str, str, EdgeInfo]], kinds: dict[str, str]
 ) -> tuple[list[tuple[str, str, EdgeInfo]], dict[str, list[str]]]:
     """As ``calls_through``, in the other direction: of the calls in ``links``, those to an interface's method, and what
     these may run."""
@@ -271,14 +272,13 @@ def _calls_out(
 
 
 def calls_through(
-    adapter: KuzuAdapter, ids: Collection[str], kinds: dict[str, str]
+    adapter: GraphStore, ids: Collection[str], kinds: dict[str, str]
 ) -> tuple[list[tuple[str, str, EdgeInfo]], dict[str, list[str]]]:
     """See :meth:`GraphView.calls_through`."""
     group, run, _asks, sure = groups_through(ids, StoredFits(adapter))
     links = []
     for src, dst, conf, meta, kind in adapter.query(
-        "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE b.id IN $ids AND r.type = 'CALLS' "
-        "RETURN a.id, b.id, r.confidence, r.metadata, a.kind",
+        f"SELECT a.id, b.id, r.confidence, r.metadata, a.kind FROM {LINKS} WHERE b.id {among('ids')} AND r.type = 'CALLS'",
         {"ids": list(group)},
     ) if group else ():
         kinds[src] = kind or ""
@@ -300,7 +300,7 @@ def through_interfaces(
     return steps
 
 
-def _seeds(adapter: KuzuAdapter, res: Resolution) -> set[str]:
+def _seeds(adapter: GraphStore, res: Resolution) -> set[str]:
     out: set[str] = set()
     for node in res.candidates:
         out.add(node.id)
@@ -309,7 +309,7 @@ def _seeds(adapter: KuzuAdapter, res: Resolution) -> set[str]:
 
 
 def find_paths(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     sources: set[str],
     targets: set[str],
     *,
@@ -479,7 +479,7 @@ def _list_paths(
 
 
 def trace(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     source: str,
     target: str,
     *,

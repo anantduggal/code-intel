@@ -49,7 +49,8 @@ code_intel/                      # Main package
   commands.py                    # The code-intel command: a table of its commands, each loaded when it is called
   cli.py                         # build, serve, check, docs and the other commands that need most libraries
   constants.py                   # Node / edge types, framework patterns
-  db.py                          # KuzuDB persistence (scope, delta_load, _derive_repo)
+  db.py                          # The stored graph (SQLite): write, update, query
+  question.py                    # How its file is opened, and a question from outside in a process of its own
   graph.py                       # In-memory graph + GraphDelta + pickle
   models.py                      # Node / Edge dataclasses
   agent/                         # Agent augmentation hooks
@@ -58,7 +59,7 @@ code_intel/                      # Main package
   mcp/
     server.py                    # MCP server entry point
     scope.py                     # Shared scope utilities (fe / be)
-    tools/                       # 16 semantic tools (all scope-aware except cypher)
+    tools/                       # 16 semantic tools (all scope-aware except sql)
   synthesis/                     # LLM-powered feature doc generation
   tests/                         # pytest suite
 
@@ -163,10 +164,10 @@ detect_dead_code(graph, repo_path, classifiers=DEFAULT_CLASSIFIERS + [my_classif
 
 ## Scope-aware tools
 
-All non-`cypher` MCP tools accept an optional `scope` parameter (`"fe"`, `"be"`, or `None`). Honor it by:
+All non-`sql` MCP tools accept an optional `scope` parameter (`"fe"`, `"be"`, or `None`). Honor it by:
 
 1. Importing `build_scope_clause` and `partition_results_by_repo` from `code_intel.mcp.scope`.
-2. Appending the scope clause to your Cypher WHERE predicate.
+2. Appending the scope clause to your query's WHERE.
 3. When `scope is None`, partition your output so the caller sees `## Backend` and `## Frontend` sections.
 4. Tests should include at least one case per scope value. See `test_scope.py` for the canonical patterns.
 

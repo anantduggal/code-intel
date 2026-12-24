@@ -29,6 +29,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, TypeAlias
 
 from code_intel.constants import NodeKind
+from code_intel.db import LINKS
 from code_intel.models import Node
 from code_intel.review.checks import Index, class_id_of, code_uses, module_file, qual_of
 from code_intel.review.decorated import Decorators, Home, Stands
@@ -39,7 +40,7 @@ from code_intel.review.snapshot import working_files
 from code_intel.review.sources import WORKTREE, WorkingFiles, read_blob, read_listed
 from code_intel.review.ts_names import TsFiles
 from code_intel.review.word_search import lines_naming
-from pipeline.languages import load_plugins
+from pipeline.languages import code_that_can_use
 
 #: Standard modules whose classes are asked what they define when a class of the repository extends one.
 _ASKED = {"builtins": builtins, "abc": abc, "enum": enum, "typing": typing, "collections.abc": collections.abc}
@@ -78,7 +79,7 @@ class Use:
 
 
 class Queryable(Protocol):
-    def query(self, cypher: str, params: dict[str, Any] | None = None) -> list[Any]: ...
+    def query(self, sql: str, params: dict[str, Any] | None = None) -> list[Any]: ...
 
 
 class _Side(Protocol):
@@ -114,12 +115,11 @@ class _Stored:
     diff: Diff
 
     def files(self) -> set[str]:
-        return {r[0] for r in self.adapter.query("MATCH (f:CodeNode) WHERE f.kind = 'File' RETURN f.file_path")}
+        return {r[0] for r in self.adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")}
 
     def bases(self) -> Iterable[tuple[str, str]]:
         return self.adapter.query(
-            "MATCH (c:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type IN ['EXTENDS', 'IMPLEMENTS'] "
-            "AND c.kind = 'Class' AND b.kind = 'Class' RETURN c.id, b.id"
+            f"SELECT a.id, b.id FROM {LINKS} WHERE r.type IN ('EXTENDS', 'IMPLEMENTS') AND a.kind = 'Class' AND b.kind = 'Class'"
         )
 
     def text(self, path: str) -> str:
@@ -197,17 +197,14 @@ def is_dunder(name: str) -> bool:
 
 def named_in_code(adapter: Queryable, repo: Path, head: str, names: set[str]) -> set[str]:
     """Those of *names* that a file of the graph still has as a word (in a comment or a string too)."""
-    files = {r[0] for r in adapter.query("MATCH (f:CodeNode) WHERE f.kind = 'File' RETURN f.file_path")}
+    files = {r[0] for r in adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")}
     return {name for name, by_path in lines_naming(repo, head, sorted(names)).items() if files & by_path.keys()}
 
 
 def _related(by_path: dict[str, dict[int, str]], home: str) -> dict[str, dict[int, str]]:
     """The files in the languages that can use a definition of the file *home*."""
-    suffix = PurePosixPath(home).suffix
-    plugins = load_plugins()
-    ids = {i for p in plugins if suffix in p.extensions for i in (p.id, *p.shares_code_with)}
-    suffixes = {suffix}.union(*(p.extensions for p in plugins if p.id in ids))
-    return {p: lines for p, lines in by_path.items() if PurePosixPath(p).suffix in suffixes}
+    endings = code_that_can_use(home)
+    return {p: lines for p, lines in by_path.items() if PurePosixPath(p).suffix in endings}
 
 
 def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[Use]:

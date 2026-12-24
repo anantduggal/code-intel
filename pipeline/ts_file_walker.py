@@ -3,8 +3,8 @@
 Uses ``git ls-files -z`` as the authoritative source for tracked files,
 leaves out what is no source (``source_files``) and returns a populated :class:`~code_intel.graph.KnowledgeGraph`.
 
-All node IDs use the ``frontend/{relative_path}`` prefix so that KuzuDB
-queries can scope to the frontend repo via ``WHERE n.id STARTS WITH 'frontend/'``.
+All node IDs use the ``frontend/{relative_path}`` prefix so that
+queries can scope to the frontend repo by the start of the id.
 """
 
 from __future__ import annotations

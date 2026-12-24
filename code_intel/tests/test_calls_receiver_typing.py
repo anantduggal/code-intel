@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from code_intel.tests.graph_fixture import build_python_graph, call_edge, call_pairs
+from code_intel.constants import MAY_RUN
+from code_intel.tests.graph_fixture import build_python_graph, call_edge, call_pairs, called_by
 
 CART = (
     "class Base:\n"
@@ -91,15 +92,14 @@ def test_with_target(tmp_path: Path) -> None:
     assert call_edge(graph, "shop/checkout.py:pay:Function", "shop/cart.py:Cart.add:Method") is not None
 
 
-def test_conflicting_assignments_give_no_type(tmp_path: Path) -> None:
+def test_a_local_assigned_two_classes_may_call_either(tmp_path: Path) -> None:
     graph = _graph(
         tmp_path,
         "from shop.cart import Cart\nfrom shop.order import Order\n\n\n"
         "def pay(flag):\n    x = Cart()\n    if flag:\n        x = Order()\n    return x.total()\n",
     )
-    targets = {t for s, t in call_pairs(graph) if s == "shop/checkout.py:pay:Function"}
-    assert "shop/cart.py:Cart.total:Method" not in targets
-    assert "shop/order.py:Order.total:Method" not in targets
+    called = called_by(graph, "shop/checkout.py:pay:Function")
+    assert called["shop/cart.py:Cart.total:Method"] == called["shop/order.py:Order.total:Method"] == [MAY_RUN]
 
 
 def test_none_then_constructed_keeps_the_type(tmp_path: Path) -> None:

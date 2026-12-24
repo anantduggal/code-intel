@@ -23,6 +23,7 @@ from pipeline.symbol_table import SymbolTable
 def _no_files_to_list(monkeypatch: pytest.MonkeyPatch) -> None:
     """These refreshes run in a folder without git; each test says what changed by replacing ``changed_sources``."""
     monkeypatch.setattr("code_intel.freshness.refresh.source_states", lambda *args: {})
+    monkeypatch.setattr("code_intel.freshness.refresh.listed", lambda *args: "")
 
 
 def _get(graph: KnowledgeGraph, node_id: str) -> Node:
@@ -645,14 +646,15 @@ class TestManifestWrite:
         monkeypatch.setattr("code_intel.freshness.refresh.build_bm25_index", lambda *args, **kwargs: type("BM25", (), {"save": lambda self, p: None})())
         monkeypatch.setattr("search.embeddings.build_embedding_index", lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})())
 
-        # Mock KuzuAdapter
+        # Mock GraphStore
         mock_adapter = type("MockAdapter", (), {
+            "is_readable": lambda self: True,
             "init_db": lambda self: None,
-            "drop_and_recreate": lambda self: None,
             "bulk_load": lambda self, graph: None,
+            "apply_delta": lambda self, graph, delta=None: None,
             "close": lambda self: None,
         })()
-        monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
+        monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
 
         # Mock create_manifest to avoid git calls in tmp_path
         from pipeline.fingerprint import BuildManifest
@@ -751,12 +753,13 @@ class TestCouplingStage:
         monkeypatch.setattr("search.embeddings.build_embedding_index", lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})())
 
         mock_adapter = type("MockAdapter", (), {
+            "is_readable": lambda self: True,
             "init_db": lambda self: None,
-            "drop_and_recreate": lambda self: None,
             "bulk_load": lambda self, graph: None,
+            "apply_delta": lambda self, graph, delta=None: None,
             "close": lambda self: None,
         })()
-        monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
+        monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
 
         # Mock create_manifest to avoid git calls in tmp_path
         from pipeline.fingerprint import BuildManifest as _BM
@@ -886,12 +889,13 @@ def _setup_incremental_env(
     )
 
     mock_adapter = type("MockAdapter", (), {
+        "is_readable": lambda self: True,
         "init_db": lambda self: None,
-        "drop_and_recreate": lambda self: None,
         "bulk_load": lambda self, graph: None,
+        "apply_delta": lambda self, graph, delta=None: None,
         "close": lambda self: None,
     })()
-    monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
+    monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
     monkeypatch.setattr(
         "code_intel.freshness.refresh.create_manifest",
         lambda **kwargs: BuildManifest(
@@ -1165,12 +1169,13 @@ class TestIncrementalCorrectness:
             lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
         )
         mock_adapter = type("MockAdapter", (), {
+            "is_readable": lambda self: True,
             "init_db": lambda self: None,
-            "drop_and_recreate": lambda self: None,
             "bulk_load": lambda self, graph: None,
+            "apply_delta": lambda self, graph, delta=None: None,
             "close": lambda self: None,
         })()
-        monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
+        monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
         monkeypatch.setattr(
             "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: BuildManifest(
@@ -1291,12 +1296,13 @@ class TestIncrementalTextRepresentations:
             lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
         )
         mock_adapter = type("MockAdapter", (), {
+            "is_readable": lambda self: True,
             "init_db": lambda self: None,
-            "drop_and_recreate": lambda self: None,
             "bulk_load": lambda self, graph: None,
+            "apply_delta": lambda self, graph, delta=None: None,
             "close": lambda self: None,
         })()
-        monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
+        monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
         monkeypatch.setattr(
             "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: BuildManifest(
@@ -1405,12 +1411,13 @@ class TestIncrementalTextRepresentations:
             lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
         )
         mock_adapter = type("MockAdapter", (), {
+            "is_readable": lambda self: True,
             "init_db": lambda self: None,
-            "drop_and_recreate": lambda self: None,
             "bulk_load": lambda self, graph: None,
+            "apply_delta": lambda self, graph, delta=None: None,
             "close": lambda self: None,
         })()
-        monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
+        monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
         monkeypatch.setattr(
             "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: BuildManifest(
@@ -1518,12 +1525,13 @@ class TestIncrementalTextRepresentations:
             lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
         )
         mock_adapter = type("MockAdapter", (), {
+            "is_readable": lambda self: True,
             "init_db": lambda self: None,
-            "drop_and_recreate": lambda self: None,
             "bulk_load": lambda self, graph: None,
+            "apply_delta": lambda self, graph, delta=None: None,
             "close": lambda self: None,
         })()
-        monkeypatch.setattr("code_intel.db.KuzuAdapter", lambda path: mock_adapter)
+        monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
         monkeypatch.setattr(
             "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: BuildManifest(

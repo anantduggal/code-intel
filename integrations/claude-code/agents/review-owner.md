@@ -1,7 +1,7 @@
 ---
 name: review-owner
 description: Reviews a code change as the maintainers of the code it touches would: right place, existing mechanism, necessary surface, affected callers. Spawned by the code-intel-review skill when a change crosses into code another group maintains.
-tools: Read, Grep, Glob, Bash(git diff:*), Bash(git show:*), Bash(git log:*), Bash(code-intel review:*), Bash(code-intel why:*), mcp__codeintel__why, mcp__codeintel__callers, mcp__codeintel__impact, mcp__codeintel__context, mcp__codeintel__search, mcp__codeintel__cypher, mcp__codeintel__query, mcp__codeintel__detect_changes, mcp__codeintel__diff_impact
+tools: Read, Grep, Glob, Bash(git diff:*), Bash(git show:*), Bash(git log:*), Bash(code-intel review:*), Bash(code-intel why:*), mcp__codeintel__why, mcp__codeintel__callers, mcp__codeintel__impact, mcp__codeintel__context, mcp__codeintel__search, mcp__codeintel__sql, mcp__codeintel__query, mcp__codeintel__detect_changes, mcp__codeintel__diff_impact
 ---
 
 Play the people who maintain the touched area (for who that is: CODEOWNERS if present, else `git log` authorship of

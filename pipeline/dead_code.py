@@ -26,16 +26,21 @@ from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
+from typing import NamedTuple
 
 from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
+from pipeline.handed_over import handed_over
+from pipeline.languages.ts_given import given_paths
+from pipeline.languages.ts_loads import loaded_exports
 from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.source import read_source_text
+from pipeline.test_paths import is_test_path
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.unseen_uses import unseen_uses
 from pipeline.unused_imports import NOQA, mark_dead_imports, unread_imports_of
@@ -113,22 +118,6 @@ def _classify_exported(node: Node, graph: KnowledgeGraph) -> str | None:
     if node.file_path.endswith("__init__.py"):
         return "alive_exported: __init__.py re-export"
     return None
-
-
-# Test files by layout, in every language: Python (tests/, test_*.py, *_test.py), Go (*_test.go), JS / TS (*.test.ts,
-# *.spec.tsx, __tests__/, test/). Why: the rule knew only Python's layout, so a TS function called only by its
-# spec file looked alive instead of "only reachable through test files".
-_TEST_PATH_RE = re.compile(
-    r"(^|/)(tests?|__tests__|spec|specs)/"
-    r"|(^|/)test_[^/]*\.py$"
-    r"|_test\.(py|go)$"
-    r"|\.(test|spec)\.[cm]?[jt]sx?$"
-)
-
-
-def is_test_path(file_path: str) -> bool:
-    """True when *file_path* is test code by its location or name (see ``_TEST_PATH_RE``)."""
-    return bool(_TEST_PATH_RE.search(file_path))
 
 
 def _in_test_code(node: Node) -> bool:
@@ -862,6 +851,17 @@ def _name_read_demotions(
         if any(not is_test_path(path) for path, _ in _reads_outside(symbol_by_id[nid], text_sites[nid]))
     }
     return demoted, notes, referenced, in_live_text
+
+
+class _Dead(NamedTuple):
+    """The symbols that nothing uses, and what _name_read_demotions says of them."""
+
+    candidates: set[str]
+    in_cycles: set[str]
+    gaps: dict[str, str]
+    notes: dict[str, str]
+    read_in_dead: set[str]
+    in_live_text: set[str]
 
 
 def _named_by_modules(
@@ -1994,6 +1994,13 @@ def detect_dead_code(
         for target in (node.metadata or {}).get("dead_code_refs") or ():
             callers_of[target].add(node.id)
             caller_confidence[(node.id, target)] = 1.0  # also where a possible call names the same two
+    loaded, perhaps_loaded = loaded_exports(graph)
+    given, perhaps_given = handed_over(graph, given_paths(graph))
+    perhaps_loaded = perhaps_given | perhaps_loaded
+    for loader, targets in loaded.items():
+        for target in targets:
+            callers_of[target].add(loader)
+            caller_confidence[(loader, target)] = 1.0
     # A symbol's use of itself keeps nothing alive: a function only it calls (recursion) is as dead as one nothing
     # calls. The Python tracer records no such edge; the C, C++ and Rust plug-ins do, as their compilers' indexes do.
     for nid, users in callers_of.items():
@@ -2100,42 +2107,45 @@ def detect_dead_code(
 
     logger.info("Alive classifications: %d", len(alive_reasons))
 
+    for nid, reason in given.items():  # a package has them, and calls what it wants
+        if nid in symbol_by_id:
+            alive_reasons.setdefault(nid, f"alive_reference: {reason}")
+
     # 3b. Forward BFS from entry points (FWD-01 through FWD-05)
     forward_alive = _forward_bfs(graph, symbol_ids, alive_reasons)
 
     # 3c. Router mount verification (FWD-09)
     unmounted_endpoints = _verify_router_mounts(graph, symbol_ids)
 
-    # 4. Multi-pass fixed-point (DEAD-001)
-    dead_candidates = _run_fixed_point(symbol_ids, alive_reasons | unsure, callers_of)
+    # 4. Multi-pass fixed-point and 5. SCC detection (DEAD-001), 5b. name-read rule
+    in_text = _paths_in_text(graph)
 
-    # 5. SCC detection (DEAD-001)
-    scc_dead = _detect_dead_sccs(symbol_ids, dead_candidates, alive_reasons | unsure, callers_of)
-    dead_candidates.update(scc_dead)
+    def dead_without(kept: dict[str, str]) -> _Dead:
+        dead_candidates = _run_fixed_point(symbol_ids, kept, callers_of)
+        scc_dead = _detect_dead_sccs(symbol_ids, dead_candidates, kept, callers_of)
+        dead_candidates.update(scc_dead)
+        by_modules = _named_by_modules(graph, repo_path, symbol_by_id, dead_candidates)
+        read = _name_read_demotions(graph, symbol_by_id, dead_candidates, callers_of, in_text, by_modules)
+        return _Dead(dead_candidates - read[0].keys(), scc_dead, *read)
 
-    # 5b. Name-read rule: a zero-caller symbol whose name is read anywhere outside its own definition is ALIVE,
+    # Name-read rule: a zero-caller symbol whose name is read anywhere outside its own definition is ALIVE,
     # not "possibly dead". Why: an unresolved read is a gap in the call graph (a value reference, an attribute
     # call the resolver missed), not evidence of death. On click 8.1.8 the old "possibly dead" tier listed 51
     # such symbols and nearly all were alive (convert/_clamp overrides, Config, the Windows console classes).
     # The read is kept as ``dead_gap`` so the gaps can be reported to the call-graph owners and counted.
-    in_text = _paths_in_text(graph)
-    by_modules = _named_by_modules(graph, repo_path, symbol_by_id, dead_candidates)
-    name_read_gaps, read_notes, read_in_dead, in_live_text = _name_read_demotions(
-        graph, symbol_by_id, dead_candidates, callers_of, in_text, by_modules
-    )
-    dead_candidates -= name_read_gaps.keys()
-
-    # 5c. No use is seen, but there may be one that nothing here shows, or a symbol like that uses it: at most suspected
-    unseen = unseen_uses(graph, {nid: symbol_by_id[nid] for nid in dead_candidates}, repo_path, _stores_a_parameter)
-    if unseen:
-        out_of_use = _run_fixed_point(symbol_ids, {**alive_reasons, **unseen}, callers_of)
-        out_of_use |= _detect_dead_sccs(symbol_ids, out_of_use, {**alive_reasons, **unseen}, callers_of)
-        out_of_use -= _name_read_demotions(graph, symbol_by_id, out_of_use, callers_of, in_text, by_modules)[0].keys()
-        for nid in sorted(dead_candidates - out_of_use - unseen.keys()):
-            user = next((symbol_by_id[c] for c in sorted(callers_of.get(nid, ())) if c in unseen), None)
+    found = dead_without(alive_reasons | unsure)
+    # 5c. No use is seen, but a load by an unknown path may mean it, or there may be a use that nothing here shows, or a symbol like that uses
+    # it: at most suspected
+    perhaps_loaded = {nid: reason for nid, reason in perhaps_loaded.items() if nid in found.candidates}
+    others = {nid: symbol_by_id[nid] for nid in found.candidates - perhaps_loaded.keys()}
+    unseen = unseen_uses(graph, others, repo_path, _stores_a_parameter)
+    if in_doubt := perhaps_loaded | unseen:
+        before, found = found.candidates, dead_without(alive_reasons | unsure | in_doubt)
+        for nid in sorted(before - found.candidates - in_doubt.keys()):
+            user = next((symbol_by_id[c] for c in sorted(callers_of.get(nid, ())) if c in in_doubt), None)
             of = f"by {user.name} ({user.file_path}:{user.start_line})" if user is not None else "in code"
             unseen[nid] = f"it is used only {of} that may be in use, though nothing shows it"
-        dead_candidates -= unseen.keys()
+    dead_candidates, scc_dead, name_read_gaps, read_notes, read_in_dead, in_live_text = found
 
     # 6. Suspected detection
     test_node_ids: set[str] = set()
@@ -2144,6 +2154,7 @@ def detect_dead_code(
             test_node_ids.add(node.id)
 
     suspected = _detect_suspected(symbol_ids, dead_candidates, alive_reasons, callers_of, caller_confidence, test_node_ids, in_live_text)
+    suspected |= perhaps_loaded
 
     for nid, reason in unsure.items():
         if not callers_of.get(nid, set()) - dead_candidates:
@@ -2190,7 +2201,9 @@ def detect_dead_code(
             node.metadata["dead_reason"] = suspected[nid]
             # Determine suspected dead_detail
             reason_text = suspected[nid]
-            if reason_text == unsure.get(nid):
+            if nid in perhaps_loaded:
+                node.metadata["dead_detail"] = "perhaps_loaded"
+            elif reason_text == unsure.get(nid):
                 node.metadata["dead_detail"] = "given_to_macro"
             elif "test" in reason_text:
                 node.metadata["dead_detail"] = "test_only"

@@ -6,7 +6,7 @@ the count header uses "Top N X" when truncated at _TOP_N, "X (N)" otherwise.
 """
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.dispatch import HeldFits
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.serving import ServingGraph
@@ -15,7 +15,7 @@ from code_intel.models import Edge, Node
 
 
 class TestContextBatching:
-    """Integration tests for consolidated context queries on real KuzuDB."""
+    """Integration tests for consolidated context queries on a real store."""
 
     TARGET_ID = "app.py:handle_request:Function"
 
@@ -119,7 +119,7 @@ class TestContextBatching:
             type=EdgeType.USES_TYPE, confidence=1.0,
         ))
 
-        adapter = KuzuAdapter(db_path)
+        adapter = GraphStore(db_path)
         adapter.init_db()
         adapter.bulk_load(graph)
         return adapter
@@ -184,7 +184,7 @@ class TestContextBatching:
             id="alone.py:lonely:Function", name="lonely",
             kind=NodeKind.FUNCTION, file_path="alone.py", start_line=1,
         ))
-        adapter = KuzuAdapter(tmp_path / "db_empty")
+        adapter = GraphStore(tmp_path / "db_empty")
         adapter.init_db()
         adapter.bulk_load(graph)
 

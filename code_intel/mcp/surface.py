@@ -4,7 +4,7 @@ Every tool definition is sent to the model on every request, used or not. Measur
 set of a dozen tools cost about 10k input tokens per run and none was picked up. So the default surface is the five
 tools that answer the questions agents actually ask, and the rest is opt-in:
 
-    CODE_INTEL_TOOLS=core                      # default: search, callers, impact, context, cypher
+    CODE_INTEL_TOOLS=core                      # default: search, callers, impact, context, sql
     CODE_INTEL_TOOLS=core,dead_code,coupling   # core plus named extras
     CODE_INTEL_TOOLS=all                       # everything this install can serve
 """
@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 ENV_VAR = "CODE_INTEL_TOOLS"
 
 #: The default surface, in the order the instructions mention them.
-CORE_TOOLS: tuple[str, ...] = ("search", "callers", "impact", "context", "cypher")
+CORE_TOOLS: tuple[str, ...] = ("search", "callers", "impact", "context", "sql")
 
 #: Served only when named in CODE_INTEL_TOOLS (or with "all").
 OPTIONAL_TOOLS: tuple[str, ...] = (
@@ -53,6 +53,9 @@ REVIEW_TOOL = "review_context"
 #: Every tool name CODE_INTEL_TOOLS may list one by one.
 _KNOWN_TOOLS: tuple[str, ...] = CORE_TOOLS + OPTIONAL_TOOLS
 
+#: Tools that have another name now. A setting that names the old one means the new one.
+_RENAMED = {"cypher": "sql"}
+
 #: Names that stand for a set of tools.
 _GROUPS: dict[str, tuple[str, ...]] = {"core": CORE_TOOLS, "all": _KNOWN_TOOLS, "advanced": ADVANCED_TOOLS}
 
@@ -61,7 +64,7 @@ def enabled_tools(env: Mapping[str, str] | None = None) -> frozenset[str]:
     """The tool names to serve, from ``CODE_INTEL_TOOLS``: comma-separated tool names and the groups ``core``,
     ``all`` and ``advanced``. Unset or empty means ``core``; an unknown name is logged and ignored."""
     raw = (env if env is not None else os.environ).get(ENV_VAR, "").strip()
-    names = {n.strip() for n in raw.split(",") if n.strip()} or {"core"}
+    names = {_RENAMED.get(n.strip(), n.strip()) for n in raw.split(",") if n.strip()} or {"core"}
     out: set[str] = set()
     for name in names:
         if name in _GROUPS:

@@ -11,7 +11,7 @@ import pytest
 
 from code_intel.advanced.tests_for import tests_for as select_for  # not collected as a test
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.callers import format_callers
@@ -49,7 +49,7 @@ def adapter(tmp_path: Path):
     g.add_edge(Edge(source_id=test.id, target_id=chain[0].id, type=EdgeType.CALLS, confidence=0.95))
     for n in loggers:
         g.add_edge(Edge(source_id=n.id, target_id=log.id, type=EdgeType.CALLS, confidence=0.95))
-    a = KuzuAdapter(tmp_path / "graph.db")
+    a = GraphStore(tmp_path / "graph.db")
     a.init_db()
     a.bulk_load(g)
     return a
@@ -76,7 +76,7 @@ def test_each_cut_list_names_the_call_that_gives_all_of_it(tmp_path):
         graph.add_node(node)
     for node in [*users, *tests]:
         graph.add_edge(Edge(node.id, price.id, EdgeType.CALLS, 1.0))
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     short, whole = (format_impact_answer(PRICE, adapter, include=include) for include in (None, ["all"]))
@@ -107,7 +107,7 @@ def test_only_a_test_is_counted_as_one(tmp_path, path, case, attributes, helpers
     graph.add_edge(Edge(test.id, price.id, EdgeType.CALLS, 1.0))
     graph.add_edge(Edge(maker.id, price.id, EdgeType.CALLS, 1.0))
     graph.add_edge(Edge(file.id, price.id, EdgeType.IMPORTS, 1.0))
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     for served in (adapter, ServingGraph(adapter)):
@@ -139,7 +139,7 @@ def test_a_fixture_named_like_a_test_is_none(tmp_path, head, decorator):
             "@pytest.mark.usefixtures('test_rate')\ndef test_marked():\n    assert tax()\n"
         ),
     }
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(build_python_graph(tmp_path / "repo", files))
     for served in (adapter, ServingGraph(adapter)):
@@ -171,7 +171,7 @@ def test_pytest_and_the_answer_agree_on_what_a_test_is(tmp_path):
         "def helper():\n    from pytest import fixture as same\n\n    return same\n"
         + "".join(f"\n\n{decorator}\ndef test_{name}():\n    tax()\n" for name, decorator in decorated.items()),
     }
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(build_python_graph(tmp_path / "repo", files))
     run = subprocess.run(
@@ -204,7 +204,7 @@ def test_a_test_is_found_through_the_fixture_it_uses(tmp_path, head, decorator):
         "tests/conftest.py": f"{head}\nfrom basket import tax\n\n\n{decorator}\ndef rate():\n    return tax()\n",
         "tests/test_basket.py": "def test_total(rate):\n    assert rate == 2\n",
     }
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(build_python_graph(tmp_path / "repo", files))
     assert {h.node.name: h.reason for h in select_for(adapter, "tax", roots={"": tmp_path / "repo"}).hits} == {"test_total": "fixture"}
@@ -217,7 +217,7 @@ def test_only_a_call_is_named_a_caller(tmp_path):
         graph.add_node(node)
     graph.add_edge(Edge(pay.id, price.id, EdgeType.CALLS, 1.0))
     graph.add_edge(Edge(table.id, price.id, EdgeType.REFERENCES, 1.0))
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     out = format_impact_answer(PRICE, adapter)

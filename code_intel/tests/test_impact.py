@@ -7,13 +7,13 @@ Tier classification uses path confidence (product of edge confidences along a BF
 
 The batch integration tests verify that _batch_bfs and _batch_process_lookup
 produce semantically equivalent results to the original per-node queries,
-using real KuzuDB-backed graphs.
+using stored graphs.
 """
 
 import pytest
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.impact import (
     _TIER_LIKELY_AFFECTED,
@@ -64,7 +64,7 @@ def test_classify_tier(cumulative_confidence: float, expected: str) -> None:
 
 
 class TestBatchImpact:
-    """Integration tests for _batch_bfs and _batch_process_lookup on real KuzuDB.
+    """Integration tests for _batch_bfs and _batch_process_lookup on a real store.
 
     Graph structure:
         root <-- caller_b (0.9) <-- caller_d (0.7) <-- caller_f (0.4)
@@ -87,7 +87,7 @@ class TestBatchImpact:
     AUTH_PROCESS_ID = "processes:auth_process:Process"
 
     def _build_impact_graph(self, db_path):
-        """Build and load a KuzuDB test graph for impact analysis."""
+        """Build and load a test graph for impact analysis."""
         graph = KnowledgeGraph()
 
         # Function nodes
@@ -158,7 +158,7 @@ class TestBatchImpact:
             type=EdgeType.STEP_IN_PROCESS, confidence=1.0,
         ))
 
-        adapter = KuzuAdapter(db_path)
+        adapter = GraphStore(db_path)
         adapter.init_db()
         adapter.bulk_load(graph)
         return adapter
@@ -217,7 +217,7 @@ class TestBatchImpact:
             id="lonely.py:alone:Function", name="alone",
             kind=NodeKind.FUNCTION, file_path="lonely.py",
         ))
-        adapter = KuzuAdapter(tmp_path / "db_bfs_empty")
+        adapter = GraphStore(tmp_path / "db_bfs_empty")
         adapter.init_db()
         adapter.bulk_load(graph)
 
@@ -258,7 +258,7 @@ class TestBatchImpact:
             type=EdgeType.CALLS, confidence=0.9,
         ))
 
-        adapter = KuzuAdapter(tmp_path / "db_no_proc")
+        adapter = GraphStore(tmp_path / "db_no_proc")
         adapter.init_db()
         adapter.bulk_load(graph)
 

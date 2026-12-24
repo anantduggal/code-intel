@@ -9,7 +9,7 @@ import pytest
 from code_intel.advanced.trace import trace
 from code_intel.cli_graph.queries import callers_data, impact_data
 from code_intel.constants import EdgeType
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import Repo, build
@@ -77,7 +77,7 @@ def test_each_caller_through_an_interface_or_a_base_is_named(tmp_path: Path) -> 
         "Big.size": {"by_writing": "Box.size#2"},
         "Big.size#2": {"by_reading": "Box.size"},  # the getter for the getter, in whatever order they stand
     }
-    with KuzuAdapter(tmp_path / "graph.db") as db:
+    with GraphStore(tmp_path / "graph.db") as db:
         db.init_db()
         db.bulk_load(graph)
         for method, callers in expected.items():

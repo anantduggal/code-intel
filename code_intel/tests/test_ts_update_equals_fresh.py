@@ -9,7 +9,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
-from code_intel.tests.differential import Repo, load
+from code_intel.tests.differential import Repo, load, stored_db_diff
 from pipeline.invariants import diff_layer1
 from pipeline.languages.ts_calls import Module, TsCallTracer
 
@@ -209,6 +209,8 @@ def _kept_and_fresh(
         web.git("add", "-A")
         (log, updated), (_, fresh) = rows("kept", "--incremental"), rows(f"fresh{number}")
         assert fresh != known, "the step changes nothing, so this proves nothing"
+        assert "Database: patched" in log, "the whole graph was written anew, so the rows prove nothing"
+        assert stored_db_diff(tmp_path / "kept" / "graph.db", tmp_path / f"fresh{number}" / "graph.db") == ""
         known = fresh
         yield log, updated, fresh
 
@@ -330,6 +332,26 @@ HISTORIES: dict[str, tuple[dict[str, str], list[Callable[[Repo], object]]]] = {
             lambda web: web.write("src/b.ts", "export interface B {\n  two(): number\n}\n"),
             lambda web: web.write("src/a.ts", "export interface A {\n  one(): number\n  two(): number\n}\n"),
             lambda web: web.write("src/b.ts", "export interface B {\n  other(): string\n}\n"),
+        ],
+    ),
+    "a getter and a setter of one name in a file that is not edited": (
+        {
+            "src/box.ts": """export class Box {
+  private kept = 1
+  get size() { return this.kept }
+  set size(n: number) { this.kept = check(n) }
+  get wide() { return 1 } set wide(n: number) { check(n) }
+}
+
+export function check(n: number) { return n }
+""",
+            "src/use.ts": 'import { Box } from "./box"\n\nexport function grow(b: Box) { b.size = 2 }\n',
+        },
+        [
+            lambda web: web.write("src/use.ts", 'import { Box } from "./box"\n\nexport function read(b: Box) { return b.size + b.wide }\n'),
+            lambda web: web.write(
+                "src/use.ts", 'import { Box } from "./box"\n\nexport function both(b: Box) { b.wide = b.size; b.size = 3 }\n'
+            ),
         ],
     ),
     "a module loaded by an exported require": (
