@@ -15,7 +15,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property, partial
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from code_intel.constants import BUILTIN_BLOCKLIST, USED_ON_VALUE, EdgeType, NodeKind
@@ -45,6 +45,7 @@ from pipeline.languages.of_file import as_written, is_python, with_ending
 if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
     from code_intel.advanced.tests_for import SelectedTest, Selector
+    from code_intel.review.describe import Ancestry
     from code_intel.review.drift import SiblingIndex
     from code_intel.review.go_uses import GoUses
     from code_intel.review.removed_uses import Verdict, _Head
@@ -406,6 +407,13 @@ class Context:
     go_sides: tuple[Surface, Surface] | None = None  # see go_breaks.sides
     go_uses: GoUses | None = None  # see go_uses.kept
     unsettled_in_go: dict[str, int] = field(default_factory=dict)  # why -> of how many removed names it cannot be said that others lose them
+    _ancestry: dict[Path, Ancestry] = field(default_factory=dict, repr=False)
+
+    def ancestry(self, repo: str | Path) -> Ancestry:
+        """The history behind the base in *repo*: one for all checks of this review, so that git is asked each thing once."""
+        from code_intel.review.describe import Ancestry  # here: that module reads this one
+
+        return self._ancestry.setdefault(Path(repo), Ancestry(repo, self.base.sha))
 
     @cached_property
     def names(self) -> _Head:

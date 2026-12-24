@@ -29,8 +29,8 @@ from code_intel.advanced.why import _DOC_GLOBS
 from code_intel.review.checks import qual_of
 from code_intel.review.facts import Fact
 from code_intel.review.model import Report
-from code_intel.review.snapshot import WORKTREE, NamedFiles, git, working_files
-from code_intel.review.sources import read_listed
+from code_intel.review.snapshot import WORKTREE, NamedFiles, working_files
+from code_intel.review.sources import read_listed, read_text
 from code_intel.review.word_search import lines_with
 
 MAX_DOCS = 10  # doc facts kept; the block shows the first few (facts.DOC_ENTRIES)
@@ -81,7 +81,7 @@ def _repo_passages(repo: Path, rev: str, terms: list[str], rx: re.Pattern[str]) 
         hits.setdefault(path, []).append(line)
     files = working_files(repo) if hits and not rev else frozenset[str]()
     for path, found in hits.items():
-        text = str(git(repo, "show", f"{rev}:{path}")) if rev else (read_listed(repo, path, files) or b"").decode(errors="replace")
+        text = (read_text(repo, rev, path) or "") if rev else (read_listed(repo, path, files) or b"").decode(errors="replace")
         lines = text.splitlines()  # none of a file a link leads out to, though git searched it
         yield from _passages(path, lines, [n for n in found if n <= len(lines)], rx)
 

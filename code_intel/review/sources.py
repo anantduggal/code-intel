@@ -195,17 +195,22 @@ class _Blobs:
 
 def read_blob(repo: Path, sha: str, rel_path: str) -> bytes | None:
     """*rel_path*'s bytes at commit *sha*: None only when git says it is absent there or not a file. A reader that
-    fails mid-read is dropped and the read retried once on a fresh one; past that, one ``git show`` reads it."""
-    if "\n" in rel_path:  # the batch protocol is line-based
-        return None
-    for _ in range(2):
+    fails mid-read is dropped and the read retried once on a fresh one; past that, one ``git cat-file blob`` reads it."""
+    for _ in range(2 if "\n" not in rel_path else 0):  # the batch protocol is line-based
         reader = _reader(repo, sha)
         try:
             return reader.read(rel_path)
         except (OSError, ValueError):
             _drop(repo, sha, reader)
-    res = subprocess.run(["git", "show", f"{sha}:{rel_path}"], cwd=repo, capture_output=True, timeout=60, check=False)
+    res = subprocess.run(["git", "cat-file", "blob", f"{sha}:{rel_path}"], cwd=repo, capture_output=True, timeout=60, check=False)
     return res.stdout if res.returncode == 0 else None
+
+
+def read_text(repo: Path, sha: str, rel_path: str) -> str | None:
+    """:func:`read_blob` as text, with each line end as a newline and what is no UTF-8 replaced, as :func:`code_intel.review.snapshot.git` gives
+    its output."""
+    data = read_blob(repo, sha, rel_path)
+    return None if data is None else data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _reader(repo: Path, sha: str) -> _Blobs:
