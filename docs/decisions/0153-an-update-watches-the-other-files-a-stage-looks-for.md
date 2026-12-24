@@ -33,8 +33,10 @@ import means. An update looked only at source files. When one of these changed a
   `package.json`) has all of them looked up again: the graph keeps where each led, and a file of which one leads elsewhere now
   is treated as changed. Of the settings of Python projects (`pyproject.toml`, `setup.py`) the graph takes three answers: the import
   names that they declare, the folders that they install from, and what pytest takes for a test. They are kept, and an edit that gives
-  the same ones moves nothing. Any other name that decides links leads to a full build, because an update resolves only the changed
-  files.
+  the same ones moves nothing.
+  What the phases of a language ask for that an update does whole (`go.mod`, `Cargo.toml`, a C header) is noted for
+  that language, and a change of it does all files of the language again. Any other name that decides links leads to a full
+  build, because an update resolves only the changed files.
 - **No list of names is kept by hand.** `test_repo_files.py` watches what a build of a repository in six languages asks the
   file system for, and fails when a stage reads a file that is not source code without that module, or lists folders
   unannounced. It sees what its sample repository makes a full build read, no more.
