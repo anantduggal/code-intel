@@ -11,7 +11,7 @@ from typing import NamedTuple, overload
 
 # A file written again within its clock's tick keeps its stamp. Two seconds covers the coarsest clock in use (FAT, some
 # network shares), so a stamp this fresh is not kept, and the next build compares the digest instead.
-_CLOCK_TICK_NS = 2_000_000_000
+CLOCK_TICK_NS = 2_000_000_000
 
 
 class FileState(NamedTuple):
@@ -30,6 +30,7 @@ UNREAD = FileState(0, 0, 0, 0, "unread")  # there, and never opened: behind a li
 MIXED = FileState(0, 0, 0, 0, "mixed")  # it changed while the build ran, and stages may have seen different texts: equal to no file
 _ASIDE = "aside: "
 _IGNORED = "ignored: "
+_UNPARSED = "unparsed: "
 
 
 def aside(state: FileState, ignored: bool) -> FileState:
@@ -44,7 +45,21 @@ def as_read(state: FileState) -> FileState: ...
 def as_read(state: None) -> None: ...
 def as_read(state: FileState | None) -> FileState | None:
     """The file's own state, whether it was put aside or not."""
-    return state and state._replace(sha256=state.sha256.removeprefix(_ASIDE).removeprefix(_IGNORED))
+    return state and state._replace(sha256=state.sha256.removeprefix(_ASIDE).removeprefix(_IGNORED).removeprefix(_UNPARSED))
+
+
+def unparsed(state: FileState) -> FileState:
+    """The state of a source file that has a File node and nothing more: Python itself cannot read it."""
+    return state._replace(sha256=_UNPARSED + as_read(state).sha256)
+
+
+def is_unparsed(state: FileState) -> bool:
+    return state.sha256.startswith(_UNPARSED)
+
+
+def as_known(state: FileState, stored: FileState | None) -> FileState:
+    """``state``, and that Python cannot read this text, where the build that ``stored`` is from found so."""
+    return unparsed(state) if stored is not None and is_unparsed(stored) and as_read(stored).sha256 == state.sha256 else state
 
 
 def was_read(state: FileState | None, ignored: bool) -> bool:
@@ -81,6 +96,6 @@ def file_state(path: Path, stored: FileState | None = None) -> FileState | None:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
         digest = "unreadable"  # there, as the file walk sees it, but never equal to a state that was read
-    if digest == "unreadable" or max(found[2:]) > now - _CLOCK_TICK_NS:
+    if digest == "unreadable" or max(found[2:]) > now - CLOCK_TICK_NS:
         found = (0, 0, 0, 0)
     return FileState(*found, digest)

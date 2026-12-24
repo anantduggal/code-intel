@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import ast
 import logging
-import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from pipeline.source import read_source
+from pipeline.source import python_tree, read_source
 
 logger = logging.getLogger(__name__)
 
@@ -65,9 +64,7 @@ def read_module_scope(path: Path) -> ModuleScope | None:
 
 def _read(path: Path) -> ModuleScope | None:
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            tree = ast.parse(read_source(path))
+        tree = python_tree(read_source(path))
     except (OSError, SyntaxError, ValueError):
         # Unknown, not empty: a caller must not conclude the module lacks a name it can't read.
         logger.debug("Module scope of %s unreadable", path, exc_info=True)

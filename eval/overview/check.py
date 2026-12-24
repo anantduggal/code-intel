@@ -26,7 +26,7 @@ from code_intel.advanced.overview import overview
 from code_intel.advanced.resolve import SYMBOL_KINDS
 from code_intel.advanced.tests_for import is_test_file
 from code_intel.advanced.trace import TRACE_EDGE_TYPES
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 
 _HELD = {*SYMBOL_KINDS, "File"}
 _EVERYTHING = 10**6
@@ -39,11 +39,13 @@ def _is_test(marked: object, path: str) -> bool:
 class Graph:
     """Every node (name, kind, file_path, is_test) and every edge overview counts, loaded once."""
 
-    def __init__(self, adapter: KuzuAdapter) -> None:
-        rows = adapter.query("MATCH (n:CodeNode) RETURN n.id, n.name, n.kind, n.file_path, n.is_test")
+    def __init__(self, adapter: GraphStore) -> None:
+        rows = adapter.query("SELECT n.id, n.name, n.kind, n.file_path, n.is_test FROM CodeNode n")
         self.nodes = {r[0]: (r[1] or "", r[2] or "", r[3] or "", r[4]) for r in rows}
         types = {*TRACE_EDGE_TYPES, "MEMBER_OF"}
-        rows = adapter.query("MATCH (x:CodeNode)-[r:CodeRelation]->(y:CodeNode) RETURN x.id, r.type, y.id")
+        rows = adapter.query(
+            "SELECT x.id, r.type, y.id FROM Link r JOIN CodeNode x ON x.num = r.source JOIN CodeNode y ON y.num = r.target"
+        )
         self.edges = [(x, t, y) for x, t, y in rows if t in types]
         self.paths = sorted({p for _, kind, p, _ in self.nodes.values() if kind in ("Folder", "File")})
 
@@ -106,7 +108,7 @@ def _used_from(files: int) -> str:
     return f"used from {files} file{'' if files == 1 else 's'} outside"
 
 
-def answered(adapter: KuzuAdapter, target: str) -> dict[str, object] | None:
+def answered(adapter: GraphStore, target: str) -> dict[str, object] | None:
     """The same counts, as ``overview`` gives them with no limit (None when the target is an error)."""
     r = overview(adapter, target, limit=_EVERYTHING)
     if r.error:
@@ -132,7 +134,7 @@ def differences(got: dict[str, object], want: dict[str, object]) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    adapter = KuzuAdapter(argv[1])
+    adapter = GraphStore(argv[1])
     adapter.init_db(read_only=True)
     graph = Graph(adapter)
     cap = int(argv[2]) if len(argv) > 2 else len(graph.paths)

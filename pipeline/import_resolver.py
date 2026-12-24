@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import sys
-from collections.abc import Generator, Iterable, Iterator
+from collections.abc import Collection, Generator, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -25,7 +25,7 @@ from pipeline import repo_files
 from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.package_names import ProjectFolders
 from pipeline.parse_cache import cached_parse
-from pipeline.py_imports import ImportChoice, import_bindings
+from pipeline.py_imports import OWN_IMPORTS, ImportChoice, import_bindings
 from pipeline.scan import leads_out
 from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
@@ -128,7 +128,7 @@ def resolve_imports(
         if changed_files is not None and node.file_path not in changed_files:
             continue
         if node.metadata:
-            for key in ("unbound_imports", "import_choices", "imported_twice"):  # this resolution finds them again
+            for key in ("unbound_imports", "import_choices", "imported_twice", OWN_IMPORTS):  # this resolution finds them again
                 node.metadata.pop(key, None)
         sources[node.file_path] = set()
         if node.metadata and "py_imports" in node.metadata:
@@ -198,6 +198,8 @@ def resolve_imports(
         if len(known) > 1 and file_node is not None:  # storage keeps one edge per (file, target)
             file_node.metadata = file_node.metadata or {}
             file_node.metadata.setdefault("imported_twice", []).extend([target, way] for way in known)
+    for path, own in choices.record_own().items():  # without their lines: a line more above them changes nothing for a reader
+        bound[path].append(repr([rest for _, *rest in own]))
     _keep_import_sources(graph, sources)
     for path, seen in bound.items():
         graph.set_import_digest(path, hashlib.sha256("\n".join(sorted(seen)).encode()).hexdigest()[:16])
@@ -301,17 +303,25 @@ class _ImportChoices:
         # (file, name) -> each import that may bind it, with the (file, name) it takes when that is in the repository
         self._bound: dict[tuple[str, str], list[tuple[ImportChoice, tuple[str, str] | None]]] = {}
         self._unsure: set[tuple[str, str]] = set()
+        # file -> (line, name) of each import in a function or a class body, what it binds, and whether it is certain
+        self._late: dict[str, list[tuple[int, str, ImportChoice, tuple[str, str] | None, bool]]] = {}
 
     def add(self, imp: RawImport, edges: list[Edge], module_file: str | None, certain: bool) -> None:
         """Take in one import of a file, in source order: the edges it resolved to, and the file of its module. *certain*:
         that it is this module."""
         targets = {name: target for edge in edges for name, target in import_bindings(edge, self._files)}
+        if imp.deferred and imp.import_style == "import":  # ``import shop.a`` binds ``shop``, and ``shop.a`` is known by it
+            for name in {imp.module_path.split(".", 1)[0]: None, **targets} if not imp.imported_names else ():
+                choice = ImportChoice(target=targets.get(name), module=imp.module_path)
+                self._late.setdefault(imp.source_file, []).append((imp.line, name, choice, None, certain))
         for name, alias in imp.imported_names or [(imp.module_path.split(".", 1)[0], None)]:
             target = targets.get(alias or name)
             choice = ImportChoice(target=target, module="." * imp.dot_count + imp.module_path)
             own = imp.import_style == "import" or module_file is None or (target or "").startswith(f"{module_file}:")
             taken = None if own or module_file is None else (module_file, name)
             key = (imp.source_file, alias or name)
+            if imp.deferred and (imp.imported_names or imp.import_style != "import"):
+                self._late.setdefault(imp.source_file, []).append((imp.line, alias or name, choice, taken, certain))
             if imp.deferred and ((key in self._bound and key not in self._unsure) or (certain and not self._open(choice, taken))):
                 continue  # the module's own import of the name is the one, or the edge says it all
             found = self._bound.setdefault(key, [])
@@ -335,6 +345,20 @@ class _ImportChoices:
             if node is not None:
                 node.metadata = {**(node.metadata or {}), "import_choices": names}
         return several
+
+    def record_own(self) -> dict[str, list[Any]]:
+        """Keep on each File what the imports in its functions and class bodies bind (``OWN_IMPORTS``), and return it by file: [line, name,
+        all that the name may be, whether it is that for certain]."""
+        own: dict[str, list[Any]] = {}
+        for path, late in self._late.items():
+            for line, name, choice, taken, certain in late:
+                found, unsure = self._followed(choice, taken)
+                is_open = unsure or len(found) > 1
+                own.setdefault(path, []).append([line, name, found if is_open else [choice], certain and not is_open])
+            node = self._graph.get_node(self._files.get(path, ""))
+            if node is not None:
+                node.metadata = {**(node.metadata or {}), OWN_IMPORTS: own[path]}
+        return own
 
     def _open(self, choice: ImportChoice, taken: tuple[str, str] | None) -> bool:
         found, unsure = self._followed(choice, taken)
@@ -737,6 +761,30 @@ def _file_to_module(file_path: str) -> str:
     if p.endswith("/__init__"):
         p = p.removesuffix("/__init__")
     return p.replace("/", ".")
+
+
+def loaders(graph: KnowledgeGraph, files: Collection[str] | None = None) -> dict[str, str]:
+    """Each module that an import of the repository loads (of ``files``, when given) -> one file that does it, always the same one. With
+    ``shop.auth.keys`` Python loads ``shop`` and ``shop.auth``, too."""
+    found: dict[str, str] = {}
+    for edge in graph.get_edges(EdgeType.IMPORTS):
+        reader, module = edge.source_id.rsplit(":", 2)[0], graph.get_node(edge.target_id)
+        if module is None or not module.file_path.endswith(".py") or (files is not None and reader not in files):
+            continue
+        folder = module.file_path.rpartition("/")[0]
+        above = [f"{folder}/__init__.py"] if folder else []
+        while "/" in folder:
+            folder = folder.rpartition("/")[0]
+            above.append(f"{folder}/__init__.py")
+        for path in (module.file_path, *above):
+            if reader != path:  # a module that names itself is loaded already
+                found[path] = min(reader, found.get(path, reader))
+    return found
+
+
+def waits_for(module: str) -> str:
+    """What a file reads that asks whether anything loads ``module``, while nothing does: no path, so that only the first loader answers."""
+    return f"{module} (not loaded)"
 
 
 def _resolve_module_path(

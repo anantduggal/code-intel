@@ -51,10 +51,10 @@ def read_mod_file(written: str) -> ModFile:
 
 def _later(a: str, b: str) -> str:
     """The later of two versions: of all that are asked for, Go takes that one ("Minimal version selection")."""
-    return max(a, b, key=_order)
+    return max(a, b, key=version_order)
 
 
-def _order(version: str) -> tuple:
+def version_order(version: str) -> tuple:
     """Versions in the order of semver.org, 11. One before a release comes before it."""
     m = _VERSION.fullmatch(version)
     if m is None:

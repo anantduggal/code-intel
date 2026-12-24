@@ -3,7 +3,7 @@
 ## The graph
 
 `code-intel build` turns a repository into a directed graph: **nodes** for code entities and **edges** for the
-relationships between them. The graph is stored in an embedded graph database (KuzuDB) next to a pickle of the
+relationships between them. The graph is stored in a SQLite file next to a pickle of the
 in-memory graph, a BM25 index and a symbol index, all under `.code-intel/`.
 
 Every node has an id of the form `path:qualified.name:Kind`, for example `src/click/core.py:Context.invoke:Method`.

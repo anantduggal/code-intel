@@ -1,6 +1,6 @@
 # 0005. Five MCP tools by default, the rest opt-in
 
-**Status:** Accepted (`e236efa`, `c9f3949`).
+**Status:** Accepted (`e236efa`, `c9f3949`). Since [0155](0155-the-graph-is-stored-in-sqlite.md) `cypher` is `sql`.
 
 ## Context
 

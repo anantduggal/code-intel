@@ -31,6 +31,19 @@ A symbol is confirmed dead only when every gate came back empty:
   - as the module's default, under any name;
   - with the whole module, when code does more with it than name one export after the other:
     `import * as schema from "./schema"` and `drizzle(db, { schema })`, `Object.values(await import("./x"))`;
+  - by a path with a computed part, ``import(`./plugins/${name}.ts`)``, by `import.meta.glob` or `require.context`:
+    each file that fits is used. Where the path says too little, as in `import(file)` or ``import(`./${name}`)``, or
+    where an import leads to no file (`~/plugins/one`, an alias that only the bundler knows), a default export that
+    nothing else uses is "possibly dead", and the reason names the load;
+  - by a package that gets its path: `new Umzug({ migrations: { glob: "migrations/*.ts" } })`,
+    `new Worker(name, path.join(__dirname, "send.js"))`, also through a function of the project or in the settings that a
+    file exports. What the package takes only the package knows, so all exports of one file are used, and all of a
+    folder or a glob from which nothing else imports. In settings they are "possibly dead", as a tool may load the files
+    (`schema: "./src/db.ts"`) or only read them (`files: ["src/legacy/*.ts"]`). Where something else does import from the
+    folder, an export that nobody uses is "possibly dead" if the project shows that the package asks for it: by a part of
+    the file's name (`**/*.entity.ts`), by an import of that package in the file, or by a name that the files have in
+    common and the project itself takes from fewer than half of them (`default` in a folder of routes). All sources, which
+    a tool only reads, as Tailwind does, change no verdict, and neither does an alias (`"@": "./src"`);
 - no use of it in live code, in Go, Rust, C and C++: there each use is resolved to the definition that it means, so a
   name is not only compared;
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
@@ -60,14 +73,16 @@ Not listed:
 - imports marked `# noqa` or `# noqa: F401`;
 - `try` / `except ImportError` availability probes;
 - `x as x` re-exports;
+- `find as __getattr__` and `find as __dir__` at the top of a module: Python itself asks a module for these two names;
 - `__future__` imports;
 - imports in a package `__init__`, which re-exports for importers outside the repository.
 
 A function's own unused import is listed even when the module imports the same name and reads it elsewhere.
 
 **Possibly dead** symbols are counted but not listed by default. These are symbols whose only callers are tests, that
-have a single low-confidence caller, that are deprecated, that a Rust macro gets of which code-intel does not know what it does with
-them, or that may have a use which the repository does not show
+have a single low-confidence caller, that are deprecated, that only a load by an unknown path or a
+package may mean (`perhaps_loaded`), that a Rust macro gets of which code-intel does not know what it does with them, or that may have a
+use which the repository does not show
 ([ADR 0166](decisions/0166-dead-is-said-only-where-no-use-can-be-hidden.md)). The reason says which: "not seen in use, but handed to
 @nox.session, whose code is not in this repository". `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
 lists them. The tier is hidden by default until it measures ≥ 0.60 precision on the deletion oracle

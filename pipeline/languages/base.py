@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 from code_intel.constants import NodeKind
 
 if TYPE_CHECKING:
+    from tree_sitter import Tree
+
     from code_intel.graph import KnowledgeGraph
     from pipeline.checker import Answers
     from pipeline.scan import ScanContext
@@ -111,6 +113,16 @@ class BaseLanguagePlugin:
     shares_code_with: frozenset[str] = frozenset()
     quick_update = False
     grammar_module: str | None = None
+    import_statements: frozenset[str] = frozenset()  # what the grammar calls the statements that bring names into a file
+    member_names: frozenset[str] = frozenset()  # what it calls a name that is read off an object, where a plain name is called otherwise
+
+    def grammar_function(self, ending: str) -> str:
+        """The function of ``grammar_module`` that gives the grammar for files with this *ending*."""
+        return "language"
+
+    def runs_through_its_class(self, method: str) -> bool:
+        """Whether the language itself calls a *method* of this name, so that code which uses it names the class."""
+        return False
 
     def available(self) -> bool:
         """True when there is no ``grammar_module``, or ``importlib.util.find_spec`` finds it."""
@@ -123,6 +135,11 @@ class BaseLanguagePlugin:
     def owns(self, rel_path: str) -> bool:
         """True when the path's extension is one of ``extensions``."""
         return Path(rel_path).suffix in self.extensions
+
+    def tree(self, path: str, source: bytes) -> Tree | None:
+        """The syntax tree of one file. None for a plug-in that has no grammar of its own."""
+        grammar = getattr(self, "_grammar", None)
+        return grammar.parse(source) if grammar is not None else None
 
     def walk(self, ctx: RepoCtx):
         """None: no skeleton of its own. In the root repository the full walk already lists this plug-in's files (its

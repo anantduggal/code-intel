@@ -10,13 +10,14 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from code_intel.freshness.revisions import DATABASE
+from code_intel.freshness.unreadable import place, without_what_cannot_be_read
 from code_intel.profiling import stage
 from code_intel.repo_config import ConfigError
 from code_intel.workspace import Workspace
 from pipeline import checker
 from pipeline.file_state import FileState, is_source
 from pipeline.file_walker import suffix
-from pipeline.fingerprint import BuildManifest, _git_rev_parse, changed_beside, changed_sources, source_states
+from pipeline.fingerprint import BuildManifest, _git_rev_parse, changed_beside, changed_sources, listed, source_states
 from pipeline.git_head import WorktreeStatus, worktree_status
 from pipeline.languages import load_plugins
 from pipeline.repo_files import RepoReads
@@ -69,7 +70,9 @@ def waits_for(path: str, endings: frozenset[str], looked_for: RepoReads) -> bool
     return suffix(path) in endings and not looked_for.links.reads(path)
 
 
-def without_what_is_left(manifest: BuildManifest, now: dict[str, FileState], waits: frozenset[str], left: set[str]) -> dict[str, FileState]:
+def without_what_is_left(
+    manifest: BuildManifest, now: dict[str, FileState], waits: frozenset[str], left: dict[str, str]
+) -> dict[str, FileState]:
     """``now`` with every file that a question does not wait for as the stored build read it, so that the next build still sees
     what it has to do. ``left`` gets the changed ones of them that the graph's links depend on."""
     stored, looked_for = manifest.read_files or {}, manifest.looked_for
@@ -82,9 +85,9 @@ def without_what_is_left(manifest: BuildManifest, now: dict[str, FileState], wai
     for path in (path for files in changed for path in (*files.added, *files.modified, *files.removed)):
         state = now.get(path) or stored[path]
         if not waited(path, state) and (suffix(path) in sources or looked_for.includes(path)):
-            left.add(path)
+            left[path] = ""
     if (folder := looked_for.changed_folder()) is not None:
-        left.add(folder)
+        left[folder] = ""
     kept = {path: state for path, state in stored.items() if not waited(path, state)}
     return kept | {path: state for path, state in now.items() if waited(path, state)}
 
@@ -98,11 +101,11 @@ def graph_is_current(
     scan: ScanContext,
     head: str | None = None,
     *,
-    left: set[str] | None = None,
+    left: dict[str, str] | None = None,
 ) -> bool:
     """True when the stored graph already is what a build would produce: same commit(s), same inputs, same files.
     ``left``: for a question, which has not to wait for all that a build does. It gets the files that changed and are left to the next
-    build (:func:`without_what_is_left`). Nor does a question wait again for a type checker that gave no answer twice in a row, until
+    build (:func:`without_what_is_left`), and the Python files that cannot be read now, with what the answer says of each. Nor does a question wait again for a type checker that gave no answer twice in a row, until
     something changes.
 
     Every file that the graph was made from is compared with what the stored build read of it (``source_states``), so
@@ -125,10 +128,12 @@ def graph_is_current(
     now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
     if waits is not None and left is not None:
         now = without_what_is_left(manifest, now, waits, left)
+    if left is not None:
+        now = without_what_cannot_be_read(manifest, db_path.parent, now, mounts(scan, repo_path, frontend_root), left)
     if not changed_sources(manifest.read_files, now).is_empty or not changed_beside(manifest.read_files, now).is_empty:
         return False
     # HEAD may have moved during the comparison, and a hit skips staging, where it would be noticed.
-    return head is None or _git_rev_parse(repo_path) == head
+    return head is None or waits is not None or _git_rev_parse(repo_path) == head
 
 
 def _same_commits(repo_path: Path, frontend_root: Path | None, manifest: BuildManifest, head: str | None) -> bool:
@@ -137,6 +142,24 @@ def _same_commits(repo_path: Path, frontend_root: Path | None, manifest: BuildMa
     if frontend_root and frontend_root.exists():
         return bool(manifest.fe_commit_sha) and _git_rev_parse(frontend_root) == manifest.fe_commit_sha
     return not manifest.fe_commit_sha
+
+
+def mounts(scan: ScanContext, repo_path: Path, frontend: str | Path | None = None) -> dict[str, Path]:
+    """Each repository of the build, by the beginning that its files have in the graph."""
+    if _lists_several(scan):
+        assert scan.config is not None
+        return {repo.mount: repo.root for repo in Workspace.from_config(scan.config).repos}
+    return {"": repo_path} | ({"frontend/": Path(frontend)} if frontend else {})
+
+
+def repositories(
+    repo_path: Path, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None, config: Path | None, no_language: tuple[str, ...]
+) -> dict[str, Path]:
+    """:func:`mounts` of a build with these options."""
+    try:
+        return mounts(_inputs(repo_path, frontend, exclude, exclude_file, config, no_language)[0], repo_path, frontend)
+    except (ConfigError, subprocess.CalledProcessError):
+        return {"": repo_path}
 
 
 def workspace_scans(workspace: Workspace, scan: ScanContext) -> dict[str, ScanContext]:
@@ -179,7 +202,7 @@ def workspace_fingerprint(workspace: Workspace, scans: Mapping[str, ScanContext]
     return "repos:" + hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
-def _matching_workspace(root: Path, scan: ScanContext, candidates: Sequence[Path], digest: str, left: set[str] | None) -> Path | None:
+def _matching_workspace(root: Path, scan: ScanContext, candidates: Sequence[Path], digest: str, left: dict[str, str] | None) -> Path | None:
     """:func:`matching_revision` for several ``[[repos]]``. Any change builds all of them, so where one of their languages has no quick
     update a question waits for none."""
     assert scan.config is not None
@@ -201,6 +224,8 @@ def _matching_workspace(root: Path, scan: ScanContext, candidates: Sequence[Path
         if waits is None and manifest.commits != commits:
             continue
         now = workspace_states(workspace, scans, manifest.looked_for, manifest.read_files)
+        if left is not None and path == candidates[0]:
+            now = without_what_cannot_be_read(manifest, path, now, {repo.mount: repo.root for repo in workspace.repos}, left)
         if waits is not None and left is not None:
             without_what_is_left(manifest, now, frozenset(), left)
             return path
@@ -216,11 +241,17 @@ def _lists_several(scan: ScanContext) -> bool:
 
 
 def git_answers(
-    repo_path: Path, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None, config: Path | None, no_language: tuple[str, ...]
+    status: WorktreeStatus | None,
+    repo_path: Path,
+    frontend: str,
+    exclude: tuple[str, ...],
+    exclude_file: Path | None,
+    config: Path | None,
+    no_language: tuple[str, ...],
 ) -> bool:
-    """Whether git says which files are the project's: in ``repo_path``, or in each of the ``[[repos]]`` that its settings list. The
+    """Whether git says which files are the project's: in ``repo_path``, whose ``status`` it is, or in each of the ``[[repos]]`` that its settings list. The
     folder with such settings need be in no repository itself. Yes, too, where they cannot be read: the build says why."""
-    if worktree_status(repo_path) is not None:
+    if status is not None:
         return True
     try:
         scan, _ = _inputs(repo_path, frontend, exclude, exclude_file, config, no_language)
@@ -257,6 +288,37 @@ def has_same_inputs(
         return False
 
 
+def goes_by(
+    manifest: BuildManifest,
+    names: str | None,
+    repo_path: Path,
+    frontend: str,
+    exclude: tuple[str, ...],
+    exclude_file: Path | None,
+    config: Path | None,
+    no_language: tuple[str, ...],
+) -> bool:
+    """Whether a build would now have these ``names`` from git (:func:`~pipeline.fingerprint.listed`), and the settings and, where a
+    question waits for one, the commit of the build that ``manifest`` is of."""
+    scan, digest = _inputs(repo_path, frontend, exclude, exclude_file, config, no_language)
+    if digest != manifest.inputs_digest or names != listed(scan.scanner, mounts(scan, repo_path, frontend).values()):
+        return False
+    if waited_for(manifest) is not None:
+        return True
+    if _lists_several(scan):
+        assert scan.config is not None
+        return manifest.commits == workspace_commits(Workspace.from_config(scan.config))
+    return _same_commits(repo_path, Path(frontend) if frontend else None, manifest, None)
+
+
+def read_of(manifest: BuildManifest, mounted: Mapping[str, Path]) -> dict[Path, FileState] | None:
+    """What the build read, by its place on the disk. None where the graph lacks something without a file that says so: a build from
+    before this was kept, or a type checker that is to be asked again."""
+    if manifest.read_files is None or sorted([*manifest.checkers, *manifest.silent]) != checker.asked():
+        return None
+    return {place(path, mounted): state for path, state in manifest.read_files.items()}
+
+
 def matching_revision(
     repo_path: Path,
     candidates: Sequence[Path],
@@ -267,10 +329,12 @@ def matching_revision(
     no_language: tuple[str, ...],
     status: WorktreeStatus | None,
     *,
-    left: set[str] | None = None,
+    left: dict[str, str] | None = None,
+    names: list[str] | None = None,
 ) -> Path | None:
     """The first of ``candidates`` (stored graph directories) that already is what this build would produce, if any.
     ``left``: see :func:`graph_is_current`; for the first of them, the published one. An older one has to fit as a whole.
+    ``names`` gets what git listed for the comparison (:func:`~pipeline.fingerprint.listed`), when one of them fits.
 
     It runs before anything is locked, staged or copied. refresh() would find the published graph current too, but
     only after staging, and the build would then publish an identical copy.
@@ -281,7 +345,10 @@ def matching_revision(
     try:
         scan, digest = _inputs(repo_path, frontend, exclude, exclude_file, config, no_language)
         if _lists_several(scan):
-            return _matching_workspace(repo_path, scan, candidates, digest, left)
+            found = _matching_workspace(repo_path, scan, candidates, digest, left)
+            if found is not None and names is not None:
+                names.append(listed(scan.scanner, mounts(scan, repo_path, frontend).values()))
+            return found
     except (ConfigError, subprocess.CalledProcessError):
         return None  # the build reports it
     if status is None:  # git gives no answer: nothing is known, and the build says so
@@ -293,5 +360,7 @@ def matching_revision(
             continue
         for_a_question = left if path == candidates[0] else None
         if graph_is_current(repo_path, path / DATABASE, frontend_root, manifest, digest, scan, status.head, left=for_a_question):
+            if names is not None:
+                names.append(listed(scan.scanner, mounts(scan, repo_path, frontend).values()))
             return path
     return None

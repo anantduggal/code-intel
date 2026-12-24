@@ -8,30 +8,30 @@ from code_intel.mcp.tools.api_surface import _names_file
 
 
 class TestBuildPathMatchClause:
-    """Tests for _build_path_match_clause path-to-Cypher translation."""
+    """Tests for _build_path_match_clause path matching."""
 
     def test_exact_path_produces_contains(self) -> None:
-        """Exact path like /v1/invoices uses CONTAINS on node.name."""
+        """Exact path like /v1/invoices is looked for anywhere in the name."""
         from code_intel.mcp.tools.api_surface import _build_path_match_clause
 
         clause, params = _build_path_match_clause("/v1/invoices", "ep", "p")
-        assert "ep.name CONTAINS $p" in clause
+        assert "instr(ep.name, :p) > 0" in clause
         assert params == {"p": "/v1/invoices"}
 
     def test_wildcard_path_strips_star_and_uses_contains(self) -> None:
-        """Wildcard path like /v1/invoice* strips * and uses CONTAINS with stripped value."""
+        """Wildcard path like /v1/invoice* strips * and looks for the rest anywhere."""
         from code_intel.mcp.tools.api_surface import _build_path_match_clause
 
         clause, params = _build_path_match_clause("/v1/invoice*", "ep", "p")
-        assert "ep.name CONTAINS $p" in clause
+        assert "instr(ep.name, :p) > 0" in clause
         assert params == {"p": "/v1/invoice"}
 
     def test_normalized_path_with_param(self) -> None:
-        """Path with :param like /v1/invoices/:id uses CONTAINS."""
+        """Path with :param like /v1/invoices/:id is looked for as it is."""
         from code_intel.mcp.tools.api_surface import _build_path_match_clause
 
         clause, params = _build_path_match_clause("/v1/invoices/:id", "ep", "p")
-        assert "ep.name CONTAINS $p" in clause
+        assert "instr(ep.name, :p) > 0" in clause
         assert params == {"p": "/v1/invoices/:id"}
 
 

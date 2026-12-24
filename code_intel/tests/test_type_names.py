@@ -40,7 +40,7 @@ def test_a_dotted_base_on_a_first_party_package_is_the_class_it_re_exports(tmp_p
 
 def test_a_dotted_base_on_a_first_party_module_is_its_class(tmp_path: Path) -> None:
     shop = "import stock.other\n\n\n" + BASKET.format(base="stock.other.Cart")
-    assert _bases(tmp_path, shop) == set()  # ``a.b.C``: call tracing names no class there either; unknown, no edge
+    assert _bases(tmp_path, shop) == {"stock/other.py:Cart:Class"}
     shop = "from stock import other\n\n\n" + BASKET.format(base="other.Cart")
     assert _bases(tmp_path / "from", shop) == {"stock/other.py:Cart:Class"}
 

@@ -320,7 +320,7 @@ def test_a_search_that_git_cannot_run_is_an_error_and_not_no_use(tmp_path):
 
 
 class NoFiles:
-    def query(self, cypher, params=None):
+    def query(self, sql, params=None):
         return []
 
 
@@ -515,8 +515,8 @@ def test_what_the_symbols_do_not_show_is_said(tmp_path, capsys, core, note):
 
 def test_a_removed_typescript_function_is_named_where_it_is_still_used(tmp_path):
     class NoGraph:
-        def query(self, cypher, params=None):
-            return [["src/a.ts"], ["src/b.ts"]] if "'File'" in cypher else []
+        def query(self, sql, params=None):
+            return [["src/a.ts"], ["src/b.ts"]] if "'File'" in sql else []
 
     root = tmp_path / "repo"
     write_repo(
@@ -540,8 +540,8 @@ def test_a_name_that_no_typescript_file_declares_any_more_may_be_the_platforms(t
     """``fetch`` has another definition in every browser. That ``grab`` has none, no file of the project says."""
 
     class Graph:
-        def query(self, cypher, params=None):
-            return [["src/a.ts"]] if "'File'" in cypher else []
+        def query(self, sql, params=None):
+            return [["src/a.ts"]] if "'File'" in sql else []
 
     root = tmp_path / "repo"
     use = f"export function load() {{ return {name}('x'); }}\n"

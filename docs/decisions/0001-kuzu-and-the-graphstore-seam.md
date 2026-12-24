@@ -1,6 +1,6 @@
 # 0001. Kuzu as the embedded graph store, behind a GraphStore seam
 
-**Status:** Kuzu: Accepted. GraphStore seam: Proposed.
+**Status:** Kuzu: Accepted, until [0155](0155-the-graph-is-stored-in-sqlite.md) replaced it. GraphStore seam: it came with 0155.
 
 ## Context
 

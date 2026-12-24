@@ -17,6 +17,7 @@ from typing import Any
 
 from code_intel.advanced.resolve import NodeInfo
 from code_intel.advanced.tests_for import file_id, is_fixture, is_rust_test, is_test_case
+from code_intel.db import LINKS, among
 from code_intel.dispatch import StoredFits, called_through
 from code_intel.mcp.formatting import format_places, qualified_name_of, stable_key
 from code_intel.mcp.serving import DECORATORS, METADATA, ServingGraph
@@ -39,6 +40,8 @@ _DEFAULT_TEST_FILES = 10
 MAX_CALLEE_DEPTH = 3
 _CALLEES_SHOWN = 30
 _CODE_LINES = 3
+#: What an answer without a user says of the risk. No graph knows every call.
+UNSEEN = "Risk unknown, not zero: calls through dynamic dispatch, callbacks, reflection, strings or code outside this index are not seen."
 
 
 def _n(count: int, word: str) -> str:
@@ -75,7 +78,7 @@ def _more_callers_beyond(adapter: Any, frontier: list[str], seen: set[str]) -> b
         return adapter.more_callers(frontier, seen)
     frontier = [*frontier, *called_through(frontier, StoredFits(adapter))]
     rows = adapter.query(
-        "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type = 'CALLS' RETURN DISTINCT c.id",
+        f"SELECT DISTINCT a.id FROM {LINKS} WHERE b.id {among('ids')} AND r.type = 'CALLS'",
         {"ids": frontier},
     )
     return any(r[0] not in seen for r in rows)
@@ -136,10 +139,7 @@ def format_impact_answer(
     parts: list[str] = [staleness_header] if staleness_header else []
     if not affected:
         parts.append(f"## Changing `{target}` [{loc}]: no callers found\n")
-        parts.append(
-            "Risk unknown, not zero: calls through dynamic dispatch, callbacks, reflection, strings or code outside "
-            "this index are not seen. Check with `grep -rn` before assuming it is safe."
-        )
+        parts.append(f"{UNSEEN} Check with `grep -rn` before assuming it is safe.")
         return "\n".join(parts)
 
     held = f"{_n(len(cases), 'test')} in {_n(len({s['file_path'] for s in cases}), 'file')}"

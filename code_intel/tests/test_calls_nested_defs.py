@@ -99,11 +99,11 @@ def test_a_registered_closure_lives_with_its_owner(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("flow", "via"), [(FLOW, "REFERENCES"), (ONLY_REGISTERED, "DEFINES")], ids=["returned", "only registered"])
 def test_impact_on_a_callee_names_the_nested_def_then_its_owner(tmp_path: Path, flow: str, via: str) -> None:
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.mcp.tools.impact import _batch_bfs
 
     g = _graph(tmp_path / "repo", flow=flow)
-    adapter = KuzuAdapter(tmp_path / "impact.db")
+    adapter = GraphStore(tmp_path / "impact.db")
     adapter.init_db()
     adapter.bulk_load(g)
     affected = {s["id"]: s for syms in _batch_bfs(adapter, "shop/cart.py:format_receipt:Function", max_depth=3).values() for s in syms}
@@ -112,14 +112,14 @@ def test_impact_on_a_callee_names_the_nested_def_then_its_owner(tmp_path: Path, 
 
 
 def test_served_impact_follows_a_nested_def_like_the_database(tmp_path: Path) -> None:
-    """The in-memory snapshot the MCP server answers from applies the same nested-def rule as the Kuzu query."""
-    from code_intel.db import KuzuAdapter
+    """The in-memory snapshot the MCP server answers from applies the same nested-def rule as the query of the store."""
+    from code_intel.db import GraphStore
     from code_intel.mcp.serving import ServingGraph
     from code_intel.mcp.tools.impact import _batch_bfs, format_impact
     from code_intel.mcp.tools.impact_answer import format_impact_answer
 
     g = _graph(tmp_path / "repo", flow=ONLY_REGISTERED)
-    with KuzuAdapter(tmp_path / "served.db") as db:
+    with GraphStore(tmp_path / "served.db") as db:
         db.init_db()
         db.bulk_load(g)
         snap = ServingGraph(db)

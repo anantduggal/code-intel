@@ -23,7 +23,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.references import NAMED, declares, is_script, names_read, places_of, shared_lines
 from pipeline.source import read_source
-from pipeline.symbol_names import by_turn
+from pipeline.symbol_names import DefinitionIds, by_turn
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_files import frontend_files
@@ -189,6 +189,11 @@ def _find_inner_function(args_node: Any) -> Any | None:
 # ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
+
+
+def tree_of(path: str, source: bytes) -> Tree:
+    """The syntax tree of one file, as a build reads it."""
+    return parse_ts(Parser(TS_LANGUAGE if Path(path).suffix in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE), source)
 
 
 def parse_ts_repo(
@@ -606,12 +611,15 @@ def _build_class_node(
     # Extract methods from class body
     methods: list[Node] = []
     method_edges: list[Edge] = []
+    ids = DefinitionIds(file_path)
     body_node = cls_node.child_by_field_name("body")
     if body_node:
         for member in body_node.children:
             if member.type == "method_definition" or _field_function(member) is not None:
                 method = _build_method_node(member, source, file_path, cls_name, meta_base)
                 if method:
+                    symbol = method.id[len(file_path) + 1 :].removesuffix(f":{NodeKind.METHOD}")
+                    method.id, method.qualified_name = ids.add(symbol, NodeKind.METHOD, method.qualified_name)  # `get`, `set` and `static` share names
                     methods.append(method)
                     method_edges.append(
                         Edge(source_id=cls_node_obj.id, target_id=method.id, type=EdgeType.DEFINES)
@@ -655,6 +663,8 @@ def _build_method_node(
     method_meta["is_static"] = is_static
     if name_node.type == "private_property_identifier" or any(c.type == "accessibility_modifier" and c.text == b"private" for c in method_node.children):
         method_meta["private"] = True  # only the class itself can use it
+    if (accessor := next((c.type for c in method_node.children if c.type in ("get", "set")), None)) is not None:
+        method_meta["accessor"] = accessor  # reading or setting the member runs it
 
     return Node(
         id=f"{file_path}:{qualified_method_name}:{NodeKind.METHOD}",
@@ -671,6 +681,9 @@ def _build_method_node(
     )
 
 
+_DECLARED = "alive_declared: its code is written elsewhere"
+
+
 def declared_method(member: Any, source: bytes, owner: Node) -> Node:
     """The Method node of a member that is a function by its declaration alone: a field with a function type
     (``get!: Handler``) or a method of an interface or an abstract class."""
@@ -679,8 +692,13 @@ def declared_method(member: Any, source: bytes, owner: Node) -> Node:
     assert node is not None and node.metadata is not None  # a field always has a name
     node.is_test = owner.is_test
     if _field_function(member) is None:
-        node.metadata["dead_code_root"] = "alive_declared: its code is written elsewhere"
+        node.metadata["dead_code_root"] = _DECLARED
     return node
+
+
+def is_declared(method: Node | None) -> bool:
+    """Whether a Method node has no code of its own: one of an interface, or an abstract one."""
+    return method is not None and (method.metadata or {}).get("dead_code_root") == _DECLARED
 
 
 def _build_interface_node(
@@ -1085,7 +1103,7 @@ def _names_every_key(pattern: SyntaxNode | None) -> bool:
     return not any(key.type in ("rest_pattern", "computed_property_name") for key in keys)
 
 
-def _loads_a_whole(load: SyntaxNode, is_require: bool, root: SyntaxNode, source: bytes) -> bool:
+def loads_a_whole(load: SyntaxNode, is_require: bool, root: SyntaxNode, source: bytes) -> bool:
     """The same for ``require("./x")`` and for ``import("./x")``, which gives a promise of the module."""
     value, is_module = load, is_require
     while value.parent is not None and value.parent.type in ("await_expression", *_TRANSPARENT_EXPRESSIONS):
@@ -1155,19 +1173,20 @@ def _extract_loads(loads: Iterable[SyntaxNode], root: SyntaxNode, own_require: b
         module = next((a for a in arguments.named_children if a.type != "comment"), None)
         if module is None or module.type not in ("string", "template_string") or any(c.type == "template_substitution" for c in module.children):
             continue
-        record = {"source": _node_text(module).strip("'\"`"), "specifiers": _taken_from(node, is_require), "type_only": False}
+        record = {"source": _node_text(module).strip("'\"`"), "specifiers": taken_from(node, is_require), "type_only": False}
         record["loaded_by"] = "require" if is_require else "import"
         if not is_require or _runs_later(node):
             record["deferred"] = True
-        out.append({**record, **_whole(_loads_a_whole(node, is_require, root, source))})
+        out.append({**record, **_whole(loads_a_whole(node, is_require, root, source))})
     return out
 
 
-def _taken_from(load: SyntaxNode, is_require: bool) -> list[dict[str, Any]]:
-    holder = load.parent
+def taken_from(load: SyntaxNode, is_require: bool) -> list[dict[str, Any]]:
+    holder, is_module = load.parent, is_require
     while holder is not None and holder.type in ("await_expression", *_TRANSPARENT_EXPRESSIONS):
+        is_module |= holder.type == "await_expression"
         holder = holder.parent
-    if holder is None:
+    if holder is None or not is_module:  # ``import("./x").then`` is a member of the promise
         return []
     if holder.type == "member_expression":
         return [{"name": _node_text(holder.child_by_field_name("property")), "type_only": False}]
@@ -1205,6 +1224,8 @@ _NODE_MODULE = ("module", "node:module")
 def replaces_require(root: Any) -> bool:
     """Whether a file has its own top-level ``require``, which then loads no module. One made by Node's
     ``createRequire`` (node:module) does load."""
+    if b"require" not in root.text:  # nearly always
+        return False
     loaders: set[str] = set()
     own = False
     for child in root.named_children:

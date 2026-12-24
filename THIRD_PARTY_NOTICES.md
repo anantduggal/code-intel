@@ -63,17 +63,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## The 3D explorer bundle
+## The explorer's page
 
 - Files: `code_intel/explorer/static/` (built from `code_intel/explorer/frontend/`, whose `package-lock.json` pins
   every version). The bundle contains code from these npm packages, each under its own license; each license text
   is in that package's `LICENSE` file (`npm ci` in the frontend folder installs them).
-- MIT: three, react, react-dom, scheduler, @react-three/fiber, @react-three/drei, three-stdlib,
-  @react-three/postprocessing, d3-force-3d (and its d3 dependencies), radix-ui, clsx, tailwind-merge, zustand,
-  its-fine, suspend-react, tailwindcss (generated CSS).
-- Zlib: postprocessing. ISC: lucide-react. Apache-2.0: class-variance-authority.
-- Fonts (SIL Open Font License 1.1, bundled as woff/woff2 so nothing is fetched at runtime): Inter (latin subset,
-  weights 400-700, via @fontsource/inter) and JetBrains Mono (latin subset, 400/500, via @fontsource/jetbrains-mono).
+- MIT: react, react-dom, scheduler.
+- Font (SIL Open Font License 1.1, bundled as woff2 so nothing is fetched at runtime): JetBrains Mono (latin subset, 400, via
+  @fontsource/jetbrains-mono).
 
 ## github-linguist: which files are lock files
 

@@ -22,14 +22,14 @@ EXIT_AMBIGUOUS = 2
 
 
 def open_graph(db: str) -> Any:
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.freshness.revisions import resolve_graph
 
     db_path = resolve_graph(db)  # the published revision (or the legacy layout)
     if not db_path.exists():
         click.echo(f"Error: no graph at '{db}'. Run `{how_to_build(db)}` first (or pass --db).", err=True)
         sys.exit(1)
-    adapter = KuzuAdapter(db_path)
+    adapter = GraphStore(db_path)
     adapter.init_db(read_only=True)
     return adapter
 

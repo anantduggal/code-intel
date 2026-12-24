@@ -262,3 +262,15 @@ def test_a_base_that_is_outside_whichever_it_is_leaves_the_class_s_own_certain(t
     )
     graph = build_python_graph(tmp_path, {"app.py": app}, dead_code=False)
     assert _links(graph, "app.py:Live.emit") == {"Out.write": 0.8}
+
+
+def test_the_name_before_the_dot_is_the_one_that_the_function_imports(tmp_path):
+    kinds = "class Order:\n    @classmethod\n    def made(cls): ...\n\n\nOld = Order\n"
+    app = "from first import Old\n\n\ndef one(): Old.made()\n\n\ndef two():\n    from second import Old\n    Old.made()\n\n\ndef three(): Old.made()\n"
+    graph = build_python_graph(tmp_path, {"first.py": kinds, "second.py": kinds, "app.py": app}, dead_code=False)
+    used = {
+        e.source_id.split(":")[1]: e.target_id
+        for e in graph.get_edges(edge_type=EdgeType.REFERENCES)
+        if e.target_id.endswith(":Old:Constant")
+    }
+    assert used == {"one": "first.py:Old:Constant", "two": "second.py:Old:Constant", "three": "first.py:Old:Constant"}

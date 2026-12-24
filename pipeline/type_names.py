@@ -62,10 +62,12 @@ class TypeNames:
                 return self._external(text)
             return None if found.endswith(f":{NodeKind.FILE}") else found
 
-        found, unsure = self._classes.ways.answers(target)
-        links = {node_id: MAY_RUN if unsure else 1.0 for node_id in found if node_id is not None}
-        self._classes.reads = self._read.setdefault(user.file_path, set())
+        imports = self._classes.imports
+        outer, imports.own = imports.own, self._classes.own_imports.seen_from(user.id, inside=False)
         try:
+            found, unsure = self._classes.ways.answers(target)
+            links = {node_id: MAY_RUN if unsure else 1.0 for node_id in found if node_id is not None}
+            self._classes.reads = self._read.setdefault(user.file_path, set())
             head, _, name = text.rpartition(".")
             member = self._classes.module_member(self._classes.module_bound(user.file_path, head), name) if head else None
             if member is not None and member.endswith(f":{NodeKind.CONSTANT}"):
@@ -77,6 +79,7 @@ class TypeNames:
                         links.setdefault(cls, MAY_RUN if unsure else links[constant])
         finally:
             self._classes.reads = None
+            imports.own = outer
         return links
 
     def wrapper(self, text: str, file_path: str) -> str | None:

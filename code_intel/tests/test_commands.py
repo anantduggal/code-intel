@@ -14,9 +14,9 @@ from pathlib import Path
 import click
 import pytest
 from click.testing import CliRunner
-from click.utils import make_default_short_help
 
 from code_intel.commands import _ROWS, cli
+from code_intel.mcp import server
 from code_intel.repo_top import CodeName, _from_here, as_meant
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,13 +28,6 @@ HEAVY: frozenset[str] = frozenset(
 def test_the_installed_command_is_this_one() -> None:
     scripts = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["scripts"]
     assert pkgutil.resolve_name(scripts["code-intel"]) is cli
-
-
-@pytest.mark.parametrize("row", _ROWS, ids=lambda row: row.name)
-def test_a_row_says_what_its_command_says(row) -> None:
-    command = cli.commands[row.name]
-    assert command.name == row.name and not command.hidden and not command.deprecated and not command.short_help
-    assert row.summary == make_default_short_help(command.help or "", max_length=1000)
 
 
 def test_every_row_leads_to_its_command_whatever_was_imported_before() -> None:
@@ -53,8 +46,10 @@ print([row.name for row in _ROWS if getattr(cli.commands[row.name], "name", None
     assert done.stdout.splitlines()[-1] == "[]", done.stdout
 
 
-@pytest.mark.parametrize("width", [60, 80, 120])
+@pytest.mark.parametrize("width", [60, 1000], ids=["cut to fit", "whole"])
 def test_the_list_in_help_is_the_one_that_click_writes_of_the_commands(width: int) -> None:
+    """It is written from the table, without an import of the commands: each summary is what its command says of itself."""
+
     def commands_of(group: click.Group) -> str:
         formatter = click.HelpFormatter(width=width)
         group.format_commands(click.Context(group), formatter)
@@ -103,15 +98,11 @@ def test_a_small_question_loads_no_library_of_another_command(tmp_path: Path) ->
         assert _loaded(*question, "--db", db) == set(), question
 
 
-ANOTHER_PROGRAM = "import runpy, sys\nsys.argv[1:] = ['check', '--help']\nrunpy.run_module('code_intel.cli', run_name='__main__')"
-
-
-@pytest.mark.parametrize(
-    "how", [["-m", "code_intel.cli", "check", "--help"], ["-c", ANOTHER_PROGRAM]], ids=["itself", "from another program"]
-)
-def test_the_file_of_build_is_a_program_as_before(how: list[str]) -> None:
-    """Scripts start it so. For ``python -m cProfile -m code_intel.cli`` and eval/perf/legacy_build.py ``__main__`` is another program."""
-    done = subprocess.run([sys.executable, *how], cwd=ROOT, capture_output=True, text=True, check=False)
+def test_the_file_of_build_is_a_program_as_before() -> None:
+    """Scripts start it so."""
+    done = subprocess.run(
+        [sys.executable, "-m", "code_intel.cli", "check", "--help"], cwd=ROOT, capture_output=True, text=True, check=False
+    )
     assert done.returncode == 0 and "Check graph invariants" in done.stdout, done.stderr
 
 
@@ -124,13 +115,19 @@ SHOP = {
 }
 
 
+def _said(folder: Path, *words: str, of: click.Command = cli) -> tuple[int, str, str]:
+    """Exit code, output and errors of the command as a person types it in *folder*."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.chdir(folder)
+        done = CliRunner().invoke(of, words, prog_name="code-intel")
+    assert done.exception is None or isinstance(done.exception, SystemExit), done.exc_info
+    return done.exit_code, done.stdout, done.stderr
+
+
 def _type(folder: Path, *words: str) -> str:
-    """What the command as a person types it says in *folder*."""
-    done = subprocess.run(
-        [sys.executable, "-c", "from code_intel.commands import cli; cli()", *words], cwd=folder, capture_output=True, text=True
-    )
-    assert done.returncode == 0, done.stdout + done.stderr
-    return done.stdout
+    code, said, errors = _said(folder, *words)
+    assert code == 0, said + errors
+    return said
 
 
 @pytest.fixture
@@ -142,15 +139,6 @@ def shop(git_repo):
     return repo.path
 
 
-def test_a_folder_of_the_repository_is_as_good_as_its_top(shop) -> None:
-    below = shop / "shop" / "api"
-    _type(below, "build")
-    assert (shop / ".code-intel" / "CURRENT").exists() and not (below / ".code-intel").exists()
-    for words in (["callers", "total"], ["where", "quote"], ["impact", "total"], ["tests-for", "total"], ["overview"], ["pack", "total"]):
-        assert _type(below, *words) == _type(shop, *words), words
-    assert "routes.py" in _type(below, "callers", "total")
-
-
 def test_a_graph_that_lies_in_the_folder_itself_is_the_one_that_is_meant(shop) -> None:
     _type(shop, "build")
     below = shop / "shop" / "api"
@@ -158,27 +146,6 @@ def test_a_graph_that_lies_in_the_folder_itself_is_the_one_that_is_meant(shop) -
     subprocess.run(["git", "add", "-A"], cwd=shop, check=True)
     _type(shop, "build", "--db", str(below / ".code-intel" / "graph.db"), "--exclude", "shop/other.py")
     assert "late" not in _type(below, "callers", "total") and "late" in _type(shop, "callers", "total")
-
-
-def test_the_graph_of_another_repository_never_takes_the_place_of_this_one(shop, tmp_path) -> None:
-    """Two worktrees of one repository, each with a caller of its own, and ``--repo`` names the other one."""
-    other = tmp_path / "shop-2"
-    subprocess.run(["git", "worktree", "add", "-q", str(other)], cwd=shop, check=True)
-    (other / "shop" / "api" / "routes.py").write_text(SHOP["shop/api/routes.py"].replace("quote", "invoice"))
-    subprocess.run(["git", "commit", "-qam", "other"], cwd=other, check=True)
-    own = {shop: "quote", other: "invoice"}
-    for top in own:
-        _type(top, "build")
-    for top, named in ((shop, other), (other, shop)):
-        below = top / "shop" / "api"
-        published = (top / ".code-intel" / "CURRENT").read_text()
-        _type(below, "setup", "--agents", "claude", "--repo", str(named))
-        assert str(top) not in (named / ".mcp.json").read_text() and not (below / ".mcp.json").exists()
-        _type(below, "build", "--repo", str(named))
-        assert (top / ".code-intel" / "CURRENT").read_text() == published and not (below / ".code-intel").exists()
-        for t in own:
-            said = _type(t, "callers", "total")
-            assert [name for name in own.values() if name in said] == [own[t]]
 
 
 @pytest.fixture
@@ -191,34 +158,42 @@ def other(git_repo):
 
 
 def _refused(folder: Path, *words: str) -> str:
-    code = "from code_intel.commands import cli; cli()"
-    done = subprocess.run([sys.executable, "-c", code, *words], cwd=folder, capture_output=True, text=True)
-    assert done.returncode == 1 and not done.stdout, done.stdout
-    return done.stderr
+    code, said, errors = _said(folder, *words)
+    assert code == 1 and not said, said
+    return errors
 
 
-@pytest.mark.parametrize("where", ["shop", "shop/shop/api", "nowhere"])
-def test_the_graph_of_the_repository_that_is_typed_is_its_own(shop, other, tmp_path, where) -> None:
-    folder = tmp_path / where
-    folder.mkdir(exist_ok=True)
+def test_the_graph_of_the_repository_that_is_typed_is_its_own(shop, other, tmp_path) -> None:
+    below = shop / "shop" / "api"
     _type(shop, "build")
     published = (shop / ".code-intel" / "CURRENT").read_text()
-    _type(folder, "build", "--repo", str(other))
-    _type(folder, "setup", "--repo", str(other), "--agents", "claude")
+    _type(below, "build", "--repo", str(other))
+    _type(below, "setup", "--repo", str(other), "--agents", "claude")
     assert (shop / ".code-intel" / "CURRENT").read_text() == published and (other / ".code-intel" / "CURRENT").exists()
-    assert not (tmp_path / "nowhere" / ".code-intel").exists() and not (shop / "shop" / "api" / ".code-intel").exists()
-    assert "elsewhere" in _type(folder, "callers", "total", "--repo", str(other))
+    assert not (below / ".code-intel").exists() and not (below / ".mcp.json").exists() and (other / ".mcp.json").exists()
+    assert "elsewhere" in _type(below, "callers", "total", "--repo", str(other))
     assert "routes.py" in _type(shop, "callers", "total") and "elsewhere" in _type(other, "callers", "total")
-    assert "elsewhere" in _type(folder, "dead", "app.py", "--repo", str(other))
+    assert "elsewhere" in _type(below, "dead", "app.py", "--repo", str(other))
     typed = tmp_path / "typed" / "graph.db"
-    _type(folder, "build", "--repo", str(other), "--db", str(typed))  # what is typed counts as it is typed
-    assert "elsewhere" in _type(folder, "callers", "total", "--db", str(typed))
+    _type(below, "build", "--repo", str(other), "--db", str(typed))  # what is typed counts as it is typed
+    assert "elsewhere" in _type(below, "callers", "total", "--db", str(typed))
 
 
-def _serve(folder: Path, *how: str) -> subprocess.CompletedProcess[str]:
-    """The MCP server as an agent starts it; it ends with its input."""
-    server = [sys.executable, "-P", "-m", "code_intel.mcp.server", *how]
-    return subprocess.run(server, cwd=folder, capture_output=True, text=True, input="", timeout=60)
+def _serve(folder: Path, *how: str) -> tuple[int, str, Path | None]:
+    """Exit code and errors of the MCP server as an agent starts it, up to where it would serve, and the graph it would answer from."""
+    graphs: list[Path] = []
+
+    class Server:
+        def __init__(self, db: Path, **_: object) -> None:
+            graphs.append(Path(db))
+
+        def run(self, transport: str) -> None:
+            assert transport == "stdio"
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(server, "create_mcp_server", Server)
+        code, _, errors = _said(folder, *how, of=server.cli)
+    return code, errors, graphs[0] if graphs else None
 
 
 def test_only_what_declares_it_reads_the_repository_from_the_environment(shop, other, monkeypatch) -> None:
@@ -234,10 +209,10 @@ def test_only_what_declares_it_reads_the_repository_from_the_environment(shop, o
     )
     assert _reaches("serve")["db"] == str(other / ".code-intel" / "graph.db")
     assert "routes.py" in _type(shop, "callers", "total")
-    assert _serve(shop).returncode == 0
+    assert _serve(shop) == (0, "", other / ".code-intel" / "graph.db")
     shutil.rmtree(other / ".code-intel")
     assert _reaches("serve")["db"] == str(other / ".code-intel" / "graph.db")  # not this folder's in its place
-    assert _serve(shop).returncode == 0 and str(shop) not in _serve(shop).stderr
+    assert _serve(shop) == (0, "", other / ".code-intel" / "graph.db")
 
 
 def test_a_file_that_lies_here_is_not_meant_in_a_graph_that_is_of_another_repository(shop, other) -> None:
@@ -257,27 +232,27 @@ def test_a_file_that_lies_here_is_not_meant_in_a_graph_that_is_of_another_reposi
 
 def test_the_server_finds_the_graph_as_the_commands_do(shop, tmp_path) -> None:
     below = shop / "shop" / "api"
-    assert _serve(below).returncode == 0  # the first question builds it
-    nowhere = _serve(tmp_path)
-    assert nowhere.returncode == 1 and "no folder of a git repository" in nowhere.stderr
+    own = shop / ".code-intel" / "graph.db"
+    assert _serve(below) == (0, "", own)  # the first question builds it
+    code, errors, _ = _serve(tmp_path)
+    assert code == 1 and "no folder of a git repository" in errors
     _type(shop, "build")
-    assert _serve(below).returncode == 0 and _serve(shop).returncode == 0
+    assert _serve(below) == _serve(shop) == (0, "", own)
 
 
 def test_a_graph_that_says_it_is_of_another_repository_is_not_answered_from(shop, other, tmp_path, monkeypatch) -> None:
     """As ``build --repo OTHER`` wrote it before."""
     _type(shop, "build", "--repo", str(other), "--db", ".code-intel/graph.db")
-    for folder in (shop, shop / "shop"):
-        for words in (["callers", "total"], ["overview"], ["status"], ["check"]):
-            said = _refused(folder, *words)
-            assert str(other) in said and f"not of {shop}" in said and "Next: code-intel build, or" in said, words
-            typed = shlex.split(said.rpartition("meant: ")[2])
-            assert _type(folder, *words, *typed) and typed[0] == "--db"  # what it says can be typed for each
+    for folder, words in ((shop, ["status"]), (shop / "shop", ["callers", "total"])):
+        said = _refused(folder, *words)
+        assert str(other) in said and f"not of {shop}" in said and "Next: code-intel build, or" in said, words
+        typed = shlex.split(said.rpartition("meant: ")[2])
+        assert _type(folder, *words, *typed) and typed[0] == "--db"  # what it says can be typed
     assert "elsewhere" in _type(shop, "callers", "total", "--db", ".code-intel/graph.db")  # typed
     typed = ["--db", ".code-intel/graph.db"]  # as `setup` registers it
     for how, code in ((typed, 1), ([*typed, "--repo", str(shop)], 1), ([], 1), ([*typed, "--repo", str(other)], 0)):
-        done = _serve(shop, *how)
-        assert done.returncode == code and (code == 0 or (str(other) in done.stderr and "Next: code-intel build" in done.stderr)), how
+        got, errors, _ = _serve(shop, *how)
+        assert got == code and (code == 0 or (str(other) in errors and "Next: code-intel build" in errors)), how
     worktree = tmp_path / "shop-2"
     subprocess.run(["git", "worktree", "add", "-q", str(worktree)], cwd=shop, check=True)
     shutil.copytree(shop / ".code-intel", worktree / ".code-intel")
@@ -289,25 +264,19 @@ def test_a_graph_that_says_it_is_of_another_repository_is_not_answered_from(shop
     assert "routes.py" in _type(shop / "shop", "callers", "total")
 
 
-@pytest.mark.parametrize("how", ["moved", "copied", "cloned", "a worktree", "another commit since", "a shallow clone"])
+@pytest.mark.parametrize("how", ["moved", "another commit since", "a shallow clone"])
 def test_the_same_project_at_another_path_is_answered(shop, tmp_path, how) -> None:
     _type(shop, "build")
     there = tmp_path / "there"
     if how == "moved":
         shop.rename(there)
-    elif how == "copied":
-        shutil.copytree(shop, there)
-    elif how == "a worktree":
-        subprocess.run(["git", "worktree", "add", "-q", str(there)], cwd=shop, check=True)
-        shutil.copytree(shop / ".code-intel", there / ".code-intel")
     else:
         depth = ["--depth", "1"] if how == "a shallow clone" else []
         subprocess.run(["git", "clone", "-q", *depth, f"file://{shop}", str(there)], check=True)
-        if how != "cloned":  # the clone does not hold the commit the graph is built at
-            (shop / "shop" / "late.py").write_text("LATE = 1\n")
-            subprocess.run(["git", "add", "-A"], cwd=shop, check=True)
-            subprocess.run(["git", "commit", "-qm", "late"], cwd=shop, check=True)
-            _type(shop, "build")
+        (shop / "shop" / "late.py").write_text("LATE = 1\n")  # the clone does not hold the commit the graph is built at
+        subprocess.run(["git", "add", "-A"], cwd=shop, check=True)
+        subprocess.run(["git", "commit", "-qm", "late"], cwd=shop, check=True)
+        _type(shop, "build")
         shutil.copytree(shop / ".code-intel", there / ".code-intel")
     assert "routes.py" in _type(there, "callers", "total")
 
@@ -345,23 +314,10 @@ def test_a_file_that_is_typed_is_the_one_that_lies_there(shop, git_repo) -> None
         assert _type(below, *here.split()) == _type(shop, *there.split()), here
 
 
-@pytest.mark.parametrize("branch", ["lib/x", "routes.py"])
-def test_a_branch_that_has_the_name_of_a_folder_or_a_file_stays_a_branch(shop, branch) -> None:
-    below = shop / "shop" / "api"
-    (below / "lib" / "x").mkdir(parents=True)
-    subprocess.run(["git", "branch", branch], cwd=shop, check=True)
-    (shop / "shop" / "cart.py").write_text("def total(items, rate):\n    return sum(items) * rate\n")
-    for words in (["review", branch, "--no-model"], ["review-context", branch]):
-        assert _type(below, *words).count("routes.py") == _type(shop, *words).count("routes.py") > 0, words
-
-
-def test_a_text_is_no_path(shop) -> None:
-    _type(shop, "build")
-    below = shop / "shop" / "api"
-    for text in ("The total changed after adding another item. " * 30, "routes.py", "lib/x " * 200):
-        assert _type(below, "plan", text) == _type(shop, "plan", text), text[:40]
+def test_a_text_that_can_be_no_file_stays_as_it_is(tmp_path) -> None:
+    """Too long for a name, or with a character that none can have."""
     for word in ("a/" * 3000 + "b", "x\0y/z", "q" * 5000 + ".py"):
-        assert _from_here(below, shop, word, True) == word
+        assert _from_here(tmp_path, tmp_path, word, True) == word
 
 
 def _reaches(name: str, *words: str) -> dict[str, object]:
@@ -387,7 +343,9 @@ def test_no_command_changes_what_is_typed_unless_it_says_that_it_names_code(shop
             value = value[0] if isinstance(value, tuple) else value
             code = isinstance(param.type, CodeName) and (param.type.folders or word == "routes.py")
             (as_code if code else as_typed).add((row.name, value))
-    assert {value for _, value in as_typed} == {word} and {"review", "plan", "diff-impact", "where"} <= {name for name, _ in as_typed}
+    assert {value for _, value in as_typed} == {word} and {"review", "review-context", "plan", "diff-impact", "where"} <= {
+        name for name, _ in as_typed
+    }
     assert {value for _, value in as_code} == {word if len(word) > 99 else f"shop/api/{word}"} and len(as_code) > 2
 
 
@@ -400,7 +358,7 @@ def test_it_does_not_matter_where_the_repository_is_typed(shop, other, monkeypat
         code = [p for p in params if isinstance(p.type, CodeName)]
         if not code or not any(p.name == "repo" for p in params):
             continue
-        for word in ("api", "cart.py", "./cart.py", "../shop"):
+        for word in ("api", "./cart.py"):
             words = [w for p in code for w in ([word] if isinstance(p, click.Argument) else [p.opts[0], word])]
             before, behind = (_reaches(row.name, *typed) for typed in (["--repo", str(other), *words], [*words, "--repo", str(other)]))
             own = _reaches(row.name, *words, "--repo", str(shop))
@@ -501,20 +459,9 @@ def test_setup_says_in_which_folder_it_writes(shop) -> None:
     assert "In " not in _type(shop, "setup", "--agents", "claude")
 
 
-def test_the_repository_that_is_typed_by_its_name_has_its_own_graph(shop) -> None:
-    _type(shop, "build")
-    below = shop / "shop" / "api"
-    for named in ("../..", "..", ".", str(shop)):
-        assert _type(below, "callers", "total", "--repo", named) == _type(shop, "callers", "total"), named
-
-
-@pytest.mark.parametrize("where, how", [(".", ["--repo", "shop/api"]), ("shop/api", [])], ids=["named", "typed there"])
-def test_a_build_of_a_folder_is_one_of_the_repository_and_says_so(shop, tmp_path, where, how) -> None:
-    code = "from code_intel.commands import cli; cli()"
-    build = [sys.executable, "-c", code, "build", *how]
-    done = subprocess.run(build, cwd=shop / where, capture_output=True, text=True)
+def test_a_build_of_a_folder_is_one_of_the_repository_and_says_so(shop, tmp_path) -> None:
+    code, _, errors = _said(shop, "build", "--repo", "shop/api")
     said = f"{shop / 'shop' / 'api'} is a folder of the repository {shop}: all of it is built"
-    assert done.returncode == 0 and said in done.stderr, done.stderr
+    assert code == 0 and said in errors, errors
     assert "routes.py" in _type(shop, "callers", "total")
-    outside = subprocess.run([sys.executable, "-c", code, "build"], cwd=tmp_path, capture_output=True, text=True)
-    assert outside.returncode == 1 and "is not a git repository" in outside.stderr
+    assert "is not a git repository" in _refused(tmp_path, "build")

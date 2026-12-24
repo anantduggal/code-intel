@@ -9,8 +9,8 @@ The server communicates over stdin/stdout using the MCP JSON-RPC protocol.
 Claude Desktop and other MCP clients can connect via this stdio transport.
 
 Intent tools (query_intent, link_doc, query_feature) need the optional ``intent``
-extra (``pip install 'code-intel[intent]'``) and ``PINECONE_API_KEY``; without
-either they are skipped and the core tools still work.
+extra and ``PINECONE_API_KEY``; without either they are skipped, with the reason and the command that adds
+the extra in the log, and the core tools still work.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from code_intel.repo_top import graph_meant, how_to_build, refuse_another, repos
     "--db",
     envvar="CODE_INTEL_DB",
     default=None,
-    help="Path to KuzuDB database directory (env CODE_INTEL_DB; default: the graph of --repo, else of the repository one stands in).",
+    help="Path to the graph database (env CODE_INTEL_DB; default: the graph of --repo, else of the repository one stands in).",
 )
 @click.option(
     "--repo",

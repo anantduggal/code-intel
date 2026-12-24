@@ -15,7 +15,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.api_surface import _unlisted_clients
 from code_intel.tests.differential import Repo, load
@@ -756,7 +756,7 @@ def test_two_requests_on_one_line_that_differ_in_the_host_only(built: KnowledgeG
 
 def _unlisted(db: Path) -> dict[str, dict[str, int]]:
     """What the api_surface tool reads from the database: package -> file -> calls."""
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db(read_only=True)
     try:
         return _unlisted_clients(adapter)

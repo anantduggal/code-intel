@@ -18,7 +18,7 @@ Nondeterminism like this is a cost everywhere answers are compared:
 ## Decision
 
 - **Tools:** one key, `formatting.stable_key`, orders every symbol list: hop distance, then confidence (high first),
-  then path:line, then id. Cypher queries order on the same fields *before* their `LIMIT`.
+  then path:line, then id. Queries order on the same fields *before* their `LIMIT`.
 - **Generated docs (`code-intel docs`):**
   - no timestamps;
   - "recent" is measured from the HEAD commit's date, not the wall clock;

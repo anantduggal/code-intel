@@ -222,6 +222,7 @@ def test_the_semantic_search_note_follows_what_is_missing(monkeypatch):
     import importlib.util
 
     from code_intel.cli import _semantic_search_off_note
+    from code_intel.extras import LOCAL_SEARCH, how_to_add
 
     monkeypatch.setenv("CODE_INTEL_EMBED_MODEL", "off")
     assert _semantic_search_off_note() == ""  # the user turned it off: no nagging
@@ -229,6 +230,6 @@ def test_the_semantic_search_note_follows_what_is_missing(monkeypatch):
     assert "Next: code-intel models list" in _semantic_search_off_note()
     monkeypatch.delenv("CODE_INTEL_EMBED_MODEL")
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
-    assert "Next: pip install 'fastembed>=0.10,<0.11' && code-intel models pull" in _semantic_search_off_note()
+    assert f"Next: {how_to_add(LOCAL_SEARCH)} && code-intel models pull" in _semantic_search_off_note()
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
     assert _semantic_search_off_note().endswith("Next: code-intel models pull")

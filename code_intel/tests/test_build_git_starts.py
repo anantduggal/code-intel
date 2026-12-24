@@ -10,7 +10,7 @@ from click.testing import CliRunner
 
 from code_intel import cli
 from code_intel.constants import EdgeType
-from code_intel.freshness import current, refresh
+from code_intel.freshness import ask, current, refresh
 from code_intel.freshness.revisions import RevisionStore
 from code_intel.tests.conftest import GitRepo
 from code_intel.tests.differential import build, load, load_search, stored_db_diff
@@ -60,13 +60,32 @@ def test_one_committed_edit_starts_git_at_most_seven_times(tmp_path: Path, monke
     with monkeypatch.context() as patch:
         patch.setattr(subprocess, "Popen", observe)
         said = build(repo.path, db, incremental=True)
-        assert "Writing KuzuDB..." in said and "Incremental build complete" in said, said
+        assert "Writing the database..." in said and "Incremental build complete" in said, said
         assert len(started) <= 7, started
         started.clear()
         assert "Nothing changed" in build(repo.path, db, incremental=True)
         assert "log" not in started
 
     _check_published(repo, db, head)
+
+
+def test_the_comparison_before_an_answer_asks_git_once_for_each_thing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Where a question waits only for some languages the commit makes no difference."""
+    repo, db = _project(tmp_path), tmp_path / "state" / "graph.db"
+    repo.write("a.go", "package a\n\nfunc A() {}\n")
+    repo.commit("one more")
+    build(repo.path, db, incremental=False)
+    started: list[str] = []
+    popen = subprocess.Popen
+
+    def observe(argv, *args, **kwargs):
+        started.append(argv[1])
+        return popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(ask, "_look", lambda *args: None)  # what is noted for the next question asks for itself
+    monkeypatch.setattr(subprocess, "Popen", observe)
+    assert ask.up_to_date(db) == RevisionStore(db.parent).database()
+    assert started == ["status", "ls-files", "ls-files"]
 
 
 def _check_revision(repo: GitRepo, db: Path, head: str) -> None:
