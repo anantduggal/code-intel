@@ -2,13 +2,14 @@
 
 ``Signature.parse`` reads the parameter text the parser stored on a node (``Node.parameters``); ``CallSite``
 reads one call expression with :mod:`ast`. ``bind`` applies Python's own binding rules and returns the reasons
-a call would raise ``TypeError`` (an empty list means it binds). Anything it cannot see (``*args`` / ``**kwargs``
-spread at the call site) makes it say nothing rather than guess.
+a call would raise ``TypeError`` (an empty list means it binds). What a spread (``*args`` / ``**kwargs``) holds nobody sees at the
+call site, so there it says only what nothing in it could mend.
 """
 
 from __future__ import annotations
 
 import ast
+import warnings
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -43,8 +44,10 @@ class Signature:
         if not t.startswith("("):
             t = f"({t})"
         try:
-            mod = ast.parse(f"def _f{t}: pass")
-        except SyntaxError:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)  # of an invalid escape in a default
+                mod = ast.parse(f"def _f{t}: pass")
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
             return None
         fn = mod.body[0]
         if not isinstance(fn, ast.FunctionDef):
@@ -119,14 +122,17 @@ class CallSite:
 
 
 def bind(sig: Signature, call: CallSite) -> list[str]:
-    """Reasons *call* would not bind to *sig* (Python's rules); [] when it binds or cannot be told."""
+    """Reasons *call* would not bind to *sig* (Python's rules); [] when it binds, or would with something in its spreads.
+
+    A ``*`` fills the places after the arguments that are written, one after the other: it stops at one that a keyword fills. A ``**``
+    fills by name, so never a positional-only parameter; that one's name, written as a keyword, goes to ``**kwargs`` where there is one."""
     problems: list[str] = []
     positional = sig.positional
     names = {p.name: p for p in sig.params if p.kind in ("pos", "kwonly")}
     posonly = {p.name for p in sig.params if p.kind == "posonly"}
-    if not call.star and call.n_positional > len(positional) and not sig.has_varargs:
+    if call.n_positional > len(positional) and not sig.has_varargs:
         problems.append(f"takes {len(positional)} positional argument(s) but {call.n_positional} were given")
-    bound = {p.name for p in positional[: call.n_positional]} if not call.star else set()
+    bound = {p.name for p in positional[: call.n_positional]}
     for kw in call.keywords:
         if kw in names:
             if kw in bound:
@@ -137,10 +143,13 @@ def bind(sig: Signature, call: CallSite) -> list[str]:
                 problems.append(f"positional-only argument '{kw}' passed by keyword")
             else:
                 problems.append(f"got an unexpected keyword argument '{kw}'")
-    if call.star or call.dstar:
-        return [p for p in problems if "unexpected keyword" in p]  # only what a spread cannot fix
+    by_star = set()
+    for p in positional[call.n_positional :] if call.star else ():
+        if p.name in bound:
+            break
+        by_star.add(p.name)
     for p in sig.params:
-        if p.has_default or p.kind in ("varargs", "varkw") or p.name in bound:
+        if p.has_default or p.kind in ("varargs", "varkw") or p.name in bound or p.name in by_star or (call.dstar and p.kind != "posonly"):
             continue
         problems.append(f"missing required {'keyword-only ' if p.kind == 'kwonly' else ''}argument '{p.name}'")
     return problems

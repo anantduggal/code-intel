@@ -19,7 +19,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.package_names import ProjectFolders, TestNames
 from pipeline.parse_cache import cached_parse
-from pipeline.py_declared_types import class_attr_types, name_text, names_set_by, other_names, return_annotation, scope_statements
+from pipeline.py_declared_types import class_attributes, name_text, names_set_by, other_names, return_annotation, scope_statements
 from pipeline.py_imports import typing_name
 from pipeline.py_recover import Gap, recovered
 from pipeline.repo_files import noted
@@ -421,9 +421,11 @@ def _build_class_node(
 
     # Build metadata (always includes base_classes, enriched for Pydantic/dataclass)
     metadata = _extract_class_metadata(cls_node, decorators, bases)
-    attr_types = class_attr_types(cls_node, full_cls_name)  # declared receiver types for the call tracer
+    attr_types, attr_names = class_attributes(cls_node, full_cls_name)  # declared receiver types for the call tracer
     if attr_types:
         metadata["attr_types"] = attr_types
+    if attr_names:
+        metadata["attr_names"] = attr_names
 
     cls_node_obj = Node(
         id=f"{file_path}:{full_cls_name}:{NodeKind.CLASS}",

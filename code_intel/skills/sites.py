@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, NodeKind
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import places_at
@@ -364,8 +364,14 @@ class _Edges:
             f"SELECT a.id, a.file_path, r.metadata, r.confidence, r.type, b.id, a.is_test FROM {LINKS} "
             # The symbols first: asked of the two ends of a link in one condition, SQLite walks through every link there is.
             f"WHERE r.target IN (SELECT num FROM CodeNode WHERE name {among('names')} OR id = :id) AND r.type {among('types')} "
-            "ORDER BY a.id, r.type",
-            {"names": names or [target.name], "id": target.id, "types": [*DEPENDENT_EDGES, *ASIDE_EDGES]},
+            # What a value can be by its use alone settles no line: the reader decides what it is.
+            "AND coalesce(json_extract(r.metadata, '$.resolution_tier'), '') <> :guess ORDER BY a.id, r.type",
+            {
+                "names": names or [target.name],
+                "id": target.id,
+                "types": [*DEPENDENT_EDGES, *ASIDE_EDGES],
+                "guess": USED_ON_VALUE,
+            },
         )
         by_symbol = partial(defaultdict, set)
         edges = cls(

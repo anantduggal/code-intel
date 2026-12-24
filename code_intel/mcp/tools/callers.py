@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, NodeKind
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, MAY_RUN, RUNS, NodeKind
 from code_intel.db import GraphStore, among
 from code_intel.graph import CONFIDENT
 from code_intel.mcp.code import Source, cut
@@ -120,7 +120,9 @@ def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, roo
     if is_field:
         lines = [f"## Field {ref}: {_how_many(running, 'WRITES', 'set')}, {_how_many(running, 'READS', 'read')}\n"]
     else:
-        lines = [f"## Callers of {ref}{inside}: {len(running)}\n"]
+        may_call = sum(any(row["via"] in RUNS for row in rows) and all(row["confidence"] <= MAY_RUN for row in rows) for rows in running)
+        count = f"{len(running)}, {may_call} of them only may call it" if may_call else f"{len(running)}"
+        lines = [f"## Callers of {ref}{inside}: {count}\n"]
     if not running and not moved and not is_field:
         lines.append(
             "The graph has no call of it." if text.name else "No calls to it were found in the indexed code (dynamic calls are not seen)."

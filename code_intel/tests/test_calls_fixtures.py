@@ -8,7 +8,7 @@ from collections.abc import Callable
 
 import pytest
 
-from code_intel.constants import EdgeType
+from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph
@@ -106,7 +106,6 @@ NO_FIXTURE = {
     "values from parametrize": CART + TEST.replace("def test_it", '@pytest.mark.parametrize("n, cart", [(1, 2)])\ndef test_it'),
     "values from parametrize, as a list": CART + TEST.replace("def test_it", '@pytest.mark.parametrize(["cart"], [(2,)])\ndef test_it'),
     "a parameter with a default": CART + TEST.replace("(cart)", "(cart=None)"),
-    "a helper that no test runner calls": CART + TEST.replace("test_it", "helper"),
     "a mock from patch": CART + "\n\n@patch('shop.make')\ndef test_it(cart):\n    cart.total()\n",
     "a mock from patch.object": CART + "\n\n@mock.patch.object(shop, 'make')\ndef test_it(cart):\n    cart.total()\n",
     "a mock in a method": CART + "\n\nclass TestShop:\n    @patch('shop.make')\n    def test_it(self, cart):\n        cart.total()\n",
@@ -127,7 +126,14 @@ NO_FIXTURE = {
 @pytest.mark.parametrize("code", NO_FIXTURE.values(), ids=NO_FIXTURE)
 def test_any_other_parameter_stays_unknown(tmp_path, code):
     graph = build_python_graph(tmp_path, {"shop.py": SHOP, "tests/test_shop.py": TOP + code}, dead_code=False)
-    assert _calls(graph, "helper" if "helper" in code else "test_it") == {}
+    assert _calls(graph) == {}
+
+
+def test_a_helper_that_no_test_runner_calls_is_given_no_fixture(tmp_path):
+    """Whoever calls it hands it what they like: each class that has the method is possible, and none is surer for the fixture of that name."""
+    code = CART + TEST.replace("test_it", "helper")
+    graph = build_python_graph(tmp_path, {"shop.py": SHOP, "tests/test_shop.py": TOP + code}, dead_code=False)
+    assert _calls(graph, "helper") == {"Cart.total": MAY_RUN, "Big.total": MAY_RUN, "Line.total": MAY_RUN}
 
 
 def test_a_file_is_not_parsed_for_a_decorator_that_it_does_not_set(tmp_path, monkeypatch):

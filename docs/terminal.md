@@ -93,8 +93,8 @@ kind     ┃ name         ┃ where             ┃ callers ┃ status ┃ id
 Function │ format_price │ shop/pricing.py:1 │ 1       │ alive  │ shop/pricing.py:format_price:Function
 ```
 
-`callers` lists what calls a symbol, production code first; code that only refers to it (imports it, passes it on,
-extends it) stands in a table of its own. `conf` is the edge's confidence (see [Tiers](#tiers)):
+`callers` lists what calls a symbol, production code first; what only may call it (`conf` 0.60) stands below and is
+counted apart, and code that only refers to it (imports it, passes it on, extends it) stands in a table of its own. `conf` is the edge's confidence (see [Tiers](#tiers)):
 
 ```console
 $ code-intel callers Cart.add_item

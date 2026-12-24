@@ -183,12 +183,14 @@ def _linked(ix: Index, sid: str, direction: str, types: tuple[str, ...]) -> list
 
 
 def callers(ix: Index, symbol: str) -> str:
-    """The functions that call *symbol*, with their files and lines."""
+    """The functions that call *symbol*, with their files and lines, then those that only may call it."""
     sid, why = resolve(ix, symbol)
     if sid is None:
         return why
     rows = _linked(ix, sid, "in", ("CALLS",))
-    return capped([_where(ix, n) for n, _ in rows], f"{_where(ix, sid)}: {len(rows)} callers")
+    may = sorted({e.source_id for e in ix.may_call.get(sid, ())} - {sid, *(n for n, _ in rows)}, key=lambda n: (ix.file_of(n), n))
+    lines = [_where(ix, n) for n, _ in rows] + [f"{_where(ix, n)} may call it: nothing says what its value is" for n in may]
+    return capped(lines, f"{_where(ix, sid)}: {len(rows)} callers" + (f", {len(may)} that may call it" if may else ""))
 
 
 def context(ix: Index, symbol: str, include: list[str] | None = None) -> str:

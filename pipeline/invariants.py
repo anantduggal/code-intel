@@ -30,10 +30,11 @@ from code_intel.graph import KnowledgeGraph
 # "constructor_init": a constructed class to the __init__ it runs (pipeline/call_tracer.py, _add_constructor_inits).
 # "checker": what the language's own type checker says (pipeline/checker.py).
 # "fixture": a test to the fixtures that pytest runs for it (pipeline/py_fixtures.py).
+# "used_on_value": the classes that have everything the code uses on a value without a type (pipeline/used_values.py).
 # A step that adds a new tier registers it here, or `code-intel check` fails every graph that has one.
 CALL_RESOLUTION_TIERS = frozenset(
     {"same_file", "import_resolved", "receiver_method", "override_dispatch", "global_fuzzy", "scip", "test_client",
-     "request", "unwrap", "constructor_init", "checker", "fixture"}
+     "request", "unwrap", "constructor_init", "checker", "fixture", "used_on_value"}
 )
 
 # Node kinds that are not tied to a source file.
