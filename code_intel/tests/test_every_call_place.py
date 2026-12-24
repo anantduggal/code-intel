@@ -96,9 +96,7 @@ def test_callers_names_every_place(repo: Repo) -> None:
     assert "5, 8, 9" in listed["order"] and "13 (2 times)" in listed["quote"] and "17" in listed["once"].split("shop.py:16")[1]
 
 
-@pytest.mark.parametrize(
-    ("tool", "given"), [("callers", {}), ("context", {"include": ["all"]}), ("impact", {}), ("impact", {"include": ["all"]})]
-)
+@pytest.mark.parametrize(("tool", "given"), [("context", {"include": ["all"]}), ("impact", {}), ("impact", {"include": ["all"]})])
 def test_each_tool_names_every_place(repo: Repo, tool: str, given: dict[str, object]) -> None:
     build(repo.path, _db(repo), incremental=False)
     said = _told(repo, tool, symbol="price", **given)
@@ -108,11 +106,11 @@ def test_each_tool_names_every_place(repo: Repo, tool: str, given: dict[str, obj
     assert "at 5, 8, 9" in by_name["order"] and "at 13 (2 times)" in by_name["quote"] and "at 17" in by_name["once"]
 
 
-def test_of_many_places_the_first_are_named_and_all_are_counted(repo: Repo) -> None:
+def test_callers_shows_each_of_many_places(repo: Repo) -> None:
     repo.write("many.py", MANY)
     repo.commit("many")
     build(repo.path, _db(repo), incremental=False)
-    assert "at 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, ... (40 places)" in _told(repo, "callers", symbol="price")
+    assert "".join(f"   {line} | price(x)\n" for line in range(5, 45)) in _told(repo, "callers", symbol="price")
     row = next(r for r in json.loads(_asked(repo, "callers", "price", "--json"))["callers"] if r["name"] == "many")
     assert [line for line, _ in row["called_at"]] == list(range(5, 45))
 
@@ -123,8 +121,10 @@ def test_a_file_that_calls_outside_any_function_has_every_line(repo: Repo) -> No
     build(repo.path, _db(repo), incremental=False)
     row = next(r for r in json.loads(_asked(repo, "callers", "price", "--json"))["callers"] if r["file_path"] == "prices.py")
     assert (row["kind"], row["called_at"]) == ("File", [[3, 6], [4, 7], [7, 7], [7, 18]])
-    for said in (_asked(repo, "callers", "price"), _told(repo, "callers", symbol="price"), _told(repo, "impact", symbol="price")):
+    for said in (_asked(repo, "callers", "price"), _told(repo, "impact", symbol="price")):
         assert any("prices.py" in line and "3, 4, 7 (2 times)" in line for line in said.splitlines()), said
+    lines = "   3 | LOW = price(1)\n   4 | HIGH = price(2)\n   7 | BOTH = price(3) + price(4)\n"
+    assert f". prices.py [prices.py] (File)\n{lines}" in _told(repo, "callers", symbol="price")
 
 
 STORES = """package shop
@@ -168,10 +168,12 @@ def test_a_call_through_an_interface_has_every_line_and_is_only_possible(repo: R
     table = [line for line in _asked(repo, "callers", disk).splitlines() if "stores.go:" in line]
     assert any("Twice" in line and "16 (uncertain), 17 (uncertain)" in line and "through Store.Load" in line for line in table), table
     assert any("Each" in line and "21 (uncertain), 22 (uncertain), 23 " in line for line in table), table
-    for tool in ("callers", "context"):
-        said = _told(repo, tool, symbol=disk, **({"include": ["all"]} if tool == "context" else {}))
-        assert "at 16, 17 (possible, through Store.Load)" in next(line for line in said.splitlines() if "Twice [" in line), said
-        assert "at 21 (uncertain), 22 (uncertain), 23" in next(line for line in said.splitlines() if "Each [" in line), said
+    said = _told(repo, "context", symbol=disk, include=["all"])
+    assert "at 16, 17 (possible, through Store.Load)" in next(line for line in said.splitlines() if "Twice [" in line), said
+    assert "at 21 (uncertain), 22 (uncertain), 23" in next(line for line in said.splitlines() if "Each [" in line), said
+    said = _told(repo, "callers", symbol=disk)
+    assert "Twice [stores.go:15] (Function) (possible, through Store.Load)\n   16 | first := s.Load(1) (uncertain)\n" in said
+    assert "\n   22 | b := r.Load(2) (uncertain)\n   23 | return a + b + d.Load(3)\n" in said
     said = _told(repo, "impact", symbol=disk)
     assert "direct caller at 16 (uncertain), 17 (uncertain), through Store.Load" in next(
         line for line in said.splitlines() if "`Twice`" in line

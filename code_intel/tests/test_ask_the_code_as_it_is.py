@@ -634,7 +634,8 @@ def test_a_revision_named_by_its_path_stays(repo: Repo) -> None:
     server = create_mcp_server(revision, repo_path=repo.path)
     for _ in range(2):  # the first question does not lead the server to the graph that is kept up to date
         answer = _ask(server, "shop/cart.py:total")
-        assert "order" in answer and "quote" not in answer
+        assert "\n1 use of the last build at a line that does not name it now" in answer and " in quote | return total(3)\n" in answer
+        assert "The graph has no call" not in answer
 
 
 def test_a_graph_that_this_version_cannot_read_is_built_again(repo: Repo) -> None:
@@ -864,7 +865,7 @@ def test_graphs_that_replace_each_other_in_one_place(repo: Repo, tmp_path: Path,
             os.utime(file, (0, 0))
         server = server or create_mcp_server(served / "graph.db")
         assert _callers("shop/cart.py:total", "--db", str(served / "graph.db")) == {f"order{number}"}
-        assert re.findall(r"order\d", _ask(server, "shop/cart.py:total")) == [f"order{number}"]
+        assert re.findall(r"^\d+\. (order\d)", _ask(server, "shop/cart.py:total"), re.M) == [f"order{number}"]
         [folder] = graphs.iterdir()
         assert len(RevisionStore(folder).revisions()) <= DEFAULT_KEEP
     (exports[0] / "graph.pickle").write_bytes(b"damaged")

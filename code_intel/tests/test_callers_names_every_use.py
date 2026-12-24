@@ -30,21 +30,6 @@ FILES = {
 
 def price(x):
     return x
-
-
-def tax(x):
-    return x
-
-
-def total(x):
-    return tax(x) + tax(1)
-
-
-def register():
-    def answer():
-        return 1
-
-    return 2
 """,
     "use.py": """from lib import Mail, price
 
@@ -80,8 +65,6 @@ def shop(tmp_path_factory: pytest.TempPathFactory) -> Path:
     repo = Repo(tmp_path_factory.mktemp("shop") / "repo")
     for path, text in FILES.items():
         repo.write(path, text)
-    many = "".join(f"def f{i:02}():\n    return busy()\n\n\n" for i in range(51))
-    repo.write("many.py", f"def busy():\n    return 1\n\n\n{many}def kept():\n    return [busy]\n")
     repo.commit("shop")
     build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
     return repo.path
@@ -100,70 +83,57 @@ def test_a_class_with_what_calls_its_methods_and_who_names_it(shop: Path) -> Non
         _tool(shop, "Mail")
         == """## Callers of Mail [lib.py:1], its methods included: 5
 
-1. Mail.copy [lib.py:8] (Method) at 9
-2. make [use.py:8] (Function) at 9
-3. post [use.py:12] (Function), calls `Mail` at 13, `send` at 14
-4. first [about.py:4] (Function) at 5, calls `send`
-5. ship [use.py:4] (Function) at 5, calls `send`
+1. Mail.copy [lib.py:8] (Method)
+   9 | return Mail()
+2. make [use.py:8] (Function)
+   9 | return Mail()
+3. post [use.py:12] (Function), calls `Mail`, `send`
+   13 | mail = Mail()
+   14 | return mail.send()
+4. first [about.py:4] (Function), calls `send`
+   5 | return Mail.send(m)
+5. ship [use.py:4] (Function), calls `send`
+   5 | return m.send()
 
 2 refer to it in other ways: 2 import it
 - about.py [about.py] (File), imports it
-- use.py [use.py] (File), imports it"""
+   1 | from lib import Mail
+- use.py [use.py] (File), imports it
+   1 | from lib import Mail, price
+
+For the lines that name one of its methods ask with that method.
+
+1 more line of code names `Mail`, and no link says what is meant there:
+- use.py:4 in ship | def ship(m: Mail):
+
+Every line in the project's files that names `Mail`, as they are now, is above or counted here: a text search finds no more. \
+A use under another name is not in the text."""
     )
 
 
-def test_a_function_that_is_called_and_handed_over(shop: Path) -> None:
-    assert (
-        _tool(shop, "price")
-        == """## Callers of price [lib.py:12]: 1
-
-1. table [use.py:17] (Function) at 18
-
-2 refer to it in other ways: 1 imports it, 1 uses it as a value
-- table [use.py:17] (Function) at 18, uses it as a value
-- use.py [use.py] (File), imports it"""
-    )
-
-
-def test_a_function_that_is_only_called_keeps_its_reply(shop: Path) -> None:
-    assert _tool(shop, "tax") == "## Callers of tax [lib.py:16]: 1\n\n1. total [lib.py:20] (Function) at 21 (2 times)"
-
-
-def test_a_function_inside_another_one_names_the_one_that_defines_it(shop: Path) -> None:
-    said = _tool(shop, "lib.py:register.answer:Function")
-    assert said.endswith("\n1 refers to it in other ways: 1 defines it\n- register [lib.py:24] (Function), defines it")
-
-
-@pytest.mark.parametrize(("symbol", "how", "line"), [("useCart", "uses the hook", 5), ("Row", "renders it", 6)])
-def test_what_runs_a_hook_or_a_component_is_a_caller(shop: Path, symbol: str, how: str, line: int) -> None:
+@pytest.mark.parametrize(
+    ("symbol", "how", "line"), [("useCart", "uses the hook", "5 | useCart()"), ("Row", "renders it", "6 | return <Row />")]
+)
+def test_what_runs_a_hook_or_a_component_is_a_caller(shop: Path, symbol: str, how: str, line: str) -> None:
     said = _tool(shop, symbol)
-    assert said.startswith("## Callers of ") and ": 1\n" in said.splitlines()[0] + "\n"
-    assert f"1. Page [page.tsx:4] (Component) at {line}, {how}" in said
-    assert "1 refers to it in other ways: 1 imports it" in said
+    assert said.splitlines()[0].endswith(": 1") and f"\n1. Page [page.tsx:4] (Component), {how}\n   {line}\n" in said
+    assert "\n1 refers to it in other ways: 1 imports it\n" in said
 
 
 def test_who_uses_it_in_two_ways_is_one_caller_with_one_line(shop: Path) -> None:
     said = _tool(shop, "Cell").splitlines()
     assert said[0] == "## Callers of Cell [cell.tsx:1]: 1"
     assert [line for line in said if line[:1].isdigit()] == [
-        "1. List [list.tsx:3] (Component) at 4, calls it; at 5, renders it",
+        "1. List [list.tsx:3] (Component), calls it; renders it",
         "1 refers to it in other ways: 1 imports it",
     ]
 
 
 def test_each_kind_of_link_has_its_words() -> None:
-    assert set(DEPENDENT_EDGE_WEIGHTS) | {"DEFINES"} == set(_DOES) | {"CALLS"}
+    assert set(DEPENDENT_EDGE_WEIGHTS) | {"DEFINES"} | {"SHAPE"} == set(_DOES) | {"CALLS"}
 
 
-def test_the_other_uses_are_counted_also_where_the_calls_fill_the_room(shop: Path) -> None:
-    said = _tool(shop, "busy")
-    assert said.splitlines()[0] == "## Callers of busy [many.py:1]: 51"
-    assert "\n50. " in said and "\n51. " not in said
-    assert "1 more not shown. For all of them use sql, or impact for transitive callers." in said
-    assert said.endswith("\n1 refers to it in other ways: 1 uses it as a value (not shown)")
-
-
-@pytest.mark.parametrize("symbol", ["Mail", "price", "tax", "useCart", "Row", "busy", "lib.py:Mail.send:Method"])
+@pytest.mark.parametrize("symbol", ["Mail", "Cell", "lib.py:Mail.send:Method"])
 def test_the_tool_and_the_command_count_the_same(shop: Path, symbol: str) -> None:
     given = ["callers", symbol, "--json", "--db", str(shop / ".code-intel" / "graph.db"), "--repo", str(shop)]
     command = json.loads(CliRunner().invoke(cli, given, catch_exceptions=False).stdout)

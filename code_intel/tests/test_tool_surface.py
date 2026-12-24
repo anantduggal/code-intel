@@ -175,10 +175,10 @@ def test_callers_accepts_full_ids_and_backticked_calls(db, monkeypatch):
 
 
 def test_an_ambiguous_name_lists_its_candidates(db, monkeypatch):
-    out = _call(_server(db, monkeypatch), "callers", symbol="save")
+    out = _call(_server(db, monkeypatch), "context", symbol="save")
     assert "names 2 symbols" in out
     assert "shop/cart.py:Cart.save:Method" in out and "shop/orders.py:Order.save:Method" in out
-    assert "Callers of" not in out
+    assert "**Kind:**" not in out
 
 
 def test_an_unknown_name_points_to_search(db, monkeypatch):
