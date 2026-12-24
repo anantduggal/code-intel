@@ -335,7 +335,7 @@ def use(items: list, count: int, wallet: Cash, many: Many, plain: Plain, kind: K
         ("(sized and Card()).charge()", {"Sized.charge": MAY_RUN, "Card.charge": MAY_RUN}),
         ("(wallet and count and Card()).charge()", {"Card.charge": MAY_RUN, "Cash.charge": MAY_RUN}),
         ("(wallet and Card() or plain).charge()", {"Card.charge": MAY_RUN, "Plain.charge": MAY_RUN}),  # a falsy one is not kept
-        ("for one in items and [Card()]: one.charge()", {}),
+        ("for one in items and [Card()]: one.charge()", {"Card.charge": 0.8}),  # of an empty list no item is charged
     ],
 )
 def test_the_left_side_of_and_counts_where_it_can_be_falsy(tmp_path: Path, body: str, expected: dict[str, float]) -> None:
