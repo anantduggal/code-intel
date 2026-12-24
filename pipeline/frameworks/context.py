@@ -368,6 +368,11 @@ class FrameworkCtx:
                     return cand
         return None
 
+    def noted(self, graph_path: str) -> Mapping[str, Any]:
+        """What the parser has noted about a file: its ``imports``, and the names that it reads (``name_reads``)."""
+        node = self.graph.get_node(f"{graph_path}:{PurePosixPath(graph_path).name}:File")
+        return (node.metadata or {}) if node is not None else {}
+
     @cached_property
     def _file_set(self) -> frozenset[str]:
         return frozenset(self.file_paths)
