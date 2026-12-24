@@ -1204,6 +1204,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Each part of the tests goes through the test folder once.** It is told by name which files are its own; pytest went through the
+  whole folder again for each of them. Nothing changes in how code-intel behaves.
 - **An update looks at each file less often.** It compared the files with every graph that is kept, up to three, and then once more, and read
   each graph's list of thousands of files for it. Now the older graphs are ruled out by one value beside them, and one look serves the rest.
   A question that finds nothing changed reads that list once where it read it twice, and a server not again until there is a new graph.
