@@ -247,6 +247,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`tests-for` runs JavaScript and TypeScript tests the project's own way.** It printed a command for vitest or jest, also where
+  the project tests with node, mocha, bun or a runner of its own. Now it is the project's `test` script. The chosen files are named
+  only where the program that gets them takes test files; elsewhere a file with `node:test` runs by itself, or the line says that
+  the whole script runs.
 - **A test file that a pull request's text names is looked for as a file.** For `test_cart.py` or `code_intel/tests/test_cart.py::test_total` the
   report looked for a function `test_cart` and said that the test is not in the repository, although the file was there.
 - **A function that is defined inside another is looked for only there.** When one was removed, the report said that every other thing of its
