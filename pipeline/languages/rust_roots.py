@@ -340,6 +340,8 @@ def mark_roots(graph, st: _RepoState, root: Path) -> Counter:
             reason, unsure = roots.macros.of(node_id, item, node.decorators or ())
             if unsure is not None:
                 node.metadata["dead_code_unsure"] = unsure
+            elif node_id in st.unsure_methods:
+                node.metadata["dead_code_unplaced"] = st.unsure_methods[node_id]
         stats[_mark(node, reason)] += 1
         judged.add(node.file_path)
     uses_are_resolved(graph, judged)

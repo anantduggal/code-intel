@@ -32,6 +32,7 @@ from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import in_order
 from code_intel.models import Edge
 from pipeline.languages.rust import _EXTERN_PRELUDE, Item, Module, Resolved, Use
+from pipeline.languages.rust_unplaced import UnplacedCall, calls_in_tokens, methods_they_may_mean
 from pipeline.source import read_source
 
 _QUERY = """
@@ -75,11 +76,18 @@ _TURBOFISH = re.compile(r"\s*(?:::\s*)?<.*>", re.DOTALL)
 
 # smart pointers and guards: method calls and fields go through to the first type argument
 _DEREF = frozenset({"Box", "Rc", "Arc", "Cow", "Ref", "RefMut", "MutexGuard", "RwLockReadGuard", "RwLockWriteGuard",
-                    "MappedMutexGuard", "ManuallyDrop", "Pin", "AssertUnwindSafe", "OwnedMutexGuard", "Weak"})
+                    "MappedMutexGuard", "ManuallyDrop", "Pin", "AssertUnwindSafe", "OwnedMutexGuard", "Weak", "LazyLock", "LazyCell"})
+# they have no `as_ref` and no `as_mut`: `cell.borrow_mut().as_mut()` is that of the value inside
+_GUARDS = frozenset({"Ref", "RefMut", "MutexGuard", "RwLockReadGuard", "RwLockWriteGuard", "MappedMutexGuard", "OwnedMutexGuard"})
+# the other types of std that deref to a type which they are given (`Vec` and `String` deref to a type of std)
+_DEREF_TOO = frozenset({"MappedRwLockReadGuard", "MappedRwLockWriteGuard", "ReentrantLockGuard", "PeekMut", "UniqueRc", "UniqueArc", "ThinBox"})
 # methods the wrapper itself answers (``arc.clone()`` is Arc::clone, not the inner type's clone)
 _WRAPPER_OWN = frozenset({"clone", "as_ref", "as_mut", "borrow", "borrow_mut", "deref", "deref_mut", "into", "leak",
                           "downcast", "into_raw", "as_ptr", "get_mut", "make_mut", "try_unwrap", "into_inner",
                           "upgrade", "downgrade", "unwrap_or_clone", "to_owned"})
+_OF_STD = frozenset({"[]", "Vec", "VecDeque", "LinkedList", "BinaryHeap", "HashSet", "BTreeSet", "HashMap", "BTreeMap", "String", "str", "Option", "Result",
+                     "Iter", "IntoIter", "IterMut", "Peekable", "Rev", "Mutex", "RwLock", "RefCell", "Cell", "bool", "char", "f32", "f64",
+                     *(f"{sign}{size}" for sign in "iu" for size in (8, 16, 32, 64, 128, "size"))})  # by their bare names
 _UNWRAP = frozenset({"unwrap", "expect", "unwrap_or", "unwrap_or_else", "unwrap_or_default", "unwrap_unchecked"})
 _SEQ = frozenset({"Vec", "VecDeque", "[]", "LinkedList", "BinaryHeap", "HashSet", "BTreeSet", "IndexSet", "SmallVec",
                   "Iter", "IntoIter", "IterMut", "Peekable", "Rev", "Box<[]>"})
@@ -463,6 +471,7 @@ class CallTracer:
         # which say "calls here" and are scored against rust-analyzer, but liveness for dead code (dead_code_refs)
         self.refs: dict[str, set[str]] = defaultdict(set)
         self.ref_only = False
+        self.unplaced: dict[str, set[UnplacedCall]] = defaultdict(set)  # by the name called: the calls with no link (rust_unplaced.py)
         self.macro_calls: dict[int, tuple[int, bytes]] = {}  # a macro's text that is read again, by its id -> where the call stands
         self.in_a_likely = False  # a value whose type is only likely is taken apart: so are the types of its parts
         self.on_a_likely = False  # a type that is only likely has been read for the expression that is inferred
@@ -528,6 +537,7 @@ class CallTracer:
                     file_id, module = site
                     owner = Frame(file_id, None, module, Scope(module), [], {}, -neg_end, None)
                     self._macro_edge(mac, src, line0 + node.start_point[0] + 1, owner)
+                    self._keep_names_in(node, file_id)
         for _end, let, fr in w.pending:
             self._bind_in_block(w, root.end_byte, let, src, fr)
         for _end, fr, saved in reversed(w.scoped):
@@ -675,6 +685,55 @@ class CallTracer:
         callee, tier, extra = self.resolve_call(node, src, frame, cache)
         if callee is not None and callee.kind in _CALLABLE and callee.node_id:
             self.edge(frame.caller, callee, tier, line0 + _callee_line(node) + 1, extra)
+        elif callee is None:
+            self._keep_unplaced(_callee_of(node), node.child_by_field_name("arguments"), src, line0, frame, cache)
+
+    def _keep_unplaced(self, fn, args, src: bytes, line0: int, frame: Frame, cache) -> None:
+        """Keep the name of a call that has no link, or of a method that a path names as a value (``args`` is None): `rust_unplaced.py`."""
+        if fn is None or fn.type not in ("scoped_identifier", "field_expression"):
+            return
+        by_path = fn.type == "scoped_identifier"
+        name = fn.child_by_field_name("name" if by_path else "field")
+        if name is None:
+            return
+        known = self._only_a_trait_s(fn, src, frame) if by_path else self._has_no_other_methods(self.infer(fn.child_by_field_name("value"), src, frame, cache))
+        any_number = self.ref_only or self.in_own_form  # `$($x),*` in a macro's body, or tokens that are no Rust
+        count = None if args is None or any_number else sum(not a.is_extra and a.type != "attribute_item" for a in args.named_children)
+        call = UnplacedCall(frame.caller, self.path, line0 + name.start_point[0] + 1, count, by_path, known)
+        self.unplaced[_t(name, src)].add(call)
+
+    def _keep_names_in(self, unread, caller: str) -> None:
+        """Keep the names of the calls in a macro's tokens that are not read as Rust: `.name(..)` and `::name(..)`, on anything."""
+        for call in calls_in_tokens(unread, caller, self.path):
+            self.unplaced[call[0]].add(call[1])
+
+    def _has_no_other_methods(self, ty: Ty | None) -> bool:
+        """Whether a value of this type has the methods written for it and those of traits, and derefs to nothing else."""
+        if ty is None or ty.likely or ty.kind == "bound":
+            return False
+        if ty.kind == "item":
+            return ty.definition.deref is None and not self._derives_deref(ty.definition)
+        if ty.kind != "ext":
+            return True  # a tuple, a closure, a function
+        of_std = ty.path[0] in ("std", "core", "alloc") if len(ty.path) > 1 else ty.last in _OF_STD
+        return of_std and ty.last not in _DEREF and ty.last not in _DEREF_TOO
+
+    def _derives_deref(self, item) -> bool:
+        node = self.graph.get_node(item.node_id) if item.node_id else None
+        return node is not None and any("Deref" in d for d in node.decorators or ())
+
+    def _only_a_trait_s(self, path, src: bytes, frame: Frame) -> bool:
+        """Whether what stands before the last name of a path is a type that is known, or one of another crate."""
+        segs, qualified = self.segments(path, src)
+        if qualified is not None or "" in segs or len(segs) < 2 or segs[0] in frame.scope.generics:
+            return False
+        ty = self.ty_path(segs[:-1], frame.scope)
+        if ty is not None and ty.kind == "item":
+            return not ty.likely
+        if len(segs) == 2 and segs[0] in _OF_STD:
+            return True
+        found = self.via_uses(segs[0], frame, "type") or self.res.resolve(frame.module, tuple(segs[:-1]), ns="type")
+        return found is not None and found[0] == "external"
 
     def on_macro(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
         """A macro call: an edge to the macro, then the calls in its arguments, re-parsed as a body."""
@@ -798,7 +857,7 @@ class CallTracer:
         if filled is not None:
             frame.env[name] = filled
 
-    def on_ref(self, node, src: bytes, _line0: int, frame: Frame, _cache) -> None:
+    def on_ref(self, node, src: bytes, line0: int, frame: Frame, _cache) -> None:
         """A function named as a value (`.map(Error::regex)`, `.or_else(default_fn)`): used, not called here."""
         if node.type == "identifier":
             name = _t(node, src)
@@ -807,6 +866,8 @@ class CallTracer:
             item = self.path_value(node, src, frame)
         if item is not None and item.kind in ("fn", "method") and item.node_id:
             self.ref(frame.caller, item)
+        elif item is None:
+            self._keep_unplaced(node, None, src, line0, frame, {})
 
     def on_made(self, node, src: bytes, line0: int, frame: Frame, _cache) -> None:
         """A type where a value of it is built: `Twig { .. }`, `Leaf(1)`, `.map(Leaf)`, `Bud`, `Kind::Named { .. }`.
@@ -915,6 +976,8 @@ class CallTracer:
         not the file's."""
         caller = self.macro_at.get((self.path, node.start_byte)) if spans is not None else None
         if caller is None or caller not in self.st.items:
+            if spans is not None:
+                self._keep_names_in(node, "")
             return
         for rule in node.named_children:
             right = rule.child_by_field_name("right") if rule.type == "macro_rule" else None
@@ -1628,6 +1691,8 @@ class CallTracer:
             return recv  # LockResult<Guard>.unwrap(): the guard
         if last in _DEREF and name not in _WRAPPER_OWN and recv.args:
             return self._through_pointer(recv.args[0], name, depth)
+        if name in ("as_ref", "as_mut") and last in ("NonNull", *_GUARDS):
+            return recv.arg(0) if last == "NonNull" else self._through_pointer(recv.arg(0), name, depth)
         if name in _SAME:
             return recv
         family = _STD_RET.get(last)
@@ -1982,12 +2047,21 @@ class CallTracer:
         """`Box::new(x)`, `Arc::from(x)`, `Mutex::new(x)` wrap their argument's type; a std type's other `new`,
         `from`, `pin`, `default` and `with_capacity` make that type."""
         if last in ("new", "from", "pin"):
+            if prefix.last in ("LazyLock", "LazyCell"):
+                return _ext(prefix.last, self._made_by_calling(first, src, frame, cache, depth))
             if prefix.last in _DEREF or prefix.last in ("Mutex", "RwLock", "RefCell", "Cell"):
                 return _ext(prefix.last, self.infer(first, src, frame, cache, depth + 1))
             return prefix
         if last in ("default", "with_capacity"):
             return prefix
         return self.infer(first, src, frame, cache, depth + 1) if last == "clone" else None  # `Arc::clone(&users)`: another one of the same
+
+    def _made_by_calling(self, node, src: bytes, frame: Frame, cache, depth: int) -> Ty | None:
+        """What `|| Config::load()` or `Config::load` gives when it is called."""
+        if node is None or node.type == "closure_expression":
+            return self.closure_ret(node, None, src, frame, cache, depth) if node is not None else None
+        named = self.path_value(node, src, frame) if node.type == "scoped_identifier" else self.value(_t(node, src), frame)
+        return self.ret(named, None) if named is not None and named.kind in _CALLABLE else None
 
     def fill_collect(self, target: Ty, call, src: bytes, frame: Frame, cache) -> Ty:
         """``let v: io::Result<Vec<_>> = iter.collect();``: the ``_`` is the iterator's element type (unwrapped from
@@ -2640,6 +2714,7 @@ def trace_calls(plugin, graph, st, ctx) -> dict[str, int]:
         if node is not None:
             node.metadata["dead_code_refs"] = sorted(targets)
             tracer.stats["value_refs"] += len(targets)
+    st.unsure_methods = methods_they_may_mean(graph, st.items, tracer.unplaced)
     return dict(tracer.stats)
 
 
