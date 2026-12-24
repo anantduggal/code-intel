@@ -221,6 +221,11 @@ def test_a_class_that_only_a_type_checker_sees_is_no_value(tmp_path):
     assert _built(tmp_path, pay, shop) == {"a call": {"pay": {"Cart.total", "Invoice.total"}}}
 
 
+def test_a_program_without_an_ending_is_python_too(tmp_path):
+    ship = "#!/usr/bin/env python3" + SHOP + "\n\ndef pay(cart):\n    return cart.wrap()\n"
+    assert _links(build_python_graph(tmp_path, {"bin/ship": ship}, dead_code=False)) == {"pay": {"Gift.wrap"}}
+
+
 def test_what_pytest_gives_is_known_by_its_fixture_and_not_guessed_at(tmp_path):
     """Also under another name for ``fixture``, and in a field that a fixture sets. What a helper keeps, its caller handed it."""
     text = (

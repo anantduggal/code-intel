@@ -26,7 +26,6 @@ import sys
 import types
 import warnings
 from collections.abc import Container, Iterator, Mapping
-from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 import tree_sitter_python
@@ -37,6 +36,7 @@ from code_intel.constants import MAY_RUN, TYPING_ONLY, USED_ON_VALUE, EdgeType, 
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.review.signatures import CallSite, Param, Signature, bind
+from pipeline.languages.of_file import is_python
 from pipeline.overrides import types_of_module
 from pipeline.py_imports import records
 
@@ -367,7 +367,7 @@ def _who_has(graph: KnowledgeGraph, classes: _ClassResolver) -> dict[str, set[st
     for class_id, name in classes.methods:
         own.setdefault(class_id, set()).add(name)
     found: dict[str, set[str]] = {}
-    nodes = [node for node in graph.iter_nodes() if node.kind == NodeKind.CLASS and node.file_path.endswith(".py")]
+    nodes = [node for node in graph.iter_nodes() if node.kind == NodeKind.CLASS and is_python(node)]
     for node in nodes:
         meta = node.metadata or {}
         own.setdefault(node.id, set()).update(meta.get("attr_types") or (), meta.get("attr_names") or ())
@@ -401,7 +401,7 @@ class _PythonTypes:
     def __init__(self, graph: KnowledgeGraph) -> None:
         modules = {"builtins", "io"}
         for node in graph.iter_nodes():
-            if node.kind == NodeKind.FILE and PurePosixPath(node.file_path).suffix == ".py":
+            if node.kind == NodeKind.FILE and is_python(node):
                 modules |= {path for record in records(node) if (path := record.get("module_path")) and not record.get("dot_count")}
         self._modules = sorted(modules)
         self._graph, self._key = graph, hashlib.sha256("\n".join([sys.version, *self._modules]).encode()).hexdigest()[:16]
