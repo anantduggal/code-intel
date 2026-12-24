@@ -33,6 +33,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.dispatch import DISPATCHES, OTHERS_FIT
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.languages.base import BaseLanguagePlugin
@@ -153,6 +154,7 @@ class Item:
     assoc: dict[str, tuple[Module, str]] = field(default_factory=dict)  # impl `type X = T;` -> (impl module, text)
     impl_trait: Item | None = None
     blanket_members: dict[str, Item] | None = None  # methods from the same impl of a trait for a type parameter
+    await_output: tuple[Module, str] | None = None
     assoc_bounds: dict[str, list[str]] = field(default_factory=dict)  # traits: `type X: B + C;` -> bound texts
     ext_key: str | None = None  # methods of impls on types outside the workspace: their key in st.ext_impls
     around: tuple[tuple[str, tuple[str, ...]], ...] = ()  # functions and methods: (kind, attributes) of each impl and mod around
@@ -286,7 +288,7 @@ class _RepoState:
     derefs: list[tuple[Module, tuple[str, ...] | None, str, str]] = field(default_factory=list)
     locals_of: dict[str, dict[str, Item]] = field(default_factory=dict)
     resolver: Resolver | None = None
-    assoc_links: list[tuple[Module, tuple[str, ...] | None, str, str, str]] = field(default_factory=list)
+    assoc_links: list[tuple[Module, tuple[str, ...] | None, str, tuple[str, ...] | None, str, str]] = field(default_factory=list)
     # workspace methods on types outside it (`impl SinkError for io::Error`): self type's last segment -> name -> items
     ext_impls: dict[str, dict[str, list[Item]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(list)))
     fn_uses: dict[str, list[Use]] = field(default_factory=lambda: defaultdict(list))  # fn node id -> its body's uses
@@ -302,6 +304,7 @@ class RustPlugin(BaseLanguagePlugin):
     extensions = SPEC.extensions
     maturity = "L3"
     grammar_module = SPEC.grammar_module
+    import_statements = frozenset({"use_declaration"})
 
     def __init__(self) -> None:
         self._grammar = Grammar(SPEC)
@@ -625,10 +628,17 @@ class RustPlugin(BaseLanguagePlugin):
             elif item is not None and item.kind == "method" and name not in item.generics and re.match(r"\w+$", name):
                 st.ext_impls[name][item.name].append(item)  # a workspace trait (or inherent method) on a std type
                 item.ext_key = name
-        for module, self_path, self_name, name, target in st.assoc_links:
+        for module, self_path, self_name, trait_path, name, target in st.assoc_links:
             owner = type_item(module, self_path, self_name.split("<", 1)[0].rsplit(".", 1)[-1])
             if owner is not None:
                 owner.assoc.setdefault(name, (module, target))
+                # Rust Reference, await expressions. Future has a blanket IntoFuture impl with the same Output.
+                if name == "Output" and trait_path:
+                    trait = res.resolve(module, trait_path, ns="type")
+                    if trait and trait[0] == "external":
+                        path = trait[1]
+                        if path[0] in ("std", "core") and path[1:] in (("future", "Future"), ("future", "IntoFuture")):
+                            owner.await_output = module, target
         for module, self_path, self_name, target in st.derefs:
             owner = type_item(module, self_path, self_name)
             if owner is not None and owner.deref is None:
@@ -648,7 +658,10 @@ class RustPlugin(BaseLanguagePlugin):
 
         A call through a generic or `dyn` receiver resolves to the trait's declaration (L3, as rust-analyzer does), so
         without these edges nothing links `Sink::matched` to the impls a signature change breaks, and an impl method
-        looks uncalled. Impls of std or dependency traits (`Display`, `From`) have no declaration node: no edge."""
+        looks uncalled. Impls of std or dependency traits (`Display`, `From`) have no declaration node: no edge.
+
+        The declaration is marked: a call to it may run each impl (code_intel/dispatch.py). None is sure, a single one neither: a
+        macro, an impl for a type parameter or another crate can add one, and the declaration's own body can run."""
         seen: set[tuple[str, str, EdgeType]] = set()
 
         def add(src: str | None, dst: str | None, etype: EdgeType) -> None:
@@ -680,6 +693,8 @@ class RustPlugin(BaseLanguagePlugin):
             decl = next((m for m in tr.members.get(item.name, ()) if m.kind == "method" and m.owner_item is tr), None)
             if decl is not None:
                 add(method_id, decl.node_id, EdgeType.IMPLEMENTS)
+                node = graph.get_node(decl.node_id)
+                node.metadata = {**(node.metadata or {}), DISPATCHES: node.id, OTHERS_FIT: True}
         for item in st.items.values():
             if item.kind != "trait" or not item.supertraits:
                 continue
@@ -1101,7 +1116,7 @@ class Resolver:
                     found = yield t[1], name, requester, macro, ns
                     if found is not None:
                         return found
-                elif t is not None and t[0] == "item" and t[1].kind == "enum" and ns != "type":
+                elif t is not None and t[0] == "item" and t[1].kind == "enum" and ns != "type" and name in t[1].variants:
                     return ("variant", t[1], name)
         return None
 
@@ -1663,7 +1678,7 @@ class _Emitter:
             elif m.type == "type_item" and not trait_body and trait is not None:
                 ty = m.child_by_field_name("type")
                 if ty is not None:
-                    self.st.assoc_links.append((module, paths[0], owner, name, self.t(ty)))
+                    self.st.assoc_links.append((module, paths[0], owner, paths[1], name, self.t(ty)))
             elif m.type == "const_item" and not trait_body:
                 item = Item(name, "assoc_const", "", module, owner=owner)
                 node = self._add(kind=NodeKind.CONSTANT, symbol=f"{sym_owner}.{name}", name=name,

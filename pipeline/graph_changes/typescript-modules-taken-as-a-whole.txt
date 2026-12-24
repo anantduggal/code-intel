@@ -1,0 +1,1 @@
+A TypeScript or JavaScript file keeps which imports take a module as a whole, and what is exported by a line of its own is marked as exported.

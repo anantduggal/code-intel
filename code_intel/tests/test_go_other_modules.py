@@ -9,7 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import LINKS, GraphStore
 from code_intel.tests.differential import Repo
 from code_intel.tests.go_fixture import RecordingGraph, link_module
 
@@ -198,9 +198,9 @@ def test_an_update_sees_a_module_that_came_or_changed(tmp_path: Path, downloads:
     def callers(*how: str) -> tuple[list[str], str]:
         said = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--verbose", *how])
         assert said.exit_code == 0, said.output
-        with KuzuAdapter(db) as graph:
+        with GraphStore(db) as graph:
             graph.init_db(read_only=True)
-            rows = graph.query("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' AND b.name = 'add' RETURN a.id")
+            rows = graph.query(f"SELECT a.id FROM {LINKS} WHERE r.type = 'CALLS' AND b.name = 'add'")
         return [row[0] for row in rows], said.output
 
     assert callers()[0] == []

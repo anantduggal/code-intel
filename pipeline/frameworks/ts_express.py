@@ -26,7 +26,6 @@ from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.tsindex import LANG, ts_index
 
 _PACKAGES = ("express", "hono", "koa-router", "@koa/router", "fastify")
-_GATE = tuple(p.encode() for p in _PACKAGES)
 _VERBS = {
     "get": "GET",
     "post": "POST",
@@ -80,10 +79,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
             return cast(dict[str, _FileScan], cached)
         idx = ts_index(ctx)
         out: dict[str, _FileScan] = {}
-        for fp in ctx.files(LANG):
-            src = ctx.source(fp)
-            if src is None or not any(g in src for g in _GATE):
-                continue
+        for fp in self._files(ctx):
             if idx.tree(fp) is None:
                 continue
             scan = self._scan(ctx, fp)
@@ -141,6 +137,18 @@ class ExpressPlugin(BaseFrameworkPlugin):
                 continue
             self._read_call(ctx, fp, scan, call)
         return scan
+
+    @staticmethod
+    def _files(ctx: FrameworkCtx) -> list[str]:
+        """The files that ``_scan`` can find an object in: a factory comes from one of the packages, and the type of a parameter is known
+        by its name, wherever that comes from. The parser has noted both, so no other file is parsed again. The words of a text decide
+        nothing: the Apache licence says "either express or implied"."""
+        return [
+            fp
+            for fp in ctx.files(LANG)
+            if not _TYPES.isdisjoint(ctx.noted(fp).get("name_reads", ()))
+            or any(ctx.ts_package_of(item["source"], fp) in _PACKAGES for item in ctx.noted(fp).get("imports", ()))
+        ]
 
     @staticmethod
     def _factory(ctx: FrameworkCtx, fp: str, mod: tsast.ModuleInfo, value: Any) -> str | None:

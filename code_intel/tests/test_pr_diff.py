@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.constants import NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from code_intel.pr.diff import FileDiff, line_in_diff, parse_unified_diff, touched_in_graph
@@ -160,12 +160,12 @@ def _symbol(graph: KnowledgeGraph, path: str, name: str, kind: NodeKind, start: 
 
 
 @pytest.fixture
-def adapter(tmp_path: Path) -> KuzuAdapter:
+def adapter(tmp_path: Path) -> GraphStore:
     """cart.py: methods add (2-6) and total (8-12)."""
     graph = KnowledgeGraph()
     _symbol(graph, "cart.py", "add", NodeKind.METHOD, 2, 6)
     _symbol(graph, "cart.py", "total", NodeKind.METHOD, 8, 12)
-    adapter = KuzuAdapter(tmp_path / "db")
+    adapter = GraphStore(tmp_path / "db")
     adapter.init_db()
     adapter.bulk_load(graph)
     return adapter

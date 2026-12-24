@@ -82,6 +82,8 @@ def test_everything_of_a_generated_file_is_marked_and_nothing_else(tmp_path: Pat
         "mock/mock.go:mock.go",
         "mock/mock.go:Mock",
         "mock/mock.go:Mock.Next",
+        "mock/mock.go:Mock.SendFunc",
+        "mock/mock.go:Shared",
     }
 
 

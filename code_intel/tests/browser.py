@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -28,11 +29,14 @@ WAIT_S = 30
 
 
 class Browser:
-    """One browser with a profile of its own, ended with the ``with`` block. Its processor draws the 3D scene."""
+    """One browser with a profile of its own, ended with the ``with`` block."""
 
     def __init__(self, profile: Path) -> None:
         assert PROGRAM, "no Chrome or Chromium here"
         flags = ["--headless=new", "--no-first-run", "--disable-extensions", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+        # Without them Chrome on a Mac asks for the keychain of whoever runs the tests, and with another HOME there is none: a window
+        # stands on the screen, and the browser waits for it.
+        flags += ["--use-mock-keychain", "--password-store=basic"]
         flags += ["--remote-debugging-port=0", f"--user-data-dir={profile}", *(["--no-sandbox"] if os.getenv("CI") else [])]
         self._log = profile.with_suffix(".log")
         with self._log.open("wb") as log:
@@ -78,7 +82,7 @@ class Browser:
         """A new page of this size at *url*."""
         target = self.send("Target.createTarget", url="about:blank")["targetId"]
         page = Page(self, target, self.send("Target.attachToTarget", targetId=target, flatten=True)["sessionId"])
-        self.send("Emulation.setDeviceMetricsOverride", page.session, width=width, height=height, deviceScaleFactor=1, mobile=False)
+        page.resize(width, height)
         self.send("Page.navigate", page.session, url=url)
         return page
 
@@ -88,6 +92,11 @@ class Page:
 
     def __init__(self, browser: Browser, target: str, session: str) -> None:
         self._browser, self._target, self.session = browser, target, session
+
+    def resize(self, width: int, height: int) -> None:
+        self._browser.send(
+            "Emulation.setDeviceMetricsOverride", self.session, width=width, height=height, deviceScaleFactor=1, mobile=False
+        )
 
     def close(self) -> None:
         """A page that stays open goes on drawing its scene."""
@@ -115,7 +124,18 @@ class Page:
         found = f"[...document.querySelectorAll({json.dumps(selector)})].filter((e) => e.innerText?.trim() === {json.dumps(name)}).at(-1)"
         self.until(found)
         at = self.js(
-            f"(() => {{ const e = {found}; e.scrollIntoView({{ block: 'center' }}); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()"
+            f"(() => {{ const e = {found}; e.scrollIntoView({{ block: 'center' }}); const r = e.getClientRects()[0]; return [r.x + r.width / 2, r.y + r.height / 2]; }})()"
         )
         for kind in ("mousePressed", "mouseReleased"):
             self._browser.send("Input.dispatchMouseEvent", self.session, type=kind, x=at[0], y=at[1], button="left", clickCount=1)
+
+    def type(self, text: str) -> None:
+        """Type into what has the focus; a line feed is the Enter key."""
+        for part in re.split(r"(\n)", text):
+            if part == "\n":
+                for kind in ("keyDown", "keyUp"):
+                    self._browser.send(
+                        "Input.dispatchKeyEvent", self.session, type=kind, key="Enter", code="Enter", text="\r", windowsVirtualKeyCode=13
+                    )
+            elif part:
+                self._browser.send("Input.insertText", self.session, text=part)

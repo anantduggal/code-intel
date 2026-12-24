@@ -305,7 +305,7 @@ def node_key_attrs(node) -> tuple:
     )
 
 
-#: Every column the database stores for a node (KuzuAdapter's node rows; ``repo`` is derived from id, kind and metadata).
+#: Every column the database stores for a node (GraphStore's node rows; ``repo`` is derived from id, kind and metadata).
 STORED_NODE_COLUMNS = ("name", "kind", "file_path", "start_line", "end_line", "docstring", "size_bytes", "line_count",
                        "qualified_name", "decorators", "parameters", "is_async", "is_test", "source", "metadata")
 

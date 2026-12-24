@@ -207,7 +207,7 @@ _CONTEXT_SECTIONS = ("## Processes", "## Community")
 _CONTEXT_LINES = ("Processes: ", "Community: ")
 _IMPACT_LINES = ("Processes: ", "**Affected processes")
 _IMPACTED = re.compile(r"\d+ processes impacted")
-_GROUPED_HINT = "- Results are grouped by process"
+_ABOUT_PROCESSES = ("- Results are grouped by process", "No result belongs to a process.")
 
 
 def _mask_context(reply: str) -> str:
@@ -229,7 +229,7 @@ def _mask_impact(reply: str) -> str:
 def _mask_query(reply: str) -> str:
     """Grouping by process moves results under ### headers, and only a side whose results are in a process groups
     them. Every result line carries its global rank, so the lines after the results header are compared as a set."""
-    lines = [line for line in reply.splitlines() if not line.startswith(_GROUPED_HINT)]
+    lines = [line for line in reply.splitlines() if not line.startswith(_ABOUT_PROCESSES)]
     header = next((i for i, line in enumerate(lines) if line.startswith("## ")), len(lines) - 1)
     body = sorted(line for line in lines[header + 1 :] if line.strip() and not line.startswith("### "))
     return "\n".join([*lines[: header + 1], *body])

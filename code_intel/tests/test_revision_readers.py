@@ -93,12 +93,12 @@ def test_agent_hook_follows_current(published):
 
 
 def test_adapter_opened_on_the_state_path_reads_the_published_revision(published):
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
     _, db = published
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db(read_only=True)
-    rows = adapter.query("MATCH (n:CodeNode) WHERE n.name = 'pay' RETURN count(n)")
+    rows = adapter.query("SELECT count(*) FROM CodeNode n WHERE n.name = 'pay'")
     assert rows and rows[0][0] == 1  # `pay` exists only in the second (published) revision
     assert not db.exists()  # nothing was created at the state root
 
@@ -133,6 +133,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # Each reads a path that is already a revision directory, or resolves it first.
 _PICKLE_READERS = {
     "code_intel/cli.py",
+    "code_intel/freshness/ask.py",  # reads what lies beside the resolved database, where an earlier version wrote that
     "code_intel/freshness/refresh.py",  # reads the private copy that the build seeded from the resolved revision
     "code_intel/graph_diff.py",
     "code_intel/synthesis/module_docs.py",

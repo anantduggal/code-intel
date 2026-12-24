@@ -4,12 +4,12 @@ Layout of a state directory (default ``.code-intel/``)::
 
     CURRENT              {"rev", "sha", "published_at"}: the revision readers use; replaced atomically
     build.lock           held by the one build that may run at a time
+    .gitignore           "*": the repository's git leaves the folder out (:func:`make_state_dir`)
     graphs/<rev>/        graph.db, graph.pickle, manifest.json, search sidecars, caches
     graphs/.staging-*/   a build in progress, never read
 
-A build never writes into a directory a reader has open, so it no longer
-collides with Kuzu's lock (one read-write *or* many read-only holders per
-database): servers keep serving the old revision until they reopen. A crash
+A build never writes into a directory a reader has open: servers keep serving
+the old revision until they reopen, and need no lock to read it. A crash
 before publish leaves CURRENT unchanged. Readers resolve CURRENT whenever they
 open the graph.
 
@@ -37,12 +37,16 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
+import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+
+from code_intel.freshness.seen import NOTE
 
 CURRENT_FILE = "CURRENT"
 GRAPHS_DIR = "graphs"
@@ -59,17 +63,27 @@ _STAGING_NAME = re.compile(re.escape(STAGING_PREFIX) + r"[0-9]+-[0-9a-f]{8}")  #
 # The database itself is rebuilt by every build; everything else (pickle, manifest,
 # search sidecars, embedding and enrichment caches) seeds the next build. The entries
 # of a state directory are never seeded: ``--db`` can name a folder that is both.
+# graph.db.wal and graph.db.lock: beside a graph from before December 2026.
 _NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR)
 
 
 def clone_or_copy(src: Path, dst: Path) -> str:
     """Copy ``src`` to the new path ``dst``; a copy-on-write clone where the file system has one.
 
-    Every build starts by copying the published revision's files that it reads or extends into staging (pickle, search
-    indexes, embedding arrays and caches). APFS ``clonefile`` and Linux ``FICLONE`` (btrfs, XFS, bcachefs) share the blocks
+    Every build starts by copying the published revision into staging: the database for an incremental build (which
+    patches it, GraphStore.apply_delta; 83 MB on Django) and the sidecars it reads or extends (pickle, search indexes,
+    embedding arrays and caches). APFS ``clonefile`` and Linux ``FICLONE`` (btrfs, XFS, bcachefs) share the blocks
     until they change: on APFS a clone took 0.1-0.3 ms for 1-80 MB, where ``shutil.copy2`` took 150 ms for 80 MB.
     Elsewhere it is a plain copy. A symlink is followed, as by ``shutil.copy2``. Returns "clone" or "copy".
+
+    The owner may write to the copy, also where nobody may write to ``src``: the build goes on in it.
     """
+    how = _clone_or_copy(src, dst)
+    dst.chmod(dst.stat().st_mode | stat.S_IWUSR)
+    return how
+
+
+def _clone_or_copy(src: Path, dst: Path) -> str:
     if sys.platform == "darwin":
         try:
             import ctypes
@@ -94,21 +108,20 @@ def clone_or_copy(src: Path, dst: Path) -> str:
     return "copy"
 
 
-def _seed(source: Path, staging: Path) -> None:
-    """Copy the previous state's files into staging, as clones where the file system has them. Not the database: every build
-    writes a new one."""
+def _seed(source: Path, staging: Path, with_database: bool = False) -> None:
+    """Copy the previous state's files into staging, as clones where the file system has them. The database only
+    ``with_database``, and never one of another name (:func:`_is_named`)."""
     for item in source.iterdir():
-        if item.name in _NOT_SEEDED or item.name.startswith(STAGING_PREFIX) or _is_named(item):
+        # A question writes its note through a file and a folder beside it whose names begin like the note's: gone a moment later.
+        if item.name in _NOT_SEEDED or item.name.startswith((STAGING_PREFIX, NOTE)) or _is_named(item):
             continue
         if item.is_dir():  # search segments (*.parts)
-            shutil.copytree(item, staging / item.name, copy_function=_clone_or_copy_names)
+            (staging / item.name).mkdir()
+            _seed(item, staging / item.name)
         else:
             clone_or_copy(item, staging / item.name)
-
-
-def _clone_or_copy_names(src: str, dst: str) -> None:
-    """clone_or_copy for ``shutil.copytree``, which passes paths as strings."""
-    clone_or_copy(Path(src), Path(dst))
+    if with_database and (source / DATABASE).is_file():
+        clone_or_copy(source / DATABASE, staging / DATABASE)
 
 
 def _is_named(file: Path) -> bool:
@@ -178,6 +191,25 @@ def refuse_links(state_dir: Path) -> None:
             raise LinkedState(f"{link} is a link, and code-intel writes nothing where a link leads")
 
 
+def _keeps_itself_out(state_dir: Path, ours: bool) -> bool:
+    return ours or state_dir.name == STATE_DIR
+
+
+def make_state_dir(state_dir: Path, ours: bool = False) -> None:
+    """Make ``state_dir``, or LinkedState (:func:`refuse_links`).
+
+    ``.code-intel`` keeps itself out of the repository's git, as ``.venv`` and ``.mypy_cache`` do, and so does a folder that is
+    ``ours``. A ``.gitignore`` that is there stays as it is. A folder that the user named with ``--db`` gets none, even
+    if its name ends like ours: it would hide the user's own files, from git and from a build. There only ``graphs/`` stays out
+    (:meth:`RevisionStore.stage`).
+    """
+    refuse_links(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    if _keeps_itself_out(state_dir, ours):
+        with contextlib.suppress(FileExistsError), open(state_dir / ".gitignore", "x") as f:
+            f.write("*\n")
+
+
 @dataclass(frozen=True)
 class Revision:
     rev: str
@@ -189,8 +221,10 @@ class Revision:
 class RevisionStore:
     """Revisions of one state directory (:func:`state_of`)."""
 
-    def __init__(self, state_dir: str | Path) -> None:
+    def __init__(self, state_dir: str | Path, ours: bool = False) -> None:
+        """``ours``: :func:`state_of` made its name, so the folder is not one that the user named."""
         self.state_dir = Path(state_dir)
+        self._ours = ours
         self.graphs = self.state_dir / GRAPHS_DIR
         self._name = self.state_dir.name.removesuffix(STATE_DIR) if self.state_dir.name.endswith(STATE_DIR) else ""
 
@@ -211,6 +245,11 @@ class RevisionStore:
             return Revision(rev=rev, path=path, sha=str(data.get("sha", "")), published_at=str(data.get("published_at", "")))
         kept = self.revisions()
         return Revision(rev=kept[-1], path=self.graphs / kept[-1], sha="", published_at="") if kept else None
+
+    @property
+    def own_folder(self) -> Path:
+        """The folder in which nothing is the user's: ``--db`` can name one of theirs."""
+        return self.state_dir if _keeps_itself_out(self.state_dir, self._ours) else self.graphs
 
     def input_dir(self) -> Path | None:
         """Where the next build reads its previous state from."""
@@ -250,16 +289,16 @@ class RevisionStore:
 
     # -- writing ------------------------------------------------------------
 
-    def stage(self, seed_from: Path | None = None) -> Path:
-        """Create a staging directory, seeded with the previous state's files."""
-        self.graphs.mkdir(parents=True, exist_ok=True)
-        ours = self.state_dir if self.state_dir.name.endswith(STATE_DIR) else self.graphs  # --db can name a folder of the user's
-        if not (ours / ".gitignore").exists():
-            (ours / ".gitignore").write_text("*\n")  # a build reads what git does not ignore, and this is no source
+    def stage(self, seed_from: Path | None = None, seed_db: bool = False) -> Path:
+        """Create a staging directory, seeded with the previous state's files.
+
+        The database is copied only with ``seed_db`` (incremental builds patch it; a full build writes a new one).
+        """
+        make_state_dir(self.graphs, ours=not _keeps_itself_out(self.state_dir, self._ours))  # a build reads what git does not ignore
         staging = self.graphs / f"{STAGING_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
         staging.mkdir()
         if seed_from is not None and seed_from.is_dir():
-            _seed(seed_from, staging)
+            _seed(seed_from, staging, seed_db)
         return staging
 
     def publish(self, staging: Path, sha: str = "") -> Revision:
@@ -323,15 +362,30 @@ class RevisionStore:
                 continue
         return removed
 
+    def wait(self) -> bool:
+        """Wait until no build runs here. Whether one did."""
+        try:
+            f = open(self.state_dir / LOCK_FILE, "a+")
+        except FileNotFoundError:
+            return False
+        with f:
+            try:
+                _try_lock(f)
+                waited = False
+            except OSError:
+                _wait_for_lock(f)
+                waited = True
+            _unlock(f)
+        return waited
+
     @contextlib.contextmanager
-    def lock(self) -> Iterator[None]:
-        """Hold the build lock (non-blocking); raise BuildLocked if another build has it, LinkedState
+    def lock(self, wait: bool = False) -> Iterator[None]:
+        """Hold the build lock; where another build has it, ``wait`` for its end or raise BuildLocked. LinkedState
         (:func:`refuse_links`) before anything is written."""
-        refuse_links(self.state_dir)
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        make_state_dir(self.state_dir, self._ours)
         f = open(self.state_dir / LOCK_FILE, "a+")
         try:
-            _try_lock(f)
+            (_wait_for_lock if wait else _try_lock)(f)
         except OSError as exc:
             f.close()
             raise BuildLocked(f"another build is running in {self.state_dir}") from exc
@@ -356,6 +410,17 @@ def _try_lock(f) -> None:
         import fcntl
 
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _wait_for_lock(f) -> None:
+    if os.name == "nt":
+        while True:  # msvcrt itself gives up after ten seconds
+            with contextlib.suppress(OSError):
+                return _try_lock(f)
+            time.sleep(0.05)
+    import fcntl
+
+    fcntl.flock(f.fileno(), fcntl.LOCK_EX)
 
 
 def _unlock(f) -> None:

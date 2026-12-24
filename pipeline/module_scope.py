@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import ast
 import logging
-import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from pipeline.source import read_source
+from pipeline.source import python_tree, read_source
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +35,7 @@ class ModuleScope:
     listed: frozenset[str] | None = None  # the names in ``__all__``; None without one, or when it can't be read in full
     branched: bool = False  # an import stands in an ``if``, a ``try``, ...: it may not run, or not last
     replaced: dict[str, int] = field(default_factory=dict)  # name -> how many of ``stars`` stand before it is bound again
+    after: dict[str, tuple[tuple[int, str], ...]] = field(default_factory=dict)  # name -> the ``stars`` that may take it over
 
     def gives(self, name: str) -> bool:
         """Whether ``from module import *`` takes *name*, if the module binds it."""
@@ -64,9 +64,7 @@ def read_module_scope(path: Path) -> ModuleScope | None:
 
 def _read(path: Path) -> ModuleScope | None:
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)
-            tree = ast.parse(read_source(path))
+        tree = python_tree(read_source(path))
     except (OSError, SyntaxError, ValueError):
         # Unknown, not empty: a caller must not conclude the module lacks a name it can't read.
         logger.debug("Module scope of %s unreadable", path, exc_info=True)
@@ -78,16 +76,28 @@ def module_scope(tree: ast.Module) -> ModuleScope:
     """The bindings of a parsed module: its statements, and those nested in its if/try/with/for/match blocks, in
     source order, so a later import of a name replaces an earlier one, as running the module would."""
     found = _Bindings()
-    stack: list[ast.AST] = list(reversed(tree.body))
     top = set(tree.body)
-    branched = False
-    while stack:
-        node = stack.pop()
-        branched = branched or (isinstance(node, ast.ImportFrom) and node not in top)
-        stack.extend(reversed(found.add(node)))
+    branched = any(isinstance(node, ast.ImportFrom) and node not in top for node in found.add_all(tree.body))
     found.names.update(n for g in ast.walk(tree) if isinstance(g, ast.Global) for n in g.names)
     names = frozenset(found.names - found.imports.keys())
-    return ModuleScope(names, found.imports, tuple(found.stars), _is_dynamic(tree), _listed(tree), branched, _replaced(tree))
+    after = _stars_after(tree) if found.stars else {}
+    return ModuleScope(names, found.imports, tuple(found.stars), _is_dynamic(tree), _listed(tree), branched, _replaced(tree), after)
+
+
+def _stars_after(tree: ast.Module) -> dict[str, tuple[tuple[int, str], ...]]:
+    """Name -> the star imports after the last statement that binds it: one that has the name takes it over. Not those in a branch,
+    which may not run."""
+    out: dict[str, tuple[tuple[int, str], ...]] = {}
+    stars: tuple[tuple[int, str], ...] = ()
+    for node in reversed(tree.body):
+        found = _Bindings()
+        found.add_all([node])
+        if isinstance(node, ast.ImportFrom):
+            stars = (*found.stars, *stars)
+        if not (isinstance(node, ast.AnnAssign) and node.value is None):
+            for name in found.names | found.imports.keys():
+                out.setdefault(name, stars)
+    return {name: following for name, following in out.items() if following}
 
 
 def _replaced(tree: ast.Module) -> dict[str, int]:
@@ -134,6 +144,15 @@ class _Bindings:
     names: set[str] = field(default_factory=set)
     imports: dict[str, tuple[int, str, str]] = field(default_factory=dict)
     stars: list[tuple[int, str]] = field(default_factory=list)
+
+    def add_all(self, statements: list[ast.stmt]) -> list[ast.AST]:
+        """Record what these statements bind, and those nested in them; return them all, in source order."""
+        seen: list[ast.AST] = []
+        stack: list[ast.AST] = list(reversed(statements))
+        while stack:
+            seen.append(stack.pop())
+            stack.extend(reversed(self.add(seen[-1])))
+        return seen
 
     def add(self, node: ast.AST) -> list[ast.AST]:
         """Record what one statement binds; return the statements nested in it."""

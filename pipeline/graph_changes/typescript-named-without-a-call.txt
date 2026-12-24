@@ -1,0 +1,2 @@
+In TypeScript, a function or method that is named without a call is referenced by the function that names it, or by the constant whose
+value it stands in.

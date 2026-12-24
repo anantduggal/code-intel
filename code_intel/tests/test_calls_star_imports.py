@@ -63,8 +63,13 @@ WHICH = {
     "the last star wins": ("from ._core import *\nfrom ._other import *\n", OTHER, {"_other.py:fetch:Function"}),
     "a star that does not list it": ("from ._core import *\nfrom ._other import *\n", '__all__ = ["x"]\n' + OTHER, {"_core.py:fetch:Function"}),
     "a star module without it": ("from ._core import *\nfrom ._other import *\n", "x = 1\n", {"_core.py:fetch:Function"}),
-    "a star module that sets it to something else": ("from ._core import *\nfrom ._other import *\n", "fetch = len\n", set()),
-    "the package's own name": ("from ._core import *\n\nfetch = len\n", OTHER, set()),
+    "a star module that sets it to something else": ("from ._core import *\nfrom ._other import *\n", "fetch = len\n", {"_other.py:fetch:Constant"}),
+    "the package's own name": ("from ._core import *\n\nfetch = len\n", OTHER, {"__init__.py:fetch:Constant"}),
+    "a star after the package's own name": ("fetch = len\nfrom ._core import *\n", OTHER, {"_core.py:fetch:Function"}),
+    "a star after it that lacks the name": ("fetch = len\nfrom ._other import *\n", "x = 1\n", {"__init__.py:fetch:Constant"}),
+    "a star after it that may not run": ("fetch = len\ntry:\n    from ._core import *\nexcept ImportError:\n    pass\n", OTHER, {"__init__.py:fetch:Constant"}),
+    "a star module with a star after it": ("from ._other import *\n", "fetch = len\nfrom ._core import *\n", {"_core.py:fetch:Function"}),
+    "two that take it from each other": ("fetch = len\nfrom ._other import *\n", "fetch = max\nfrom . import *\n", {"__init__.py:fetch:Constant"}),
     "the package's own import": ("from ._core import *\nfrom ._other import fetch\n", OTHER, {"_other.py:fetch:Function"}),
     "a list that can't be read": ("from ._other import *\n", "import os\n__all__ = os.listdir()\n" + OTHER, {"_other.py:fetch:Function"}),
 }  # fmt: skip
@@ -72,7 +77,30 @@ WHICH = {
 
 @pytest.mark.parametrize(("init", "other", "called"), WHICH.values(), ids=WHICH)
 def test_which_definition_a_star_import_binds(tmp_path, init, other, called):
+    """A name for something the repository does not hold (``fetch = len``) is what is called there."""
     assert _used(tmp_path, {"pkg/__init__.py": init, "pkg/_core.py": CORE, "pkg/_other.py": other, "app.py": PLAIN}) == called
+
+
+OWN = "\n\ndef use():\n    fetch()\n"
+AFTER = {
+    "in the file": {"pkg/__init__.py": "", "app.py": "fetch = len\nfrom pkg._core import *\n" + OWN},
+    "by its name": {"pkg/__init__.py": "fetch = len\nfrom ._core import *\n", "app.py": "from pkg import fetch\n" + OWN},
+    "through one more module": {
+        "pkg/__init__.py": "from .api import fetch\n",
+        "pkg/api.py": "fetch = len\nfrom ._core import *\n",
+        "app.py": "from pkg import fetch\n" + OWN,
+    },
+}
+
+
+@pytest.mark.parametrize("files", AFTER.values(), ids=AFTER)
+def test_a_star_import_after_a_name_takes_it_over(tmp_path, files):
+    assert _used(tmp_path, {"pkg/_core.py": CORE, **files}) == {"_core.py:fetch:Function"}
+
+
+def test_a_star_import_without_the_name_leaves_it(tmp_path):
+    files = {"pkg/__init__.py": "fetch = len\nfrom ._core import *\n", "pkg/_core.py": "x = 1\n", "app.py": "from pkg import fetch\n" + OWN}
+    assert _used(tmp_path, files) == {"__init__.py:fetch:Constant"}
 
 
 @pytest.mark.parametrize("listed", ["", '__all__ = ["_hidden"]\n'], ids=["private", "listed"])

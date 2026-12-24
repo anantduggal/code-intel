@@ -18,7 +18,7 @@ from code_intel.cli_graph.commands import open_graph
 from code_intel.cli_graph.queries import impact_data
 from code_intel.cli_graph.render import Out, label, render_impact
 from code_intel.contextpack.callers import caller_pack
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from eval.agent_ab.run import load_tasks, task_k
 from eval.agent_ab.score import score_items
 
@@ -38,7 +38,7 @@ def _result(items: list[str], gold: list[str], k: int, text: str) -> dict:
     return {"items": items, "chars": len(text), **score_items(items, gold, k=k)["at_k"]}
 
 
-def compare(adapter: KuzuAdapter, question: str, gold: list[str], k: int) -> dict:
+def compare(adapter: GraphStore, question: str, gold: list[str], k: int) -> dict:
     """Grade only whole visible callers, preserving each arm's order and counting missing nodes."""
     target = question_target(question)
     match = resolve(adapter, target)

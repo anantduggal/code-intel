@@ -53,6 +53,21 @@ comment's report, read locally) run the checks by default; `--no-checks` turns t
 
 ## The model review (the default)
 
+**What you did on purpose.** Give the pull request's title and text, and an issue that they name and accept is left out:
+
+```bash
+gh pr view 42 --json title,body --jq '.title + "\n\n" + .body' | code-intel review main...HEAD --description -
+```
+
+The search never sees the text, so it finds the same with and without it (only a prompt of your own shows it, if it has `{description}` in
+it). Once the search is done, the model that reviewed gets the list of issues and the text, and is asked for each issue: do the author's
+words name this very consequence, and accept it? "An empty cart gives `None` from now on, which the shop wants" does. "`total` is easier
+to read now" does not, and neither does "all of this is on purpose". A yes counts only with words that stand in the text. What is left out
+is not checked by the second model. The first line says how many there are, and they are listed with their grade, their place and those
+words (`accepted` in the JSON). `--fail-on blocker`, `major` or `minor` does not count them; `error` and `warning` go by the findings of
+the checks, which no text takes away. When the call fails, every issue stays and a note says so. It is one short call more, and none
+without a description.
+
 With no flag, a model reviews the change. Where you are logged in to Codex it is a Codex model, which reads the files
 itself and is asked once ([`--backend codex`](#choosing-the-model)). Otherwise it is a Claude model: code-intel gives it the
 evidence and checks what it says, as the steps below describe. Before anything is sent, a line on stderr says which models
@@ -363,7 +378,7 @@ union of two families' findings can be passed as one file, and each side is then
 | `broken-call` | a call that no longer binds to the signature it calls (missing, extra or unknown arguments; constructors too) | CALLS edges with call lines, stored parameter lists, Python's binding rules |
 | `removed-still-referenced` | a removed, renamed or moved symbol that imports, calls or subclasses still use | base-graph references mapped through the exact diff line map, re-checked against the head graph |
 | `contract-change` | a changed function's contract, checked where each caller uses it, in any file: it now returns None on a path (a caller uses the result with no None check), it became a generator (a caller indexes it, takes its `len` or tests its truth), it raises other exceptions (a caller's `except` around the call no longer matches), or a returned dict lost a key (a caller reads it). A warning when a call site is at risk, info listing the callers otherwise; no finding when nothing calls it | CALLS edges with call lines; Python's `ast` of the function at both sides and of each caller; class bases for exception matching |
-| `public-api-break` | a public symbol removed or changed incompatibly (lost default, new required parameter, reordered parameters) | dead-code public-API and `__all__` roots |
+| `public-api-break` | a public symbol removed or changed incompatibly (lost default, new required parameter, reordered parameters). In Go: a function, type, constant or variable that is gone from its package, and a field or method that a value of a type no longer has, also one that came from an embedded type; one comment per type, group of constants or file that moved, with the systems where not every build loses it | dead-code public-API and `__all__` roots; in Go the source of both sides, and the highest release of the module from v1 on that is no later than the change, by its tags on any branch |
 | `override-drift` | a method whose signature changed while its overrides or base did not; an override renamed or removed so that it silently stops overriding | EXTENDS chains, external bases |
 | `untested-hub-change` | a symbol in the top decile of fan-in changed and code-intel's [test selection](tests-for.md) finds no test for it. A note, not a warning: a test can still run code in ways no static link shows (a CLI runner, dynamic dispatch) | the test selection: call paths, fixtures, class heritage, imports, test names |
 | `logic-flip` | an inverted condition (`not`, `==`/`!=`, `<`/`>=`, `and`/`or`) in a function with callers, with no test change | diff hunks, fan-in, tests |
@@ -454,7 +469,9 @@ Where the description comes from:
 - `code-intel pr`: the pull request's title and body, from the GitHub event; without an event, the commit messages
   of the range.
 - `code-intel prepush --description FILE`, or, with `--committed`, the commit messages of the branch.
-- `code-intel review --description FILE` (or `-` for stdin).
+- `code-intel review --description FILE` (or `-` for stdin): these checks run where the review uses the graph, and the errors and warnings
+  stand under "The description and the change do not agree". In every review by a model the text also decides what is left out
+  ([above](#the-model-review-the-default)).
 - Uncommitted work has no description, so plain `code-intel review` and `code-intel prepush` skip these checks.
 
 The JSON report lists the claims it read under `description`.

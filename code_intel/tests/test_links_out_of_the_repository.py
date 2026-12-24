@@ -232,7 +232,7 @@ def test_a_changed_file_that_became_a_link_shows_nothing_of_its_target(linked):
 class AllFiles:
     """A graph that holds each of the files."""
 
-    def query(self, cypher, params=None):
+    def query(self, sql, params=None):
         return [["app/lib.py"], ["app/real.py"], ["app/use.py"], ["ext_py/in.py"]]
 
 
@@ -486,7 +486,7 @@ def test_the_notes_for_agents_that_git_ignores_are_not_read(ignoring):
         ignoring.write(f"{folder}/AGENTS.md", f"# Notes\n\nLegacy: {word}.\n")
     (ignoring.path / "AGENTS.md").symlink_to("private/AGENTS.md")
     for module in (community, dead_code):
-        assert module._load_agents_intents(ignoring.path) == {"kept": "Legacy: ours.", "new": "Legacy: ours too."}
+        assert module.folder_purposes(ignoring.path) == {"kept": "Legacy: ours.", "new": "Legacy: ours too."}
 
 
 def _repo(path, ignore: str, files: list[str], links: dict[str, str], force: tuple[str, ...] = ()) -> GitRepo:

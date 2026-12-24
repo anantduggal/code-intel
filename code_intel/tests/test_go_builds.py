@@ -18,6 +18,7 @@ from pipeline.languages.go_build import (
     ARCH_SETTINGS,
     KNOWN_ARCH,
     KNOWN_OS,
+    PORTS,
     UNIX_OS,
     _Builds,
     build_condition,
@@ -266,6 +267,7 @@ def test_whether_a_file_is_compiled_beside_another(condition: str, others: tuple
 def test_the_platform_names_are_those_of_the_release() -> None:
     go = go_of_the_facts()
     ports = [port.split("/") for port in go("tool", "dist", "list").split()]
+    assert {(system, arch) for system, arch in ports} == {(system, arch) for system, archs in PORTS.items() for arch in archs}
     assert {system for system, _ in ports} <= KNOWN_OS and {arch for _, arch in ports} <= KNOWN_ARCH
     written = (Path(go("env", "GOROOT").strip()) / "src/internal/syslist/syslist.go").read_text()
     lists = {
@@ -679,8 +681,10 @@ def test_a_variable_that_each_build_declares(tmp_path: Path, one: str, two: str,
 def test_what_each_build_hands_over_is_used(tmp_path: Path, one: str, two: str, use: str) -> None:
     files = {"a.go": MAPPER, "b_linux.go": f"package app\n{one}\n", "b_windows.go": f"package app\n{two}\n"}
     graph = link_module(tmp_path, {**files, "c.go": f"package app\ntype maps interface{{ Map() }}\nfunc take(maps) {{}}\n{use}\n"})
-    used = {e.target_id.split(":")[1]: e for e in graph.added if e.type == EdgeType.REFERENCES and e.source_id == "c.go:use:Function"}
-    assert used["maps.Map"].confidence == 0.8
+    used = {
+        e.target_id.split(":")[1]: e for e in graph.added if "via_interface" in (e.metadata or {}) and e.source_id == "c.go:use:Function"
+    }
+    assert used["maps.Map"].confidence == 1.0
     for method in ("mapper.Map", "other.Map"):  # each in its own build only
         assert used[method].confidence == 0.5 and (used[method].metadata or {})["build_twin"]
 

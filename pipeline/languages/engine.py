@@ -76,6 +76,12 @@ def query_source(names: tuple[str, ...]) -> str:
     return "\n".join((QUERIES_DIR / n).read_text() for n in names)
 
 
+def written_at(node, source: bytes) -> list[int]:
+    """``[line, column]`` where a node begins, the line from 1 and the column from 0 in characters: the form of ``call_at``."""
+    row, column = node.start_point
+    return [row + 1, len(source[node.start_byte - column : node.start_byte].decode("utf-8", errors="replace"))]
+
+
 def text(node, source: bytes) -> str:
     """The source text a node spans, decoded as UTF-8 with undecodable bytes replaced."""
     return source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")

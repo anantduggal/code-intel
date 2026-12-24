@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import sys
 from pathlib import Path
 
@@ -81,9 +82,22 @@ def setup(
     for ch in changes:
         click.echo(("[dry-run] " if dry_run else "") + ch.line(root))
     db_path = Path(db) if Path(db).is_absolute() else root / db
-    if not remove and not resolve_graph(db_path).exists():  # <state>/graph.db is graphs/<CURRENT rev>/graph.db
+    there = resolve_graph(db_path).exists()  # <state>/graph.db is graphs/<CURRENT rev>/graph.db
+    if not remove and not there:
         click.echo(f"note: no graph at {db_path} yet; build it with: {how_to_build(db_path, root)}")
+    if there and not dry_run:  # when all is written, by the options that other modules add, too
+        click.get_current_context().call_on_close(functools.partial(_take_in, db_path, root))
     if show_rules and block:
         click.echo("\n" + block, nl=False)
     if any(ch.action == "refused" for ch in changes):
         sys.exit(1)
+
+
+def _take_in(db: Path, root: Path) -> None:
+    """The graph has read AGENTS.md. Without this each answer says from now on that the file changed since."""
+    from code_intel.freshness.ask import UpdateFailed, bring_in
+
+    try:
+        bring_in(db, root, click.echo)
+    except UpdateFailed as exc:
+        click.echo(f"note: the graph has not taken in what was written here; `code-intel build --incremental` does it.\n{exc}", err=True)

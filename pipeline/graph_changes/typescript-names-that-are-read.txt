@@ -1,0 +1,1 @@
+A TypeScript or JavaScript file keeps the names that it reads (name_reads), as a Python file does, and what is named elsewhere is not dead.

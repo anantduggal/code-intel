@@ -12,7 +12,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.cli_graph.queries import impact_data
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.hubs import load_hubs, save_hubs
 from code_intel.mcp.serving import ServingGraph
@@ -128,7 +128,7 @@ LANGUAGES = {
 }
 
 
-def _built(tmp_path, files: dict[str, str]) -> KuzuAdapter:
+def _built(tmp_path, files: dict[str, str]) -> GraphStore:
     repo = tmp_path / "repo"
     for path, text in files.items():
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
@@ -138,19 +138,19 @@ def _built(tmp_path, files: dict[str, str]) -> KuzuAdapter:
     db = tmp_path / "out" / "graph.db"
     result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
     assert result.exit_code == 0, result.output
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db(read_only=True)
     return adapter
 
 
-def _graph(tmp_path, edges: list[tuple[str, str, float]]) -> tuple[KuzuAdapter, KnowledgeGraph]:
+def _graph(tmp_path, edges: list[tuple[str, str, float]]) -> tuple[GraphStore, KnowledgeGraph]:
     """Functions named by one word each, and who calls whom."""
     graph = KnowledgeGraph()
     for name in sorted({n for a, b, _ in edges for n in (a, b)}):
         graph.add_node(Node(f"a.py:{name}:Function", name, NodeKind.FUNCTION, "a.py", start_line=1))
     for caller, target, confidence in edges:
         graph.add_edge(Edge(f"a.py:{caller}:Function", f"a.py:{target}:Function", EdgeType.CALLS, confidence))
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     return adapter, graph
@@ -189,7 +189,7 @@ def test_a_constructor_is_known_by_its_edge_whatever_its_name(tmp_path, tier):
         graph.add_edge(
             Edge(source_id=ids[source], target_id=ids[target], type=EdgeType.CALLS, confidence=1.0, metadata={"resolution_tier": how})
         )
-    adapter = KuzuAdapter(tmp_path / "g.db")
+    adapter = GraphStore(tmp_path / "g.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     save_hubs(graph, tmp_path)
@@ -204,8 +204,8 @@ def test_the_answer_still_says_that_the_search_stopped(tmp_path):
     source = "class Cart:\n    def __init__(self): ...\n\n\ndef more():\n    return Cart()\n\n\ndef app():\n    more()\n"
     adapter = _built(tmp_path, {"cart.py": source})
     init = "cart.py:Cart.__init__:Method"
-    assert "stopped at 2 hops" in format_impact_answer(init, adapter, 2)
-    assert "Lower bound" not in format_impact_answer(init, adapter, 3)
+    assert "farther away than 2 steps" in format_impact_answer(init, adapter, 2)
+    assert "farther away" not in format_impact_answer(init, adapter, 3)
 
 
 @pytest.mark.parametrize("hops", [1, 2])
@@ -213,7 +213,7 @@ def test_a_method_of_the_changed_class_is_no_caller_further_away(tmp_path, hops)
     source = "class Cart:\n    def total(self): ...\n\n    def copy(self):\n        return clone(self)\n"
     source += "\n\ndef clone(cart: Cart):\n    cart.total()\n    return Cart()\n"
     adapter = _built(tmp_path, {"cart.py": source})
-    assert "Lower bound" not in format_impact_answer("cart.py:Cart:Class", adapter, hops)
+    assert "farther away" not in format_impact_answer("cart.py:Cart:Class", adapter, hops)
 
 
 def test_a_sure_path_through_others_does_not_make_an_unsure_direct_call_break(tmp_path):
@@ -234,7 +234,7 @@ def test_shortcuts_saved_under_the_old_rule_are_not_used(tmp_path):
 
 
 @pytest.fixture
-def many(tmp_path) -> KuzuAdapter:
+def many(tmp_path) -> GraphStore:
     """Two direct callers; 30 sure callers of those; 5 unsure direct ones."""
     return _graph(
         tmp_path,
@@ -257,7 +257,7 @@ def test_a_shorter_will_break_list_hides_no_more_rows(many):
 def test_the_short_answer_lists_the_sure_ones_first(many):
     rows = [line for line in format_impact_answer("a.py:seed:Function", many, include=["all"]).splitlines() if line.startswith("- `")]
     assert [r.split("`")[1][:4] for r in rows] == ["near"] * 2 + ["far0"] * 10 + ["far1"] * 10 + ["far2"] * 10 + ["gues"] * 5
-    assert "will break (direct caller)" in rows[0] and "likely affected (2 hops)" in rows[2]
+    assert "will break (direct caller)" in rows[0] and "likely affected (2 hops via `near1` [a.py:1])" in rows[2]
 
 
 def test_the_terminal_and_the_tool_agree(many):

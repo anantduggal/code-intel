@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from importlib import metadata
+from pathlib import PurePosixPath
 from typing import cast
 
 from pipeline.languages.base import PHASES, BaseLanguagePlugin, LanguagePlugin, RepoCtx
@@ -31,8 +32,10 @@ __all__ = [
     "PluginInfo",
     "RepoCtx",
     "all_extensions",
+    "code_that_can_use",
     "get_plugin",
     "load_plugins",
+    "runs_through_its_class",
 ]
 
 
@@ -103,6 +106,21 @@ def load_plugins() -> list[LanguagePlugin]:
 
 def get_plugin(plugin_id: str) -> LanguagePlugin | None:
     return next((p for p in load_plugins() if p.id == plugin_id), None)
+
+
+def code_that_can_use(path: str) -> frozenset[str]:
+    """The endings of the files whose code can use a definition of the file *path*: its own, and those of the languages that share code
+    with its own."""
+    suffix = PurePosixPath(path).suffix
+    plugins = load_plugins()
+    ids = {i for p in plugins if suffix in p.extensions for i in (p.id, *p.shares_code_with)}
+    return frozenset({suffix}.union(*(p.extensions for p in plugins if p.id in ids)))
+
+
+def runs_through_its_class(path: str, method: str) -> bool:
+    """Whether the language of the file *path* itself calls a *method* of this name (a constructor): code names the class then."""
+    plugin = next((p for p in load_plugins() if PurePosixPath(path).suffix in p.extensions), None)
+    return isinstance(plugin, BaseLanguagePlugin) and plugin.runs_through_its_class(method)
 
 
 def all_extensions(plugins: list[LanguagePlugin] | None = None) -> frozenset[str]:

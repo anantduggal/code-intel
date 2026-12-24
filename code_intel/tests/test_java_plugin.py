@@ -541,11 +541,12 @@ PRICING = "com.example.shop.pricing:"
 
 
 def _calls(g) -> dict[tuple[str, str], dict]:
-    out = {}
+    """(caller, callee) -> the first edge of the pair."""
+    out: dict[tuple[str, str], dict] = {}
     for e in g.iter_edges():
         if e.type == EdgeType.CALLS and (e.metadata or {}).get("language") == "java":
-            s, t = g.get_node(e.source_id), g.get_node(e.target_id)
-            out[(s.qualified_name, t.qualified_name)] = {**e.metadata, "confidence": e.confidence}
+            pair = g.get_node(e.source_id).qualified_name, g.get_node(e.target_id).qualified_name
+            out.setdefault(pair, {**e.metadata, "confidence": e.confidence})
     return out
 
 
@@ -574,7 +575,6 @@ def test_call_matrix(built) -> None:
         got = calls.get(pair)
         assert got is not None, pair
         assert (got["resolution_tier"], got["via"]) == (tier, via), (pair, got)
-    assert calls[(total, p + "Pricing.helper")]["sites"] == 3
     from_total = {t for (s, t) in calls if s == total}
     assert from_total == {t for (s, t) in expect if s == total}  # nothing for Thread, Runnable, unknownThing
     # the implicit constructor of Discounts is not a symbol: `new Discounts()` links nothing

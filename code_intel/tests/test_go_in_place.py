@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.constants import EdgeType
 from code_intel.tests.go_fixture import RecordingGraph, link_module
 from pipeline.dead_code import detect_dead_code
 
@@ -107,5 +106,7 @@ def test_a_method_only_reached_through_one_is_alive(tmp_path: Path) -> None:
 def test_a_type_handed_over_to_one_depends_on_its_method(tmp_path: Path) -> None:
     code = "package app\ntype disk struct{}\nfunc (disk) Close() {}\nfunc take(c interface{ Close() }) {}\nfunc give() { take(disk{}) }\n"
     graph = link_module(tmp_path, {"a.go": code})
-    used = {e.target_id.rsplit(":", 1)[0] for e in graph.added if e.type == EdgeType.REFERENCES and e.source_id == "a.go:give:Function"}
+    used = {
+        e.target_id.rsplit(":", 1)[0] for e in graph.added if "via_interface" in (e.metadata or {}) and e.source_id == "a.go:give:Function"
+    }
     assert used == {"a.go:disk.Close", *_methods(graph)}

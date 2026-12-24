@@ -1,0 +1,2 @@
+In Python, an attribute has the type of what a method assigns to it, and an awaited value the type its async def returns. Methods are looked up
+in Python's order of the base classes. The same source has more call links, and some links now go to another method or are gone.

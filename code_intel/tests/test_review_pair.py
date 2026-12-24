@@ -131,6 +131,31 @@ def test_a_file_that_can_be_run_can_be_run_in_the_copy_too(git_repo, tmp_path):
     assert [os.access(there / name, os.X_OK) for name in ("bin/show", "notes.txt")] == [True, False]
 
 
+def test_a_side_without_a_file_is_empty(git_repo, tmp_path):
+    """A repository that begins with an empty commit, and a change that takes every file away."""
+    repo = git_repo("shop")
+    first = repo.commit("begin")
+    repo.write("shop/cart.py", "def total(items):\n    return sum(items)\n")
+    second = repo.commit("shop")
+    repo.remove("shop/cart.py")
+    last = repo.commit("gone")
+    (tmp_path / "out").mkdir()
+    for sha in (first, last):
+        assert list(export_tree(repo.path, sha, tmp_path / "out").iterdir()) == []
+    assert [(c.name, c.change) for c in review(repo.path, f"{first}..{second}").changed] == [("total", "added")]
+    assert [(c.name, c.change) for c in review(repo.path, f"{second}..{last}").changed] == [("total", "removed")]
+
+
+def test_a_file_that_an_archive_rewrites_is_read_as_it_is_stored(git_repo, tmp_path):
+    repo = git_repo("shop")
+    repo.write(".gitattributes", "version.py export-subst\n")
+    repo.write("version.py", 'COMMIT = "$Format:%H$"\n')
+    sha = repo.commit("shop")
+    snapshot.extract(repo.path, sha, tmp_path / "one")
+    for tree in (tmp_path / "one", export_tree(repo.path, sha, tmp_path / "two")):
+        assert (tree / "version.py").read_text() == 'COMMIT = "$Format:%H$"\n'
+
+
 def test_a_side_git_cannot_read_raises_with_gits_reason(git_repo, tmp_path):
     repo, head = _filtered(git_repo, "*.key filter=crypt -text\n", "api.key")
     with pytest.raises(RuntimeError, match=r"git archive \w+ failed: .*smudge filter crypt failed"):

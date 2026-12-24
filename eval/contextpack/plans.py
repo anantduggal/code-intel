@@ -59,10 +59,7 @@ def predict(row: dict) -> dict:
     start = time.perf_counter()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=True)
-        plan = json.loads(proc.stdout)
-        if plan["staleness"]:
-            raise ValueError("Stale graph")
-        record["plan"] = plan
+        record["plan"] = json.loads(proc.stdout)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         record["error"] = type(exc).__name__
     record["ms"] = (time.perf_counter() - start) * 1000

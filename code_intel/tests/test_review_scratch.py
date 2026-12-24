@@ -49,9 +49,14 @@ else:  # both sides building at once, each in its own process: stand-ins that ne
         started.append(proc.pid)
         if len(started) == 2:
             Path(sys.argv[2] + ".pids").write_text(" ".join(map(str, started)))
+            if sys.argv[3] == "starting":  # it runs, and the review does not know it yet: the stop comes just here
+                import os, signal
+                came, comes = os.pipe()
+                os.set_blocking(comes, False)
+                signal.set_wakeup_fd(comes)
             Path(sys.argv[2]).touch()
-            if sys.argv[3] == "starting":  # it runs, and the review does not know it yet
-                time.sleep(1)
+            if sys.argv[3] == "starting":
+                os.read(came, 1)
         return sha, proc, work
 
     snapshot.SnapshotBuilder._start_side = start_side

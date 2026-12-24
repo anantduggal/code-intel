@@ -32,9 +32,8 @@ In Java, `CALLS` includes method references:
 - **Overloads.** A reference has no written arguments. It links only when the receiver's type has one method of
   that name, and `Type::new` only when the type has one constructor. Anything else is counted as
   `ambiguous_method_reference` and links nothing, as a tied overload already does.
-- **Marking.** An edge made only by method references carries `via: method_reference`, so a consumer can leave such
-  edges out with one key. If the same caller also calls the method with arguments, the edge's `via` names the
-  call's rule, and `sites` counts both.
+- **Marking.** The edge of a method reference carries `via: method_reference`, so a consumer can leave such edges out with
+  one key. A call of the same method by the same caller has an edge of its own. (Until 2026-12-23 one edge stood for both.)
 
 The Java oracle now counts a method reference as a call. The shared scorer gains a generic `call_before` profile
 field, which is `None` for every other language. scip-java records `Type::new` as the type alone, so a constructor

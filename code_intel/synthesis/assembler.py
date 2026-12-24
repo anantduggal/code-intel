@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import LINKS, GraphStore, among, by_place
 from code_intel.intent.pull_requests import comments_and_reviews, fetch_pr_details, pr_file_paths
 from code_intel.intent.store import IntentStore
 from code_intel.mcp.tools.detect_changes import _get_changed_files, _map_files_to_nodes
@@ -76,7 +76,7 @@ class AssembledContext:
 
 
 def assemble_context(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     intent_store: IntentStore | None,
     repo_path: Path,
     scope: str,
@@ -84,7 +84,7 @@ def assemble_context(
     """Gather all context for synthesis from structural, intent, and code sources.
 
     Args:
-        adapter: KuzuAdapter for Cypher graph queries.
+        adapter: The stored graph.
         intent_store: Optional IntentStore for semantic intent search.
         repo_path: Path to the git repository root.
         scope: Scope string -- PR number (digits), commit range (contains ".."),
@@ -150,7 +150,7 @@ class _ResolvedScope:
     pr_comments: list[str] = field(default_factory=list)
 
 
-def _resolve_scope(repo_path: Path, scope: str, adapter: KuzuAdapter) -> _ResolvedScope:
+def _resolve_scope(repo_path: Path, scope: str, adapter: GraphStore) -> _ResolvedScope:
     """Resolve a scope string: a PR number (digits), a commit range (contains ".."), "recent", or any other git ref."""
     if scope.isdigit():
         return _resolve_pr_scope(repo_path, int(scope), adapter)
@@ -161,7 +161,7 @@ def _resolve_scope(repo_path: Path, scope: str, adapter: KuzuAdapter) -> _Resolv
     return _resolve_range_scope(repo_path, scope, adapter, f"ref {scope}")
 
 
-def _resolve_pr_scope(repo_path: Path, pr_number: int, adapter: KuzuAdapter) -> _ResolvedScope:
+def _resolve_pr_scope(repo_path: Path, pr_number: int, adapter: GraphStore) -> _ResolvedScope:
     """Resolve a PR: its files and their symbols, its body, its comments and reviews, and its commits.
 
     A PR ``gh`` can't show resolves to its label alone.
@@ -199,13 +199,13 @@ def _title_as_commit(pr_data: dict[str, object], pr_desc: str) -> list[dict[str,
     return [{"sha": "", "subject": title, "body": pr_desc[:500]}] if title else []
 
 
-def _python_symbols(adapter: KuzuAdapter, files: list[str]) -> list[dict[str, Any]]:
+def _python_symbols(adapter: GraphStore, files: list[str]) -> list[dict[str, Any]]:
     """The graph's symbols in the Python files among ``files``."""
     py_files = [f for f in files if f.endswith(".py")]
     return _map_files_to_nodes(adapter, py_files) if py_files else []
 
 
-def _resolve_range_scope(repo_path: Path, ref: str, adapter: KuzuAdapter, label: str) -> _ResolvedScope:
+def _resolve_range_scope(repo_path: Path, ref: str, adapter: GraphStore, label: str) -> _ResolvedScope:
     """Resolve a commit range (or a ref) to the files it changes, their symbols, and its commits."""
     changed_files = _get_changed_files(str(repo_path), ref)
     symbols = _python_symbols(adapter, changed_files)
@@ -213,7 +213,7 @@ def _resolve_range_scope(repo_path: Path, ref: str, adapter: KuzuAdapter, label:
     return _ResolvedScope(label, files=changed_files, symbols=symbols, commits=commits)
 
 
-def _resolve_recent_scope(repo_path: Path, adapter: KuzuAdapter) -> _ResolvedScope:
+def _resolve_recent_scope(repo_path: Path, adapter: GraphStore) -> _ResolvedScope:
     """Resolve 'recent' scope: the commits after the last run the state file records, else the last 7 days'."""
     last_run = _read_state_file(repo_path)
     ref_arg = "--since=7.days.ago" if last_run is None else f"--after={last_run}"
@@ -326,7 +326,7 @@ def _git_log_commits(
 
 
 def _gather_blast_radius(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     symbol_ids: list[str],
 ) -> list[dict[str, Any]]:
     """Gather blast radius for changed symbols via BFS over reverse CALLS edges.
@@ -367,12 +367,10 @@ def _gather_blast_radius(
     return all_affected
 
 
-def _query_callers_raw(adapter: KuzuAdapter, target_id: str) -> list[dict[str, Any]]:
+def _query_callers_raw(adapter: GraphStore, target_id: str) -> list[dict[str, Any]]:
     """Query direct callers (reverse CALLS edges) of a symbol -- raw dicts."""
     rows = adapter.query(
-        "MATCH (caller:CodeNode)-[r:CodeRelation]->(target:CodeNode) "
-        "WHERE target.id = $target_id AND r.type = 'CALLS' "
-        "RETURN caller.id, caller.name, caller.kind, caller.file_path, caller.start_line, r.confidence",
+        f"SELECT a.id, a.name, a.kind, a.file_path, a.start_line, r.confidence FROM {LINKS} WHERE b.id = :target_id AND r.type = 'CALLS'",
         {"target_id": target_id},
     )
     return [
@@ -388,13 +386,13 @@ def _query_callers_raw(adapter: KuzuAdapter, target_id: str) -> list[dict[str, A
     ]
 
 
-def _query_processes(adapter: KuzuAdapter, symbol_ids: list[str]) -> list[str]:
+def _query_processes(adapter: GraphStore, symbol_ids: list[str]) -> list[str]:
     """Query process names associated with the given symbols."""
     if not symbol_ids:
         return []
     try:
         rows = adapter.query(
-            "MATCH (n:CodeNode)-[r:CodeRelation]->(p:CodeNode) WHERE n.id IN $ids AND r.type = 'STEP_IN_PROCESS' RETURN DISTINCT p.name",
+            f"SELECT DISTINCT b.name FROM {LINKS} WHERE a.id {among('ids')} AND r.type = 'STEP_IN_PROCESS'",
             {"ids": symbol_ids},
         )
         return [r[0] for r in rows]
@@ -403,13 +401,13 @@ def _query_processes(adapter: KuzuAdapter, symbol_ids: list[str]) -> list[str]:
         return []
 
 
-def _query_communities(adapter: KuzuAdapter, symbol_ids: list[str]) -> list[str]:
+def _query_communities(adapter: GraphStore, symbol_ids: list[str]) -> list[str]:
     """Query community names associated with the given symbols."""
     if not symbol_ids:
         return []
     try:
         rows = adapter.query(
-            "MATCH (n:CodeNode)-[r:CodeRelation]->(c:CodeNode) WHERE n.id IN $ids AND r.type = 'MEMBER_OF' RETURN DISTINCT c.name",
+            f"SELECT DISTINCT b.name FROM {LINKS} WHERE a.id {among('ids')} AND r.type = 'MEMBER_OF'",
             {"ids": symbol_ids},
         )
         return [r[0] for r in rows]
@@ -424,7 +422,7 @@ def _query_communities(adapter: KuzuAdapter, symbol_ids: list[str]) -> list[str]
 
 
 def _classify_and_fetch_code(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     symbols: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Classify symbols and fetch code context.
@@ -443,10 +441,8 @@ def _classify_and_fetch_code(
 
     # Fetch full details including source, decorators, etc.
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.id IN $ids "
-        "RETURN n.id, n.name, n.kind, n.file_path, n.source, n.parameters, "
-        "n.docstring, n.decorators, n.start_line, n.end_line "
-        "ORDER BY n.file_path, n.start_line, n.id",
+        "SELECT id, name, kind, file_path, source, parameters, docstring, decorators, start_line, end_line "
+        f"FROM CodeNode WHERE id {among('ids')} ORDER BY {by_place()}",
         {"ids": symbol_ids},
     )
 

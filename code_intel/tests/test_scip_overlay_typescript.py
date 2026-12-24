@@ -47,9 +47,8 @@ TS_SRC = textwrap.dedent("""\
 def _ts_graph() -> KnowledgeGraph:
     """The TS plug-in's graph of web/src/cart.ts, mounted at frontend/.
 
-    It writes one edge per (caller, callee) of its call edge types, at the line its first call's expression starts:
-    checkout()'s hook call is a USES_HOOK edge, and its two `reset()` one edge at line
-    13, where the chained call starts. It missed both `new Receipt()`."""
+    It writes one edge for each call: checkout()'s hook call is a USES_HOOK edge, and of its two `reset()` the first is a
+    chained call, which starts at line 13 and has its name on line 14. It missed both `new Receipt()`."""
     nodes = [
         Node(f"{TF}:{TF}:File", TF, NodeKind.FILE, TF),
         Node(T_CART, "Cart", NodeKind.CLASS, TF, 1, 6),
@@ -75,7 +74,8 @@ def _ts_graph() -> KnowledgeGraph:
             1.0,
             {"resolution_tier": "same_file", "call_line": 12, "call_kind": "call", "language": "typescript"},
         ),
-        _plugin_edge(T_CHECKOUT, T_RESET, 13),
+        _plugin_edge(T_CHECKOUT, T_RESET, 13, call_at=[14, 5]),
+        _plugin_edge(T_CHECKOUT, T_RESET, 15, call_at=[15, 7]),
         _plugin_edge(T_CHECKOUT, T_TOTAL, 18),
     ):
         g.add_edge(e)
@@ -172,19 +172,17 @@ def test_ts_new_reaches_the_class_where_the_plugin_links_it(ts_checkout: _Overla
     assert ts_checkout.after[(T_CONSTRUCTOR, T_RESET)].metadata["resolution_tier"] == "scip"
 
 
-def test_ts_any_call_of_a_pair_confirms_its_one_edge_of_any_call_type(ts_checkout: _Overlaid) -> None:
-    """The hook call confirms the USES_HOOK edge; both `reset()` confirm the edge at line 13, where the
-    chained call's expression starts, though the index finds the name on line 14."""
+def test_ts_each_call_of_a_pair_confirms_its_own_edge_of_any_call_type(ts_checkout: _Overlaid) -> None:
+    """The hook call confirms the USES_HOOK edge; each `reset()` its own, the chained one by the line of its name."""
     (hook,) = ts_checkout.graph.get_edges(edge_type=EdgeType.USES_HOOK)
     assert hook.metadata["resolution_tier"] == "scip" and (T_CHECKOUT, T_USE_CART) not in ts_checkout.after
     reset = [e for e in ts_checkout.graph.get_edges(edge_type=EdgeType.CALLS) if e.target_id == T_RESET and e.source_id == T_CHECKOUT]
-    assert [(e.metadata["call_line"], e.metadata["resolution_tier"]) for e in reset] == [(13, "scip")]
+    assert [(e.metadata["call_line"], e.metadata["resolution_tier"]) for e in reset] == [(13, "scip"), (15, "scip")]
 
 
-def test_ts_an_added_pair_gets_one_edge_at_its_first_call(ts_checkout: _Overlaid) -> None:
-    """Without a `sites` count: the TS plug-in writes none."""
+def test_ts_each_call_that_the_plugin_missed_gets_an_edge(ts_checkout: _Overlaid) -> None:
     receipt = [e for e in ts_checkout.graph.get_edges(edge_type=EdgeType.CALLS) if e.target_id == T_RECEIPT]
-    assert [(e.source_id, e.metadata["call_line"], "sites" in e.metadata) for e in receipt] == [(T_CHECKOUT, 16, False)]
+    assert [(e.source_id, e.metadata["call_line"], "sites" in e.metadata) for e in receipt] == [(T_CHECKOUT, n, False) for n in (16, 17)]
 
 
 def test_ts_a_type_is_called_only_by_new(ts_checkout: _Overlaid) -> None:

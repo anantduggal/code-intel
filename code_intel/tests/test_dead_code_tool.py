@@ -13,11 +13,11 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent
 
 from code_intel.constants import NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.tools.dead_code import dead_code_data, format_dead_code
 from code_intel.models import Node
-from code_intel.tests.mcp_fixture import build_mcp_db, release_databases  # noqa: F401
+from code_intel.tests.mcp_fixture import build_mcp_db
 
 EVIDENCE = "0 callers; 0 name reads outside its definition; not exported, not an entry point; no registry / framework decorator"
 
@@ -68,7 +68,7 @@ def adapter(tmp_path):
         ),
     ):
         graph.add_node(node)
-    db = KuzuAdapter(tmp_path / "graph.db")
+    db = GraphStore(tmp_path / "graph.db")
     db.init_db()
     db.bulk_load(graph)
     return db
@@ -131,7 +131,6 @@ def test_possibly_dead_tier_is_listed_on_request_with_its_detail(adapter):
     assert "## Possibly dead (1)" in out and "`maybe_unused` (Function) [test_only]" in out
 
 
-@pytest.mark.usefixtures("release_databases")
 def test_the_mcp_tool_rejects_an_unknown_argument(tmp_path, monkeypatch):
     """A misspelt argument used to be dropped and the call answered as if it had not been passed."""
     from code_intel.explorer.app import create_mcp_server
