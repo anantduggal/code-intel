@@ -14,16 +14,18 @@ import argparse
 import ast
 import builtins
 import collections.abc
+import copy
 import enum
 import re
+import sys
 import typing
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import cached_property
 from pathlib import Path, PurePosixPath
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeAlias
 
 from code_intel.constants import NodeKind
 from code_intel.models import Node
@@ -31,12 +33,12 @@ from code_intel.review.checks import Index, class_id_of, code_uses, module_file,
 from code_intel.review.decorated import Decorators, Home, Stands
 from code_intel.review.linemap import Diff
 from code_intel.review.listed import DEFS
-from code_intel.review.py_names import Bindings, Import, Module, Place, Ref, own_nodes, params, qualified
-from code_intel.review.snapshot import git
-from code_intel.review.sources import WORKTREE, read_blob
+from code_intel.review.py_names import Bindings, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
+from code_intel.review.snapshot import working_files
+from code_intel.review.sources import WORKTREE, WorkingFiles, read_blob, read_listed
 from code_intel.review.ts_names import TsFiles
+from code_intel.review.word_search import lines_naming
 from pipeline.languages import load_plugins
-from pipeline.scan import read_file
 
 #: Standard modules whose classes are asked what they define when a class of the repository extends one.
 _ASKED = {"builtins": builtins, "abc": abc, "enum": enum, "typing": typing, "collections.abc": collections.abc}
@@ -117,14 +119,19 @@ class _Stored:
 
     def text(self, path: str) -> str:
         head = self.diff.head
-        return ((read_file(self.repo, path) if head == WORKTREE else read_blob(self.repo, head, path)) or b"").decode("utf-8", "replace")
+        source = read_listed(self.repo, path, self._open_edits) if head == WORKTREE else read_blob(self.repo, head, path)
+        return (source or b"").decode("utf-8", "replace")
+
+    @cached_property
+    def _open_edits(self) -> WorkingFiles:
+        return working_files(self.repo)
 
     def before(self, path: str) -> str | None:
         source = read_blob(self.repo, self.diff.base, path)
         return source.decode("utf-8", "replace") if source is not None else None
 
     def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
-        return _grep(self.repo, self.diff.head, names)
+        return lines_naming(self.repo, self.diff.head, names)
 
 
 @dataclass
@@ -150,9 +157,9 @@ class _InMemory:
     def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
         snap = self.head.snap
         return (
-            _grep(snap.repo, snap.sha, names)
+            lines_naming(snap.repo, snap.sha, names)
             if snap.repo is not None
-            else _grep(snap.root, snap.sha if snap.sha == WORKTREE else None, names)
+            else lines_naming(snap.home, snap.sha if snap.sha == WORKTREE else None, names)
         )
 
 
@@ -179,26 +186,7 @@ def is_dunder(name: str) -> bool:
 def named_in_code(adapter: Queryable, repo: Path, head: str, names: set[str]) -> set[str]:
     """Those of *names* that a file of the graph still has as a word (in a comment or a string too)."""
     files = {r[0] for r in adapter.query("MATCH (f:CodeNode) WHERE f.kind = 'File' RETURN f.file_path")}
-    return {name for name, by_path in _grep(repo, head, sorted(names)).items() if files & by_path.keys()}
-
-
-def _grep(folder: Path, head: str | None, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
-    """:meth:`_Side.lines_with` in a repository, at the commit *head* or in its working tree, or in a *folder* that is none."""
-    at = ["--no-index"] if head is None else ["--untracked"] if head == WORKTREE else []
-    rev = [head] if head is not None and head != WORKTREE else []
-    out: defaultdict[str, defaultdict[str, dict[int, str]]] = defaultdict(lambda: defaultdict(dict))
-    if not names:
-        return {}
-    args = ("grep", "-z", "-n", "-I", "-w", "-F", *at, *(a for n in names for a in ("-e", n)), *rev, "--")
-    rows = str(git(folder, *args, ok=(0, 1)))  # 1: nothing matches
-    known = set(names)
-    for row in rows.split("\n"):
-        path, _, rest = row.partition("\0")
-        line, _, text = rest.partition("\0")
-        if line.isdigit():
-            for name in known.intersection(re.findall(r"[\w$]+", text)):
-                out[name][path.removeprefix(f"{head}:")][int(line)] = text
-    return {name: dict(by_path) for name, by_path in out.items()}
+    return {name for name, by_path in lines_naming(repo, head, sorted(names)).items() if files & by_path.keys()}
 
 
 def _related(by_path: dict[str, dict[int, str]], home: str) -> dict[str, dict[int, str]]:
@@ -328,9 +316,13 @@ class _Thing:
 
     what: str
     id: str = ""
+    of_class: bool = False  # a ``super`` that stands for the class itself: in a classmethod, or ``super(C, C)``
 
+
+_Things: TypeAlias = "frozenset[_Thing | None]"  # all that an expression can be; None: the code does not say
 
 _EXTERNAL = _Thing("external")
+_NOT_SAID: _Things = frozenset({None})
 #: Python's documentation of ``ArgumentParser.parse_args``: without ``namespace`` it gives a new ``Namespace``, whose attributes are
 #: the script's options.
 _PARSER, _OPTIONS = (f"{c.__module__}.{c.__name__}" for c in (argparse.ArgumentParser, argparse.Namespace))
@@ -344,7 +336,7 @@ class _Head:
     _modules: dict[str, Module | None] = field(default_factory=dict)
     _old: dict[str, dict[str, Bindings]] = field(default_factory=dict)
     _set: dict[str, set[str]] = field(default_factory=dict)  # a variable -> the files that another file sets it in
-    _open: set[tuple[str, str]] = field(default_factory=set)  # the names being worked out: a circle of them ends
+    _open: set[tuple[str, str] | tuple[str, str, int]] = field(default_factory=set)  # the names being worked out: a circle of them ends
 
     @cached_property
     def files(self) -> set[str]:
@@ -427,7 +419,7 @@ class _Head:
                 continue
             thing: _Thing | None = _Thing("module", path)
             for part in parts[cut:]:
-                thing = self._attribute(thing, part) if thing is not None else None
+                thing = _one(self._attribute(thing, part)) if thing is not None else None
             return thing.id if thing is not None and thing.what == "class" else None
         return None
 
@@ -614,30 +606,46 @@ class _Head:
     # -- what an expression is
 
     def type_of(self, module: Module, node: ast.expr, at: Place) -> _Thing | None:
-        """What *node* is, when the code says so; None when it does not."""
+        """What *node* is, when the code says that it is one thing; None when it does not."""
+        return _one(self.can_be(module, node, at))
+
+    def can_be(self, module: Module, node: ast.expr, at: Place) -> _Things:
+        """All that *node* can be, by what the names in it are bound to, here or in the files they lead to."""
         if isinstance(node, (ast.Constant, ast.JoinedStr, ast.List, ast.Dict, ast.Set, ast.Tuple, ast.ListComp, ast.SetComp, ast.DictComp)):
-            return _EXTERNAL
+            return frozenset({_EXTERNAL})
         if isinstance(node, ast.Name):
+            while len(at.scopes) > 1 and isinstance(at.scopes[-1], ast.ClassDef) and not bound_before(at.scopes[-1], node):
+                at = Place(at.scopes[:-1])  # the body of a class runs once, line by line: what it binds further down is not there yet
             return self._name(module, node.id, at)
         if isinstance(node, ast.Attribute):
-            on = self.type_of(module, node.value, at)
-            return self._attribute(on, node.attr) if on is not None else None
+            return _of_each(self.can_be(module, node.value, at), lambda on: self._attribute(on, node.attr))
         if not isinstance(node, ast.Call):
-            return None
+            return _NOT_SAID
         called = module.origin(node.func, at) or ""
         if called == "builtins.super":
-            cid = self._class_around(module, at)
-            return _Thing("super", cid) if cid else None
+            return frozenset({self._super(module, node, at)})
         if called == "builtins.type" and len(node.args) == 1:
-            thing = self.type_of(module, node.args[0], at)
-            return replace(thing, what="class") if thing is not None and thing.what == "instance" else None
+            made_of = self.can_be(module, node.args[0], at)
+            return _of_each(made_of, lambda t: frozenset({replace(t, what="class")}) if t.what == "instance" else _NOT_SAID)
         if _builtin_class(called):
-            return _EXTERNAL
+            return frozenset({_EXTERNAL})
         if isinstance(node.func, ast.Attribute) and node.func.attr == argparse.ArgumentParser.parse_args.__name__:
             fresh = len(node.args) < 2 and all(k.arg == "args" for k in node.keywords)
-            return _Thing("external", _OPTIONS) if fresh and self._made_by(module, node.func.value, at) == _PARSER else None
-        made = self.type_of(module, node.func, at)
-        return _Thing("instance", made.id) if made is not None and made.what == "class" else None
+            return frozenset({_Thing("external", _OPTIONS) if fresh and self._made_by(module, node.func.value, at) == _PARSER else None})
+        return _of_each(
+            self.can_be(module, node.func, at), lambda t: frozenset({_Thing("instance", t.id)}) if t.what == "class" else _NOT_SAID
+        )
+
+    def _super(self, module: Module, call: ast.Call, at: Place) -> _Thing | None:
+        """``super()`` stands for its second argument, which is the method's first parameter when it is not written."""
+        cid = self._class_around(module, at)
+        if cid is None:
+            return None
+        method = next(at.scopes[i + 1] for i in range(len(at.scopes) - 2, -1, -1) if isinstance(at.scopes[i], ast.ClassDef))
+        first = params(method)[:1]
+        stands_for = call.args[1] if len(call.args) == 2 else ast.Name(first[0].arg, ast.Load()) if first else None
+        thing = self.type_of(module, stands_for, at) if stands_for is not None else None
+        return _Thing("super", cid, of_class=thing is not None and thing.what == "class")
 
     def _made_by(self, module: Module, node: ast.expr, at: Place) -> str | None:
         """The full name of what a call makes it with, also when a variable that is set once holds the result."""
@@ -645,49 +653,35 @@ class _Head:
         node, at = held[0] if len(held) == 1 else (node, at)
         return module.origin(node.func, at) if isinstance(node, ast.Call) else None
 
-    def from_class(self, path: str, call: ast.Call, cls: str) -> bool | None:
+    def from_class(self, path: str, call: ast.Call, *, by_an_object: bool) -> bool | None:
         """Whether *call* takes the method from its class, so that ``self`` is among the arguments: ``C.m(obj)``, or ``m(obj)``
-        after ``m = C.m``. None when the code does not say, or can do either. *cls*: the name of the class that has the method."""
+        after ``m = C.m``. None when it can do either. *by_an_object*: the graph has linked the call as one on an object of the
+        class, which decides where the code read here does not say what the receiver is."""
         module = self.module(path)
         at = module.place_of(call) if module is not None else None
         if module is None or at is None:
             return None
-        took = {self._taken_from(module, m, where, cls) for m, where in _values(module, call.func, at)}
+        took = {self._taken_from(module, m, where, by_an_object) for m, where in _values(module, call.func, at)}
         return took.pop() if len(took) == 1 else None
 
-    def _taken_from(self, module: Module, method: ast.expr, at: Place, cls: str) -> bool | None:
+    def _taken_from(self, module: Module, method: ast.expr, at: Place, by_an_object: bool) -> bool | None:
         if not isinstance(method, ast.Attribute):
             return None
         read = method.value
-        on = self.type_of(module, read, at)
-        if on is None or on.what not in ("class", "instance", "super"):
-            # an object, as the graph has it, unless it is called like the class or can be one
-            return (
-                None if cls in (getattr(read, "id", None), getattr(read, "attr", None)) or self._may_be_class(module, read, at) else False
-            )
         by_name = isinstance(read, ast.Attribute) or (isinstance(read, ast.Name) and module.owner_of(read.id, at) is None)
-        said = self._statement(on.id)
-        if on.what != "class" or not by_name or said is None:
-            return on.what == "class"
+        things = self.can_be(module, read, at)
+        took = {self._is_the_class(thing, by_name) if thing is not None else False if by_an_object else None for thing in things}
+        return took.pop() if len(took) == 1 else None
+
+    def _is_the_class(self, thing: _Thing, by_name: bool) -> bool | None:
+        if thing.what != "class":
+            return thing.of_class
+        said = self._statement(thing.id) if by_name else None
+        if said is None:
+            return True
         there, node = said
         stands = Decorators(self).stands(there, node, there.place[id(node)])
         return None if stands is None else stands is Stands.CLASS
-
-    def _may_be_class(self, module: Module, node: ast.expr, at: Place) -> bool:
-        """One of the bindings of a name with several is a class: ``except ImportError: Till = None``, or one in each arm of an ``if``."""
-        if isinstance(node, ast.Attribute):
-            on = self.type_of(module, node.value, at)
-            there = self.module(on.id) if on is not None and on.what == "module" else None
-            return there is not None and node.attr in there.classes
-        found = module.binding(node.id, at) if isinstance(node, ast.Name) else None
-        if not isinstance(node, ast.Name) or found is None:
-            return False
-        for by in filter(None, found[0]):
-            thing, origin = self._imported(module.path, by), self._written(module.path, by.module)
-            there = self.module(origin.id) if origin.what == "module" else None
-            if (thing is not None and thing.what == "class") or (there is not None and by.name in there.classes):
-                return True
-        return qualified(found[1], node.id) in module.classes
 
     def is_library(self, module: Module, node: ast.expr, at: Place) -> bool:
         return self.type_of(module, node, at) == _EXTERNAL
@@ -747,21 +741,29 @@ class _Head:
                 return False
         return True
 
-    def _attribute(self, on: _Thing, name: str) -> _Thing | None:
+    def _attribute(self, on: _Thing, name: str) -> _Things:
         if on.what == "external":
-            return on
+            return frozenset({on})
         if on.what == "package":
-            return self._written("", f"{on.id}.{name}")
-        if on.what == "class":
+            return frozenset({self._written("", f"{on.id}.{name}")})
+        if on.what in ("class", "instance", "super"):
             path, qual, _ = on.id.rsplit(":", 2)
             module = self.module(path)
-            nested = module is not None and f"{qual}.{name}" in module.classes
-            return _Thing("class", f"{path}:{qual}.{name}:{NodeKind.CLASS}") if nested else None
+            if on.what == "class" and module is not None and f"{qual}.{name}" in module.classes:
+                return frozenset({_Thing("class", f"{path}:{qual}.{name}:{NodeKind.CLASS}")})
+            return self._in_the_class(on.id, name) | _NOT_SAID  # an object can be given another one from anywhere
         if on.what != "module":
-            return None
+            return _NOT_SAID
         sub = self._submodule(on.id, name)
         module = self.module(on.id)
-        return _Thing("module", sub) if sub is not None else self._name(module, name, Place((module.tree,))) if module is not None else None
+        if sub is not None:
+            return frozenset({_Thing("module", sub)})
+        return self._name(module, name, Place((module.tree,))) if module is not None else _NOT_SAID
+
+    def _in_the_class(self, cid: str, name: str) -> _Things:
+        """What the bodies of the class, of those above it and of those below it bind *name* to."""
+        said = [s for c in (*self._line(cid), *self._below(cid)) if (s := self._statement(c)) is not None and name in s[0].bound_in(s[1])]
+        return frozenset().union(*(self._name(m, name, Place((*m.place[id(node)].scopes, node))) for m, node in said))
 
     def _written(self, path: str, written: str) -> _Thing:
         """The module an import names."""
@@ -770,15 +772,15 @@ class _Head:
             return _Thing("module", found[0]) if len(found) == 1 else _Thing("unsure", written)
         return _Thing("package", written) if written.startswith(".") or written in self._folders else _EXTERNAL
 
-    def _imported(self, path: str, by: Import) -> _Thing | None:
+    def _imported(self, path: str, by: Import) -> _Things:
         if by.name is None:
-            return self._written(path, by.module)
+            return frozenset({self._written(path, by.module)})
         origin = self._written(path, by.module)
         if origin.what == "module" and origin.id != path:
             return self._attribute(origin, by.name)
         if origin.what in ("module", "package"):
-            return self._written(path, f"{by.module}{'' if by.module.endswith('.') else '.'}{by.name}")
-        return origin if origin.what == "external" else None
+            return frozenset({self._written(path, f"{by.module}{'' if by.module.endswith('.') else '.'}{by.name}")})
+        return frozenset({origin if origin.what == "external" else None})
 
     def _class_around(self, module: Module, at: Place) -> str | None:
         """The id of the class whose method the innermost function of the place is in."""
@@ -792,35 +794,41 @@ class _Head:
         qual = ".".join(s.name for s in inside.scopes if isinstance(s, DEFS))
         return f"{module.path}:{qual}:{NodeKind.CLASS}"
 
-    def _name(self, module: Module, name: str, at: Place) -> _Thing | None:
-        if (module.path, name) in self._open:
-            return None
-        self._open.add((module.path, name))
+    def _name(self, module: Module, name: str, at: Place) -> _Things:
+        found = module.binding(name, at)
+        here = (module.path, name, id(found[1].scopes[-1]) if found is not None else 0)
+        if here in self._open:
+            return _NOT_SAID  # it leads back to itself
+        self._open.add(here)
         try:
-            thing = self._meaning(module, name, at)
-            return thing if thing is None or thing.what != "instance" or self._stays(module, name, at, thing.id) else None
+            things = self._meanings(module, name, at)
+            return frozenset(None if t and t.what == "instance" and not self._stays(module, name, at, t.id) else t for t in things)
         finally:
-            self._open.discard((module.path, name))
+            self._open.discard(here)
 
-    def _meaning(self, module: Module, name: str, at: Place) -> _Thing | None:
+    def _meanings(self, module: Module, name: str, at: Place) -> _Things:
+        """What each binding of the name gives it: an import, a class statement, a parameter or an assignment."""
         found = module.binding(name, at)
         if found is None:
             if not module.stars:
-                return _EXTERNAL if hasattr(builtins, name) else None
-            things = {self._imported(module.path, replace(star, name=name)) for star in module.stars} - {None, _EXTERNAL}
-            return things.pop() if len(things) == 1 else None
+                return frozenset({_EXTERNAL}) if hasattr(builtins, name) else _NOT_SAID
+            starred = frozenset().union(*(self._imported(module.path, replace(star, name=name)) for star in module.stars))
+            known = starred - {None, _EXTERNAL}
+            return known if len(known) == 1 else _NOT_SAID
         bound, inside = found
-        imports = {by for by in bound if by is not None}
-        if imports:
-            return self._imported(module.path, imports.pop()) if len(imports) == 1 and None not in bound else None
-        scope = inside.scopes[-1]
+        out: _Things = frozenset().union(*(self._imported(module.path, by) for by in bound if by is not None))
+        scope, others = inside.scopes[-1], sum(by is None for by in bound)
         param = next((p for p in params(scope) if p.arg == name), None)
         if param is not None:
-            return self._parameter(module, param, inside) if len(bound) == 1 else None
-        if len(bound) == 1 and qualified(inside, name) in module.classes:
-            return _Thing("class", f"{module.path}:{qualified(inside, name)}:{NodeKind.CLASS}")
-        thing = self._assigned(module, scope, name, inside, len(bound))
-        return None if thing is not None and isinstance(scope, ast.Module) and self._set_elsewhere(module.path, name) else thing
+            return frozenset({self._parameter(module, param, inside)}) if len(bound) == 1 else _NOT_SAID
+        if (cls := qualified(inside, name)) in module.classes:
+            others -= sum(isinstance(n, ast.ClassDef) and n.name == name for n in own_nodes(scope))
+            out |= {_Thing("class", f"{module.path}:{cls}:{NodeKind.CLASS}")}
+        if others:
+            out |= self._assigned(module, scope, name, inside, others)
+            if out != _NOT_SAID and isinstance(scope, ast.Module) and self._set_elsewhere(module.path, name):
+                out |= _NOT_SAID
+        return out
 
     def _set_elsewhere(self, path: str, name: str) -> bool:
         """Another file sets the variable *name* of the module at *path* (``settings.client = Fake()``)."""
@@ -846,23 +854,24 @@ class _Head:
         is_class = fn.name in _IMPLICIT_CLASS_METHODS or module.decorated(fn, "builtins.classmethod", inside)
         return _Thing("class" if is_class else "instance", self._class_id(module, outside))
 
-    def _assigned(self, module: Module, scope: ast.AST, name: str, at: Place, bindings: int) -> _Thing | None:
-        """The class of a variable, each of whose *bindings* is in *scope* and makes an object of it or is annotated with it.
-        One that is not there is made by something else, or by a function that declares the name ``global`` or ``nonlocal``."""
-        found: set[_Thing | None] = set()
+    def _assigned(self, module: Module, scope: ast.AST, name: str, at: Place, bindings: int) -> _Things:
+        """What the *bindings* of a variable in *scope* that are no import and no class give it: what they make, or are annotated
+        with. One that is not there is made by something else, or by a function that declares the name ``global`` or ``nonlocal``."""
+        out: _Things = frozenset()
         for node in own_nodes(scope):
             if isinstance(node, ast.Assign):
                 made = sum(isinstance(t, ast.Name) and t.id == name for t in node.targets)
                 if made:
-                    found.add(self.type_of(module, node.value, at))
+                    out |= self.can_be(module, node.value, at)
                     bindings -= made
             elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
-                found.add(self._annotated(module, node.annotation, at))
+                said = self._annotated(module, node.annotation, at)
+                out |= self.can_be(module, node.value, at) if said is None and node.value is not None else {said}
                 bindings -= 1
-        return found.pop() if len(found) == 1 and bindings == 0 else None
+        return out if bindings == 0 else out | _NOT_SAID
 
     def _annotated(self, module: Module, annotation: ast.expr | None, at: Place) -> _Thing | None:
-        """An object of the one class an annotation names: ``C``, ``"C"``, ``Optional[C]``, ``C | None``."""
+        """An object of the one class an annotation names: ``C``, ``"C"``, ``Optional[C]``, ``C | None``; for ``type[C]`` the class."""
         if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
             try:
                 annotation = ast.parse(annotation.value, mode="eval").body
@@ -872,14 +881,17 @@ class _Head:
             sides = [s for s in (annotation.left, annotation.right) if not (isinstance(s, ast.Constant) and s.value is None)]
             return self._annotated(module, sides[0], at) if len(sides) == 1 else None
         if isinstance(annotation, ast.Subscript):
-            optional = module.origin(annotation.value, at) == "typing.Optional"
-            return self._annotated(module, annotation.slice, at) if optional else None
+            of = module.origin(annotation.value, at)
+            if of in ("builtins.type", "typing.Type"):
+                an_object = self._annotated(module, annotation.slice, at)
+                return replace(an_object, what="class") if an_object is not None and an_object.what == "instance" else None
+            return self._annotated(module, annotation.slice, at) if of == "typing.Optional" else None
         if not isinstance(annotation, (ast.Name, ast.Attribute)):
             return None
         written = module.origin(annotation, at) or ""
         if _builtin_class(written) or written == _OPTIONS:
             return _Thing("external", _OPTIONS) if written == _OPTIONS else _EXTERNAL
-        named = self.type_of(module, annotation, at)
+        named = self.type_of(module, _read_later(annotation), at)
         return _Thing("instance", named.id) if named is not None and named.what == "class" else None
 
     # -- classes
@@ -988,6 +1000,22 @@ class _Head:
 def head_of(head: Index, base: Index, diff: Diff, gone: set[str]) -> _Head:
     """The new side of a review, read from its snapshots."""
     return _Head(_InMemory(head, base), diff, gone)
+
+
+def _read_later(annotation: ast.expr) -> ast.expr:
+    """An annotation is read when the class around it is there as a whole, so its names have no place in the body."""
+    read = copy.deepcopy(annotation)
+    for name in (n for n in ast.walk(read) if isinstance(n, ast.Name)):
+        name.lineno = sys.maxsize
+    return read
+
+
+def _one(things: _Things) -> _Thing | None:
+    return next(iter(things)) if len(things) == 1 else None
+
+
+def _of_each(things: _Things, of: Callable[[_Thing], _Things]) -> _Things:
+    return frozenset().union(*(of(t) if t is not None else _NOT_SAID for t in things))
 
 
 def _values(module: Module, node: ast.expr, at: Place) -> list[tuple[ast.expr, Place]]:

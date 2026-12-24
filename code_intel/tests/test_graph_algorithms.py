@@ -113,6 +113,19 @@ def _communities(g: KnowledgeGraph) -> dict[str, tuple[str, frozenset[str]]]:
     return {cid: (node.name, frozenset(members[cid])) for cid, node in nodes.items() if node}
 
 
+def test_no_folder_name_is_special_to_a_community(tmp_path) -> None:
+    """A folder that code-intel shortened by its name lost its description too: AGENTS.md is looked up by the whole path."""
+    (tmp_path / "example" / "services").mkdir(parents=True)
+    (tmp_path / "example" / "services" / "AGENTS.md").write_text("# Services\n\nTakes the payments.\n")
+    g = KnowledgeGraph()
+    path = "example/services/pay/handler.py"
+    g.add_node(Node(id=f"{path}:pay:Function", name="pay", kind=NodeKind.FUNCTION, file_path=path))
+    found = [(n.name, n.metadata or {}) for n in detect_communities(g, tmp_path).iter_nodes() if n.kind == NodeKind.COMMUNITY]
+    assert [(name, about["directories"], about["intent"]) for name, about in found] == [
+        ("example/services", ["example/services"], "Takes the payments.")
+    ]
+
+
 def test_adding_a_symbol_leaves_every_other_community_untouched(tmp_path) -> None:
     """Community ids come from their members, so one new community does not renumber the rest.
 

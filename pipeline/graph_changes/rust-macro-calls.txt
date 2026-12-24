@@ -1,0 +1,1 @@
+Rust links macros invoked at item sites and checks imports before linking dependency macros.

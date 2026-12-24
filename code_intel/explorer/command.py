@@ -92,10 +92,11 @@ def explore(
     """Open the 3D graph explorer: serve the graph on localhost and open /explorer/ in a browser."""
     from code_intel.cli import _validate_db
     from code_intel.explorer.app import create_serve_app
+    from code_intel.freshness.ask import up_to_date
 
     if (changes is not None) + dead + bool(path_ends) > 1:
         raise click.UsageError("Pick one overlay: --changes, --dead or --path.")
-    db_path = _validate_db(db)
+    db_path = _validate_db(str(up_to_date(db, repo)))
     if not (STATIC_DIR / "index.html").exists():
         click.echo(f"Error: the explorer is not built ({STATIC_DIR} has no index.html). Build it: {BUILD_HINT}", err=True)
         sys.exit(1)

@@ -10,7 +10,6 @@ and coupling run before them here and after them in a single build: neither read
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import subprocess
 import time
@@ -23,9 +22,10 @@ from typing import TYPE_CHECKING
 import click
 
 from code_intel.cli import _fail, require_files  # the CLI's one error style; cli imports this module only inside build
+from code_intel.freshness.current import workspace_commits, workspace_fingerprint, workspace_scans, workspace_states
 from code_intel.graph import KnowledgeGraph
 from code_intel.workspace import RepoMount, Workspace
-from pipeline.repo_files import refused
+from pipeline.repo_files import noted, refused
 from pipeline.scan import left_out, printable
 from pipeline.ts_real_paths import build_languages_at_real_paths
 from pipeline.workspace_graph import RepoGraph, WorkspaceGraph, stamp_derived
@@ -50,11 +50,12 @@ def build_workspace(
     incremental: bool,
     enrich: bool,
     verbose: bool,
+    digest: str,
 ) -> None:
     """Build every repository of ``scan.config`` into one graph and write what a single build writes (database,
     pickle, search indexes, manifest) plus ``workspace.json``, next to ``db_path``. ``--frontend`` is refused (a
     frontend is one more ``[[repos]]`` entry); ``--incremental`` runs a full build and ``--enrich`` is skipped, each
-    saying so."""
+    saying so. ``digest`` is that of the build's inputs (:func:`code_intel.freshness.current.inputs_digest`)."""
     if frontend:
         _fail("--frontend cannot be combined with several [[repos]]", "add the frontend as one more [[repos]] entry")
     if incremental:
@@ -65,10 +66,11 @@ def build_workspace(
     log = _progress_log(verbose, start)
     workspace = Workspace.from_config(scan.config)
     _require_git(workspace)
+    commits = workspace_commits(workspace)  # before the history is read: one that moves meanwhile is a change
     merged, scans = _build_repositories(workspace, scan, plugins, disabled, log)
     _report_excluded(scans)
     graph = _whole_graph_stages(merged.graph, workspace, log)
-    _write_outputs(graph, merged.symtab, workspace, scans, config_dir, db_path, log)
+    _write_outputs(graph, merged.symtab, workspace, scans, config_dir, db_path, log, digest, commits)
     if not_read := left_out((repo.root for repo in workspace.repos), verbose, refused()):
         click.echo(f"  {not_read}")
     _print_summary(graph, workspace, db_path, start)
@@ -88,8 +90,8 @@ def _require_git(workspace: Workspace) -> None:
         inside = subprocess.run(["git", "-C", str(repo.root), "rev-parse", "--is-inside-work-tree"], capture_output=True)
         if inside.returncode != 0:
             _fail(
-                f"[[repos]] {repo.name}: {repo.root} is not inside a git repository (code-intel indexes the files git tracks)",
-                f"point the entry's root at a git checkout, or run `git init && git add -A` in {repo.root}",
+                f"[[repos]] {repo.name}: {repo.root} is not inside a git repository (code-intel asks git which files are the project's)",
+                f"point the entry's root at a git checkout, or run `git init` in {repo.root}",
             )
         require_files(repo.root)
 
@@ -98,9 +100,8 @@ def _build_repositories(
     workspace: Workspace, scan: ScanContext, plugins: list[LanguagePlugin], disabled: set[str], log: Log
 ) -> tuple[WorkspaceGraph, dict[str, ScanContext]]:
     """Every repository built alone and merged under its mount; also each one's scan (its exclude counts)."""
-    from pipeline.scan import repo_scan_context
-
-    scans = {repo.name: repo_scan_context(scan.config, repo.spec, scan.scanner) for repo in workspace.repos}
+    scans = workspace_scans(workspace, scan)
+    workspace_states(workspace, scans, noted())  # taken now, before anything is parsed
     builds = [_RepoBuild.start(repo, plugins, disabled, scans[repo.name], log) for repo in workspace.repos]
     merged = WorkspaceGraph()
     for build in builds:
@@ -190,6 +191,8 @@ def _write_outputs(
     config_dir: Path,
     db_path: Path,
     log: Log,
+    digest: str,
+    commits: dict[str, str],
 ) -> None:
     """What a single build writes, with the same calls and options, plus ``workspace.json``, which maps each mount back
     to its repository. code_intel/tests/test_workspace_build.py checks the file list against a single build's."""
@@ -212,7 +215,7 @@ def _write_outputs(
     write_search_indexes(graph, output_dir, text, build_bm25=build_bm25_index, source_roots=roots, embedder="auto")
     _write_embeddings(text, output_dir)
     workspace.save_sidecar(output_dir)
-    _write_manifest(graph, symtab, workspace, scans, config_dir, output_dir, pickle_checksum)
+    _write_manifest(graph, symtab, workspace, scans, config_dir, output_dir, pickle_checksum, digest, commits)
 
 
 def _write_embeddings(text: dict[str, str], output_dir: Path) -> None:
@@ -233,22 +236,21 @@ def _write_manifest(
     config_dir: Path,
     output_dir: Path,
     pickle_checksum: str,
+    digest: str,
+    commits: dict[str, str],
 ) -> None:
     from pipeline.fingerprint import create_manifest
 
     manifest = create_manifest(_root_repository(workspace).root, None, graph.node_count, graph.edge_count, symtab)
     manifest.repo_root = str(config_dir.resolve())  # the workspace folder: its .code-intel.toml names every repository
     manifest.pickle_checksum = pickle_checksum
-    manifest.path_filter = _workspace_fingerprint(workspace, scans)
+    manifest.path_filter = workspace_fingerprint(workspace, scans)
+    manifest.inputs_digest = digest
+    manifest.commits = commits
+    manifest.looked_for = noted()
+    manifest.read_files = workspace_states(workspace, scans, noted())
     manifest.excluded = _excluded(scans)
     manifest.save(output_dir)
-
-
-def _workspace_fingerprint(workspace: Workspace, scans: dict[str, ScanContext]) -> str:
-    """The manifest's ``path_filter``: every repository's name, mount and patterns. It never equals a single
-    repository's pattern fingerprint, so an incremental single build over this graph falls back to a full build."""
-    blob = "\n".join(f"{r.name}={r.mount}={scans[r.name].fingerprint() or ''}" for r in workspace.repos)
-    return "repos:" + hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
 def _print_summary(graph: KnowledgeGraph, workspace: Workspace, db_path: Path, start: float) -> None:

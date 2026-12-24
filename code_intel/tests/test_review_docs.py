@@ -88,6 +88,30 @@ def test_a_docs_root_outside_the_repository_is_searched_and_named_by_its_folder(
     assert not any(".drafts" in i for i in ids)
 
 
+def test_a_docs_root_in_a_repository_is_read_as_git_sees_it(git_repo, tmp_path):
+    repo = _shop(git_repo)
+    other = git_repo("handbook")
+    text = "# Money\n\nCharge Cart.total as it is.\n"
+    for path in ("money.md", "mine.md"):
+        other.write(path, text)
+    other.write(".gitignore", "ignored.md\n")
+    other.commit("handbook")
+    other.git("update-index", "--skip-worktree", "mine.md")
+    other.write("mine.md", text + "\nCart.total has the password of mine.\n")
+    other.write("ignored.md", text)
+    other.write("new.md", text)
+    outside = tmp_path / "notes"
+    outside.mkdir()
+    (outside / "link.md").symlink_to(other.path / "mine.md")
+    (outside / "chain.md").symlink_to("link.md")
+    (tmp_path / "alias").symlink_to(other.path)
+    report = _changed(repo)
+    listed = {"handbook": ["mine", "money", "new"], "alias": ["mine", "money", "new"], "notes": ["chain", "link"]}
+    for name, docs in listed.items():
+        facts = [f for f in doc_facts(repo.path, report, roots=[tmp_path / name]) if f.path.startswith(name)]
+        assert _ids(facts) == [f"doc:{name}/{doc}.md:3" for doc in docs] and "password" not in str(facts)
+
+
 def test_passages_naming_more_changed_names_rank_first_then_design_records_before_changelogs(git_repo):
     refunds = "def apply_refunds(items):\n    return items\n"
     repo = _shop(git_repo, **{"docs/guide.md": "# Guide\n\nCart.total and apply_refunds agree on the sign.\n", "shop/refunds.py": refunds})

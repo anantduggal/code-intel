@@ -2,15 +2,22 @@
 
 The alias may name a method (``combine = Style.combine; combine()``) or a function (``_len = cell_len; _len(w)``,
 ``show = fmt; show(r)`` for a nested ``fmt``). A name bound once to a parameter or other value is not a function
-alias, and a call through it is never matched by name. A name rebound in a nested block may hold either value; one
-rebound in the same block holds the later one.
+alias, and a call through it is never matched by name. A call runs what the name can hold at that place: one value is
+certain, several are not.
 """
 
 from __future__ import annotations
 
+import symtable
+import sys
 from pathlib import Path
 
+import pytest
+
+from code_intel.constants import MAY_RUN
 from code_intel.tests.graph_fixture import build_python_graph, call_edge, call_pairs
+from pipeline.call_tracer import _collect_local_bindings
+from pipeline.parser import parse_tree
 
 STYLE = (
     "class Style:\n"
@@ -186,3 +193,169 @@ def test_a_later_binding_in_the_same_block_replaces_the_earlier(tmp_path: Path) 
     callees = {t for s, t in call_pairs(graph) if s == "shop/report.py:render:Function"}
     assert "shop/report.py:keep:Function" in callees
     assert "shop/report.py:emit:Function" not in callees
+
+
+#: The body of ``def f(c, xs)`` (or all of it) -> which plain names each of its calls ``g(n)`` may run: one alone is certain, but for "?".
+HOLDS = {
+    "one after the other": ("g = net\ng(1)\ng = tax\ng(2)", {1: "net", 2: "tax"}),
+    "read and bound in one line": ("g = net\ng = pick(g(1)) and tax\ng(2)", {1: "net", 2: "tax?"}),
+    "a branch before it": ("g = net\nif c:\n    g = tax\ng(1)", {1: "net tax"}),
+    "a branch behind it": ("g = net\ng(1)\nif c:\n    g = tax\n    g(2)", {1: "net", 2: "tax"}),
+    "each branch has its own": ("if c:\n    g = net\n    g(1)\nelse:\n    g = tax\n    g(2)\ng(3)", {1: "net", 2: "tax", 3: "net tax"}),
+    "elif": ("if c:\n    g = net\nelif xs:\n    g = tax\n    g(1)\nelse:\n    g = fee\n    g(2)", {1: "tax", 2: "fee"}),
+    "a condition is read before its branch": ("g = net\nif g(1):\n    g = tax", {1: "net"}),
+    "a loop comes round again": ("g = net\nfor x in xs:\n    g(1)\n    g = tax\ng(2)", {1: "net tax", 2: "net tax"}),
+    "a loop that binds first": ("g = net\nfor x in xs:\n    g = tax\n    g(1)", {1: "tax"}),
+    "a loop around a branch": ("g = net\nwhile c:\n    if xs:\n        g(1)\n    else:\n        g = tax", {1: "net tax"}),
+    "the else of a loop": ("g = net\nfor x in xs:\n    g = tax\nelse:\n    g(1)", {1: "net tax"}),
+    "except and finally": (
+        "g = net\ntry:\n    g = tax\nexcept ValueError:\n    g(1)\n    g = fee\nexcept KeyError:\n    g(2)\nfinally:\n    g(3)",
+        {1: "net tax fee", 2: "net tax fee", 3: "net tax fee"},
+    ),
+    "match": ("g = net\nmatch c:\n    case 1:\n        g = tax\n    case 2:\n        g(1)\ng(2)", {1: "net tax", 2: "net tax"}),
+    "a function inside runs later": ("g = net\ndef h():\n    return g(1)\ng = tax\nh()", {1: "net tax"}),
+    "a lambda runs later": ("g = net\nh = lambda: g(1)\nif c:\n    g = tax\nh()", {1: "net tax"}),
+    "a comprehension runs now": ("g = net\nys = [g(1) for x in xs]\ng = tax", {1: "net"}),
+    "a generator runs later": ("g = net\nys = (g(1) for x in xs)\ng = tax\nreturn list(ys)", {1: "net tax"}),
+    "a generator with one binding": ("g = net\nreturn sum(g(1) for x in xs)", {1: "net"}),
+    "a default value is read now": ("g = net\ndef h(x=g(1)):\n    return x\ng = tax", {1: "net"}),
+    "an inner function runs between two bindings": ("def h():\n    return g(1)\ng = net\nh()\ng = tax\nh()", {1: "net tax"}),
+    "a round ends early": ("g = net\nfor x in xs:\n    g(1)\n    g = tax\n    if x:\n        continue\n    g = net", {1: "net tax"}),
+    "a loop ends early": ("g = net\nfor x in xs:\n    g = tax\n    if x:\n        break\n    g = fee\ng(1)", {1: "net tax fee"}),
+    "an error between two bindings": ("g = net\ntry:\n    g = tax\n    c()\n    g = fee\nexcept ValueError:\n    g(1)", {1: "net tax fee"}),
+    "a with that keeps an error": ("g = net\nwith c:\n    g = tax\n    xs()\n    g = net\ng(1)", {1: "net tax"}),
+    "a while reads its condition again": ("g = net\nwhile g(1):\n    g = tax", {1: "net tax"}),
+    "another function takes the name over": ("g = net\ndef h():\n    nonlocal g\n    g = tax\nh()\ng(1)", {1: "net?"}),
+    "an import takes the name over": ("g = net\nif c:\n    from shop.other import fee as g\ng(1)", {1: "net?"}),
+    "bound twice to the same": ("g = net\nif c:\n    g = net\ng(1)", {1: "net"}),
+    "a parameter that is filled in": ("def f(c, xs, g=None):\n    if g is None:\n        g = net\n        g(1)\n    g(2)", {1: "net", 2: "net?"}),
+    "a parameter before it is replaced": ("def f(c, xs, g):\n    y = g(1)\n    g = tax\n    return y + g(2)", {2: "tax"}),
+    "a parameter in a function inside": ("def f(c, xs, *, g=None):\n    g = g or net\n    if c:\n        g = tax\n    return lambda: g(1)", {1: "net tax"}),
+    "all arguments": ("def f(c, *g):\n    if c:\n        g = net\n    g(1)", {1: "net?"}),
+    "two targets": ("g = net\ng, n = tax, 2\ng(1)", {1: "tax"}),
+    "two targets from one value": ("g = net\ng, n = xs\ng(1)", {}),
+    "two targets change places": ("g = net\nn = tax\ng, n = n, g\ng(1)\nn(2)", {}),  # what another variable holds is not followed
+    "one of two": ("g = net if c else tax\ng(1)", {1: "net tax"}),
+    "it or another": ("g = net\ng = tax if c else g\ng(1)", {1: "net tax"}),
+    "it keeps what it was": ("g = net\ng = g if c else pick\ng(1)", {1: "net pick"}),
+    "it is put into something": ("g = net\ng = pick(g)\ng(1)", {}),
+    "it decides": ("g = net\ng = tax if g else fee\ng(1)", {1: "tax fee"}),
+    "two names at once": ("g = h = net\ng(1)", {1: "net"}),
+    "given in a default value": ("g = net\ndef h(x=(g := tax)): pass\ng(1)", {1: "net tax"}),
+    "given in the default value of a lambda": ("g = net\nh = lambda x=(g := tax): x\ng(1)", {1: "net tax"}),
+    "given among the bases": ("g = net\nclass K((g := tax)): pass\ng(1)", {1: "net tax"}),
+    "given in a condition": ("if g := net if c else tax:\n    g(1)", {1: "net tax"}),
+    "given in a condition of a condition": ("if g := net if c else tax if xs else fee:\n    g(1)", {1: "net tax fee"}),
+    "given in brackets and then a condition": ("y = (g := net) if c else tax\ng(1)", {1: "net"}),  # without c it is not bound
+    "given with or": ("while g := net or tax:\n    g(1)", {1: "net tax"}),
+    "given inside a function": ("g = net\ndef h(): (g := tax)\ng(1)", {1: "net"}),
+    "a loop gives it": ("g = net\nfor g in xs:\n    g(1)\ng(2)", {2: "net?"}),
+    "a loop reads it first": ("g = net\nfor g in g(1):\n    pass", {1: "net"}),
+    "a with gives it": ("g = net\nwith c as (y, g):\n    g(1)", {}),
+    "a with that reads it behind": ("g = net\nwith c as g, g(1) as y:\n    pass", {1: "net?"}),
+    "an error has the name": ("g = net\ntry:\n    c()\nexcept ValueError as g:\n    g(1)\ng(2)", {2: "net?"}),
+    "except is read after the body": ("g = net\ntry:\n    g = tax\n    c()\nexcept g(1):\n    pass", {1: "net tax"}),
+    "a pattern gives it": ("g = net\nmatch c:\n    case [1, g]:\n        g(1)\n    case {'a': _, **g}:\n        g(2)\ng(3)", {3: "net?"}),
+    "given on the way": ("g = net\npick((g := c), g(1))\ng(2)", {1: "net?", 2: "net?"}),
+    "given in a comprehension": ("g = net\npick([g := x for x in xs])\ng(1)", {1: "net?"}),
+    "a comprehension has its own": ("g = net\npick([g(1) for g in xs])\ng(2)", {2: "net"}),
+    "a comprehension reads its first list outside": ("g = net\npick([g for g in g(1)])", {1: "net"}),
+    "a lambda has its own": ("g = net\npick(lambda g: g(1))\npick(lambda x=g(2): x)", {2: "net"}),
+    "a function in a comprehension that has its own": ("g = net\npick([lambda: g(1) for g in xs])", {}),
+    "a class body has its own": ("g = net\nclass K:\n    g = tax\n    g(1)\n    def m(self):\n        return g(2)\ng(3)", {2: "net", 3: "net"}),
+    "only declared": ("g: object\nif c:\n    g = net\nelse:\n    g = tax\ng(1)", {1: "net tax"}),
+    "deleted": ("g = net\ndel g\nif c:\n    g = tax\ng(1)", {1: "net tax"}),
+}
+
+
+def _indented(text: str) -> str:
+    return "".join(f"    {line}\n" for line in text.split("\n"))
+
+
+def _held(tmp_path: Path, body: str) -> dict[int, str]:
+    """What each call ``g(n)`` runs through the variable, as ``HOLDS`` writes it."""
+    names = "".join(f"def {name}(x):\n    return x\n\n\n" for name in ("net", "tax", "fee", "pick"))
+    text = names + (body if body.startswith("def f(") else f"def f(c, xs):\n{_indented(body)}")
+    graph = build_python_graph(tmp_path, {"shop/rate.py": text}, dead_code=False)
+    lines = text.split("\n")
+    found: dict[int, dict[str, float]] = {}
+    for edge in graph.iter_edges():
+        meta = edge.metadata or {}
+        if edge.type == "CALLS" and meta.get("via_alias") == "g":
+            line, column = meta["call_at"]
+            call = int(lines[line - 1][column:].removeprefix("g(")[0])
+            found.setdefault(call, {})[edge.target_id.split(":")[1]] = edge.confidence
+    assert {c for links in found.values() for c in links.values()} <= {1.0, MAY_RUN}
+    return {n: " ".join(name + ("?" if sure == MAY_RUN and len(links) == 1 else "") for name, sure in links.items()) for n, links in found.items()}
+
+
+@pytest.mark.parametrize("shape", HOLDS)
+def test_a_call_runs_what_the_name_can_hold_there(tmp_path: Path, shape: str) -> None:
+    body, runs = HOLDS[shape]
+    held = _held(tmp_path, body)
+    assert {n: set(names.split()) for n, names in held.items()} == {n: set(names.split()) for n, names in runs.items()}
+
+
+#: Everything that binds a name (Python reference, 4.2.1 and the statements it names) -> whether whoever passes it has the new value.
+BINDS = {
+    "g = c": True,
+    "y = g = c": True,
+    "g: object = c": True,
+    "g += c": True,
+    "(y, [g, *z]) = c": True,
+    "y, *g = c": True,
+    "pick(g := c)": False,
+    "pick([g := x for x in xs])": False,
+    "pick([[(g := x) for x in y] for y in xs])": False,
+    "for g in xs: pass": False,
+    "for y, (*g, z) in xs: pass": False,
+    "with c as g: pass": False,  # its block may bind it again
+    "with (c as y, c as (z, *g)): pass": False,
+    "try: pass\nexcept ValueError as g: pass": False,
+    "try: pass\nexcept* ValueError as g: pass": False,
+    "def g(): pass": True,
+    "@pick\ndef g(): pass": True,
+    "class g: pass": True,
+    "import g": True,
+    "import g.net": True,
+    "import shop.net as g": True,
+    "from shop import g": True,
+    "from shop import (net as y, tax as g)": True,
+    "type g = int": True,
+    "type g[T] = list[T]": True,
+    "del g": True,
+    "del (y, g)": True,
+    "del [y, g], z": True,
+} | {
+    f"match c:\n    case {pattern}: pass": False
+    for pattern in ("g", "1 as g", "(1 | 2) as g", "[y, g]", "y, g", "[y, *g]", "{'a': g}", "{'a': 1, **g}", "int(g)", "pick(a=g)", "[pick(a=1) as g, 2]")
+}  # fmt: skip
+#: What only looks like it.
+BINDS_NOT = (
+    "g.net = c", "g[0] = c", "y = g", "g: object", "del g.net", "for g.net in xs: pass", "with c as g.net: pass", "pick(g=c)", "import shop.g as y",
+    "pick([y for g in xs])", "pick(lambda g: g)", "def h(g): pass", "def h(): g = c", "class K: g = c", "match c:\n    case g(): pass",
+    "match c:\n    case g.net: pass", "match c:\n    case pick(g=1): pass", "match c:\n    case y if g: pass",
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("form", BINDS)
+def test_whatever_binds_the_name_is_seen(tmp_path: Path, form: str) -> None:
+    held = _held(tmp_path, f"g = net\ng(1)\n{form}\ng(2)")
+    assert held == ({1: "net"} if BINDS[form] else {1: "net", 2: "net?"})
+
+
+@pytest.mark.parametrize("form", BINDS_NOT)
+def test_what_does_not_bind_the_name_changes_nothing(tmp_path: Path, form: str) -> None:
+    assert _held(tmp_path, f"g = net\n{form}\ng(2)") == {2: "net"}
+
+
+#: Python 3.12 lists the names of a comprehension among the function's, and 3.11 has no ``type``.
+COMPILED = [f for f in (*BINDS, *BINDS_NOT) if f != "pick([y for g in xs])" and (sys.version_info >= (3, 12) or not f.startswith("type "))]
+
+
+@pytest.mark.parametrize("form", COMPILED)
+def test_a_function_s_own_names_are_those_that_python_s_compiler_finds(form: str) -> None:
+    text = f"def f(c, xs):\n{_indented(form)}"
+    (table,) = symtable.symtable(text, "rate.py", "exec").get_children()
+    names, imports = _collect_local_bindings(parse_tree(text.encode()).root_node.named_children[0])
+    assert ("g" in names | imports) == ("g" in table.get_identifiers() and table.lookup("g").is_local())

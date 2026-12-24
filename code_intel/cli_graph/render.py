@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from code_intel.mcp.tools.impact import tier_limits
+from code_intel.mcp.tools.impact import how_through, through_text, tier_limits
 
 try:  # rich comes with mcp[cli] (via typer); keep a plain fallback so the CLI never depends on it.
     from rich.console import Console
@@ -91,6 +91,11 @@ def render_candidates(out: Out, message: str, cands: list[dict[str, Any]], limit
     out.table("", ["#", "kind", "name", "where", "callers", "id"], rows, more=max(0, len(cands) - limit))
 
 
+def _via(row: Mapping[str, str]) -> str:
+    """The link of a row, with the interface's method when it is only what a call to that one may run."""
+    return f"{row['via']}, {through_text(row['through'])}" if "through" in row else row["via"]
+
+
 def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
     s = d["symbol"]
     c = d["counts"]
@@ -111,13 +116,14 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
         shown = rows[:most]
         out.table(
             f"{TIER_LABEL[key]} ({len(rows)})", ["symbol", "kind", "where", "depth", "via", "conf"],
-            [[label(r), r["kind"], loc(r), r["depth"], r["via"], f"{r['confidence']:.2f}"] for r in shown],
+            [[label(r), r["kind"], loc(r), r["depth"], _via(r), f"{r['confidence']:.2f}"] for r in shown],
             styles=[TIER_STYLE[key]] * len(shown), more=len(rows) - len(shown),
         )
     if d["callees"]:
         shown = d["callees"][:limit]
         out.table(f"Calls into ({len(d['callees'])})", ["symbol", "kind", "where", "conf"],
-                  [[r["name"], r["kind"], loc(r), f"{r['confidence']:.2f}"] for r in shown],
+                  [[r["name"] + (f" ({how_through(r)})" if "through" in r else ""), r["kind"], loc(r),
+                    f"{r['confidence']:.2f}"] for r in shown],
                   more=len(d["callees"]) - len(shown))
     if d["tests"]:
         out.styled(("Tests that reach it:", "bold"), " " + ", ".join(d["tests"][:10])
@@ -145,7 +151,7 @@ def _dependents(out: Out, s: dict[str, Any], title: str, ends: tuple[str, str], 
     headers = [ends[0], "kind", "where", "via", "conf"] + ([ends[1]] if show_target else [])
     out.table(
         title, headers,
-        [[label(r), r["kind"], loc(r), r["via"], f"{r['confidence']:.2f}"] + ([r["target"]] if show_target else [])
+        [[label(r), r["kind"], loc(r), _via(r), f"{r['confidence']:.2f}"] + ([r["target"]] if show_target else [])
          for r in shown],
         styles=["dim" if r.get("is_test") else None for r in shown], more=len(rows) - len(shown),
     )

@@ -6,6 +6,7 @@ Each import is looked up in the files it can name; no name is searched for acros
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
@@ -55,9 +56,11 @@ def resolve_ts_imports(
     modules = LOADED[frontend_root.resolve()] = module_resolver(graph, frontend_root)
 
     before = graph.edge_count
+    # the methods of an exported class carry its marks
+    defaults = {n.file_path: n.id for n in graph.iter_nodes() if n.kind != NodeKind.METHOD and n.metadata and n.metadata.get("default_export")}
     for node in frontend_files(graph, changed_files):
         if node.metadata and "imports" in node.metadata:
-            _link_imports(graph, node, node.metadata["imports"], modules)
+            _link_imports(graph, node, node.metadata["imports"], modules, defaults)
     logger.info("TS import resolver created %d edges", graph.edge_count - before)
 
     return graph
@@ -66,6 +69,7 @@ def resolve_ts_imports(
 class _Specifier(TypedDict):
     name: str
     type_only: NotRequired[bool]
+    default: NotRequired[bool]  # ``import Home from './x'``: the name is this file's own
 
 
 class _Import(TypedDict):
@@ -82,6 +86,7 @@ def _link_imports(
     node: Node,
     imports: list[_Import],
     modules: ModuleResolver,
+    defaults: Mapping[str, str],
 ) -> None:
     # One file-level edge per destination. Named specifiers in subsequent
     # imports of the same module can still contribute new symbol edges.
@@ -107,6 +112,8 @@ def _link_imports(
             seen[target].confidence = max(seen[target].confidence, confidence)  # one sure way to a file is enough
             # What another import of the same file uses can still have come by a guess.
             seen[target].metadata.update({mark: True for mark in ("reexport", "guess") if mark in marks})
+        if target in defaults and _takes_the_default(item):
+            used.add(defaults[target])
         for spec in item.get("specifiers", []):
             symbol = _find_symbol_in_file(spec["name"], target, graph)
             if symbol is None:
@@ -118,6 +125,14 @@ def _link_imports(
                 used.add(symbol)
     kept = {key: held for key, held in (node.metadata or {}).items() if key != "dead_code_refs"}
     node.metadata = {**kept, "dead_code_refs": sorted(used)} if used else kept  # an import is no call, but what it names is not dead
+
+
+def _takes_the_default(item: _Import) -> bool:
+    """Whether an import may use what the module exports as its default. The importer calls it as it likes, so no name says it:
+    ``import Home from './x'``, ``export { default } from './x'``, ``import * as x``, and ``import('./x')``, which gives the whole module."""
+    specifiers = item.get("specifiers", [])
+    whole = item.get("loaded_by") == "import" or (not specifiers and "loaded_by" in item)
+    return whole or any(spec.get("default") or spec["name"] == "default" or spec["name"].startswith("* as ") for spec in specifiers)
 
 
 def imports_that_move(graph: KnowledgeGraph, before: list[Node], now: list[Node], frontend_root: Path) -> set[str]:

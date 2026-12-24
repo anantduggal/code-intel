@@ -147,7 +147,7 @@ code-intel prepush --fail-on removed-referenced   # exit 1 when a deleted name i
 As a git hook (`.git/hooks/pre-push`, executable):
 
 ```bash
-code-intel build --incremental --repo . >/dev/null && code-intel prepush --fail-on removed-referenced
+code-intel prepush --fail-on removed-referenced
 ```
 
 `bash examples/pr-report-demo.sh` runs the whole flow without GitHub. It creates a throwaway two-commit repository,

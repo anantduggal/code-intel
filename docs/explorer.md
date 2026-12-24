@@ -19,6 +19,12 @@ nothing to build time or to the MCP tools.
 - **Galaxy.** Every community with 3+ members is a star. Its size shows the member count, its hue the region (the
   repo, or the top directory in a one-repo graph). Lines are the calls, imports and type uses between communities.
   The browser lays the graph out with d3-force-3d, seeded from each id, so a view looks the same every time.
+- **What is in no star.** The first view holds all of the graph. A function, method, class or type that is in no
+  such community is drawn beside the stars with its name, its file and its calls, and the left panel lists it. Up to
+  80 names and files fit; if there are more, their files are drawn with how many each holds, and if those do not fit either,
+  folders (the largest are opened as long as there is room) or the largest files and "N more files". A click opens a folder or
+  "N more files", a double click a file, down to the names. A small project has no star at all: then this is the whole view. A graph without any definition says what
+  the build looked at and why nothing came of it.
 - **Fly in, members bloom.** Click a star, or its row in the left panel, to fly to it. Its card opens and its top
   members bloom around it. Flying close to any star does the same; stars you leave are windowed out.
 - **Drill into a community.** Double-click a star, or press "Drill into community". Members stream in pages, hubs
@@ -42,7 +48,8 @@ nothing to build time or to the MCP tools.
   the diff touches. In a community, its changed and at-risk members are pulled in and listed, each with the changes
   that reach it. It is the `diff_impact` tool's answer, drawn.
 - **Dead code.** Press `d` (or "Dead code" in the top bar). In the galaxy, stars light up by the share of their
-  members the build flagged as dead, and the side panel ranks the communities. In a community, confirmed-dead
+  members the build flagged as dead, and the side panel ranks the communities and lists by name what is in none of
+  them. In a community, confirmed-dead
   (red) and possibly-dead (amber) members light up, flagged ones that are off screen are pulled in, and the panel
   lists each with the reason the build gave. It selects exactly what the `dead_code` tool reports.
 - **Search.** Press `/` or Cmd/Ctrl+K for the header search. It resolves a name through the server's search engine
@@ -67,9 +74,12 @@ nothing to build time or to the MCP tools.
   search on django.
 - The blast radius uses the bridge's `impact` branch, which runs the `impact` tool's own traversal and returns it
   as JSON (ranked, at most 2000 symbols, counts always complete): 110-200 ms for a hub on django.
-- The dead-code overlay is two cypher queries using the `dead_code` tool's own filter (Function / Class / Method
-  nodes with a `dead_reason` and a dead, suspected or deprecated status): 48 ms for the galaxy counts and 19 ms for a
-  community on django, matching the tool's 225 confirmed and 5,457 possibly dead.
+- What stands beside the stars comes from the bridge's `outside_groups` branch, once for each build of the graph: the
+  choice between names, files and folders needs all definitions at once.
+- The dead-code overlay is one cypher query for all flagged definitions, using the `dead_code` tool's own filter (Function /
+  Class / Method nodes with a `dead_reason` and a dead, suspected or deprecated status), so its number and its list are one. With
+  6,000 of them (a made-up project) the list over the whole graph stands after 1.3 s and that of one community after 0.5 s; with
+  the 345 of umami or fewer the time is not felt (one Mac, headless Chrome).
 - The path overlay uses the bridge's `trace` branch: the `trace` tool's own search and ranking, returned as JSON
   whether or not that opt-in MCP tool is enabled (it only reads).
 - The changes overlay uses the bridge's `changes` branch. It runs `diff_impact`'s own pieces (the symbols the
@@ -93,3 +103,6 @@ npm run dev      # hot reload; proxies /api/mcp to a `code-intel serve` on local
 npm test         # pure-logic unit tests (node --test)
 npm run build    # type-checks, then rewrites ../static
 ```
+
+Commit the rewritten `static/` with the source. A pull request that changes either of them runs the tests and builds the page again,
+and fails where the committed page is not what its source builds.

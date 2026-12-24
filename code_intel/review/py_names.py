@@ -393,6 +393,23 @@ def own_nodes(scope: ast.AST) -> Iterator[ast.AST]:
             todo.extend(ast.iter_child_nodes(node))
 
 
+def bound_before(body: ast.ClassDef, read: ast.Name) -> bool:
+    """A statement of the *body* that ends before the name is *read* gives it something: ``Slot = Slot`` reads the one outside."""
+    start = (read.lineno, read.col_offset)
+    for node in own_nodes(body):
+        if not isinstance(node, ast.stmt) or (node.end_lineno or 0, node.end_col_offset or 0) > start:
+            continue
+        given = (
+            {node.name}
+            if isinstance(node, DEFS)
+            else {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        )
+        given |= {a.asname or a.name.partition(".")[0] for a in getattr(node, "names", ()) if isinstance(a, ast.alias)}
+        if read.id in given and not (isinstance(node, ast.AnnAssign) and node.value is None):
+            return True
+    return False
+
+
 def _names(call: ast.Call, i: int, name: str) -> bool:
     """The call's argument *i* is the string *name*."""
     arg = call.args[i] if len(call.args) > i else None

@@ -3,8 +3,8 @@
 The order is TypeScript's own (handbook, "Modules - Reference"): a relative path; ``paths`` and ``baseUrl`` of the
 tsconfig that governs the file; ``imports`` of its package.json for ``#name``; then a package. Only packages of the
 repository are followed: the importing package itself, a workspace member, or a ``file:`` / ``link:`` dependency.
-A package's entry often names a compiled file that is not in the repository; it stands for the source it is built from,
-found through the package's tsconfig. Without one that says it, the answer is a guess (``Resolved.guess``).
+A package's entry often names a compiled file that is not in the repository, and so does a relative path to the build; it stands for
+the source it is built from, found through the package's tsconfig. Without one that says it, the answer is a guess (``Resolved.guess``).
 """
 
 from __future__ import annotations
@@ -114,6 +114,8 @@ class ModuleResolver:
         if specifier.startswith("."):
             path = _join(folder, specifier)
             found, how = self._folder_entry(path) if _names_folder(specifier) else self.file(path), "relative"
+            if found is None and path is not None and (hit := self._built(path)) is not None:
+                return Resolved(hit.path, how, hit.guess)
         else:
             found, how = self._by_config(specifier, folder), "path_alias"
             if found is None:
@@ -373,6 +375,25 @@ class ModuleResolver:
             if hits:
                 return hits.pop() if len(hits) == 1 else None
         return None
+
+    def _built(self, path: str) -> _Hit | None:
+        """The source of a compiled file that a path means, as a test that runs against the build imports it (``../dist/index.js``),
+        or of the entry of the package in that folder (``..``). Only for a folder that the package's tsconfig writes to, or
+        that its entries lie in: another file that is not here may be anything."""
+        package = self._package(path)
+        entries = [package[f] for f in _ENTRY_FIELDS if isinstance(package.get(f), str)] if package else []
+        if entries:
+            return self._target(path, entries, entries, package.get("source") if package else None)
+        home, package = next(self._around(posixpath.dirname(path)), ("", {}))
+        inside = _without_extension(path[len(home) + 1 :] if home else path)
+        output = {folder for folder, _ in self._layout(home)[0]}
+        named = [*(package.get(f) for f in _ENTRY_FIELDS), *_export(package.get("exports"), ".")]
+        output |= {
+            first for n in named if isinstance(n, str) and "/" in (p := posixpath.normpath(n)) and (first := p.split("/")[0]) != ".."
+        }
+        if not any(below(inside + "/", folder) for folder in output):
+            return None
+        return next((hit for name in (inside, f"{inside}/index") if (hit := self._source_of(home, [name], [name])) is not None), None)
 
     def _layout(self, home: str) -> tuple[list[tuple[str, str]], list[str]]:
         """What the tsconfig files of a package say: (output folder, source folder) pairs, and the source folders."""

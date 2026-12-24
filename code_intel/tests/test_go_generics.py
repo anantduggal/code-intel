@@ -1,0 +1,153 @@
+"""Go: a generic function or type gives back the caller's own types, written out or inferred from the arguments."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from code_intel.tests.go_fixture import go_of_the_facts, link_module
+from pipeline.languages.go_std import read_release, std_declarations, std_name
+
+pytest.importorskip("tree_sitter_go")
+
+OPT = """
+    package opt
+
+    type Option[T any] struct{ value T; all []T }
+    func Some[T any](v T) Option[T] { return Option[T]{value: v} }
+    func (o Option[V]) Value() (V, bool) { return o.value, true }
+    func (o *Option[V]) All() []V { return o.all }
+
+    type Pair[K comparable, V any] struct{ Key K; Val Option[V] }
+    type Named[T any] struct{ Option[T]; name string }
+    type List[T any] []T
+    type Maker[T any] func() T
+    type Same[T any] = Option[T]
+
+    func Map[T, U any](xs []T, f func(T) U) []U { return nil }
+    func Pick[S ~[]E, E any](s S) E { return s[0] }
+    func First[T any](xs ...T) T { return xs[0] }
+    func Decode[T any](s string) *T { return nil }
+    func Two[A, B any](a A) (A, B) { return a, *new(B) }
+"""
+APP = """
+    package app
+    import ("cmp"; "database/sql"; "errors"; "hash/maphash"; "iter"; "maps"; "slices"; "sync"; "sync/atomic"; "shop/opt")
+    var _ = []any{cmp.Or[int], errors.New, slices.Max[[]int], maps.Keys[map[int]int], sync.OnceFunc}
+    type A struct{}
+    func (A) Run() {}
+    type B struct{}
+    func (B) Go() {}
+    type As []A
+    type Fail struct{}
+    func (*Fail) Error() string { return "" }
+    func (*Fail) Code() int { return 1 }
+    type Runner interface{ Run() }
+"""
+
+
+def _calls(tmp_path: Path, body: str, params: str = "a A, b B, as As, err error", head: str = "") -> list[str]:
+    source = f"{APP}\n    {head}\n    func f({params}) {{ {body} }}\n"
+    calls = link_module(tmp_path, {"opt/opt.go": OPT, "a.go": source}).calls("a.go:f")
+    return [c.removeprefix("a.go:") for c in calls if not c.startswith("opt/")]
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ("v, _ := opt.Some(a).Value(); v.Run()", ["A.Run"]),
+        ("v, _ := opt.Some[B](b).Value(); v.Go()", ["B.Go"]),
+        ("var o opt.Option[A]; v, ok := o.Value(); v.Run(); o.All()[0].Run()", ["A.Run", "A.Run"]),
+        ("o := opt.Option[*B]{}; v, _ := o.Value(); v.Go()", ["B.Go"]),
+        ("var p opt.Pair[A, B]; p.Key.Run(); v, _ := p.Val.Value(); v.Go()", ["A.Run", "B.Go"]),
+        ("var n opt.Named[A]; v, _ := n.Value(); v.Run()", ["A.Run"]),
+        ("var l opt.List[A]; l[0].Run(); for _, x := range l { x.Run() }", ["A.Run", "A.Run"]),
+        ("var m opt.Maker[A]; m().Run()", ["A.Run"]),
+        ("var s opt.Same[A]; v, _ := s.Value(); v.Run()", ["A.Run"]),
+        ("opt.Map([]A{}, func(a A) B { return B{} })[0].Go()", ["B.Go"]),
+        ("opt.Pick(as).Run()", ["A.Run"]),
+        ("opt.First(b, b).Go(); opt.First(as...).Run()", ["B.Go", "A.Run"]),
+        ('opt.Decode[A]("").Run(); d := opt.Decode[B](""); d.Go()', ["A.Run", "B.Go"]),
+        ("x, y := opt.Two[A, B](a); x.Run(); y.Go()", ["A.Run", "B.Go"]),
+    ],
+)
+def test_a_call_links_through_a_generic_of_the_module(tmp_path: Path, body: str, expected: list[str]) -> None:
+    assert _calls(tmp_path, body) == expected
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ("if e, ok := errors.AsType[*Fail](err); ok { e.Code() }", ["Fail.Code"]),
+        ("once().Run(); x, y := both(); x.Run(); y.Go()", ["A.Run", "A.Run", "B.Go"]),
+        ("slices.MaxFunc(as, nil).Run(); slices.Clone(as)[0].Run()", ["A.Run", "A.Run"]),
+        ("for _, x := range slices.Backward(as) { x.Run() }", ["A.Run"]),
+        ("for x := range slices.Values(as) { x.Run() }", ["A.Run"]),
+        (
+            "m := map[A]B{}; for k := range maps.Keys(m) { k.Run() }; for k, v := range maps.All(m) { k.Run(); v.Go() }",
+            ["A.Run", "A.Run", "B.Go"],
+        ),
+        ("m := map[A]B{}; slices.Collect(maps.Values(m))[0].Go()", ["B.Go"]),
+        ("var p atomic.Pointer[A]; p.Load().Run()", ["A.Run"]),
+        ("var seq iter.Seq2[A, B]; for k, v := range seq { k.Run(); v.Go() }", ["A.Run", "B.Go"]),
+        ("cmp.Or(a, a).Run()", ["A.Run"]),
+        ("var n sql.Null[A]; n.V.Run()", ["A.Run"]),
+        ("var h maphash.Hasher[A]; h.Hash(nil, a)", []),
+    ],
+)
+def test_a_call_links_through_a_generic_of_the_standard_library(tmp_path: Path, body: str, expected: list[str]) -> None:
+    head = "var once = sync.OnceValue(func() A { return A{} }); var both = sync.OnceValues(func() (A, B) { return A{}, B{} })"
+    assert _calls(tmp_path, body, head=head) == expected
+
+
+def test_a_generic_call_with_written_types_is_a_call(tmp_path: Path) -> None:
+    source = f'{APP}\n    func own[T any](x T) T {{ return x }}\n    func f(a A) {{ own[A](a).Run(); opt.Decode[A](""); _ = []A(nil); own[opt.Option[A]](opt.Some(a)) }}\n'
+    graph = link_module(tmp_path, {"opt/opt.go": OPT, "a.go": source})
+    assert graph.calls("a.go:f") == ["a.go:A.Run", "a.go:own", "opt/opt.go:Decode", "a.go:own", "opt/opt.go:Some"]
+
+
+def test_a_type_parameter_has_the_methods_of_its_constraint(tmp_path: Path) -> None:
+    source = f"{APP}\n    func f[T Runner, U any](xs []T, u U) {{ xs[0].Run(); u.Run() }}\n"
+    assert link_module(tmp_path, {"opt/opt.go": OPT, "a.go": source}).calls("a.go:f") == ["a.go:Runner.Run"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "opt.Two(a)",  # B is not known
+        "_, y := opt.Two(a); y.Go()",
+        "var o opt.Option; v, _ := o.Value(); v.Run()",  # no type written: does not compile
+        "opt.Map([]A{}, nil)[0].Go()",
+    ],
+)
+def test_an_unknown_type_argument_gives_no_link(tmp_path: Path, body: str) -> None:
+    assert _calls(tmp_path, body) == []
+
+
+def test_the_standard_library_facts_are_those_of_their_release() -> None:
+    go = go_of_the_facts()
+    release = read_release(Path(go("env", "GOROOT").strip()))
+    missing = {
+        path: {(condition, line) for condition, lines in known.items() for line in lines.splitlines()}
+        - {(condition, line) for condition, lines in release["packages"].get(path, {}).items() for line in lines.splitlines()}
+        for path, known in std_declarations().items()
+    }
+    assert not any(missing.values()), "a declaration changed: write go_std.json again (see go_std.py)"
+    names = dict(line.split() for line in go("list", "-f", "{{.ImportPath}} {{.Name}}", "std").splitlines())
+    assert {path: std_name(path) for path in std_declarations() if path in names} == {
+        path: names[path] for path in std_declarations() if path in names
+    }
+    listed = list(names)
+    importable = {path for path in listed if not {"internal", "vendor"} & set(path.split("/"))}
+    assert set(release["packages"]) >= importable, "a package of the standard library is not listed"
+
+
+@pytest.mark.parametrize("call", ["*Make[int, string](c)", "*lib.Make[int, string](c)", "*lib.One[int](c)"])
+def test_a_call_with_type_arguments_behind_a_star(tmp_path: Path, call: str) -> None:
+    """The grammar reads `*f[A, B](x)` as a conversion to a pointer, which Go writes with parentheses (spec, "Conversions")."""
+    lib = "type Tree[K, V any] struct{}\nfunc (Tree[K, V]) Get() {}\nfunc Make[K, V any](c int) *Tree[K, V] { return nil }\nfunc One[K any](c int) *Tree[K, K] { return nil }\n"
+    code = f'package app\nimport "shop/lib"\n{lib}func f(c int) {{ t := {call}; t.Get() }}\nvar _ = lib.One[int]\n'
+    where, name = ("lib/lib.go" if "lib." in call else "a.go"), "One" if "One" in call else "Make"
+    graph = link_module(tmp_path, {"lib/lib.go": f"package lib\n{lib}", "a.go": code})
+    assert graph.calls("a.go:f") == [f"{where}:{name}", f"{where}:Tree.Get"]

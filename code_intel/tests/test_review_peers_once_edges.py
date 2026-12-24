@@ -54,8 +54,8 @@ def _run(repo: GitRepo, monkeypatch, review: Any, *extra: str) -> dict[str, Any]
     res = CliRunner().invoke(
         cli, ["review", "HEAD~1..HEAD", "--repo", str(repo.path), "--no-cache", "--draws", "1", "--format", "json", *extra]
     )
-    assert res.exit_code == 0, res.stderr
-    return json.loads(res.stdout)
+    assert res.exit_code == 0, (res.stderr, res.exception)
+    return json.loads(res.stdout) if "--format" not in extra else {"text": res.stdout}
 
 
 def _shop(git_repo, helper: str = "price", name: str = "shop") -> GitRepo:
@@ -146,3 +146,20 @@ def test_a_review_never_sees_another_reviews_peers(git_repo, monkeypatch):
     _, again, _ = _review(b, monkeypatch, "--units", "--peers")
     assert _shown(alone, "discount") and again == alone
     assert _shown(a_prompts, "price") and not any("discount" in p for p in a_prompts)
+
+
+@pytest.mark.parametrize("form", ["text", "markdown", "json"])
+@pytest.mark.parametrize("tokens", ["200", "20000"])
+def test_with_the_code_around_the_change_the_answer_is_printed_and_the_peers_once(git_repo, monkeypatch, form, tokens):
+    repo = _shop(git_repo)
+    issue = {"path": "shop/core.py", "line": 5, "symbol": "total", "what": "It fails for a refund.", "severity": "major", "confidence": 9}
+
+    def review(_prompt: str, _model: str) -> str:
+        return json.dumps({"issues": [issue | {"evidence": [{"kind": "diff", "path": "shop/core.py", "line": 5, "text": "price"}]}]})
+
+    out = _run(repo, monkeypatch, review, "--reach", "--peers", "--context", "--reach-tokens", tokens, "--format", form)["text"]
+    assert "It fails for a refund." in out
+    if form == "json":
+        assert json.loads(out)["peers"].startswith(peers.HEADING) and json.loads(out)["reach"].count(peers.HEADING) == 1
+    else:
+        assert out.count(peers.HEADING) == 1 and "raise ValueError" in out
