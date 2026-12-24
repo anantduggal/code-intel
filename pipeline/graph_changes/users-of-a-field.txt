@@ -1,0 +1,1 @@
+The full name of a Python field has its module, as that of every other symbol has: `shop:Cart.total`.

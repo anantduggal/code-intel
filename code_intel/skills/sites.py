@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
-from code_intel.constants import ASIDE_KINDS
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import places_at
@@ -365,7 +365,7 @@ class _Edges:
             # The symbols first: asked of the two ends of a link in one condition, SQLite walks through every link there is.
             f"WHERE r.target IN (SELECT num FROM CodeNode WHERE name {among('names')} OR id = :id) AND r.type {among('types')} "
             "ORDER BY a.id, r.type",
-            {"names": names or [target.name], "id": target.id, "types": list(DEPENDENT_EDGES)},
+            {"names": names or [target.name], "id": target.id, "types": [*DEPENDENT_EDGES, *ASIDE_EDGES]},
         )
         by_symbol = partial(defaultdict, set)
         edges = cls(
@@ -511,6 +511,11 @@ def _code_use(m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Col
     edge for it. ``outer``: the def the graph credits when the source puts the use in a def nested inside it."""
     shape = use_shape(m)
     res = edges.resolve(m, graph_def, shape, by_line)
+    if (
+        edges.target and shape is Shape.OTHER and (receiver(m) or len(by_line[m.line]) == 1)
+    ):  # as a field is used: the edge of one stands for it
+        fields = {reached for reached in res.reached if reached.endswith(f":{NodeKind.FIELD}")}
+        res = res._replace(reached=frozenset(fields), exact=True) if fields and edges.target not in res.reached else res
     to_target = edges.target in res.reached
     if not res.reached or (shape is Shape.OTHER and not to_target and not res.exact):  # a bare mention beside an edge is not that edge
         return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)

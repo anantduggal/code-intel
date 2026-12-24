@@ -16,6 +16,7 @@ from typing import Any
 
 from code_intel.advanced.resolve import NodeInfo
 from code_intel.advanced.tests_for import file_id, is_fixture, is_rust_test, is_test_case
+from code_intel.constants import NodeKind
 from code_intel.db import LINKS, among
 from code_intel.dispatch import StoredFits, called_through
 from code_intel.mcp.formatting import format_places, qualified_name_of, stable_key
@@ -153,7 +154,8 @@ def format_impact_answer(
 
     parts: list[str] = [staleness_header] if staleness_header else []
     if not affected and not shape:
-        parts.append(f"## Changing `{target}` [{loc}]: no callers found\n")
+        users = "nobody found that sets or reads it" if node_id.endswith(f":{NodeKind.FIELD}") else "no callers found"
+        parts.append(f"## Changing `{target}` [{loc}]: {users}\n")
         parts.append(f"{UNSEEN} Check with `grep -rn` before assuming it is safe.")
         return "\n".join(parts)
 

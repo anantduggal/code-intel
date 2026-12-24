@@ -4,8 +4,11 @@ The structural graph says **what** the code does. The intent layer records **why
 comments, issue-tracker tickets and design documents, linked to the symbols they changed. It needs the `intent`
 extra and a Pinecone index; without them every structural feature still works.
 
+With [uv](https://docs.astral.sh/uv/getting-started/installation/). `--force` replaces the installation, so name every optional part that you
+want in one command. For another installation, use the command that code-intel prints when you ask for this.
+
 ```bash
-pip install 'code-intel[intent]'
+uv tool install --force --python 3.13 "code-intel[intent] @ git+https://github.com/anantduggal/code-intel"
 export PINECONE_API_KEY=...                  # vector store
 export LINEAR_API_KEY=... NOTION_TOKEN=...   # optional sources
 code-intel build --repo . --enrich

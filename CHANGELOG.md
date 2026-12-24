@@ -277,6 +277,16 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The README and the quickstart do what they say for a new user.** They begin with `uv tool install --python 3.13 ...`, which brings
+  its own Python: a new Mac has no `pip`, Homebrew's Python refuses `pip install`, and Python 3.14 is not accepted. The line that
+  added the server to Claude Code by hand registered it for the wrong folder; `code-intel setup --repo click` does it right for all
+  three agents. A command can be pasted into a Mac's terminal: what stood behind it as a comment is in the text now. Both pages show
+  a real answer and say which calls it does not hold.
+- **`code-intel callers bus.py:utc` finds the `utc` of that file,** as the tools do: `callers`, `impact` and `where` said "No symbol named
+  `bus.py:utc`". `bus.py:Cart.low` works too, and the end of a path is enough. If the file has no such name, the answer says where it is.
+- **`callers`, `impact` and `context` know the fields of a type.** `code-intel callers Cart.total` said "No symbol named `Cart.total`"; now it
+  lists who sets the field, to what, and who reads it, each with its lines. `cart.py:Cart.total` finds it too, a bare `total` where nothing
+  else has the name, and a field that the type has from a base or, in Go, from a struct that it embeds.
 - **Rust: a name from an inner block is not used after the block.** `{ let o = Key; .. } o.id()` was shown as a call on `Key`,
   and after `if quiet { let close = 1; .. }` a later `close()` had no link, so a function that runs could be told dead. In
   `map.retain(|_, order| order.id() > 1)` the `_` counts as a parameter, so `order` has its own type and not the key's.

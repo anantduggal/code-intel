@@ -38,7 +38,7 @@ FILES = {
 }
 TILL, PAY, CHECK = "shop.py:Till:Class", "shop.py:Till.pay:Method", "shop.py:check:Function"
 QUESTIONS = [
-    ("callers", "check"),
+    ("callers", "never"),
     ("impact", "Till"),
     ("impact", "shop.py"),
     ("tests-for", "Till"),
