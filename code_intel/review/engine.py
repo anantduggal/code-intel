@@ -247,7 +247,7 @@ def review_snapshots(
     if note := missing_tags_note(ctx):
         report.notes.append(note)
     if _has_non_python_code(report):
-        report.notes.append("signature checks cover Python; removed-symbol and dead-code checks cover every "
+        report.notes.append("signature checks cover Python and Go; removed-symbol and dead-code checks cover every "
                             "indexed language")
     return report
 

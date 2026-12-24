@@ -1,0 +1,2 @@
+Go 1.27 gives a method type parameters of its own. Such a method, its calls and its types are in the graph now, and so is what stands
+after it in the file.

@@ -7,7 +7,7 @@ declarations"). An embedded type may be of another package: of the project, of a
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import cache, cached_property
 from itertools import count
@@ -17,9 +17,9 @@ from typing import TYPE_CHECKING
 from pipeline.languages.engine import Grammar, text
 from pipeline.languages.go_build import build_condition, build_rank, head_of
 from pipeline.languages.go_modules import OtherModules, module_path, oldest_go, read_mod_file
-from pipeline.languages.go_parse import in_scope, parse_go, part
+from pipeline.languages.go_parse import in_scope, parse_go, part, type_param_nodes
 from pipeline.languages.go_std import std_declarations, std_fields, std_name
-from pipeline.languages.go_types import ERROR_METHODS, GO_BASIC_TYPES, TYPE_ALIASES, type_param_nodes
+from pipeline.languages.go_types import ERROR_METHODS, GO_BASIC_TYPES, TYPE_ALIASES, UNKNOWN, array_length, unquoted
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -67,10 +67,12 @@ class Meaning:
     parts: tuple[tuple[tuple[str | Link, ...], ...], ...] = ()  # of a type: ((what it is made of,),)
     from_: Link | None = None  # `var Price = prices.Of`: what it is the same as
     is_alias: bool = False  # of a type: `type any = interface{}`
+    parameters: int = 0  # of a type: how many type parameters it has, which are `$0`, `$1` in its parts
 
 
 # a word of a type: a sign or a word of the language (`[`, `map`), one of its types (`int`), or the place and name of a declared one
 SIGN, BASIC, NAMED = "sign", "basic", "named"
+EMBEDDED = "embedded"  # the sign before a type in an interface: which methods it brings the words of the interface do not say
 Word = tuple[str, str]
 Written = tuple[Word, ...]  # a type
 
@@ -83,6 +85,39 @@ class Spelled:
     bounds: tuple[Written, ...] = ()
     takes: tuple[Written, ...] = ()
     gives: tuple[Written, ...] = ()
+
+
+_BRACKETS = {"[": 1, "(": 1, "{": 1, "]": -1, ")": -1, "}": -1}
+
+
+def behind_brackets(written: Written, at: int) -> int:
+    """The place behind the brackets that open at a place."""
+    depth = 0
+    for i in range(at, len(written)):
+        how, word = written[i]
+        depth += _BRACKETS.get(word, 0) if how == SIGN else 0
+        if not depth:
+            return i + 1
+    return len(written)
+
+
+def arguments(written: Written) -> tuple[list[Written], Written]:
+    """The type arguments that some words begin with, `[int, string]`, and the words behind them; no argument where they begin otherwise."""
+    if written[:1] != ((SIGN, "["),):
+        return [], written
+    found, start, i, end = [], 1, 1, behind_brackets(written, 0)
+    while i < end:
+        if written[i] in ((SIGN, ","), (SIGN, "]")):
+            found.append(written[start:i])
+            start = i + 1
+        i = behind_brackets(written, i) if written[i][1] in ("[", "(", "{") else i + 1
+    return [each for each in found if each], written[end:]
+
+
+def with_arguments(written: Written, args: Sequence[Written]) -> Written:
+    """A type with the arguments for its type parameters (Go spec, "Instantiations"); a parameter stays where its argument is not known."""
+    means = {(SIGN, f"${i}"): arg for i, arg in enumerate(args) if arg}
+    return tuple(one for word in written for one in means.get(word, (word,)))
 
 
 @dataclass(frozen=True)
@@ -209,9 +244,9 @@ class _File:
                 for spec in _specs(decl, "type_spec", "type_alias"):
                     name = part(spec, "name")
                     self._declare(name, spec)
-                    plain = spec.child_by_field_name("type_parameters") is None
-                    made = ((self.words_of(part(spec, "type"), {}),),) if plain else ()
-                    self._means(text(name, self.source), Meaning("type", made, is_alias=plain and spec.type == "type_alias"))
+                    own, _constraints = self._parameters(spec)
+                    made = ((self.words_of(part(spec, "type"), own),),)
+                    self._means(text(name, self.source), Meaning("type", made, is_alias=spec.type == "type_alias", parameters=len(own)))
                     self._made_of(text(name, self.source), part(spec, "type"), STANDS_FOR if spec.type == "type_alias" else MADE_LIKE)
 
     def _place(self, name: Node, inside: Node) -> Place:
@@ -251,13 +286,18 @@ class _File:
     def _to(self, package: str, name: Node) -> Link:
         return Link(STANDS_FOR, package, text(name, self.source), self.imports, self._place(name, name))
 
-    def _function(self, function: Node) -> Meaning:
-        """What a function takes and gives, without the names it has for them: two that differ in these alone are used alike."""
-        own = {text(name, self.source): f"${i}" for i, (name, _constraint) in enumerate(type_param_nodes(function))}
-        declared = function.child_by_field_name("type_parameters")
-        bounds = [
-            part(d, "type") for d in (declared.named_children if declared is not None else ()) for _name in d.children_by_field_name("name")
-        ]
+    def _parameters(self, decl: Node) -> tuple[dict[str, str], list[Node]]:
+        """The type parameters of a declaration, each with the word that stands for it, whatever name it has, and their constraints.
+        Those that a method declares itself come before those of its type, which have none here: a call writes only the first."""
+        named = sorted(type_param_nodes(decl, self.source), key=lambda each: each[1] is None)
+        words = {text(name, self.source): f"${i}" for i, (name, _constraint) in enumerate(named)}
+        return words, [constraint for _name, constraint in named if constraint is not None]
+
+    def _function(self, function: Node, around: dict[str, str] | None = None) -> Meaning:
+        """What a function takes and gives, without the names it has for them: two that differ in these alone are used alike.
+        ``around``: the type parameters of the declaration that it is written in."""
+        own, bounds = self._parameters(function)
+        own = {**(around or {}), **own}
         result = function.child_by_field_name("result")
         gives = (
             self._taken(result, own) if result is not None and result.type == "parameter_list" else [result] if result is not None else []
@@ -278,7 +318,8 @@ class _File:
         return out
 
     def words_of(self, written: Node, own: dict[str, str]) -> tuple[str | Link, ...]:
-        """The words of a type, as `[]`, `map` and the types that it names."""
+        """The words of a type, as `[]`, `map` and the types that it names: the same ones for two that are identical, however they are
+        written (Go spec, "Type identity"). A length that is no plain number gets a sign that says so, `$ size`."""
         out: list[str | Link] = []
         todo = [written]
         while todo:
@@ -290,13 +331,37 @@ class _File:
             elif at.type == "type_identifier":
                 name = text(at, self.source)
                 out.append(own.get(name) or self._to("", at))
-            elif at.type in ("function_type", "func_literal", "function_declaration"):  # the names of what it takes say nothing
-                out += [word for some in self._function(at).parts for one in (("(",), *some, (")",)) for word in one]
-            elif at.child_count and at.type != "comment" and not at.type.endswith("_string_literal"):  # the tag of a field is one word
+            elif at.type in ("function_type", "func_literal", "function_declaration"):
+                out += self._signature(at, own)
+            elif at.type == "interface_type":  # in whatever order it names the methods
+                asks = {text(part(each, "name"), self.source): each for each in at.named_children if each.type == "method_elem"}
+                out += ["interface", "{"]
+                for name in sorted(asks):
+                    out += [name, *self._signature(asks[name], own)]
+                for each in at.named_children:
+                    out += [EMBEDDED, *self.words_of(each, own)] if each.type not in ("method_elem", "comment") else []
+                out.append("}")
+            elif at.type == "array_type":
+                length = array_length(said := text(part(at, "length"), self.source))
+                out += ["[", length if length != UNKNOWN else f"$ {said}", "]"]
+                todo.append(part(at, "element"))
+            elif at.type == "parenthesized_type" and not _says_which_channel(at):
+                todo.append(at.named_children[0])
+            elif at.type == "field_declaration":  # `A, B int` are two fields, and an empty tag is as none
+                names, tag = at.children_by_field_name("name"), at.child_by_field_name("tag")
+                label = unquoted(text(tag, self.source)) if tag is not None else ""
+                made = [word for each in at.children if each not in (*names, tag) and each.type != "," for word in self.words_of(each, own)]
+                made += [f'"{label}'] if label else []
+                out += [word for name in names for word in (text(name, self.source), *made)] if names else made
+            elif at.child_count and at.type != "comment":
                 todo += reversed(at.children)
-            elif at.type != "comment":
+            elif at.type not in ("comment", ";"):  # a line ends a field as well
                 out.append(text(at, self.source))
         return tuple(out)
+
+    def _signature(self, function: Node, own: dict[str, str]) -> list[str | Link]:
+        """The words of a function type: the names of what it takes say nothing."""
+        return [word for some in self._function(function, own).parts for one in (("(",), *some, (")",)) for word in one]
 
     def _gives(self, name: str, written: Node | None) -> None:
         """The names of this package that say what somebody is given."""
@@ -370,6 +435,14 @@ def _specs(decl: Node, *kinds: str) -> Iterator[Node]:
             yield child
         elif child.type.endswith("_spec_list"):
             yield from _specs(child, *kinds)
+
+
+def _says_which_channel(inner: Node) -> bool:
+    """Whether parentheses say whose an arrow is: `chan (<-chan T)` is another type than `chan<- chan T` (Go spec, "Channel types")."""
+    around = inner.parent
+    if around is None or around.type != "channel_type" or any(each.type == "<-" for each in around.children):
+        return False
+    return inner.named_children[0].type == "channel_type" and inner.named_children[0].children[0].type == "<-"
 
 
 def _receiver(decl: Node) -> Node | None:
@@ -534,30 +607,38 @@ class Surface:
             return None
         return Spelled(meaning.kind, *(tuple(self.written(package, each) for each in some) for some in meaning.parts))
 
-    def written(self, package: Package, words: Iterable[str | Link]) -> Written:
-        """A type in words that are the same wherever it is written."""
-        return tuple(one for word in words for one in self._word(package, word))
+    def written(self, package: Package, words: Iterable[str | Link], within: frozenset[tuple[Package, str]] = frozenset()) -> Written:
+        """A type in words that are the same wherever it is written. ``within``: the aliases it is part of; one of itself does not compile."""
+        done: list[Written] = []  # from the last word on, as the arguments of a type stand behind it
+        for word in reversed(tuple(words)):
+            means, parameters = self._word(package, word, within)
+            if parameters:  # `type Row[K, V any] = Cart[V]`: what it stands for, with its arguments
+                args, behind = arguments(tuple(one for some in reversed(done) for one in some))
+                means, done = with_arguments(means, args), [behind]
+            done.append(means)
+        return tuple(one for some in reversed(done) for one in some)
 
-    def _word(self, package: Package, word: str | Link) -> tuple[Word, ...]:
-        """A type by the place that declares it, an alias by what it stands for."""
+    def _word(self, package: Package, word: str | Link, within: frozenset[tuple[Package, str]]) -> tuple[Written, int]:
+        """A type by the place that declares it, an alias by what it stands for, with the number of type parameters that are open in that."""
         if isinstance(word, str):
-            return ((SIGN, word),)
-        passed: set[tuple[Package, str]] = set()
+            return ((SIGN, word),), 0
+        passed = set(within)
         while (target := self._target(package, word)) is not None:
             if not word.package and word.name not in target.names and word.name in GO_BASIC_TYPES:
                 same = TYPE_ALIASES.get(word.name, word.name).split()
-                return tuple((SIGN, one) for one in same) if len(same) > 1 else ((BASIC, same[0]),)
-            alias = next((link for link in target.links.get(word.name, ()) if link.how == STANDS_FOR), None)
-            meant = {meaning.parts[0][0] if meaning.is_alias else () for meaning in target.means.get(word.name, {}).values()}
-            if (target, word.name) not in passed and len(meant) == 1 and (said := next(iter(meant))):  # `type any = interface{}`
-                if alias is None or len(said) > 1:
-                    return self.written(target, said)
-            if alias is None or (target, word.name) in passed:
-                return ((NAMED, f"{target.at}.{word.name}"),)
-            passed.add((target, word.name))
+                return tuple((SIGN, one) for one in same) if len(same) > 1 else ((BASIC, same[0]),), 0
+            alias, at = next((link for link in target.links.get(word.name, ()) if link.how == STANDS_FOR), None), (target, word.name)
+            means = target.means.get(word.name, {}).values()
+            meant = {(meaning.parts[0][0], meaning.parameters) if meaning.is_alias else ((), 0) for meaning in means}
+            said, parameters = next(iter(meant)) if len(meant) == 1 else ((), 0)
+            if at not in passed and said and (alias is None or len(said) > 1 or parameters):  # `type any = interface{}`
+                return self.written(target, said, within | {at}), parameters
+            if alias is None or at in passed or any(meaning.parameters for meaning in means):
+                return ((NAMED, f"{target.at}.{word.name}"),), 0
+            passed.add(at)
             package, word = target, alias
         written = {alias: path for alias, path in word.imports if alias}
-        return ((NAMED, f"{written.get(word.package, word.package)}.{word.name}"),)
+        return ((NAMED, f"{written.get(word.package, word.package)}.{word.name}"),), 0
 
     def home(self, package: Package, at: str) -> Package | None:
         """The package of a folder or an import path, as ``package`` sees it: itself with its tests."""

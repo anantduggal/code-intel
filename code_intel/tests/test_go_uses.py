@@ -37,8 +37,13 @@ def _told(git_repo, after: Mapping[str, str | None], before: dict[str, str] | No
 
 
 def _findings(git_repo, after: Mapping[str, str | None], before: dict[str, str] | None = None) -> list[Finding]:
+    found = _reviewed(git_repo, before or {"order.go": ORDER, "bill.go": USER}, after)
+    return [f for f in found if f.rule == "removed-still-referenced"]
+
+
+def _reviewed(git_repo, before: Mapping[str, str], after: Mapping[str, str | None]) -> list[Finding]:
     repo = git_repo("shop")
-    for path, text in ({"go.mod": "module example.com/shop\n\ngo 1.24\n"} | (before or {"order.go": ORDER, "bill.go": USER})).items():
+    for path, text in {"go.mod": "module example.com/shop\n\ngo 1.24\n", **before}.items():
         repo.write(path, text)
     repo.commit("before")
     for path, text in after.items():
@@ -47,7 +52,7 @@ def _findings(git_repo, after: Mapping[str, str | None], before: dict[str, str] 
         else:
             repo.write(path, text)
     repo.commit("after")
-    return [f for f in review(repo.path, "HEAD~1..HEAD").findings if f.rule == "removed-still-referenced"]
+    return review(repo.path, "HEAD~1..HEAD").findings
 
 
 WORKS = {
@@ -281,10 +286,18 @@ def test_a_name_on_every_line_and_a_value_with_many_ways_are_worked_out_once(git
         ('min("a", "b")', False),
         ("min(a, b)", False),
         ("min(c, c)", True),
+        ('min(1, "2")', True),
+        ("min(1, 2.5, 'a')", False),
+        ("min(a, 2)", False),
+        ("min(a, 2.5)", True),
+        ('min(a, "b")', True),
+        ("min(a, d)", True),
+        ("min(d, 1 << 3)", False),
+        ("max(a, min(b, 2))", False),
     ],
 )
 def test_the_languages_own_function_has_to_take_the_call(git_repo, call: str, told: bool) -> None:
-    use = f"package shop\n\nfunc bill(a, b int, c []int) {{ _ = {call} }}\n"
+    use = f"package shop\n\nfunc bill(a, b int, c []int, d int64) {{ _ = {call} }}\n"
     before = {"own.go": "package shop\n\nfunc min(all ...any) int { return 1 }\n", "bill.go": use}
     assert bool(_told(git_repo, {"own.go": "package shop\n"}, before)) == told
 
@@ -518,98 +531,754 @@ def test_a_use_from_another_package_is_one_of_its_name_there(git_repo) -> None:
 WHOLE = "package shop\n\nfunc Price(x int) int { return x }\n\nfunc Keep() {}\n"
 
 
-@pytest.mark.parametrize(
-    ("now", "use", "breaks"),
-    [
-        ("func Price(x int64) int { return 1 }", "func bill() int { return Price(1) }", False),
-        ("func Price(x int64) int { return 1 }", "func bill() int { return Price(-(2 + 'a')) }", False),
-        ("func Price(x int64) int { return 1 }", "func bill(x int) int { return Price(x) }", True),
-        ("func Price(x int64) int { return 1 }", "func bill(x int) int { return Price(x + 1) }", True),
-        ("func Price(x string) int { return 1 }", "func bill() int { return Price(1) }", True),
-        ("func Price(x float64) int { return 1 }", "func bill() int { return Price(1) }", False),
-        ("func Price(x any) int { return 1 }", "func bill(x int) int { return Price(x) }", False),
-        ("func Price(x cents) int { return 1 }\n\ntype cents int", "func bill() int { return Price(1) }", False),
-        ("func Price(x, y int) int { return 1 }", "func bill(x int) int { return Price(x) }", True),
-        ("func Price(x, y int) int { return 1 }", "func two() (int, int) { return 1, 2 }\n\nfunc bill() int { return Price(1) }", True),
-        ("func Price(x int) (int, error) { return 1, nil }", "func bill(x int) int { return Price(x) }", True),
-        ("func Price(x int) (int, error) { return 1, nil }", "func bill(x int) { Price(x) }", False),
-        ("func Price(x int) int64 { return 1 }", "func bill(x int) { _ = Price(x) }", False),
-        ("func Price[T any](x T) T { return x }", "func bill(x int) int { return Price(x) }", False),
-        (
-            "func Price(x int64) int { return 1 }",
-            "func bill(x int) int { return Price(x) }\n\nfunc other() int { const x = 1; return x }",
-            True,
-        ),
-        ("func Price(x int64) int { return 1 }", "func bill() int { const x = 1; return Price(x) }", False),
-        ("func Price(x int64) int { return 1 }", "func bill() int { const x int = 1; return Price(x) }", True),
-        ("func Price(x int64) int { return 1 }", "const limit = 1\n\nfunc bill() int { return Price(limit) }", False),
-        ("func Price(x int64) int { return 1 }", "const limit = 1\n\nfunc bill(limit int) int { return Price(limit) }", True),
-        ("func Price(x int64) int { return 1 }", "var limit = 1\n\nfunc bill() int { return Price(limit) }", True),
-        ("func Price(x int64) int { return 1 }", "func bill() int { return Price(min(1, 2)) }", False),
-        ("func Price(x int64) int { return 1 }", 'func bill() int { return Price(len("a")) }', True),
-        (
-            "func Price(x int64) int { return 1 }",
-            "func bill() int { return Price(1) + goods{}.Price(1, 2) }\n\ntype goods struct{}\n\nfunc (goods) Price(a, b int) int { return a }",
-            False,
-        ),
-        ("func Price(x int64) int { return 1 }", "func one() int { return 1 }\n\nfunc bill() int { return Price(one()) }", True),
-        ("func Price(x any) int { return 1 }", "func one() int { return 1 }\n\nfunc bill() int { return Price(one()) }", False),
-        ("func Price(x int64) int { return 1 }", "func bill(n uint) int { return Price(1 << n) }", False),
-        ("func Price(x float64) int { return 1 }", "func bill(n uint) int { return Price(1 << n) }", True),
-        ("func Price(x int64) int { return 1 }", "func bill(n int) int { return Price(n << 1) }", True),
-        ("func Price(x int8) int { return 1 }", "func bill() int { return Price(256) }", True),
-        ("func Price(x int8) int { return 1 }", "func bill() int { return Price(1<<4*(3+0x5) + 0b1) }", True),
-        ("func Price(x int8) int { return 1 }", "func bill() int { return Price(1<<7 - 1) }", False),
-        ("func Price(x uint) int { return 1 }", "func bill() int { return Price(-1) }", True),
-        ("func Price(x int8) int { return 1 }", "func bill() int { return Price(2.0 * 100) }", True),
-        ("func Price(x int8) int { return 1 }", "func bill() int { return Price(2.5 * 4) }", False),
-        ("func Price(x any) int { return 1 }", "func bill(a int) int { return Price(a) }\n\nvar _ = 1 == 2", False),
-        ("func Price(x int64) int { return 1 }", "func bill() int { return Price(+'a') }", False),
-    ],
-    ids=[
-        "a number",
-        "a reckoned number",
-        "a variable",
-        "a sum with a variable",
-        "a number for a text",
-        "a number for a fraction",
-        "anything",
-        "a number for a named type",
-        "one more",
-        "one more, a number",
-        "one result more",
-        "nobody takes the results",
-        "another result",
-        "any type",
-        "a constant of another function",
-        "a constant of its own",
-        "a constant with a type",
-        "a constant of the package",
-        "a parameter named like it",
-        "a variable of the package",
-        "the least of two numbers",
-        "a length",
-        "another one of the name on the line",
-        "what a call gives",
-        "what a call gives, to anything",
-        "one shifted by a variable",
-        "one shifted by a variable, for a fraction",
-        "a variable that is shifted",
-        "a number too large",
-        "a reckoned number too large",
-        "the largest that fits",
-        "less than nothing",
-        "a fraction for a whole number",
-        "a fraction that is whole",
-        "beside a comparison",
-        "a letter",
-    ],
-)
-def test_another_signature_breaks_the_calls_that_do_not_fit_it(git_repo, now: str, use: str, breaks: bool) -> None:
+SIGNATURES = {
+    "a number": ("func Price(x int64) int { return 1 }", "func bill() int { return Price(1) }", False),
+    "a reckoned number": ("func Price(x int64) int { return 1 }", "func bill() int { return Price(-(2 + 'a')) }", False),
+    "a variable": ("func Price(x int64) int { return 1 }", "func bill(x int) int { return Price(x) }", True),
+    "a sum with a variable": ("func Price(x int64) int { return 1 }", "func bill(x int) int { return Price(x + 1) }", True),
+    "a number for a text": ("func Price(x string) int { return 1 }", "func bill() int { return Price(1) }", True),
+    "a number for a fraction": ("func Price(x float64) int { return 1 }", "func bill() int { return Price(1) }", False),
+    "anything": ("func Price(x any) int { return 1 }", "func bill(x int) int { return Price(x) }", False),
+    "a number for a named type": ("func Price(x cents) int { return 1 }\n\ntype cents int", "func bill() int { return Price(1) }", False),
+    "one more": ("func Price(x, y int) int { return 1 }", "func bill(x int) int { return Price(x) }", True),
+    "one more, a number": (
+        "func Price(x, y int) int { return 1 }",
+        "func two() (int, int) { return 1, 2 }\n\nfunc bill() int { return Price(1) }",
+        True,
+    ),
+    "one result more": ("func Price(x int) (int, error) { return 1, nil }", "func bill(x int) int { return Price(x) }", True),
+    "nobody takes the results": ("func Price(x int) (int, error) { return 1, nil }", "func bill(x int) { Price(x) }", False),
+    "another result": ("func Price(x int) int64 { return 1 }", "func bill(x int) { _ = Price(x) }", False),
+    "any type": ("func Price[T any](x T) T { return x }", "func bill(x int) int { return Price(x) }", False),
+    "a constant of another function": (
+        "func Price(x int64) int { return 1 }",
+        "func bill(x int) int { return Price(x) }\n\nfunc other() int { const x = 1; return x }",
+        True,
+    ),
+    "a constant of its own": ("func Price(x int64) int { return 1 }", "func bill() int { const x = 1; return Price(x) }", False),
+    "a constant with a type": ("func Price(x int64) int { return 1 }", "func bill() int { const x int = 1; return Price(x) }", True),
+    "a constant of the package": (
+        "func Price(x int64) int { return 1 }",
+        "const limit = 1\n\nfunc bill() int { return Price(limit) }",
+        False,
+    ),
+    "a parameter named like it": (
+        "func Price(x int64) int { return 1 }",
+        "const limit = 1\n\nfunc bill(limit int) int { return Price(limit) }",
+        True,
+    ),
+    "a variable of the package": ("func Price(x int64) int { return 1 }", "var limit = 1\n\nfunc bill() int { return Price(limit) }", True),
+    "the least of two numbers": ("func Price(x int64) int { return 1 }", "func bill() int { return Price(min(1, 2)) }", False),
+    "a length": ("func Price(x int64) int { return 1 }", 'func bill() int { return Price(len("a")) }', True),
+    "another one of the name on the line": (
+        "func Price(x int64) int { return 1 }",
+        "func bill() int { return Price(1) + goods{}.Price(1, 2) }\n\ntype goods struct{}\n\nfunc (goods) Price(a, b int) int { return a }",
+        False,
+    ),
+    "what a call gives": (
+        "func Price(x int64) int { return 1 }",
+        "func one() int { return 1 }\n\nfunc bill() int { return Price(one()) }",
+        True,
+    ),
+    "what a call gives, to anything": (
+        "func Price(x any) int { return 1 }",
+        "func one() int { return 1 }\n\nfunc bill() int { return Price(one()) }",
+        False,
+    ),
+    "one shifted by a variable": ("func Price(x int64) int { return 1 }", "func bill(n uint) int { return Price(1 << n) }", False),
+    "one shifted by a variable, for a fraction": (
+        "func Price(x float64) int { return 1 }",
+        "func bill(n uint) int { return Price(1 << n) }",
+        True,
+    ),
+    "a variable that is shifted": ("func Price(x int64) int { return 1 }", "func bill(n int) int { return Price(n << 1) }", True),
+    "a number too large": ("func Price(x int8) int { return 1 }", "func bill() int { return Price(256) }", True),
+    "a reckoned number too large": ("func Price(x int8) int { return 1 }", "func bill() int { return Price(1<<4*(3+0x5) + 0b1) }", True),
+    "the largest that fits": ("func Price(x int8) int { return 1 }", "func bill() int { return Price(1<<7 - 1) }", False),
+    "less than nothing": ("func Price(x uint) int { return 1 }", "func bill() int { return Price(-1) }", True),
+    "a fraction for a whole number": ("func Price(x int8) int { return 1 }", "func bill() int { return Price(2.0 * 100) }", True),
+    "a fraction that is whole": ("func Price(x int8) int { return 1 }", "func bill() int { return Price(2.5 * 4) }", False),
+    "beside a comparison": ("func Price(x any) int { return 1 }", "func bill(a int) int { return Price(a) }\n\nvar _ = 1 == 2", False),
+    "a letter": ("func Price(x int64) int { return 1 }", "func bill() int { return Price(+'a') }", False),
+}
+
+
+@pytest.mark.parametrize("case", SIGNATURES)
+def test_another_signature_breaks_the_calls_that_do_not_fit_it(git_repo, case: str) -> None:
     """Each as Go says: a constant takes the type that is asked for (Go spec, "Constants", "Assignability")."""
+    now, use, breaks = SIGNATURES[case]
     after = {"price.go": WHOLE.replace("func Price(x int) int { return x }\n\n", ""), "moved.go": f"package shop\n\n{now}\n"}
     told = _told(git_repo, after, {"price.go": WHOLE, "bill.go": f"package shop\n\n{use}\n"})
     assert bool(told) == breaks
+
+
+#: what it was, what it is, who uses it, whether Go refuses that now
+WHOLE_LISTS = {
+    "other elements": ("func Price(x ...int) {}", "func Price(x ...int64) {}", "func bill(all []int) { Price(all...) }", True),
+    "a list by itself": ("func Price(x ...int) {}", "func Price(x []int) {}", "func bill(all []int) { Price(all...) }", True),
+    "anything": ("func Price(x ...int) {}", "func Price(x ...any) {}", "func bill(all []int) { Price(all...) }", True),
+    "another word for anything": (
+        "func Price(x ...any) {}",
+        "func Price(x ...interface{}) int { return 1 }",
+        "func bill(all []any) { Price(all...) }",
+        False,
+    ),
+    "another name for the elements": (
+        "type sum = int\n\nfunc Price(x ...int) {}",
+        "type sum = int\n\nfunc Price(x ...sum) {}",
+        "func bill(all []int) { Price(all...) }",
+        False,
+    ),
+    "a list with a name": (
+        "func Price(x ...int) {}",
+        "func Price(x ...int) int { return 1 }",
+        "type row []int\n\nfunc bill(all row) { Price(all...) }",
+        False,
+    ),
+    "nothing": ("func Price(x ...int) {}", "func Price(x ...int64) {}", "func bill() { Price(nil...) }", False),
+    "what a call gives": (
+        "func Price(x ...int) {}",
+        "func Price(x ...int64) {}",
+        "func all() []int { return nil }\n\nfunc bill() { Price(all()...) }",
+        True,
+    ),
+    "any type": ("func Price(x ...int) {}", "func Price[T any](x ...T) {}", "func bill(all []int) { Price(all...) }", False),
+    "one of any type": ("func Price(x ...int) {}", "func Price[T any](x T) {}", "func bill(all []int) { Price(all...) }", True),
+    "one before it": ("func Price(x ...int) {}", "func Price(n int, x ...int) {}", "func bill(all []int) { Price(all...) }", True),
+    "none before it": ("func Price(n int, x ...int) {}", "func Price(x ...int) {}", "func bill(all []int) { Price(1, all...) }", True),
+    "another one before it": (
+        "func Price(n int, x ...int) {}",
+        "func Price(n string, x ...int) {}",
+        "func bill(all []int) { Price(1, all...) }",
+        True,
+    ),
+    "a number before it": (
+        "func Price(n int, x ...int) {}",
+        "func Price(n int64, x ...int) {}",
+        "func bill(all []int) { Price(1, all...) }",
+        False,
+    ),
+    "through its type": (
+        "type Cart struct{}\n\nfunc (Cart) Price(x ...int) {}",
+        "type Cart struct{}\n\nfunc (Cart) Price(x ...int64) {}",
+        "func bill(c Cart, all []int) { Cart.Price(c, all...) }",
+        True,
+    ),
+    "through its type, that still fits": (
+        "type Cart struct{}\n\nfunc (Cart) Price(x ...int) {}",
+        "type Cart struct{}\n\nfunc (Cart) Price(x ...int) int { return 1 }",
+        "func bill(c Cart, all []int) { Cart.Price(c, all...) }",
+        False,
+    ),
+    "a type now": ("func Price(x ...int) []int { return x }", "type Price []int", "func bill(all []int) { _ = Price(all...) }", True),
+    "the language's own min": ("func min(x ...int) int { return 1 }", "", "func bill(all []int) { _ = min(all...) }", True),
+    "the language's own append": (
+        "func append(a []int, x ...int) []int { return a }",
+        "",
+        "func bill(all []int) { _ = append(all, all...) }",
+        False,
+    ),
+    "the language's own append, without a list to add to": (
+        "func append(x ...int) []int { return x }",
+        "",
+        "func bill(all []int) { _ = append(all...) }",
+        True,
+    ),
+}
+
+
+def _refused(git_repo, case: tuple[str, str, str, bool], moves: bool) -> bool:
+    """Whether the review says that the use broke: the declarations change where they stand, or move to another file as well."""
+    was, now, use, _breaks = case
+    after = {"price.go": "package shop\n", "moved.go": f"package shop\n\n{now}\n"} if moves else {"price.go": f"package shop\n\n{now}\n"}
+    found = _reviewed(git_repo, {"price.go": f"package shop\n\n{was}\n", "bill.go": f"package shop\n\n{use}\n"}, after)
+    return any(f.rule in ("broken-call", "removed-still-referenced") for f in found)
+
+
+@pytest.mark.parametrize("moves", [False, True], ids=["stays", "moves"])
+@pytest.mark.parametrize("case", WHOLE_LISTS)
+def test_a_call_that_hands_on_a_whole_list(git_repo, case: str, moves: bool) -> None:
+    """`Price(all...)` hands on one list as it is, which only `...T` takes (Go spec, "Passing arguments to ... parameters")."""
+    assert _refused(git_repo, WHOLE_LISTS[case], moves) == WHOLE_LISTS[case][3]
+
+
+CART = "type Cart[T any] struct{ One T }\n\nfunc (Cart[T]) First() (t T) { return }\n\nfunc (Cart[T]) Two() (a, b T) { return }\n\n"
+BAG = "type Bag[T any] []T\n\n"
+RULE = "type Rule[T any] interface{ Tax() T }\n\ntype Cash struct{}\n\nfunc (Cash) Tax() int { return 2 }\n\n"
+#: the same, where a type is a parameter, or comes from one: what stands for it at a call the signature does not say
+OPEN_TYPES = {
+    "a method of a type with parameters": (
+        CART + "func (Cart[T]) Price(x T) {}",
+        CART + "func (Cart[T]) Price(x T) int { return 1 }",
+        "func bill(c Cart[int], n int) { c.Price(n); c.Price(1) }",
+        False,
+    ),
+    "a plain parameter of such a method": (
+        CART + "func (Cart[T]) Price(n int, x T) {}",
+        CART + "func (Cart[T]) Price(n int64, x T) {}",
+        "func bill(c Cart[int], n int) { c.Price(n, 1) }",
+        True,
+    ),
+    "a plain parameter of a function with a type parameter": (
+        "func Price(n int, x int) {}",
+        "func Price[T any](n int64, x T) {}",
+        "func bill(n int) { Price(n, 1) }",
+        True,
+    ),
+    "a list of any type": ("func Price(x []int) {}", "func Price[T any](x []T) {}", "func bill(all []int) { Price(all) }", False),
+    "a type parameter of the method itself": (
+        "type Till struct{}\n\nfunc (Till) Price(x int) {}",
+        "type Till struct{}\n\nfunc (Till) Price[T any](x T) {}",
+        "func bill(t Till, n int) { t.Price(n) }",
+        False,
+    ),
+    "what such a method gives": (
+        CART + "func Price(x int) {}",
+        CART + "func Price(x int) int { return 1 }",
+        "func bill(c Cart[int]) { Price(c.First()) }",
+        False,
+    ),
+    "all that such a method gives": (
+        CART + "func Price(a, b int) {}",
+        CART + "func Price(a, b int) int { return 1 }",
+        "func bill(c Cart[int]) { Price(c.Two()) }",
+        False,
+    ),
+    "a field of such a type": (
+        CART + "func Price(x int) {}",
+        CART + "func Price(x int) int { return 1 }",
+        "func bill(c Cart[int]) { Price(c.One) }",
+        False,
+    ),
+    "a value of such a type": (
+        CART + "func Price(c Cart[int]) {}",
+        CART + "func Price(c Cart[int]) int { return 1 }",
+        "func bill(c Cart[int]) { Price(c) }",
+        False,
+    ),
+    "a value of such a type, of something else": (
+        CART + "func Price(c Cart[int]) {}",
+        CART + "func Price(c Cart[string]) {}",
+        "func bill(c Cart[int]) { Price(c) }",
+        True,
+    ),
+    "what a function of any type gives": (
+        "func first[T any](x ...T) (t T) { return }\n\nfunc Price(x int) {}",
+        "func first[T any](x ...T) (t T) { return }\n\nfunc Price(x int) int { return 1 }",
+        "func bill() { Price(first(1)) }",
+        False,
+    ),
+    "a number that a function of any type gives": (
+        "func count[T any](x ...T) int { return 1 }\n\nfunc Price(x int) {}",
+        "func count[T any](x ...T) int { return 1 }\n\nfunc Price(x int64) {}",
+        "func bill() { Price(count(1)) }",
+        True,
+    ),
+    "inside a function of any type": (
+        "func Price(x any) {}",
+        "func Price(x any) int { return 1 }",
+        "func bill[T any](x T) { Price(x) }",
+        False,
+    ),
+    "made into a type that is there now": (
+        CART + "func Price(x any) int { return 1 }",
+        CART + "type Price struct{ N int }",
+        "type row struct{ N int }\n\nfunc bill(c Cart[row]) { _ = Price(c.First()) }",
+        False,
+    ),
+    "a list type with a parameter, handed on whole": (
+        BAG + "func Price(x ...int) {}",
+        BAG + "func Price(x ...int) int { return 1 }",
+        "func bill(all Bag[int]) { Price(all...) }",
+        False,
+    ),
+    "such a list, for other elements": (
+        BAG + "func Price(x ...int) {}",
+        BAG + "func Price(x ...int64) {}",
+        "func bill(all Bag[int]) { Price(all...) }",
+        True,
+    ),
+    "another name for a list with a parameter": (
+        BAG.replace("[]T", "= []T") + "func Price(x ...int) {}",
+        BAG.replace("[]T", "= []T") + "func Price(x ...int) int { return 1 }",
+        "func bill(all Bag[int]) { Price(all...) }",
+        False,
+    ),
+    "another name for such a list, for other elements": (
+        BAG.replace("[]T", "= []T") + "func Price(x ...int) {}",
+        BAG.replace("[]T", "= []T") + "func Price(x ...int64) {}",
+        "func bill(all Bag[int]) { Price(all...) }",
+        True,
+    ),
+    "such a list for a plain one": (
+        BAG + "func Price(x []int, n int) {}",
+        BAG + "func Price(x []int, n int) int { return 1 }",
+        "func bill(all Bag[int], n int) { Price(all, n) }",
+        False,
+    ),
+    "such a list for a plain one of something else": (
+        BAG + "func Price(x []int) {}",
+        BAG + "func Price(x []int64) {}",
+        "func bill(all Bag[int]) { Price(all) }",
+        True,
+    ),
+    "a plain list for such a one": (
+        BAG + "func Price(x []int) {}",
+        BAG + "func Price(x Bag[int]) {}",
+        "func bill(all []int) { Price(all) }",
+        False,
+    ),
+    "one of such a list": (
+        BAG + "func Price(x int) {}",
+        BAG + "func Price(x int) int { return 1 }",
+        "func bill(all Bag[int]) { Price(all[0]) }",
+        False,
+    ),
+    "one of such a list, for something else": (
+        BAG + "func Price(x int) {}",
+        BAG + "func Price(x int64) {}",
+        "func bill(all Bag[int]) { Price(all[0]) }",
+        True,
+    ),
+    "each of such a list, for something else": (
+        BAG + "func Price(x int) {}",
+        BAG + "func Price(x int64) {}",
+        "func bill(all Bag[int]) { for _, x := range all { Price(x) } }",
+        True,
+    ),
+    "nothing for such a list": (
+        BAG + "func Price(x []int) {}",
+        BAG + "func Price(x Bag[int]) {}",
+        "func bill() { Price(nil) }",
+        False,
+    ),
+    "nothing for a struct with a parameter": (
+        CART + "func Price(x []int) {}",
+        CART + "func Price(x Cart[int]) {}",
+        "func bill() { Price(nil) }",
+        True,
+    ),
+    "a value for an interface with a parameter": (
+        RULE + "func Price(x any) {}",
+        RULE + "func Price(x Rule[int]) {}",
+        "func bill(c Cash) { Price(c) }",
+        False,
+    ),
+    "a number for an interface with a parameter": (
+        RULE + "func Price(x any) {}",
+        RULE + "func Price(x Rule[int]) {}",
+        "func bill() { Price(1) }",
+        True,
+    ),
+    "a value for such an interface, beside a type parameter": (
+        RULE + "func Price(x any, n int) {}",
+        RULE + "func Price[T any](x Rule[int], n T) {}",
+        "func bill(c Cash) { Price(c, 1) }",
+        False,
+    ),
+    "such an interface for one of something else that asks for the same": (
+        RULE.replace("Tax() T", "Tax() int") + "func Price(x Rule[string]) {}",
+        RULE.replace("Tax() T", "Tax() int") + "func Price(x Rule[int]) {}",
+        "func bill(r Rule[string]) { Price(r) }",
+        False,
+    ),
+    "behind a pointer": (
+        CART + "func Price(x *Cart[int]) {}",
+        CART + "func Price(x *Cart[int]) int { return 1 }",
+        "func bill(c Cart[int]) { Price(&c) }",
+        False,
+    ),
+    "behind a pointer, of something else": (
+        CART + "func Price(x *Cart[int]) {}",
+        CART + "func Price(x *Cart[string]) {}",
+        "func bill(c Cart[int]) { Price(&c) }",
+        True,
+    ),
+    "two parameters": (
+        "type Box[K comparable, V any] map[K]V\n\n" + "func Price(x map[string][]int) {}",
+        "type Box[K comparable, V any] map[K]V\n\n" + "func Price(x map[string][]int) int { return 1 }",
+        "func bill(b Box[string, []int]) { Price(b) }",
+        False,
+    ),
+    "two parameters, one of something else": (
+        "type Box[K comparable, V any] map[K]V\n\n" + "func Price(x map[string][]int) {}",
+        "type Box[K comparable, V any] map[K]V\n\n" + "func Price(x map[string][]int64) {}",
+        "func bill(b Box[string, []int]) { Price(b) }",
+        True,
+    ),
+    "another name that takes the second of two": (
+        CART + "type Row[K, V any] = Cart[V]\n\n" + "func Price(x Cart[string]) {}",
+        CART + "type Row[K, V any] = Cart[V]\n\n" + "func Price(x Cart[string]) int { return 1 }",
+        "func bill(r Row[int, string]) { Price(r) }",
+        False,
+    ),
+    "another name that takes none": (
+        CART + "type Row[T any] = Cart[int]\n\n" + "func Price(x Cart[int]) {}",
+        CART + "type Row[T any] = Cart[int]\n\n" + "func Price(x Row[string]) int { return 1 }",
+        "func bill(c Cart[int]) { Price(c) }",
+        False,
+    ),
+    "another name that takes none, for a type of the language": (
+        "type Row[T any] = int\n\n" + "func Price(x int) {}",
+        "type Row[T any] = int\n\n" + "func Price(x Row[string]) int { return 1 }",
+        "func bill(n int) { Price(n) }",
+        False,
+    ),
+    "another name of another name": (
+        BAG + "type Row[T any] = Bag[[]T]\n\ntype Rows = Row[int]\n\n" + "func Price(x [][]int) {}",
+        BAG + "type Row[T any] = Bag[[]T]\n\ntype Rows = Row[int]\n\n" + "func Price(x [][]int) int { return 1 }",
+        "func bill(all Rows) { Price(all) }",
+        False,
+    ),
+    "a type with parameters made of another": (
+        BAG + "type Row[T any] Bag[[]T]\n\n" + "func Price(x [][]int) {}",
+        BAG + "type Row[T any] Bag[[]T]\n\n" + "func Price(x [][]int) int { return 1 }",
+        "func bill(all Row[int]) { Price(all) }",
+        False,
+    ),
+    "a type with parameters made of another, for something else": (
+        BAG + "type Row[T any] Bag[[]T]\n\n" + "func Price(x [][]int) {}",
+        BAG + "type Row[T any] Bag[[]T]\n\n" + "func Price(x [][]int64) {}",
+        "func bill(all Row[int]) { Price(all) }",
+        True,
+    ),
+    "another name for the argument": (
+        CART + "type sum = int\n\n" + "func Price(x Cart[int]) {}",
+        CART + "type sum = int\n\n" + "func Price(x Cart[int]) int { return 1 }",
+        "func bill(c Cart[sum]) { Price(c) }",
+        False,
+    ),
+    "made into a type with a parameter": (
+        CART + "func Price[T any](x any) int { return 1 }",
+        CART + "type Price[T any] struct{ N T }",
+        "type row struct{ N int }\n\nfunc bill(r row) { _ = Price[int](r) }",
+        False,
+    ),
+    "made into a type with a parameter, of something else": (
+        CART + "func Price[T any](x any) int { return 1 }",
+        CART + "type Price[T any] struct{ N T }",
+        "type row struct{ N int }\n\nfunc bill(r row) { _ = Price[string](r) }",
+        True,
+    ),
+    "an interface that names its methods in another order": (
+        "func Price(x ...interface{ A(); B() }) {}",
+        "func Price(x ...interface{ B(); A() }) int { return 1 }",
+        "func bill(all []interface{ A(); B() }) { Price(all...) }",
+        False,
+    ),
+    "an interface with other names for what a method takes": (
+        "func Price(x []interface{ A(n int) }) {}",
+        "func Price(x []interface{ A(m int) }) int { return 1 }",
+        "func bill(all []interface{ A(int) }) { Price(all) }",
+        False,
+    ),
+    "an interface whose method takes something else": (
+        "func Price(x []interface{ A(n int) }) {}",
+        "func Price(x []interface{ A(n int64) }) {}",
+        "func bill(all []interface{ A(int) }) { Price(all) }",
+        True,
+    ),
+    "an interface made of another": (
+        "func Price(x []interface{ String() string }) {}",
+        "func Price(x []interface{ String() string }) int { return 1 }",
+        'import "fmt"\n\nfunc bill(all []interface{ fmt.Stringer }) { Price(all) }',
+        False,
+    ),
+    "an interface that asks for one method more": (
+        "func Price(x any) {}",
+        "func Price(x interface{ A(); B() }) {}",
+        "func bill(x interface{ A() }) { Price(x) }",
+        True,
+    ),
+    "an interface that asks for one method less": (
+        "func Price(x any) {}",
+        "func Price(x interface{ A() }) {}",
+        "func bill(x interface{ A(); B() }) { Price(x) }",
+        False,
+    ),
+    "fields written one by one": (
+        "func Price(x ...struct{ A, B int }) {}",
+        "func Price(x ...struct{ A int; B int }) int { return 1 }",
+        "func bill(all []struct{ A, B int }) { Price(all...) }",
+        False,
+    ),
+    "a struct over several lines": (
+        "func Price(x struct{ A, B int }) {}",
+        "func Price(x struct{ A, B int }) int { return 1 }",
+        "func bill() {\n\tvar x struct {\n\t\tA int // the first\n\t\tB int\n\t}\n\tPrice(x)\n}",
+        False,
+    ),
+    "a field with a tag now": (
+        "func Price(x ...struct{ A int }) {}",
+        'func Price(x ...struct{ A int `json:"a"` }) {}',
+        "func bill(all []struct{ A int }) { Price(all...) }",
+        True,
+    ),
+    "made into a struct with a tag": (
+        "func Price(x any) int { return 1 }",
+        'type Price struct{ A int `json:"a"` }',
+        "type row struct{ A int }\n\nfunc bill(r row) { _ = Price(r) }",
+        False,
+    ),
+    "a length with a name": (
+        "const size = 4\n\n" + "func Price(x [size]int) {}",
+        "const size = 4\n\n" + "func Price(x [size]int) int { return 1 }",
+        "func bill() { Price([4]int{}) }",
+        False,
+    ),
+    "another length": (
+        "func Price(x [4]int) {}",
+        "func Price(x [5]int) {}",
+        "func bill() { Price([4]int{}) }",
+        True,
+    ),
+    "a length with a name in another package": (
+        "func Price(x [32]byte) {}",
+        "func Price(x [32]byte) int { return 1 }",
+        'import "crypto/sha256"\n\nfunc bill(b []byte) { Price(sha256.Sum256(b)) }',
+        False,
+    ),
+    "parentheses around a type": (
+        "func Price(x [](func(int))) {}",
+        "func Price(x []func(int)) int { return 1 }",
+        "func bill(all []func(int)) { Price(all) }",
+        False,
+    ),
+    "a function of any type": (
+        "func Price(x []int, f func(int) string) {}",
+        "func Price[T, U any](x []T, f func(T) U) {}",
+        'func bill(all []int) { Price(all, func(n int) string { return "" }) }',
+        False,
+    ),
+    "a plain function beside a type parameter": (
+        "func Price(x []int, f func(int) string) {}",
+        "func Price[T any](x []T, f func(int) int) {}",
+        'func bill(all []int) { Price(all, func(n int) string { return "" }) }',
+        True,
+    ),
+    "other arguments, an interface that asks for the same": (
+        "type Rule[T any] interface{ Ready() bool }\n\n" + "func Price(x Rule[int]) {}",
+        "type Rule[T any] interface{ Ready() bool }\n\n" + "func Price(x Rule[string]) {}",
+        "func bill(r Rule[int]) { Price(r) }",
+        False,
+    ),
+    "other arguments, an interface that asks for something else": (
+        "type Rule[T any] interface{ Read() T }\n\n" + "func Price(x Rule[int]) {}",
+        "type Rule[T any] interface{ Read() T }\n\n" + "func Price(x Rule[string]) {}",
+        "func bill(r Rule[int]) { Price(r) }",
+        True,
+    ),
+    "other arguments, a struct": (
+        "type Rule[T any] struct{ Ready bool }\n\n" + "func Price(x Rule[int]) {}",
+        "type Rule[T any] struct{ Ready bool }\n\n" + "func Price(x Rule[string]) {}",
+        "func bill(r Rule[int]) { Price(r) }",
+        True,
+    ),
+    "other arguments, another name for one struct": (
+        "type Rule[T any] = struct{ Ready bool }\n\n" + "func Price(x Rule[int]) {}",
+        "type Rule[T any] = struct{ Ready bool }\n\n" + "func Price(x Rule[string]) {}",
+        "func bill(r Rule[int]) { Price(r) }",
+        False,
+    ),
+    "other arguments, another name for a list": (
+        "type Rule[T any] = []T\n\n" + "func Price(x Rule[int]) {}",
+        "type Rule[T any] = []T\n\n" + "func Price(x Rule[string]) {}",
+        "func bill(r Rule[int]) { Price(r) }",
+        True,
+    ),
+    "a type argument in the call": (
+        "func Price[T any](x T) {}",
+        "func Price[T any](x T) int { return 1 }",
+        "func bill() { Price[int](1) }",
+        False,
+    ),
+    "a type argument in the call, and another type": (
+        "func Price[T any](x any) {}",
+        "func Price[T any](x T) {}",
+        "func bill(n int) { Price[int64](n) }",
+        True,
+    ),
+    "a type argument in the call, and no list of it": (
+        "func Price[T any](x T) {}",
+        "func Price[T any](x []T) {}",
+        "func bill() { Price[int](1) }",
+        True,
+    ),
+    "a type argument in the call that nothing takes now": (
+        "func Price[T any](x T) {}",
+        "func Price(x int) {}",
+        "func bill() { Price[int](1) }",
+        True,
+    ),
+    "a type argument before two values": (
+        "func Price[T any](x T, n int) {}",
+        "func Price[T any](x T, n int) int { return 1 }",
+        "func bill() { Price[int](1, 2) }",
+        False,
+    ),
+    "a type argument before two values, one of another type": (
+        "func Price[T any](x T, n int) {}",
+        "func Price[T any](x T, n string) {}",
+        "func bill() { Price[int](1, 2) }",
+        True,
+    ),
+    "a type parameter as the type argument": (
+        "func Price[T any](x T, n int) {}",
+        "func Price[T any](x T, n string) {}",
+        "func bill[T any](x T) { Price[T](x, 2) }",
+        True,
+    ),
+    "a list as the type argument": (
+        "func Price[T any](x []T, n int) {}",
+        "func Price[T any](x []T, n string) {}",
+        "func bill(all [][]int) { Price[[]int](all, 2) }",
+        True,
+    ),
+    "type arguments without a call": (
+        "func Price[K, V any](k K, v V) {}",
+        "func Price[K, V any](k K, v V) int { return 1 }",
+        'func bill() { f := Price[int, string]; f(1, "a") }',
+        False,
+    ),
+    "a type argument of a method": (
+        CART + "func (Cart[T]) Price[V any](a T, b V) {}",
+        CART + "func (Cart[T]) Price[V any](a T, b V) int { return 1 }",
+        'func bill(c Cart[int]) { c.Price[string](1, "a") }',
+        False,
+    ),
+    "a type argument of a method, in another place": (
+        CART + "func (Cart[T]) Price[V any](a T, b V) {}",
+        CART + "func (Cart[T]) Price[V any](a V, b T) {}",
+        'func bill(c Cart[int]) { c.Price[string](1, "a") }',
+        True,
+    ),
+    "a type argument of a method, before one value": (
+        "type Till struct{}\n\n" + "func (Till) Price[T any](x T) {}",
+        "type Till struct{}\n\n" + "func (Till) Price[T any](x T) int { return 1 }",
+        "func bill(t Till) { t.Price[int](1) }",
+        False,
+    ),
+    "a list of functions of that name": (
+        "type Till struct{}\n\n" + "func (Till) Price(x int) {}",
+        "type Till struct{}\n\n" + "func (Till) Price(x int64) {}",
+        "type book struct{ Price []func(int) }\n\nfunc bill(b book, i int) { b.Price[i](1) }",
+        False,
+    ),
+    "made into a type with a parameter, without an argument": (
+        CART + "func Price(x any) int { return 1 }",
+        CART + "type Price[T any] struct{ N T }",
+        "func bill() { _ = Price(1) }",
+        True,
+    ),
+    "made into an array whose length has a name": (
+        "const size = 2\n\n" + "func Price(x any) int { return 1 }",
+        "const size = 2\n\n" + "type Price [size]int",
+        "func bill(x [2]int) { _ = Price(x) }",
+        False,
+    ),
+    "one of an array whose length has a name": (
+        "const size = 2\n\n" + "func Price(x int) {}",
+        "const size = 2\n\n" + "func Price(x int64) {}",
+        "type row [size]int\n\nfunc bill(r row) { Price(r[0]) }",
+        True,
+    ),
+    "a pointer as the type argument": (
+        "type N struct{}\n\n" + "func Price[T any](x T, n int) {}",
+        "type N struct{}\n\n" + "func Price[T any](x T, n int) int { return 1 }",
+        "func bill(x *N) { Price[*N](x, 2) }",
+        False,
+    ),
+    "a pointer as the type argument, one of another type": (
+        "type N struct{}\n\n" + "func Price[T any](x T, n int) {}",
+        "type N struct{}\n\n" + "func Price[T any](x T, n string) {}",
+        "func bill(x *N) { Price[*N](x, 2) }",
+        True,
+    ),
+    "a channel for one that is only read": (
+        "func Price(x chan int) {}",
+        "func Price(x <-chan int) {}",
+        "func bill(x chan int) { Price(x) }",
+        False,
+    ),
+    "a channel for one that is only written": (
+        "func Price(x chan int) {}",
+        "func Price(x chan<- int) {}",
+        "func bill(x chan int) { Price(x) }",
+        False,
+    ),
+    "a channel of something else": (
+        "func Price(x chan int) {}",
+        "func Price(x <-chan int64) {}",
+        "func bill(x chan int) { Price(x) }",
+        True,
+    ),
+    "a channel that is only read, for one that does both": (
+        "func Price(x <-chan int) {}",
+        "func Price(x chan int) {}",
+        "func bill(x <-chan int) { Price(x) }",
+        True,
+    ),
+    "a channel of channels": (
+        "func Price(x chan (<-chan int)) {}",
+        "func Price(x chan<- chan int) {}",
+        "func bill(x chan (<-chan int)) { Price(x) }",
+        True,
+    ),
+    "a field with an empty tag": (
+        "func Price(x ...struct{ X int }) {}",
+        'func Price(x ...struct{ X int "" }) {}',
+        "func bill(all []struct{ X int }) { Price(all...) }",
+        False,
+    ),
+    "a tag in other quotes": (
+        'func Price(x ...struct{ X int `json:"x"` }) {}',
+        'func Price(x ...struct{ X int "json:\\"x\\"" }) {}',
+        'func bill(all []struct{ X int `json:"x"` }) { Price(all...) }',
+        False,
+    ),
+    "another tag": (
+        'func Price(x ...struct{ X int `json:"x"` }) {}',
+        'func Price(x ...struct{ X int `json:"y"` }) {}',
+        'func bill(all []struct{ X int `json:"x"` }) { Price(all...) }',
+        True,
+    ),
+    "a tag with its bytes written out": (  # in Go these two bytes are "é"
+        'func Price(x ...struct{ X int `db:"é"` }) {}',
+        'func Price(x ...struct{ X int "db:\\"\\xc3\\xa9\\"" }) {}',
+        'func bill(all []struct{ X int `db:"é"` }) { Price(all...) }',
+        False,
+    ),
+    "a tag with the number of its character as a byte": (
+        'func Price(x ...struct{ X int `db:"é"` }) {}',
+        'func Price(x ...struct{ X int "db:\\"\\xe9\\"" }) {}',
+        'func bill(all []struct{ X int `db:"é"` }) { Price(all...) }',
+        True,
+    ),
+    "a length in other digits": (
+        "func Price(x [16]int) {}",
+        "func Price(x [0x1_0]int) int { return 1 }",
+        "func bill() { Price([16]int{}) }",
+        False,
+    ),
+    "parentheses around a channel": (
+        "func Price(x chan chan int) {}",
+        "func Price(x chan (chan int)) int { return 1 }",
+        "func bill(x chan chan int) { Price(x) }",
+        False,
+    ),
+    "parentheses that say nothing of an arrow": (
+        "func Price(x chan<- (<-chan int)) {}",
+        "func Price(x chan<- <-chan int) int { return 1 }",
+        "func bill(x chan<- <-chan int) { Price(x) }",
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("moves", [False, True], ids=["stays", "moves"])
+@pytest.mark.parametrize("case", OPEN_TYPES)
+def test_a_type_that_has_parameters_or_is_one(git_repo, case: str, moves: bool) -> None:
+    assert _refused(git_repo, OPEN_TYPES[case], moves) == OPEN_TYPES[case][3]
 
 
 BROKEN = {
@@ -621,6 +1290,10 @@ BROKEN = {
     "only in a test": (
         {"order.go": ORDER.replace(PRICE, ""), "help_test.go": f"package shop\n\n{PRICE}"},
         ["`Price` was moved but 1 reference(s) still use `Price`"],
+    ),
+    "a method only in a test": (
+        {"order.go": ORDER.replace(TOTAL, "").replace("o.Total()", "1"), "help_test.go": f"package shop\n\n{TOTAL}"},
+        ["`Order.Total` was moved but 1 reference(s) still use `Total`"],
     ),
     "on one system only": (
         {"order.go": ORDER.replace(PRICE, ""), "price_windows.go": f"package shop\n\n{PRICE}"},
@@ -653,3 +1326,114 @@ BROKEN = {
 def test_a_use_that_breaks_is_told(git_repo, case: str) -> None:
     after, titles = BROKEN[case]
     assert _told(git_repo, after) == titles
+
+
+def _broken(git_repo, before: dict[str, str], after: dict[str, str]) -> list[Finding]:
+    return [f for f in _reviewed(git_repo, before, after) if f.rule == "broken-call"]
+
+
+@pytest.mark.parametrize("case", TOGETHER)
+def test_a_call_of_one_that_stays_is_judged_as_it_stands_after_the_change(git_repo, case: str) -> None:
+    before, after, breaks = TOGETHER[case]
+    now = {"price.go": "package shop\n\nfunc Price(x int64) int { return 1 }\n", "bill.go": f"package shop\n\n{after}\n"}
+    old = {"price.go": "package shop\n\nfunc Price(x int) int { return 1 }\n", "bill.go": f"package shop\n\n{before}\n"}
+    assert bool(_broken(git_repo, old, now)) == breaks
+
+
+@pytest.mark.parametrize("case", SIGNATURES)
+def test_a_function_that_stays_and_gets_another_signature(git_repo, case: str) -> None:
+    now, use, breaks = SIGNATURES[case]
+    after = {"price.go": WHOLE.replace("func Price(x int) int { return x }", now)}
+    assert bool(_broken(git_repo, {"price.go": WHOLE, "bill.go": f"package shop\n\n{use}\n"}, after)) == breaks
+
+
+def test_it_names_the_calls_and_both_signatures(git_repo) -> None:
+    before = {
+        "price.go": WHOLE,
+        "bill.go": "package shop\n\nfunc bill(x int) int {\n\treturn Price(x)\n}\n\nfunc other() int { return Price(2) }\n",
+    }
+    [found] = _broken(git_repo, before, {"price.go": WHOLE.replace("Price(x int) int", "Price(x int64) int")})
+    assert found.title == "1 call(s) of `Price` no longer match its signature" and [(e.path, e.line) for e in found.evidence] == [
+        ("bill.go", 4)
+    ]
+    assert "`(x int64) int` (was `(x int) int`)" in found.message and (found.path, found.line) == ("price.go", 3)
+
+
+def test_a_method_and_its_calls_from_another_package(git_repo) -> None:
+    order = "package shop\n\ntype Order struct{}\n\nfunc (o Order) Total() int { return 1 }\n"
+    user = 'package till\n\nimport "example.com/shop"\n\nfunc Sum(o shop.Order) int { return o.Total() }\n'
+    found = _broken(git_repo, {"order.go": order, "till/till.go": user}, {"order.go": order.replace("Total() int", "Total(tax int) int")})
+    assert [f.title for f in found] == ["1 call(s) of `Order.Total` no longer match its signature"]
+
+
+CART = "package shop\n\ntype Cart struct{}\n\nfunc (Cart) Bill(x int) {}\n"
+BY_TYPE = {  # how the method is called through its type -> what Go refuses once it takes an int64
+    "a constant": ("Cart.Bill(c, 1)", 0),
+    "a value": ("Cart.Bill(c, n)", 1),
+    "behind a pointer": ("(*Cart).Bill(&c, 1)", 0),
+    "behind a pointer, a value": ("(*Cart).Bill(&c, n)", 1),
+    "all from one call": ("Cart.Bill(both())", 1),
+    "on a value": ("c.Bill(1)", 0),
+    "one of two on a line": ("c.Bill(1); c.Bill(n)", 1),
+    "both on a line": ("c.Bill(n); Cart.Bill(c, n)", 2),
+    "beside another type's": ("c.Bill(n); Till{}.Bill(n)", 1),
+    "by a name of the function's own": ("type Basket = Cart; Basket.Bill(c, 1)", 0),
+    "by a name of the function's own, a value": ("type Basket = Cart; Basket.Bill(c, n)", 1),
+}
+
+
+@pytest.mark.parametrize("case", BY_TYPE)
+def test_each_call_on_a_line_is_judged_by_itself(git_repo, case: str) -> None:
+    use, refused = BY_TYPE[case]
+    more = "type Till struct{}\n\nfunc (Till) Bill(x int) {}\n\nfunc both() (Cart, int) { return Cart{}, 1 }\n"
+    bill = f"package shop\n\n{more}\nfunc bill(c Cart, n int) {{ {use} }}\n"
+    found = _broken(git_repo, {"cart.go": CART, "bill.go": bill}, {"cart.go": CART.replace("x int", "x int64")})
+    assert [f.title for f in found] == ([f"{refused} call(s) of `Cart.Bill` no longer match its signature"] if refused else [])
+
+
+@pytest.mark.parametrize("alias, cart", [("", "shop.Cart"), ("store ", "store.Cart"), (". ", "Cart")])
+def test_a_method_called_through_its_type_from_another_package(git_repo, alias: str, cart: str) -> None:
+    user = f'package till\n\nimport {alias}"example.com/shop"\n\nfunc Sum(c {cart}, n int) {{ {cart}.Bill(c, 1); {cart}.Bill(c, n) }}\n'
+    [found] = _broken(git_repo, {"cart.go": CART, "till/till.go": user}, {"cart.go": CART.replace("x int", "x int64")})
+    assert found.title == "1 call(s) of `Cart.Bill` no longer match its signature"
+
+
+SHOP = "package shop\n\ntype Bag[T any] []T\n\ntype Row[K, V any] = Bag[V]\n\n"
+FROM_ANOTHER = {  # what the function was, what it is, how another package calls it, whether Go refuses that now
+    "a list with a parameter": ("(x ...int) {}", "(x ...int) int { return 1 }", "all shop.Bag[int]", "shop.Price(all...)", False),
+    "of something else": ("(x ...int) {}", "(x ...int64) {}", "all shop.Bag[int]", "shop.Price(all...)", True),
+    "by another name": ("(x Bag[int]) {}", "(x []int) {}", "all shop.Row[string, int]", "shop.Price(all)", False),
+    "by another name, of something else": ("(x Bag[int]) {}", "(x []int64) {}", "all shop.Row[string, int]", "shop.Price(all)", True),
+    "a type argument in the call": ("[T any](x T) {}", "[T any](x T) int { return 1 }", "n int", "shop.Price[int](n)", False),
+    "a type argument, of something else": ("[T any](x T) {}", "[T any](x []T) {}", "n int", "shop.Price[int](n)", True),
+    "a type argument before two values": ("[T any](x T, n int) {}", "[T any](x T, n string) {}", "n int", "shop.Price[int](n, n)", True),
+}
+
+
+@pytest.mark.parametrize("case", FROM_ANOTHER)
+def test_a_type_with_parameters_from_another_package(git_repo, case: str) -> None:
+    was, now, given, call, breaks = FROM_ANOTHER[case]
+    user = f'package till\n\nimport "example.com/shop"\n\nfunc bill({given}) {{ {call} }}\n'
+    before = {"price.go": f"{SHOP}func Price{was}\n", "till/till.go": user}
+    assert bool(_broken(git_repo, before, {"price.go": f"{SHOP}func Price{now}\n"})) == breaks
+
+
+def test_a_call_that_the_change_wrote_anew_is_asked_as_it_stands(git_repo) -> None:
+    before = {"price.go": WHOLE, "bill.go": "package shop\n\nfunc bill(x int) int { return Price(x) }\n"}
+    after = {
+        "price.go": WHOLE.replace("Price(x int) int", "Price(x int64, y int) int"),
+        "bill.go": "package shop\n\nfunc bill(x int64) int { return Price(x, 1) }\n",
+    }
+    assert _broken(git_repo, before, after) == []
+    after["bill.go"] = "package shop\n\nfunc bill(x int64) int { return Price(x + 1) }\n"
+    assert _broken(git_repo, before, after)
+
+
+def test_a_new_name_for_a_parameter_breaks_nothing(git_repo) -> None:
+    before = {"price.go": WHOLE, "bill.go": "package shop\n\nfunc bill(x int) int { return Price(x) }\n"}
+    assert (
+        _broken(
+            git_repo, before, {"price.go": WHOLE.replace("Price(x int) int { return x }", "Price(cents int) (sum int) { return cents }")}
+        )
+        == []
+    )
