@@ -335,6 +335,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A call behind `instanceof` is linked in TypeScript and JavaScript.** In `if (c instanceof Box) c.open()`, and behind
+  `if (!(c instanceof Box)) return`, `c` has the class that the code has asked for, so `callers` and `impact` of `Box.open` name this call.
+  Before, it was left out where the declared type of `c` says less. Where a type is written that code-intel does not read, the call is a possible one.
+  Existing graphs are rebuilt once.
 - **A class whose decorator is long no longer slows a review down.** For each use of such a class the decorator was walked again for each time
   it names something: 9 seconds for one use with a decorator of 2,000 branches, and the same for the next.
 - **No test is given the folder of the one before it.** A question in a test could be answered from the graph of the test before, when the
