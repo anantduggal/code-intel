@@ -83,8 +83,6 @@ _SEQ_OPT = frozenset({"get", "first", "last", "get_mut", "first_mut", "last_mut"
 _SEQ_ITER = frozenset({"iter", "iter_mut", "into_iter", "drain", "rev", "skip", "take", "peekable", "filter", "chain",
                        "cycle", "step_by", "skip_while", "take_while", "inspect", "fuse", "by_ref"})
 _SAME = frozenset({"clone", "to_owned", "as_ref", "as_mut", "by_ref", "as_deref", "as_deref_mut"})
-_PRIMITIVES = frozenset({"bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64",
-                         "i128", "isize", "f32", "f64", "String"})
 _TOKEN = re.compile(r"'[A-Za-z_]\w*|[A-Za-z_]\w*|::|->|[<>,&()\[\];+=*!?]|\S")
 _CALLABLE = frozenset({"fn", "method", "macro"})
 _NO_CALL = (None, None, None)
@@ -1035,8 +1033,8 @@ class CallTracer:
         return self.resolve_ast(parse_type(text), Scope(module, item.generics, st, self.subst_of(st)), depth + 1)
 
     def _one_name(self, name: str, args, scope: Scope, depth: int) -> tuple[bool, Ty | None]:
-        """A one-segment type the scope settles: a substituted or bounded generic, a local item, a primitive. The
-        flag is False when the scope does not know the name, and the path is resolved instead."""
+        """Generics and local items take precedence over module bindings. Resolve imports and module
+        items before falling back to the prelude (Rust Reference, Namespaces and Preludes)."""
         if name in scope.subst:
             return True, scope.subst[name]
         if name in scope.generics:
@@ -1044,8 +1042,6 @@ class CallTracer:
         local = scope.locals.get(name)
         if local is not None and local.kind in ("struct", "union", "enum", "trait", "alias"):
             return True, self.item_ty(local, args, scope, depth)
-        if name in _PRIMITIVES:
-            return True, _ext(name)
         return False, None
 
     def _resolve_type_path(self, segs, args, scope: Scope, depth: int) -> Ty | None:

@@ -50,6 +50,8 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
 - **A block's value is its last expression, read with the block's own `let`s:** so a closure such as
   `|| { let mut c = dir.command(); c.set(); c }`, or `let made = { let c = make(); c };`, gives `c`'s type to what
   calls it or reads it.
+- **Type names** resolve through the module and its imports before the prelude. A local type
+  or alias called `String` keeps its own methods. The full path `std::string::String` still names the standard type.
 - **Generic and trait-object receivers** (`T: Trait`, `impl Trait`, `dyn Trait`) link to the trait's declaration of
   the method, with `metadata.dispatch = "trait"`, as rust-analyzer does. Ask `impact` on the trait method to reach
   those callers.
