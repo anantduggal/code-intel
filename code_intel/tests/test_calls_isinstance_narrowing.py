@@ -15,6 +15,7 @@ import pytest
 
 from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.tests.graph_fixture import build_python_graph, called_by
+from pipeline import call_tracer
 
 SHOP = {
     "shop/__init__.py": "",
@@ -91,3 +92,10 @@ def test_what_a_later_guard_rules_out_counts_beside_an_earlier_one(tmp_path: Pat
     app = f"from shop.text import Label, Text\n\n\ndef show(value):\n    {guard}\n    return value.copy()\n"
     graph = build_python_graph(tmp_path, {**SHOP, "app.py": app}, dead_code=False)
     assert called_by(graph, "app.py:show:Function") == {"shop/text.py:Label.copy:Method": [0.8]}
+
+
+def test_no_statement_is_walked_for_a_value_that_nothing_tests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    walked, real = [], call_tracer._rebinds
+    monkeypatch.setattr(call_tracer, "_rebinds", lambda *asked: walked.append(asked) or real(*asked))
+    _callees(tmp_path, "    value.copy()\n" * 20)
+    assert walked == []
