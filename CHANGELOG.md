@@ -631,6 +631,11 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A review by Claude shows two remarks as one when they report the same failure, and only then.** It asks twice, and showed two remarks as
+  one that stood within two lines of each other, two different problems, too. Now the model that checks the remarks says which report the
+  same failure with the same cause. The graver one keeps its words, and what the other says stands under it (`also`). On 24 reviews of open
+  source projects it put 77 pairs together; two readers found the same failure in 75, half the same in 2 and two problems in none. Without a
+  checker only the same words of the same place are one.
 - **Python: a type checker that dies in a project every time no longer makes each update a full build.** `code-intel build --incremental` asks it
   once, alone. When it answers, its links are back. When not, the update reads the edited files alone. Only with `CODE_INTEL_CHECKER=1`.
 - **A review with Codex finds more in long changes.** It walks the changed functions, the riskiest first and at most eight. For
