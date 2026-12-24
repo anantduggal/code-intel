@@ -44,6 +44,10 @@ class Fixtures:
         self._asked: dict[str, frozenset[str]] = {}
         self._variables = functools.cache(self._read_variables)
         self._marks = functools.cache(self._read_marks)
+        # of a file, asked for by each test in it
+        self._bound = functools.cache(lambda path: bound_names(self._file(path)))
+        self._at_the_top = functools.cache(self._read_the_top)
+        self._looked_in = functools.cache(lambda path: [path, *(str(folder / "conftest.py") for folder in PurePosixPath(path).parents)])
         for node in graph.iter_nodes():
             if node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or not node.file_path.endswith(".py"):
                 continue  # functions of other languages have decorators, too: ``#[inline]`` in Rust
@@ -108,7 +112,7 @@ class Fixtures:
     def _places(self, node: Node, above: Callable[[str], list[str]]) -> tuple[list[str], list[str]]:
         """The classes, and the files, in which pytest looks for the fixtures of a function, in this order; a file may not be there yet."""
         classes = [each for cls in self._classes(node) for each in above(cls.id)]
-        return classes, [node.file_path, *(str(folder / "conftest.py") for folder in PurePosixPath(node.file_path).parents)]
+        return classes, self._looked_in(node.file_path)
 
     def found(
         self, node: Node, name: str, above: Callable[[str], list[str]], named: Callable[[str, str], str | None], read: Callable[[str], None]
@@ -206,12 +210,16 @@ class Fixtures:
     def _origin(self, path: str, dotted: str) -> str:
         """``pytest.fixture`` for ``fx`` after ``from pytest import fixture as fx``."""
         first, dot, rest = dotted.partition(".")
-        return f"{bound_names(self._file(path)).get(first, first)}{dot}{rest}"
+        return f"{self._bound(path).get(first, first)}{dot}{rest}"
 
     def _is_imported_at_the_top(self, path: str, name: str) -> bool:
-        """An import in a function brings pytest no fixture."""
+        names, starred = self._at_the_top(path)
+        return starred or name in names
+
+    def _read_the_top(self, path: str) -> tuple[frozenset[str], bool]:
+        """What the imports at the top of a file bind, and whether a star is among them. An import in a function brings pytest no fixture."""
         top = [each for each in records(self._file(path)) if not each.get("deferred")]
-        return any(each.get("is_star") or name in bound_by(each) for each in top)
+        return frozenset(name for each in top for name in bound_by(each)), any(each.get("is_star") for each in top)
 
     def _file(self, path: str) -> Node | None:
         return self._graph.get_node(f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}")
