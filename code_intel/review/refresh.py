@@ -141,6 +141,11 @@ def _place(edge: Edge, path: str) -> tuple[int, int, int, str]:
             phase = 6  # what a ``self.x()`` that resolves to nothing may run comes after the overrides of what was resolved
         if "wrapper" in edge.metadata:
             phase = _PHASE[EdgeType.DEFINES]  # ``memo(Row)``: the parser adds it with the component
+    elif edge.type in ASIDE_EDGES and not is_ts_path(path):
+        above = edge.source_id.endswith(f":{NodeKind.FIELD}")
+        return 0, 4, _OF_A_FIELD_ABOVE if above else _ASIDE_TURN.get(NodeKind(edge.target_id.rpartition(":")[2]), 0), path
+    elif edge.type == EdgeType.REFERENCES and not is_ts_path(path):
+        phase = 4  # handed on, among the calls of its file
     elif edge.type == EdgeType.IMPORTS:
         phase = 3 if edge.metadata.get("deferred") else 2
     elif edge.type == EdgeType.ROUTES_TO:
@@ -153,6 +158,10 @@ def _place(edge: Edge, path: str) -> tuple[int, int, int, str]:
 
 
 _LINKED_LATER = {EdgeType.ROUTES_TO, EdgeType.CALLS_ENDPOINT}  # by the passes over all languages
+#: Who reads and who sets a thing of Python, beside the calls of the files, which are 0: a field of a subclass sets the one above before them
+#: all, a use of a field stands with the calls of its file, that of a constant and then of a variable behind those of all files.
+_ASIDE_TURN = {NodeKind.CONSTANT: 1, NodeKind.VARIABLE: 2}
+_OF_A_FIELD_ABOVE = -1
 _CALL_PHASE = {"override_dispatch": 5, "constructor_init": 7, "test_client": 9, "unwrap": 10, "request": 13}
 _PHASE = {
     EdgeType.CONTAINS: 0,

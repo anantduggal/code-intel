@@ -55,6 +55,11 @@ def is_listed(node: Node) -> bool:
     return node.kind not in ASIDE_KINDS
 
 
+def is_aside(node_id: str) -> bool:
+    """Whether it is the id of one of `ASIDE_KINDS`, a field or a variable: nobody calls it, it is read and set."""
+    return node_id.rpartition(":")[2] in ASIDE_KINDS
+
+
 @dataclass
 class Edge(metaclass=Sealed):
     """A directed edge in the knowledge graph representing a relationship between code entities."""

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, RUNS, EdgeType
+from code_intel.constants import ASIDE_EDGES, RUNS, EdgeType
 from code_intel.graph import joined_places
 from code_intel.mcp.tools.impact import _batch_query_callers, linked_to, no_surer, places_between, values_set
+from code_intel.models import is_aside
 
 
 def users_of(adapter: Any, node_id: str, members: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -38,7 +39,7 @@ def users_of(adapter: Any, node_id: str, members: list[str]) -> tuple[list[dict[
         users.append(row | {"places": joined_places(place for use in uses[key].values() for place in use["places"]), "targets": targets})
     values = values_set(adapter, node_id) if any(row["via"] == EdgeType.WRITES for row in users) else {}
     users = [row | {"values": values.get(row["id"], [])} if row["via"] == EdgeType.WRITES else row for row in users]
-    main = (*RUNS, *ASIDE_EDGES) if node_id.rpartition(":")[2] in ASIDE_KINDS else RUNS
+    main = (*RUNS, *ASIDE_EDGES) if is_aside(node_id) else RUNS
     running = [row for row in users if row["via"] in main]
     shown: dict[str, set[int]] = {}  # who runs it -> the lines where it does: ``Mail.send(m)`` names the class on the line of the call
     for row in running:
