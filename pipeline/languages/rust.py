@@ -177,6 +177,7 @@ class Item:
     ext_key: str | None = None  # methods of impls on types outside the workspace: their key in st.ext_impls
     around: tuple[tuple[str, tuple[str, ...]], ...] = ()  # functions and methods: (kind, attributes) of each impl and mod around
     block: tuple[str, tuple[str, ...]] | None = None  # functions of an `extern "abi"` block: the abi, the types it declares
+    inner_attributes: list[tuple[str, int]] = field(default_factory=list)  # types: (attribute, line) of each on a field or a variant
 
 
 Resolved = (tuple[Literal["module"], Module] | tuple[Literal["item"], Item]
@@ -1663,6 +1664,9 @@ class _Emitter:
     def _type_info(self, decl, item: Item) -> None:
         item.generics = self._generics(decl)
         body = decl.child_by_field_name("body")
+        parts = body.named_children if body is not None and decl.type != "trait_item" else []
+        inside = [part for variant in parts if variant.type == "enum_variant" for fields in variant.named_children for part in fields.named_children]
+        item.inner_attributes = [(self.t(a)[2:-1].strip(), a.start_point[0] + 1) for a in (*parts, *inside) if a.type == "attribute_item"]
         if decl.type in ("struct_item", "union_item") and body is not None:
             if body.type == "field_declaration_list":
                 for fd in body.named_children:
