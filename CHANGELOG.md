@@ -1100,6 +1100,10 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A question never goes to the net.** In a clone made without its files or trees (`git clone --filter`), git fetches what it has not
+  got, and the first question waited for that. It goes by what is there now. In a clone without trees (`tree:0`) the files that change
+  together are left out until you run `code-intel build`, which fetches; a question after a pull keeps what that build knew.
+  - A git before 2.44 cannot be told so and goes on fetching.
 - **A full build of a Go project does less work.** What a file declares was read with the bodies of all its functions, by a query for sixteen
   things of which five were used, and each signature two or three times; where the modules of a project are not on the machine, each file was
   parsed up to three times just to learn how packages are called. Now a body is read only if it declares a type, and the graph is the same.
