@@ -339,6 +339,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: who sets a constant is told, with the line and the value.** `conf.MODE = "off"`, and `MODE = "off"` in a function that says
+  `global MODE`, stood among those that read it, or nowhere. `callers`, `impact` and the explorer name them as those that set it now, as
+  they do for a field. And what stands in a constant is used by that constant: after `TABLE = {"a": table}` the way from `table` goes on to
+  who uses `TABLE`; it ended at the file. Existing graphs are rebuilt once.
 - **Python: a call on an item of a list that your code writes out or fills is found.** After `args = [p for p in params if isinstance(p,
   Argument)]`, `for arg in args: arg.show()` had no link, so "who calls `Argument.show`" left it out. The same for `[Cart(), Cart()]`, a
   list that begins empty and gets its items by `append`, a set, the values of a dict, `a, b = Cart(), Bill()`, and a list that a field
