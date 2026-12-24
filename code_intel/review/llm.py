@@ -34,6 +34,7 @@ from code_intel.review.linemap import new_file_text, new_files, parse_unified
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
 from code_intel.review.outside import lines_in_programs, lines_that_name
 from code_intel.review.pack import pack_context
+from code_intel.review.replies import plain_escapes
 from code_intel.review.snapshot import WORKTREE, diff_of_open_files, git, working_files
 from code_intel.review.sources import read_listed
 from code_intel.review.whole import Whole, lines_in, room, split
@@ -532,7 +533,7 @@ def _answer_object(text: str) -> dict[str, Any]:
     """The JSON object in *text*, prose around it allowed; {} for none. First the span from the first "{" to the last
     "}" (an answer as a whole); when that is not JSON (prose before it with a brace of its own, a note after it), each
     object that decodes from a "{", the first with an answer's key (a verdict, issues, ...) or else the first one."""
-    text = text or ""
+    text = plain_escapes(text)
     for said in (text, _OLD_LINE.sub(r'\1"\2"', text)):  # the second: no JSON has a bare b12
         m = re.search(r"\{.*\}", said, re.DOTALL)
         try:
@@ -578,7 +579,7 @@ def parse_issues(text: str) -> list[dict[str, Any]]:
 
 def _answer_rows(text: str) -> list[dict[str, object]] | None:
     """The first list of problems in an answer, read by :func:`_objects`."""
-    text = text or ""
+    text = plain_escapes(text)
     answers: list[object] = [_answer_object(text)]
     for block in (text, *re.findall(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)):
         with contextlib.suppress(json.JSONDecodeError):
