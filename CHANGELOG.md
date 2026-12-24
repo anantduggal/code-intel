@@ -335,6 +335,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a name that only one function imports is no name of its module.** After `from shop.tax import rate` moved from the top of `api.py`
+  into a function, `api.rate()` in another file kept its link to `rate`, given as certain, though Python fails there. A name that the
+  function declares `global` keeps it. And where a file
+  imports a name from a library, a function's own import of one of ours under that name no longer answers for the whole file.
+  What a module's own `__getattr__` imports it may give for a name: a possible link. Existing graphs are rebuilt once.
 - **`code-intel dead` no longer calls an import unused that is there to run its module.** `from . import tasks` in a Celery program, or
   `import shop.models` before the tables are made: no code reads the name, so the import was listed, and whoever deleted it lost the tasks
   or the tables. An import of a module of your project that registers, calls or changes something as it runs is off the list now, unless
