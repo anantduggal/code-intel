@@ -42,7 +42,7 @@ from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
 from pipeline.ts_parser import is_hook_name
 from pipeline.ts_parser import unwrap_expression as _unwrap
-from pipeline.ts_recover import POSTFIX, parse_ts, prefixed
+from pipeline.ts_recover import POSTFIX, marked, parse_ts, prefixed
 from pipeline.ts_recover import called as _called
 from pipeline.ts_scopes import CLASSES as _CLASSES
 from pipeline.ts_scopes import DECLARATIONS as _DECLARATIONS
@@ -73,6 +73,7 @@ _BINDS = {
     "class": "",
     "catch_clause": "",
 }
+_MEMBERS = frozenset({"member_expression", "subscript_expression"})
 _ASSIGNS = frozenset({"assignment_expression", "augmented_assignment_expression"})
 _BLOCKS = frozenset({"statement_block", "switch_body", "for_statement", "for_in_statement", "catch_clause"})
 _SPAN_KINDS = frozenset(
@@ -187,6 +188,13 @@ class Module:
     functions: dict[str, list[Any]] = field(default_factory=dict)  # top-level function -> its definitions and overloads
     types: dict[str, Any] = field(default_factory=dict)  # interface or alias name -> its body or the type it stands for
     prefixed: dict[tuple[int, int, str], bool] = field(default_factory=dict)  # see ``ts_recover.prefixed``
+    # The names that its code assigns after their declaration, in any function, and where. A variable whose declared type is not one
+    # class (``let x: A | B = new A()``) has the type of its first value only while nothing else is assigned to it.
+    assigned: dict[str, list[int]] = field(default_factory=dict)
+    # Variable -> the members that its code writes on it: where, which one (None: it may be any), and the call that does, which may be of
+    # an ``Object`` of the file's own.
+    written: dict[str, list[tuple[int, str | None, Any]]] = field(default_factory=dict)
+    bound: dict[str, tuple | None] = field(default_factory=dict)  # what ``bind_module_name`` answered
 
 
 class TsCallTracer:
@@ -208,11 +216,9 @@ class TsCallTracer:
         self._exported: dict[tuple[str, str], tuple | None] = {}
         self._field_cache: dict[tuple[int, str], Any] = {}
         self._var_cache: dict[tuple[str, str], Any] = {}
-        self._assigned: dict[tuple, set[str]] = {}
         self._set_on_this: dict[int, dict[str, list[Any]]] = {}
         self._marks: dict[str, Marks] = {}
         self._flows: dict[tuple[str, int, str], Flow] = {}
-        self._written: dict[tuple, dict[str, set[str | None]]] = {}
         self._bound: dict[tuple, dict[str, int | None]] = {}
         self._class_nodes: dict[str, dict[str, Any]] = {}  # path -> node id -> the class, or its declaration inside a function
         self._function_types: dict[tuple, list[tuple[Module, Any]]] = {}
@@ -282,8 +288,19 @@ class TsCallTracer:
         m.decls = {k: v for k, (_r, v) in ranked.items()}
         m.methods = methods
         m.own_require = self._replaces_require(m.tree.root_node)
+        marks = marked(m.tree)
         if Path(m.path).suffix in TS_ONLY_EXTENSIONS:  # in JavaScript ``a < b > (c)`` compares
-            m.prefixed = prefixed(m.tree)
+            m.prefixed = prefixed(marks.get("call", []))
+        for target in marks.get("assigned", []):
+            _pattern_names(_unwrap(target), names := set[str]())
+            for name in names:
+                m.assigned.setdefault(name, []).append(target.start_byte)
+            if target.parent is not None and target.parent.type == "assignment_expression" and (found := _member_written(target)):
+                m.written.setdefault(found[0], []).append((target.start_byte, found[1], None))
+        for call in marks.get("writer", []):
+            target = _unwrap(next(iter(_arguments(call)), None))
+            if target is not None and target.type in ("identifier", "this"):
+                m.written.setdefault(_text(target), []).append((call.start_byte, None, call))
 
         for child in m.tree.root_node.children:
             if child.type == "ERROR":
@@ -648,9 +665,11 @@ class TsCallTracer:
         return self.of_package(m, *imp) if t is None else ("ns", t) if imp[1] == "*" else ("from", t, imp[1])
 
     def bind_module_name(self, m: Module, name: str) -> tuple | None:
-        """A module-level name of ``m``: its own declaration, or what it imports under that name."""
-        step = self._bound_by(m, name)
-        return self.resolve_export(step[1], step[2]) if step is not None and step[0] == "from" else step
+        """A module-level name of ``m``: its own declaration, or what it imports under that name. Asked at every use of a name."""
+        if name not in m.bound:
+            step = self._bound_by(m, name)
+            m.bound[name] = self.resolve_export(step[1], step[2]) if step is not None and step[0] == "from" else step
+        return m.bound[name]
 
     # -- types -----------------------------------------------------------------------------------------------------
 
@@ -915,7 +934,7 @@ class TsCallTracer:
                 return at
             seen.add((m.path, name))
             ann, value = m.variables.get(name, (None, None))
-            if ann is not None or value is None or name in self.assigned_in(m, m.tree.root_node):
+            if ann is not None or value is None or name in m.assigned:
                 break
             at = self.bind_reference(m, value)
         return b
@@ -1059,17 +1078,9 @@ class TsCallTracer:
             self._set_on_this[id(c)] = _set_on_this(c.body) if c.body is not None else {}
         return self._set_on_this[id(c)]
 
-    def assigned_in(self, m: Module, function: Any) -> set[str]:
-        """The names assigned in a function or file. A variable whose declared type is not one class (``let x: A | B =
-        new A()``) has the type of its first value only while nothing else is assigned to it."""
-        key = (m.path, function.start_byte, function.end_byte)
-        if key not in self._assigned:
-            self._assigned[key] = _assigned_names(function)
-        return self._assigned[key]
-
     def flow(self, m: Module, name: str, scope: Any) -> Flow | None:
         """How the values of a variable follow one another; None when it keeps its first one."""
-        flow = self.variable(m, name, scope) if name in self.assigned_in(m, m.tree.root_node) else None
+        flow = self.variable(m, name, scope) if name in m.assigned else None
         return flow if flow is not None and flow.values > 1 else None
 
     def variable(self, m: Module, name: str, scope: Any) -> Flow:
@@ -1088,10 +1099,12 @@ class TsCallTracer:
         ``book.stamp = other`` replaces may be the first one or another."""
         if not _has_object(ty):
             return ty
-        key = (m.path, function.start_byte, function.end_byte)
-        if key not in self._written:
-            self._written[key] = _written_members(function, lambda fn: self.of_library(m, fn) in builtin.WRITES_FIRST_ARGUMENT)
-        written = self._written[key].get(name)
+        written = {
+            member
+            for at, member, call in m.written.get(name, ())
+            if function.start_byte <= at < function.end_byte
+            and (call is None or self.of_library(m, call.child_by_field_name("function")) in builtin.WRITES_FIRST_ARGUMENT)
+        }
         if not written:
             return ty
         options = ty[1] if ty[0] == "one of" else [ty]
@@ -1250,7 +1263,7 @@ class TsCallTracer:
         scope = self.scope_of(m, value)
         if scope is not None:
             line = self.bound_in(m, scope)[_text(value)]
-            return None if line is None or _text(value) in self.assigned_in(m, scope) else m.nested.get((line, _text(value)))
+            return None if line is None or _assigned_in(m, scope, _text(value)) else m.nested.get((line, _text(value)))
         b = self.bind_module_name(m, _text(value))
         return b[1].decls.get(b[2]) if b is not None and b[0] == "local" and b[2] in b[1].functions else None
 
@@ -1281,6 +1294,7 @@ class TsCallTracer:
             m = self.module(path) if files is None or path in files else None
             if m is None:
                 continue
+            source = b""
             for info in m.classes.values():
                 owner_id = m.decls.get(info.name) if info.shape else info.node_id
                 owner = self.graph.get_node(owner_id) if owner_id and info.typed else None
@@ -1289,7 +1303,8 @@ class TsCallTracer:
                 for name, member in info.typed.items():
                     if name in info.methods or self.typed_signatures(info, name) is None:
                         continue
-                    node = declared_method(member, m.tree.root_node.text, owner)
+                    source = source or m.tree.root_node.text  # each time a copy of it
+                    node = declared_method(member, source, owner)
                     self.graph.add_node(node)
                     self.graph.add_edge(Edge(source_id=owner.id, target_id=node.id, type=EdgeType.DEFINES))
                     self.nodes_by_file[path].append(node)
@@ -1591,6 +1606,11 @@ def _set_on_this(body: Any) -> dict[str, list[Any]]:
     return out
 
 
+def _assigned_in(m: Module, scope: Any, name: str) -> bool:
+    """Whether code in a part of the file assigns a name."""
+    return any(scope.start_byte <= at < scope.end_byte for at in m.assigned.get(name, ()))
+
+
 def _function_around(node: Any) -> Any:
     """The function a node is written in, or its file."""
     node = node.parent
@@ -1599,44 +1619,15 @@ def _function_around(node: Any) -> Any:
     return node
 
 
-def _assigned_names(body: Any) -> set[str]:
-    """Names that code in *body*, nested functions included, assigns after their declaration: ``x = 1``, ``x ??= 1``, ``[x] = y``,
-    ``for (x of y)``."""
-    out: set[str] = set()
-    stack = [body]
-    while stack:
-        for c in stack.pop().named_children:
-            if not c.named_child_count or c.type in _NO_CALLS:
-                continue
-            if c.type in _ASSIGNS or (c.type == "for_in_statement" and c.child_by_field_name("kind") is None):
-                _pattern_names(_unwrap(c.child_by_field_name("left")), out)
-            stack.append(c)
-    return out
-
-
-def _written_members(body: Any, writes_first: Callable[[Any], bool]) -> dict[str, set[str | None]]:
-    """Variable -> the members that code in *body* writes on it (``x.a = 1``, ``x.a.b = 1``), None among them when it may
-    be any: ``x[key] = 1``, ``Object.assign(x, ...)``. *writes_first*: whether a called function is one like the last."""
-    out: dict[str, set[str | None]] = {}
-    stack = [body]
-    while stack:
-        for c in stack.pop().named_children:
-            if not c.named_child_count or c.type in _NO_CALLS:
-                continue
-            target, member = None, None
-            if c.type == "assignment_expression":
-                target = _unwrap(c.child_by_field_name("left"))
-                while target is not None and target.type in ("member_expression", "subscript_expression"):
-                    member = _text(target.child_by_field_name("property")) or None
-                    target = _unwrap(target.child_by_field_name("object"))
-                if target is not None and target == _unwrap(c.child_by_field_name("left")):
-                    target = None
-            elif c.type == "call_expression" and writes_first(c.child_by_field_name("function")):
-                target = _unwrap(next(iter(_arguments(c)), None))
-            if target is not None and target.type in ("identifier", "this"):
-                out.setdefault(_text(target), set()).add(member)
-            stack.append(c)
-    return out
+def _member_written(left: Any) -> tuple[str, str | None] | None:
+    """``("x", "a")`` for ``x.a = 1`` and ``x.a.b = 1``; no member where it may be any: ``x[key] = 1``."""
+    target, member = _unwrap(left), None
+    if target is None or target.type not in _MEMBERS:
+        return None
+    while target is not None and target.type in _MEMBERS:
+        member = _text(target.child_by_field_name("property")) or None
+        target = _unwrap(target.child_by_field_name("object"))
+    return (_text(target), member) if target is not None and target.type in ("identifier", "this") else None
 
 
 def _agreed(types: list[Any]) -> Any:
@@ -1944,7 +1935,9 @@ class _Walker:
     def here(self, name: Any) -> Any:
         """What a name that a function or a block binds stands for at the place that reads it; None for one of the file."""
         local = self.lookup(_text(name))
-        scope = self.tr.scope_of(self.m, name) if local is not None else None
+        if local is None or _text(name) not in self.m.assigned:
+            return local  # it keeps what its declaration gives it
+        scope = self.tr.scope_of(self.m, name)
         flow = self.tr.flow(self.m, _text(name), scope) if scope is not None else None
         found = flow.at(name) if flow is not None else None
         return local if flow is None or found is None else self.held(flow, found) or _UNKNOWN
