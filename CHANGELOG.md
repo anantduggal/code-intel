@@ -274,6 +274,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A build or a review of a TypeScript monorepo no longer goes through all folders of the project for each entry of a package.** With many packages or many
+  entries that took up to most of the time.
 - **What a released Go type loses is told.** The review told a removed function or type of a released Go package, but nothing
   when a method, a field, an interface, an alias, a constant or a variable went. It now compares what the package and each of
   its types offer before and after the change. A method that moved to another file, or that an embedded type still brings, is no
