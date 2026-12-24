@@ -116,12 +116,10 @@ def test_who_reads_and_who_sets(tmp_path: Path) -> None:
     assert {sure for (user, _), (_, sure) in [*reads.items(), *writes.items()] if user.startswith("app")} == {1.0}
 
 
-#: Rows of the checker's list that our rules answer otherwise: a constant is read by REFERENCES, two calls have no link to the class at all,
-#: and a constructor that somebody wrote sets what it keeps.
+#: Rows of the checker's list that our rules answer otherwise: a constant is read by REFERENCES, and a constructor that somebody wrote sets
+#: what it keeps.
 OTHERWISE = {
     "return LIMIT": set(),
-    "Outer.Row(1)": set(),
-    "k(1)": set(),
     "Own(1)": {("WRITES", "Own.a", "1")},
 }
 
