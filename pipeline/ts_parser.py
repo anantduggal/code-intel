@@ -21,6 +21,7 @@ from tree_sitter_typescript import language_tsx, language_typescript
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline import ts_shown
 from pipeline.references import NAMED, declares, is_script, names_read, places_of, shared_lines
 from pipeline.source import Places, read_source
 from pipeline.symbol_names import DefinitionIds, by_turn
@@ -311,15 +312,21 @@ def _component(file_path: str, code: Code) -> Node:
     )  # fmt: skip
 
 
+def read_symbols(file_path: str, source: bytes) -> tuple[Parsed, list[Node]]:
+    """A file as a build reads it, and its symbols, without a graph."""
+    parsed = parse_file(file_path, source)
+    symbols = _extract_ts_symbols(parsed.tree, parsed.source, file_path, found_in(parsed.tree))[0]
+    return parsed, symbols if parsed.code is None else [*symbols, _component(file_path, parsed.code)]
+
+
 def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found) -> None:
     # Valid declarations around a syntax error remain useful. Keep them and
     # expose the partial parse to callers that check the file's completeness.
     if tree.root_node.has_error:
         node.metadata = {**(node.metadata or {}), "parse_error": True}
+    node.metadata = {**(node.metadata or {}), "shown": ts_shown.digest(tree, source)}
     imports = _extract_imports(tree, source, found)
     if imports:
-        if node.metadata is None:
-            node.metadata = {}
         node.metadata["imports"] = imports
 
 

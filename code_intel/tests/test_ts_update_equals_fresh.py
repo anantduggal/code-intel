@@ -152,7 +152,8 @@ def test_an_update_equals_a_fresh_build(tmp_path: Path, names: list[str], layout
 
 
 def test_a_file_that_hundreds_import(tmp_path: Path) -> None:
-    """All of them are read again, which costs no more than a full build however many they are, and less where others stay."""
+    """Where they can see the edit, all of them are read again. That costs no more than a full build however many they are, and less
+    where others stay."""
     repo = Repo(tmp_path / "repo")
     repo.write("src/date.ts", "export function day() { return 1 }\n")
     repo.write("src/alone.ts", "export function alone() { return 1 }\n")
@@ -161,7 +162,7 @@ def test_a_file_that_hundreds_import(tmp_path: Path) -> None:
     repo.commit("base")
     updated, fresh = (tmp_path / name / "graph.db" for name in ("updated", "fresh"))
     _build(repo, "its own", updated)
-    repo.write("src/date.ts", "export function day() { return week() }\n\nexport function week() { return 7 }\n")
+    repo.write("src/date.ts", "export function day(): number { return week() }\n\nexport function week() { return 7 }\n")
     again = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(updated), "--incremental", "--verbose"])
     assert again.exit_code == 0 and "505 need parsing" in again.output and "falling back" not in again.output
     _build(repo, "its own", fresh)
@@ -622,7 +623,7 @@ def test_an_update_reads_the_changed_file_and_those_that_import_it(tmp_path: Pat
         tmp_path,
         layout,
         files,
-        [lambda web: web.write("src/price.ts", "export function bill() { return 1 + 1 }\n\nexport const tax = 1\n")],
+        [lambda web: web.write("src/price.ts", "export function bill(): number { return 1 }\n\nexport const tax = 1\n")],
     )
     assert updated == fresh, sorted(set(updated) ^ set(fresh))
     assert "Cascade: 2 additional files" in log, log

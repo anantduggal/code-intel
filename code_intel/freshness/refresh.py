@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from itertools import chain
@@ -28,10 +28,10 @@ from code_intel.freshness.current import compare, waited_for, without_what_is_le
 from code_intel.freshness.delta import RowChanges, stale_records
 from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Edge
+from code_intel.models import Edge, Node
 from code_intel.profiling import no_op, stage
 from code_intel.skills.words import Directory, renew
-from pipeline import checker
+from pipeline import checker, ts_shown
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
 from pipeline.build import language_phases, legacy_plans
 from pipeline.call_tracer import is_derived_again, trace_calls
@@ -83,8 +83,8 @@ from pipeline.structure_sync import sync_file_structure
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import walk_ts_repo
 from pipeline.ts_files import frontend_files
-from pipeline.ts_import_resolver import imports_that_move, resolve_ts_imports
-from pipeline.ts_parser import parse_ts_repo
+from pipeline.ts_import_resolver import imports_that_move, resolve_ts_imports, takes_a_whole_module
+from pipeline.ts_parser import parse_ts_repo, read_symbols
 from pipeline.ts_real_paths import put_ts_back, ts_alone
 from pipeline.type_analyzer import analyze_types
 from pipeline.workspace_graph import FRONTEND
@@ -320,18 +320,19 @@ def _update_sources(
 ) -> _Changes | Fallback:
     """Both callers must invalidate exactly the same dependents, including shared routes. Returns what was done again: the
     changes, and the TypeScript files whose imports lead elsewhere now."""
-    ts_walk, importers = None, set()
+    ts_walk, typescript = None, _TypeScript()
     ts_root = repo_path if ts_real_paths else frontend_root
     if ts_root and (changes.ts_settings or not changes.fe.is_empty):
         stage("walk")
         ts_walk = walk_ts_repo(ts_root, **scan.walk_kwargs("fe", ts_root), counted=_counted(work) if ts_real_paths else None)
-        changes = _with_moved_imports(work.graph, changes, ts_walk, ts_root, ts_real_paths)
-        importers = _ts_importers(work.graph, changes.fe_paths)
-    cascade = _invalidate(work, changes, importers, repo_path, log)
+        moved = _moved_imports(work.graph, changes, ts_walk, ts_root, ts_real_paths)
+        typescript = _ts_importers(work.graph, changes, moved, ts_root if ts_real_paths else None)
+        changes = replace(changes, fe=replace(changes.fe, modified=sorted({*changes.fe.modified, *(moved - changes.fe_paths)})))
+    cascade = _invalidate(work, changes, typescript, repo_path, log)
     _reparse(work, changes, cascade.reparse, repo_path, frontend_root, ts_walk, scan, log, disabled, ts_real_paths)
     resolved = _reresolve(work, changes, cascade, repo_path, frontend_root, scan, log)
     if ts_real_paths and (changes.ts_settings or not changes.fe.is_empty):  # the settings also say what a package gives its users
-        _redo_own_typescript(work, changes, cascade.reparse, repo_path, log)
+        _redo_own_typescript(work, changes, cascade.reparse, typescript.quiet, repo_path, log)
     _reanalyze_changed(work, changes, resolved, repo_path, frontend_root, log)
     release_build_trees()
     return changes
@@ -579,36 +580,104 @@ def _python_among(paths: set[str], graph: KnowledgeGraph) -> set[str]:
     return {node.file_path for node in files if node is not None and is_python(node)}
 
 
-def _with_moved_imports(graph: KnowledgeGraph, changes: _Changes, ts_walk: KnowledgeGraph, ts_root: Path, ts_real_paths: bool) -> _Changes:
-    """The changes, and as changed too each TypeScript file with an import that leads elsewhere now. An import leads where it
-    led in the stored graph, unless a file came or went or a project setting changed: then all are looked up again."""
+def _moved_imports(graph: KnowledgeGraph, changes: _Changes, ts_walk: KnowledgeGraph, ts_root: Path, ts_real_paths: bool) -> set[str]:
+    """The TypeScript files with an import that leads elsewhere now. An import leads where it led in the stored graph, unless a file
+    came or went or a project setting changed: then all are looked up again."""
     stored = ts_alone(graph) if ts_real_paths else graph
     before, now = ({node.file_path for node in frontend_files(each, None)} for each in (stored, ts_walk))
     if before == now and not changes.ts_settings:
-        return changes
+        return set()
     mount = f"{FRONTEND}/" if ts_real_paths else ""  # what the TS stages put before a path of the graph
-    moved = {path.removeprefix(mount) for path in imports_that_move(stored, ts_walk, ts_root)} - changes.fe_paths
-    return replace(changes, fe=replace(changes.fe, modified=sorted({*changes.fe.modified, *moved})))
+    return {path.removeprefix(mount) for path in imports_that_move(stored, ts_walk, ts_root)}
 
 
-def _ts_importers(graph: KnowledgeGraph, changed: set[str]) -> set[str]:
-    """The unchanged TypeScript files that import a changed one, directly or through others. What the tracer says of a file
-    depends on that file and on what it reaches through imports, so no other file can have new links."""
+@dataclass(frozen=True)
+class _TypeScript:
+    """What a change of TypeScript files asks of the others."""
+
+    importers: set[str] = field(default_factory=set)  # unchanged files to be read again
+    quiet: dict[str, list[Node]] = field(default_factory=dict)  # changed files that show others what they did before -> their symbols
+
+
+def _ts_importers(graph: KnowledgeGraph, changes: _Changes, moved: set[str], own: Path | None) -> _TypeScript:
+    """The unchanged TypeScript files that import a changed one, directly or through others, and can see what changed in it
+    (:mod:`pipeline.ts_shown`). What the tracer says of a file depends on that file and on what it reaches through imports, so
+    no other file can have new links. ``moved``: files with an import that leads elsewhere now, so they show others something else.
+    ``own``: the root of the repository's own TypeScript."""
     importers: dict[str, set[str]] = {}
     for edge in graph.get_edges(EdgeType.IMPORTS):
         source, target = graph.get_node(edge.source_id), graph.get_node(edge.target_id)
         if source is not None and target is not None and _is_ts_source(source.file_path):
             importers.setdefault(target.file_path, set()).add(source.file_path)
-    reached = set(changed)
+    quiet = _quiet_files(graph, set(changes.fe.modified) - moved, importers, own) if own is not None else {}
+    again = {path for _symbols, asked in quiet.values() for path in asked}
+    loud = (changes.fe_paths | moved) - quiet.keys()
+    reached = _reached(loud | again, importers)
+    return _TypeScript(reached - changes.fe_paths - moved, {path: symbols for path, (symbols, _asked) in quiet.items()})
+
+
+def _reached(begin: set[str], importers: Mapping[str, set[str]]) -> set[str]:
+    """These files, and those that import them, directly or through others."""
+    reached = set(begin)
     todo = list(reached)
     while todo:
         found = importers.get(todo.pop(), set()) - reached
         reached |= found
         todo += found
-    return reached - changed
+    return reached
 
 
-def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], repo_path: Path, log: Log) -> _Cascade:
+def _quiet_files(
+    graph: KnowledgeGraph, edited: set[str], importers: Mapping[str, set[str]], root: Path
+) -> dict[str, tuple[list[Node], set[str]]]:
+    """The edited files that show others what they did before, and new names at most: each with its symbols as they are now, and
+    with the files that have to be read again all the same, as they say one of the new names or link to a symbol whose id is
+    another one now (that of a function inside another can hold its line)."""
+    ids: dict[str, set[str]] = {path: set() for path in edited}
+    shown: dict[str, str] = {}
+    files, with_default = dict[str, Node](), set[str]()
+    for node in graph.iter_nodes():
+        if node.kind == NodeKind.FILE:
+            files[node.file_path] = node
+        if node.file_path in ids:
+            ids[node.file_path].add(node.id)
+            if (node.metadata or {}).get("default_export"):
+                with_default.add(node.file_path)
+            if node.kind == NodeKind.FILE:
+                shown[node.file_path] = (node.metadata or {}).get("shown", "")
+    quiet: dict[str, tuple[list[Node], set[str]]] = {}
+    gone: dict[str, str] = {}  # the id of a symbol that is no more -> its file
+    for path in sorted(edited):
+        try:
+            source = read_source(root / path)
+        except OSError:
+            continue
+        parsed, symbols = read_symbols(path, source)
+        added = ts_shown.new_names(shown.get(path, ""), parsed.tree, parsed.source)
+        if added is None:
+            continue
+        others = _reached({path}, importers) - {path} if added else set()
+        first_default = path not in with_default and any((symbol.metadata or {}).get("default_export") for symbol in symbols)
+        quiet[path] = symbols, _saying(added, others, root) | {o for o in others if takes_a_whole_module(files[o], default=first_default)}
+        gone |= dict.fromkeys((i for i in ids[path] - {n.id for n in symbols} if not i.endswith(":File")), path)
+    for edge in graph.iter_edges() if gone else ():
+        user = graph.get_node(edge.source_id) if edge.target_id in gone else None
+        if user is not None and user.file_path != gone[edge.target_id] and _is_ts_source(user.file_path):
+            quiet[gone[edge.target_id]][1].add(user.file_path)
+    return quiet
+
+
+def _saying(names: AbstractSet[str], files: set[str], root: Path) -> set[str]:
+    """Those of the files whose text has one of these names."""
+    found = set()
+    for path in files:
+        with suppress(OSError):
+            if any(ts_shown.says(read_source(root / path), name) for name in names):
+                found.add(path)
+    return found
+
+
+def _invalidate(work: SourceState, changes: _Changes, typescript: _TypeScript, repo_path: Path, log: Log) -> _Cascade:
     """Keep parsed definitions for tracked Python consumers, but recheck all their derived edges."""
     stage("cascade")
     graph = work.graph
@@ -620,7 +689,7 @@ def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], re
     removed_ids = graph.remove_nodes_for_files(changes.paths)
     log(f"Removed {len(removed_ids)} nodes for changed files")
     removed = set(removed_ids)
-    cascade = cascade_files(graph, removed)
+    cascade = cascade_files(graph, {i for i in removed if i.partition(":")[0] not in typescript.quiet})
     cascade |= _name_cascade(graph, changes, old_defs, tracked, tracked_py - cascade, repo_path, work.words, log)
     cascade |= _field_cascade(changes, old_fields, tracked_py - cascade, repo_path, work.words)
     # Source cascade: unchanged files that read a changed file they need no edge into. Their imports were looked up
@@ -628,7 +697,7 @@ def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], re
     # (``make().cart.total()`` reads ``cart: Cart`` in box.py) or through the imports of a file redone.
     changed = changes.paths | changes.packages
     readers = graph.files_reading(changed)
-    cascade |= ts_importers
+    cascade |= typescript.importers
     # Reuse only when every dependent has a known Python parse. An edit of Python and TS/JS keeps the old budget.
     reuse = changes.fe.is_empty and cascade | readers <= tracked_py
     # With reuse, readers of a redone file's imports wait until those are resolved: most still bind what they bound.
@@ -883,13 +952,17 @@ def _forget_symbols(graph: KnowledgeGraph, files: set[str]) -> None:
     graph.remove_nodes(symbols)
 
 
-def _redo_own_typescript(work: SourceState, changes: _Changes, cascade: set[str], root: Path, log: Log) -> None:
+def _redo_own_typescript(
+    work: SourceState, changes: _Changes, cascade: set[str], quiet: Mapping[str, list[Node]], root: Path, log: Log
+) -> None:
     """The changed files of the repository's own TS/JS and those that import them, done as a full build does it: alone,
     under ``frontend/``, and then put at the real paths."""
     log("Redoing the repository's own TypeScript...")
     files = (changes.fe_paths | {path for path in cascade if _is_ts_source(path)}) - set(changes.fe.removed)
     mounted = {f"{FRONTEND}/{path}" for path in files}
     stage("parse")
+    for symbol in chain.from_iterable(quiet.values()):  # so that the links of the files that are not read again lead there
+        work.graph.add_node(symbol)
     graph = ts_alone(work.graph)
     _forget_symbols(graph, mounted)
     graph, symbols = parse_ts_repo(graph, root, changed_files=mounted)

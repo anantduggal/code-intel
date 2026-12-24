@@ -214,6 +214,12 @@ def _takes_the_default(item: _Import) -> bool:
     return whole or any(spec.get("default") or spec["name"] == "default" or spec["name"].startswith("* as ") for spec in specifiers)
 
 
+def takes_a_whole_module(node: Node, *, default: bool) -> bool:
+    """Whether an import of the file can use what a module exports without saying its name; ``default``: also its default export alone."""
+    imports: list[_Import] = (node.metadata or {}).get("imports", [])
+    return any(item.get("whole") or (default and _takes_the_default(item)) for item in imports)
+
+
 def imports_that_move(graph: KnowledgeGraph, now: KnowledgeGraph, frontend_root: Path) -> set[str]:
     """The files of the stored *graph* that have an import which leads elsewhere among the files of *now*, by the project
     settings of today, or that belong to another package. A file that comes or goes can do that to any import: it is its
