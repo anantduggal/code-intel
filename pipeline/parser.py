@@ -126,11 +126,12 @@ def parse_tree(source: bytes) -> Tree:
 
 
 def extract_file_symbols(
-    repo_path: Path, file_path: str, parser: Parser | None = None,
+    repo_path: Path, file_path: str, parser: Parser | None = None, *, broken: bool = False,
 ) -> tuple[list[Node], list[Edge], Tree, tuple[Gap, ...]] | None:
     """The symbol nodes and DEFINES edges a build extracts from one Python file, with its tree and the statements
     read edited because tree-sitter-python cannot parse them as written (:mod:`pipeline.py_recover`). None for a file
-    the build skips (:func:`skip_reason`: generated code, or a syntax error CPython reports too) or cannot read."""
+    the build skips (:func:`skip_reason`: generated code, or a syntax error CPython reports too) or cannot read.
+    ``broken``: of a file with a syntax error what its tree still has, too."""
     if skip_reason(file_path) is not None:
         return None
     try:
@@ -138,7 +139,7 @@ def extract_file_symbols(
     except OSError:
         return None
     tree = cached_parse(parser or Parser(PY_LANGUAGE), source)
-    if skip_reason(file_path, tree) is not None:
+    if not broken and skip_reason(file_path, tree) is not None:
         return None
     nodes, edges = _extract_symbols(tree, source, file_path, _file_to_module(file_path), _is_test_file(file_path))
     recovery = recovered(source)
