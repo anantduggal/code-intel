@@ -37,7 +37,7 @@ from tree_sitter import Language, Parser, Query, QueryCursor
 from tree_sitter import Node as SyntaxNode
 
 from code_intel.constants import BUILTIN_BLOCKLIST, CONSTRUCTOR_INIT, MAY_RUN, PYTHON_EXTENSIONS, EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph, outranks
+from code_intel.graph import KnowledgeGraph, dispatched_calls, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.checker import TIER as CHECKER
 from pipeline.checker import Answers, Declaration, Span, symbol_at
@@ -710,7 +710,7 @@ def _add_override_dispatch(
     builds the class an attribute ``m`` holds.
 
     Whole-graph and idempotent: old dispatch edges are dropped and derived again from the marked edges
-    (``dispatch_from``) and the current class hierarchy, so an override added in a file the caller's file never
+    (:func:`~code_intel.graph.dispatched_calls`) and the current class hierarchy, so an override added in a file the caller's file never
     references is picked up by an incremental build too. A resolved call of a dunder never dispatches.
     """
     graph.remove_edges(
@@ -750,7 +750,7 @@ def _add_override_dispatch(
             if override is None or override == target or key in seen_edges:
                 continue
             seen_edges.add(key)
-            extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places", "dispatch_places")}
+            extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places", "dispatch_places", "dispatched")}
             extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target)
             if len(places := meta.get("dispatch_places") or meta.get("places") or ()) > 1:  # a stored link: several calls
                 extra["places"] = [at[:2] for at in places]
@@ -762,8 +762,8 @@ def _add_override_dispatch(
         return (class_id, member) in class_method_index or any(member in (kept.get(key) or ()) for key in ("attr_types", "fields"))
 
     for edge in graph.get_edges(edge_type=EdgeType.CALLS):
-        if origin := (edge.metadata or {}).get("dispatch_from"):
-            reach(edge.source_id, edge.target_id, origin, edge.metadata or {})
+        for call in dispatched_calls(edge.metadata or {}):
+            reach(edge.source_id, edge.target_id, call["dispatch_from"], dict(call))
     for file_node in graph.iter_nodes():
         for caller, target, origin, members, meta in (file_node.metadata or {}).get(_MADE_UNLESS, ()):
             if any(has_its_own(sub, member) for class_id, member in members for sub in below(class_id)):
