@@ -48,6 +48,7 @@ from pipeline.fingerprint import (
     changed_beside,
     changed_sources,
     create_manifest,
+    listed,
     source_states,
 )
 from pipeline.heritage import analyze_heritage
@@ -937,4 +938,5 @@ def _write_search_and_manifest(
     keep_texts(output_dir, manifest.read_files, {"": repo_path}, changes.paths)
     manifest.ts_at_real_paths = ts_real_paths
     manifest.excluded = work.manifest.excluded
+    manifest.listed = listed(scan.scanner, [repo_path, *([frontend_root] if frontend_root else [])])
     manifest.save(output_dir)
