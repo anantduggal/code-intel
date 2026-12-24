@@ -48,7 +48,8 @@ from typing import TYPE_CHECKING
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.review.checks import is_test_path
-from code_intel.review.word_search import WITHOUT_AN_ENDING, lines_with
+from code_intel.review.word_search import lines_with
+from pipeline.languages.of_file import suffix
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context
@@ -377,10 +378,9 @@ def _grep(snap: Snapshot, names: list[str]) -> dict[str, set[int]] | None:
     if snap.repo is None or not snap.sha or snap.sha.startswith("-"):
         return None
     hits: defaultdict[str, set[int]] = defaultdict(set)
-    found = [row for files in ("*.py", WITHOUT_AN_ENDING) for row in lines_with(snap.repo, snap.sha, names, files)]
-    for path, line, _ in found:
-        if snap.is_python(path):
-            hits[path].add(line)
+    programs = (f":(literal){path}" for path in snap.files if not suffix(path) and snap.is_python(path))
+    for path, line, _ in lines_with(snap.repo, snap.sha, names, "*.py", *programs):
+        hits[path].add(line)
     return hits
 
 

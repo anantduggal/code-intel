@@ -3,6 +3,7 @@
 import cProfile
 import pstats
 import subprocess
+import warnings
 from pathlib import Path
 
 import pytest
@@ -146,6 +147,13 @@ def test_where_a_name_can_hold_two_files_no_link_is_certain(tmp_path: Path, test
 )
 def test_what_may_be_something_else_gives_no_certain_link(tmp_path: Path, test: str) -> None:
     assert [(e.target_id, e.confidence) for e in _into_scripts(_two_scripts(tmp_path, test))] == [("scripts/a.py:run:Function", MAY_RUN)]
+
+
+def test_a_slip_in_a_text_of_the_file_is_not_told_and_hides_no_link(tmp_path: Path) -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        graph = _two_scripts(tmp_path, f'DIGITS = "\\d+"\n\n\ndef test_it():\n{A}{RUN}')
+    assert [e.target_id for e in _into_scripts(graph)] == ["scripts/a.py:run:Function"]
 
 
 def test_a_function_inside_another_is_not_the_one_of_the_file(tmp_path: Path) -> None:

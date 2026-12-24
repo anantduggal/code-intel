@@ -25,7 +25,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.languages.of_file import is_python
 from pipeline.py_definitions import Definition, Definitions, Function
-from pipeline.source import read_source
+from pipeline.source import python_tree, read_source
 
 # What loads a file by its path -> the place of the path among its arguments (docs.python.org: runpy, importlib). Each function is known by
 # where it is imported from.
@@ -103,7 +103,7 @@ class _Paths:
     def definitions(self, path: str) -> Definitions | None:
         if path not in self._definitions:
             try:
-                self._definitions[path] = Definitions(ast.parse(read_source(self.repo_path / path)))
+                self._definitions[path] = Definitions(python_tree(read_source(self.repo_path / path)))
             except (OSError, SyntaxError, ValueError, RecursionError):
                 self._definitions[path] = None
         return self._definitions[path]
