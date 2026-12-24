@@ -327,6 +327,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a name that both sides of a `|` in a pattern bind has its type.** In `Self::Default(route) | Self::Service(route) => route.call(req)`
+  the call had no link, so `callers` left it out.
 - **Rust: a call on what a generic type gives leads to the right type, also behind an `Arc` or a `Box`.** A `Handle<Order>` that derefs to a
   `Registry<User>` was shown to give an `Order`, where it gives a `User`. And with `users: Arc<Registry<User>>` the call in
   `users.first().unwrap().rename()` had no link, nor had one on `Arc::clone(&users)`.
