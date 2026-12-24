@@ -1,5 +1,5 @@
 Fixed
 
-- **Rust callers now include macro invocations in modules, traits and impls.**
-  The file points to the macro at the line that invokes it. A dependency exporting a macro
-  with the same name no longer gets a call just because it is a dependency.
+- **Rust callers now name the file that invokes a macro in a module, trait or impl.**
+  The file appears once per macro, however many times it invokes that macro. An export
+  from another crate needs an import before an unqualified call can reach it.
