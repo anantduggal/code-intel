@@ -373,7 +373,8 @@ class _InText:
         each, by_shape = [cls() for _ in asked], ByShape(store)
         one = [min(ids, key=lambda i: i.endswith(":Method")) for ids, _ in asked]  # what is no method can be used in more ways
         for root, mounts in Mounts.by_root(source.roots):
-            for text, (ids, nodes), sites in zip(each, asked, find_sites_of_each(store, one, root, mounts=mounts, most=most), strict=True):
+            found = find_sites_of_each(store, one, root, mounts=mounts, most=most, alike=[ids for ids, _ in asked])
+            for text, (ids, nodes), sites in zip(each, asked, found, strict=True):
                 text._take(ids, nodes, sites, mounts, by_shape)
                 text.too_many |= sites.too_many
         fields = {"names": list({text.name for text in each}), "fields": [kind.value for kind in ASIDE_KINDS]}
@@ -479,9 +480,15 @@ class _InText:
 _IS_NO_USE = {
     "alone": "line where the name stands alone, as no method is used",
     "local": "local name",
+    "closes": "end of an element",
+    "module": "module of that name in an import",
+    "elsewhere": "line that the language keeps from naming it",
 }
 _MANY = {
     "line where the name stands alone, as no method is used": "lines where the name stands alone, as no method is used",
     "local name": "local names",
+    "end of an element": "ends of elements",
+    "module of that name in an import": "modules of that name in imports",
+    "line that the language keeps from naming it": "lines that the language keeps from naming it",
     "other definition": "other definitions",
 }
