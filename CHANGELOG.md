@@ -247,6 +247,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **An unused class is listed as dead code also when it implements something.** In Python, TypeScript, JavaScript and Go, a class that implements a protocol
+  or an interface counted as in use for that alone, and so did a method that implements one of theirs. Now such a method lives as long as something uses its
+  class or a class built on it, and what a class implements says nothing about whether anybody uses it.
 - **git no longer shows `.code-intel/` as a new folder of your repository.** After a build it stood in `git status`, and
   `git add -A` took the graph along. Now the folder has a `.gitignore` of its own, as `.venv` has. One that you put there stays
   as it is, and a folder that you name with `--db` gets none, unless it is called `.code-intel`. A folder from before gets it
