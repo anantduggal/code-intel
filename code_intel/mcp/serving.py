@@ -27,6 +27,7 @@ Row = list[Any]
 _T = TypeVar("_T")
 _ID, _NAME, _KIND, _PATH, _LINE = range(5)
 _TEST, _REPO, METADATA = 13, 15, 16
+QUALIFIED_NAME = 9
 DECORATORS = 10
 
 
@@ -191,10 +192,17 @@ class ServingGraph:
         """The ids of the nodes named exactly ``name``, Files and `ASIDE_KINDS` left out, sorted. Name resolution uses this
         only when it has no symbol index: no search index was loaded, or neither symbols.json nor graph.pickle could be
         read."""
+        return [node_id for node_id, kind in self._called(name) if kind not in {"File", *ASIDE_KINDS}]
+
+    def fields(self, name: str) -> list[str]:
+        """The same for the nodes of `ASIDE_KINDS`, which no symbol index has."""
+        return [node_id for node_id, kind in self._called(name) if kind in ASIDE_KINDS]
+
+    def _called(self, name: str) -> list[tuple[str, str]]:
         import pyarrow.compute as pc
 
         matches = pc.indices_nonzero(pc.equal(self.columns[_NAME], name)).to_pylist()
-        return sorted(self.ids[i] for i in matches if self._row(i)[_KIND] not in {"File", *ASIDE_KINDS})
+        return sorted((self.ids[i], self._row(i)[_KIND]) for i in matches)
 
     def processes(self, ids):
         """For each of ``ids`` that is a step of a process, the names of its processes: from the stored process-name map

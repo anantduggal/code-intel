@@ -9,12 +9,19 @@ The reasons behind each default, and the alternatives that lost: [decision 0045]
 
 ## Use it
 
+With [uv](https://docs.astral.sh/uv/getting-started/installation/). `--force` replaces the installation, so name every optional part that you
+want in one command. For another installation, use the command that code-intel prints when you ask for this.
+
 ```sh
-pip install 'fastembed>=0.10,<0.11'        # Python 3.11-3.12 (see "Limits")
-code-intel models pull                     # once: fetches the default model (~200 MB) into ~/.cache/code-intel/models
-code-intel build --repo .                  # embeds the code's symbols after the lexical indexes
-code-intel serve                           # `search` is now hybrid: exact names, literals, BM25 and semantic
+uv tool install --force --python 3.13 --with 'fastembed>=0.10,<0.11' "git+https://github.com/anantduggal/code-intel"
+code-intel models pull
+code-intel build --repo .
+code-intel serve
 ```
+
+- `models pull` is needed once. It fetches the default model (~200 MB) into `~/.cache/code-intel/models`.
+- `build` embeds the code's symbols after the lexical indexes.
+- With `serve`, `search` is now hybrid: exact names, literals, BM25 and semantic.
 
 `code-intel models list` shows the supported models and which ones are on disk (`--json` for scripts). Settings:
 
@@ -46,7 +53,7 @@ before.
 ## Freshness: only changed records are embedded again
 
 Vectors are cached by content: the key is a hash of the exact text embedded, plus `model:dimension:record-version`.
-A rebuild (or `code-intel update`) embeds only records whose text changed, so a one-function edit re-embeds that
+A rebuild (or `code-intel build --incremental`) embeds only records whose text changed, so a one-function edit re-embeds that
 one record (`test_local_embed.py`). A moved or renamed symbol with the same text keeps its vector. Switching model or
 dimension embeds everything again, because vectors from two models can't be compared.
 
@@ -67,7 +74,7 @@ Two cases keep the semantic list out of the fusion:
 
 ## Choosing the default model
 
-Concept hit@10 (hybrid with BM25; 30 / 30 / 28 held-out queries, `eval/retrieval/concept_*.json`), with embedding
+Concept hit@10 (hybrid with BM25; 30 / 30 / 28 written questions, on which the weights were chosen, `eval/retrieval/concept_*.json`), with embedding
 throughput at 2 threads. These come from the model trial bench, which uses the same records and fusion. The
 code-intel column is an earlier snapshot of the repo, so its numbers differ from the table above, which was
 measured after this feature's own files were added.
@@ -87,8 +94,6 @@ build on a laptop.
 
 ## Limits
 
-- The local embedding setup above targets Python 3.11 and 3.12. The core install also supports Python 3.13,
-  where it uses NumPy 2.1.
 - Build time grows with the number of non-test symbols: about 25 records/s on 2 threads with granite, more with all
   cores. Use potion, or `CODE_INTEL_EMBED_MODEL=off`, where build time matters more than concept search.
 - Telemetry: onnxruntime 1.32 on macOS includes Microsoft telemetry, which saves a device id and logs events.

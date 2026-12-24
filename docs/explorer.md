@@ -4,9 +4,11 @@ A drawing of the project in the browser: what it is made of, what hangs on what,
 
 ```bash
 code-intel build --repo .
-code-intel explore        # serves the graph on localhost and opens http://localhost:8765/explorer/
-code-intel explore --changes main...HEAD   # ...with what that diff changes and what it can break in red
+code-intel explore
 ```
+
+`explore` serves the graph on localhost and opens `http://localhost:8765/explorer/`. `code-intel explore --changes main...HEAD` shows
+in red what that diff changes and what it can break.
 
 `code-intel serve` serves the same page at `/explorer/`, next to the MCP endpoint.
 
@@ -97,10 +99,12 @@ page (source in `code_intel/explorer/frontend/`: Vite, React and one style sheet
 ```bash
 cd code_intel/explorer/frontend
 npm ci
-npm run dev      # hot reload; proxies /api/mcp to a `code-intel serve` on localhost:8765
-npm test         # pure-logic unit tests (node --test)
-npm run build    # type-checks, then rewrites ../static
+npm run dev
 ```
+
+- `npm run dev` reloads while you edit, and passes `/api/mcp` on to a `code-intel serve` on `localhost:8765`.
+- `npm test` runs the unit tests of the pure logic (`node --test`).
+- `npm run build` checks the types, then rewrites `../static`.
 
 Commit the rewritten `static/` with the source. A pull request that changes either of them runs the tests and builds the page again,
 and fails where the committed page is not what its source builds. `code_intel/tests/test_explorer_in_a_browser.py` opens the page in

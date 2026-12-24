@@ -96,8 +96,11 @@ truth files in `eval/labels/routes/` (each file's header names the app, its tag 
 ```bash
 code-intel build --repo <clone> --db <out>/graph.db
 python eval/score_routes.py --graph <out> --repo <clone> --truth eval/labels/routes/<app>.tsv [--under backend/]
+```
 
-# a TypeScript / JavaScript app
+A TypeScript or JavaScript app:
+
+```bash
 code-intel build --repo <clone> --frontend <clone> --db <out>/graph.db
 python eval/score_routes.py --graph <out> --repo <clone> --frontend <clone> --truth eval/labels/routes/<app>.tsv \
     --under frontend/

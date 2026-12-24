@@ -4,15 +4,16 @@ The questions the MCP tools answer for an agent, as tables for a person: who cal
 where a name is defined, what is dead, and what a diff can break. The commands use the same traversal as the MCP tools,
 so the terminal and an agent give the same answer for the same graph.
 
-```bash
-code-intel build                             # once; after an edit in Python, TypeScript or JavaScript the next question updates it by itself
-code-intel where format_price                # every definition of a name, with callers and dead/alive
-code-intel explain task boards               # how it works: the functions a topic runs through, in order, with their code
-code-intel callers Cart.add_item             # who calls it, and who only refers to it
-code-intel impact shop/cart.py:42 --depth 2  # dependents by tier, and the tests that reach the symbol
-code-intel dead shop/ --possibly             # confirmed and suspected dead code under a path
-code-intel diff-impact main...HEAD           # what this branch changes, and what to check before merging
-```
+Build the graph once with `code-intel build`; after an edit in Python, TypeScript or JavaScript the next question updates it by itself. Then ask:
+
+| Command | Answers |
+|---|---|
+| `code-intel where format_price` | every definition of a name, with callers and dead/alive |
+| `code-intel explain task boards` | how it works: the functions a topic runs through, in order, with their code |
+| `code-intel callers Cart.add_item` | who calls it, and who only refers to it |
+| `code-intel impact shop/cart.py:42 --depth 2` | dependents by tier, and the tests that reach the symbol |
+| `code-intel dead shop/ --possibly` | confirmed and suspected dead code under a path |
+| `code-intel diff-impact main...HEAD` | what this branch changes, and what to check before merging |
 
 Every command takes `--json` (for scripts and agents), `--db` (default: the graph of `--repo`) and `--repo` (default: the
 repository you stand in, from any folder of it). Each answers for the files as they are now, saved or committed: it compares
@@ -203,12 +204,12 @@ It reports:
 - hubs it touches (8+ callers), and whether any test reaches them;
 - the tests to run.
 
-```bash
-code-intel diff-impact                       # working tree against HEAD
-code-intel diff-impact main                  # working tree against main
-code-intel diff-impact main...HEAD           # this branch since it left main, as a pull request shows it
-code-intel diff-impact --json                # the same report as JSON (the `tests` key lists the tests to run)
-```
+| Command | Compares |
+|---|---|
+| `code-intel diff-impact` | the working tree against `HEAD` |
+| `code-intel diff-impact main` | the working tree against `main` |
+| `code-intel diff-impact main...HEAD` | this branch since it left `main`, as a pull request shows it |
+| `code-intel diff-impact --json` | the working tree against `HEAD`, as JSON (the `tests` key lists the tests to run) |
 
 Check the diff's new side out: the graph follows the files that you have.
 

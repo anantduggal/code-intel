@@ -91,8 +91,8 @@ def impact_data(adapter: Any, node_id: str, depth: int | None = None) -> dict[st
 
 
 def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
-    """Its direct dependents (for a class, also those of its methods): ``callers``, what runs it, and ``references``, what
-    refers to it (passes it on, extends, imports or type-references it): of what runs it, too, only where that has a place of its own."""
+    """Its direct dependents (for a class, also those of its methods): ``callers``, what runs it, or sets or reads a field, and
+    ``references``, what refers to it (passes it on, extends, imports or type-references it): of what runs it, too, only where that has a place of its own."""
     seed = node_info(adapter, node_id)
     members = _seed_members(adapter, node_id)
     running, others = users_of(adapter, node_id, members)
@@ -102,8 +102,12 @@ def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
             target_names[r[0]] = r[1]
     callers, references = (
         sorted(
-            ({**_slim(r), "called_at": r["places"], "target": target_names.get(r["target_id"], r["target_id"])} for r in rows),
-            key=lambda c: (c["is_test"], c["via"] != "CALLS", c["file_path"] or "", c["start_line"] or 0),
+            (
+                {**_slim(r), "called_at": r["places"], "target": target_names.get(r["target_id"], r["target_id"])}
+                | ({"values": r["values"]} if "values" in r else {})
+                for r in rows
+            ),
+            key=lambda c: (c["is_test"], c["via"] != "CALLS", c["via"] == "READS", c["file_path"] or "", c["start_line"] or 0),
         )
         for rows in (running, others)
     )

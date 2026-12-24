@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TypedDict
 
-from code_intel.constants import ASIDE_EDGES
+from code_intel.constants import ASIDE_EDGES, NodeKind
 from code_intel.db import LINKS, GraphStore, among, by_place, surest_first
 from code_intel.dispatch import called_through
 from code_intel.graph import Place, joined_places, places_at, sure_places
@@ -28,6 +28,7 @@ from code_intel.mcp.tools.impact import (
     places_between,
     places_of_users,
 )
+from code_intel.mcp.tools.users import users_of
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,8 @@ logger = logging.getLogger(__name__)
 _DOCSTRING_CHARS = 600
 
 # GraphStore.find_node returns n.* columns in this order:
+_ALL_OF_THEM = ": the callers tool lists them all."
+
 _COL_ID = 0
 _COL_NAME = 1
 _COL_KIND = 2
@@ -126,8 +129,11 @@ def format_context(
     may_call, may_run = _through_interfaces(adapter, symbol_id, scope, callers, callees)
     callers, n_callers = [*callers, *({**c} for c in may_call)][:_TOP_N], n_callers + len(may_call)
     callees, n_callees = [*callees, *({**c} for c in may_run)][:_TOP_N], n_callees + len(may_run)
-    parts += _calls_section("Callers", callers, n_callers, "callers" in expanded, ": the callers tool lists them all.")
-    parts += _calls_section("Callees", callees, n_callees, "callees" in expanded, ".")
+    if symbol_id.endswith(f":{NodeKind.FIELD}"):  # nothing calls it, and it calls nothing
+        parts += _field_sections(adapter, symbol_id, scope, "callers" in expanded)
+    else:
+        parts += _calls_section("Callers", callers, n_callers, "callers" in expanded, _ALL_OF_THEM)
+        parts += _calls_section("Callees", callees, n_callees, "callees" in expanded, ".")
 
     # Q3: outgoing non-CALLS edges (processes, community, heritage parents, types)
     outgoing = _query_outgoing_edges(adapter, symbol_id, scope=scope)
@@ -203,6 +209,18 @@ def _calls_section(title: str, edges: list[dict[str, Any]], total: int, expanded
     if total > len(edges):
         lines.append(f"+{total - len(edges)} more{hint}")
     return [*lines, ""]
+
+
+def _field_sections(adapter: GraphStore | ServingGraph, field: str, scope: ScopeType, expanded: bool) -> list[str]:
+    """Who sets the field, and who reads it."""
+    users, _ = users_of(adapter, field, [])
+    if scope is not None:
+        users = filter_results_by_scope(users, scope, node_id_attr="id")
+    parts = []
+    for title, via in (("Set by", "WRITES"), ("Read by", "READS")):
+        rows = [{**row, "called_at": row["places"]} for row in sorted(users, key=stable_key) if row["via"] == via]
+        parts += _calls_section(title, rows[:_TOP_N], len(rows), expanded, _ALL_OF_THEM)
+    return parts
 
 
 def _list_section(

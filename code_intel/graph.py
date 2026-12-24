@@ -56,6 +56,8 @@ def places_of(metadata: Mapping[str, Any] | None) -> list[Place]:
     found = metadata or {}
     if "places" in found:
         return found["places"]
+    if "lines" in found:
+        return [[line] for line in found["lines"]]
     line = found.get("call_line") or found.get("source_line") or found.get("line")
     return [found["call_at"]] if found.get("call_at") else [[line]] if line else []
 
