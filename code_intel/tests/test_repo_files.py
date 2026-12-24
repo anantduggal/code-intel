@@ -198,6 +198,9 @@ def test_no_stage_reads_a_repository_file_the_next_update_does_not_watch(tmp_pat
     settings = ("package.json", "tsconfig.json", "pnpm-workspace.yaml", "packages/web/base.json")
     assert {path for path in settings if manifest.looked_for.links.reads(path)} == set()  # else each edit of one is a full build
     assert all(manifest.looked_for.ts_imports.reads(path) for path in settings)
+    installs = ("pyproject.toml", "setup.py", "setup.cfg")
+    assert {path for path in installs if manifest.looked_for.links.reads(path)} == set()  # an edit of one is compared by its answers
+    assert all(manifest.looked_for.python.reads(path) for path in installs) and manifest.looked_for.python_names == {"shop", "pay"}
 
 
 def test_what_was_looked_for_is_found_by_name_ending_or_module() -> None:

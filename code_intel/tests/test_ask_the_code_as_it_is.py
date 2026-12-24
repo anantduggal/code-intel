@@ -267,7 +267,7 @@ def test_no_question_waits_for_a_module_of_go_that_was_downloaded(repo: Repo, tm
     assert _callers("shop/cart.py:total") == {"order", "gift"}
 
 
-@pytest.mark.parametrize("change", ["a commit alone", "a workflow", "a setting of Python", "most files of Python"])
+@pytest.mark.parametrize("change", ["a commit alone", "a workflow", "a setting of Python", "a setup.py", "most files of Python"])
 def test_no_question_builds_the_whole_graph_where_that_takes_long(repo: Repo, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     repo.write("pyproject.toml", '[project]\nname = "shop"\nversion = "1"\n')
     for n in range(30):
@@ -283,6 +283,8 @@ def test_no_question_builds_the_whole_graph_where_that_takes_long(repo: Repo, mo
         repo.write("notes.txt", "of no language\n")
     if change == "a workflow":
         _workflow(repo)
+    if change == "a setup.py":
+        repo.write("setup.py", "from setuptools import setup\n\nsetup(name='shop', package_dir={'': 'shop'})\n")
     if change == "a setting of Python":
         repo.write("pyproject.toml", '[project]\nname = "shop"\nversion = "2"\n')
     repo.commit("change")
