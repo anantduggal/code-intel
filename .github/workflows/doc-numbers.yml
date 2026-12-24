@@ -1,0 +1,81 @@
+name: Measure README benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full 40-character commit SHA to measure
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      COMMIT: ${{ inputs.commit }}
+    steps:
+      - name: Require an immutable revision
+        run: '[[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]'
+
+      # Older revisions can measure the subjects but their tables omit the machine.
+      - uses: actions/checkout@v4
+        with:
+          path: report
+          sparse-checkout: eval/doc_numbers.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit }}
+          path: subject
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Measure Click, Rich and this checkout
+        working-directory: subject
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/venv
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          uv sync --locked --extra dev --python 3.12
+          source "$UV_PROJECT_ENVIRONMENT/bin/activate"
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          from eval.agent_ab.run import ensure_source, load_fixtures
+
+          sys.path.insert(0, "../report/eval")
+          from doc_numbers import _machine, render_readme_table
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          output = root / "benchmarks"
+          output.mkdir()
+          fixtures = load_fixtures()
+          command = [sys.executable, "eval/doc_numbers.py", "--self", ".", "--work", str(root / "work")]
+          for name in ("click", "rich"):
+              checkout = ensure_source(root, name, fixtures[name], {})
+              command.extend(["--subject", f"{name}={checkout}"])
+          data = json.loads(subprocess.check_output([*command, "--json"]))
+          data["meta"]["machine"] = _machine()
+          table = render_readme_table(data["results"], data["meta"])
+          (output / "numbers.json").write_text(json.dumps(data, indent=2) + "\n")
+          (output / "table.md").write_text(table + "\n")
+          PY
+          cat "$RUNNER_TEMP/benchmarks/table.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks-${{ inputs.commit }}
+          path: ${{ runner.temp }}/benchmarks/
+          if-no-files-found: error

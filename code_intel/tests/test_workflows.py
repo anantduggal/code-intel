@@ -190,6 +190,30 @@ def test_rebuild_graph_uploads_artifact() -> None:
     assert any(u.startswith("actions/upload-artifact@") for u in uses)
 
 
+def test_doc_numbers_measure_only_the_requested_commit_and_publish_the_table() -> None:
+    wf = _load("doc-numbers.yml")
+    triggers = _triggers(wf)
+    assert set(triggers) == {"workflow_dispatch"}
+    assert triggers["workflow_dispatch"]["inputs"]["commit"]["required"] is True
+    assert wf["permissions"] == {"contents": "read"}
+    [job] = wf["jobs"].values()
+    assert job["runs-on"].startswith("ubuntu-")
+    steps = list(_steps(wf))
+    checkouts = [s["with"] for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+    assert all(c["persist-credentials"] is False for c in checkouts)
+    [subject] = [c for c in checkouts if c.get("ref") == "${{ inputs.commit }}"]
+    [renderer] = [c for c in checkouts if "ref" not in c]
+    assert renderer["path"] != subject["path"] and renderer["sparse-checkout"] == "eval/doc_numbers.py"
+    [measure] = [s for s in steps if "eval/doc_numbers.py" in s.get("run", "")]
+    assert measure["working-directory"] == subject["path"]
+    commands = "\n".join(s.get("run", "") for s in steps)
+    assert "eval/doc_numbers.py" in commands and "--self" in commands and "--write" not in commands
+    assert "GITHUB_STEP_SUMMARY" in commands and "table.md" in commands
+    [upload] = [s["with"] for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert "${{ inputs.commit }}" in upload["name"]
+    assert upload["path"].startswith("${{ runner.temp }}") and upload["if-no-files-found"] == "error"
+
+
 def test_lint_job_runs_the_ruff_pinned_in_the_dev_extra() -> None:
     with open(ROOT / "pyproject.toml", "rb") as f:
         dev = tomllib.load(f)["project"]["optional-dependencies"]["dev"]

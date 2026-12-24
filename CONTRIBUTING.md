@@ -194,8 +194,10 @@ pip install -r docs/requirements.txt && mkdocs serve
 
 - Reference pages (`docs/reference/`) and the code map (`docs/code-map/`) are generated at build time and not
   committed. Change the help text or the docstring and they follow.
-- Numbers are never typed by hand. `docs/benchmarks.md` and the README's numbers block are written by
-  `python eval/doc_numbers.py --write`.
+- Numbers are never typed by hand. Run **Measure README benchmarks** in GitHub Actions with the full commit SHA.
+  The summary and `table.md` name the revision and Linux machine. Download the artifact and run
+  `python eval/doc_numbers.py --from-json path/to/numbers.json --write` to update `docs/benchmarks.md` and the
+  README's numbers block together. The workflow leaves the repository unchanged.
 - `code_intel/tests/test_docs_site.py` fails when a page shows a command or flag the CLI lacks, has a broken link,
   or names a nav page that does not exist.
 - A design decision is one new file, `docs/decisions/NNNN-slug.md`, numbered from your block. Its row in the
