@@ -444,6 +444,7 @@ class CallTracer:
         # which say "calls here" and are scored against rust-analyzer, but liveness for dead code (dead_code_refs)
         self.refs: dict[str, set[str]] = defaultdict(set)
         self.ref_only = False
+        self.extensions: dict[str, list[tuple]] | None = None  # a method's name -> the traits of the project that declare it
         self.in_a_likely = False  # a value whose type is only likely is taken apart: so are the types of its parts
         self.on_a_likely = False  # a type that is only likely has been read for the expression that is inferred
         self.in_own_form = False  # in the tokens of a macro call that are no Rust expressions: a bare name there can be anything
@@ -889,6 +890,9 @@ class CallTracer:
         if field is None:
             return _NO_CALL
         if recv is None:
+            member = self._extension_method(node, _t(field, src), frame)
+            if member is not None:
+                return member, "receiver_method", {"receiver": "unknown"}
             self.stats["method_unknown_receiver"] += 1
             return _NO_CALL
         name = _t(field, src)
@@ -903,6 +907,36 @@ class CallTracer:
         out = (found[0], "receiver_method", {**({"dispatch": "trait"} if found[1] else {}), **({"receiver": "likely"} if recv.likely else {})})
         self.hint_from_signature(node, found[0], recv, cache)
         return out
+
+    def _extension_method(self, call, name: str, frame: Frame):
+        """The method of a project's trait that a call may be where nobody can say what type its receiver has (`parts.extract()` with parts of
+        another crate): Rust looks for a trait's method in the traits that are in scope. Of those, exactly one has a method of that name with as
+        many arguments; it is implemented for a type of another crate or for a type parameter; and no type of the project has such a method
+        of its own. Counted against rust-analyzer in axum and itertools, that is the method meant."""
+        if self.extensions is None:
+            self.extensions = defaultdict(list)
+            own = {it.name for it in self.st.items.values() if it.kind == "method" and it.trait is None and it.owner_item is not None
+                   and it.owner_item.kind != "trait"}
+            for trait in self.st.items.values():
+                for method, members in trait.members.items() if trait.kind == "trait" else ():
+                    if method not in own and members:
+                        self.extensions[method].append((trait, members[0]))
+        args = call.child_by_field_name("arguments")
+        count = sum(not c.is_extra for c in args.named_children) if args is not None else 0
+        found = [(trait, member) for trait, member in self.extensions.get(name, ()) if len(member.params) == count and self._in_scope(trait, frame)]
+        return found[0][1] if len(found) == 1 and found[0][0].for_outside else None
+
+    def _in_scope(self, trait, frame: Frame) -> bool:
+        """Whether a trait's methods can be called here: by its name in the module, by a glob, or by a `use` under any name, `_` too."""
+        named = self.ty_path([trait.name], frame.scope)
+        if named is not None and named.item is trait:
+            return True
+        for use in (*frame.uses, *frame.module.uses):
+            if not use.glob and use.path and use.path[-1] == trait.name:
+                target = self.res.resolve(use.module, use.path)
+                if target is not None and target[0] == "item" and target[1] is trait:
+                    return True
+        return False
 
     def _call_name(self, node, fn, src: bytes, frame: Frame, cache) -> tuple:
         """``name(..)``: the function the name means here, unless the name is a local binding."""
@@ -986,7 +1020,7 @@ class CallTracer:
         confidence = 0.8 if tier == "receiver_method" else 1.0
         if extra.get("callable_impl"):
             confidence = 0.5
-        if extra.get("receiver") == "likely":
+        if extra.get("receiver") in ("likely", "unknown"):
             confidence = MAY_RUN
         for target in self.twins.get(id(callee), (callee,)):
             key = (caller, target.node_id, line)
@@ -1771,6 +1805,8 @@ class CallTracer:
         """The type a call returns: a resolved function's; else a std method's on its receiver's type, a constructor's
         (`Some(x)`, a tuple struct, `Enum::Variant(..)`, `T::new(x)`) or a channel pair's."""
         callee, _tier, _extra = self.resolve_call(node, src, frame, cache)
+        if _extra and _extra.get("receiver") == "unknown":
+            self.on_a_likely = True
         if _extra and _extra.get("callable_impl"):
             return None  # a possible impl cannot establish a concrete type for a chained call
         fn = _callee_of(node)

@@ -40,7 +40,10 @@ all of them when there are several, and `metadata.built` those that build a valu
 
 ## How method calls are resolved
 
-A method call links only when the receiver's type is known; there is no guessing by name.
+A method call is linked by the receiver's type; a name alone never makes a link. Where nobody here can say the type, since the value comes
+from another crate, the traits in scope decide, as in Rust: a call is a possible one (0.6, `metadata.receiver = "unknown"`) of the project's trait
+that alone has a method of that name with as many arguments, is implemented for a type of another crate or for a type parameter, and
+while no type of the project has such a method of its own.
 
 `impact` on a trait method lists both its callers and the impls a signature change breaks, through the IMPLEMENTS
 edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will break: the 9 impls and
