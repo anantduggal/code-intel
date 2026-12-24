@@ -501,6 +501,54 @@ def test_a_module_that_is_in_another_file_now_has_the_names_that_it_gives(tmp_pa
     assert _broken(_impact(tmp_path, base, {before: None, "lib/old.py": None, **now})) == broken
 
 
+RUNS = '\n\nif __name__ == "__main__":\n    print(fetch_rate(1))\n'
+#: Another file of the last name that an import has: where it stood, who takes the name and how, whether that is the one that Python finds,
+#: and what else is there.
+LAST_NAMES = {
+    "of Python's own library": ("app/tools/enum.py", "app/bill.py", "from enum import fetch_rate\n", False, {"app/tools/__init__.py": ""}),
+    "of an installed one": ("app/tools/click.py", "app/bill.py", "from click import fetch_rate\n", False, {"app/tools/__init__.py": ""}),
+    "of a project beside it": (
+        "parts/bills/src/bills/rates.py",
+        "app/bill.py",
+        "from bills.rates import fetch_rate\n",
+        True,
+        {"parts/bills/pyproject.toml": '[project]\nname = "bills"\n', "parts/bills/src/bills/__init__.py": ""},
+    ),
+    "of an installed one, beside it in a package without __init__.py": (
+        "web/pay/redis.py",
+        "web/pay/bill.py",
+        "from redis import fetch_rate\n",
+        False,
+        {"web/pay/run.py": 'from web.pay.redis import keep\n\nif __name__ == "__main__":\n    keep(1)\n'},
+    ),
+    "beside a script, as one of Python's own": ("tools/statistics.py", "tools/run.py", "from statistics import fetch_rate\n", True, {}),
+    "beside a script, as one that Python has before it looks in any folder": (
+        "tools/io.py",
+        "tools/run.py",
+        "from io import fetch_rate\n",
+        False,
+        {},
+    ),
+    "beside a script that a test takes from a package": (
+        "tools/ab/rates.py",
+        "tools/ab/run.py",
+        f"from rates import fetch_rate\n{RUNS}",
+        True,
+        {"tests/test_run.py": "from tools.ab import run\n"},
+    ),
+}
+
+
+@pytest.mark.parametrize(("file", "user", "text", "found", "others"), LAST_NAMES.values(), ids=LAST_NAMES)
+def test_an_import_means_the_file_that_python_finds(tmp_path, file, user, text, found, others):
+    report = _impact(tmp_path, {**others, file: LIB, user: text}, {file: GONE})
+    places = {
+        (ref["file_path"], line) for x in report["removed"] if x["file_path"] == file for ref in x["referenced_by"] for line in ref["lines"]
+    }
+    told = {(e.path, e.line) for f in review(tmp_path / "repo", "HEAD~1..HEAD").findings for e in f.evidence if e.path == user}
+    assert (user, 1) in places & told if found else not places | told
+
+
 PAYS, ADDS = "    def pay(self):\n        return 1\n\n", "    def add(self):\n        return 2\n"
 TILL = "from lib.shop import Cart\n\n\nclass Till(Cart):\n    def pay(self):\n        return 3\n"
 OF_TWO = "try:\n    from .fast import Cart\nexcept ImportError:\n    from .cart import Cart\n"

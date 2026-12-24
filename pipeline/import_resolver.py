@@ -7,6 +7,7 @@ ExternalModule placeholder nodes for third-party/stdlib imports.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import sys
@@ -26,7 +27,7 @@ from pipeline.languages.of_file import is_python
 from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.package_names import ProjectFolders
 from pipeline.parse_cache import cached_parse
-from pipeline.py_imports import OWN_IMPORTS, ImportChoice, import_bindings
+from pipeline.py_imports import OWN_IMPORTS, ImportChoice, PyImport, import_bindings, records
 from pipeline.scan import leads_out
 from pipeline.source import read_source, written_at
 from pipeline.symbol_table import SymbolTable
@@ -550,8 +551,10 @@ class ModuleFiles:
         self._folders = _python_folders(self.files)
         self._holders = _package_holders(self.files)
         self._repo_path = repo_path
+        self._graph = graph
         files = (n for n in graph.iter_nodes() if n.kind == NodeKind.FILE)
         self.with_stars = {n.file_path for n in files if any(rec.get("is_star") for rec in (n.metadata or {}).get("py_imports") or ())}
+        self.is_a_package = functools.cache(self._names_as_a_package)
 
     def may_be_taken_over(self, node: Node) -> bool:
         """Whether a star import stands after a constant of its module: it may bind the name to something else."""
@@ -570,6 +573,38 @@ class ModuleFiles:
         if own and not self._within_a_root(own, module, importing_file):
             return [own], True
         return self._installed(module, importing_file, name)
+
+    def beside(self, importing_file: str, module: str) -> str | None:
+        """The file that has the name of the absolute *module* in the importing file's own folder."""
+        folder = importing_file.rpartition("/")[0].replace("/", ".")
+        return self.files.get(f"{folder}.{module}") if folder else None
+
+    @functools.cached_property
+    def _imports(self) -> list[tuple[str, PyImport]]:
+        return [(path, rec) for path, found in self.imports_of.items() for rec in found]
+
+    @functools.cached_property
+    def imports_of(self) -> dict[str, list[PyImport]]:
+        return {n.file_path: found for n in self._graph.iter_nodes() if n.kind == NodeKind.FILE and (found := records(n))}
+
+    def takes_through(self, folder: str, path: str) -> bool:
+        """The file at *path* has the *folder* in the name of what it takes, or takes something relative to it."""
+        return any(self._goes_through(folder, path, rec) for rec in self.imports_of.get(path, ()))
+
+    def _names_as_a_package(self, folder: str) -> bool:
+        """Some import of the project has the *folder* (``src``, ``services.api``) in the name of what it takes, or is relative to it."""
+        return any(self._goes_through(folder, path, rec) for path, rec in self._imports)
+
+    def _goes_through(self, folder: str, importing_file: str, rec: PyImport) -> bool:
+        module, parts = rec.get("module_path", ""), folder.split(".")
+        if dots := rec.get("dot_count", 0):
+            around = importing_file.split("/")[:-dots]  # the package that the dots stand for
+            asked = [*around, *(module.split(".") if module else ())]
+            return parts[: len(around)] == around and asked[: len(parts)] == parts
+        if f"{folder}.{module}" in self.files:
+            return False  # ``site/site/urls.py``: what stands in the folder has its name
+        ends = [f"{'.'.join(parts[n:])}." for n in range(len(parts))]
+        return any(f"{name}.".startswith(end) for end in ends for name in (module, *(f"{module}.{n[0]}" for n in rec.get("names", ()))))
 
     def name_by_name(self, imp: RawImport) -> list[RawImport]:
         """The import as it is; of names from a package that is only folders, one import for each: they may lie in different
