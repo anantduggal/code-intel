@@ -8,12 +8,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.review.go_release import GoReleases, embeds, in_words, unread
 from code_intel.review.model import Finding
+from code_intel.review.snapshot import laid_out
 from pipeline.languages.go_build import Taken, taken_away
 from pipeline.languages.go_surface import Member, Members, Package, Place, Surface
 
@@ -58,7 +58,8 @@ def where_taken(taken: Taken) -> str:
 
 
 def _surface(snap: Snapshot) -> Surface:
-    return Surface(Path(snap.root), snap.files, snap.source)
+    vendored = any(path.endswith("vendor/modules.txt") for path in snap.files)  # the one thing that is looked for in the folder
+    return Surface(laid_out(snap) if vendored or snap.root.exists() else None, snap.files, snap.source)
 
 
 def sides(ctx: Context) -> tuple[Surface, Surface]:

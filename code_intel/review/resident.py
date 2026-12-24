@@ -26,7 +26,7 @@ class PreparedSide:
     def for_revision(self, sha: str) -> Index:
         """Share only graph lookups. Scratch lines, parsed calls and selector state belong to one request."""
         snap = self._index.snap
-        if sha != snap.sha or not snap.root.is_dir():
+        if sha != snap.sha or not snap.root.parent.is_dir():  # the side's own folder is there only where its graph was built
             raise ValueError("review side is stale or its snapshot has expired")
         return replace(self._index, snap=replace(snap, _lines={}), _calls_ast={}, _selected={})
 
