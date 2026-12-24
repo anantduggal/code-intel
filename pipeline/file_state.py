@@ -74,7 +74,7 @@ def is_source(state: FileState) -> bool:
     return state not in (MISSING, FOLDER, UNREAD) and not state.sha256.startswith((_ASIDE, _IGNORED))
 
 
-def stamp(path: Path) -> tuple[int, int, int, int] | None:
+def stamp(path: str | Path) -> tuple[int, int, int, int] | None:
     try:
         info = os.stat(path)
     except (OSError, ValueError):

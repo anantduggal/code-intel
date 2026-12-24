@@ -706,7 +706,7 @@ def _graph_files(adapter: GraphStore, mounts: Mounts) -> dict[str, str]:
     programs = [path for path in paths if not suffix(path)]
     beside = f"SELECT file_path, metadata FROM CodeNode WHERE kind = 'File' AND file_path {among('programs')}"
     named = {path: json.loads(more or "{}").get(LANGUAGE) for path, more in adapter.query(beside, {"programs": programs})}
-    return {mounts.to_text(path): path for path in paths if _is_code(with_ending(path, named.get(path)))}
+    return {mounts.to_text(path): path for path in paths if _is_code(with_ending(path, named[path]) if path in named else path)}
 
 
 def _graph_spans(adapter: GraphStore, paths: Collection[str]) -> dict[str, list[Span]]:
