@@ -61,7 +61,7 @@ def _listed(q: str, ids: list[str], symbols: SymbolIndex | None) -> Resolution:
 def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resolution:
     """Resolve ``arg`` to a node id.
 
-    A full id is used as is, and ``path:name`` is the name in that file. A name resolves when one definition is the clear best: the only case-exact, non-test
+    A full id is used as is, and ``path:name`` or ``path:Class.name`` is the name in that file. A name resolves when one definition is the clear best: the only case-exact, non-test
     definition of the highest kind (classes and functions before methods before constants). Otherwise the
     candidates are listed so the caller can pick one.
 
@@ -75,11 +75,13 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
     if adapter.find_node(q) is not None:
         return Resolution(q)
     groups = _groups(q, symbols)
-    ids = _named(q, adapter, symbols) or _in_file(q, adapter, symbols)
+    ids = _named(q, adapter, symbols) or in_file(q, adapter, symbols)
     if not ids:
         fields, whence = fields_meant(q, adapter) if not groups else ([], "")
         if len(fields) == 1:
             return Resolution(fields[0], whence)
+        if not fields and not groups and (there := elsewhere(q, adapter, symbols)):
+            return Resolution(None, there)
         return _listed(q, fields, symbols) if fields else _group_or_nothing(q, groups, symbols)
     also = _also_groups(q, groups, symbols) + also_fields(q, adapter)
     if len(ids) == 1:
@@ -134,8 +136,8 @@ def _meant(ids: list[str], path: str, dotted: str, adapter: Any) -> list[str]:
     """Those whose file ends in ``path``, where there is one, and whose qualified name ends in ``dotted``."""
 
     def ends(node_id: str) -> bool:
-        file, name, _ = node_id.rsplit(":", 2)
-        if path and not f"/{file}".endswith(f"/{path}"):
+        name = node_id.rsplit(":", 2)[1]
+        if path and not _is_in(node_id, path):
             return False
         return f".{name}".endswith(f".{dotted}") or f".{adapter.find_node(node_id)[QUALIFIED_NAME]}".replace(":", ".").endswith(f".{dotted}")
 
@@ -163,10 +165,35 @@ def also_fields(q: str, adapter: Any) -> str:
     return f"`{q}` is also a field: {shown}{more}. Ask with its type for who reads and who sets it.\n\n"
 
 
-def _in_file(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
-    """The definitions that ``path:name`` means: those of the name in that file. The end of its path is enough."""
+def in_file(q: str, adapter: Any, symbols: SymbolIndex | None = None) -> list[str]:
+    """The definitions that ``path:name`` or ``path:Class.name`` means: those in that file. The end of its path is enough."""
+    path, name = _file_and_name(q)
+    return [i for i in _defined(name, adapter, symbols) if _is_in(i, path)] if path else []
+
+
+def elsewhere(q: str, adapter: Any, symbols: SymbolIndex | None = None) -> str:
+    """For ``path:name`` when that file has no such name: where it is; ``""`` when it is nowhere."""
+    path, name = _file_and_name(q)
+    there = (_defined(name, adapter, symbols) or _fields(name, adapter)) if path else []
+    more = f" and {len(there) - _MAX_CANDIDATES} more" if len(there) > _MAX_CANDIDATES else ""
+    return f"`{path}` has no `{name}`. It is in {', '.join(_ref(symbols, i) for i in there[:_MAX_CANDIDATES])}{more}." if there else ""
+
+
+def _file_and_name(q: str) -> tuple[str, str]:
+    """The two of ``path:name``; empty for what has no path, as Rust's ``db::Db::get``."""
     path, _, name = q.partition(":")
-    return [i for i in _named(name, adapter, symbols) if f"/{i.split(':')[0]}".endswith(f"/{path}")] if path and name else []
+    return (path, name.replace("::", ".")) if path and name and not name.startswith(":") else ("", "")
+
+
+def _defined(name: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
+    """The definitions of a name or of ``Class.name``, which the graph itself knows by the last name alone."""
+    if symbols is not None:
+        return _named(name, adapter, symbols)
+    return _meant(_named(name.rpartition(".")[2], adapter, None), "", name, adapter)
+
+
+def _is_in(node_id: str, path: str) -> bool:
+    return f"/{node_id.rsplit(':', 2)[0]}".endswith(f"/{path}")
 
 
 def _group_or_nothing(q: str, groups: list[str], symbols: SymbolIndex | None) -> Resolution:
