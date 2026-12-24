@@ -22,7 +22,8 @@ from __future__ import annotations
 
 import ast
 import hashlib
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 import tree_sitter_python
@@ -77,8 +78,24 @@ def recover(source: bytes) -> Recovery:
     if got is None:
         if len(_MEMO) >= _MEMO_MAX:
             _MEMO.clear()
-        got = _MEMO[key] = _recover(Parser(Language(tree_sitter_python.language())), source)
+        got = _MEMO[key] = _once(key, lambda: _recover(Parser(Language(tree_sitter_python.language())), source))
     return got
+
+
+_ASKED = threading.local()  # by thread, the files whose recovery is being made
+
+
+def _once(key: bytes, make: Callable[[], Recovery]) -> Recovery:
+    """A recovery that needs itself is a fault of ours. Told here: at the end of the stack :func:`syntax_error` takes it for one of the file,
+    and nobody hears that each such file was parsed 125 times."""
+    asked: set[bytes] = _ASKED.__dict__.setdefault("files", set())
+    if key in asked:
+        raise RuntimeError("to repair this Python file its own repair is needed")
+    asked.add(key)
+    try:
+        return make()
+    finally:
+        asked.discard(key)
 
 
 def recovered(source: bytes) -> Recovery | None:

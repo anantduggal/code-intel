@@ -32,6 +32,7 @@ from code_intel.agent.setup import _write
 from code_intel.constants import DEFINITION_KINDS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.languages.of_file import as_written, is_python_text
 from search.text_repr import resolve_source_path
 
 MANIFEST_NAME = "docs.json"
@@ -278,7 +279,7 @@ class _Sources:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 text = ""
-            if rel.endswith((".py", ".pyi")):
+            if rel.endswith(".pyi") or is_python_text(rel, text):
                 try:
                     doc = ast.get_docstring(ast.parse(text)) or ""
                 except (SyntaxError, ValueError):
@@ -451,7 +452,7 @@ class _Index:
         files_by_module: dict[str, list[Node]] = defaultdict(list)
         self.source_files: dict[str, Node] = {}
         for n in graph.iter_nodes():
-            if n.kind == NodeKind.FILE and is_source_path(n.file_path):
+            if n.kind == NodeKind.FILE and is_source_path(as_written(n)):
                 self.source_files[n.file_path] = n
                 files_by_module[module_of_path(n.file_path)].append(n)
         symbols_by_module: dict[str, list[Node]] = defaultdict(list)

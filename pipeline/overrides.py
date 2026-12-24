@@ -36,6 +36,7 @@ from typing import NamedTuple
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
+from pipeline.languages.of_file import is_python
 from pipeline.py_imports import bound_names, imported_module, module_keys, records
 from pipeline.source import read_source_text
 
@@ -81,7 +82,7 @@ def override_roots(
             continue
         if edge.source_id in symbol_by_id:
             # of a TypeScript class a plug-in knows its own calls alone, not what the base calls (``getInitialProps`` of Next's Document)
-            listed_only = edge.source_id in framework_classes and method.file_path.endswith((".py", ".pyi"))
+            listed_only = edge.source_id in framework_classes and is_python(method)
             reason = classes.override_reason(edge.source_id, method.name.rsplit(".", 1)[-1], listed_only)
             if reason:
                 roots[edge.target_id] = reason

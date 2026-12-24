@@ -17,6 +17,7 @@ from tree_sitter import Language, Parser, Tree
 from code_intel.constants import TYPING_ONLY, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.languages.of_file import LANGUAGE, is_python
 from pipeline.package_names import ProjectFolders, TestNames
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import (
@@ -72,7 +73,7 @@ def parse_repo(
 
     projects = ProjectFolders(repo_path)
     for node in list(graph.iter_nodes()):  # snapshot: loop adds nodes
-        if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
+        if node.kind != NodeKind.FILE or not is_python(node):
             continue
         if changed_files is not None and node.file_path not in changed_files:
             continue
@@ -85,7 +86,10 @@ def parse_repo(
             continue
         symbol_nodes, defines_edges, tree, gaps = extracted
 
+        written_in = (node.metadata or {}).get(LANGUAGE)
         for sym_node in symbol_nodes:
+            if written_in is not None:
+                sym_node.metadata = {**(sym_node.metadata or {}), LANGUAGE: written_in}
             graph.add_node(sym_node)
             symbol_table.add(sym_node)
         for edge in defines_edges:

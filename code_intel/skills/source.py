@@ -18,6 +18,8 @@ import mmap
 import os
 import re
 import subprocess
+from array import array
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -25,8 +27,10 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
+from code_intel.constants import PYTHON_EXTENSIONS
 from code_intel.mcp.code import _tree
 from code_intel.skills.grammar import Stands, stands_at
+from pipeline.languages.of_file import is_python_text, suffix
 from pipeline.scan import leads_out
 
 if TYPE_CHECKING:
@@ -61,10 +65,10 @@ _IMPORT_LINE = re.compile(r"^\s*(from\s+\S+\s+import\b|import\b|export\s+\{|expo
 # Markers that also start code (``#define``, ``--i``, ``*p = x``) count as a comment only when a space follows; a
 # ``/*`` only when it is not closed again on the line (``/* a */ total()`` is code).
 _COMMENT_LINE = re.compile(r"^\s*(//|/\*(?!.*\*/)|<!--|(#|--|\*)(\s|$)|\*/)")
-_DEFINING_KEYWORD = re.compile(r"(\b(def|class|func|fn|fun|function|interface|type|struct|enum|trait)|\bfunc\s*\([^)]*\))\s+$")
-_CALL_AFTER = re.compile(r"\s*(\(|<[^>]*>\s*\(|!?\s*\()")  # name( / name<T>( / name!( (a Rust macro)
-_DECORATOR_BEFORE = re.compile(r"^\s*@[\w.]*$")
-_RECEIVER_BEFORE = re.compile(r"([\w.()\[\]]*)\.\s*$")
+_DEFINING_KEYWORDS = frozenset({"def", "class", "func", "fn", "fun", "function", "interface", "type", "struct", "enum", "trait"})
+_GO_RECEIVER = re.compile(r"\bfunc\s*\(")
+_CALL_AFTER = re.compile(r"\s*(?:(?:!\s*)?\(|(<))")  # name( / name!( (a Rust macro) / name<T>(, whose end `use_shape` looks up
+_DECORATOR = re.compile(r"\s*@([\w.]*)")
 #: The quote characters that open a string, per file extension; Rust's ``'`` also starts a lifetime (``Foo<'a>``).
 _QUOTES: Mapping[str, tuple[str, ...]] = defaultdict(lambda: ('"', "'", "`"), {".rs": ('"',)})
 #: Languages where ``//`` and ``/*`` start a comment anywhere on a line (in Python ``//`` divides).
@@ -116,12 +120,14 @@ def search(root: Path, names: Sequence[str], files: Iterable[str] | None = None)
 
 
 def _in_text(rel: str, text: str, names: Sequence[str]) -> Iterator[Match]:
-    number, start = 1, 0  # of the line that was last looked at
+    number, start, end, line = 1, 0, -1, ""  # of the line that was last looked at
     for at, name in sorted((at, word) for word in names for at in _words(text, word)):
-        if (begins := text.rfind("\n", start, at) + 1) > start:  # "\n" only: the parser counts no other line break
-            number, start = number + text.count("\n", start, begins), begins
-        end = text.find("\n", at)
-        yield Match(rel, number, at - start, text[start : end if end != -1 else None], name)
+        if at > end:
+            if (begins := text.rfind("\n", start, at) + 1) > start:  # "\n" only: the parser counts no other line break
+                number, start = number + text.count("\n", start, begins), begins
+            end = found if (found := text.find("\n", at)) != -1 else len(text)
+            line = text[start:end]
+        yield Match(rel, number, at - start, line, name)
 
 
 def _words(text: str, name: str) -> Iterator[int]:
@@ -203,23 +209,126 @@ def _read(path: str) -> bytes | None:
     return None if data is None or b"\0" in data[:8192] else data
 
 
+# ------------------------------------------------------------------------------------------------ one line
+
+
+class _Line:
+    """What stands where on a line, read once. A bundle is one line of up to `MAX_FILE_BYTES` with thousands of matches, so a
+    match looks its column up here and never reads the line again."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self._places: dict[str, array[int]] = {}
+        self._comments: dict[tuple[str, ...], tuple[list[int], list[int]]] = {}
+        self._literals: dict[tuple[int, int], str] = {}
+
+    def places(self, pattern: str) -> array[int]:
+        """The columns where a pattern starts, in order."""
+        if pattern not in self._places:
+            self._places[pattern] = array("I", (found.start() for found in re.finditer(pattern, self.text)))
+        return self._places[pattern]
+
+    def last(self, pattern: str, end: int) -> int:
+        """The last column before ``end`` where the pattern starts, or -1."""
+        places = self.places(pattern)
+        i = bisect_left(places, end)
+        return places[i - 1] if i else -1
+
+    def next(self, pattern: str, start: int) -> int:
+        """The first column from ``start`` on where the pattern starts, or -1."""
+        places = self.places(pattern)
+        i = bisect_left(places, start)
+        return places[i] if i < len(places) else -1
+
+    def in_quotes(self, quote: str, col: int) -> bool:
+        """An odd number of these quotes, the escaped ones left out, before the column."""
+        return bisect_left(self.places(rf"(?<!\\){quote}"), col) % 2 == 1
+
+    def in_comment(self, col: int, quotes: tuple[str, ...]) -> bool:
+        """A ``//``, or a ``/*`` not closed again, outside any string before the column."""
+        if quotes not in self._comments:
+            line, block = ([i for i in self.places(p) if not any(self.in_quotes(q, i) for q in quotes)] for p in (r"/(?=/)", r"/(?=\*)"))
+            self._comments[quotes] = line, block
+        line, block = self._comments[quotes]
+        end = col - 1  # both characters of a marker stand before the column
+        opened = bisect_left(block, end)
+        return bool(line and line[0] < end) or bool(opened and self.last(r"\*(?=/)", end) < block[opened - 1])
+
+    def in_template_code(self, col: int) -> bool:
+        """Inside a JS template literal, but within a ``${...}`` substitution, which is code."""
+        return self.last(r"\$(?=\{)", col - 1) > max(self.last("`", col), self.last(r"\}", col))
+
+    def literal(self, col: int, quotes: Sequence[str]) -> str:
+        """The quoted literal around the column, or ``""``."""
+        for q in quotes:
+            i, j = self.last(q, col), self.next(q, col)
+            if i != -1 and j != -1 and not self.in_quotes(q, i):
+                if (i, j) not in self._literals:
+                    self._literals[i, j] = self.text[i + 1 : j]
+                return self._literals[i, j]
+        return ""
+
+    @functools.cached_property
+    def is_comment(self) -> bool:
+        return bool(_COMMENT_LINE.match(self.text))
+
+    @functools.cached_property
+    def is_import(self) -> bool:
+        return bool(_IMPORT_LINE.match(self.text))
+
+    @functools.cached_property
+    def decorator(self) -> range:
+        """The columns of a name that the line, up to there, only decorates with: ``@name``, ``@pkg.name``."""
+        found = _DECORATOR.match(self.text)
+        return range(found.start(1), found.end(1) + 1) if found else range(0)
+
+    @functools.cached_property
+    def _wide(self) -> tuple[list[int], list[int]]:
+        """The columns of the characters outside ASCII, and how many bytes more than characters there are up to each."""
+        at = [] if self.text.isascii() else [i for i, c in enumerate(self.text) if c > "\x7f"]
+        return at, list(itertools.accumulate((len(self.text[i].encode()) - 1 for i in at), initial=0))
+
+    def byte_column(self, col: int) -> int:
+        """The column in UTF-8 bytes, as Python's parser counts."""
+        at, more = self._wide
+        return col + more[bisect_left(at, col)]
+
+
+@functools.lru_cache(maxsize=1)  # the matches come line by line
+def _line(text: str) -> _Line:
+    return _Line(text)
+
+
 # ------------------------------------------------------------------------------------------------ what a match is
+
+
+def _end_before(m: Match) -> int:
+    """The column where the text before the match ends, blanks left out."""
+    end = m.col
+    while end and m.text[end - 1].isspace():
+        end -= 1
+    return end
 
 
 def use_shape(m: Match) -> Shape:
     """How the code use at ``m`` is written: a decoration, a call, or any other use."""
-    before = m.text[: m.col]
-    if before.rstrip().endswith("@") or _DECORATOR_BEFORE.match(before):
+    line, end = _line(m.text), _end_before(m)
+    if (end and m.text[end - 1] == "@") or m.col in line.decorator:
         return Shape.DECORATOR
-    return Shape.CALL if _CALL_AFTER.match(m.text[m.col + len(m.name) :]) else Shape.OTHER
+    after = _CALL_AFTER.match(m.text, m.col + len(m.name))
+    if after and after.group(1):  # ``<``: the first ``>`` has to stand before the bracket
+        closed = line.next(">", after.end())
+        return Shape.CALL if closed != -1 and closed == line.next(r">(?=\s*\()", after.end()) else Shape.OTHER
+    return Shape.CALL if after else Shape.OTHER
 
 
 def receiver(m: Match) -> str:
     """The expression the name is looked up on (``self``, ``self.ctx``, ``super()``); ``""`` for a bare name."""
-    found = _RECEIVER_BEFORE.search(m.text[: m.col])
-    return found.group(1) if found else ""
+    dot = _end_before(m) - 1
+    return m.text[_line(m.text).last(r"[^\w.()\[\]]", dot) + 1 : dot] if dot >= 0 and m.text[dot] == "." else ""
 
 
+@functools.lru_cache(maxsize=64)  # one literal can hold thousands of matches
 def names_itself(literal: str, name: str) -> bool:
     """A string literal that IS the name (``"total"``, ``"pkg.mod.total"``, ``"mod:total"``), as getattr, registries
     and config keys spell it."""
@@ -238,12 +347,16 @@ def innermost(spans: Sequence[Span], line: int) -> str:
 
 def _keyword_before(m: Match) -> bool:
     """A defining keyword right before the match (``def total``, ``pub fn total``, ``func (s *S) total``)."""
-    return bool(_DEFINING_KEYWORD.search(m.text[: m.col]))
+    end = _end_before(m)
+    if end in (0, m.col):
+        return False
+    if m.text[end - 1] == ")":
+        return bool(_GO_RECEIVER.search(m.text, m.text.rfind(")", 0, end - 1) + 1, end - 1))
+    return m.text[_line(m.text).last(r"\W", end) + 1 : end] in _DEFINING_KEYWORDS
 
 
 def _first_on_line(m: Match) -> bool:
-    found = re.search(r"\b" + re.escape(m.name) + r"\b", m.text)
-    return found is not None and found.start() == m.col
+    return _line(m.text).next(rf"\b{re.escape(m.name)}\b", 0) == m.col
 
 
 # ------------------------------------------------------------------------------------------------ per-file views
@@ -287,9 +400,10 @@ class SourceView(Protocol):
 def view_of(root: Path, path: str, def_starts: Mapping[int, Collection[str]]) -> SourceView:
     """The exact view for a Python file that parses, the line-pattern view for anything else. ``def_starts``: the
     names of the graph's defs by first line, which tell a definition the line patterns cannot (a Java or JS method)."""
-    if path.endswith((".py", ".pyi")):
+    if suffix(path) in ("", *PYTHON_EXTENSIONS):
         try:
-            view = PythonView.parse((root / path).read_text(encoding="utf-8", errors="replace"))
+            text = (root / path).read_text(encoding="utf-8", errors="replace")
+            view = PythonView.parse(text) if path.endswith(".pyi") or is_python_text(path, text) else None
         except OSError:
             view = None
         if view is not None:
@@ -319,13 +433,13 @@ class LineView:
         ``""`` when the line has no closing quote or an escaped quote sits between the opening one and the match.
         None otherwise: code, which includes a backtick string's ``${...}`` (after the last backtick, a ``${`` with no
         ``}`` after it)."""
-        before = m.text[: m.col]
-        if _COMMENT_LINE.match(m.text) or (self.slash_comments and _comment_open(before, self.quotes)):
+        line = _line(m.text)
+        if line.is_comment or (self.slash_comments and line.in_comment(m.col, self.quotes)):
             return ""
-        open_quote = next((q for q in self.quotes if _unescaped(before, q) % 2 == 1), None)
-        if open_quote is None or (open_quote == "`" and _in_template_code(before)):
+        open_quote = next((q for q in self.quotes if line.in_quotes(q, m.col)), None)
+        if open_quote is None or (open_quote == "`" and line.in_template_code(m.col)):
             return None
-        return _quoted_value(m.text, m.col, self.quotes)
+        return line.literal(m.col, self.quotes)
 
     def defines(self, m: Match) -> bool:
         """A defining keyword right before the match, or the graph has a def of this name starting on this line and
@@ -335,7 +449,7 @@ class LineView:
     def imports(self, m: Match) -> bool:
         """The line starts like an import or re-export: ``import``, ``from x import``, ``export {``, ``export *``,
         ``use``, ``#include`` or ``require(``."""
-        return bool(_IMPORT_LINE.match(m.text))
+        return _line(m.text).is_import
 
     def import_alias(self, m: Match) -> str | None:
         """On an import line, ``y`` when ``<name> as y`` stands at the match; otherwise None. ``default`` is none: JavaScript
@@ -354,38 +468,7 @@ class LineView:
     def stands(self, m: Match) -> Stands:
         """What stands there by the file's grammar. It is read only for a use that nothing else explains."""
         extension = self.file.suffix if self.file is not None else ""
-        return stands_at(self._source, extension, m.line, len(m.text[: m.col].encode()), m.name)
-
-
-def _comment_open(before: str, quotes: Sequence[str]) -> bool:
-    """A ``//``, or a ``/*`` not closed again, outside any string before the match."""
-    for marker in ("//", "/*"):
-        i = before.find(marker)
-        while i != -1:
-            outside = all(_unescaped(before[:i], q) % 2 == 0 for q in quotes)
-            if outside and (marker == "//" or "*/" not in before[i:]):
-                return True
-            i = before.find(marker, i + 1)
-    return False
-
-
-def _unescaped(text: str, quote: str) -> int:
-    return text.count(quote) - text.count("\\" + quote)
-
-
-def _in_template_code(before: str) -> bool:
-    """Inside a JS template literal, but within a ``${...}`` substitution, which is code."""
-    literal = before[before.rfind("`") + 1 :]
-    return literal.rfind("${") > literal.rfind("}")
-
-
-def _quoted_value(line: str, col: int, quotes: Sequence[str]) -> str:
-    """The quoted literal around the column, or ``""``."""
-    for q in quotes:
-        i, j = line.rfind(q, 0, col), line.find(q, col)
-        if i != -1 and j != -1 and _unescaped(line[:i], q) % 2 == 0:
-            return line[i + 1 : j]
-    return ""
+        return stands_at(self._source, extension, m.line, _line(m.text).byte_column(m.col), m.name)
 
 
 @dataclass
@@ -396,6 +479,7 @@ class PythonView:
     root: Node
     source: bytes
     locals_of: dict[tuple[int, str], set[tuple[int, int]]] = field(default_factory=dict)  # a statement, a name -> its local uses there
+    values: dict[int, str] = field(default_factory=dict)  # where a one-line string begins -> its value
 
     @classmethod
     def parse(cls, text: str) -> PythonView | None:
@@ -406,7 +490,7 @@ class PythonView:
 
     def _around(self, m: Match) -> Iterator[Node]:
         """What stands at the match, and then what is around that, from the inside."""
-        column = len(m.text[: m.col].encode())
+        column = _line(m.text).byte_column(m.col)
         node = self.root.descendant_for_point_range((m.line - 1, column), (m.line - 1, column + len(m.name.encode())))
         while node is not None:
             yield node
@@ -436,7 +520,9 @@ class PythonView:
             if node.type == "comment":
                 return ""
             if node.type == "string":
-                return _literal(_text_of(node)) if node.start_point.row == node.end_point.row else ""
+                if node.start_byte not in self.values:
+                    self.values[node.start_byte] = _literal(_text_of(node)) if node.start_point.row == node.end_point.row else ""
+                return self.values[node.start_byte]
         return None
 
     def defines(self, m: Match) -> bool:
@@ -486,8 +572,7 @@ class PythonView:
         statement = next((n for n, part in enumerate(tree.body) if _first_line(part) <= m.line <= (part.end_lineno or part.lineno)), -1)
         if (statement, m.name) not in self.locals_of:
             self.locals_of[statement, m.name] = _local_uses(tree.body[statement], m.name) if statement >= 0 else set()
-        byte_col = len(m.text[: m.col].encode("utf-8"))  # the parser's columns count UTF-8 bytes, a match's characters
-        return (m.line, byte_col) in self.locals_of[statement, m.name]
+        return (m.line, _line(m.text).byte_column(m.col)) in self.locals_of[statement, m.name]
 
 
 _DEFINITIONS = frozenset({"function_definition", "class_definition"})  # as the grammar of Python names them

@@ -1,9 +1,9 @@
 """Pull requests read through the GitHub CLI (``gh``): the PR list and PR details that enrichment and synthesis
-share, the readers of their JSON, and the open pull request that a review is of.
+share, the readers of their JSON, the open pull request that a review is of, and the one that it is asked for.
 
-For the first two: when ``gh`` is missing, exits non-zero or prints something that is not JSON, a fetch logs a warning and returns an
-empty answer, so enrichment and synthesis still run without GitHub. Any other OSError propagates, and the shape of
-valid JSON is not checked here.
+A review that is asked for a pull request cannot go on without it, so :func:`read_pull_request` and :func:`left_at` raise. For the first
+two, when ``gh`` is missing, exits non-zero or prints something that is not JSON, a fetch logs a warning and returns an empty answer, so
+enrichment and synthesis still run without GitHub. Any other OSError propagates, and the shape of valid JSON is not checked here.
 """
 
 from __future__ import annotations
@@ -20,12 +20,14 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
 #: What ``fetch_pr_details`` asks ``gh pr view`` for.
 _PR_FIELDS = "body,comments,reviews,labels,title,author,mergedAt,files"
 _GH_TIMEOUT = 15  # seconds that a review gives ``gh`` to name its pull request
+_GH_TIMEOUT_ASKED = 60  # and for each question about the one that the user asks for
 
 
 def pr_numbers_by_merge_commit(repo_path: Path, max_prs: int) -> dict[str, int]:
@@ -76,11 +78,24 @@ def fetch_pr_details(repo_path: Path, pr_number: int) -> dict[str, object] | Non
 
 @dataclass(frozen=True)
 class PullRequest:
-    """An open pull request: its title and text, and the commit it ends in."""
+    """A pull request, by the names of ``gh pr view --json``: what its author says of it, the commit it ends in, and where it goes to."""
 
     number: int
-    text: str
-    head: str
+    title: str
+    body: str
+    headRefOid: str
+    url: str = ""  # this and what follows only where the user asks for the pull request
+    baseRefName: str = ""
+    baseRefOid: str = ""
+
+    @property
+    def text(self) -> str:
+        return "\n\n".join(part for part in (self.title, self.body) if part)
+
+    @property
+    def repository(self) -> str:
+        """The web address of the repository it goes to."""
+        return self.url.rsplit("/pull/", 1)[0]
 
 
 class OpenPullRequest:
@@ -143,7 +158,35 @@ def _open(pr: Mapping[str, object]) -> PullRequest | None:
     sha = pr.get("headRefOid") or (head.get("sha") if isinstance(head, dict) else "")
     if str(pr.get("state")).lower() != "open" or not sha:
         return None
-    return PullRequest(int(str(pr["number"])), "\n\n".join(str(pr[k]) for k in ("title", "body") if pr.get(k)), str(sha))
+    return PullRequest(int(str(pr["number"])), str(pr.get("title") or ""), str(pr.get("body") or ""), str(sha))
+
+
+def read_pull_request(repo_path: Path, number: int) -> PullRequest:
+    """The pull request *number* of the repository that ``gh`` takes *repo_path* for. A RuntimeError says why there is none."""
+    fields = list(PullRequest.__dataclass_fields__)
+    pr = json.loads(_gh(repo_path, number, "pr", "view", str(number), "--json", ",".join(fields)))
+    return PullRequest(**{name: pr[name] for name in fields})
+
+
+def left_at(repo_path: Path, pr: PullRequest) -> str:
+    """The commit where *pr* left the branch it goes to. GitHub is asked, for a shallow clone can name one that is too old
+    without a word: it does not see how the newer ones hang together."""
+    at = urlsplit(pr.repository)
+    ends = f"repos{at.path}/compare/{pr.baseRefOid}...{pr.headRefOid}?per_page=1"
+    return _gh(repo_path, pr.number, "api", "--hostname", at.netloc, ends, "--jq", ".merge_base_commit.sha").strip()
+
+
+def _gh(repo_path: Path, number: int, *args: str) -> str:
+    try:
+        return subprocess.run(["gh", *args], cwd=repo_path, capture_output=True, text=True, check=True, timeout=_GH_TIMEOUT_ASKED).stdout
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"pull request #{number} is read through the GitHub CLI, and there is no `gh` here: https://cli.github.com"
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"gh could not read pull request #{number}: {exc.stderr.strip()}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"gh gave no answer about pull request #{number} in {_GH_TIMEOUT_ASKED} seconds") from exc
 
 
 def pr_file_paths(pr: Mapping[str, object]) -> list[str]:

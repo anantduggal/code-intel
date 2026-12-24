@@ -27,6 +27,7 @@ from tree_sitter import Node as SyntaxNode
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.languages.of_file import is_python
 from pipeline.parse_cache import cached_parse
 from pipeline.source import Places, read_source
 from pipeline.symbol_table import SymbolTable
@@ -72,7 +73,7 @@ def analyze_types(
     uses_type_count = 0
 
     for node in list(graph.iter_nodes()):  # snapshot: loop creates ExternalModule nodes
-        if node.kind not in _WRITE_TYPES or not node.file_path.endswith(".py"):  # annotations are read with the Python grammar only
+        if node.kind not in _WRITE_TYPES or not is_python(node):  # annotations are read with the Python grammar only
             continue
         if changed_files is not None and node.file_path not in changed_files:
             continue

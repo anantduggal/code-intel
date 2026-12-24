@@ -50,6 +50,7 @@ from code_intel.advanced.trace import EdgeInfo
 from code_intel.constants import DEFINITION_KINDS, SCOPE_KINDS
 from code_intel.db import GraphStore
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
+from pipeline.languages.of_file import suffix
 from pipeline.py_imports import bound_by
 from search.text_repr import resolve_source_path
 
@@ -390,8 +391,8 @@ def _file_named_after(test_path: str, stems: set[str]) -> bool:
 
 def _module_stem(path: str) -> str:
     base = os.path.basename(path)
-    for suffix in (".test", ".spec"):
-        base = base.replace(suffix + ".", ".")
+    for kind in (".test", ".spec"):
+        base = base.replace(kind + ".", ".")
     stem = base.split(".", 1)[0]
     return stem[5:] if stem.startswith("test_") else stem.removesuffix("_test")
 
@@ -563,7 +564,7 @@ class _Mentions:
             cls = next(c for c in classes if c.id == cid)
             for path in sorted(files):
                 by_file.setdefault(path, []).append(cls)
-        reads = {} if self.source else self._name_reads([p for p in by_file if p.endswith(".py")])
+        reads = {} if self.source else self._name_reads([p for p in by_file if suffix(p) in ("", ".py")])
         out: list[tuple[str, str]] = []
         for path, cands in sorted(by_file.items()):
             named: dict[str, list[NodeInfo]] = {}

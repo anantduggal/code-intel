@@ -12,13 +12,15 @@ repository and keywords of their calls are not data; a name used everywhere is n
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
 
+from code_intel.graph import KnowledgeGraph
 from code_intel.review import data_sites as ds
 from code_intel.review.engine import review
+from code_intel.review.sources import Snapshot
 
 MODELS = """from dataclasses import dataclass
 
@@ -141,16 +143,13 @@ def work(o, row, cache, q):
 """
 
 
-class _Snap:
-    def __init__(self, files: dict[str, str]) -> None:
-        self.texts, self.files, self.repo, self.sha = files, list(files), None, ""
-
-    def lines(self, path: str) -> list[str]:
-        return self.texts.get(path, "").splitlines()
+def _snap(files: dict[str, str]) -> Snapshot:
+    """A side of a review that is no commit: these files, and no repository to ask."""
+    return Snapshot("", "", Path(), KnowledgeGraph(), list(files), _lines={path: text.splitlines() for path, text in files.items()})
 
 
 def test_what_counts_as_reading_or_writing_a_name():
-    snap: Any = _Snap({"m.py": SOURCE})
+    snap = _snap({"m.py": SOURCE})
     got = {(u.name, u.form, u.role, u.line) for u in ds.uses_in(snap, "m.py", ds.internal_names(["shop/models.py", "m.py"]))}
     at = lambda fragment: _line(SOURCE, fragment)  # noqa: E731
     assert got == {
@@ -193,7 +192,7 @@ def test_a_removed_write_reads_as_no_longer_written(git_repo):
 
 
 def test_without_git_the_snapshot_files_are_searched_by_word():
-    snap: Any = _Snap({"a.py": "x = 1\nrow.status = 2\nstatuses = 3\n", "b.txt": "status\n", "c.py": "nothing\n"})
+    snap = _snap({"a.py": "x = 1\nrow.status = 2\nstatuses = 3\n", "b.txt": "status\n", "c.py": "nothing\n"})
     assert ds._scan(snap, ["status"]) == {"a.py": {2}}
     assert ds._grep(snap, ["status"]) is None  # no repository: the caller scans
 

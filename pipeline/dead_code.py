@@ -35,6 +35,7 @@ from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.agent_guides import folder_purposes
 from pipeline.handed_over import handed_over
+from pipeline.languages.of_file import is_python
 from pipeline.languages.ts_given import given_paths
 from pipeline.languages.ts_loads import loaded_exports
 from pipeline.launchers import launched_modules
@@ -125,7 +126,7 @@ def _classify_exported(node: Node, graph: KnowledgeGraph) -> str | None:
 def _in_test_code(node: Node) -> bool:
     """``is_test`` from the parser, else (languages whose parser does not set it, such as TS) the file's path.
     Python keeps the parser's answer alone, so its results do not change."""
-    return node.is_test is True or (not node.file_path.endswith(".py") and is_test_path(node.file_path))
+    return node.is_test is True or (not is_python(node) and is_test_path(node.file_path))
 
 
 def _is_test_site(node: Node) -> bool:
@@ -1469,7 +1470,7 @@ def _registry_decorator_roots(symbol_by_id: dict[str, Node], repo_path: Path) ->
         return {}
     candidates: dict[str, list[Node]] = defaultdict(list)
     for node in symbol_by_id.values():
-        if node.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and node.file_path.endswith(".py"):
+        if node.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and is_python(node):
             if node.name.rsplit(".", 1)[-1] in users and node.start_line:
                 candidates[node.file_path].append(node)
     registrars: dict[str, str] = {}
@@ -1507,7 +1508,7 @@ def _marker_decorator_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]
     """
     markers: dict[str, str] = {}
     for node in graph.iter_nodes():
-        if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
+        if node.kind != NodeKind.FILE or not is_python(node):
             continue
         try:
             source = read_source(repo_path / node.file_path)
@@ -1650,7 +1651,7 @@ def _subproject_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
     someone else's library is not this repository's API."""
     dirs: set[str] = set()
     for node in graph.iter_nodes():
-        if node.kind == NodeKind.FILE and node.file_path.endswith(".py"):
+        if node.kind == NodeKind.FILE and is_python(node):
             parts = Path(node.file_path).parts[:-1]
             dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
     return sorted(
@@ -2068,7 +2069,7 @@ def detect_dead_code(
     framework_roots, claimed = _framework_roots(graph, repo_path, symbol_by_id)
     overrides = override_roots(graph, symbol_by_id, repo_path, claimed)
     for nid, reason in overrides.items():
-        if symbol_by_id[nid].file_path.endswith((".py", ".pyi")):
+        if is_python(symbol_by_id[nid]):
             alive_reasons.setdefault(nid, reason)
     for nid, reason in framework_roots.items():
         alive_reasons.setdefault(nid, reason)

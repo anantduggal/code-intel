@@ -9,6 +9,7 @@ class PythonPlugin(BaseLanguagePlugin):
     id = "python"
     display_name = "Python"
     extensions = frozenset({".py"})
+    programs = frozenset({"python", "pypy", "platform-python"})  # the last one is the system's own of Red Hat
     maturity = "L4"
     grammar_module = "tree_sitter_python"
     quick_update = True

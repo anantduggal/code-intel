@@ -12,6 +12,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Node
 from code_intel.review.checks import Context, Index, qual_of
 from code_intel.review.contract_changes import own_nodes
+from pipeline.languages.of_file import is_python
 
 MAX_DEPTH = 3
 
@@ -76,7 +77,7 @@ def _definition(tree: ast.Module, name: str) -> ast.FunctionDef | ast.AsyncFunct
 def _behavior(ctx: Context, node: Node) -> Behavior | None:
     if not node.start_line or not node.end_line:
         return None
-    if not node.file_path.endswith(".py") or node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+    if not is_python(node) or node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
         return None
     offset = node.start_line - 1
     lines = ctx.head.lines(node.file_path)[offset : node.end_line]
