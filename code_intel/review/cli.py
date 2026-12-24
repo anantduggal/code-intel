@@ -497,10 +497,11 @@ def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Cal
     """The graph review of *spec* or of the pull request *pushed* (or, with ``graphs`` False, just the diff), exiting 2 with
     the reason on an error. *note* hears each changed file the graphs will lack, before they build."""
     from code_intel.review.engine import review
+    from code_intel.review.snapshot import review_cache
 
     try:
         ends = {"base": pushed.base, "head": pushed.head, "compared": pushed.called} if pushed else {}
-        return review(repo, spec, **ends, target=target, cache_dir=(repo / ".code-intel" / "review-cache") if cache else None, log=log,
+        return review(repo, spec, **ends, target=target, cache_dir=review_cache(repo) if cache else None, log=log,
                       graphs=graphs, note=note)
     except (ValueError, RuntimeError) as exc:
         click.echo(f"Error: {exc}", err=True)

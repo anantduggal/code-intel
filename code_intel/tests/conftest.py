@@ -18,10 +18,13 @@ run in (a sync, an install, a rebuild) fails by name.
 No forgotten scratch folder: a test that leaves a review's folder behind fails by name.
 
 No watcher of a graph outlives the test that made its server.
+
+No test is given the folder of another.
 """
 
 from __future__ import annotations
 
+import itertools
 import os
 import shutil
 import subprocess
@@ -192,6 +195,18 @@ def _no_cache_of_the_user(tmp_path_factory: pytest.TempPathFactory) -> Iterator[
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("cache")))
         yield
+
+
+_FOLDERS = itertools.count()
+
+
+@pytest.fixture
+def tmp_path(tmp_path: Path) -> Path:
+    """A folder that no test before had. pytest removes that of a test that passed, and the next one whose name begins with the same 30
+    characters gets it anew. What is kept by the path of a project, as the user's cache keeps its graph, was the earlier test's: a
+    question found that graph and built none, when the commits of both had fallen into one second."""
+    (own := tmp_path / str(next(_FOLDERS))).mkdir()
+    return own
 
 
 MODEL_PROGRAMS = ("claude", "codex")

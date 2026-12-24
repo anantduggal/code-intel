@@ -18,8 +18,9 @@ from code_intel.review.views import REGISTRY, Views
 
 def _report(repo: Path, ref: str):
     from code_intel.review.engine import review
+    from code_intel.review.snapshot import review_cache
 
-    return review(repo, ref, cache_dir=repo / ".code-intel" / "review-cache")
+    return review(repo, ref, cache_dir=review_cache(repo))
 
 
 def format_matches(repo: Path, ref: str) -> str:

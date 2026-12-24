@@ -1,0 +1,1 @@
+Rust calls on the result of a generic method, `users.first()` with `users: Arc<Registry<User>>`, lead to the type that the holder of the method names, through pointers, guards and `Deref`.

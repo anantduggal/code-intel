@@ -186,6 +186,8 @@ class KnowledgeGraph:
     _import_digests: dict[str, str] = field(default_factory=dict)
     # File -> what a type checker said of it, as two digests: what it declares, and where its names lead (pipeline.checker).
     _checked: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # Whether a type of Python can be a value, by what the code uses on it (pipeline.used_values), and for which modules that is.
+    _python_fits: tuple[str, dict[str, bool]] | None = None
     # The languages whose type checker was asked and gave no answer: the links of their code are those of our own rules alone.
     _unanswered: frozenset[str] = frozenset()
     _sources_kept: bool = True  # False: unpickled from a build made before both were kept
@@ -195,6 +197,7 @@ class KnowledgeGraph:
             state.pop("_type_sources_kept", None)
             state.update(_import_sources={}, _type_sources={}, _sources_kept=False)
         state.setdefault("_checked", {})
+        state.setdefault("_python_fits", None)
         state.setdefault("_unanswered", frozenset[str]())
         state.setdefault("_import_digests", {})  # none kept: every import counts as moved
         self.__dict__.update(state)
@@ -278,6 +281,15 @@ class KnowledgeGraph:
     def checked(self) -> Mapping[str, tuple[str, str]]:
         """File -> the digests of what it declares and of where its names lead, as a type checker said last."""
         return self._checked
+
+    def python_fits(self, modules: str) -> dict[str, bool]:
+        """What ``keep_python_fits`` kept for these modules."""
+        kept = self._python_fits
+        return kept[1] if kept and kept[0] == modules else {}
+
+    def keep_python_fits(self, modules: str, answers: dict[str, bool]) -> None:
+        """Keep whether a type of one of ``modules`` can be a value, by what is used on it: an update need not import them again."""
+        self._python_fits = modules, answers
 
     def set_answered(self, language: str, answered: bool) -> None:
         """Record whether the type checker of a language gave an answer when it was asked last."""

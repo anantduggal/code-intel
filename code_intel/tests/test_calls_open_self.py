@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from code_intel.constants import USED_ON_VALUE
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph, dead_status
@@ -70,7 +71,8 @@ def test_what_is_no_open_call(tmp_path, call):
     name = call.partition(".")[2].partition("(")[0]
     files = {"storage": STORAGE.replace("self._write(name)", call).replace("(self, name)", "(self, name, other=None)"),
              "disk": DISK.replace("_write", name)}  # fmt: skip
-    assert _calls(_build(tmp_path, files), "storage.py:Storage.save:Method") == {}
+    found = _calls(_build(tmp_path, files), "storage.py:Storage.save:Method")
+    assert {target: how for target, how in found.items() if how[0] != USED_ON_VALUE} == {}  # ``other`` may be anything that has it
 
 
 #: ``go`` as Parent has it, and the call that starts it. Child and Decoy each define ``run``.

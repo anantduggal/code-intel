@@ -18,7 +18,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.commands import _ROWS, cli
-from code_intel.mcp import server
+from code_intel.mcp import stdio_server as server
 from code_intel.repo_top import CodeName, _from_here, as_meant
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -515,3 +515,20 @@ def test_a_build_of_a_folder_is_one_of_the_repository_and_says_so(shop, tmp_path
     assert code == 0 and said in errors, errors
     assert "routes.py" in _type(shop, "callers", "total")
     assert "is not a git repository" in _refused(tmp_path, "build")
+
+
+def test_dead_code_is_asked_for_a_folder_as_one_types_it_and_a_mistyped_one_is_told(shop) -> None:
+    _type(shop, "build")
+    below = shop / "shop" / "api"
+    for here, path in (
+        (shop, "."),
+        (shop, "./shop"),
+        (shop, "shop/"),
+        (shop, "shop/cart.py"),
+        (below, "."),
+        (below, ".."),
+        (below, "../cart.py"),
+    ):
+        assert "confirmed" in _type(here, "dead", path), (here, path)
+    code, said, errors = _said(shop, "dead", "shop/crat.py")
+    assert code == 1 and "did you mean shop/cart.py?" in errors and "confirmed" not in said

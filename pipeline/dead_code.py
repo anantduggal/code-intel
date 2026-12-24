@@ -29,7 +29,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
-from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, EdgeType, NodeKind
+from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
@@ -1848,7 +1848,8 @@ def _entry_point_roots(symbol_by_id: dict[str, Node], repo_path: Path) -> dict[s
 
 
 def _is_dispatch(edge: Edge) -> bool:
-    return (edge.metadata or {}).get("resolution_tier") == "override_dispatch"
+    """A link to a method that may run: only on an object of its class, which somebody has to make."""
+    return (edge.metadata or {}).get("resolution_tier") in ("override_dispatch", USED_ON_VALUE)
 
 
 def _direct_calls(graph: KnowledgeGraph) -> list[Edge]:
@@ -1891,10 +1892,11 @@ def _unread_nested_lines(graph: KnowledgeGraph) -> dict[str, set[int]]:
 
 
 def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
-    """An override reached by dispatch (``self.m()`` in a base class) runs only on an instance of its class or of a
-    subclass, so those classes are its users, not the calling site (rapid type analysis). Taking the calling site
-    kept every override of a never-built subclass alive. The same holds for a method that implements another, which
-    whoever has the interface may call; for one that takes the place of code (``replaces_code``) only if somebody calls that."""
+    """An override reached by dispatch (``self.m()`` in a base class), or a method by what is used on a value, runs only on
+    an instance of its class or of a subclass, so those classes are its users, not the calling site (rapid type analysis).
+    Taking the calling site kept every override of a never-built subclass alive. The same holds for a method that implements
+    another, which whoever has the interface may call; for one that takes the place of code (``replaces_code``) only if somebody
+    calls that."""
     dispatch = [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if _is_dispatch(e)]
     implementing = [e for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS) if e.source_id.endswith(f":{NodeKind.METHOD}")]
     if not dispatch and not implementing:

@@ -18,7 +18,7 @@ from functools import cached_property, partial
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
+from code_intel.constants import BUILTIN_BLOCKLIST, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
@@ -117,6 +117,8 @@ class Index:
     symbols: dict[str, Node] = field(default_factory=dict)
     incoming: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
     outgoing: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
+    #: called method -> its calls on a value that nothing types: shown as possible, and no finding or count stands on one
+    may_call: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
     by_file: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
     by_qual: dict[tuple[str, str], list[Node]] = field(default_factory=lambda: defaultdict(list))
     by_name: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
@@ -151,7 +153,9 @@ class Index:
         if imported:
             ix.frameworks = frozenset(imported.difference(own_names(ix.walked)))
         for e in snap.graph.iter_edges():
-            if e.type in REF_EDGES:
+            if (e.metadata or {}).get("resolution_tier") == USED_ON_VALUE:
+                ix.may_call[e.target_id].append(e)
+            elif e.type in REF_EDGES:
                 ix.incoming[e.target_id].append(e)
                 ix.outgoing[e.source_id].append(e)
             elif e.type == EdgeType.ROUTES_TO and e.source_id in ix.nodes:
@@ -329,6 +333,12 @@ def _word(name: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
 
 
+def by_name_alone(e: Edge) -> bool:
+    """A link that only an equal name makes: nothing in the code says that the name means that definition, so no finding that says
+    "this line fails" rests on it."""
+    return (e.metadata or {}).get("resolution_tier") == "global_fuzzy"
+
+
 def _ev_fact(e: Edge) -> str:
     tier = (e.metadata or {}).get("resolution_tier")
     t = str(e.type)
@@ -403,6 +413,13 @@ class Context:
         from code_intel.review.removed_uses import head_of  # here: that module reads this one
 
         return head_of(self.hix, self.bix, self.diff, self.removed_ids)
+
+    @cached_property
+    def names_before(self) -> _Head:
+        """What the names in the base's code lead to, in the base."""
+        from code_intel.review.removed_uses import head_of  # here: that module reads this one
+
+        return head_of(self.bix, self.hix, self.diff, set())
 
     def in_diff(self, path: str, line: int | None, side: str = "RIGHT") -> bool:
         lines = self.added_by_file.get(path) if side == "RIGHT" else self.removed_by_file.get(path)
@@ -1075,11 +1092,11 @@ def _place(e: Edge) -> tuple[int, int] | None:
 
 
 def _reached(edges: list[Edge], line_now: Callable[[int], int | None]) -> dict[tuple[int, int], set[str]]:
-    """The place of each call -> the definitions that it reaches. A link by an equal name alone (``global_fuzzy``) says nothing."""
+    """The place of each call -> the definitions that it reaches (not :func:`by_name_alone`)."""
     out: dict[tuple[int, int], set[str]] = defaultdict(set)
     for e in edges:
         at = _place(e)
-        if e.type != EdgeType.CALLS or at is None or (e.metadata or {}).get("resolution_tier") == "global_fuzzy":
+        if e.type != EdgeType.CALLS or at is None or by_name_alone(e):
             continue
         if (line := line_now(at[0])) is not None:
             out[line, at[1]].add(e.target_id)
@@ -1165,8 +1182,8 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
         for e in edges:
             said = e.metadata or {}
             line, path, at = said.get("call_line"), ix.file_of(e.source_id), _place(e)
-            if not line or not ix.snap.is_python(path) or at is None:
-                continue  # nothing is written there that calls it (a route that a test client asks for)
+            if not line or not ix.snap.is_python(path) or at is None or by_name_alone(e):
+                continue  # nothing is written there that calls it (a route that a test client asks for), or not for certain
             if (path, at) in seen:
                 continue
             seen.add((path, at))
