@@ -335,6 +335,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a type in parentheses is the type.** `self.cart: (Cart | None) = None`, as Black writes a long type hint on lines of its own, gave no type, so
+  calls on `self.cart` had no link; the same for a parameter, a variable and the result of a function.
 - **`code-intel dead PATH` says when the graph holds nothing there.** A mistyped path was answered with "0 confirmed, 0 possibly dead", as if
   all were well. Now it is an error with the nearest paths, in the terminal and for the agents' `dead_code` tool.
 - **A call behind `instanceof` is linked in TypeScript and JavaScript.** In `if (c instanceof Box) c.open()`, and behind
