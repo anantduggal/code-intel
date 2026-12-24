@@ -286,7 +286,7 @@ def _update_sources(
     ts_root = repo_path if ts_real_paths else frontend_root
     if ts_root and not changes.fe.is_empty:
         stage("walk")
-        ts_walk = walk_ts_repo(ts_root, **scan.walk_kwargs("fe", ts_root))
+        ts_walk = walk_ts_repo(ts_root, **scan.walk_kwargs("fe", ts_root), counted=_counted(work) if ts_real_paths else None)
         importers = _ts_importers(work.graph, changes, ts_walk, ts_root, ts_real_paths)
     cascade = _invalidate(work, changes, importers, repo_path, log)
     if isinstance(cascade, Fallback):
@@ -646,7 +646,7 @@ def _reparse(
 ) -> None:
     """Update the file skeleton and parse only files whose definitions were invalidated."""
     # Also without a changed source file: the sizes of the other files change too.
-    _resync_structure(work, changes, repo_path, scan, log, disabled, ts_real_paths)
+    _resync_structure(work, changes, repo_path, scan, log, disabled, ts_real_paths, ts_walk if ts_real_paths else None)
     if not changes.be.is_empty:
         stage("parse")
         python = (changes.be_paths | _python_among(cascade, work.graph)) - changes.be_gone
@@ -664,10 +664,11 @@ def _resync_structure(
     log: Log,
     disabled: AbstractSet[str],
     ts_real_paths: bool = False,
+    ts_walk: KnowledgeGraph | None = None,
 ) -> None:
     log("Refreshing tracked files and folders...")
     stage("walk")
-    fresh_walk, covered = _root_skeleton(repo_path, scan, disabled, ts_real_paths, _counted(work))
+    fresh_walk, covered = _root_skeleton(repo_path, scan, disabled, ts_real_paths, _counted(work), ts_walk)
     fresh_walk.remove_nodes({node.id for node in fresh_walk.iter_nodes() if node.file_path in changes.left})
     for node in fresh_walk.iter_nodes():
         if node.file_path in changes.be_paths:
@@ -694,16 +695,24 @@ def _counted(work: SourceState) -> dict[str, tuple[int, int]]:
 
 
 def _root_skeleton(
-    repo_path: Path, scan: ScanContext, disabled: AbstractSet[str], ts_real_paths: bool, counted: Mapping[str, tuple[int, int]]
+    repo_path: Path,
+    scan: ScanContext,
+    disabled: AbstractSet[str],
+    ts_real_paths: bool,
+    counted: Mapping[str, tuple[int, int]],
+    ts_walk: KnowledgeGraph | None,
 ) -> tuple[KnowledgeGraph, Callable[[str], bool]]:
     """The root repository's File/Folder walk, and the part of the graph it covers: all but a ``--frontend`` tree, or,
-    when the graph holds the root's own TS/JS at real paths, all of it (that TS/JS walked and moved there too)."""
+    when the graph holds the root's own TS/JS at real paths, all of it (that TS/JS walked, unless ``ts_walk`` is that already,
+    and moved there too)."""
     walk = _root_walk(repo_path, scan, disabled, counted)  # the enabled plug-ins' files, as a full build walks
     if not ts_real_paths:
         return walk, in_backend_tree
     from pipeline.ts_real_paths import skeleton_at_real_paths
 
-    return skeleton_at_real_paths(walk, repo_path, scan), lambda _path: True
+    if ts_walk is None:
+        ts_walk = walk_ts_repo(repo_path, **scan.walk_kwargs("fe", repo_path), counted=counted)
+    return skeleton_at_real_paths(walk, ts_walk), lambda _path: True
 
 
 def _root_walk(repo_path: Path, scan: ScanContext, disabled: AbstractSet[str], counted: Mapping[str, tuple[int, int]]) -> KnowledgeGraph:
