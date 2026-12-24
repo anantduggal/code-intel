@@ -55,6 +55,8 @@ def _opened(tmp_path: Path, function: str) -> dict[str, bool]:
         "function f(c: unknown) { while (c instanceof Box) { c = c.next(); break } if (c instanceof Box) c.open() }",
         "function f(c: unknown) { while (!(c instanceof Box)) { c = step() } c.open() }\nfunction step(): unknown { return 1 }",
         "function f(c: unknown) { if (c instanceof Box) { c = c.open() as any } }",
+        "function f(c: Box | Cup) { if (c instanceof Cup) { return } c.open() }",
+        "function f(c: Box | Cup) { if (c instanceof Cup) { return 1 } else { return c.open() } }",
         "function f(yes: boolean) { const c = yes ? new Box() : new Cup(); if (c instanceof Cup) { return } c.open() }",
         "function f(yes: boolean) { const c = yes ? new Box() : new Cup(); if (c instanceof Cup) { return 1 } else { return c.open() } }",
     ],
@@ -65,6 +67,29 @@ def test_what_is_checked_has_that_class_where_the_check_holds(tmp_path: Path, bo
 
 def test_a_class_that_says_more_than_the_check_stays(tmp_path: Path) -> None:
     assert _opened(tmp_path, "function f(c: Jar) { if (c instanceof Box) { c.open() } }") == {"Jar": True}
+
+
+@pytest.mark.parametrize(
+    ("written", "opened"),
+    [
+        ("unknown | Jar", {"Box": True}),  # to TypeScript this is ``unknown``, and the check proves a Box, not a Jar
+        ("Jar | any", {"Box": True}),
+        ("Anything", {"Box": True}),
+        ("Jar | ReturnType<typeof far>", {"Box": False, "Jar": False}),  # nobody can read it here: it may be another Box
+        ("Jar | string", {"Jar": True}),  # a text, a list, a function, a type of the language or of a package is no Box
+        ("Jar | 'none' | 1", {"Jar": True}),
+        ("Jar | string[] | Array<string> | [number]", {"Jar": True}),
+        ("Jar | (() => void)", {"Jar": True}),
+        ("Jar | Date | Far", {"Jar": True}),
+        ("Jar | null | undefined", {"Jar": True}),
+        ("Jar | object | Made", {"Jar": True}),  # of these TypeScript leaves what is built on Box
+        ("Jar | { open(): number }", {"Jar": True}),
+        ("Jar | Cup", {"Jar": True}),
+    ],
+)
+def test_a_part_of_a_union_that_is_not_known_can_be_what_is_checked(tmp_path: Path, written: str, opened: dict[str, bool]) -> None:
+    types = "type Anything = unknown | Jar\ntype Made = { [K in 'open']: () => number }\n"
+    assert _opened(tmp_path, f"{types}function f(c: {written}) {{ if (c instanceof Box) {{ c.open() }} }}") == opened
 
 
 @pytest.mark.parametrize(
@@ -121,15 +146,15 @@ CHANGED = [
 ]
 
 
-# A type that is written and that nobody reads here may be one that is built on Box: then its own ``open`` runs.
+# Of a union TypeScript leaves what is built on Box, and a type that nobody can read here may be such a one.
 WRITTEN = [
-    ("function f(c: Jar | string) { if (c instanceof Box) c.open() }", {"Box": False}),
-    ("function f(c: Jar | Cup) { if (c instanceof Box) c.open() }", {"Box": False}),
+    ("function f(c: Jar | string) { if (c instanceof Box) c.open() }", {"Jar": True}),
+    ("function f(c: Jar | Cup) { if (c instanceof Box) c.open() }", {"Jar": True}),
     ("function f(c: Far) { if (c instanceof Box) c.open() }", {"Box": False}),
-    ("function f(c: Child) { if (c instanceof Box) c.open() }", {"Box": False}),
-    ("function f() { let c: Jar | string = get(); if (c instanceof Box) c.open() }", {"Box": False}),
-    ("let c: Jar | Cup\nif (c instanceof Box) c.open()", {"Box": False}),
-    ("class A { c: Jar | Cup; f() { if (this.c instanceof Box) this.c.open() } }", {"Box": False}),
+    ("function f(c: Child) { if (c instanceof Box) c.open() }", {"Box": True}),
+    ("function f() { let c: Jar | string = get(); if (c instanceof Box) c.open() }", {"Jar": True}),
+    ("let c: Jar | Cup\nif (c instanceof Box) c.open()", {"Jar": True}),
+    ("class A { c: Jar | Cup; f() { if (this.c instanceof Box) this.c.open() } }", {"Jar": True}),
     ("function f(c: any) { if (c instanceof Box) c.open() }", {"Box": True}),  # these say nothing
     ("function f(c: unknown) { if (c instanceof Box) c.open() }", {"Box": True}),
     ("function f(c) { if (c instanceof Box) c.open() }", {"Box": True}),
@@ -165,3 +190,37 @@ def test_what_stands_around_a_use_is_looked_at_once(tmp_path: Path, monkeypatch:
     assert _opened(tmp_path, f"function f(c: any) {{ {body} }}") == {"Box": True}
     uses = 2 * deep  # each ``c`` before ``instanceof`` and before ``.open``
     assert looks[0] <= 4 * uses * (2 * deep + 6)  # the blocks and the ``if`` around each, for the few times that its type is asked
+
+
+ERRORS = """export class HttpError extends Error { status = 1; open() { return 1 } }
+export class NotFound extends HttpError { path = ''; open() { return 2 } }
+export class Emitter { on() {} }
+export class Box extends Emitter { size = 1; open() { return 3 } }
+export class Jar extends Box { lid = 1; open() { return 4 } }
+export interface Openable { open(): number }
+export class Door implements Openable { knob = 1; open() { return 5 } }
+export class Gate extends Door { bars = 1; open() { return 6 } }
+export class Stack extends Array<number> { open() { return 7 } }
+export class Pile extends Stack { open() { return 8 } }
+"""
+
+
+@pytest.mark.parametrize(
+    ("written", "cls", "opened"),
+    [
+        ("NotFound | Error", "HttpError", {"HttpError": False, "NotFound": False}),  # an Error may be any HttpError
+        ("NotFound | Error | null", "HttpError", {"HttpError": False, "NotFound": False}),
+        ("Jar | Emitter", "Box", {"Box": False, "Jar": False}),
+        ("Pile | number[]", "Stack", {"Pile": False, "Stack": False}),
+        ("NotFound | string", "HttpError", {"NotFound": True}),
+        ("NotFound | HttpError", "HttpError", {"HttpError": False, "NotFound": False}),
+        ("HttpError | Error", "HttpError", {"HttpError": True}),
+        ("Gate | Openable", "Door", {"Gate": True}),  # an interface is no base to TypeScript
+        ("Gate | Error", "Door", {"Gate": True}),
+    ],
+)
+def test_a_base_of_the_checked_class_can_be_any_other_one(tmp_path: Path, written: str, cls: str, opened: dict[str, bool]) -> None:
+    use = 'import { Box, Door, Emitter, Gate, HttpError, Jar, NotFound, Pile, Stack, type Openable } from "./errors"\n'
+    graph = build_graph(tmp_path, {"errors.ts": ERRORS, "use.ts": f"{use}function f(e: {written}) {{ if (e instanceof {cls}) e.open() }}"})
+    calls = [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.source_id.startswith("use.ts:")]
+    assert {e.target_id.split(":")[1].split(".")[0]: e.confidence >= 0.7 for e in calls} == opened
