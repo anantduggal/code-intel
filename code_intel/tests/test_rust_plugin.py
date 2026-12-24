@@ -735,6 +735,34 @@ def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
                    for s, t in calls)
 
 
+def test_type_bindings_shadow_the_prelude(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    lib = """
+        pub struct String;
+        impl String { pub fn read(&self) -> i32 { 1 } }
+        pub struct Label;
+        impl Label { pub fn read(&self) -> i32 { 2 } }
+        pub fn take(s: String) -> i32 { s.read() }
+        pub fn peer(s: Label) -> i32 { s.read() }
+        pub mod renamed {
+            use super::Label as String;
+            pub fn take(s: String) -> i32 { s.read() }
+        }
+        pub fn standard(s: std::string::String) -> usize { s.len() }
+    """
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "names"\nversion = "0.1.0"\n', "src/lib.rs": lib})
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    calls = _calls(load_graph(db.parent))
+    assert {(s.split(":")[1], t.split(":")[1]) for s, t in calls} == {
+        ("take", "String.read"),
+        ("peer", "Label.read"),
+        ("renamed.take", "Label.read"),
+    }
+
+
 def test_a_place_in_a_tuple_pattern_counts_what_is_left_out(tmp_path: Path) -> None:
     """`(_, x)` and `(.., x)`: x is the second and the last one (Rust Reference, tuple patterns)."""
     pytest.importorskip("tree_sitter_rust")
