@@ -48,7 +48,7 @@ from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 from urllib.parse import unquote, urlparse
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.scip.decode import (
@@ -239,7 +239,7 @@ def apply_scip_overlay(
     stats = OverlayStats(name, tool=" ".join(x for x in (index.tool, index.version) if x), placed_at=place.prefix)
     sources = _fresh_sources(index, symbols.files, place, stats)
     definitions = _IndexDefinitions.of(index, sources, symbols)
-    drop_known(graph, _names_known(sources))
+    drop_known(graph, _uses_known(sources))
     _Merge(graph, _call_sites(sources, symbols, definitions, stats), stats).run()
     stats.seconds = time.perf_counter() - t0
     return stats
@@ -412,16 +412,11 @@ def _fresh_sources(index: ScipIndex, files: dict[str, str], place: _Placement, s
     return fresh
 
 
-def _names_known(sources: list[_Source]) -> set[tuple[str, int, int | None, str]]:
-    """(file, line, column, name) of each use whose symbol the index tells, in the repository or outside. No column: the index does not
-    tell which of its line it is."""
+def _uses_known(sources: list[_Source]) -> set[tuple[str, int, int | str]]:
+    """(file, line, column) of each use whose symbol the index tells, in the repository or outside; its name in place of the column where
+    the index does not tell which of the line it is."""
     return {
-        (
-            doc.path,
-            occ.line + 1,
-            written[0] if (written := doc.columns(occ, lines[occ.line])) is not None else None,
-            descriptor_name(occ.symbol),
-        )
+        (doc.path, occ.line + 1, written[0] if (written := doc.columns(occ, lines[occ.line])) is not None else descriptor_name(occ.symbol))
         for doc, lines in sources
         for occ in doc.occurrences
         if not occ.is_definition and occ.symbol and not is_local(occ.symbol) and occ.line < len(lines)
@@ -671,10 +666,11 @@ def _calls_at(edge: Edge, calls: set[_Call]) -> set[_Call]:
 
 
 def _call_edges(graph: KnowledgeGraph) -> Iterator[Edge]:
-    """The plug-ins' edges for calls: of the types the caller's plug-in writes for one."""
+    """The plug-ins' edges for calls: of the types the caller's plug-in writes for one. What a value can be by its use alone is no answer of
+    theirs: such an edge stands for no call of the index, is not confirmed and not replaced."""
     for edge_type in _CALL_EDGE_TYPES:
         for e in graph.get_edges(edge_type=edge_type):
-            if edge_type in _language_of(graph, e.source_id).call_edges:
+            if edge_type in _language_of(graph, e.source_id).call_edges and (e.metadata or {}).get("resolution_tier") != USED_ON_VALUE:
                 yield e
 
 

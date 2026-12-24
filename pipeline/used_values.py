@@ -341,14 +341,9 @@ def link_used_values(graph: KnowledgeGraph, classes: _ClassResolver) -> int:
 _SHOWN = 3
 
 
-def drop_known(graph: KnowledgeGraph, known: Container[tuple[str, int, int | None, str]]) -> None:
-    """Of each value that an index knows, by one of its uses (file, line, column, name), nothing is left to guess: its links go, and no later
-    build asks about it, until its file is read again. A use without a column stands for each of that name on its line."""
-
-    def is_known(path: str, method: str, line: int, at: list[int]) -> bool:
-        line, column = at or (line, None)
-        return (path, line, column, method) in known or (path, line, None, method) in known
-
+def drop_known(graph: KnowledgeGraph, known: Container[tuple[str, int, int | str]]) -> None:
+    """Of each value that an index knows, by one of its uses (file, line, and the column or, without one, the name), nothing is left to guess:
+    its links go, and no later build asks about it, until its file is read again."""
     gone: set[tuple[str, int, tuple[int, ...]]] = set()
     for node in graph.iter_nodes():
         values = (node.metadata or {}).get(OPEN_VALUES) if node.kind == NodeKind.FILE else None
@@ -356,7 +351,7 @@ def drop_known(graph: KnowledgeGraph, known: Container[tuple[str, int, int | Non
             continue
         left = []
         for names, calls in values:
-            if any(is_known(node.file_path, method, line, at) for _, method, line, at, *_ in calls):
+            if any((node.file_path, at[0], use) in known for _, method, _, at, *_ in calls if at for use in (at[1], method)):
                 gone |= {(caller, line, tuple(at)) for caller, _, line, at, *_ in calls}
             else:
                 left.append([names, calls])
@@ -367,11 +362,10 @@ def drop_known(graph: KnowledgeGraph, known: Container[tuple[str, int, int | Non
 
 
 def _who_has(graph: KnowledgeGraph, classes: _ClassResolver) -> dict[str, set[str]]:
-    """An attribute -> the classes of the repository that have it, themselves or from one above. What only a type checker sees, nobody has."""
+    """An attribute -> the classes of the repository that have it, themselves or from one above."""
     own: dict[str, set[str]] = {}
-    for (class_id, name), method in classes.methods.items():
-        if (node := graph.get_node(method)) is None or TYPING_ONLY not in (node.metadata or {}):
-            own.setdefault(class_id, set()).add(name)
+    for class_id, name in classes.methods:
+        own.setdefault(class_id, set()).add(name)
     found: dict[str, set[str]] = {}
     nodes = [node for node in graph.iter_nodes() if node.kind == NodeKind.CLASS and node.file_path.endswith(".py")]
     for node in nodes:
@@ -387,8 +381,8 @@ def _who_has(graph: KnowledgeGraph, classes: _ClassResolver) -> dict[str, set[st
 def _takes(classes: _ClassResolver, class_id: str, method: str, by_place: int, names: list[str], star: bool, dstar: bool) -> bool:
     """Whether the call with these arguments (:func:`_shape`) can be one of the class's method."""
     found = classes.graph.get_node(classes.lookup(class_id, method) or "")
-    if found is None:
-        return False  # a field that holds a function is asked by nobody here
+    if found is None or TYPING_ONLY in (found.metadata or {}):
+        return False  # a field that holds a function is asked by nobody here; and no object is of a class that only a type checker sees
     if any("property" in decorator for decorator in found.decorators or ()):
         return True
     return _fits(Signature.parse(found.parameters), by_place + (not _is_static(found)), tuple(names), star, dstar)

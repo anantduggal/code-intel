@@ -221,12 +221,6 @@ def test_a_class_that_only_a_type_checker_sees_is_no_value(tmp_path):
     assert _built(tmp_path, pay, shop) == {"a call": {"pay": {"Cart.total", "Invoice.total"}}}
 
 
-def test_what_only_a_type_checker_sees_is_nothing_that_a_class_has(tmp_path):
-    shown = "from typing import TYPE_CHECKING\n\n" + SHOP + "\n\nif TYPE_CHECKING:\n    class Shown(Cart):\n        def shown(self): ...\n"
-    pay = {"a call": "def pay(cart):\n    cart.shown\n    return cart.total()\n"}
-    assert _built(tmp_path, pay, shown) == {"a call": {}}
-
-
 def test_what_pytest_gives_is_known_by_its_fixture_and_not_guessed_at(tmp_path):
     """Also under another name for ``fixture``, and in a field that a fixture sets. What a helper keeps, its caller handed it."""
     text = (

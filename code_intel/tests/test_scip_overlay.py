@@ -239,34 +239,43 @@ def test_a_call_the_plugin_could_not_type_is_added(shop: _Overlaid) -> None:
 
 
 @pytest.mark.parametrize(
-    ("line", "known", "left"),
+    ("line", "known", "symbol", "sure", "possible"),
     [
-        ("return cart.total() + bill.total()", "cart.", {"bill."}),
-        ("return cart.total() + bill.total()", "bill.", {"cart."}),
-        ("return '\U0001f600é', cart.total(), bill.total()", "cart.", {"bill."}),
-        ("return total(cart.total())", "return ", {"cart."}),
+        ("cart.total() + bill.total()", "cart.", "Cart.total", {("cart.", CART_TOTAL)}, {("bill.", CART_TOTAL), ("bill.", INVOICE_TOTAL)}),
+        ("cart.total() + bill.total()", "bill.", "Cart.total", {("bill.", CART_TOTAL)}, {("cart.", CART_TOTAL), ("cart.", INVOICE_TOTAL)}),
+        ("cart.total() + bill.total(), cart.size", "bill.", "Invoice.total", {("bill.", INVOICE_TOTAL)}, {("cart.", CART_TOTAL)}),
+        (
+            "'\U0001f600é', cart.total(), bill.total()",
+            "cart.",
+            "Cart.total",
+            {("cart.", CART_TOTAL)},
+            {("bill.", CART_TOTAL), ("bill.", INVOICE_TOTAL)},
+        ),
+        ("total(cart.total())", "return ", "far total", set(), {("cart.", CART_TOTAL), ("cart.", INVOICE_TOTAL)}),
     ],
+    ids=["the first", "the second", "another class", "after an emoji", "a function of the name"],
 )
-def test_a_value_is_known_by_its_own_call_and_not_by_another_of_the_name_on_the_line(
-    git_repo, line: str, known: str, left: set[str]
+def test_the_index_knows_one_call_on_a_line_and_another_keeps_its_possible_links(
+    git_repo, line: str, known: str, symbol: str, sure: set[tuple[str, str]], possible: set[tuple[str, str]]
 ) -> None:
-    repo = git_repo("shop")
-    pay = f"def pay(cart, bill):\n    {line}\n"
-    text = "    " + line
-    g = build_python_graph(repo.path, {"shop/cart.py": SOURCES["shop/cart.py"], "pay.py": pay}, dead_code=False)
-
-    def guessed() -> set[tuple[str, int]]:
-        found = [e for e in g.get_edges(edge_type=EdgeType.CALLS) if e.metadata["resolution_tier"] == USED_ON_VALUE]
-        return {(e.target_id, e.metadata["call_at"][1]) for e in found}
-
-    def at(before: str) -> int:
-        return text.index(before + "total") + len(before)
-
-    calls = {before for before in ("cart.", "bill.") if before + "total" in text}
-    assert guessed() == {(target, at(before)) for before in calls for target in (CART_TOTAL, INVOICE_TOTAL)}
-    use = Occurrence(1, len(text[: at(known)].encode()), 1, len(text[: at(known) + 5].encode()), SYM["Cart.total"], 0)
-    apply_scip_overlay(g, ScipIndex("scip-test", "1", "", [Document("pay.py", "python", [use], position_encoding=1)]), repo.path)
-    assert guessed() == {(target, at(before)) for before in left for target in (CART_TOTAL, INVOICE_TOTAL)}
+    repo, text = git_repo("shop"), f"    return {line}"
+    g = build_python_graph(
+        repo.path, {"shop/cart.py": SOURCES["shop/cart.py"], "pay.py": f"def pay(cart, bill):\n{text}\n"}, dead_code=False
+    )
+    at = {before: text.index(before + "total") + len(before) for before in ("cart.", "bill.", "return ") if before + "total" in text}
+    start = len(text[: at[known]].encode())
+    use = Occurrence(1, start, 1, start + 5, SYM.get(symbol, "scip-python python far 0 far/total()."), 0)
+    index = _index()
+    index.documents[1:] = [Document("pay.py", "python", [use], position_encoding=1)]
+    apply_scip_overlay(g, index, repo.path)
+    found = {
+        (e.target_id, e.metadata["call_at"][1], e.metadata["resolution_tier"], e.confidence)
+        for e in g.get_edges(edge_type=EdgeType.CALLS)
+        if e.source_id.startswith("pay.py")
+    }
+    assert found == {(target, at[value], "scip", 1.0) for value, target in sure} | {
+        (target, at[value], USED_ON_VALUE, 0.6) for value, target in possible
+    }
 
 
 def test_a_receiver_guess_the_index_contradicts_is_replaced(shop: _Overlaid) -> None:
