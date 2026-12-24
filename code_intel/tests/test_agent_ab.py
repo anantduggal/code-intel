@@ -1610,7 +1610,7 @@ def test_r7_patch_is_the_agents_change_only(tmp_path):
     assert resolve.Hooks(False).before("DP", {}, work, tmp_path, None, "py") == {}  # off: nothing happens
 
 
-def test_agent_output_goes_to_files_so_a_slow_reader_never_drops_it(tmp_path):
+def test_agent_output_goes_to_files_so_a_slow_reader_never_drops_it(tmp_path, monkeypatch):
     """a8-d: Claude Code dropped the end of a transcript when the harness read its pipe 30 s late. The agent now
     writes to raw/ files: a large output is kept whole, an empty stderr leaves no file, and a timeout keeps what was
     written and marks stderr."""
@@ -1621,8 +1621,17 @@ def test_agent_output_goes_to_files_so_a_slow_reader_never_drops_it(tmp_path):
     assert (rc, len(out), out[-3:], err) == (0, 2_000_003, "end", "")
     assert (tmp_path / "t__A__s1.jsonl").read_text() == out and not (tmp_path / "t__A__s1.stderr").exists()
 
-    slow = ["/bin/sh", "-c", "echo first; printf w >&2; exec sleep 30"]  # writes at once: a new Python can take longer than the limit
-    rc, out, err = run.run_agent(slow, tmp_path, dict(os.environ), 3, tmp_path, "t__A__s2")
+    started = subprocess.run
+
+    def late(argv, **given):
+        """The agent writes, and its time is over before it ends."""
+        assert given["timeout"] == 60  # the limit reaches the program
+        started(argv, **given)
+        raise subprocess.TimeoutExpired(argv, given["timeout"])
+
+    monkeypatch.setattr(run.subprocess, "run", late)
+    slow = ["/bin/sh", "-c", "echo first; printf w >&2"]
+    rc, out, err = run.run_agent(slow, tmp_path, dict(os.environ), 60, tmp_path, "t__A__s2")
     assert (rc, out, err) == (-9, "first\n", "w" + run.TIMEOUT_MARK)
     assert (tmp_path / "t__A__s2.stderr").read_text() == err
 

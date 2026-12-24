@@ -11,6 +11,7 @@ a key the rank does not read.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from click.testing import CliRunner
 
@@ -25,8 +26,8 @@ TWO = {  # two functions that now return None, each with a caller: two contract-
 USE = "from shop.a import fa\nfrom shop.b import fb\n\n\ndef use(v):\n    return fa(v) + fb(v)\n"
 
 
-def _review(git_repo, *flags: str, name: str = "shop") -> dict:
-    repo = git_repo(name)
+def _shop(git_repo) -> Path:
+    repo = git_repo("shop")
     repo.write("shop/__init__.py", "")
     repo.write("shop/use.py", USE)
     for path, (base, _) in TWO.items():
@@ -35,7 +36,11 @@ def _review(git_repo, *flags: str, name: str = "shop") -> dict:
     for path, (_, head) in TWO.items():
         repo.write(path, head)
     repo.commit("head")
-    args = ["review", "HEAD~1..HEAD", "--repo", str(repo.path), "--no-cache", "--no-model", "--format", "json", *flags]
+    return repo.path
+
+
+def _review(repo: Path, *flags: str) -> dict:
+    args = ["review", "HEAD~1..HEAD", "--repo", str(repo), "--no-cache", "--no-model", "--format", "json", *flags]
     res = CliRunner().invoke(cli, args)
     assert res.exit_code == 0, res.stderr
     return json.loads(res.stdout)
@@ -50,18 +55,12 @@ def _rank(tmp_path, capsys, review: dict, gold: dict) -> tuple[dict, dict]:
     return json.loads(capsys.readouterr().out), json.loads((tmp_path / "o.jsonl").read_text())
 
 
-def test_the_review_cuts_its_findings_at_max_findings_and_says_so(git_repo):
-    """Guard: the review this file's rank case reads: two findings, and with --max-findings 1 the second is cut."""
-    whole = _review(git_repo, name="whole")
-    cut = _review(git_repo, "--max-findings", "1", name="cut")
-    assert sorted(f["path"] for f in whole["findings"]) == ["shop/a.py", "shop/b.py"]
-    assert [f["path"] for f in cut["findings"]] == [whole["findings"][0]["path"]]
-
-
 def test_a_gold_at_a_finding_the_review_cut_is_not_counted_none(git_repo, tmp_path, capsys):
-    whole = _review(git_repo, name="whole")
+    repo = _shop(git_repo)
+    whole = _review(repo)
+    assert sorted(f["path"] for f in whole["findings"]) == ["shop/a.py", "shop/b.py"]
     second = whole["findings"][1]  # the one --max-findings 1 cuts
-    cut = _review(git_repo, "--max-findings", "1", name="cut")
+    cut = _review(repo, "--max-findings", "1")
     assert [f["path"] for f in cut["findings"]] == [whole["findings"][0]["path"]]
     gold = {"id": "g", "path": second["path"], "start": second["line"], "end": second["line"]}
     assert ci_alone.first_rank(whole, gold) == 2  # code-intel found it, at rank 2
