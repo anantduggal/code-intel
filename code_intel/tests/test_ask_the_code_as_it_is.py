@@ -29,7 +29,7 @@ from code_intel.explorer.app import create_mcp_server, create_serve_app
 from code_intel.freshness.ask import ASKS, up_to_date
 from code_intel.freshness.revisions import DEFAULT_KEEP, RevisionStore, graph_dir
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphState
-from code_intel.mcp.server import cli as stdio
+from code_intel.mcp.stdio_server import cli as stdio
 from code_intel.tests.differential import Repo, as_it_was, build, load_search, stored_db_diff
 from pipeline.checker import native_program
 from pipeline.fingerprint import resolve_repo_root
