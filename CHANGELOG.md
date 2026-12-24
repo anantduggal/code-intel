@@ -286,6 +286,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The server and the explorer load a new graph once.** Now and then a running server read a graph a second time: any new time stamp of
+  the file `CURRENT` counted as a new graph, also where it named the graph that was already loaded.
 - **An edit no longer takes callers of overridden methods away.** A method that calls `super().invoke()` and `command.invoke()` has one
   stored link to `Command.invoke`. Where the first is surer, the link did not say that the second can run a subclass's `invoke`. So
   after any edit in the project the subclasses' methods lost this caller, until the next full build.
