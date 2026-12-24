@@ -286,3 +286,13 @@ def git_repo(tmp_path: Path) -> Callable[[str], GitRepo]:
         return GitRepo(tmp_path / name)
 
     return make
+
+
+# NOT TO LAND. A proof run: with Python 3.12 one test of every part fails, in the first attempt only. The job that waits for the parts has to be
+# red then, and green after "Re-run failed jobs", with the reports of the other Pythons left from the first attempt.
+_PLANTED = [os.environ.get("GITHUB_RUN_ATTEMPT") == "1" and sys.version_info[:2] == (3, 12) and os.environ.get("PYTEST_XDIST_WORKER") == "gw0"]
+
+
+def pytest_runtest_call(item: pytest.Item) -> None:
+    if _PLANTED.pop() if _PLANTED else False:
+        pytest.fail("planted: red in the first attempt only")
