@@ -989,6 +989,69 @@ def test_a_block_s_value_is_its_last_expression_read_with_the_block_s_own_lets(t
     ]
 
 
+# Each function's calls behind it. The macros are the crate's own: what `json!` or `select!` makes of the tokens is no matter, how they are written is.
+MAPS = """\
+pub struct Order; impl Order { pub fn id(&self) -> u8 { 1 } pub fn all(&self) -> u8 { 2 } }
+pub enum Kind { A, B }
+pub struct Point { pub x: u8, pub y: u8 }
+pub fn f(x: u8) -> u8 { x }
+macro_rules! json { ($($t:tt)*) => { () }; }
+macro_rules! hashmap { ($($k:expr => $v:expr),* $(,)?) => { { $( let _ = $k; let _ = $v; )* } }; }
+pub fn plain(o: &Order) { json!({"id": o.id(), "date": f(1)}) }  // Order.id f
+pub fn nested(o: &Order) { json!({"a": {"b": f(1)}, "c": [o.id()], "d": [{"e": o.all()}], "none": {}}) }  // Order.id Order.all f
+pub fn trailing(o: &Order) { json!({"id": o.id(), "yes": true, "no": null, "date": f(1),}) }  // Order.id f
+pub fn arrows(o: &Order) { hashmap!{"id" => o.id(), "date" => f(1)} }  // Order.id f
+pub fn arrows_in_brackets(o: &Order) { hashmap!("id" => o.id(), "date" => f(1)) }  // Order.id f
+pub fn generic(o: &Order) { json!({"id": o.id(), "map": raw::<Map<String, Value>>(o.all()).ok(), "date": f(1)}) }  // Order.id Order.all f
+pub fn by_match(o: &Order, k: Kind) { json!({"id": o.id(), "kind": match k { Kind::A => f(1), Kind::B => 2 }}) }  // Order.id f
+pub fn by_blocks(o: &Order, k: Kind) { json!({"id": o.id(), "kind": match k { Kind::A => { f(1) } Kind::B => { o.all() } }}) }  // Order.id Order.all f
+pub fn literal(o: &Order) { json!({"id": o.id(), "p": Point { x: f(1), y: 2 }}) }  // Order.id f
+pub fn by_if(o: &Order) { json!({"id": o.id(), "k": if o.all() > 1 { f(1) } else { 0 }}) }  // Order.id Order.all f
+pub fn closure(o: &Order) { json!({"id": o.id(), "g": |a: u8, b: u8| a + b, "date": f(1)}) }  // Order.id f
+pub fn map_in_match(o: &Order, k: Kind) { json!({"id": o.id(), "k": match k { Kind::A => json!({"x": f(1)}), Kind::B => json!(null) }}) }  // Order.id f
+pub fn block(o: &Order) { json!({"n": { let x: u8 = f(1); x }, "id": o.id()}) }  // Order.id f
+pub fn keys(o: &Order) { json!({(o.all()): f(1), KEY: o.id()}) }  // Order.id Order.all f
+pub fn paths(o: &Order) { hashmap!{Kind::A => f(1), Kind::B => o.id()} }  // Order.id f
+pub fn later(o: &Order) { json!(ctx, {"id": o.id(), "date": f(1)}) }  // Order.id f
+pub fn in_a_list(o: &Order) { json!([{"id": o.id()}, {"date": f(1)}]) }  // Order.id f
+pub fn passed_on(o: &Order) { println!("{:?}", json!({"id": o.id(), "date": f(1)})); }  // Order.id f
+pub fn unread(o: &Order) { json!({"id": o.id(), "odd": a b @ c, "date": {"d": f(1)}}) }  // Order.id f
+pub fn chosen(o: &Order) { json! { x = f(1) => o.id(), _ = o.all() => 2 } }  // Order.id Order.all f
+pub fn branches(o: &Order) { json! { Some(x) = f(1) => { o.id(); } _ = o.all() => {} } }  // Order.id Order.all f
+pub fn no_map(o: &Order) { json!(match o.id() { 1 => f(1), _ => o.all() }; 3) }  // Order.id Order.all f
+"""
+
+
+def test_a_call_in_a_map_that_a_macro_is_given_is_a_call(tmp_path: Path) -> None:
+    rustc = shutil.which("rustc")
+    if rustc:
+        (tmp_path / "judge.rs").write_text(MAPS)
+        subprocess.run([rustc, "--edition=2021", "--crate-type=lib", "--emit=metadata", "--out-dir", str(tmp_path), str(tmp_path / "judge.rs")],
+                       check=True, capture_output=True, timeout=60)
+    several = 'pub fn lines(o: &Order) { json!({\n    // who\n    "id": o.id(), /* when */ "date":\n        f(1),\n    "all": o.all()\n}) }\n'
+    graph = build_graph(tmp_path / "repo", {"Cargo.toml": '[package]\nname = "maps"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": MAPS + several})
+    expected = {m[1]: set(m[2].split()) for m in re.finditer(r"^pub fn (\w+).*// (.+)$", MAPS, re.M)}
+    calls = {(source.split(":")[1], target.split(":")[1]): edge for (source, target), edge in _calls(graph).items() if "!" not in target}
+    assert {name: {target for source, target in calls if source == name} for name in expected} == expected
+    first = MAPS.count("\n") + 1
+    lines = {target: (edge.metadata or {})["source_line"] - first for (source, target), edge in calls.items() if source == "lines"}
+    assert lines == {"Order.id": 2, "f": 3, "Order.all": 4}
+
+
+def test_a_long_map_in_a_macro_is_read_a_few_times(tmp_path: Path) -> None:
+    """Each value was tried at every comma behind it, so 200 lines took more than a minute."""
+    from pipeline.languages import rust_calls
+
+    read: list[int] = []
+    whole = rust_calls.CallTracer._is_expression
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(rust_calls.CallTracer, "_is_expression", lambda self, text: read.append(len(text)) or whole(self, text))
+        lines = "".join(f"    field_{i}: Vec<(u8, Map<u8, u8>)>, key_{i}: |a: u8, b: u8| a, less_{i}: a < b,\n" for i in range(300))
+        source = "macro_rules! t { ($($t:tt)*) => { () }; }\npub fn long() { t! {\n" + lines + "} }\n"
+        build_graph(tmp_path, {"Cargo.toml": '[package]\nname = "long"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": source})
+    assert 300 * 3 <= len(read) and sum(read) < 4 * len(source)
+
+
 @pytest.mark.parametrize("attribute, imports_all", [
     ("cfg_attr(not(test), macro_use)", True),
     ('cfg_attr(any(test, feature = "a,b"), allow(unused), cfg_attr(unix, macro_use(selected)))', False),

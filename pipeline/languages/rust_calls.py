@@ -632,6 +632,8 @@ class CallTracer:
             return
         self.stats["macro_reparsed"] += 1
         tree = self.p._grammar.parse(synthetic)
+        if tree.root_node.has_error and (lists := self._maps_as_lists(src, tt)) is not None:
+            synthetic, tree = lists, self.p._grammar.parse(lists)
         outer = self.in_own_form, self.takes_values
         self.in_own_form = self.in_own_form or tree.root_node.has_error
         self.takes_values = self._takes_values(mac, src, name, frame)
@@ -646,6 +648,59 @@ class CallTracer:
         definition = self.graph.get_node(own.node_id)
         taken = set(_FRAGMENT.findall(definition.source or "")) if definition is not None else set()
         return "expr" in taken and taken.isdisjoint({"ty", "path", "ident", "tt"})
+
+    def _is_expression(self, text: bytes) -> bool:
+        """Whether ``text`` is one whole expression."""
+        root = self.p._grammar.parse(b"fn __ci_m(){__ci_a(" + text + b");}").root_node
+        given = root.descendant_for_byte_range(len(b"fn __ci_m(){__ci_a"), len(b"fn __ci_m(){__ci_a"))
+        return not root.has_error and given.parent.type == "arguments" and sum(not c.is_extra for c in given.parent.named_children) == 1
+
+    def _maps_as_lists(self, src: bytes, tt) -> bytes | None:
+        """A macro call whose tokens hold a map, `json!({"id": order.id(), "at": now()})`, as a call that is given its keys and values in
+        a list, byte for byte as long: `{"id": ..}` is no Rust, so its values are not read otherwise. None where there is no map."""
+        text, found = bytearray(src[tt.start_byte: tt.end_byte]), False
+        for tree in _innermost_first(tt):
+            if tree != tt and not (tree.children[0].type == "{" and _begins_an_expression(tree)):
+                continue
+            signs = self._signs_of_a_map(tree, text, tt.start_byte)
+            for sign in signs:
+                text[sign.start_byte - tt.start_byte: sign.end_byte - tt.start_byte] = b",".ljust(sign.end_byte - sign.start_byte)
+            if signs and tree != tt:
+                text[tree.start_byte - tt.start_byte], text[tree.end_byte - 1 - tt.start_byte] = b"[]"
+            found = found or bool(signs)
+        return b"fn __ci_m(){__ci_a(" + bytes(text[1:-1]) + b");}" if found else None
+
+    def _signs_of_a_map(self, tree, text: bytearray, base: int) -> list:
+        """The `:` or `=>` of each pair, where a token tree holds nothing but pairs with commas between them; else none. A value ends
+        at its first comma where it is a whole expression, else at the one where each `<` and `|` in it is closed again:
+        `parse::<Map<u8, u8>>(x)`, `|a, b| a + b`. So each token is read a few times, however long the map is."""
+        tokens = [c for c in tree.children[1:-1] if not c.is_extra]
+
+        def whole(first: int, end: int) -> bool:
+            return first < end and self._is_expression(bytes(text[tokens[first].start_byte - base: tokens[end - 1].end_byte - base]))
+
+        def end_of(first: int) -> int:
+            angles, bars, tried = 0, 0, False
+            for i in range(first, len(tokens)):
+                kind = tokens[i].type
+                angles += {"<": 1, "<<": 2, ">": -1, ">>": -2}.get(kind, 0)
+                bars += {"|": 1, "||": 2}.get(kind, 0)
+                if kind == ",":
+                    closed = angles <= 0 and bars % 2 == 0
+                    if closed or (not tried and whole(first, i)):
+                        return i
+                    tried = True
+            return len(tokens)
+
+        signs, at = [], 0
+        while at < len(tokens):
+            sign = next((i for i in range(at, len(tokens)) if tokens[i].type in (":", "=>", ",")), None)
+            if sign is None or tokens[sign].type == "," or not whole(at, sign):
+                return []
+            end = end_of(sign + 1)
+            signs.append(tokens[sign])
+            at = end + 1
+        return signs
 
     def _as_match(self, src: bytes, tt) -> bytes | None:
         """`matches!(value, pattern if guard)` as the `match` it stands for; what follows is a message's arguments. An
@@ -2233,6 +2288,22 @@ def _macro_body(src: bytes, tt, names: Collection[str]) -> bytes | None:
         return None
     brace = src[tt.start_byte:tt.start_byte + 1] == b"{"
     return (b"fn __ci_m(){" + inner + b"}") if brace else (b"fn __ci_m(){__ci_a(" + inner + b");}")
+
+
+def _innermost_first(tt) -> Iterator:
+    """The token trees in ``tt`` and itself, each behind those inside it."""
+    for child in tt.children:
+        if child.type == "token_tree":
+            yield from _innermost_first(child)
+    yield tt
+
+
+def _begins_an_expression(tree) -> bool:
+    """Whether a token tree stands where an expression begins, so that a `{` there opens no literal's fields, no `match` and no body."""
+    before = tree.prev_sibling
+    while before is not None and before.is_extra:
+        before = before.prev_sibling
+    return before is not None and before.type in ("(", "[", "{", ",", ":", "=>")
 
 
 def _is_given_to_a_macro(node, src: bytes) -> bool:
