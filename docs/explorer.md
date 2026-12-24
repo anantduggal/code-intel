@@ -49,9 +49,9 @@ build looked at and why nothing came of it.
   is a user, too: it is shown as its file.
 - **Open a route, a field, a constant or a package.** Search for `/members`, `Till.total`, `MAX_SIZE` or `requests`. A route stands
   between the functions that send a request to it, each with its line, and its handler. Above a field stands who reads it and who sets
-  it, each time with the line and with what is written there. Above a constant stands who refers to it in Go, TypeScript and JavaScript,
-  and the files that import it in Python; above a package variable of Go who sets it, too. For TypeScript and JavaScript the build
-  records no packages from outside.
+  it, each time with the line and with what is written there. Above a constant stands who refers to it in Python, Go,
+  TypeScript and JavaScript; above a package variable of Go who sets it, too. For TypeScript and JavaScript the build records no
+  packages from outside.
 - **Changes** (`c`): what a diff changes and what that can break, your uncommitted work or any ref that `diff_impact` takes
   (`HEAD~1`, `main...HEAD`). It is the `diff_impact` tool's answer, drawn.
 - **Dead code** (`d`): the answer of `code-intel dead` with its three grades: what nothing uses, what only dead code uses, and, apart from

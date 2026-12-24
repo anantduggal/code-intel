@@ -87,12 +87,24 @@ def use_of(name: SyntaxNode) -> Use:
         return Use(False, True, "del")
     if above.type == "augmented_assignment" and above.child_by_field_name("left") == node:
         return Use(True, True, f"{one_line(above.child_by_field_name('operator'))} {one_line(above.child_by_field_name('right'))}")
+    if (assigned := set_on_a_type(node)) is not None:
+        return Use(False, True, one_line(assigned))
     if above.type == "as_pattern" and above.child_by_field_name("alias") == node:
         return Use(False, True, one_line(above.named_children[0]))
     if above.type in _SETS and above.child_by_field_name(_SETS[above.type][0]) == node:
         value = one_line(above.child_by_field_name(_SETS[above.type][1]))
         return Use(False, bool(value), value)  # ``x: int`` alone sets nothing
     return Use(True, False)
+
+
+def set_on_a_type(target: SyntaxNode) -> SyntaxNode | None:
+    """The value of ``type(self).size = 4`` for its ``.size``. The parser takes the line for the statement ``type Size = ...``, which can only
+    begin with a name."""
+    written = target.parent
+    statement = written.parent if target.type == "attribute" and written is not None and written.type == "type" else None
+    if written is None or statement is None or statement.type != "type_alias_statement" or statement.child_by_field_name("left") != written:
+        return None
+    return statement.child_by_field_name("right")
 
 
 def one_line(node: SyntaxNode | None, longest: int = 400) -> str:

@@ -44,16 +44,17 @@ def test_deep_expression_inside_a_function_keeps_its_calls(tmp_path: Path) -> No
 
 def test_walkers_keep_the_recursive_pre_order() -> None:
     from code_intel.graph import KnowledgeGraph
-    from pipeline.call_tracer import PY_LANGUAGE, _walk_for_calls, _walk_scope_statement
+    from pipeline.call_tracer import PY_LANGUAGE, _Found, _Named, _walk_for_calls, _walk_scope_statement
 
     tree = Parser(PY_LANGUAGE).parse(b"a(b(c()), d())\n")
     statement = tree.root_node.children[0]
-    in_body: list[Any] = []
+    nothing = _Named(frozenset(), frozenset())
+    in_body = _Found(nothing)
     _walk_for_calls(statement, in_body, "src", "m.py", None)
-    at_module: list[Any] = []
+    at_module = _Found(nothing)
     _walk_scope_statement(statement, at_module, "m.py", "m.py:m.py:File", KnowledgeGraph(), None, None)
     for out in (in_body, at_module):
-        assert [r.call_name for r in out if not r.as_value and not r.as_read] == ["a", "b", "c", "d"]
+        assert [r.call_name for r in out if not r.as_value] == ["a", "b", "c", "d"]
 
 
 class _NoWayUp:

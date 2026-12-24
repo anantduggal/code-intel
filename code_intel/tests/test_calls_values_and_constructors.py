@@ -260,7 +260,7 @@ def test_a_call_a_shadowing_name_an_unbound_name_or_a_constant_is_no_reference(t
     assert _edges(graph, EdgeType.REFERENCES, f"{APP_ID}:shadowed:Function") == {}
     assert _edges(graph, EdgeType.REFERENCES, f"{APP_ID}:unbound:Function") == {}  # never a match on the name alone
     run = _edges(graph, EdgeType.REFERENCES, f"{APP_ID}:run:Function")
-    assert all(":Function" in t or ":Method" in t for t in run)  # LIMIT, a constant, is not a function
+    assert any(t.endswith(":LIMIT:Constant") for t in run)  # a constant is used by who reads it
     assert not any(
         e.type == EdgeType.CALLS and e.target_id == f"{JOBS_ID}:nightly:Function"
         for e in graph.get_edges()

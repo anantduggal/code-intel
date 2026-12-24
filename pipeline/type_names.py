@@ -59,7 +59,7 @@ class TypeNames:
 
         def target() -> str | None:
             if "." in text:
-                return self._dotted(text, user.file_path)
+                return self._dotted(text, user, runs_in_order)
             found = self._classes.in_scope(user, text, runs_in_order=runs_in_order)
             if found is None:
                 return self._external(text) if runs_in_order or self.behind(text, user.file_path) is None else None
@@ -106,12 +106,17 @@ class TypeNames:
         found = self._classes.typing_name(file_path, text)
         return found if found in _SAYS_NOTHING else None
 
+    def is_cast(self, called: str | None, file_path: str) -> bool:
+        """Whether ``called`` is the ``cast`` of ``typing`` by the imports of the file."""
+        return called is not None and self._classes.typing_name(file_path, called) == "cast"
+
     def record_sources(self) -> None:
         """Add the files the resolutions read, per resolved file, to what call tracing recorded for it."""
         for path, read in self._read.items():
             self._graph.add_type_sources(path, read)
 
-    def _dotted(self, text: str, file_path: str) -> str | None:
+    def _dotted(self, text: str, user: Node, runs_in_order: bool) -> str | None:
+        file_path = user.file_path
         self._classes.reads = self._read.setdefault(file_path, set())
         try:
             cls = self._classes.class_ref(text, file_path)
@@ -121,8 +126,8 @@ class TypeNames:
             return cls
         root = text.split(".", 1)[0]
         bound = self.imports.get((file_path, root))
-        if bound is None:
-            return self._external(root)
+        if bound is None:  # ``P.args`` of its own ``P = ParamSpec("P")`` is nothing from outside
+            return self._external(root) if self._classes.in_scope(user, root, runs_in_order=runs_in_order) is None else None
         return bound if bound.endswith(f":{NodeKind.EXTERNAL_MODULE}") else None
 
     def _external(self, name: str) -> str:
