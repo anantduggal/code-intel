@@ -29,11 +29,30 @@ ARRAY_ELEMENT = frozenset({"at", "find", "findLast", "pop", "shift"})
 ARRAY_SAME = frozenset({
     "concat", "copyWithin", "fill", "filter", "reverse", "slice", "sort", "splice", "toReversed", "toSorted", "toSpliced", "with",
 })  # fmt: skip
+# Those that put elements into it -> which of their arguments these are.
+ARRAY_ADDS = {"fill": slice(0, 1), "push": slice(None), "splice": slice(2, None), "unshift": slice(None)}
+# Those that give back another list with more in it -> which of their arguments come to it.
+ARRAY_JOINS = {"concat": slice(None), "toSpliced": slice(2, None), "with": slice(1, None)}
+# Those that give back the very list they are called on (ECMA-262, 23.1.3: they return the object itself).
+ARRAY_ITSELF = frozenset({"copyWithin", "fill", "reverse", "sort"})
+# Those that hand the list to their callback, too -> after how many other arguments.
+ARRAY_HANDS_ITSELF = {
+    "every": 2, "filter": 2, "find": 2, "findIndex": 2, "findLast": 2, "findLastIndex": 2, "flatMap": 2, "forEach": 2, "map": 2,
+    "reduce": 3, "reduceRight": 3, "some": 2,
+}  # fmt: skip
+# All of them.
+ARRAY_METHODS = ARRAY_CALLBACKS | ARRAY_ELEMENT | ARRAY_SAME | ARRAY_ADDS.keys() | ARRAY_HANDS_ITSELF.keys() | {
+    "entries", "flat", "includes", "indexOf", "join", "keys", "lastIndexOf", "toLocaleString", "toString", "values",
+}  # fmt: skip
 
 # The same for Map, whose callback gets a value first.
 MAP_CALLBACKS = frozenset({"forEach"})
 MAP_VALUE = frozenset({"get", "getOrInsert", "getOrInsertComputed"})
 MAP_SAME = frozenset({"set"})
+
+# And for Promise, whose callback gets what it is fulfilled with.
+PROMISE_CALLBACKS = frozenset({"then"})
+PROMISE_SAME = frozenset({"catch", "finally"})
 
 # Functions of the platform that read an object they are given and write nothing on it; the second ones give back what it holds, so that
 # an object in it goes on. The same test calls each one in Node. (https://tc39.es/ecma262, https://webidl.spec.whatwg.org/#idl-dictionaries)

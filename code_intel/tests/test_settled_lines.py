@@ -464,7 +464,7 @@ func Call(name string, n int) int { return table[name](n) }
     "what is taken out of a module that is loaded late": (
         {
             "price.ts": "export function price(n: number) { return n }\n",
-            "late.ts": "export const late = () =>\n  import('./price').then(({ price }) => {\n    return price(1)\n  })\n",
+            "late.ts": "export const late = (n: string) =>\n  import(`./${n}`).then(({ price }) => {\n    return price(1)\n  })\n",
         },
         "price.ts:price:Function",
         {"late.ts: return price(1)"},

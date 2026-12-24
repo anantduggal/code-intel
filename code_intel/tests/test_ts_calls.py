@@ -863,6 +863,78 @@ export const own = () => { app.get("/", (c: any) => c.json()) }
     assert calls == {"path.app.get#1": json, "only": json, "pair": json, "typed": json, "returned": json, "option": json, "arity": {"Row.save"}}
 
 
+def test_a_function_in_a_table_or_a_list_has_the_type_that_is_declared_for_all_of_them(tmp_path: Path) -> None:
+    files = {
+        "types.ts": """export class Files { undo() {} redo() {} }
+export class Log { undo() {} }
+export interface Run { files: Files; log: Log }
+export type Action = (r: Run) => void
+export type Named = "first" | "second"
+export interface Open { [key: string]: Action; }
+export interface Mixed { [key: string]: Action; special: (l: Log) => void }
+export interface Under extends Open {}
+""",
+        "use.ts": """import type { Action, Log, Mixed, Named, Open, Run, Under } from "./types"
+export class App { private table: Record<string, (r: Run) => Promise<void>> = { undo: async (r) => { r.files.undo() } } }
+export const alias: Record<string, Action> = { one: (r) => r.files.undo() }
+export const index: { [key: string]: (r: Run) => void } = { one: (r) => r.files.undo() }
+export const mapped: { [K in Named]: (r: Run) => void } = { first: (r) => r.files.undo(), second(r) { r.files.redo() } }
+export const maybe: Partial<Record<Named, Action>> = { first: (r) => r.files.undo() }
+export const open: Open = { one: (r) => r.files.undo() }
+export const under: Under = { one: (r) => r.files.undo() }
+export const mixed: Mixed = { one: (r) => r.files.undo(), special: (r) => r.undo() }
+export const deep: Record<string, Record<string, Action>> = { a: { b: (r) => r.files.undo() } }
+export const list: Action[] = [(r) => r.files.undo()]
+export const longer: ReadonlyArray<(r: Run) => void> = [(r) => r.files.undo(), (r) => r.files.redo()]
+export const both: [(r: Run) => void, (l: Log) => void] = [(r) => r.files.undo(), (l) => l.undo()]
+export function given(all: Record<string, Action>) {}
+export function gives() { given({ one: (r) => r.files.undo() }) }
+export const unknown: Record<string, any> = { one: (r) => r.files.undo() }
+export function read(logs: { [key: string]: Log }, name: string) { logs[name].undo() }
+export function named(logs: { [key: string]: Log }) { logs.first.undo() }
+""",
+    }
+    calls: dict[str, set[str]] = {}
+    for user, used in _calls(tmp_path, files, "types.ts").items():
+        calls.setdefault(user.split(".")[0], set()).update(used - {"Log", "Files"})
+    undo, redo, log = "Files.undo", "Files.redo", "Log.undo"
+    assert {k: v for k, v in calls.items() if v} == {
+        **{k: {undo} for k in ("App", "alias", "index", "maybe", "open", "under", "deep", "list", "gives")},
+        "mapped": {undo, redo}, "longer": {undo, redo}, "mixed": {undo, log}, "both": {undo, log}, "read": {log}, "named": {log},
+    }
+
+
+def test_a_function_that_is_assigned_has_the_type_that_is_declared_for_its_place(tmp_path: Path) -> None:
+    files = {
+        "types.ts": "export class Files { undo() {} }\nexport interface Params { items: string[]; album?: string }\n",
+        "use.ts": """import { Files, Params } from "./types"
+type Handler = (p: Params & { files: Files }) => Promise<void>
+interface Shared { run: Handler; table: Record<string, Handler> }
+export class App {
+  private table: Record<string, Handler>
+  private one: Handler
+  constructor() { this.table = { undo: async (p) => p.files.undo() } }
+  later() { this.one = async (p) => { p.files.undo() } }
+  empty() { this.one ??= async (p) => { p.files.undo() } }
+  entry(name: string) { this.table[name] = async (p) => p.files.undo(); }
+  named() { this.table.redo = async (p) => p.files.undo() }
+}
+export function member(shared: Shared) { shared.run = async (p) => p.files.undo() }
+export function inside(shared: Shared) { shared.table = { a: async (p) => p.files.undo() } }
+let handler: Handler
+export function ofFile() { handler = async (p) => p.files.undo() }
+export function local() { let run: Handler; run = async (p) => p.files.undo(); return run }
+export function given(run: Handler) { run = async (p) => p.files.undo(); return run }
+export function other() { let run; run = async (p) => p.files.undo(); return run }
+""",
+    }
+    users = {user.split("#")[0] for user, used in _calls(tmp_path, files, "types.ts").items() if "Files.undo" in used}
+    ways = ("constructor", "later", "empty", "entry", "named")
+    assert {user.removesuffix(".run").removesuffix(".handler") for user in users} == {
+        *(f"App.{way}" for way in ways), "member", "inside", "ofFile", "local", "given",
+    }  # fmt: skip
+
+
 def _calls(tmp_path: Path, files: dict[str, str], of: str, sure: bool = True) -> dict[str, set[str]]:
     """Caller -> what it calls in file *of*, as ``Class.method`` or ``function``: the links the tracer is sure of, or the
     others."""
@@ -1370,7 +1442,10 @@ def test_the_last_member_of_a_name_is_the_one_an_object_holds(tmp_path: Path) ->
     own = {f"use_{k}": {k, f"{k}.send"} for k in ("before", "twice", "nothing", "absent")}
     unsure = {f"use_{k}": {k} for k in ("after", "computed", "getter", "cached", "hidden", "inherited", "lacking")}
     assert _calls(tmp_path / "sure", files, "make.ts") == {**own, **unsure, "use_chosen": {"chosen", "old"}}
-    assert _calls(tmp_path / "possible", files, "make.ts", sure=False) == {"use_cached": {"cached.send"}}
+    assert _calls(tmp_path / "possible", files, "make.ts", sure=False) == {
+        "use_cached": {"cached.send", "newer.send"},
+        **{f"use_{k}": {f"{k}.send"} for k in ("hidden", "inherited", "lacking")},
+    }
 
 
 def test_an_object_holds_the_nearest_thing_of_a_name(tmp_path: Path) -> None:
@@ -1677,6 +1752,107 @@ export function six(book: any) { book.stamp() }
     assert _calls(tmp_path / "sign", files, "sign.ts") == {"one": {"sign"}}
 
 
+def test_what_a_function_returns_has_a_type_without_a_written_one(tmp_path: Path) -> None:
+    files = {
+        "a.ts": """export class Bill { pay() {} open() { const next = new Bill(); return next } self() { return this } }
+const cache = () => 1
+function submit() {}
+function defer() {}
+export function open() { const bill = new Bill(); return { bill, rows: [bill] } }
+export function found(f: boolean) { if (f) { const early = new Bill(); return early } return null }
+export function held() { return cache }
+let other = () => 1
+other = cache
+export function replaced() { return other }
+export function inner() { const go = () => 1; return go }
+export async function later() { return new Bill() }
+export function given(b: Bill) { return b }
+export function shadowed(bill: any) { { const bill = new Bill() } return bill }
+export function changed(o: any) { let bill = new Bill(); bill = o; return bill }
+export function* many() { return new Bill() }
+export function round(n: number): any { return n }
+export function ping(n: number) { if (n) return new Bill(); return pong(n) }
+export function pong(n: number) { if (n) return new Bill(); return ping(n) }
+""",
+        "use.ts": """import { Bill, changed, found, given, held, inner, later, many, open, ping, pong, replaced, shadowed } from "./a"
+export function apart() { const { bill } = open(); bill.pay() }
+export function chained() { open().bill.pay() }
+export function early() { found(true)?.pay() }
+export function called() { held()() }
+export function local() { inner()() }
+export function swapped() { replaced()() }
+export async function waited() { (await later()).pay() }
+export function parameter(b: Bill) { given(b).pay() }
+export function method(b: Bill) { b.open().self().pay() }
+export function hidden() { shadowed(1).pay() }
+export function other() { changed(1).pay() }
+export function generated() { many().pay() }
+export function circle() { ping(1).pay(); pong(1).pay() }
+""",
+        "pick.ts": """function submit() {}
+function defer() {}
+export function choose(f: boolean) { const pay = f ? submit : defer; pay() }
+export function inline(f: boolean) { (f ? submit : defer)() }
+""",
+    }
+    pay = {"apart", "chained", "early", "waited", "parameter", "method"}
+    sure, possible = (_calls(tmp_path / str(s), files, "a.ts", sure=s) for s in (True, False))
+    assert {user for user, used in sure.items() if "Bill.pay" in used} == pay
+    assert sure["called"] == {"held", "cache"} and sure["local"] == {"inner", "inner.go"} and "cache" in sure["swapped"]
+    assert sure["method"] == {"Bill.open", "Bill.self", "Bill.pay"}
+    assert possible == {"other": {"Bill.pay"}}  # a value that TypeScript does not check may take the first one's place
+    both = {"submit", "defer"}
+    assert _calls(tmp_path / "pick", files, "pick.ts", sure=False) == {"choose": both, "inline": both}
+
+
+@pytest.mark.parametrize("name", ["a.ts", "a.js"])
+def test_this_as_a_result_is_what_the_method_is_called_on(tmp_path: Path, name: str) -> None:
+    code = """export class Cart { add() { return this } twice() { return this.add().add() } async later() { return this } save() {} }
+export class Gift extends Cart { save() {} wrap() {} }
+export function gift() { new Gift().add().save() }
+export function own() { new Gift().add().wrap() }
+export function twice() { new Gift().twice().save() }
+export function later() { new Gift().later().then((g) => g.save()) }
+export function cart() { new Cart().twice().save() }
+"""
+    assert _calls(tmp_path, {name: code}, name) == {
+        "Cart.twice": {"Cart.add"},
+        "gift": {"Gift", "Cart.add", "Gift.save"},
+        "own": {"Gift", "Cart.add", "Gift.wrap"},
+        "twice": {"Gift", "Cart.twice", "Gift.save"},
+        "later": {"Gift", "Cart.later", "Gift.save"},
+        "cart": {"Cart", "Cart.twice", "Cart.save"},
+    }
+
+
+@pytest.mark.parametrize("name", ["a.js", "a.ts"])
+def test_a_function_returns_what_a_variable_holds_at_its_return(tmp_path: Path, name: str) -> None:
+    """Each expectation is what Node runs."""
+    makers = {
+        "plain": ("let x = new Shop(); x = new Order(); return x", "Order"),
+        "after": ("let x = new Shop(); return x; x = new Order()", "Shop"),
+        "empty": ("let x; x = new Order(); return x", "Order"),
+        "both": ("let x = new Shop(); if (f) { x = new Order() } else { x = new Order() } return x", "Order"),
+        "thrown": ("let x = new Shop(); if (f) { x = new Order(); throw 1 } return x", "Shop"),
+        "block": ("let x = new Shop(); { let x = new Order(); x.next() } return x", "Shop"),
+        "value": ("let x = new Shop(); return (x = new Order())", "Order"),
+        "inside": ("const Shop = Order; function go() { return new Shop() } return go()", "Order"),
+        "around": ("let x = new Shop(); x = new Order(); const go = () => x; return go()", "Order"),
+        "branch": ("let x = new Shop(); if (f) x = new Order(); return x", ""),
+        "loop": ("let x = new Shop(); for (let i = 0; i < f; i++) x = new Order(); return x", ""),
+        "early": ("let x = new Shop(); if (f) return x; x = new Order(); return x", ""),
+        "called": ("let x = new Shop(); const go = () => { x = new Order() }; f(go); return x", ""),
+    }
+    code = "class Shop { save() {} }\nclass Order { save() {} next() {} }\n"
+    code += "".join(f"function {k}(f) {{ {body} }}\nfunction use_{k}(f) {{ {k}(f).save() }}\n" for k, (body, _) in makers.items())
+    sure, possible = (
+        {k[4:]: {u for u in v if u.endswith(".save")} for k, v in _calls(tmp_path / str(s), {name: code}, name, sure=s).items() if k[:4] == "use_"}
+        for s in (True, False)
+    )
+    assert {k: v for k, v in sure.items() if v} == {k: {f"{runs}.save"} for k, (_, runs) in makers.items() if runs}
+    assert possible == {k: {"Shop.save", "Order.save"} for k, (_, runs) in makers.items() if not runs}
+
+
 def test_a_member_taken_out_of_an_object_is_still_that_function(tmp_path: Path) -> None:
     files = {
         "lib.ts": """export function other() { return 9 }
@@ -1705,6 +1881,7 @@ export function renamed({ make: made = () => 1 }: Options) { made() }
         ("apart", True): {"book.stamp", "book.seal", "book.inner.deep"},
         ("named", True): {"book.stamp", "Box", "Box.go", "Box.of"},
         ("surely", True): {"book.stamp"},
+        ("changed", True): {"other"},
         ("given", False): {"Options.make"},
         ("renamed", False): {"Options.make"},
         ("module", True): {"book.seal"},
@@ -1945,16 +2122,20 @@ export const append = add
 export const Line = Row
 export class Sub extends Line { size() { return this.width() } }
 export const typed: () => void = insert
+export const casted = insert as unknown as () => void
+export let loose: () => void = insert
 export let changing = insert
 changing = () => {}
 """,
         "use.ts": """import * as one from "./one"
-import { add, append, changing, Line, typed } from "./one"
+import { add, append, casted, changing, Line, loose, typed } from "./one"
 export function second() { add() }
 export function third() { append() }
 export function space() { one.add() }
 export function built() { return new Line() }
 export function declared() { typed() }
+export function cast() { casted() }
+export function held() { loose() }
 export function changed() { changing() }
 """,
     }
@@ -1965,11 +2146,12 @@ export function changed() { changing() }
             links[e.type].setdefault(e.source_id.split(":")[1], set()).add(e.target_id.split(":")[1])
     insert = {"insert"}
     assert links[EdgeType.CALLS] == {
-        "second": insert, "third": insert, "space": insert, "built": {"Row"}, "Sub.size": {"Row.width"}, "declared": {"typed"},
+        "second": insert, "third": insert, "space": insert, "built": {"Row"}, "Sub.size": {"Row.width"}, "held": insert,
+        "declared": {"insert", "typed"}, "cast": {"insert", "casted"},  # a constant with a type of its own is what the call names
     }  # fmt: skip
     assert links[EdgeType.REFERENCES] == {
         "second": {"add"}, "third": {"append"}, "space": {"add"}, "built": {"Line"}, "append": {"add"}, "Sub": {"Line"},
-        "add": insert, "typed": insert, "Line": {"Row"},  # what they are made of
+        "add": insert, "typed": insert, "casted": insert, "Line": {"Row"},  # what they are made of
         "one.ts": insert, "changed": insert,  # by the two `let`, which are no symbols
     }  # fmt: skip
     assert not [n.id for n in g.iter_nodes() if n.name in ("add", "append", "Line") and (n.metadata or {}).get("dead_status") == "dead"]
@@ -2703,7 +2885,7 @@ def test_typeof_names_what_is_known_where_it_is_written(tmp_path: Path) -> None:
 export class B { go() {} }
 declare const some: any
 const base = new B()
-function make(): B { return new B() }
+function make() { return new B() }
 export function hidden() { const base = new A(); const next: typeof base = some; next.go() }
 export function given(base: A) { let next: typeof base; next = some; next.go() }
 export function outer() { const next: typeof base = some; next.go() }
@@ -2750,6 +2932,15 @@ export function near(quick: boolean) {
   const apply = (way: typeof walk) => { way.apply(null, ["a"]) }
   go(quick ? walk : ride)
 }
+export function one(to: string) {}
+export function two(to: string) {}
+export function same() { const run: typeof two = one; run("a") }
+export function make() { return new A() }
+export function handed(run: typeof one) { run("a") }
+export function applied(run: typeof one) { run.apply(null, ["a"]) }
+export function taken({ run }: { run: typeof one }) { run("a") }
+export function returned(x: ReturnType<typeof make>) { x.send() }
+handed(two)
 """,
     }
     sure, possible = (_calls(tmp_path / str(s), files, "a.ts", sure=s) for s in (True, False))
@@ -2757,6 +2948,10 @@ export function near(quick: boolean) {
         "narrowed": {"A.send"},
         "merged": {"Twice.send", "Base.base", "Both.own", "Both.more"},
         "near": {"near.go"},
+        "same": {"one"},  # the value says it, not a type that one like it has
+        "make": {"A"},
+        "returned": {"A.send"},
+        "a.ts": {"handed"},
     }
     assert possible == {
         "far": {"A.send"},
@@ -2765,4 +2960,75 @@ export function near(quick: boolean) {
         "twice": {"A.send", "Twice.send"},
         "near.go": {"near.walk"},  # ``typeof walk`` is the type of ride as well
         "near.apply": {"near.walk"},
+        **{name: {"one"} for name in ("handed", "applied", "taken")},  # and that of one is the type of two
+    }
+
+
+@pytest.mark.parametrize("name", ["a.js", "a.ts"])
+def test_the_items_of_a_list_that_is_written_on_the_spot_have_a_type(tmp_path: Path, name: str) -> None:
+    code = """class Shop { save() {} }
+class Order { save() {} }
+const all = new Map([["a", new Shop()]])
+function shops() { return new Shop() }
+function written() { return [shops()].map((s) => s.save()) }
+function joined() { return [...[new Shop()], new Shop()].map((s) => s.save()) }
+function loop() { for (const s of [new Order()]) s.save() }
+function at() { return [new Order()][0].save() }
+function two() { return [new Shop(), new Order()].map((s) => s.save()) }
+function pushed() { const l = [new Shop()]; l.push(new Order()); return l.map((s) => s.save()) }
+"""
+    if name == "a.ts":
+        code += "function values(of: Map<string, Shop>) { return [...of.values()].map((s) => s.save()) }\n"
+    sure, possible = (
+        {k: {u for u in v if u.endswith(".save")} for k, v in _calls(tmp_path / str(s), {name: code}, name, sure=s).items()} for s in (True, False)
+    )
+    shop = {k: {"Shop.save"} for k in ("written", "joined", *(("values",) if name == "a.ts" else ()))}
+    assert {k: v for k, v in sure.items() if v} == {**shop, "loop": {"Order.save"}, "at": {"Order.save"}}
+    assert possible == {"two": {"Shop.save", "Order.save"}, "pushed": {"Shop.save", "Order.save"}}
+
+
+@pytest.mark.parametrize(
+    "loop", ["for (const { n = make() } of all)", "for (let [n = make()] of all)", "for (const { n: { m = make() } } of all)"]
+)
+def test_a_default_value_in_the_pattern_of_a_loop_is_called(tmp_path: Path, loop: str) -> None:
+    code = f"function make() {{ return 1 }}\nexport function run(all: any[]) {{ {loop} {{}} }}\n"
+    assert _calls(tmp_path, {"a.ts": code}, "a.ts") == {"run": {"make"}}
+
+
+@pytest.mark.parametrize("keyword", ["const", "let", "export const"])
+def test_a_pattern_with_a_written_type_at_the_top_of_a_file(tmp_path: Path, keyword: str) -> None:
+    code = f"""class Shop {{ save() {{}} }}
+{keyword} {{ shop, other: named }}: {{ shop: Shop; other: Shop }} = JSON.parse("")
+export function one() {{ shop.save() }}
+export function two() {{ named.save() }}
+"""
+    assert _calls(tmp_path, {"a.ts": code}, "a.ts") == {"one": {"Shop.save"}, "two": {"Shop.save"}}
+
+
+def test_a_constant_that_a_call_made_is_called_and_so_is_the_function_that_it_holds(tmp_path: Path) -> None:
+    files = {
+        "make.ts": """export function throttle(fn: any) { const ret = () => { fn() }; return ret }
+export const draw_later = throttle(() => {})
+export const book = { seal() {} }
+export const seal = book.seal
+""",
+        "use.tsx": """import { draw_later, seal } from "./make"
+export function use() { draw_later(); seal() }
+const wrap = (name: string) => { const Inner = () => <b/>; return Inner }
+export const Dialog = wrap("d")
+export const Page = () => <Dialog />
+""",
+    }
+    links = {
+        (e.source_id.split(":")[1], e.type, e.target_id.split(":")[1])
+        for e in build_graph(tmp_path, files).iter_edges()
+        if e.source_id.split(":")[1] in ("use", "Page") and e.type in (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.REFERENCES)
+    }
+    assert links == {
+        ("use", EdgeType.CALLS, "draw_later"),
+        ("use", EdgeType.CALLS, "throttle.ret"),
+        ("use", EdgeType.CALLS, "book.seal"),
+        ("use", EdgeType.REFERENCES, "seal"),  # only another name of that function
+        ("Page", EdgeType.RENDERS, "Dialog"),
+        ("Page", EdgeType.RENDERS, "wrap.Inner"),
     }
