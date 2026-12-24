@@ -946,6 +946,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Builds and updates look for dead code faster.** Every script, workflow and YAML file was taken apart to see whether it starts a Python
+  program, also those that name none, and a whole Python file was parsed to look at one of its decorators.
 - A build of a Python project with tests parses fewer files a second time: whether `@property` or another decorator is a fixture by another name
   is seen from the text of the file. The graph is the same.
 - **An update after a Python edit reads fewer files again.** The possible links from a call on a base class to the methods of its subclasses are
