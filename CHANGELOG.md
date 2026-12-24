@@ -1264,6 +1264,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`impact` of a name with very many symbols answers at once.** The answer is the list of these symbols, for all of them have no room in one. Before that was
+  known, the files were searched for the lines that no link explains, for one symbol after the other, and what was found was thrown away: 1.5 seconds
+  for a name of 15 methods in a Go project.
 - **An edit in a TypeScript or JavaScript project is answered sooner.** After an edit an update traced every file again that imports the
   edited one, directly or through others. Now it asks first whether the edited file shows them something else. The inside of a function
   hardly ever does: then only the edited file is read. A review of such a change is ready sooner, too.
