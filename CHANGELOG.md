@@ -327,6 +327,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **No test is given the folder of the one before it.** A question in a test could be answered from the graph of the test before, when the
+  commits of both fell into one second. Nothing changes in how code-intel behaves.
 - **The test of an upgrade in the middle of a question no longer fails on a busy machine.** Its old server ends when it is told to, not after
   a second. Nothing changes in how code-intel behaves.
 - **A function that a TypeScript or JavaScript file hands out in `export default { rawQuery, parse }` has its callers.** After `import db from "./db"`, `db.rawQuery(...)` and
