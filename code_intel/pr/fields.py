@@ -116,17 +116,3 @@ def _new_side(repo: Path, diff: Diff, names: list[str]) -> Iterator[Path]:
         yield root
     finally:
         scratch.remove()
-
-
-def places(entry: dict[str, Any]) -> list[str]:
-    return [f"{ref['file_path']}:{line}" for ref in entry["named_at"] for line in ref["lines"]]
-
-
-def told(entry: dict[str, Any], most: int | None) -> str:
-    """One field in words, with the first *most* places (None: every one)."""
-    at = places(entry)
-    head = f"{entry['class']}.{entry['name']} {entry['change']}: who reads it is not known from the graph"
-    if not at:
-        return f"{head}; no code names it"
-    more = f" (+{len(at) - most} more)" if most is not None and len(at) > most else ""
-    return f"{head}; {len(at)} place{'s' if len(at) > 1 else ''} in code name{'' if len(at) > 1 else 's'} it, unproven: {', '.join(at[:most])}{more}"

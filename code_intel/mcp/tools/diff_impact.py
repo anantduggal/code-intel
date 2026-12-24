@@ -16,7 +16,7 @@ from typing import Any
 
 from code_intel.db import GraphStore
 from code_intel.gitref import BadRef, bad_ref_message
-from code_intel.mcp.formatting import format_places, format_symbol_ref
+from code_intel.mcp.formatting import field_places, format_changed_field, format_places, format_symbol_ref
 from code_intel.mcp.hints import diff_impact_hints
 from code_intel.mcp.scope import ScopeType
 from code_intel.mcp.tools.detect_changes import _get_changed_files
@@ -27,7 +27,6 @@ from code_intel.mcp.tools.impact import (
     surest_first,
 )
 from code_intel.pr.change_impact import Change, dependents, read_change
-from code_intel.pr.fields import places, told
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +86,7 @@ def format_diff_impact(
     logger.info(f"diff_impact completed in {time.perf_counter() - start:.3f}s")
     parts += _report_lines(radius, include)
     if include_hints:
-        found = _tier_total(radius.merged) + sum(len(_places(x)) for x in change.removed.listed) + sum(len(places(f)) for f in change.fields)
+        found = _tier_total(radius.merged) + sum(len(_places(x)) for x in change.removed.listed) + sum(len(field_places(f)) for f in change.fields)
         parts.append(diff_impact_hints(found, len(radius.merged["WILL BREAK"]), bool(change.notes)))
     return "\n".join(parts)
 
@@ -167,10 +166,10 @@ def _field_lines(fields: list[dict[str, Any]], everything: bool) -> list[str]:
     if not fields:
         return []
     most, at = (len(fields), None) if everything else (_MAX_REMOVED, _MAX_PLACES)
-    lines = [f"## Changed fields ({len(fields)})\n", *(f"- {told(f, at)}" for f in fields[:most])]
+    lines = [f"## Changed fields ({len(fields)})\n", *(f"- {format_changed_field(f, at)}" for f in fields[:most])]
     if len(fields) > most:
         lines.append(f"- … and {len(fields) - most} more fields")
-    if len(fields) > most or (at is not None and any(len(places(f)) > at for f in fields)):
+    if len(fields) > most or (at is not None and any(len(field_places(f)) > at for f in fields)):
         lines += ["", '… every field and place: `include=["all"]`']
     return [*lines, ""]
 

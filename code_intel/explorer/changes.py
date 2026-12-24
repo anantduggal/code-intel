@@ -13,6 +13,7 @@ from typing import Any
 
 from code_intel.db import GraphStore
 from code_intel.gitref import BadRef, bad_ref_message
+from code_intel.mcp.formatting import format_changed_field
 from code_intel.mcp.tools.detect_changes import (
     _get_changed_files,
     _is_graph_file,
@@ -20,7 +21,6 @@ from code_intel.mcp.tools.detect_changes import (
 from code_intel.mcp.tools.diff_impact import tiers_of
 from code_intel.mcp.tools.impact import _TIER_ORDER
 from code_intel.pr.change_impact import dependents, read_change
-from code_intel.pr.fields import told
 
 # The page draws at most this many of each list; counts stay complete. Same cap as the impact overlay.
 CHANGES_MAX_SYMBOLS = 2000
@@ -62,7 +62,7 @@ def changes_payload(adapter: GraphStore, repo_path: str, ref: str | None, max_de
         "affected": affected[:CHANGES_MAX_SYMBOLS],
         "removed": [x for x in change.removed.listed if x["referenced_by"] or x["rebound"] or x["unclear"]],
         "fields": change.fields,
-        "notes": [*change.notes, *(told(f, PLACES_PER_FIELD) for f in change.fields)],
+        "notes": [*change.notes, *(format_changed_field(f, PLACES_PER_FIELD) for f in change.fields)],
     }
 
 

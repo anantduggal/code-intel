@@ -109,3 +109,17 @@ def stable_key(sym: dict) -> tuple:
         sym.get("id") or sym.get("name") or "",
     )
 
+
+def field_places(entry: Mapping[str, Any]) -> list[str]:
+    """Where code names a changed field (an entry of ``pr.fields.changed_fields``)."""
+    return [f"{ref['file_path']}:{line}" for ref in entry["named_at"] for line in ref["lines"]]
+
+
+def format_changed_field(entry: Mapping[str, Any], most: int | None) -> str:
+    """One changed field in words, with the first *most* places (None: every one)."""
+    at = field_places(entry)
+    head = f"{entry['class']}.{entry['name']} {entry['change']}: who reads it is not known from the graph"
+    if not at:
+        return f"{head}; no code names it"
+    more = f" (+{len(at) - most} more)" if most is not None and len(at) > most else ""
+    return f"{head}; {len(at)} place{'s' if len(at) > 1 else ''} in code name{'' if len(at) > 1 else 's'} it, unproven: {', '.join(at[:most])}{more}"
