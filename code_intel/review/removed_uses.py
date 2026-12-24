@@ -31,6 +31,7 @@ from typing import Any, Protocol, TypeAlias
 from code_intel.constants import NodeKind
 from code_intel.db import LINKS
 from code_intel.models import Node
+from code_intel.review.bound_again import lines_bound_again
 from code_intel.review.checks import Index, class_id_of, code_uses, module_file, qual_of
 from code_intel.review.decorated import Decorators, Home, Stands
 from code_intel.review.linemap import Diff
@@ -183,13 +184,27 @@ def removed_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Node]
 
 
 def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
-    """The uses left of each *removed* definition, by its id. Dunder methods are used without being named, and a
-    function defined in another is used only there: neither is looked for."""
-    wanted = [n for n in removed if not is_dunder(n.name) and not (n.kind == NodeKind.FUNCTION and "." in qual_of(n.id))]
+    """The uses left of each *removed* definition, by its id. Dunder methods are used without being named: they are not looked for.
+    A function defined in another is used only there, and of its uses only those are named that surely have found something else."""
+    named = [n for n in removed if not is_dunder(n.name)]
+    inner = [n for n in named if n.kind == NodeKind.FUNCTION and "." in qual_of(n.id)]
+    bound = {n.id: found for n in inner if (found := _bound_again(head, n))}
+    wanted = [n for n in named if n not in inner]
     if not wanted:
-        return {}
+        return bound
     hits = head.side.lines_with(sorted({n.name for n in wanted}))
-    return {n.id: _uses_of(head, n, _related(hits.get(n.name, {}), n, head.text)) for n in wanted if class_id_of(n) not in head.gone}
+    return bound | {
+        n.id: _uses_of(head, n, _related(hits.get(n.name, {}), n, head.text)) for n in wanted if class_id_of(n) not in head.gone
+    }
+
+
+def _bound_again(head: _Head, gone: Node) -> list[Use]:
+    home = head.moved.get(gone.file_path, gone.file_path)
+    module = head.module(home) if is_python(gone) and home in head.files else None
+    if module is None:
+        return []
+    lines = lines_bound_again(module, qual_of(gone.id).rpartition(".")[0], gone.name, lambda by, name: head.is_no_function(home, by, name))
+    return [Use(home, line, Verdict.FOUND) for line in sorted(lines)]
 
 
 def is_dunder(name: str) -> bool:
@@ -602,6 +617,27 @@ class _Head:
             (p for p in (f"{folder.parent}/{name}.py", f"{folder.parent}/{name}/__init__.py") if p in self.files or p in self._deleted),
             None,
         )
+
+    def is_no_function(self, path: str, by: Import, attribute: str = "", seen: frozenset[tuple[str, str]] = frozenset()) -> bool:
+        """What an import in the file at *path* names, or an *attribute* of it, is known to be nothing that can be called: a module or a
+        constant. Of the standard library, only of what this program has loaded itself. *seen*: the names that led here; files that
+        import one from each other say nothing of it."""
+        names = [n for n in (by.name, attribute) if n]
+        there = self.resolve_module(path, by.module)
+        while there is not None and names and (inner := self._submodule(there, names[0])) is not None:
+            there, names = inner, names[1:]
+        if not names:
+            return True
+        if there is None:
+            found: object = sys.modules.get(by.module) if by.module.partition(".")[0] in sys.stdlib_module_names else None
+            for name in names:
+                found = getattr(found, name, None)
+            return found is not None and not callable(found)
+        module = self.module(there)
+        bound = module.bound_in(module.tree).get(names[0], []) if module is not None else []
+        if module is not None and len(names) == len(bound) == 1 and (further := bound[0]) is not None:
+            return (there, names[0]) not in seen and self.is_no_function(there, further, seen=seen | {(there, names[0])})
+        return module is not None and len(names) == 1 and bound != [] and names[0] not in module.defined
 
     # -- what stands around a use
 
