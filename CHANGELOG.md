@@ -339,6 +339,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a type that a glob inside a function brings in is the one Rust means.** In `fn total() { use model::*; let p: Pt = load(); p.show() }`
+  the call of `show` had no link, and where the module has a `Pt` of its own, it led to that one's `show`, which never runs there. A `use` in a
+  function now holds in the block it is written in.
 - **A Go project whose type names stand for each other on two systems can be built.** With `type Shop Rate` in a file for Linux and
   `type Rate Shop` in one for Windows, `code-intel build` ended with "maximum recursion depth exceeded" and wrote no graph.
 - **`code-intel dead` no longer calls what only a configuration names confirmed dead:** the `globalSetup` of Jest in `package.json` or a JSON
