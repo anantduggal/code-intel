@@ -255,6 +255,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a file with very many imports in functions no longer takes long.** 1,000 functions that each import one name took 14 s to
+  build and take 0.3 s now; the time grew with the third power of their number.
 - **Python: `import shop` and then `shop.auth.Token` finds the class, also where the package never names `auth`.** Python puts a module there
   when a file loads it, as `requests.auth` after `import requests`. Calls, base classes and types written so have links now, where a file of the
   repository loads the module.
