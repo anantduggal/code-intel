@@ -163,6 +163,93 @@ def test_other_projects_and_written_paths_are_as_before(tmp_path: Path) -> None:
     assert _leads_to(tmp_path / "referred", {**referred, **sources}, "a.ts", "$lib/shop") == ["own/shop.ts"]
 
 
+PATH = 'import { resolve } from "node:path"\nimport path from "path"\nimport { createResolver } from "@nuxt/kit"\nimport { LIB, base } from "./settings"\n'
+SOURCES = dict.fromkeys(["shop.ts", "app/shop.ts", "client/shop.ts", "src/shop.ts", "src/lib/shop.ts", "code/shop.ts", "code/lib/shop.ts"])
+
+
+@pytest.mark.parametrize(
+    ("config", "leads"),
+    [
+        ("{ srcDir: resolve(__dirname, 'client') }", "client/shop.ts"),
+        ("{ srcDir: path.join(__dirname, 'client') }", "client/shop.ts"),
+        ("{ srcDir: resolve(import.meta.dirname, './client') }", "client/shop.ts"),
+        ("{ srcDir: createResolver(import.meta.url).resolve('./client') }", "client/shop.ts"),
+        ("{ srcDir: CLIENT }", "client/shop.ts"),
+        ("{ srcDir }", "client/shop.ts"),
+        ("{ ...own, ssr: false }", "client/shop.ts"),
+        ("{ ...base, srcDir: 'client', alias: {} }", "client/shop.ts"),
+        ("{ alias: { '~': resolve(__dirname, 'client') } }", "client/shop.ts"),
+        ("{ alias: { '~': './code', '~': './client' } }", "client/shop.ts"),
+        # what is set and cannot be read is not the default
+        ("{ srcDir: LIB }", None),
+        ("{ srcDir: process.env.SRC }", None),
+        ("{ srcDir: 'client', ...base }", None),
+        ("{ ...base }", None),
+        ("{ ...base, srcDir: 'client' }", None),  # an ``alias`` of the base may move it
+        ("{ alias: { '~': LIB } }", None),
+        ("{ alias: { ...base } }", None),
+        ("{ alias: base }", None),
+        ("base", None),
+    ],
+)
+def test_a_setting_that_cannot_be_read_is_not_the_default(tmp_path: Path, config: str, leads: str | None) -> None:
+    own = "const CLIENT = './client'\nconst srcDir = CLIENT\nconst own = { srcDir }\n"
+    nuxt = {"package.json": NUXT_4, "nuxt.config.ts": f"{PATH}{own}export default defineNuxtConfig({config})\n", **SOURCES}
+    assert _leads_to(tmp_path, nuxt, "server/a.ts", "~/shop") == [leads]
+
+
+@pytest.mark.parametrize(
+    ("kit", "leads"),
+    [
+        ("{ files: { lib: resolve('code') } }", "code/shop.ts"),
+        ("{ files: { src: path.resolve(__dirname, 'code') } }", "code/lib/shop.ts"),
+        ("{ alias: { $lib: './code' } }", "code/shop.ts"),
+        ("{ files: { lib: LIB } }", None),
+        ("{ files: { src: LIB } }", None),
+        ("{ files: { ...base } }", None),
+        ("{ files: { src: LIB, lib: 'code' } }", "code/shop.ts"),
+        ("{ alias: { $lib: LIB } }", None),
+        ("{ ...base }", None),
+        ("base", None),
+    ],
+)
+def test_nor_in_sveltekit(tmp_path: Path, kit: str, leads: str | None) -> None:
+    files = {"package.json": KIT, "svelte.config.js": f"{PATH}export default {{ kit: {kit} }}\n", **SOURCES}
+    assert _leads_to(tmp_path, files, "src/routes/a.ts", "$lib/shop") == [leads]
+
+
+def test_a_function_of_the_file_that_is_called_resolve_is_another_one(tmp_path: Path) -> None:
+    config = "function resolve(name) { return 'client' }\nexport default defineNuxtConfig({ srcDir: resolve('code') })\n"
+    assert _leads_to(tmp_path, {"package.json": NUXT_4, "nuxt.config.ts": config, **SOURCES}, "server/a.ts", "~/shop") == [None]
+
+
+@pytest.mark.parametrize("main", ["{}", "{ experimental: { localLayerAliases: false } }"])
+def test_a_layer_of_nuxt_has_its_own_sources(tmp_path: Path, main: str) -> None:
+    """https://nuxt.com/docs/4.x/guide/going-further/experimental-features#locallayeraliases"""
+    files = {
+        "package.json": NUXT_4,
+        "nuxt.config.ts": f"export default defineNuxtConfig({main})\n",
+        "layers/base/nuxt.config.ts": "export default defineNuxtConfig({})\n",
+        "playground/nuxt.config.ts": "export default defineNuxtConfig({ extends: ['..'] })\n",
+        **dict.fromkeys(["app/fmt.ts", "fmt.ts", "shared/x.ts", "layers/base/app/fmt.ts", "layers/base/fmt.ts", "layers/base/shared/x.ts"]),
+        **dict.fromkeys(["playground/app/fmt.ts", "playground/shared/x.ts"]),
+    }
+    names = ("~/fmt", "@/fmt", "~~/fmt", "#shared/x")
+    layer = "layers/base/" if main == "{}" else ""
+    assert _leads_to(tmp_path, files, "layers/base/app/a.ts", *names) == [
+        f"{layer}app/fmt.ts", f"{layer}app/fmt.ts", f"{layer}fmt.ts", "shared/x.ts",
+    ]  # fmt: skip
+    assert _leads_to(tmp_path, files, "app/a.ts", *names) == ["app/fmt.ts", "app/fmt.ts", "fmt.ts", "shared/x.ts"]
+    assert _leads_to(tmp_path, files, "playground/app/a.ts", "~/fmt", "#shared/x") == ["playground/app/fmt.ts", "playground/shared/x.ts"]
+
+
+def test_a_version_or_a_lock_file_that_nobody_would_write_ends_no_build(tmp_path: Path) -> None:
+    deep = '{"packages":' * 100_000 + "{}" + "}" * 100_000
+    for number, wanted in enumerate(["9" * 5000, "latest"]):
+        files = {"package.json": {"dependencies": {"nuxt": wanted}}, "package-lock.json": deep, "app/shop.ts": None}
+        assert _leads_to(tmp_path / str(number), files, "server/a.ts", "~/shop") == ["app/shop.ts"]
+
+
 @pytest.mark.parametrize("framework", ["SvelteKit", "Nuxt"])
 def test_what_a_page_of_a_fresh_clone_calls_has_a_caller(tmp_path: Path, framework: str) -> None:
     shop = "export function money() {}\nexport function loaded() {}\nexport function unused() {}\n"

@@ -38,7 +38,7 @@ from pipeline.api_client_mapper import place_requests
 from pipeline.languages import ts_builtins as builtin
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch
 from pipeline.languages.ts_given import Given
-from pipeline.languages.ts_kept import given_to, is_svelte, kept, opened
+from pipeline.languages.ts_kept import given_to, is_svelte, kept, of_store, opened
 from pipeline.languages.ts_loads import Loads
 from pipeline.languages.ts_requests import Requests
 from pipeline.overrides import OUTSIDE_BASES
@@ -2165,6 +2165,11 @@ class _Walker:
         found = flow.at(name) if flow is not None else None
         return local if flow is None or found is None else self.held(flow, found) or _UNKNOWN
 
+    @staticmethod
+    def or_another(ty: Any) -> Any:
+        """This type, or one that nobody knows."""
+        return _agreed([ty, None])
+
     def of_file(self, name: Any) -> Any:
         """The type of a name that is not bound around the place that reads it."""
         bound = self.tr.bind_module_name(self.m, _text(name))
@@ -2740,10 +2745,11 @@ class _Walker:
             if local is not None:
                 return None if local is _UNKNOWN else local
             if (store := self.store_of(expr)) is not None:
-                return opened(self.tr.value_ty(store), "store")
+                return of_store(self.tr.value_ty(store))
             ty = self.of_file(expr)
             if self.in_markup(expr):
-                return self.member_ty(self.tr.given_to(self.m), _text(expr)) if ty is None else opened(ty)
+                is_given = ty is None and self.tr.bind_module_name(self.m, _text(expr)) is None  # no name of the script: a property
+                return self.member_ty(self.tr.given_to(self.m), _text(expr)) if is_given else opened(ty)
             return self.tr.after_writes(self.m, self.m.tree.root_node, _text(expr), ty)  # this file may put another function there
         if t == "new_expression":
             ctor = expr.child_by_field_name("constructor")
