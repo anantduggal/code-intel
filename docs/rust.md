@@ -18,8 +18,8 @@ Qualified names are Rust paths with the crate name: `mini_redis::db::Db::get`, `
 **Uses of a type.** A function that builds a struct or an enum of the project (`Twig { .. }`, `Leaf(1)`, `.map(Leaf)`, a unit struct,
 a variant), or takes one apart in a pattern, has a `USES_TYPE` link to it. `metadata.source_line` is the first line, `metadata.places` holds
 all of them when there are several, and `metadata.built` those that build a value. A type that is only named, as in `fn f(t: &Twig)` or
-`schema_for!(Twig)`, has no link. Nor has a place in a macro that stands outside a function (`thread_local! { .. }`) or in the body of a
-`macro_rules!`.
+`schema_for!(Twig)`, has no link. Nor has a place in a macro that stands outside a function (`thread_local! { .. }`). In the body of a
+`macro_rules!` the macro is the user, and the name is looked up where the macro is used; where nobody uses it, the link is possible only.
 
 ## How the crate and module structure is found
 
@@ -49,6 +49,10 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
 - **Types come from the code around the call:** `self`, parameter and `let` types, struct literals, return types
   (through `?`, `.await`, `unwrap`, Option/Result combinators), fields, and `for` / `if let` / `match` / closure
   bindings. References, `Box`/`Rc`/`Arc`, lock guards and `impl Deref` are followed to the inner type.
+- **A parameter's pattern is read as a `let`'s,** with the type beside it: `(key, app): (Key, App)`, `Pair { a, .. }: Pair`,
+  `State(app): State<App>`. Where `State` is a type of another crate, its field is not known. One with one type argument, taken apart
+  into one part, most likely holds that argument, so a call on `app`, and on what comes from it, is possible (0.6), with
+  `metadata.receiver = "likely"`.
 - **An empty container takes its types from what is put in it:** after `let mut v = vec![]` (or `Vec::new()`,
   `BTreeMap::new()`, `HashSet::new()`), the first `v.push(x)`, `insert(..)` or `entry(k)` gives the element, key and
   value types, as rust-analyzer infers them, so `v.iter()` and closures over the elements resolve further down.
@@ -69,6 +73,8 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   `impact` and `trace` of an impl's method show it as possible, in one step, also when only one impl is known: a macro,
   an impl for a type parameter or another crate can add one. `metadata.dispatches` and `dispatches_open` mark the
   trait's method.
+- **What a method of a generic type gives** is read with the arguments of the type that has the method, at the end of the way through
+  pointers and `Deref`: `Arc<Registry<User>>`'s `first()` gives a `User`.
 - **Function items** can receive methods from blanket implementations constrained by a callable
   trait and from traits that extend those implementations. The receiver must resolve to a function
   and the argument count must match. A unique visible candidate stays possible (0.5) because

@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from code_intel.review.linemap import Diff, FileDiff, git_diff
+from pipeline.languages.of_file import is_python_text, suffix
 
 #: A function named in code form in an issue's text: backticked (`name`, `x.name`, `name(...)`), after a dot (x.name),
 #: or called: name(...).
@@ -114,9 +115,12 @@ class Anchors:
     def __init__(self, diff: Diff, read_head: Callable[[str], str | None]):
         self.changes = {fd.new_path: change_of(fd) for fd in diff.files if fd.new_path}
         self.funcs: dict[str, list[Function]] = {}
+        self._python = {path for path in self.changes if is_python_text(path, "")}  # and those whose text says so, below
         for path in self.changes:
-            source = read_head(path) if path.endswith(".py") else None
-            self.funcs[path] = functions(path, source) if source else []
+            source = read_head(path) if suffix(path) in ("", ".py") else None
+            if source and is_python_text(path, source):
+                self._python.add(path)
+            self.funcs[path] = functions(path, source) if source and path in self._python else []
         #: the changed functions of the whole change: those holding a changed line
         self.changed_funcs = [f for path, fs in self.funcs.items() for f in fs if self._lines_in(f)]
 
@@ -158,7 +162,7 @@ class Anchors:
             return _with_bites(issue)
         if f := self._enclosing(path, line):
             rule, to = "enclosing", min(self._lines_in(f), key=lambda ln: (abs(ln - line), ln))
-        elif path.endswith(".py") and (f := self._cited(issue, path)):
+        elif (path in self._python or is_python_text(path, "")) and (f := self._cited(issue, path)):
             rule, to = "cited", self._lines_in(f)[0]
         else:
             return issue

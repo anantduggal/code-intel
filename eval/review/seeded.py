@@ -44,7 +44,7 @@ from code_intel.review.checks import (
 from code_intel.review.engine import review, review_snapshots
 from code_intel.review.linemap import diff_texts
 from code_intel.review.pack import pack_context
-from code_intel.review.snapshot import SnapshotBuilder, git, resolve_ref
+from code_intel.review.snapshot import SnapshotBuilder, git, laid_out, resolve_ref, review_cache
 
 KINDS = ("signature", "delete", "rename", "invert", "unreachable")
 _NEW_PARAMS = ("strict", "timeout", "encoding", "limit", "context", "mode", "verbose", "retries")
@@ -306,7 +306,7 @@ def run_seeded(repo: Path, commit: str, per_kind: int, seed: int, log=print, hoo
                 head_root = sb.scratch() / f"mut-{kind}-{done}"
                 if head_root.exists():
                     shutil.rmtree(head_root)
-                shutil.copytree(base.root, head_root)
+                shutil.copytree(laid_out(base), head_root)
                 (head_root / n.file_path).write_text(new_src)
                 t = time.perf_counter()
                 head = sb.from_dir(head_root, base.files, label=f"{kind}-{done}")
@@ -338,7 +338,7 @@ def run_seeded(repo: Path, commit: str, per_kind: int, seed: int, log=print, hoo
 def run_clean(repo: Path, commit: str, count: int, log=print, hook=None) -> list[CaseResult]:
     revs = str(git(repo, "rev-list", "--first-parent", f"--max-count={count}", resolve_ref(repo, commit))).split()
     results = []
-    cache = repo / ".code-intel" / "review-cache"
+    cache = review_cache(repo)
     for sha in revs:
         parents = str(git(repo, "rev-list", "--parents", "-n", "1", sha)).split()
         if len(parents) < 2:

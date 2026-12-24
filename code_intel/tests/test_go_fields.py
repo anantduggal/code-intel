@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.constants import EdgeType
+from code_intel.constants import MAY_RUN, EdgeType
+from code_intel.graph import places_of
 from code_intel.tests.go_fixture import RecordingGraph, link_module
 
 pytest.importorskip("tree_sitter_go")
@@ -69,6 +70,10 @@ DOES = {
     "a literal in a literal": ("_ = Till{base: base{n: 1}}", {"writes Till.base", "writes base.n"}),
     "a field of what is embedded, in a literal": ("_ = Till{n: 1}", {"writes base.n"}),
     "of what a struct without a name embeds": ("var x struct{ Till }; x.count = x.n", {"writes Till.count", "reads base.n"}),
+    "a struct of another type": ("_ = base(struct{ n int }{limit})", {"reads limit", "writes base.n"}),
+    "no struct at all": ("_ = (*base)(nil)", set()),
+    "a struct with the same fields": ("_ = cash(t.base)", {"reads Till.base"}),
+    "a struct of its own type": ("_ = base(t.base)", {"reads Till.base"}),
     "a constant as a key": ("_ = map[int]int{limit: 1}", {"reads limit"}),
     "a constant as a length": ("var a [limit]int; _ = a", {"reads limit"}),
     "a function in an entry that is called": ("t.all[t.count](1)", {"reads Till.all", "reads Till.count"}),
@@ -102,6 +107,85 @@ def test_what_a_link_says(tmp_path: Path) -> None:
     link = used(link_module(tmp_path, {"a.go": code}))["writes Till.count"]
     assert link["lines"] == [18, 19, 20, 21] and link["sure"] == 1.0 and link["resolution_tier"] == "field"
     assert link["values"] == [[18, "4"], [19, "limit + 1"], [20, "t.count += 2"], [21, "4"]]
+
+
+#: The body of `use(t *Till, l []Till, c cash)`, whose first line is the ninth of its file, and where each name is said to stand.
+STANDS: dict[str, tuple[str, dict[str, list[list[object]]]]] = {
+    "twice on a line": ("_ = t.count + t.count", {"reads Till.count": [[4, 7], [4, 17]]}),
+    "behind an accent": ('_, _ = "é", t.count', {"reads Till.count": [[4, 15]]}),
+    "of what is embedded": ("_ = t.base.n", {"reads Till.base": [[4, 7]], "reads base.n": [[4, 12]]}),
+    "over two lines, the first with the word in a text": ('_ = pick("count").\n\t\tcount', {"reads Till.count": [[5, 2]]}),
+    "a constant of the package": ("_ = limit", {"reads limit": [[4, 5]]}),
+    "set and read on a line": (
+        "t.count, t.sold = t.sold, 1",
+        {"writes Till.count": [[4, 3]], "writes Till.sold": [[4, 12]], "reads Till.sold": [[4, 21]]},
+    ),
+    "a literal": ("_ = Till{count: 4}", {"writes Till.count": [[4, 10]]}),
+    "a literal by position names nothing": ("_ = base{4}", {"writes base.n": [[4]]}),
+    "nor does a struct of another type": ("_ = cash(struct{ n int }{4}).n", {"writes base.n": [[4]], "reads base.n": [[4, 30]]}),
+    "one place sure, one possible": (
+        "t.count = 1\n\t_ = &t.count",
+        {"writes Till.count": [[4, 3], [5, 8, MAY_RUN]], "reads Till.count": [[5, 8]]},
+    ),
+}
+
+
+@pytest.mark.parametrize("name", STANDS)
+def test_where_the_name_stands(tmp_path: Path, name: str) -> None:
+    body, places = STANDS[name]
+    use = f"package shop\nfunc pick(s string) *Till {{ return nil }}\nfunc use(t *Till, l []Till, c cash) {{\n\t{body}\n}}\n"
+    graph = link_module(tmp_path, {"shop.go": SHOP, "a.go": use})
+    assert {what: said["places"] for what, said in used(graph).items()} == places
+
+
+def test_a_name_that_is_a_field_in_one_build_and_a_method_in_another(tmp_path: Path) -> None:
+    """Two links to the same word, and neither is sure."""
+    files = {
+        "a_linux.go": "package shop\ntype Box struct{ price func(int) int }\n",
+        "a_windows.go": "package shop\ntype inner struct{}\nfunc (inner) price(n int) int { return n }\ntype Box struct{ inner }\n",
+        "a.go": "package shop\nfunc use(b Box) int { return b.price(2) }\n",
+    }
+    graph = link_module(tmp_path, files)
+    links = {
+        (e.type, e.target_id.split(":")[1]): (places_of(e.metadata), e.confidence)
+        for e in graph.added
+        if e.source_id == "a.go:use:Function"
+    }
+    assert links[READS, "Box.price"][0] == [[2, 31]] == links[EdgeType.CALLS, "inner.price"][0]
+    assert links[READS, "Box.price"][1] < 1 and links[EdgeType.CALLS, "inner.price"][1] < 1
+
+
+@pytest.mark.parametrize(
+    ("elsewhere", "sure"),
+    [
+        ("type Box struct{}\n", True),  # which does not compile the line
+        ("type inner struct{ price int }\ntype Box struct{ inner }\n", False),
+        ("type inner struct{}\nfunc (inner) price() int { return 1 }\ntype Box struct{ inner }\n", False),
+        ("type Box struct{ price int }\n", False),  # two fields, one for each system
+    ],
+)
+@pytest.mark.parametrize("user", ["a.go", "a_use_linux.go"])
+def test_a_field_of_one_system_is_certain_unless_the_name_is_something_else_in_another(
+    tmp_path: Path, elsewhere: str, sure: bool, user: str
+) -> None:
+    files = {
+        "box_linux.go": "package shop\ntype Box struct{ price int }\n",
+        "box_windows.go": "package shop\n" + elsewhere,
+        user: "package shop\nfunc use(b Box) int { return b.price }\n",
+    }
+    graph = link_module(tmp_path, files)
+    [link] = [e for e in graph.added if e.type == READS and e.target_id == "box_linux.go:Box.price:Field"]
+    assert link.confidence == (1.0 if sure or user != "a.go" else MAY_RUN)
+
+
+def test_a_stub_for_builds_without_cgo_takes_nothing_away(tmp_path: Path) -> None:
+    files = {
+        "box.go": "//go:build cgo\n\npackage shop\ntype Box struct{ price int }\n",
+        "box_stub.go": "//go:build !cgo\n\npackage shop\ntype Box struct{}\n",
+        "a.go": "package shop\nfunc use(b Box) int { return b.price }\n",
+    }
+    [link] = [e for e in link_module(tmp_path, files).added if e.type == READS]
+    assert (link.target_id, link.confidence) == ("box.go:Box.price:Field", 1.0)
 
 
 def test_a_place_that_is_given_on_may_be_set(tmp_path: Path) -> None:

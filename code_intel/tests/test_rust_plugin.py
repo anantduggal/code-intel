@@ -1274,6 +1274,73 @@ def test_terminal_commands_take_rust_paths(built) -> None:
         assert "Ledger.first_total" in res.output, typed
 
 
+# Each function's calls behind it. `web` is another crate: that `State(app)` of a `State<App>` holds an App is likely and no more (`?`), for a field
+# of `Optional<T>` holds an `Option<T>`, and we do not have it.
+PARAMETERS = """\
+pub struct App; impl App { pub fn db(&self) -> u8 { 1 } pub fn id(&self) -> u8 { 1 } }
+pub struct Key; impl Key { pub fn id(&self) -> u8 { 2 } }
+pub struct State<T>(pub T);
+pub struct Pair { pub a: App, pub k: Key }
+pub enum Way { In(App), Out }
+type Both = (Key, App);
+pub fn plain(app: App) -> u8 { app.db() }  // App.db
+pub fn wrapped(State(app): State<App>) -> u8 { app.db() }  // App.db
+pub fn borrowed(State(app): &State<App>, State(k): &mut State<Key>) -> u8 { app.id() + k.id() }  // App.id Key.id
+pub fn tuple((k, a): (Key, App)) -> u8 { k.id() + a.db() }  // Key.id App.db
+pub fn second((_, a): (Key, App)) -> u8 { a.id() }  // App.id
+pub fn alias((k, _): Both) -> u8 { k.id() }  // Key.id
+pub fn fields(Pair { a, k: key }: Pair) -> u8 { key.id() + a.db() }  // Key.id App.db
+pub fn reference(&(ref k, _): &(Key, App)) -> u8 { k.id() }  // Key.id
+pub fn deep(State((k, Pair { a, .. })): State<(Key, Pair)>) -> u8 { k.id() + a.id() }  // Key.id App.id
+pub fn whole(app @ State(_): State<App>) -> u8 { app.0.db() }  // App.db
+pub fn hidden(k: Key, State(app): State<App>) -> u8 { let app = k; app.id() }  // Key.id
+pub fn in_closure(State(app): State<App>) -> u8 { let f = |n: u8| n + app.db(); f(1) }  // App.db
+impl App { pub fn method(&self, State(k): State<Key>) -> u8 { self.id() + k.id() } }
+pub trait Serves { fn serve(&self, (k, _): (Key, u8)) -> u8 { k.id() } }
+pub fn changed(State(mut app): State<App>) -> u8 { app = App; app.db() }  // App.db
+pub async fn handler(web::State(app): web::State<App>, web::Json(k): web::Json<Key>) -> u8 { app.db() + k.id() }  // App.db? Key.id?
+pub async fn path(web::Path((k, n)): web::Path<(Key, u8)>) -> u8 { k.id() + n }  // Key.id?
+pub async fn shared(web::State(app): web::State<std::sync::Arc<App>>) -> u8 { app.db() }  // App.db?
+pub async fn parts(web::State(Pair { a, .. }): web::State<Pair>) -> u8 { a.db() }  // App.db
+pub async fn variant(web::State(way): web::State<Way>) -> u8 { match way { Way::In(a) => a.db(), Way::Out => 0 } }  // App.db
+pub async fn generic(web::State(State(k)): web::State<State<Key>>) -> u8 { k.id() }  // Key.id?
+pub async fn in_let(all: web::Json<Key>) -> u8 { let web::Json(k) = all; k.id() }  // Key.id?
+pub async fn handed_on(web::State(p): web::State<Pair>) -> u8 { let a = p.a; let b = &a; [b].iter().map(|x| x.db()).sum() }  // App.db?
+pub async fn sure_again(web::State(p): web::State<Pair>, app: App) -> u8 { drop(p); app.db() }  // App.db
+pub async fn both(web::Json(k): web::Json<Key>, own: Key) -> u8 { k.id() + own.id() }  // Key.id
+pub async fn both_again(web::Json(k): web::Json<Key>, own: Key) -> u8 { own.id() + k.id() }  // Key.id
+pub fn inline() -> u8 { web::get(|web::State(app): web::State<App>| async move { app.db() }) }  // App.db?
+pub struct Filter { pub n: u8 } impl Filter { pub fn filter(self, _: u8) -> u8 { self.n } }
+pub async fn optional(web::Optional(q): web::Optional<Filter>) -> Option<Filter> { q.filter(|_| true) }  // Filter.filter?
+pub fn two_arguments(web::Two(k): web::Two<Key, App>) -> u8 { k.id() }  //
+pub fn two_parts(web::Cut(k, _): web::Cut<Key>) -> u8 { k.id() }  //
+pub fn another_name(web::Other(k): web::Named<Key>) -> u8 { k.id() }  //
+"""
+WEB = """
+pub mod web {
+    pub struct State<T>(pub T); pub struct Json<T>(pub T); pub struct Path<T>(pub T);
+    pub struct Optional<T>(pub Option<T>); pub fn get<T>(_: T) -> u8 { 1 }
+    pub struct Two<T, U>(pub T, #[doc(hidden)] pub std::marker::PhantomData<U>); pub struct Cut<T>(pub T, pub u8);
+}
+"""
+
+
+def test_the_names_in_a_parameter_s_pattern_have_their_types(tmp_path: Path) -> None:
+    rustc = shutil.which("rustc")
+    if rustc:  # the lines that name nothing of `web` alone, and the others with a `web` of our own
+        judged = "\n".join(line for line in PARAMETERS.splitlines() if not re.search(r"web::(Two|Other)|fn inline", line))
+        (tmp_path / "judge.rs").write_text(judged + WEB)
+        subprocess.run([rustc, "--edition=2021", "--crate-type=lib", "--emit=metadata", "--out-dir", str(tmp_path), str(tmp_path / "judge.rs")],
+                       check=True, capture_output=True, timeout=60)
+    manifest = '[package]\nname = "parameters"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nweb = "1"\n'
+    graph = build_graph(tmp_path / "repo", {"Cargo.toml": manifest, "src/lib.rs": PARAMETERS})
+    expected = {m[1]: set(m[2].split()) for m in re.finditer(r"^pub (?:async )?fn (\w+).*//(.*)$", PARAMETERS, re.M)}
+    calls = {(source.split(":")[1], target.split(":")[1] + ("" if edge.confidence == 0.8 else "?" if edge.confidence == 0.6 else str(edge.confidence)))
+             for (source, target), edge in _calls(graph).items()}
+    assert {name: {target for source, target in calls if source == name} for name in expected} == expected
+    assert {("App.method", "Key.id"), ("Serves.serve", "Key.id")} <= calls
+
+
 def test_trace_takes_rust_paths(built) -> None:
     """`code-intel trace Ledger::first_total Cart::total` finds the call path through Rust `::` names."""
     _repo, db, _g = built

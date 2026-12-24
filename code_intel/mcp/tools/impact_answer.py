@@ -29,6 +29,7 @@ from code_intel.mcp.tools.impact import (
     through_text,
     who_reaches,
 )
+from pipeline.languages.of_file import suffix
 from search.symbols import looks_like_test_path
 from search.text_repr import resolve_source_path
 
@@ -58,7 +59,7 @@ def _is_case(sym: dict[str, Any], adapter: Any) -> bool:
     """Whether what stands in test code is itself a test, by the rule of ``tests-for``: a helper, a fixture and a file that
     only imports the code are none."""
     info = NodeInfo(sym["id"], sym["name"], sym["kind"], sym["file_path"] or "", sym["start_line"], None, True)
-    row = adapter.find_node(sym["id"]) if info.file_path.endswith((".rs", ".py")) else None
+    row = adapter.find_node(sym["id"]) if suffix(info.file_path) in ("", ".rs", ".py") else None
     if row is None or not row[DECORATORS]:
         return is_test_case(info, set())
     if info.file_path.endswith(".rs"):

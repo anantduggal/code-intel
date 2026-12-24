@@ -58,7 +58,7 @@ DEPTH = 2  # callers and callees this many hops from a changed symbol count as c
 # or in a test that names it. Anything else is away from the change.
 _ABOUT_CHANGE = ("on a changed line", "from a changed line", "inside changed", "of the change", "names changed")
 _EACH_NOTED = 5  # names of which a check says the same: up to so many have a note each, more have one together
-_SAME_PLACE = 2  # lines: a model claim this close to a graph issue in one file is about the same thing
+SAME_PLACE = 2  # lines: a model claim this close to a graph issue in one file is about the same thing
 
 
 #: With :meth:`Answer.flags_last`, how many of code-intel's own findings stay among the ranked issues.
@@ -95,7 +95,9 @@ class Issue:
     fix_at: list[str] = field(default_factory=list)  # "path:line" where the fix goes, when a detector proves it
     severity: str = UNGRADED
     severity_why: str = ""  # half a sentence: what a person sees, and who brings it about
+    how: str = ""  # how it comes about, from the input to the wrong result: asked for after the search (code_intel.review.after)
     also: list[str] = field(default_factory=list)  # what another answer says of the same failure, with its place and its grade
+    asking: int = field(default=0, repr=False, compare=False)  # which of several answers named it
 
     input_claim: object = field(default=None, repr=False, compare=False)
 
@@ -106,6 +108,7 @@ class Issue:
 
     def to_dict(self) -> dict[str, Any]:
         row = asdict(self)
+        row.pop("asking")
         if self.input_claim is None:
             row.pop("input_claim")
         if not self.side:
@@ -113,7 +116,7 @@ class Issue:
         for cite in row["evidence"]:
             if not cite["side"]:
                 cite.pop("side")
-        for name in ("fix_at", "also"):
+        for name in ("fix_at", "also", "how"):
             if not row[name]:
                 row.pop(name)
         return row
@@ -303,25 +306,30 @@ def as_one(first: Issue, other: Issue) -> Issue:
         shown.also.append(f"{aside.what} ({_place(aside)}, {aside.severity}{fix})")
     shown.also += aside.also
     shown.evidence += [c for c in aside.evidence if c not in shown.evidence]
-    if PROOFS.index(aside.proof) < PROOFS.index(shown.proof):
+    if _shown_by(aside) < _shown_by(shown):
         shown.proof, shown.why = aside.proof, aside.why
-    shown.fix = shown.fix or aside.fix
+    shown.fix, shown.how = shown.fix or aside.fix, shown.how or aside.how
     shown.source = shown.source if shown.source == aside.source else "model+graph"
     return shown
 
 
 def _worst(i: Issue) -> tuple[int, int]:
-    return SEVERITIES.index(i.severity), PROOFS.index(i.proof)
+    return SEVERITIES.index(i.severity), _shown_by(i)
+
+
+def _shown_by(i: Issue) -> int:
+    """How well it is proven, the best first; one that nobody looked at comes last."""
+    return PROOFS.index(i.proof) if i.proof in PROOFS else len(PROOFS)
 
 
 def _on_diff(diff: Diff, path: str, line: int | None) -> bool:
-    """*path*:*line* is on a changed line or within ``_SAME_PLACE + 1`` lines of one, at either side."""
+    """*path*:*line* is on a changed line or within ``SAME_PLACE + 1`` lines of one, at either side."""
     f = diff.by_new().get(path) or diff.by_old().get(path)
     if f is None:
         return False
     if line is None:
         return True
-    near = range(line - _SAME_PLACE - 1, line + _SAME_PLACE + 2)
+    near = range(line - SAME_PLACE - 1, line + SAME_PLACE + 2)
     return any(n in h.added or n in h.removed for h in f.hunks for n in near)
 
 
@@ -414,7 +422,7 @@ def _graph_issue(f: Finding) -> Issue:
 
 def fix_here(issues: list[Issue], report: Report) -> list[Issue]:
     """Where each issue's fix goes, as issues of their own: each ``fix_at`` site outside the change that no issue
-    already holds (within ``_SAME_PLACE`` lines). A review comment on the change says what breaks; this one, at the
+    already holds (within ``SAME_PLACE`` lines). A review comment on the change says what breaks; this one, at the
     importer a removal breaks or the docstring a list now validates, says where to change it."""
     ctx = report.context
     held = [(i.path, i.line or 0) for i in issues if i.side != "LEFT"]  # a fix site is a head line: base lines hold none
@@ -425,7 +433,7 @@ def fix_here(issues: list[Issue], report: Report) -> list[Issue]:
             line = int(number) if number.isdigit() else None
             if not path or line is None or (ctx is not None and ctx.in_diff(path, line)):
                 continue
-            if any(p == path and abs(ln - line) <= _SAME_PLACE for p, ln in held):
+            if any(p == path and abs(ln - line) <= SAME_PLACE for p, ln in held):
                 continue
             held.append((path, line))
             where = Cite("fix", f"where the fix goes for: {issue.what[:160]}", issue.path, issue.line, issue.symbol)
@@ -642,6 +650,7 @@ def _plain(raw: dict[str, Any]) -> Issue:
         str(raw.get("fix", "")),
         str(raw.get("symbol", "")),
         why="plain-model control: no code-intel",
+        side="LEFT" if raw.get("side") == "LEFT" else "",
         severity=said(raw.get("severity")),
         confidence=confidence_of(raw),
     )

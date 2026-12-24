@@ -65,15 +65,62 @@ def parse_go(grammar: Grammar, source: bytes) -> Tree:
     return tree if read == source else grammar.parse(read)
 
 
-_BODY = re.compile(rb"^((?:func\b|\))[^\n]*\{)\n.*?^\}", re.S | re.M)  # of a function, as gofmt sets it: `)` ends a long signature
-_NUMBERS = re.compile(rb"^const \(\n(?:[ \t]*(?://[^\n]*|\w+[ \t]*=[ \t]*(?:[-+]?\d[\w.]*|\"[^\"\n]*\"))?\n)+\)", re.M)
+# What looks like the body of a function, as gofmt sets it, from the line after its brace; `)` ends a long signature.
+_PLAIN = rb"""[^\n"'`/]++|""" + _NO_CODE + rb"""|["'`/]"""  # all but the end of a line
+_BODY = rb"(?:func\b|\))[^\n]*\{[^\n{}]*\n(?P<block>(?:(?!\})(?>(?:" + _PLAIN + rb"|\n(?!\}))*+\n))?+)\}"
+_NUMBERS = rb"(?P<source_file>const \(\n(?:[ \t]*(?://[^\n]*|\w+[ \t]*=[ \t]*(?:[-+]?\d[\w.]*|\"[^\"\n]*\"))?\n)+\))"
+# Up to the next line that may begin one, and that; each is named by the node that it has to stand in.
+_MAY_GO = re.compile(rb"(?:" + _PLAIN + rb"|\n(?!func\b|\)|const \())*+(?:\n(?:" + _BODY + rb"|" + _NUMBERS + rb")?|\Z)", re.S)
+_DECLARES = re.compile(rb"(?>" + _NO_CODE + rb")|\b(type\b(?!\s*\))|interface\b(?!\s*\{\s*\}))", re.S)  # not `x.(type)`
+_COMMENT_OR_TEXT = re.compile(_NO_CODE, re.S)
+_NO_BRACES = bytes(each for each in range(256) if each not in b"{}")
+_AS_BLANK = bytes(each if each == ord("\n") else ord(" ") for each in range(256))
+
+Span = tuple[int, int, str]  # from, to, and the kind of node that it has to stand in
 
 
-def declarations(grammar: Grammar, source: bytes) -> bytes:
-    """A file without what says nothing about types: the bodies of its functions, and lists of constants that are numbers
-    or strings. The whole file where the rest cannot be read."""
-    short = _NUMBERS.sub(b"", _BODY.sub(rb"\1}", source))
-    return source if parse_go(grammar, short).root_node.has_error else short
+def _declares(body: bytes) -> bool:
+    return (b"type" in body or b"interface" in body) and any(word[1] for word in _DECLARES.finditer(body))
+
+
+def _closes_all(code: bytes) -> bool:
+    """Whether each brace of a piece of code has its other one in it, so that the next one closes what was open before."""
+    braces = _COMMENT_OR_TEXT.sub(b" ", code).translate(None, _NO_BRACES)
+    while b"{}" in braces:
+        braces = braces.replace(b"{}", b"")
+    return not braces
+
+
+def declarations(grammar: Grammar, source: bytes, *, own: bool) -> Tree:
+    """The syntax tree of a file with blanks for the bodies of its functions; all else stands where it does in ``source``. ``own``: a
+    file of the project. There a body that declares a type, or an interface with methods, is read; in one of another module it is not,
+    nor are lists of constants that are numbers or strings, which say nothing about types.
+
+    The patterns only propose what may go: of `func rows() []struct {` they take the fields for a body. The tree says whether a blank stands in
+    a block. The text before it is the same, so the brace before it opens that block in the whole file, too, and what is left out closes
+    all that it opens, so the brace after it is the one that ends the block. Where the rest cannot be read, the whole file is."""
+    gone: list[Span] = []
+    for m in _MAY_GO.finditer(source):
+        if (kind := m.lastgroup) is not None and (text_of := m[kind]).strip():
+            if (_closes_all(text_of) and not (own and _declares(text_of))) if kind == "block" else not own:
+                gone.append((*m.span(kind), kind))
+    while gone:
+        root = (tree := grammar.parse(_blanked(source, gone))).root_node
+        if root.has_error:
+            break
+        sure = [span for span in gone if (at := root.named_descendant_for_byte_range(*span[:2])) is not None and at.type == span[2]]
+        if len(sure) == len(gone):
+            return tree
+        gone = sure
+    return parse_go(grammar, source)
+
+
+def _blanked(source: bytes, spans: list[Span]) -> bytes:
+    out, at = [], 0
+    for start, end, _kind in spans:
+        out += source[at:start], source[start:end].translate(_AS_BLANK)
+        at = end
+    return b"".join((*out, source[at:]))
 
 
 def imports_of(root: Node, source: bytes) -> list[tuple[str, str]]:

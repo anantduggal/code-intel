@@ -92,6 +92,24 @@
   build again.
 
 ### Added
+- **A Python program without a file ending is in the graph.** A command such as `bin/ship` that begins with `#!/usr/bin/env python3` was left out: nobody called
+  its functions, and a review did not see an edit of it. Its first line now says what it is written in, also with `uv run --script`, `python3.12` or `pypy3`.
+  - A Python file that is loaded by its path is linked, with or without an ending: `runpy.run_path`, `SourceFileLoader` and
+    `spec_from_file_location`, where the text says the path. Tests of such a program are its callers now. Existing graphs are rebuilt once.
+- **`code-intel review --quick`: a review by Codex that shows the problems sooner.** The model wrote down every function that it
+  walked through and a fix for each problem, and that was most of the wait. With `--quick` it walks them in its head and writes of
+  each problem the place, one sentence, how severe it is, and the one other place that decides. It is asked twice at the same time,
+  and what both say of one place is one problem when they agree on whether it is old, and both grade it or neither does. These stand
+  on your screen first. How each comes about and its fix are asked for then, and come below them. On 36 changes from open source
+  projects, 30 of them known from other tests, two such answers found about as many serious problems as the longer one (24 against
+  23), usually in about 60 % of the time and for about one and a half times the price: a tie, no proof that it is as good. The JSON
+  and the markdown hold it all, so they wait for the fixes; the file of `--out` has the problems before that. When a long change is
+  read twice and one answer about a part of it does not come, a note says so. And in every review by Codex alone, what you edit while
+  it reads no longer gets into the code that is shown beside a problem.
+- **`code-intel review --pr NUMBER` reviews a pull request on GitHub** as it was last pushed. It is read through the `gh` CLI;
+  commits that are not here yet are fetched, and your branch and files stay as they are. What its author
+  names and accepts there is left out and still counts for `--fail-on`, and a review with the graph also checks its title and description
+  against the change.
 - **A Go call that a changed signature breaks is told.** `Price(x int)` becomes `Price(x int64)` or gets another parameter, and a call that
   the change did not touch no longer compiles. The review said nothing where the function stayed in its file. It now names the calls
   that Go surely refuses, with the old signature and the new one: by the number of values and results, and by their types.
@@ -309,6 +327,83 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **No test is given the folder of the one before it.** A question in a test could be answered from the graph of the test before, when the
+  commits of both fell into one second. Nothing changes in how code-intel behaves.
+- **The test of an upgrade in the middle of a question no longer fails on a busy machine.** Its old server ends when it is told to, not after
+  a second. Nothing changes in how code-intel behaves.
+- **A function that a TypeScript or JavaScript file hands out in `export default { rawQuery, parse }` has its callers.** After `import db from "./db"`, `db.rawQuery(...)` and
+  `const { rawQuery } = db; rawQuery(...)` are linked to it, also through another file that passes `db` on. Before, "who calls `rawQuery`?" named none of them, where the same
+  object behind `export const db = { ... }` had its callers. Existing graphs are rebuilt once.
+- **A test no longer fails for what an earlier test left open.** It takes for an error only the warning that it is about. Nothing changes in
+  how code-intel behaves.
+- **Rust: `callers` of a type names the macros whose body builds it or takes it apart.** Add a field to a struct that a `macro_rules!`
+  builds, and the compiler stops in the macro's body: that line is in the answer now. The name is looked up where the macro is used, as
+  rustc does, so of two types of one name the right one is meant.
+- **Rust: a name that both sides of a `|` in a pattern bind has its type.** In `Self::Default(route) | Self::Service(route) => route.call(req)`
+  the call had no link, so `callers` left it out.
+- **Rust: a call on what a generic type gives leads to the right type, also behind an `Arc` or a `Box`.** A `Handle<Order>` that derefs to a
+  `Registry<User>` was shown to give an `Order`, where it gives a `User`. And with `users: Arc<Registry<User>>` the call in
+  `users.first().unwrap().rename()` had no link, nor had one on `Arc::clone(&users)`.
+- **What a project sets and nobody can read is no longer taken for the default, in Vue, Svelte, SvelteKit and Nuxt.** `ref<Shop | Cart>(new Shop())` and `writable<any>(...)`
+  have the type that is written, not surely that of the first value, and in JavaScript a `ref` or a store may hold something else later. `$basket` of a store made by hand is what it
+  holds, not the store. Where `srcDir`, `kit.files` or an `alias` comes from the environment or another file, `~/shop` leads nowhere instead of to the default folder;
+  `resolve(__dirname, "src")` and constants of the file are read now. In a layer of Nuxt, `~` is the layer's own folder. Existing graphs are rebuilt once.
+- **In a fresh clone of a SvelteKit or Nuxt project, `$lib/shop` and `~/shop` lead to the file.** Both frameworks write what these names stand for into a
+  tsconfig that is not in git, so before the first start of the project such an import led nowhere, and what it calls was reported as dead. The rules of
+  the two are known now: `kit.files.lib` and `kit.alias`, `srcDir` and `alias`, and the layouts of Nuxt 3 and 4. Existing graphs are rebuilt once.
+- **A value that Vue or Svelte keeps for a component has its type.** After `const shop = ref(new Shop())` or `let shop = $state(new Shop())`, `shop.value.save()` in the script
+  and `@click="shop.save()"` in the markup lead to `Shop.save`. The same goes for `reactive`, `computed`, `defineProps`, `$derived` and the stores of Svelte
+  (`$items`). Existing graphs are rebuilt once.
+- **`code-intel dead` no longer names the functions of a MkDocs hook file.** MkDocs calls `on_config`, `on_page_markdown` and the
+  other events of the files that `hooks:` in `mkdocs.yml` lists; no code does, so they were listed as confirmed dead, and a site whose
+  hooks are deleted builds without what they add. A function there that is no event is still listed, and so is one in a file that no
+  settings name.
+- **An agent window that is open goes on with the new code-intel after an upgrade**, on macOS and Linux. Until now its server kept the old program: each
+  question was answered with "The graph ... cannot be loaded", or took longer, or knew nothing of what the upgrade brought, until `/mcp` or a new window.
+  The process that the client starts now keeps only the connection, and starts the new server behind it. A window that is open while this version is installed
+  still needs `/mcp` once.
+- **What the build noted of a test file is read once to say which tests to run**, not anew for each of its tests that has a decorator.
+- **`code-intel dead` no longer names the function that starts a Python extension module, nor a native method of a Java class.** Python
+  finds `PyInit_fast` by its name in the built module, and Java finds `Java_shop_Cart_total` and `JNI_OnLoad` in the library, so no
+  C or C++ code calls them, and they were listed as confirmed dead. Without them the import fails, or the call from Java. A `static` function
+  with such a name is still listed: nothing outside its file can find it.
+- **Files of other languages are not read as Python any more to find pytest fixtures.** In a project with Python and Rust, each Rust file with an
+  attribute such as `#[inline]` whose name also stands in front of a `=` was given to Python's parser.
+- **The graphs that `code-intel review` keeps in a project no longer pile up.** Each commit that it looked at left one in `.code-intel/review-cache`, 30 MB for
+  code-intel itself and up to 280 MB in a large project, and nothing ever deleted one. The six that were used last stay now, whatever version of code-intel
+  wrote them, and what a review left that was killed while it wrote goes as well.
+- `code-intel review --docs-context` dropped a design note whose quoted line has fewer than 8 characters, such as `raise`,
+  also when it was the whole line that the note cites.
+- **`callers` and `sites` answer at once in a project that holds a bundle.** A minified library or a data table is one line of up to 2 MB. For each
+  place of the name on it the line was read again: in a project with a copy of `html2canvas.min.js`, one line of 196,623 characters, a question for
+  a short name took seconds, and before this release `sites` did not come back. Now a line is read once. The answers are the same as before.
+- **A build with a Python file that no Python can read is as fast as before.** Such a file, a template or a linter's test data, was parsed about
+  125 times instead of once; a project with many of them took seven times as long to build.
+- For contributors: a test of clones made without their files or trees no longer fails now and then on a fast machine. Its second form could be
+  answered from the graph of the first.
+- **The docs say for which languages a constant's page shows who sets it: Go.** They said it of Python, too, where the page of a constant
+  shows the files that import it.
+- **`callers` and `impact` of a Go package variable name who sets it.** Asked about `Default`, both left out a function that only does
+  `lib.Default = 8`; now it is there with its line, and the command `callers` shows to what each sets it. Until now only the page of the
+  variable in the explorer had them.
+- **A method that is taken from an object before it is called has its caller.** After `generate = Python().generate`, the call
+  `generate(tree)` had no link, and at the top of a module `go = models.Far.go` hid `Far.go` from who calls `go()`. And with the type
+  checker on, a method or a property of one of two classes leads to both: after `x = Net()`, `if c: x = Tax()` and `run = x.run`, the call
+  `run(1)` was linked to `Net.run` alone, and as certain. A call that leads to one function in two ways counts once.
+- **A changed field is no longer a change of the whole class.** When only a field of a class, struct, interface or enum
+  changed, `diff-impact`, the pull request report, the MCP tool and the explorer said that every caller of every method of
+  it will break. They now name the field and what became of it, who sets it and who reads it by the links of the graph (Python
+  and Go), and the other places in the code that name it, given as unproven. None of these is in a tier.
+  - Who uses the class itself is likely affected. Who builds a Python class whose constructor is made from its fields (a
+    dataclass, a `NamedTuple`) will break when the new constructor refuses the old call. The same goes for the classes
+    below it, whose constructor Python makes from those fields too, and for one that Python no longer lets be defined.
+    Python itself decides, on an empty copy of the classes; no code of the repository runs.
+  - A change of the header, of a base or of any other code in the class counts as before, and so does a changed method.
+  - Python, TypeScript, JavaScript, Go and Rust. A changed comment beside a Go or Rust field is no change of code any more.
+- **Rust: what a handler takes apart in its parameters has its type.** In `async fn show(State(app): State<App>, Json(order): Json<Order>)`
+  the calls `app.db()` and `order.total()` had no link: `callers` left every such handler out, and a method that only handlers call was
+  told dead. `(key, app): (Key, App)` and `Pair { a, .. }: Pair` count as well. Through a type of another crate, such as `State`, a call
+  is possible and not sure, for its field is not known.
 - **Go 1.27: a method with type parameters of its own is read.** `func (s *Shelf) Find[K comparable, V any](key K, or V) V` was
   left out with everything the parser took for a part of it. The method, its calls and what it gives back have their links now,
   so `s.Find("a", Item{}).Sell()` leads to `Item.Sell`, as does `s.One[Item](x).Sell()`, where the type is written. A local function named `make` no longer spoils its file either.
@@ -1063,6 +1158,34 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **An answer about a Go field, constant, variable or type knows where in the line the name stands.** `t.count + t.count` are two uses, and a word beside it that only
+  looks the same is no longer left for you to check. A place where a value gets into a field without its name, `Till{4}` or `Till(other)`, says that.
+- **The tests of a pull request run on five machines at once.** One job divides the test files by the seconds that they took in an
+  earlier run, and the check that a merge asks for is green only when every file ran in one part, once. Nothing changes in how
+  code-intel behaves.
+- 46 tests of an update of TypeScript, each with a repository of its own, are six: the cases stand side by side, each in a folder
+  of its own.
+- A build of a Go project does less work to read the modules that it uses: a file of theirs was parsed again when any file of its package
+  might name a type as Go names one of its own, and finding the bodies of functions, which are left out, tried each letter by itself.
+- A build of a Go project works out what a type is made of, which package a name belongs to and whether a type is an interface once, not
+  at every place that asks. The graph is the same.
+- **A Python project builds faster.** For each call on a name the build walked every statement above it to see whether the name was bound again,
+  also where no `isinstance` test stood there. It now looks for the test first. Whole builds took about a quarter less processor time in a
+  project of 1,379 files; the graph is the same.
+- A review through the `claude` CLI no longer pays extra to keep its prompts in a cache. Each call wrote its prompt to one, though most calls
+  have one turn and no later call has the same prompt: with an API key at 1.25 times the input price, with a claude.ai login at twice.
+- **A question never goes to the net.** In a clone made without its files or trees (`git clone --filter`), git fetches what it has not
+  got, and the first question waited for that. It goes by what is there now. In a clone without trees (`tree:0`) the files that change
+  together are left out until you run `code-intel build`, which fetches; a question after a pull keeps what that build knew.
+  - A git before 2.44 cannot be told so and goes on fetching.
+- **A full build of a Go project does less work.** What a file declares was read with the bodies of all its functions, by a query for sixteen
+  things of which five were used, and each signature two or three times; where the modules of a project are not on the machine, each file was
+  parsed up to three times just to learn how packages are called. Now a body is read only if it declares a type, and the graph is the same.
+  Also cured: the fields of a result that is written out are known for other modules, too. Of `func Rows() []struct {` in another module
+  they were taken for the body of the function, so a method called on one of them had no link.
+- **A review begins with less work when its commits were looked at before.** It wrote all files of both commits into folders before it looked for their
+  graphs in the cache. A side whose graph is there has no folder now, in every language: a second review of the same change writes nothing.
+  Where git writes a file otherwise than it holds it (line ends, an encoding, a filter), the folder is written as before.
 - **`callers` is quicker.** In a project of 1,580 files a usual question takes 0.15 seconds in place of 0.25 to 0.28: to find the links into a name every link of the
   project was walked through. Asked for a method `add`, which stands in very many places, it takes 1 second in place of 3.1: whether a name is a local variable was
   looked up for `x.add`, too, which never is one, and in the whole file instead of the function around it.

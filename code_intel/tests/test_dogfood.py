@@ -41,3 +41,14 @@ def test_reports_build_check_incremental_and_dead_code(git_repo, tmp_path: Path)
     assert "(incremental path); Layer 1 vs full: IDENTICAL" in text
     assert "### Dead code" in text and "### Graph" in text
     assert repo.git("worktree", "list").count("\n") == 0, "the base worktree is removed afterwards"
+
+
+def test_a_failed_build_is_reported_where_the_base_is_missing_too(git_repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = git_repo("shop")
+    repo.write("cart.py", "")
+    repo.commit("initial shop")
+    dogfood = _dogfood()
+    monkeypatch.setattr(dogfood, "_build", lambda *_, **__: (3, "no room", 0.0))
+    report = tmp_path / "report.md"
+    assert dogfood.main(["--repo", str(repo.path), "--base", "no-such-branch", "--summary", str(report)]) == 1
+    assert "**Full build failed** (exit 3)" in report.read_text() and "no room" in report.read_text()

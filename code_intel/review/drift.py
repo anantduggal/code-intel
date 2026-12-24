@@ -35,6 +35,7 @@ from code_intel.review import neighbours
 from code_intel.review.checks import Context, Index, class_bases, class_id_of, is_test_path, qual_of
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.snapshot import Snapshot
+from pipeline.languages.of_file import is_python
 
 MIN_SUPPORT = 2  # a practice needs at least this many siblings...
 MAJORITY = 2 / 3  # ...and at least this share of them
@@ -613,7 +614,7 @@ def _targets(ctx: Context, bodies: tuple[Bodies, Bodies] | None = None) -> list[
     out = []
     for sid in ids:
         n = ctx.hix.symbols.get(sid)
-        if n is not None and n.kind in _FUNCS and n.file_path.endswith(".py") and not is_test_path(n.file_path):
+        if n is not None and n.kind in _FUNCS and is_python(n) and not is_test_path(n.file_path):
             out.append((n, ctx.bix.symbols.get(sid) if sid in ctx.modified_ids else None))
     return out
 

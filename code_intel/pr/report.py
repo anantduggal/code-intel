@@ -148,6 +148,7 @@ def build_report(
         "hubs": hubs,
         "tests": tests,
         "removed": removed.listed,
+        "fields": change.fields,
         "notes": change.notes,
         "depth": depth,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000),
@@ -167,7 +168,7 @@ def _affected(
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], list[dict[str, Any]]]:
     """What depends on the changed code or still uses what was removed, by tier; the direct callers outside the diff; the files
     that import changed code (module-level dependents, kept apart). A changed symbol is a dependent only when it breaks."""
-    merged = dependents(adapter, change.code, change.removed, depth).merged
+    merged = dependents(adapter, change, depth).merged
     code = {c["id"]: c["name"] for c in change.code}
     name_of = code | change.removed.names
     edited = {c["id"] for c in change.changed}

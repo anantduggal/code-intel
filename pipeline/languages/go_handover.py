@@ -32,7 +32,7 @@ class Handover:
         self._done: set[tuple[str, str, int]] = set()  # (user, method, the byte where the place begins)
 
     def visit(self, n, user: str) -> None:
-        look = self._PLACES.get(n.type)
+        look = self.PLACES.get(n.type)
         if look is not None:
             look(self, n, user)
 
@@ -80,6 +80,8 @@ class Handover:
 
     def _asks(self, t: GoType | None) -> bool:
         """Whether a type is an interface whose methods are known, in one build at least."""
+        if t is None:
+            return False
         t = self.p.underlying(t)
         if isinstance(t, EitherOf):
             return any(map(self._asks, t.types))
@@ -212,6 +214,8 @@ class Handover:
             return
         converted = self.w.conversion(fn)
         if converted is not None:
+            for value in args:
+                self.w.uses.converted(value, converted[0], user)
             return self._values(args, converted, user)
         if fn.type == "identifier" and self.w.is_builtin(fn):
             name = text(fn, self.w.src)
@@ -233,7 +237,9 @@ class Handover:
             types = _items(written.child_by_field_name("type_arguments"))
             self._arguments(self.p.underlying(self.w.infer(called)), [n.child_by_field_name("operand")], types, user)
         else:
-            self._values([n.child_by_field_name("operand")], [self.w.type_of(n.child_by_field_name("type"))], user)
+            value, to = n.child_by_field_name("operand"), self.w.type_of(n.child_by_field_name("type"))
+            self.w.uses.converted(value, to, user)
+            self._values([value], [to], user)
 
     def _arguments(self, called: GoType | None, args: list, written: list, user: str) -> None:
         if not isinstance(called, FuncOf):
@@ -254,7 +260,7 @@ class Handover:
             wanted = [*wanted[:-1], *[asked(last.elem) if isinstance(last, ListOf) else None] * max(0, given - len(wanted) + 1)]
         self._values(args, wanted, user)
 
-    _PLACES: ClassVar[dict[str, Callable[[Handover, Node, str], None]]] = {
+    PLACES: ClassVar[dict[str, Callable[[Handover, Node, str], None]]] = {
         "return_statement": _return,
         "assignment_statement": _assignment,
         "var_spec": _variable,

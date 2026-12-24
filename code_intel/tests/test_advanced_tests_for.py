@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -672,6 +673,30 @@ def test_reading_each_test_body_once_selects_the_same_tests_for_every_target(sho
     before = Selector(mem, roots={"": repo})
     assert [_key(before.select([t])) for t in targets] == got
     assert any(hit[1] == "fixture call" for key in got for hit in key)
+
+
+def test_the_record_of_a_test_file_is_decoded_once_however_many_of_its_tests_have_a_decorator(tmp_path, monkeypatch) -> None:
+    """It holds all that the build noted of the file. And a fixture is no test, whatever its name begins with."""
+    from code_intel.advanced import tests_for as tf
+
+    tests = "".join(f"@pytest.mark.slow\ndef test_{n}():\n    total()\n\n\n" for n in range(5))
+    files = {
+        "shop.py": "def total(): ...\n",
+        "tests/test_shop.py": f"import pytest\n\nfrom shop import total\n\n\n{tests}@pytest.fixture\ndef test_data():\n    return total()\n",
+    }
+    store = GraphStore(tmp_path / "graph.db")
+    store.init_db()
+    store.bulk_load(build_python_graph(tmp_path / "repo", files))
+    decoded = []
+
+    def counted(text: str):
+        decoded.append(text)
+        return json.loads(text)
+
+    monkeypatch.setattr(tf, "json", SimpleNamespace(loads=counted))
+    hits = select_for(store, "total").hits
+    assert sorted(hit.node.name for hit in hits) == [f"test_{n}" for n in range(5)]
+    assert len([text for text in decoded if "py_imports" in text]) == 1
 
 
 def test_a_selector_matches_tests_to_fixtures_once_however_many_targets_it_answers(shop_both, monkeypatch) -> None:

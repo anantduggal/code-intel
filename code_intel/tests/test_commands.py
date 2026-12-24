@@ -18,7 +18,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.commands import _ROWS, cli
-from code_intel.mcp import server
+from code_intel.mcp import stdio_server as server
 from code_intel.repo_top import CodeName, _from_here, as_meant
 
 ROOT = Path(__file__).resolve().parents[2]

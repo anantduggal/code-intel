@@ -14,7 +14,9 @@ from click.testing import CliRunner
 from code_intel.agent import grep_index
 from code_intel.agent.grep_hook import files_of
 from code_intel.commands import cli
+from code_intel.constants import EdgeType
 from code_intel.explorer.app import create_mcp_server
+from code_intel.freshness.ask import up_to_date
 from code_intel.git_settings import for_reading
 from code_intel.mcp.tools.detect_changes import _get_changed_files
 from code_intel.pr.diff import run_git_diff
@@ -22,7 +24,7 @@ from code_intel.review.linemap import git_diff
 from code_intel.review.llm import diff_text
 from code_intel.review.refresh import _changed
 from code_intel.review.snapshot import WORKTREE
-from code_intel.tests.differential import Repo
+from code_intel.tests.differential import Repo, load
 
 CALLS = "from shop.tax import rate\n\n\ndef total():\n    return rate()\n"
 ASKED = {
@@ -129,3 +131,44 @@ def test_neither_does_the_hook_of_a_grep(project: tuple[Repo, Path], monkeypatch
     assert "shop/more.py" in files_of(str(repo.path))  # and what the hook asks by itself
     assert not ran.exists(), ran.read_text()
     assert (repo.path / ".git/index").read_bytes() == held
+
+
+@pytest.mark.parametrize("without", ["blob:none", "tree:0"])
+def test_a_question_goes_nowhere_in_a_clone_that_was_made_without_its_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, without: str
+) -> None:
+    far, near, asked, pack = Repo(tmp_path / "far"), tmp_path / "near", tmp_path / "asked", tmp_path / "pack"
+
+    def save(number: int) -> None:
+        far.write("shop/tax.py", f"def rate():\n    return {number}\n")
+        far.write("shop/cart.py", f"{CALLS}\n\nMOST = {number}\n")
+        far.commit(f"edit {number}")
+
+    def together() -> int:
+        """How many files change together, by the graph that a question is answered from."""
+        return len(load(up_to_date(Path(".code-intel/graph.db"))).get_edges(EdgeType.COUPLED_WITH))
+
+    for number in range(12):
+        far.write(f"pad/m{number}.py", "PAD = 1\n")  # so that what a pull brings is an update
+    far.write("shop/old.py", "ONE = 1\nTWO = 2\nTHREE = 3\n")
+    for number in range(4):
+        save(number)
+    (far.path / "shop/old.py").rename(far.path / "shop/moved.py")
+    far.write("shop/moved.py", "ONE = 1\nTWO = 2\nMORE = 4\n")
+    far.commit("moved and edited in one")  # to see the two as one git would open them
+    far.git("config", "uploadpack.allowFilter", "true")
+    far.git("config", "uploadpack.allowAnySHA1InWant", "true")
+    pack.write_text(f'#!/bin/sh\necho asked >> "{asked}"\nexec git upload-pack "$@"\n')
+    pack.chmod(0o755)
+    subprocess.run(["git", "clone", "-q", f"--filter={without}", f"file://{far.path}", str(near)], check=True)
+    subprocess.run(["git", "-C", str(near), "config", "remote.origin.uploadpack", str(pack)], check=True)
+    monkeypatch.chdir(near)
+    assert CliRunner().invoke(cli, ["callers", "rate"]).exit_code == 0
+    assert not asked.exists() and (together() > 0) == (without == "blob:none")
+    assert CliRunner().invoke(cli, ["build", "--repo", "."]).exit_code == 0  # who types this waits for what is missing
+    assert together() > 0
+    save(5)
+    save(6)
+    subprocess.run(["git", "pull", "-q"], cwd=near, check=True)
+    asked.unlink()
+    assert together() > 0 and not asked.exists()

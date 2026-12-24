@@ -344,6 +344,11 @@ class Module:
     def tested(self, name: str, at: Place) -> list[tuple[ast.expr, Place]]:
         return [found for scope in at.scopes for found in self._tested.get((id(scope), name), ())]
 
+    def calls(self) -> Iterator[tuple[ast.Call, Place]]:
+        for node, at in self._nodes:
+            if isinstance(node, ast.Call):
+                yield node, at
+
     # -- uses
 
     @cached_property

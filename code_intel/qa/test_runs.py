@@ -39,6 +39,7 @@ from code_intel.review.model import ChangedSymbol, Evidence, Finding, Report
 from code_intel.review.sandbox import _MAX_OUTPUT, Sandbox, Unavailable, _capture, _Source, _Worker, missing_input
 from code_intel.review.scratch import ScratchDir
 from code_intel.review.snapshot import WORKTREE
+from pipeline.languages.of_file import is_python
 
 RULE = "test-regression"
 MAX_TESTS = 40
@@ -364,7 +365,7 @@ def trace_targets(ctx: Context, changed: list[ChangedSymbol]) -> dict[str, str]:
         if (
             c.change == "modified"
             and node is not None
-            and node.file_path.endswith(".py")
+            and is_python(node)
             and node.kind in (NodeKind.FUNCTION, NodeKind.METHOD)
             and not ctx.hix.is_test(node)
         ):

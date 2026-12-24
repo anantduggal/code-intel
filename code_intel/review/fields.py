@@ -265,7 +265,7 @@ def _enum_member(stmt: ast.stmt) -> Field | None:
 def field_changes(ctx: Context, base: _Side, head: _Side) -> list[FieldChange]:
     """Each field of a data model on both sides that the change removes, renames or retypes."""
     out: list[FieldChange] = []
-    for path in sorted(p for p in ctx.removed_by_file if p.endswith(".py")):
+    for path in sorted(p for p in ctx.removed_by_file if ctx.base.is_python(p)):
         fd = ctx.diff.by_old().get(path)
         new_path = (fd.new_path if fd else path) or ""
         for qual, before in base.models(path).items():
@@ -369,7 +369,7 @@ def _reader_files(ctx: Context, model: Model) -> list[str]:
         ctx.hix.file_of(e.source_id) for e in edges if e.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.USES_TYPE, EdgeType.EXTENDS)
     }
     files.discard(model.path)
-    return sorted((f for f in files if f.endswith(".py")), key=lambda f: (is_test_path(f), f))
+    return sorted((f for f in files if ctx.head.is_python(f)), key=lambda f: (is_test_path(f), f))
 
 
 def _class_names(tree: ast.Module, cls: str) -> set[str]:
@@ -462,7 +462,7 @@ def _distinctive(ctx: Context, model: Model, name: str) -> bool:
     return not any(
         _binds_outside(ctx.head.lines(path), binds, model if path == model.path else None)
         for path in ctx.head.files
-        if path.endswith(".py")
+        if ctx.head.is_python(path)
     )
 
 

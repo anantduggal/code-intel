@@ -27,6 +27,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from code_intel.review.snapshot import parsed_languages
+from pipeline.languages.of_file import language_of_text, suffix
 from pipeline.parser import GENERATED, UNPARSABLE, parse_tree, skip_reason
 from pipeline.py_recover import recover
 
@@ -74,9 +75,10 @@ def _unread(index: Index, paths: list[str], languages: dict[str, LanguagePlugin]
     the graph should have read it (False: a path rule left it out on purpose)."""
     snap = index.snap
     parsed, present = parsed_languages(snap), set(snap.files)
+    by_id = {plugin.id: plugin for plugin in languages.values()}
     out = []
     for path in paths:
-        plugin = languages.get(PurePosixPath(path).suffix.lower())
+        plugin = languages.get(PurePosixPath(path).suffix.lower()) or by_id.get(snap.language(path) or "")
         if plugin is None or path not in present:
             continue  # not source code, or not on this side
         unread = _why(plugin, parsed) if plugin.id not in parsed or path not in index.walked else _file_unread(snap, path, plugin)
@@ -90,7 +92,7 @@ def _file_unread(snap: Snapshot, path: str, plugin: LanguagePlugin) -> tuple[str
     if plugin.id != "python":
         return None  # only the Python parser drops single files today
     try:
-        source = (snap.root / path).read_bytes()
+        source = snap.source(path)
         reason = skip_reason(path, parse_tree(source))
     except OSError:
         return None
@@ -115,10 +117,13 @@ def before_build(diff: Diff, read: Callable[[str, str], bytes | None]) -> list[s
     is the full account; this is said up front, so nobody waits for the graphs to learn it. *read*: (side, path) to the
     file's bytes on that side, None when it has none."""
     languages = _languages()
+    by_id = {plugin.id: plugin for plugin in languages.values()}
     out: list[str] = []
     for side, paths in (("head", [f.new_path for f in diff.files]), ("base", [f.old_path for f in diff.files])):
         for path in filter(None, paths):
             plugin = languages.get(PurePosixPath(path).suffix.lower())
+            if plugin is None and not suffix(path):
+                plugin = by_id.get(language_of_text(path, read(side, path) or b"") or "")
             if plugin is None:
                 continue
             if not plugin.available():

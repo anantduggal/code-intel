@@ -53,6 +53,7 @@ class FrameworkInfo:
 
 def _builtins() -> list[FrameworkPlugin]:
     from pipeline.frameworks.python_django import DjangoPlugin
+    from pipeline.frameworks.python_mkdocs import MkDocsPlugin
     from pipeline.frameworks.python_more import (
         CliPlugin,
         MigrationsPlugin,
@@ -83,6 +84,7 @@ def _builtins() -> list[FrameworkPlugin]:
         TaskQueuePlugin(),
         MigrationsPlugin(),
         ModelLibrariesPlugin(),
+        MkDocsPlugin(),
         ExpressPlugin(),
         NestPlugin(),
         NextPlugin(),
