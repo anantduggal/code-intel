@@ -269,15 +269,32 @@ def test_nothing_is_built_while_nothing_changes(repo: Repo, monkeypatch: pytest.
         assert _callers("shop/cart.py:total") == {"quote"}
 
 
+#: What ``run`` gives is what the lambda gives: a type variable is solved, which no rule of the call tracer does.
+ONLY_A_CHECKER = """from collections.abc import Callable
+from typing import TypeVar
+
+T = TypeVar("T")
+
+
+class Cart:
+    def pay(self): ...
+
+
+def run(make: Callable[[], T]) -> T: ...
+
+
+def pay_all(carts: list[Cart]):
+    run(lambda: carts[0]).pay()
+"""
+
+
 @pytest.mark.skipif(native_program("python") is None, reason="pyrefly is not installed")
 @pytest.mark.skipif(sys.platform == "win32", reason="the program that is killed here is a shell script")
 def test_a_type_checker_that_never_answers_holds_up_one_question(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     program = tmp_path / "killed"
     program.write_text("#!/bin/sh\nkill -9 $$\n")
     program.chmod(0o755)
-    repo.write(
-        "shop/typed.py", "class Cart:\n    def pay(self): ...\n\n\ndef pay_all(carts: list[list[Cart]]):\n    (carts[0][0] or None).pay()\n"
-    )
+    repo.write("shop/typed.py", ONLY_A_CHECKER)
     monkeypatch.setenv("CODE_INTEL_CHECKER", "1")
     with monkeypatch.context() as dying:
         dying.setattr("pipeline.languages.python_checker.native_program", lambda language: program)
