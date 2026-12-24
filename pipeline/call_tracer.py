@@ -5420,7 +5420,9 @@ class _ClassResolver:
         """What each ``return`` of an unannotated def gives, *yields*: each ``yield``, too, and the scope to read it in; none where
         that can't be read."""
         func = self._defs(fn.file_path).get(fn.start_line) if fn.start_line is not None else None
-        values = _returned_values(func, yields=yields or self.fixtures.is_one(fn)) if func is not None else None
+        # without a decorator it is no fixture, and that is known without the list of all of them in the project
+        yields = yields or (bool(fn.decorators) and self.fixtures.is_one(fn))
+        values = _returned_values(func, yields=yields) if func is not None else None
         if not values:
             return [], {}
         if "@classmethod" in (fn.decorators or []) and all(_declared_call_hint(value) == ["constructor", "cls"] for value, _ in values):
