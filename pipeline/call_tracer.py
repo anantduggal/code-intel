@@ -190,6 +190,7 @@ def trace_calls(
             calls = []
         open_calls: dict[tuple[str, str | None], list[list[Any]]] = {}  # by caller and its class
         made_unless: list[list[Any]] = []
+        classes.forget_steps()
         for call in _through_aliases(calls, classes):
             classes.imports.own = classes.own_imports.seen_from(call.caller_node_id)
             for edge in _links(*classes.ways.answers(functools.partial(_use_before_the_dot, call, classes))):
@@ -3339,6 +3340,8 @@ class _ClassResolver:
         self._bases_cache: dict[str, _Kept] = {}
         self._order_cache: dict[str, _Kept] = {}
         self._type_cache: dict[tuple[str, str], _Kept] = {}
+        self._steps: dict[tuple[Any, ...], _Kept] = {}  # of the chains in the file that is read now, see ``_step``
+        self._scopes: dict[int, dict[str, tuple[str, str]] | None] = {}
         self._alias_cache: dict[str, dict[str, str]] = {}
         self._module_names: dict[str, dict[str, _Alias]] = {}
         self._behind_cache: dict[str, _Kept] = {}
@@ -3922,7 +3925,24 @@ class _ClassResolver:
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
         scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> str | None:
-        return self._chain_class(hint[0], hint[1], file_path, ctx_class, scope, depth)
+        return self._step(self._chain_class, None, hint, file_path, ctx_class, scope, depth)
+
+    def _step(
+        self, work: Callable[..., _T], pending: _T, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> _T:
+        """One step of a chain, worked out once in a scope: the step after it asks for its class and for its text, and each of these asks
+        for both of the step before. Kept, all that it may be is one question of the step after it (``_Ways``); else the choices of all
+        steps multiply."""
+        own = self.imports.own
+        self._scopes[id(scope)] = scope  # as long as its steps are kept, no other scope has its id
+        key = (work.__name__, *hint, file_path, ctx_class, id(scope), min(depth, 5), own.file_path, own.scope)  # from 5 on nothing follows a name
+        return self._worked_out(self._steps, key, pending, work, *hint, file_path, ctx_class, scope, depth)
+
+    def forget_steps(self) -> None:
+        """What is kept of the scopes of one file helps no other."""
+        self._steps.clear()
+        self._scopes.clear()
 
     def _one_of_rule(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
@@ -4449,7 +4469,7 @@ class _ClassResolver:
             members = _union_members(ann) if ann else []
             return self._element_text(members[0], where) if len(members) == 1 else (None, file_path)
         if how in _CHAIN_HOWS:
-            return self._chain_declared_text(how, text, file_path, ctx_class, scope, depth)
+            return self._step(self._chain_declared_text, (None, file_path), (how, text), file_path, ctx_class, scope, depth)
         if how in ("constructor", "call_attr"):
             _, fn, _ = self._callee(how, text, file_path, ctx_class, scope, depth)
             return self._return_text(fn, file_path)
