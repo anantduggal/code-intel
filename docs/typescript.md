@@ -12,6 +12,7 @@ its maturity. Graph paths start with `frontend/`.
 | L2 imports | IMPORTS through relative paths, `paths` / `baseUrl` of the nearest `tsconfig.json` or `jsconfig.json` (JSONC, with relative `extends` and `references` followed), `imports` of `package.json`, and packages of the same repository (`pnpm-workspace.yaml`, `workspaces` in `package.json`, `file:` and `link:`). `export … from`, `import('./m')` and `require('./m')` link files too. |
 | L3 calls | CALLS from inside function, method and arrow bodies (and from top-level code, owned by the File). RENDERS for JSX tags, and USES_HOOK for `useX()` calls in a component or a hook. Each edge records `resolution_tier`, `call_line`, `call_at` (the line and column, in characters, of the name that is called) and `call_kind` (`call`, `new`, `super`, `jsx`, `possible`). |
 | L3 values | REFERENCES from what reads a module-level constant to the constant, and from the constant to the function that built its value (`const api = make()`, with `built_by`). They are no calls, but `impact` can follow them. |
+| L4 bases | EXTENDS and IMPLEMENTS from a class or interface to each class, interface or type of the project that its head names, also through imports, other names and `export *`. A base from an installed package, or one that a call makes (`extends mixed(Base)`), has none. |
 
 ## How a call is resolved
 
