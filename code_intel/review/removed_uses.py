@@ -188,14 +188,16 @@ def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
     A function defined in another is used only there, and of its uses only those are named that surely have found something else."""
     named = [n for n in removed if not is_dunder(n.name)]
     inner = [n for n in named if n.kind == NodeKind.FUNCTION and "." in qual_of(n.id)]
-    bound = {n.id: found for n in inner if (found := _bound_again(head, n))}
+    left = {n.id: found for n in inner if (found := _bound_again(head, n))}
     wanted = [n for n in named if n not in inner]
     if not wanted:
-        return bound
+        return left
     hits = head.side.lines_with(sorted({n.name for n in wanted}))
-    return bound | {
-        n.id: _uses_of(head, n, _related(hits.get(n.name, {}), n, head.text)) for n in wanted if class_id_of(n) not in head.gone
-    }
+    for n in wanted:
+        if asked := head.lost_by(n):
+            uses = {use for one in asked for use in _uses_of(head, one, _related(hits.get(n.name, {}), one, head.text))}
+            left[n.id] = sorted(uses, key=lambda u: (u.path, u.line))
+    return left
 
 
 def _bound_again(head: _Head, gone: Node) -> list[Use]:
@@ -273,7 +275,9 @@ def _by_text(head: _Head, path: str, gone: Node, lines: dict[int, str]) -> set[U
 def _verdict(head: _Head, module: Module, ref: Ref, gone: Node) -> Verdict | None:
     owner = class_id_of(gone)
     found = _name_verdict(head, module, ref, gone) if owner is None else _member_verdict(head, module, ref, gone.name, owner)
-    return Verdict.UNCLEAR if found is Verdict.BROKEN and (ref.optional or head.guarded(module, ref)) else found
+    # an annotation that never runs (``x: core.rate`` in a function) is read by a type checker alone
+    goes_on = ref.at.unread or ref.optional or head.guarded(module, ref)
+    return Verdict.UNCLEAR if found is Verdict.BROKEN and goes_on else found
 
 
 def _name_verdict(head: _Head, module: Module, ref: Ref, gone: Node) -> Verdict | None:
@@ -357,6 +361,12 @@ _NOT_SAID: _Things = frozenset({None})
 _PARSER, _OPTIONS = (f"{c.__module__}.{c.__name__}" for c in (argparse.ArgumentParser, argparse.Namespace))
 
 
+def _other_form(path: str) -> str:
+    """The other file that the same module can be in: ``core/__init__.py`` for ``core.py``."""
+    file = PurePosixPath(path)
+    return f"{file.parent}.py" if file.name == "__init__.py" else f"{file.with_suffix('')}/__init__.py"
+
+
 @dataclass
 class _Head:
     side: _Side
@@ -423,14 +433,55 @@ class _Head:
             self._modules[path] = _parsed(path, self.text(path), lazy=self._lazy) if path in self.files else None
         return self._modules[path]
 
+    def _path_before(self, path: str) -> str | None:
+        """Where the module that the changed file at *path* (now or before) holds was before. One that became a package was in ``core.py`` and
+        not in ``core/__init__.py``, whatever file git pairs with that; and the other way round."""
+        f = self.diff.by_new().get(path) or self.diff.by_old().get(path)
+        if f is None or f.old_path == path:
+            return f and f.old_path
+        return other if (other := _other_form(path)) in self._deleted else f.old_path
+
+    def _path_now(self, path: str) -> str:
+        """Where the module that was at *path* is now, if it is there."""
+        return other if path in self._deleted and (other := _other_form(path)) in self.files else path
+
     def _before(self, path: str) -> dict[str, Bindings]:
-        """What the file, by its path now or its old one, bound at its top level before."""
+        """What the module in this file, by its path now or its old one, bound at its top level before."""
         if path not in self._old:
-            f = self.diff.by_new().get(path) or self.diff.by_old().get(path)
-            source = self.side.before(f.old_path) if f is not None and f.old_path else None
+            was = self._path_before(path)
+            source = self.side.before(was) if was else None
             old = _parsed(path, source) if source is not None else None
             self._old[path] = old.bound_in(old.tree) if old is not None else {}
         return self._old[path]
+
+    def lost_by(self, gone: Node) -> list[Node]:
+        """*gone* as it is asked for. A method whose class went, too: one of each class that its old place can give now, if none of these has
+        the name, itself or from above. None where no such class is there: an object of it comes only from code that names the class, which
+        has a row of its own."""
+        owner = class_id_of(gone)
+        if owner not in self.gone:
+            return [gone]
+        now = self._classes_now(gone.file_path, qual_of(owner)) if is_python(gone) else set[str]()
+        if any(self._has(above, gone.name) for cid in now for above in self._line(cid)):
+            return []
+        there = [cid.rsplit(":", 2)[:2] for cid in sorted(now)]
+        return [replace(gone, file_path=path, id=f"{path}:{qual}.{gone.name}:{gone.kind}") for path, qual in there]
+
+    def _classes_now(self, path: str, qual: str) -> set[str]:
+        """The classes that the module which was at *path* can give under this name; if none, those of the name above any that it gives, as
+        one that the parts of a package keep to themselves."""
+
+        def given(written: str) -> set[str]:
+            things: _Things = frozenset({_Thing("module", self._path_now(path))})
+            for part in written.split("."):
+                things = _of_each(things, lambda on, name=part: self._attribute(on, name))
+            return {thing.id for thing in things if thing is not None and thing.what == "class"}
+
+        if found := given(qual):
+            return found
+        module = self.module(self._path_now(path))
+        names = module.bound_in(module.tree) if module is not None else {}
+        return {above for name in names for cid in given(name) for above in self._line(cid) if above.rsplit(":", 2)[1] == qual}
 
     # -- modules
 
@@ -607,8 +658,7 @@ class _Head:
     def _was(self, path: str, name: str, gone: Node) -> bool:
         """The file at *path* had *gone* under *name* before: its own definition, or one it took from elsewhere. Another
         definition of that name that the diff removed is that one's to report."""
-        f = self.diff.by_new().get(path) or self.diff.by_old().get(path)
-        old = f.old_path if f is not None and f.old_path else path
+        old = self._path_before(path) or path
         if self.moved.get(old, old) == gone.file_path or old == gone.file_path:
             return True
         return name in self._before(path) and not any(f"{old}:{name}:{kind}" in self.gone for kind in (NodeKind.FUNCTION, NodeKind.CLASS))
@@ -617,10 +667,8 @@ class _Head:
         folder = PurePosixPath(path)
         if folder.name != "__init__.py":
             return None
-        return next(
-            (p for p in (f"{folder.parent}/{name}.py", f"{folder.parent}/{name}/__init__.py") if p in self.files or p in self._deleted),
-            None,
-        )
+        forms = (f"{folder.parent}/{name}.py", f"{folder.parent}/{name}/__init__.py")
+        return next((p for there in (self.files, self._deleted) for p in forms if p in there), None)  # a module can have become a package
 
     def is_no_function(self, path: str, by: Import, attribute: str = "", seen: frozenset[tuple[str, str]] = frozenset()) -> bool:
         """What an import in the file at *path* names, or an *attribute* of it, is known to be nothing that can be called: a module or a
@@ -663,9 +711,17 @@ class _Head:
             else:
                 calls = [i.context_expr for i in getattr(guard, "items", ()) if isinstance(i.context_expr, ast.Call)]
                 caught = [a for c in calls if module.origin(c.func, at) == "contextlib.suppress" for a in c.args]
+                # ``with pytest.raises(ImportError):``, ``self.assertRaises``: who hands an error itself to a ``with`` waits for it
+                caught += [c.args[0] for c in calls if c.args and self._names_an_error(module, c.args[0], at)]
             if any(self._catches(module, c, at, error) for c in caught):
                 return True
         return False
+
+    def _names_an_error(self, module: Module, said: ast.expr, at: Place) -> bool:
+        """``ImportError``, ``(ValueError, ImportError)``, and not ``print``."""
+        names = [module.origin(one, at) or "" for one in (said.elts if isinstance(said, ast.Tuple) else [said])]
+        known = [getattr(builtins, name.removeprefix("builtins."), None) for name in names if name.startswith("builtins.")]
+        return any(isinstance(one, type) and issubclass(one, BaseException) for one in known)
 
     def _catches(self, module: Module, caught: ast.expr | None, at: Place, error: type[Exception]) -> bool:
         """``except caught`` takes *error*, or may: a class of this repository is never the base of a builtin error, but
