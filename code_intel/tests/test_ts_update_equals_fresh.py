@@ -300,6 +300,19 @@ HISTORIES: dict[str, tuple[dict[str, str], list[Callable[[Repo | _Folder], objec
             lambda web: web.git("mv", "src/shop/price.ts", "src/shop/cost.ts"),
         ],
     ),
+    "a module imported by a name that Nuxt gives": (
+        {
+            "package.json": '{"dependencies": {"nuxt": "^4.0.0"}}\n',
+            "nuxt.config.ts": "export default defineNuxtConfig({ alias: { shop: './src/shop' } })\n",
+            "pages/list.vue": "<script setup>\nimport { bill } from '~/src/shop/price'\nimport { tax } from 'shop/tax'\nbill()\ntax()\n</script>\n",
+            "src/shop/price.ts": "import { tax } from './tax'\nexport function bill() { return tax() }\n",
+            "src/shop/tax.ts": "export function tax() { return 1 }\n",
+        },
+        [
+            lambda web: web.write("app/src/shop/price.ts", "export function bill() { return 3 }\n"),
+            lambda web: (web.git("rm", "-q", "-f", "app/src/shop/price.ts"), web.write("src/pad0.ts", "export const pad0 = 0\n")),
+        ],
+    ),
     "a package of the workspace": (
         {
             "package.json": '{"name": "root", "private": true, "workspaces": ["packages/*"]}\n',
