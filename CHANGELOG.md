@@ -335,6 +335,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **When a function becomes `async`, the review names the line that forgets to await it**, not a plain function in between that only
+  returns the result to callers who do await it.
 - **A field that is only written in another way is no changed field.** `diff-impact`, the pull request report, the MCP tool and the
   explorer compared the words of a field. So `kind = 'a'` that became `kind = "a"`, brackets around a value or a type, `{ 'a': 1 }` that
   became `{ a: 1 }`, or `0X1F` and `0x1f` were a change, with everybody who reads the field. They compare what it says now, in Python,
