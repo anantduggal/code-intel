@@ -268,6 +268,28 @@ def _is_current(store: RevisionStore, root: Path, options: BuildOptions, left: d
     return matching_revision(root, [current], *_given(options), worktree_status(root), left=left) is not None
 
 
+def bring_in(db: Path, repo: Path, tell: Callable[[str], object]) -> None:
+    """Bring the graph that is there up to date with all files, as ``code-intel build --incremental`` does: also with those that no
+    question waits for, so that each answer would name them. ``tell`` hears of it before. :class:`UpdateFailed` says why it could not,
+    also that another build runs: that is not waited for."""
+    root, options = _origin(db, repo)
+    store, left = RevisionStore(state_of(db)), dict[str, str]()
+    if root is None or not _may_write(store.state_dir):
+        return
+    if _is_current(store, root, options, left) and not left:
+        return
+    tell("bringing the graph up to date with these files...")
+    from code_intel.cli import build  # as below
+
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            build.main(["--repo", str(root), "--db", str(db), "--incremental", *options.arguments()], standalone_mode=False)
+    except (SystemExit, click.ClickException) as exc:
+        if not isinstance(exc, SystemExit) or exc.code:
+            raise UpdateFailed(said.getvalue().strip() or str(exc)) from exc
+
+
 def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, *, apart: bool) -> None:
     """``code-intel build --incremental``, as a user would run it, and why. What it prints is not the answer: a build of the
     whole graph shows its steps on stderr, an update after a change of the code only what went wrong. ``last``: the folder of
