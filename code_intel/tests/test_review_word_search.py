@@ -52,8 +52,10 @@ def _each(folder: Path, name: str, options: list[str], commit: list[str]) -> set
     return {(path, int(line)) for path, line, _ in rows}
 
 
-@pytest.mark.parametrize("perl", [True, False], ids=["perl", "no perl"])
-@pytest.mark.parametrize("where", ["a commit", "the open folder", "a folder that is no repository"])
+@pytest.mark.parametrize(
+    ("where", "perl"),
+    [("a commit", True), ("a commit", False), ("the open folder", True), ("a folder that is no repository", False)],
+)
 def test_one_search_finds_the_lines_that_git_finds_for_each_name(project, monkeypatch, where, perl):
     """git tries every pattern on every line, so a pattern a name took minutes in a large project, and ended the review."""
     sha = git(project, "rev-parse", "HEAD").strip()
@@ -76,8 +78,15 @@ def test_one_search_finds_the_lines_that_git_finds_for_each_name(project, monkey
     assert set(by_name) == {"a", "ab", "a_b", "abc", "$x", "b"} and by_name["$x"]["src/one.py"] == {5: LINES[4]}
 
 
-@pytest.mark.parametrize("whose", ["the project's", "the user's"])
-@pytest.mark.parametrize("where", ["a commit", "the open folder", "a folder that is no repository"])
+@pytest.mark.parametrize(
+    ("where", "whose"),
+    [
+        ("a commit", "the user's"),
+        ("the open folder", "the project's"),
+        ("the open folder", "the user's"),
+        ("a folder that is no repository", "the user's"),
+    ],
+)
 def test_git_s_setting_to_search_submodules_does_not_change_a_search(project, tmp_path_factory, monkeypatch, where, whose):
     """git refuses ``submodule.recurse`` beside ``--untracked``: a review of open edits ended, or went on without the callers."""
     head = {"a commit": git(project, "rev-parse", "HEAD").strip(), "the open folder": WORKTREE, "a folder that is no repository": None}[

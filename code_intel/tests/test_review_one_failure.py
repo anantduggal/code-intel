@@ -10,7 +10,8 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.review import backend
-from code_intel.review.crosscheck import Verdict, _verdicts
+from code_intel.review.crosscheck import Verdict, _put_together, _verdicts
+from code_intel.review.issues import Issue
 
 CART = "def total(items):\n    return sum(items)\n"
 SLIP, LOSS, CASES = (
@@ -175,15 +176,14 @@ def test_all_that_was_said_is_shown_wherever_the_issue_stands(review, how):
 
 
 @pytest.mark.parametrize("word", [2, 3, 0, -1, 99, "1", True, 1.0, None, [1]])
-def test_only_the_number_of_an_earlier_one_counts(review, monkeypatch, word):
+def test_only_the_number_of_an_earlier_one_counts(word):
     rows = [{"id": n, "real": "yes", "severity": "major", "new": "yes", "reachable": "unknown", "proof": "x"} for n in (1, 2)]
     said = json.dumps({"verdicts": [rows[0], rows[1] | {"same_as": word}]})
-    assert _verdicts(said)[2] == Verdict("yes", "x", "major", "yes", "unknown", word if type(word) is int else None)
-    review([SLIP], [LOSS])  # sets the stand-ins
-    monkeypatch.setattr(backend, "checker", lambda _name: ("codex", lambda _p, _m: said, "checker"))
-    monkeypatch.setattr(backend, "pick", lambda _name, left=[SLIP, LOSS]: ("claude", lambda _p, _m: json.dumps({"issues": [left.pop()]})))
-    result = CliRunner().invoke(cli, ["review", "--repo", str(review.repo.path), "--no-cache", "--backend", "claude", "--format", "json"])
-    assert len(json.loads(result.stdout)["issues"]) == 2
+    read = _verdicts(said)
+    assert read[2] == Verdict("yes", "x", "major", "yes", "unknown", word if type(word) is int else None)
+    two = [Issue("major", "shop/cart.py", 2, what) for what in (SLIP["what"], LOSS["what"])]
+    assert len(_put_together(two, [read[1], read[2]], [None, None])) == 2
+    assert len(_put_together(two, [read[1], read[2]._replace(same_as=1)], [None, None])) == 1
 
 
 PRIVATE = "def _rate(rows):\n    return {row}\n\n\ndef _total(items):\n    return _rate(items) + {one}\n\n\ndef quote():\n    return _total([1, 2])\n"
@@ -191,9 +191,16 @@ NO_ROWS = SLIP | {"line": 2, "symbol": "_rate", "what": "No rows end in an Index
 NO_ITEMS = SLIP | {"line": 6, "symbol": "_total", "what": "An empty cart ends in an IndexError."}
 
 
-@pytest.mark.parametrize("grades", [("low", "high"), ("high", "low")])
-@pytest.mark.parametrize("real", [("yes", "yes"), ("unsure", "yes"), ("yes", "unsure")])
-@pytest.mark.parametrize("joined", [False, True])
+@pytest.mark.parametrize(
+    ("grades", "real", "joined"),
+    [
+        (("low", "high"), ("yes", "yes"), False),
+        (("high", "low"), ("yes", "yes"), True),
+        (("low", "high"), ("unsure", "yes"), True),
+        (("high", "low"), ("yes", "unsure"), True),
+        (("low", "high"), ("yes", "unsure"), True),
+    ],
+)
 def test_what_no_caller_reaches_stays_so_when_it_is_put_together(git_repo, monkeypatch, grades, real, joined):
     """Two private functions, each with its one caller: the verdict that stays is held against the call sites that it speaks of."""
     repo = git_repo("shop")

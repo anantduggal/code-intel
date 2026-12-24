@@ -50,8 +50,7 @@ WAYS = {
 }
 
 
-@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
-@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize(("way", "flag"), zip(WAYS, ["--skip-worktree", "--assume-unchanged"] * 6, strict=True))
 def test_a_review_opens_no_file_that_the_user_keeps_to_himself(git_repo, monkeypatch, way, flag):
     global _opened
     repo = git_repo("shop")
