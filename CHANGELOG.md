@@ -339,6 +339,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer calls what only a configuration names confirmed dead:** the `globalSetup` of Jest in `package.json` or a JSON
+  file, the `require` of `.mocharc.json` or `.mocharc.yml`, the `migrations` of `ormconfig.json`, the folder in a script such as `kysely
+  migrate --folder src/migrations`. It is possibly dead, and the reason names the file and the line, so you see at once which tool has it.
 - **After an edit in Python every line of a call is still there.** A function that makes an `Item` itself, and may make one through a
   subclass (`self.item()`), has one link for both. After an edit elsewhere that link lost the first line, or kept the second when the
   subclass no longer held an `Item`. It is what a fresh build says now.
