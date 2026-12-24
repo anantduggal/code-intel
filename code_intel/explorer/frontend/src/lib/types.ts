@@ -155,6 +155,7 @@ export interface DeadSymbol {
   start_line: number | null;
   status: DeadStatus;
   reason: string;
+  communityId: string | null;
 }
 
 export interface CommunityDeadCount {

@@ -5,7 +5,6 @@ import { colorForLabel, getRepoColor, lightenTowardWhite, regionsFor, stellarCol
 import { computeLayout } from "@/lib/layout";
 import type {
   ChangesResult,
-  CommunityDeadCount,
   CommunitySummary,
   DeadStatus,
   DeadSymbol,
@@ -438,45 +437,37 @@ const DEAD_FILTER =
   "n.kind IN ['Function', 'Class', 'Method'] AND n.metadata CONTAINS '\"dead_reason\"' AND (" +
   ["dead", "suspected", "deprecated"].map((s) => `n.metadata CONTAINS '"dead_status": "${s}"'`).join(" OR ") +
   ")";
-const IS_DEAD = `n.metadata CONTAINS '"dead_status": "dead"'`;
 
-let deadCountsPromise: Promise<CommunityDeadCount[]> | null = null;
+let deadPromise: Promise<DeadSymbol[]> | null = null;
 
-/** Confirmed / possibly dead members per community (for tinting the galaxy). */
-export function fetchDeadCounts(): Promise<CommunityDeadCount[]> {
-  if (!deadCountsPromise) {
-    deadCountsPromise = cypherAll<{ id: string; dead: number; flagged: number }>(
-      `MATCH (n:CodeNode)-${MEMBER_OF}->(c:CodeNode) WHERE ${DEAD_FILTER} ` +
-        `RETURN c.id AS id, sum(CASE WHEN ${IS_DEAD} THEN 1 ELSE 0 END) AS dead, count(n) AS flagged ORDER BY flagged DESC, id`,
-      GALAXY_LIMIT,
-    ).then((rows) => rows.map((r) => ({ id: r.id, dead: num(r.dead), possibly: num(r.flagged) - num(r.dead) })));
-    deadCountsPromise.catch(() => {
-      deadCountsPromise = null;
+/** Every definition that the build flagged as dead or possibly dead, whatever community it is in, or in none, with the reason. */
+export function fetchDead(): Promise<DeadSymbol[]> {
+  if (!deadPromise) {
+    deadPromise = cypherAll<{ id: string; name: string; kind: string; file_path: string; start_line: number | null; metadata: unknown; cid: string | null }>(
+      `MATCH (n:CodeNode) WHERE ${DEAD_FILTER} OPTIONAL MATCH (n)-${MEMBER_OF}->(c:CodeNode) ` +
+        "RETURN n.id AS id, n.name AS name, n.kind AS kind, n.file_path AS file_path, n.start_line AS start_line, " +
+        "n.metadata AS metadata, c.id AS cid ORDER BY file_path, start_line, id",
+      Infinity,
+    ).then((rows) =>
+      rows.map((r) => {
+        const m = parseMeta(r.metadata);
+        return {
+          id: r.id,
+          name: r.name,
+          kind: r.kind,
+          file_path: r.file_path,
+          start_line: r.start_line,
+          status: (m.dead_status as DeadStatus) ?? "suspected",
+          reason: String(m.dead_reason ?? ""),
+          communityId: r.cid,
+        };
+      }),
+    );
+    deadPromise.catch(() => {
+      deadPromise = null;
     });
   }
-  return deadCountsPromise;
-}
-
-/** Dead and possibly-dead members of one community, with the reason the build gave. */
-export async function fetchDeadMembers(communityId: string, limit = 1000): Promise<DeadSymbol[]> {
-  if (!COMMUNITY_ID_RE.test(communityId)) throw new Error(`Not a community id: ${communityId}`);
-  const rows = await cypher<{ id: string; name: string; kind: string; file_path: string; start_line: number | null; metadata: unknown }>(
-    `MATCH (n:CodeNode)-${MEMBER_OF}->(c:CodeNode {id: ${cypherString(communityId)}}) WHERE ${DEAD_FILTER} ` +
-      "RETURN n.id AS id, n.name AS name, n.kind AS kind, n.file_path AS file_path, n.start_line AS start_line, " +
-      `n.metadata AS metadata ORDER BY file_path, start_line LIMIT ${limit}`,
-  );
-  return rows.map((r) => {
-    const m = parseMeta(r.metadata);
-    return {
-      id: r.id,
-      name: r.name,
-      kind: r.kind,
-      file_path: r.file_path,
-      start_line: r.start_line,
-      status: (m.dead_status as DeadStatus) ?? "suspected",
-      reason: String(m.dead_reason ?? ""),
-    };
-  });
+  return deadPromise;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -535,7 +526,7 @@ export function useGraphData(view: View): GraphDataState {
 
   const reload = useCallback(() => {
     communitiesPromise = null;
-    deadCountsPromise = null;
+    deadPromise = null;
     totalsPromise = null;
     setNonce((n) => n + 1);
   }, []);

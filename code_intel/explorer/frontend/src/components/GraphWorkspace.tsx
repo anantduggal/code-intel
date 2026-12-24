@@ -10,8 +10,7 @@ import {
   fetchCommunityMembers,
   fetchChanges,
   fetchCommunitiesOf,
-  fetchDeadCounts,
-  fetchDeadMembers,
+  fetchDead,
   fetchDegrees,
   fetchEdgesTouching,
   fetchImpact,
@@ -22,6 +21,7 @@ import {
   useGraphData,
 } from "@/hooks/useGraphData";
 import { DEAD_COLORS, IMPACT_COLORS, PATH_COLORS, deadShareColor, getRepoColor } from "@/lib/colors";
+import { deadByStar } from "@/lib/dead";
 import { whyEmpty } from "@/lib/empty";
 import { nameFromId, overlayKey } from "@/lib/hash";
 import { extendLayout, fibonacciShell, seededPoint } from "@/lib/layout";
@@ -491,12 +491,13 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     setHighlighted(null);
     setDead({ counts: null, members: null, loading: true, error: null });
     try {
+      const flagged = await fetchDead();
       if (!viewCommunity) {
-        const counts = await fetchDeadCounts();
-        setDead((d) => d && { ...d, counts, loading: false });
+        const { counts, others } = deadByStar(flagged, new Set((await fetchCommunities()).map((c) => c.id)));
+        setDead((d) => d && { ...d, counts, members: others, loading: false });
         return;
       }
-      const members = await fetchDeadMembers(viewCommunity);
+      const members = flagged.filter((m) => m.communityId === viewCommunity);
       const have = new Set(dataRef.current?.nodes.map((n) => n.id));
       await pullIn(members.filter((m) => !have.has(m.id)).slice(0, DEAD_PULL_LIMIT));
       setDead((d) => d && { ...d, members, loading: false });
