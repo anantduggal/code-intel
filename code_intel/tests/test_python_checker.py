@@ -454,7 +454,7 @@ def _sure_pairs(graph: KnowledgeGraph) -> set[tuple[str, str, float]]:
 
 STAR = "from ._core import *\n"
 AGAIN = {
-    "something else": (STAR + "\nfetch = len\n", set()),
+    "something else": (STAR + "\nfetch = len\n", {"pkg/__init__.py:fetch:Constant"}),
     "made with the old one": (STAR + "from functools import cache\n\nfetch = cache(fetch)\n", {"pkg/_core.py:fetch:Function"}),
     "where the star is not there": (
         "try:\n    from ._core import *\nexcept ImportError:\n    fetch = None\n",

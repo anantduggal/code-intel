@@ -49,7 +49,7 @@ def _call(mcp, name: str, **args) -> str:
 
 def _surface_bytes(mcp) -> int:
     tools = asyncio.run(mcp.list_tools())
-    listing = json.dumps({"tools": [t.model_dump(by_alias=True, exclude_none=True) for t in tools]})
+    listing = json.dumps({"tools": [t.model_dump(by_alias=True, exclude_none=True, exclude={"meta"}) for t in tools]})  # as a model reads them
     return len(listing.encode()) + len((mcp.instructions or "").encode())
 
 
@@ -60,6 +60,12 @@ def test_default_surface_is_the_five_core_tools(db, monkeypatch):
     assert {t.name for t in asyncio.run(mcp.list_tools())} == set(CORE_TOOLS)
     # the instructions say when to reach for the tools; the descriptions say what each one does
     assert mcp.instructions and "grep" in mcp.instructions and len(mcp.instructions) < 120
+
+
+def test_an_agent_sees_what_the_tools_are_for_before_it_searches_for_them(db, monkeypatch):
+    """Claude Code shows of a tool without this mark no more than its name, and begins with grep."""
+    told = {t.name: (t.meta or {}).get("anthropic/alwaysLoad") for t in asyncio.run(_server(db, monkeypatch, "core,dead_code").list_tools())}
+    assert told == {**dict.fromkeys(CORE_TOOLS, True), "sql": None, "dead_code": None}
 
 
 def test_extras_are_opt_in(db, monkeypatch):
@@ -175,10 +181,10 @@ def test_callers_accepts_full_ids_and_backticked_calls(db, monkeypatch):
 
 
 def test_an_ambiguous_name_lists_its_candidates(db, monkeypatch):
-    out = _call(_server(db, monkeypatch), "callers", symbol="save")
+    out = _call(_server(db, monkeypatch), "context", symbol="save")
     assert "names 2 symbols" in out
     assert "shop/cart.py:Cart.save:Method" in out and "shop/orders.py:Order.save:Method" in out
-    assert "Callers of" not in out
+    assert "**Kind:**" not in out
 
 
 def test_an_unknown_name_points_to_search(db, monkeypatch):

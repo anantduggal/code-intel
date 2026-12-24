@@ -51,9 +51,8 @@ def test_an_unknown_symbol_is_not_found(mcp, tool):
     assert is_error and data["status"] == "not_found" and "search" in text
 
 
-@pytest.mark.parametrize("tool", ["callers", "context", "impact"])
-def test_an_ambiguous_name_returns_its_candidates(mcp, tool):
-    is_error, data, _ = _call(mcp, tool, symbol="save")
+def test_an_ambiguous_name_returns_its_candidates(mcp):
+    is_error, data, _ = _call(mcp, "context", symbol="save")
     assert is_error and data["status"] == "ambiguous_id"
     assert data["total_candidates"] == 2
     assert set(data["candidates"]) == {"shop/cart.py:Cart.save:Method", "shop/orders.py:Order.save:Method"}

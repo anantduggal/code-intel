@@ -6,6 +6,7 @@ with Function/Class/Method/Constant nodes and DEFINES edges.
 
 from __future__ import annotations
 
+import functools
 import re
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,8 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.package_names import ProjectFolders, TestNames
 from pipeline.parse_cache import cached_parse
-from pipeline.py_declared_types import class_attr_types, name_text, return_annotation, scope_statements
+from pipeline.py_declared_types import class_attr_types, name_text, names_set_by, other_names, return_annotation, scope_statements
+from pipeline.py_imports import typing_name
 from pipeline.py_recover import Gap, recovered
 from pipeline.repo_files import noted
 from pipeline.source import read_source
@@ -214,6 +216,9 @@ def _extract_symbols(
     nodes: list[Node] = []
     edges: list[Edge] = []
     file_node_id = f"{file_path}:{Path(file_path).name}:File"
+    constants: dict[str, Node] = {}
+    imports = functools.cache(lambda: _extract_import_metadata(tree, file_path))
+    others, imported = other_names(tree.root_node, lambda written: typing_name(imports(), written))
 
     for child, top_level in scope_statements(tree.root_node):
         actual = child
@@ -241,11 +246,19 @@ def _extract_symbols(
             nodes.extend(methods)
             edges.extend(method_edges)
 
-        elif actual.type == "expression_statement" and top_level:
-            const = _try_extract_constant(actual, source, file_path, module_path, is_test)
-            if const is not None:
-                nodes.append(const)
-                edges.append(Edge(source_id=file_node_id, target_id=const.id, type=EdgeType.DEFINES))
+        elif actual.type in ("expression_statement", "type_alias_statement"):
+            for name, stored in names_set_by(actual):
+                capitals = top_level and _CONSTANT_RE.match(name) is not None
+                if capitals or (name in others and (top_level or name not in constants)):
+                    marks = _marks(name in others, name in imported, capitals)
+                    constants[name] = _constant(name, actual, stored, marks, source, file_path, module_path, is_test)
+
+    for name, statement in imported.items():
+        if name not in constants:  # a ``for`` binds it again, or a function: no statement that sets it to a value
+            marks = _marks(True, True, capitals=False)
+            constants[name] = _constant(name, statement, statement, marks, source, file_path, module_path, is_test)
+    nodes.extend(constants.values())
+    edges.extend(Edge(source_id=file_node_id, target_id=const.id, type=EdgeType.DEFINES) for const in constants.values())
 
     # The same def in two branches (``if WIN: def getchar() ... else: def getchar()``) is one symbol: keep the
     # last definition, as the graph's node store would, and one DEFINES edge per (owner, symbol).
@@ -522,51 +535,32 @@ def _build_method_node(
     )
 
 
-def _try_extract_constant(
-    expr_stmt_node: Any,
-    source: bytes,
-    file_path: str,
-    module_path: str,
-    is_test: bool,
-) -> Node | None:
-    """Try to extract a constant from a module-level expression_statement.
+def _marks(other_name: bool, imported: bool, capitals: bool) -> dict[str, Any]:
+    """What a constant's metadata says of it: that it is another name for something (:func:`other_names`), that an import binds it, too.
+    For one that is not a name in capitals of the module's own statements dead code has no verdict: a server may load ``application =
+    app`` by its name, and nothing here says so."""
+    said = {"other_name": other_name, "imported": imported}
+    return {mark: True for mark, holds in said.items() if holds} | ({} if capitals else {"dead_code_roots": False})
 
-    Only extracts ALL_CAPS assignments (e.g., MAX_RETRIES = 3, API_URL: str = "...").
-    """
-    if not expr_stmt_node.named_children:
-        return None
-    assignment = expr_stmt_node.named_children[0]
-    if assignment.type != "assignment":
-        return None
-    left = assignment.child_by_field_name("left")
-    if not left or left.type != "identifier":
-        return None
-    name = left.text.decode("utf-8", errors="replace")
-    if not _CONSTANT_RE.match(name):
-        return None
 
-    qname = _qualified_name(module_path, name)
-    start_line = expr_stmt_node.start_point[0] + 1
-    end_line = expr_stmt_node.end_point[0] + 1
-    const_source = source[expr_stmt_node.start_byte : expr_stmt_node.end_byte].decode("utf-8", errors="replace")
-
-    # Check for type annotation
-    metadata: dict[str, Any] | None = None
-    type_node = assignment.child_by_field_name("type")
-    if type_node:
-        metadata = {"type_annotation": type_node.text.decode("utf-8", errors="replace")}
-
+def _constant(
+    name: str, statement: Any, stored: Any, marks: dict[str, Any], source: bytes, file_path: str, module_path: str, is_test: bool
+) -> Node:
+    """A constant of a module (``MAX_RETRIES = 3``, ``API_URL: str = "..."``, ``Old = Order``), as the *statement* writes it. ``stored``:
+    the part of it that sets this name."""
+    type_node = stored.child_by_field_name("type") if stored.type == "assignment" else None
+    written = {} if type_node is None else {"type_annotation": (type_node.text or b"").decode("utf-8", errors="replace")}
     return Node(
         id=f"{file_path}:{name}:{NodeKind.CONSTANT}",
         name=name,
         kind=NodeKind.CONSTANT,
         file_path=file_path,
-        start_line=start_line,
-        end_line=end_line,
-        qualified_name=qname,
+        start_line=statement.start_point[0] + 1,
+        end_line=statement.end_point[0] + 1,
+        qualified_name=_qualified_name(module_path, name),
         is_test=is_test,
-        source=const_source,
-        metadata=metadata,
+        source=source[statement.start_byte : statement.end_byte].decode("utf-8", errors="replace"),
+        metadata=(written | marks) or None,
     )
 
 

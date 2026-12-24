@@ -121,14 +121,16 @@ class BuildManifest:
         except (json.JSONDecodeError, TypeError, KeyError):
             return None
 
-    def changed_since_build(self, graph_path: str) -> bool | None:
-        """Whether a source file was edited or deleted after this build read it; None when the build did not record it."""
+    def changed_since_build(self, graph_path: str, path: Path | None = None) -> bool | None:
+        """Whether a source file was edited or deleted after this build read it; None when the build did not record it.
+        ``path``: where the file is now, for a project that was moved since; without it, where the build found it."""
         stored = (self.read_files or {}).get(graph_path)
-        if stored is None or self.repo_root is None:
+        if stored is None or (path is None and self.repo_root is None):
             return None
-        path = Path(self.repo_root, graph_path)
-        if self.frontend_root and graph_path.startswith("frontend/") and _is_ts_source(graph_path):
-            path = Path(self.frontend_root, graph_path.removeprefix("frontend/"))
+        if path is None:
+            path = Path(self.repo_root or "", graph_path)
+            if self.frontend_root and graph_path.startswith("frontend/") and _is_ts_source(graph_path):
+                path = Path(self.frontend_root, graph_path.removeprefix("frontend/"))
         now = file_state(path, stored)
         return now is None or now.sha256 != stored.sha256
 

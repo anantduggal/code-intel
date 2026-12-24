@@ -13,6 +13,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.db import GraphStore
+from code_intel.skills import source
 from code_intel.skills.report import render
 from code_intel.skills.sites import OPEN_CLASSES, Hit, Sites, find_sites
 from code_intel.skills.source import LineView, Match, PythonView, Shape, search, use_shape, view_of
@@ -404,6 +405,26 @@ def test_files_git_lists_are_searched_even_under_a_build_folder_but_never_the_gr
     (tmp_path / ".code-intel").mkdir()
     (tmp_path / ".code-intel" / "names.json").write_text('["total"]\n')
     assert [m.path for m in search(tmp_path, ["total"])] == ["lib/build/tool.py"]
+
+
+def test_a_submodule_is_searched_with_the_repository(tmp_path: Path) -> None:
+    for folder in (tmp_path, tmp_path / "vendor" / "sums"):
+        folder.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
+    (tmp_path / "vendor" / "sums" / "a.py").write_text("total()\n")
+    subprocess.run(["git", "add", "a.py"], cwd=tmp_path / "vendor" / "sums", check=True)
+    who = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", *who, "commit", "-q", "-m", "sums"], cwd=tmp_path / "vendor" / "sums", check=True)
+    assert search(tmp_path, ["total"]) == []  # a repository of its own that this one does not hold, as a work tree inside it
+    subprocess.run(["git", "add", "vendor/sums"], cwd=tmp_path, check=True, capture_output=True)
+    assert [m.path for m in search(tmp_path, ["total"])] == ["vendor/sums/a.py"]
+
+
+def test_a_file_too_big_to_hold_gives_each_line_with_the_text_around(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(source, "MAX_FILE_BYTES", 100)
+    (tmp_path / "data.js").write_text("é = 1\n" + "x" * 5_000 + " total(1) total(2)" + "y" * 5_000 + "\n\nsubtotal\ntotal")
+    first, last = search(tmp_path, ["total"])
+    assert (first.line, first.text[first.col :][:8], last.line, last.text) == (2, "total(1)", 5, "total") and len(first.text) < 2_000
 
 
 def test_line_numbers_count_newlines_only_as_the_parser_does(tmp_path: Path) -> None:

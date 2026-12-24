@@ -56,19 +56,22 @@ AGENTS = ("claude", "codex", "cursor")
 LEGACY_TOOLS = ("query", "context", "impact", "detect_changes", "diff_impact", "dead_code", "coupling", "cypher",
                 "list_features", "feature_context", "api_surface")
 
-# One rule per question type: (candidate tool names, best first; the rule, with {tool} for the chosen name).
+# One rule per question type: (candidate tool names, best first; the rule, with {tool} for the chosen name, or one by tool).
 # A rule is written only when one of its tools is served, so the block never names a tool the agent cannot call.
-RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+# One question, one call: with a rule for `callers`, one for `impact` and one for `context` that all fit "who uses X", an agent asked
+# all three and then searched the text, five turns where a search alone took two (32 runs with Codex, 16 changes, lab).
+RULES: tuple[tuple[tuple[str, ...], str | dict[str, str]], ...] = (
     (("callers", "context"),
-     "**Who calls X, where is X used, what overrides X**: MUST call `{tool}` on X before grepping. Grep misses calls "
-     "through `self`, `super()` and inherited or overridden methods, and it matches same-name methods of other "
-     "classes."),
+     {"callers": "**Who calls X, where is X used, what has to change with X**: MUST call `{tool}` on X (`path:X` where you know its file), once, before you "
+      "grep or edit. Its answer holds every direct user that the graph has, with its line of code, and every other line in the files that names X: "
+      "no Grep for X after it, and no second tool.",
+      "context": "**Who calls X, where is X used**: MUST call `{tool}` on X before grepping. Grep misses calls through `self`, "
+      "`super()` and inherited or overridden methods, and it matches same-name methods of other classes."}),
     (("impact",),
-     "**What breaks if X changes (blast radius, transitive callers)**: MUST call `{tool}` on X, depth 2-3, instead of "
-     "following callers one grep at a time. Before editing a function, run it on that function."),
+     "**What a change of X reaches beyond its direct users (the callers of its callers), and which tests to run**: call "
+     "`{tool}` on X, instead of following callers one grep at a time."),
     (("context",),
-     "**What a symbol does and what it touches**: call `{tool}` on it for its callers, callees and types before "
-     "reading the files around it."),
+     "**What a symbol does and what it touches**: call `{tool}` on it for its signature, callees and types."),
     (("search", "query"),
      "**Where is behaviour Y implemented, when you do not know the name**: call `{tool}` with a short description "
      "and read the top hits."),
@@ -109,18 +112,18 @@ def rules_block(tools: Iterable[str], db: str, grep_hook: bool = False) -> str:
         "",
         f"This repository has a code graph, served by the `{SERVER_NAME}` MCP server (in Claude Code the tools are "
         f"`mcp__{SERVER_NAME}__<tool>`). One call answers a structural question that takes many greps, and its "
-        "results carry file paths and line numbers: read only those lines to confirm.",
+        "results carry file paths and line numbers: open a file only for what the answer does not show.",
         "",
     ]
     for cands, text in RULES:
         tool = next((c for c in cands if c in on), None)
         if tool:
-            lines.append("- " + text.format(tool=tool))
+            lines.append("- " + (text if isinstance(text, str) else text[tool]).format(tool=tool))
     if grep_hook:
         lines.append(HOOK_RULE)
     lines += [
-        "- If a result says it is partial, unresolved or a lower bound, treat it as incomplete and confirm with "
-        "Grep or Read.",
+        "- If a result names something that it lacks (a file that is not in the graph yet, callers farther than the depth you asked "
+        "for), look up that alone.",
         "- For literal text (an error message, a string constant, a config key, a file name), plain Grep is right: "
         "the graph adds nothing there.",
         "- The server compares the graph with the files at each question, also with edits that are not committed: never rebuild it, "

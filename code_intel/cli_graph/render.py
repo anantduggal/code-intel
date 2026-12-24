@@ -92,9 +92,10 @@ def render_candidates(out: Out, message: str, cands: list[dict[str, Any]], limit
     out.table("", ["#", "kind", "name", "where", "callers", "id"], rows, more=max(0, len(cands) - limit))
 
 
-def _via(row: Mapping[str, str]) -> str:
+def _via(row: Mapping[str, Any]) -> str:
     """The link of a row, with the interface's method when it is only what a call to that one may run."""
-    return f"{row['via']}, {through_text(row['through'])}" if "through" in row else row["via"]
+    via = f"{row['via']}, {through_text(row['through'])}" if "through" in row else row["via"]
+    return f"{via}, possible" if row.get("possible") else via
 
 
 def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
@@ -120,6 +121,11 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
             [[label(r), r["kind"], loc(r), format_places(r.get("called_at", [])), r["depth"], _via(r), f"{r['confidence']:.2f}"] for r in shown],
             styles=[TIER_STYLE[key]] * len(shown), more=len(rows) - len(shown),
         )
+    if d["needs_only_its_shape"]:
+        shown = d["needs_only_its_shape"][:limit]
+        out.table(f"Needs only its shape, runs nothing ({len(d['needs_only_its_shape'])})", ["symbol", "kind", "where", "at", "via"],
+                  [[label(r), r["kind"], loc(r), format_places(r["called_at"]), _via(r)] for r in shown],
+                  more=len(d["needs_only_its_shape"]) - len(shown))
     if d["callees"]:
         shown = d["callees"][:limit]
         out.table(f"Calls into ({len(d['callees'])})", ["symbol", "kind", "where", "conf"],
@@ -152,7 +158,7 @@ def _dependents(out: Out, s: dict[str, Any], title: str, ends: tuple[str, str], 
     headers = [ends[0], "kind", "where", "at", "via", "conf"] + ([ends[1]] if show_target else [])
     out.table(
         title, headers,
-        [[label(r), r["kind"], loc(r), format_places(r.get("called_at", [])), _via(r), f"{r['confidence']:.2f}"] + ([r["target"]] if show_target else [])
+        [[label(r), r["kind"], loc(r), format_places(at := r.get("called_at", []), len(at)), _via(r), f"{r['confidence']:.2f}"] + ([r["target"]] if show_target else [])
          for r in shown],
         styles=["dim" if r.get("is_test") else None for r in shown], more=len(rows) - len(shown),
     )

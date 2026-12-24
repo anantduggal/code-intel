@@ -56,10 +56,10 @@ from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphSta
 from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.resources import register_resources
 from code_intel.mcp.serving import ServingGraph, serving_graph
-from code_intel.mcp.surface import REVIEW_TOOL, compact_tools, enabled_tools, prune_tools
+from code_intel.mcp.surface import REVIEW_TOOL, compact_tools, enabled_tools, prune_tools, show_first_tools
 from code_intel.mcp.surface import instructions as surface_instructions
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
-from code_intel.mcp.tools.callers import format_callers
+from code_intel.mcp.tools.callers import callers_of_each, format_callers, symbols_of, which_of
 from code_intel.mcp.tools.context import about_each, format_context
 from code_intel.mcp.tools.coupling import format_coupling
 from code_intel.mcp.tools.dead_code import forbid_unknown_arguments, format_dead_code
@@ -67,7 +67,7 @@ from code_intel.mcp.tools.detect_changes import format_detect_changes
 from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.mcp.tools.feature_context import register_feature_context_tool
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _batch_callees, name_places
-from code_intel.mcp.tools.impact_answer import MAX_CALLEE_DEPTH, format_callees, format_impact_answer
+from code_intel.mcp.tools.impact_answer import MAX_CALLEE_DEPTH, format_callees, format_impact_answer, impact_of_each
 from code_intel.mcp.tools.link_doc import register_link_doc_tool
 from code_intel.mcp.tools.list_features import register_list_features_tool
 from code_intel.mcp.tools.query import format_query_results
@@ -81,7 +81,7 @@ from search.engine import SearchEngine, load_engine_neighbours, load_search_engi
 from search.hybrid import SearchResult
 from search.literal import LiteralIndex, looks_like_literal
 from search.local_embed import load_local_semantic
-from search.symbols import load_symbol_index
+from search.symbols import load_symbol_index, normalize_name_query
 
 logger = logging.getLogger(__name__)
 
@@ -364,10 +364,15 @@ def register_tools(
 
     @mcp.tool(description=CALLERS_DESCRIPTION, structured_output=False)
     async def callers(symbol: str) -> str | CallToolResult:
-        r = _resolve(symbol)
-        if r.node_id is None:
-            return _unresolved(r)
-        return marked(r.message + format_callers(r.node_id, graph, staleness_header))
+        r, asked = _resolve(symbol), normalize_name_query(symbol)
+        named = symbols_of(asked, r.candidates, graph)
+        if len(named) > 1 and (each := callers_of_each(asked, named, graph, staleness_header, source, adapter)):
+            return marked(each)
+        if r.node_id is not None or len(named) == 1:
+            return marked(r.message + format_callers(r.node_id or named[0], graph, staleness_header, source, adapter))
+        if named:
+            return tool_error(Status.AMBIGUOUS, which_of(asked, named, graph), candidates=named[:20], total_candidates=len(named))
+        return _unresolved(r)
 
     @mcp.tool(description=CONTEXT_DESCRIPTION, structured_output=False)
     async def context(symbol: str, include: list[str] | None = None) -> str | CallToolResult:
@@ -393,15 +398,16 @@ def register_tools(
     ) -> str | CallToolResult:
         if direction not in ("callers", "callees", "both"):
             return tool_error(Status.BAD_INPUT, f"direction is callers, callees or both, not {direction!r}")
-        r = _resolve(symbol)
+        r, asked = _resolve(symbol), normalize_name_query(symbol)
+        index = search_engine.symbols if search_engine is not None else None
+        named = symbols_of(asked, r.candidates, graph) if direction == "callers" else []
+        if len(named) > 1 and (each := impact_of_each(asked, named, graph, max_depth, staleness_header, index, include)):
+            return marked(each)
         if r.node_id is None:
             return _unresolved(r)
         parts = []
         if direction != "callees":
-            parts.append(format_impact_answer(
-                r.node_id, graph, max_depth, staleness_header,
-                symbols=search_engine.symbols if search_engine is not None else None, include=include,
-            ))
+            parts.append(format_impact_answer(r.node_id, graph, max_depth, staleness_header, symbols=index, include=include))
         if direction != "callers":
             depth = MAX_CALLEE_DEPTH if max_depth is None else max_depth
             parts.append(format_callees(r.node_id, graph, depth, "" if parts else staleness_header, roots=roots))
@@ -614,6 +620,7 @@ def register_tools(
     # -- Serve only the selected tools (CODE_INTEL_TOOLS; default: the five core tools) --
     prune_tools(mcp, enabled_tools() | set(advanced) | ({REVIEW_TOOL} if review is not None else set()))
     compact_tools(mcp)
+    show_first_tools(mcp)
     return graph
 
 

@@ -8,8 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.tests.differential import Repo, run_replay
+from code_intel.graph_diff import load_graph
+from code_intel.tests.differential import Repo, build, run_replay
 from code_intel.tests.graph_fixture import alive_reason, build_python_graph, dead_status
+from pipeline import call_tracer
 
 WIDGETS = (
     "class Widget:\n"
@@ -371,3 +373,54 @@ def test_an_update_when_a_subclass_far_away_gets_its_own_factory(tmp_path: Path)
     for step, called in zip(run_replay(tmp_path, steps), (1, 2, 1), strict=True):
         for graph in (step.full, step.incremental) if step.incremental is not None else (step.full,):
             assert sum(".save:" in t for t in _edges(graph, "shop/app.py:use:Function")) == called, step.name
+
+
+BASE_FILE = "class Store:\n    def get(self): return 1\n\n    def load(self): return self.fetch()\n"
+CALLER_FILES = {f"app/use{n}.py": f"from shop.base import Store\n\n\ndef use{n}(store: Store):\n    return store.get()\n" for n in range(4)}
+SUBCLASS_FILE = (
+    "from shop.base import Store\n\n\nclass Item: ...\n\n\n"
+    "class Redis(Store):\n    item = Item\n\n    def get(self): return 2\n\n    def fetch(self): return 3\n"
+)
+#: ``load`` makes an ``Item`` through the attribute of a subclass, and by its name, as the only class anywhere that is called so
+BASE_WITH_TWO_WAYS = "class Store:\n    def get(self): return 1\n\n    def load(self):\n        Item()\n        return self.item()\n"
+
+
+def test_an_update_does_not_read_the_callers_of_a_base_class_again_for_an_edit_of_a_subclass(tmp_path: Path, monkeypatch) -> None:
+    """Their links to the subclass's methods are derived again for the whole graph anyway."""
+    read: list[str] = []
+    real = call_tracer._extract_calls_from_file
+    monkeypatch.setattr(call_tracer, "_extract_calls_from_file", lambda path, *more: read.append(path) or real(path, *more))
+    repo, db = Repo(tmp_path / "repo"), tmp_path / "graph" / "graph.db"
+    for path, text in {"shop/base.py": BASE_FILE, "shop/redis.py": SUBCLASS_FILE, **CALLER_FILES}.items():
+        repo.write(path, text)
+    repo.commit("first")
+    build(repo.path, db, incremental=False)
+    read.clear()
+    repo.write("shop/redis.py", SUBCLASS_FILE + "\n\nLIMIT = 3\n")
+    build(repo.path, db, incremental=True)
+    assert read == ["shop/redis.py"]
+    reached = {(e.source_id, e.target_id) for e in load_graph(db.parent).iter_edges() if e.type == "CALLS"}
+    assert {(f"app/use{n}.py:use{n}:Function", "shop/redis.py:Redis.get:Method") for n in range(4)} <= reached
+
+
+@pytest.mark.parametrize("base", [BASE_FILE, BASE_WITH_TWO_WAYS], ids=["a method", "a class in two ways"])
+def test_an_update_gives_the_links_to_subclasses_that_a_full_build_does(tmp_path: Path, base: str) -> None:
+    def put(path: str, text: str):
+        return lambda repo: repo.write(path, text)
+
+    steps = [
+        ("one more line", put("shop/redis.py", SUBCLASS_FILE + "\n\nLIMIT = 3\n")),
+        ("without its base", put("shop/redis.py", SUBCLASS_FILE.replace("(Store)", ""))),
+        ("with it again", put("shop/redis.py", SUBCLASS_FILE)),
+        ("without the method", put("shop/redis.py", SUBCLASS_FILE.replace("def fetch", "def fetched"))),
+        ("under another name", put("shop/redis.py", SUBCLASS_FILE.replace("Redis", "Cache"))),
+        ("one more subclass", put("shop/disk.py", SUBCLASS_FILE.replace("Redis", "Disk"))),
+        ("gone", lambda repo: (repo.path / "shop/redis.py").unlink()),
+        ("the base without the method", put("shop/base.py", base.replace("def get", "def got"))),
+        ("the base as it was", put("shop/base.py", base)),
+        ("a base above it", put("shop/base.py", f"class Any:\n    def get(self): return 0\n\n\n{base.replace('Store:', 'Store(Any):')}")),
+    ]
+    beside = {f"shop/beside{n}.py": f"N = {n}\n" for n in range(9)}
+    done = run_replay(tmp_path, steps, initial_files={"shop/base.py": base, "shop/redis.py": SUBCLASS_FILE, **CALLER_FILES, **beside})
+    assert all(step.incremental_path_taken for step in done)
+    assert [step.name for step in done if step.db_diff] == []

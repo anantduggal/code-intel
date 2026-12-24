@@ -128,6 +128,21 @@ def compact_tools(mcp: object) -> int:
     return saved
 
 
+#: Of the tools of a server Claude Code shows the model the names alone, until it searches for one: what they are for is read by nobody when
+#: the first step is chosen. A tool with this mark is there from the start with its description, unless who set the server up says otherwise
+#: (https://code.claude.com/docs/en/mcp, "Mark a tool to load upfront or stay deferred"). Other clients do not read it.
+SEEN_AT_ONCE = {"anthropic/alwaysLoad": True}
+#: Those that answer a first question. ``sql`` is for what they leave open, and the optional ones were asked for by name.
+FIRST_TOOLS = tuple(name for name in CORE_TOOLS if name != "sql")
+
+
+def show_first_tools(mcp: object) -> None:
+    """Mark the tools that answer a first question, so that they are seen from the start."""
+    for tool in mcp._tool_manager.list_tools():  # type: ignore[attr-defined]
+        if tool.name in FIRST_TOOLS:
+            tool.meta = {**(tool.meta or {}), **SEEN_AT_ONCE}
+
+
 def prune_tools(mcp: object, enabled: Iterable[str]) -> list[str]:
     """Remove every registered tool not in ``enabled``; returns the removed names."""
     keep = set(enabled)
@@ -144,7 +159,7 @@ def instructions(enabled: Iterable[str]) -> str:
     """Short server instructions: when to reach for these tools. The tool descriptions say what each one does."""
     on = set(enabled)
     extra = sorted(on - set(CORE_TOOLS) - {REVIEW_TOOL})
-    text = "Code graph of this repo: definitions, callers, change impact. Faster than grep."
+    text = "Code graph of this repo. Use before grep: how X works, who uses X, what breaks."
     if REVIEW_TOOL in on:
         text += f" {REVIEW_TOOL}: every flag code-intel's checks raise on the change under review, with its code."
     if extra:
