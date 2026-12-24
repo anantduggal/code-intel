@@ -7,6 +7,7 @@ before it reaches GitHub.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -49,11 +50,26 @@ def _steps(wf: dict):
         yield from job.get("steps", [])
 
 
+def _linux_python_versions(expression: str) -> tuple[list[str], list[str]]:
+    match = re.fullmatch(
+        r"\$\{\{ fromJSON\(github.event_name == 'pull_request' &&\s+"
+        r"github.event.pull_request.user.login == github.repository_owner &&\s+"
+        r"github.event.pull_request.head.repo.full_name == github.repository &&\s+"
+        r"'([^']+)' \|\| '([^']+)'\) \}\}",
+        expression,
+    )
+    assert match, expression
+    owner, full = match.groups()
+    return json.loads(owner), json.loads(full)
+
+
 def test_test_workflow_matrix_within_requires_python() -> None:
     wf = _load("test.yml")
     lower, upper = _python_range()
     matrix = wf["jobs"]["pytest"]["strategy"]["matrix"]
-    versions = set(matrix["python"]) | {inc["python"] for inc in matrix.get("include", [])}
+    owner, full = _linux_python_versions(matrix["python"])
+    assert owner == ["3.13"]
+    versions = set(full)
     minors = {int(v.split(".")[1]) for v in versions}
     assert minors, "matrix has no Python versions"
     assert all(lower <= m < upper for m in minors), (versions, lower, upper)
@@ -141,7 +157,7 @@ def test_hosted_macos_runs_the_same_suite_separately() -> None:
     [nightly] = triggers["schedule"]
     assert re.fullmatch(r"\d+ \d+ \* \* \*", nightly["cron"])
     python = (ROOT / ".python-version").read_text().strip()
-    assert python in matrix["python"]
+    assert python in _linux_python_versions(matrix["python"])[1]
     mac_matrix = {"include": [{"os": "macos-latest", "python": python}]}
     assert mac["jobs"]["pytest"] == {**linux, "strategy": {**linux["strategy"], "matrix": mac_matrix}}
 

@@ -113,7 +113,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python: ["3.11", "3.12", "3.13"]
+        python: >-
+          ${{ fromJSON(github.event_name == 'pull_request' &&
+              github.event.pull_request.user.login == github.repository_owner &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              '["3.13"]' || '["3.11", "3.12", "3.13"]') }}
     steps:
       - uses: actions/checkout@v4
 
