@@ -216,6 +216,7 @@ def test_name_mode_prints_the_line_where_a_symbol_is_handed_on(tmp_path: Path) -
     db = built(tmp_path / "repo", {"a.py": "def price(n):\n    return n\n\n\nbest = max([1], key=price)\n"})
     run = CliRunner().invoke(cli, ["sites", "--name", "price", "--db", str(db), "--repo", str(tmp_path / "repo")])
     assert run.exit_code == 0 and "a.py:5  at module level  best = max([1], key=price)" in run.output
+    assert ": 0 code line(s) to decide by reading" in run.output  # the graph has decided it
 
 
 # ------------------------------------------------------------------------------------------------ closed only when settled
