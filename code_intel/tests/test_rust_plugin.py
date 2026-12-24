@@ -634,6 +634,41 @@ def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
                    for s, t in calls)
 
 
+def test_a_place_in_a_tuple_pattern_counts_what_is_left_out(tmp_path: Path) -> None:
+    """`(_, x)` and `(.., x)`: x is the second and the last one (Rust Reference, tuple patterns)."""
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    lib = """
+        #![allow(dead_code)]
+        pub struct Cat;
+        impl Cat { pub fn go(&self) {} }
+        pub struct Dog;
+        impl Dog { pub fn go(&self) {} }
+        pub struct Pair(pub Cat, pub Dog);
+        pub fn blank(p: (Cat, Dog)) { let (_, b) = p; b.go(); }
+        pub fn first(p: (Dog, Cat)) { let (a, _) = p; a.go(); }
+        pub fn rest(p: (Cat, u8, Dog)) { let (.., b) = p; b.go(); }
+        pub fn middle(p: (Cat, u8, u8, Dog)) { let (a, .., b) = p; a.go(); b.go(); }
+        pub fn made(p: Pair) { let Pair(_, b) = p; b.go(); }
+        pub fn made_rest(p: Pair) { let Pair(.., b) = p; b.go(); }
+        pub fn counted(all: Vec<Dog>) { for (_, d) in all.iter().enumerate() { d.go(); } }
+        pub fn closure(all: Vec<Dog>) { all.iter().enumerate().for_each(|(_, d)| d.go()); }
+        pub fn matched(p: Option<(Cat, Dog)>) { if let Some((_, b)) = p { b.go(); } }
+        pub fn noted(p: (Cat, Dog)) { let (_a, /* the dog */ b) = p; b.go(); }
+    """
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "places"\nversion = "0.1.0"\n', "src/lib.rs": lib})
+    rustc = shutil.which("rustc")
+    if rustc:
+        subprocess.run([rustc, "--edition=2021", "--crate-type=lib", "--emit=metadata", "--out-dir", str(tmp_path),
+                        "src/lib.rs"], cwd=repo, check=True, capture_output=True, timeout=60)
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    assert {(s.split(":")[1], t.split(":")[1]) for s, t in _calls(load_graph(db.parent))} == {
+        ("middle", "Cat.go"), *((name, "Dog.go") for name in ("blank", "first", "rest", "middle", "made", "made_rest", "counted",
+                                                              "closure", "matched", "noted"))}
+
+
 DYN = """
     #![allow(dead_code)]
     use std::{rc::Rc, sync::Arc};
