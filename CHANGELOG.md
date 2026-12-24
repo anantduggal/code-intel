@@ -277,6 +277,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **An edit no longer takes callers of overridden methods away.** A method that calls `super().invoke()` and `command.invoke()` has one
+  stored link to `Command.invoke`. Where the first is surer, the link did not say that the second can run a subclass's `invoke`. So
+  after any edit in the project the subclasses' methods lost this caller, until the next full build.
 - **Rust follows calls on items collected into a vector with an inferred element type.** This also
   works for a vector inside a `Result` or `Option` when the iterator yields matching values.
 - **Python: a name that is set anew many times no longer slows the build down.** Twenty-eight steps like `if a: x = x.f()` / `else: x = x.g()` in
