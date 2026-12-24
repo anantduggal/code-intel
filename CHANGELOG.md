@@ -323,6 +323,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- For contributors: a test of clones made without their files or trees no longer fails now and then on a fast machine. Its second form could be
+  answered from the graph of the first.
 - **The docs say for which languages a constant's page shows who sets it: Go.** They said it of Python, too, where the page of a constant
   shows the files that import it.
 - **`callers` and `impact` of a Go package variable name who sets it.** Asked about `Default`, both left out a function that only does
