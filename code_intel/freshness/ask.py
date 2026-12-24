@@ -37,6 +37,7 @@ from code_intel.freshness.revisions import (
     state_of,
 )
 from code_intel.freshness.seen import Look, what_is_left
+from code_intel.git_settings import NO_NET, with_variables
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.repo_top import CONFIG_FILENAME
 from pipeline.file_state import stamp
@@ -415,7 +416,8 @@ def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, *,
     arguments = ["--repo", str(root), "--db", str(home), "--incremental", "--wait", "--for-a-question", *options.arguments()]
     if apart:
         command = [sys.executable, "-P", "-c", "from code_intel.cli import cli; cli()", "build", *arguments]
-        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", check=False)
+        there = {**os.environ, **NO_NET}
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, env=there, capture_output=True, text=True, errors="replace", check=False)
         if done.returncode:
             raise UpdateFailed(f"The graph could not be brought up to date:\n{(done.stderr or done.stdout).strip()}")
         return
@@ -423,7 +425,7 @@ def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, *,
 
     said = sys.stderr if whole else io.StringIO()
     try:
-        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), with_variables(NO_NET):
             build.main([*arguments, "--verbose"] if whole else arguments, standalone_mode=False)
     except BaseException:
         if isinstance(said, io.StringIO):

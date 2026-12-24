@@ -83,13 +83,16 @@ class Snapshot:
 
     ref: str
     sha: str  # commit sha, or WORKTREE
-    root: Path  # folder holding the files of this side (scratch for a ref, the repo for WORKTREE, or a copy of its files)
+    # folder holding the files of this side: the repo for WORKTREE, or a copy of its files; for a ref a scratch folder, which is not
+    # there where the graph came from the cache (:func:`code_intel.review.snapshot.laid_out` writes it)
+    root: Path
     graph: KnowledgeGraph
     files: list[str] = field(default_factory=list)
     repo: Path | None = None  # the git repository, to read a file back once the scratch copy is gone
     copied: Path | None = None  # for WORKTREE: the repository, where the root is a copy, since the user hides changes from git
     hidden: frozenset[str] = frozenset()  # ... in these files
     asked: LookedFor = field(default_factory=LookedFor, repr=False)  # the files besides its source that decided links
+    languages: frozenset[str] | None = None  # the language plug-ins that read it, where the build has noted them
     _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
     _known: frozenset[str] | None = field(default=None, repr=False, compare=False)  # self.files, to test membership
 

@@ -92,6 +92,20 @@
   build again.
 
 ### Added
+- **`code-intel review --quick`: a review by Codex that shows the problems sooner.** The model wrote down every function that it
+  walked through and a fix for each problem, and that was most of the wait. With `--quick` it walks them in its head and writes of
+  each problem the place, one sentence, how severe it is, and the one other place that decides. It is asked twice at the same time,
+  and what both say of one place is one problem when they agree on whether it is old, and both grade it or neither does. These stand
+  on your screen first. How each comes about and its fix are asked for then, and come below them. On 36 changes from open source
+  projects, 30 of them known from other tests, two such answers found about as many serious problems as the longer one (24 against
+  23), usually in about 60 % of the time and for about one and a half times the price: a tie, no proof that it is as good. The JSON
+  and the markdown hold it all, so they wait for the fixes; the file of `--out` has the problems before that. When a long change is
+  read twice and one answer about a part of it does not come, a note says so. And in every review by Codex alone, what you edit while
+  it reads no longer gets into the code that is shown beside a problem.
+- **`code-intel review --pr NUMBER` reviews a pull request on GitHub** as it was last pushed. It is read through the `gh` CLI;
+  commits that are not here yet are fetched, and your branch and files stay as they are. What its author
+  names and accepts there is left out and still counts for `--fail-on`, and a review with the graph also checks its title and description
+  against the change.
 - **A Go call that a changed signature breaks is told.** `Price(x int)` becomes `Price(x int64)` or gets another parameter, and a call that
   the change did not touch no longer compiles. The review said nothing where the function stayed in its file. It now names the calls
   that Go surely refuses, with the old signature and the new one: by the number of values and results, and by their types.
@@ -309,6 +323,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The docs say for which languages a constant's page shows who sets it: Go.** They said it of Python, too, where the page of a constant
+  shows the files that import it.
+- **`callers` and `impact` of a Go package variable name who sets it.** Asked about `Default`, both left out a function that only does
+  `lib.Default = 8`; now it is there with its line, and the command `callers` shows to what each sets it. Until now only the page of the
+  variable in the explorer had them.
 - **A method that is taken from an object before it is called has its caller.** After `generate = Python().generate`, the call
   `generate(tree)` had no link, and at the top of a module `go = models.Far.go` hid `Far.go` from who calls `go()`. And with the type
   checker on, a method or a property of one of two classes leads to both: after `x = Net()`, `if c: x = Tax()` and `run = x.run`, the call
@@ -1081,6 +1100,20 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- A review through the `claude` CLI no longer pays extra to keep its prompts in a cache. Each call wrote its prompt to one, though most calls
+  have one turn and no later call has the same prompt: with an API key at 1.25 times the input price, with a claude.ai login at twice.
+- **A question never goes to the net.** In a clone made without its files or trees (`git clone --filter`), git fetches what it has not
+  got, and the first question waited for that. It goes by what is there now. In a clone without trees (`tree:0`) the files that change
+  together are left out until you run `code-intel build`, which fetches; a question after a pull keeps what that build knew.
+  - A git before 2.44 cannot be told so and goes on fetching.
+- **A full build of a Go project does less work.** What a file declares was read with the bodies of all its functions, by a query for sixteen
+  things of which five were used, and each signature two or three times; where the modules of a project are not on the machine, each file was
+  parsed up to three times just to learn how packages are called. Now a body is read only if it declares a type, and the graph is the same.
+  Also cured: the fields of a result that is written out are known for other modules, too. Of `func Rows() []struct {` in another module
+  they were taken for the body of the function, so a method called on one of them had no link.
+- **A review begins with less work when its commits were looked at before.** It wrote all files of both commits into folders before it looked for their
+  graphs in the cache. A side whose graph is there has no folder now, in every language: a second review of the same change writes nothing.
+  Where git writes a file otherwise than it holds it (line ends, an encoding, a filter), the folder is written as before.
 - **`callers` is quicker.** In a project of 1,580 files a usual question takes 0.15 seconds in place of 0.25 to 0.28: to find the links into a name every link of the
   project was walked through. Asked for a method `add`, which stands in very many places, it takes 1 second in place of 3.1: whether a name is a local variable was
   looked up for `x.add`, too, which never is one, and in the whole file instead of the function around it.

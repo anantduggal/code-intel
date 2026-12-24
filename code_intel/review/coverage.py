@@ -92,7 +92,7 @@ def _file_unread(snap: Snapshot, path: str, plugin: LanguagePlugin) -> tuple[str
     if plugin.id != "python":
         return None  # only the Python parser drops single files today
     try:
-        source = (snap.root / path).read_bytes()
+        source = snap.source(path)
         reason = skip_reason(path, parse_tree(source))
     except OSError:
         return None

@@ -95,6 +95,7 @@ SHOWN = {
 #: Options that are not tried, and why.
 NOT_TRIED = dict.fromkeys(("--llm", "--llm-model", "--llm-findings", "--llm-draws"), "it asks the API, for which a test has no key")
 NOT_TRIED |= {"--test-image": "it needs a container", "--cache": "every run here uses it"}
+NOT_TRIED |= {"--pr": "it asks GitHub, and reviews commits alone, no file as it stands here"}
 OPTIONS = [p for p in cli.commands["review"].params if isinstance(p, click.Option) and p.opts[0] not in NOT_TRIED]
 
 
@@ -139,7 +140,7 @@ def _said(projects: dict[str, Path], which: str, monkeypatch: pytest.MonkeyPatch
 def test_no_option_sends_what_the_user_hides(projects, monkeypatch, option):
     name = option.opts[0]
     assert option.is_flag or name in VALUES, f"say in VALUES what {name} takes: a path once inside the project and once outside"
-    reader = [] if name in ("--backend", "--no-model") else ["--backend", "codex" if name == "--graph-tools" else "claude"]
+    reader = [] if name in ("--backend", "--no-model") else ["--backend", "codex" if name in ("--graph-tools", "--quick") else "claude"]
     alone = (
         []
         if name in ("--checker", "--no-model", "--backend", "--graph-tools")

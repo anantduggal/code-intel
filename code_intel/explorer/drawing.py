@@ -829,8 +829,6 @@ def _one(project: Project, at: str, keep: dict[str, str], names: int) -> dict[st
     own = _own(project, one)
     reached, touched = _reached(project, at), project.touched(at)
     users = {i: way for i, way in reached.items() if way[0] == 1}  # a function inside it that calls it is one, too
-    for i, touches in touched.items():  # who sets a constant is named, though nothing breaks there when it changes: no `impact` has it
-        users.setdefault(i, (1, touches[0].kind, max(each.sure for each in touches), [[n] for each in touches for n in each.lines]))
     entries, uses = _leads(project, own), dict[str, Reached]()
     for a, b, kind, sure in project.links:
         if a in own and b not in own and b in project.symbols and (b not in uses or _nearer((1, kind, sure, ()), uses[b])):

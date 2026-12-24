@@ -64,6 +64,7 @@ class BuildHistory:
     head: str
     records: list[_CommitRecord] | None = None
     committed: float | None = None
+    is_read: bool = False  # git gave commits of it, not so in a clone without its trees that may not fetch
 
     def distance_from(self, repo: Path, base: str) -> int | None:
         if not base or base == self.head:
@@ -134,8 +135,9 @@ def detect_coupling(
         raw_commits, history.records = history.records, None
     else:
         raw_commits = _parse_git_log(repo_path, max_commits, history.head if history else None)
-    if history is not None and raw_commits and raw_commits[0].sha == history.head:
-        history.committed = raw_commits[0].committed
+    if history is not None and raw_commits:
+        history.is_read = True
+        history.committed = raw_commits[0].committed if raw_commits[0].sha == history.head else history.committed
     filtered_commits = _filter_commits(raw_commits, max_files_per_commit)
 
     # Build indexes and compute coupling
@@ -189,6 +191,7 @@ def _parse_git_log(repo_path: Path, max_commits: int, head: str | None = None) -
         "--no-merges",
         LOG_FORMAT,
         "--name-only",
+        "-M100%",  # a file that was moved and edited in one commit counts under both names: to see it as one git opens every such file
         "--relative",  # paths relative to repo_path (a monorepo sub-root); no change at a git top level
         f"-n{max_commits}",
     ]

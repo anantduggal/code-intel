@@ -9,6 +9,7 @@ is all this needs: no import is resolved and no call traced, so a usual change t
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -98,6 +99,17 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
             shown = ", ".join(loose[:3]) + (f" and {len(loose) - 3} more files" if len(loose) > 3 else "")
             out.notes.append(f"code outside every function and class changed in {shown}; what reads it is not followed")
         return out
+    finally:
+        scratch.remove()
+
+
+def symbols_in(repo: Path, sha: str, paths: Collection[str], read: Callable[[str], bytes | None] | None = None) -> dict[str, list[Node]]:
+    """The symbols of these files alone, at one commit or in the working tree, as their parsers read them. *read* gives a file of a tree
+    that the repository does not hold."""
+    scratch = ScratchDir.create()
+    try:
+        side = _side(repo, sha, sorted(paths), scratch.path / "side", read)
+        return {path: [n for n in side.by_file.get(path, []) if n.kind in SCOPE_KINDS and n.start_line] for path in paths}
     finally:
         scratch.remove()
 
@@ -257,7 +269,7 @@ def _place(n: Node) -> str:
     return f":{qual_of(n.id)}:{kind}"
 
 
-def _side(repo: Path, sha: str, paths: list[str], root: Path) -> Index:
+def _side(repo: Path, sha: str, paths: list[str], root: Path, read: Callable[[str], bytes | None] | None = None) -> Index:
     """One side of the changed files, parsed: the working tree where it is, and copied under *root* a commit's files, or those of a
     working tree where the user hides changes from git."""
     listed = WorkingFiles(())
@@ -270,7 +282,7 @@ def _side(repo: Path, sha: str, paths: list[str], root: Path) -> Index:
     files = []
     root.mkdir()
     for path in paths:
-        source = read_listed(repo, path, listed) if sha == WORKTREE else read_blob(repo, sha, path)
+        source = read(path) if read else read_listed(repo, path, listed) if sha == WORKTREE else read_blob(repo, sha, path)
         if source is not None:  # None: a submodule
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)

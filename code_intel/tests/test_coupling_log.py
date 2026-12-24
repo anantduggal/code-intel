@@ -213,7 +213,7 @@ def test_git_is_asked_for_that_format_without_merges_relative_and_capped(parse_l
     parse_log("")
     assert parse_log.calls == [
         (
-            ["git", "log", "--no-merges", "--format=COMMIT%x00%H%x00%aI%x00%aN%x00%P%x00%ct", "--name-only", "--relative", "-n7"],
+            ["git", "log", "--no-merges", "--format=COMMIT%x00%H%x00%aI%x00%aN%x00%P%x00%ct", "--name-only", "-M100%", "--relative", "-n7"],
             {"cwd": tmp_path, "capture_output": True, "text": True, "check": True},
         )
     ]

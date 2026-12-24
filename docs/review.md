@@ -41,6 +41,12 @@ another. What is compared is said before a graph is built or a model is asked, a
 with each default branch that this branch has another number of commits against, as with a second remote, and the
 `--base` that takes it. Where git knows no such branch, that line says so, and the uncommitted work alone is reviewed.
 
+**`code-intel review --pr 123` reviews a pull request on GitHub**, yours or somebody else's, as it was last pushed. It is
+read through the `gh` CLI. What its title and text name and accept is left out and still counts for `--fail-on`
+([below](#the-model-review-the-default)), and a review with the graph also checks them against the change. Commits that
+your clone does not hold are fetched from the remote it belongs to; your branch, your files and what is not committed stay
+as they are and are not part of the review.
+
 Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, or `A` (the working tree against A,
 untracked files included). Files of the project that git
 ignores are not read, and of a file whose changes you hide from git (`git update-index --skip-worktree` or `--assume-unchanged`) a review
@@ -219,6 +225,17 @@ issues only.
   state and order that can reach it, and then every way the change breaks it for these. The review shows all it says, the most severe first: nothing is left out, and an issue that codex calls older says "It was so before
   this change." code-intel has not looked at how well it is proven, so in the JSON each issue has `"proof": "unranked"`. A cited line of the old file is
   marked "(before)", in the JSON with `"side": "LEFT"`. A review is a sample: two runs differ.
+
+  `--quick` shows the problems sooner. Codex is asked twice at the same time. Each walks the same functions in its head, and writes of
+  each problem only the place, one sentence, how severe it is, and the one other place that decides; code-intel puts the code and the
+  function's name beside them, and shows what both say of one place as one problem, with the words of both, when they agree on whether it
+  is older than the change and both grade it or neither does. The problems are printed at once. How each comes about, from the input to
+  the wrong result, and its fix are asked for after that, by a question without tools, and are printed below them; it also names the
+  problems that are the same failure at two places. When that question fails, the problems stand and a line says so; what a gate counts
+  does not change. `--format json|markdown` wait for it; the file of `--out` holds the problems before it, and all of it at the end.
+  `--max-issues` counts for each of the two answers. What you edit while it runs is not part of it: all of it is about the files as they
+  were when it began. On 36 changes, 30 of them known from other tests, it found about as many serious problems as the longer form,
+  usually in about 60 % of the time and for about one and a half times the price: a tie, no proof that it is as good.
 
   An option that needs the graph gives codex the facts and says how well its issues are proven, as for Claude: `--reach`,
   `--fail-on major`, `--draws 2` (asks twice) and others; `--fail-on high|medium|low` does not need it. `--checker claude` has Claude check its issues. `--checker auto` does
