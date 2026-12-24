@@ -41,6 +41,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 _TS_MODIFIERS = r"((export|default|declare|abstract|async|public|private|protected|static|override|readonly|accessor|get|set)\s+)*"
 
 
+_GETS_A_FUNCTION = re.compile(r"([\w$]+)\(.*\)$")
+
+
 def _def_patterns(name: str) -> list[re.Pattern[str]]:
     n = re.escape(name)
     return [
@@ -75,6 +78,8 @@ def check_sym(fact: dict, src: Checkout) -> tuple[bool, str]:
         return False, f"line {line} out of range"
     pats = _def_patterns(fact["name"])
     window = lines[line - 1 : line + 40]
+    if gets := _GETS_A_FUNCTION.search(fact["name"]):  # ``app.get("/x")``: that call stands before the function, which begins on the line
+        pats, window = [re.compile(rf"(?<![\w$]){re.escape(gets[1])}\s*\(")], lines[max(line - 6, 0) : line]
     for text in window:
         if any(p.search(text) for p in pats):
             return True, ""

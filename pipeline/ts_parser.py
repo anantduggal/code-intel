@@ -445,25 +445,15 @@ def _add_nested_symbols(
     taken = {n.id.rsplit(":", 2)[1] for n in nodes}
     turns: Counter[str] = Counter()
     around = _Surroundings(at, constants)
-    is_test, is_component = is_ts_test_path(file_path), PurePosixPath(file_path).suffix in COMPONENT_EXTENSIONS
+    is_test, given = is_ts_test_path(file_path), list[SyntaxNode]()
     for node in sorted(definitions, key=lambda n: n.start_byte):
         function = unwrap_expression(node.child_by_field_name("value")) if node.type in ("variable_declarator", "pair") else node
         if function is None or (function.type not in _FUNCTION_VALUES and function is not node):
             continue
         assert node.parent is not None  # a definition is never the root of the tree
         if node.parent.type == "arguments":
-            if is_test:  # a symbol for each ``it("adds", () => ...)`` makes a graph two or three times as large
-                continue
-            place, call = around.of(node), _call_around(node)
-            called = around.called(call)
-            if _is_handed(node, call, called, place, is_component):
-                holder = place.symbol
-                holder_id = holder.id if holder is not None else file_id
-                meta = {"exported": False, "default_export": False, "repo": "fe", "nested_in": holder_id, "handed": node.start_point[1]}
-                if not is_component and (holder is None or holder.kind == NodeKind.CONSTANT):  # in a function only when that runs
-                    meta["dead_code_root"] = "alive_handed: a call that runs when the file is loaded gets it"
-                nodes.append(_handed_function(node, call, called, source, file_path, holder, taken, turns, meta))
-                edges.append(Edge(source_id=holder_id, target_id=nodes[-1].id, type=EdgeType.DEFINES))
+            if not is_test:  # a symbol for each ``it("adds", () => ...)`` makes a graph two or three times as large
+                given.append(node)
             continue
         member = node.parent.type == "object"
         name = _member_name(node) if member else _node_text(node.child_by_field_name("name"))
@@ -502,6 +492,19 @@ def _add_nested_symbols(
         edges.extend((Edge(source_id=holder_id, target_id=symbol.id, type=EdgeType.DEFINES), *method_edges))
         for n in (symbol, *methods):
             at.setdefault((n.start_line, n.name), n)
+    is_component = PurePosixPath(file_path).suffix in COMPONENT_EXTENSIONS
+    for node in given:  # after all that have a name: each keeps its turn, ``on#1``, also where a call of that name gets a function
+        place, call = around.of(node), _call_around(node)
+        called = around.called(call)
+        if not _is_handed(node, call, called, place):
+            continue
+        holder = place.symbol
+        holder_id = holder.id if holder is not None else file_id
+        meta = {"exported": False, "default_export": False, "repo": "fe", "nested_in": holder_id, "handed": node.start_point[1]}
+        if not is_component and (holder is None or holder.kind == NodeKind.CONSTANT):  # in a function only when that runs
+            meta["dead_code_root"] = "alive_handed: a call that runs when the file is loaded gets it"
+        nodes.append(_handed_function(node, call, called, source, file_path, holder, taken, turns, meta))
+        edges.append(Edge(source_id=holder_id, target_id=nodes[-1].id, type=EdgeType.DEFINES))
 
 
 class _Place(NamedTuple):
@@ -590,15 +593,12 @@ def _call_around(function: Any) -> Any:
     return call
 
 
-def _is_handed(function: Any, call: Any, called: list[str], place: _Place, is_component: bool) -> bool:
-    """Whether a function that a call gets has a symbol of its own: at the top of a file always. In a function, in the value of a constant
-    and in a component, whose script is a function, only where a text of that call says what it is for, a path or an event:
-    ``app.get("/x", (c) => ...)``, or Express' ``router.route("/x").get((c) => ...)``. Any other is a part of what it stands in:
+def _is_handed(function: Any, call: Any, called: list[str], place: _Place) -> bool:
+    """Whether a function that a call gets has a symbol of its own: only where a text of that call says what it is for, a path or an event,
+    ``app.get("/x", (c) => ...)``, or behind Express' ``router.route("/x")``. Any other is a part of what it stands in:
     ``text.split(",").map((x) => ...)``, ``const load = cache((id) => ...)``."""
-    if place.symbol is None and not place.inside and not is_component:
-        return True
     if place.owner is not None and not place.inside:
-        return False  # ``const Row = memo(() => <tr />)``: that is ``Row`` itself
+        return False  # ``const Row = lazy("row", () => <tr />)``: that is ``Row`` itself
     if any(c.type in _TEXTS for c in _given(call) if c.end_byte <= function.start_byte):
         return True
     return len(called) > 2 and called[-3] == ".route" and called[-2] != "()"  # https://expressjs.com/en/api.html#router.route

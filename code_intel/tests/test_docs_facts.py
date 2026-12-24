@@ -77,3 +77,11 @@ def test_the_history_grader_rejects_a_wrong_claim(graded_history, wrong):
     facts, root, folders, cited = graded_history
     changed = next(f for f in cited if f["role"] == "changed" and f["reason"])
     assert not facts.check_commit({**changed, **wrong}, root, folders)[0]
+
+
+def test_the_symbol_grader_finds_a_function_by_the_call_that_gets_it(tmp_path):
+    (tmp_path / "app.ts").write_text('app.get(\n  "/x",\n  (c) => load(c),\n)\nconst a = 1\n')
+    facts = _facts_module()
+    fact = {"path": "app.ts", "name": 'app.get("/x")', "line": 3}
+    assert facts.check_sym(fact, facts.Checkout(tmp_path))[0]
+    assert not facts.check_sym(fact | {"name": 'app.post("/x")'}, facts.Checkout(tmp_path))[0]

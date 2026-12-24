@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.constants import EdgeType
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.ts_modules import _NODE, ModuleResolver, relative_import
 from pipeline.ts_parser import _extract_ts_symbols, _Surroundings, parse_file
@@ -561,6 +561,7 @@ def test_a_function_that_a_call_gets_is_a_symbol_named_by_that_call(tmp_path: Pa
 app.get("/x", (c) => load(c))
 app.post("/x", auth, async (c) => { [1].map((n) => save(n)) })
 app.route("/y").get((c) => load(c))
+rows.map((row) => plain(row)).sort((a, b) => plain(a))
 export async function routes(app: any) { app.get("/x", async (c: any) => load(c)); save(1) }
 export function wrapped(app: any) { app.put("/w", checked(async (c: any) => load(c))); log("rows", rows.map((row) => save(row))) }
 export class Server { start(app: any) { app.on("done", function () { save(2) }) } }
@@ -595,7 +596,7 @@ export const user = cache((id) => load(id))
     assert {link[1:] for link in links if link[0] == "CALLS"} == {
         ("a:app.get#1", "s:load"), ("a:app.post#1", "s:save"), ("a:app.route.get#1", "s:load"), ("a:routes.app.get#1", "s:load"),
         ("a:texts", "s:load"), ("a:verbs.app.route.get#1", "s:load"), ("a:verbs.app.route.post#1", "s:save"), ("B:Bell", "s:load"),
-        ("B:socket.on#1", "s:save"), ("a:wrapped.app.put#1", "s:load"), ("a:wrapped", "s:save"), ("a:routes", "s:save"), ("a:Server.start.app.on#1", "s:save"), ("a:plain", "s:save"), ("a:deep.g.get#1", "s:load"),
+        ("B:socket.on#1", "s:save"), ("a:wrapped.app.put#1", "s:load"), ("a:wrapped", "s:save"), ("a:routes", "s:save"), ("a:app.ts", "a:plain"), ("a:Server.start.app.on#1", "s:save"), ("a:plain", "s:save"), ("a:deep.g.get#1", "s:load"),
         ("c:app.get#1", "s:load"), ("c:app.post#1", "s:save"), ("c:user", "s:load"), ("s:store.test.ts", "s:save"),
     }  # fmt: skip
     # who hands one on depends on it, so ``load`` leads to ``routes`` and to ``app``, too
@@ -604,6 +605,12 @@ export const user = cache((id) => load(id))
         ("a:routes", "a:routes.app.get#1"), ("a:wrapped", "a:wrapped.app.put#1"), ("a:Server.start", "a:Server.start.app.on#1"), ("a:deep", "a:deep.app.group#1"),
         ("a:deep.app.group#1", "a:deep.g.get#1"), ("c:app", "c:app.get#1"), ("c:app", "c:app.post#1"), ("c:app", "s:load"), ("c:app", "s:save"),
     }  # fmt: skip
+
+
+def test_a_function_with_a_name_keeps_its_id_beside_a_call_of_that_name(tmp_path: Path) -> None:
+    graph = build_graph(tmp_path, {"a.ts": "tell('a', () => 1)\nrun(() => { function tell() { return 2 } })\n"})
+    found = {n.id: n.start_line for n in graph.iter_nodes() if n.kind == NodeKind.FUNCTION}
+    assert found == {"a.ts:tell#1:Function": 2, "a.ts:tell#2:Function": 1}
 
 
 def test_a_long_chain_of_routes_is_looked_at_once(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -2168,6 +2168,8 @@ def detect_dead_code(
         node = symbol_by_id[nid]
         if node.metadata is None:
             node.metadata = {}
+        if "handed" in node.metadata and (nid in dead_candidates or nid in unseen or nid in suspected):
+            continue  # ``app.get("/x", (c) => ...)`` in a function is in use when that is: its row says it for all of them
 
         if nid in dead_candidates:
             node.metadata["dead_status"] = "dead"
