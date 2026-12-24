@@ -29,7 +29,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
-from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, PYTHON_EXTENSIONS, EdgeType, NodeKind
+from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
@@ -964,21 +964,30 @@ def _detect_suspected(
 _DEPRECATED_DIR_RE: re.Pattern[str] = re.compile(r"\b(legacy|deprecated)\b", re.IGNORECASE)
 
 
+#: The methods of a class that run where somebody makes an object of it, or a class below it.
+_RUN_BY_ITS_USERS = frozenset({"__init__", "__new__", "__post_init__", "__init_subclass__"})
+
+
 def _warns_that_it_goes(node: Node, imports: Sequence[Mapping[str, Any]], categories: Container[str]) -> bool:
-    """Whether a def itself calls ``warnings.warn(..., DeprecationWarning)``. Not one that catches the warning or has a def that gives it
-    inside, and no class that is such a warning."""
+    """Whether a def itself calls ``warnings.warn(..., DeprecationWarning)``, or ``warn(DeprecationWarning(...))``; of a class, whether what
+    its users run does. Not one that catches the warning or has a def that gives it inside, and no class that is such a warning."""
     try:
         (own,) = ast.parse(textwrap.dedent(node.source or "")).body
     except (SyntaxError, ValueError, RecursionError):
         return False
-    todo: list[ast.AST] = [*own.body] if isinstance(own, (ast.FunctionDef, ast.AsyncFunctionDef)) else []
+    parts = own.body if isinstance(own, ast.ClassDef) else [own]
+    todo: list[ast.AST] = []
+    for each in parts:
+        if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef)) and (each is own or each.name in _RUN_BY_ITS_USERS):
+            todo += each.body
     while todo:
         each = todo.pop()
         if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
         if isinstance(each, ast.Call) and ("warnings", "warn") in imported_as(imports, ast.unparse(each.func)):
             given = (*each.args, *(keyword.value for keyword in each.keywords))
-            if any(ast.unparse(value).rpartition(".")[2] in categories for value in given if isinstance(value, (ast.Name, ast.Attribute))):
+            named = (value.func if isinstance(value, ast.Call) else value for value in given)
+            if any(ast.unparse(name).rpartition(".")[2] in categories for name in named if isinstance(name, (ast.Name, ast.Attribute))):
                 return True
         todo += ast.iter_child_nodes(each)
     return False
@@ -1011,7 +1020,7 @@ def _detect_deprecated(
                 if _DEPRECATED_RE.search(dec):
                     deprecated[nid] = f"deprecated_decorator: {dec}"
                     break
-        if nid not in deprecated and node.source and "warn" in node.source and node.file_path.endswith(PYTHON_EXTENSIONS):
+        if nid not in deprecated and node.source and "warn" in node.source and is_python(node):
             file_node = graph.get_node(f"{node.file_path}:{Path(node.file_path).name}:{NodeKind.FILE}")
             if _warns_that_it_goes(node, records(file_node), categories):
                 deprecated[nid] = "deprecated_warning: it warns with a DeprecationWarning"
@@ -2003,7 +2012,7 @@ def detect_dead_code(
         if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
             continue
         used = symbol_by_id.get(edge.target_id) if edge.type == EdgeType.REFERENCES else None
-        if used is not None and used.kind == NodeKind.CONSTANT and used.file_path.endswith(PYTHON_EXTENSIONS):
+        if used is not None and used.kind == NodeKind.CONSTANT and is_python(used):
             continue  # the name-read rule judges it, by every read of its name, also where no link can say whose it is
         callers_of[edge.target_id].add(edge.source_id)
         pair = (edge.source_id, edge.target_id)

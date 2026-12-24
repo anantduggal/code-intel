@@ -194,15 +194,27 @@ def test_what_warns_that_it_goes_is_deprecated_and_nothing_else_that_names_the_w
     kinds = (
         'import warnings\n\n\nclass GoesSoon(DeprecationWarning):\n    """A DeprecationWarning of our own."""\n\n\n'
         "def old(): warnings.warn('use new', DeprecationWarning)\n\n\ndef older(): warnings.warn('use new', category=GoesSoon)\n\n\n"
-        "def quiet():\n    try: old()\n    except DeprecationWarning: ...\n"
+        "def quiet():\n    try: old()\n    except DeprecationWarning: ...\n\n\n"
+        "def made(): warnings.warn(DeprecationWarning('use new'), stacklevel=2)\n\n\n"
+        "class Old:\n    def __init__(self): warnings.warn('use New', DeprecationWarning)\n\n\n"
+        "class Base:\n    def __init_subclass__(cls): warnings.warn(GoesSoon('no more'))\n\n\n"
+        "class Kept:\n    def __init__(self): ...\n    def gone(self): warnings.warn('use other', DeprecationWarning)\n"
     )
-    app = "import kinds\n\n\ndef main(x):\n    kinds.old(), kinds.older(), kinds.quiet()\n    raise kinds.GoesSoon\n\n\nif __name__ == '__main__':\n    main(1)\n"
-    graph = build_graph(tmp_path, {"kinds.py": kinds, "app.py": app})
+    app = (
+        "import kinds\n\n\nclass Below(kinds.Base): ...\n\n\ndef main(x):\n    kinds.old(), kinds.older(), kinds.quiet(), kinds.made(), kinds.Old(), Below()\n"
+        "    kinds.Kept().gone()\n    raise kinds.GoesSoon\n\n\nif __name__ == '__main__':\n    main(1)\n"
+    )
+    ship = "#!/usr/bin/env python3\nimport warnings\n\n\ndef old(): warnings.warn('use new', DeprecationWarning)\n\n\nold()\n"
+    graph = build_graph(tmp_path, {"kinds.py": kinds, "app.py": app, "bin/ship": ship})
     status = {
-        name: dead_status(graph, f"kinds.py:{name}:{kind}")
-        for name, kind in {"GoesSoon": "Class", "old": "Function", "older": "Function", "quiet": "Function"}.items()
+        node.id.split(":")[1]: dead_status(graph, node.id)
+        for node in graph.iter_nodes()
+        if node.file_path == "kinds.py" and node.kind.value != "File"
     }
-    assert status == {"GoesSoon": "alive", "old": "deprecated", "older": "deprecated", "quiet": "alive"}
+    goes = {"old", "older", "made", "Old", "Old.__init__", "Base", "Base.__init_subclass__", "Kept.gone"}
+    assert {name for name, said in status.items() if said == "deprecated"} == goes
+    assert {status[name] for name in ("GoesSoon", "quiet", "Kept")} == {"alive"}
+    assert dead_status(graph, "bin/ship:old:Function") == "deprecated"  # a program without an ending is Python, too
 
 
 def test_a_use_outside_a_body_is_one_of_what_it_belongs_to(tmp_path):
