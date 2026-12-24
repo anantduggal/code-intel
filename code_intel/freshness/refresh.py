@@ -749,7 +749,7 @@ def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]
     for edge in graph.iter_edges():
         if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES, *ASIDE_EDGES) and edge.target_id in removed_symbol_ids:
             source = graph.get_node(edge.source_id)
-            if source and source.file_path not in files and not is_derived_again(edge, source):
+            if source and source.file_path not in files and not is_derived_again(edge):
                 files.add(source.file_path)
     return files
 

@@ -339,6 +339,15 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer calls what only a configuration names confirmed dead:** the `globalSetup` of Jest in `package.json` or a JSON
+  file, the `require` of `.mocharc.json` or `.mocharc.yml`, the `migrations` of `ormconfig.json`, the folder in a script such as `kysely
+  migrate --folder src/migrations`. It is possibly dead, and the reason names the file and the line, so you see at once which tool has it.
+- **After an edit in Python every line of a call is still there.** A function that makes an `Item` itself, and may make one through a
+  subclass (`self.item()`), has one link for both. After an edit elsewhere that link lost the first line, or kept the second when the
+  subclass no longer held an `Item`. It is what a fresh build says now.
+- **In a project with C++ and Python, the callers of a C++ override stay after an edit in Python.** Until now any edit of a Python file took
+  them out of the graph, until the next full build: `code-intel callers` said that nobody calls the override.
+  - Your next build builds the graph once in full, so what is missing today comes back.
 - **`callers` and `impact` name the line `self.price = getattr(shop, "price")` for the function `price` again.** The line where a field begins was left out whole,
   as another definition of the name, though it can have the name a second time.
 - `code-intel review` lost every issue of a model's answer that quotes a pattern such as `\d` or `\x1b` with a single
@@ -1266,6 +1275,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Dead code in a Python project takes a little less time.** Whether something outside may call a method was worked out for every object that a
+  file hands on. Now only for calls into a library that calls a method of that name. The answers are the same.
 - **`impact` of a name with very many symbols answers at once.** The answer is the list of these symbols, for all of them have no room in one. Before that was
   known, the files were searched for the lines that no link explains, for one symbol after the other, and what was found was thrown away: 1.5 seconds
   for a name of 15 methods in a Go project.
