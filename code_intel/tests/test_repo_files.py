@@ -418,8 +418,7 @@ def test_a_build_opens_no_source_file_that_git_ignores(tmp_path: Path, monkeypat
         _opened.clear()
         result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *options, *mode])
         assert result.exit_code == 0, result.output
-        decides_links = step in ("a text joins git", "that leaves")
-        assert ("Incremental build complete" in result.output) == (update and not decides_links), step
+        assert ("Incremental build complete" in result.output) == update, step
         opened = {os.path.relpath(path, root) for path in _opened}
         assert opened & not_held == set(), step
         assert update or "packages/web/.gen/tsconfig.json" in opened

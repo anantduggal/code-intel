@@ -145,7 +145,7 @@ def add_include_edges(
     for path in paths:
         for inc in includes(read(path), named):
             target = resolver.resolve(path, inc)
-            dst = file_ids[target] if target is not None else _external(graph, inc.spelled, language)
+            dst = file_ids[target] if target is not None else _external(graph, inc.spelled)
             stats["in_repository" if target is not None else "external"] += 1
             if (file_ids[path], dst) not in seen:
                 seen.add((file_ids[path], dst))
@@ -155,13 +155,11 @@ def add_include_edges(
     return stats
 
 
-def _external(graph, spelled: str, language: str) -> str:
+def _external(graph, spelled: str) -> str:
     """The ExternalModule node of a header from outside the repository, added on first use."""
     node_id = f"<external>:{spelled}:ExternalModule"
     if graph.get_node(node_id) is None:
-        graph.add_node(
-            Node(id=node_id, name=spelled, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>", metadata={"language": language})
-        )
+        graph.add_node(Node(id=node_id, name=spelled, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>"))
     return node_id
 
 

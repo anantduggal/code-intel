@@ -33,6 +33,7 @@ from code_intel.profiling import no_op, stage
 from code_intel.skills.words import Directory, renew
 from pipeline import checker
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
+from pipeline.build import language_phases, legacy_plans
 from pipeline.call_tracer import is_derived_again, trace_calls
 from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
@@ -54,9 +55,10 @@ from pipeline.fingerprint import (
     listed,
     source_states,
 )
+from pipeline.frameworks.stage import finds_routes_in
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import loaders, resolve_imports, waits_for
-from pipeline.languages import load_plugins
+from pipeline.languages import UPDATED_BY_FILE, LanguagePlugin, load_plugins
 from pipeline.languages.of_file import is_python, language_of
 from pipeline.languages.python_checker import ask_again, ask_ahead
 from pipeline.languages.ts_calls import trace_ts_calls
@@ -115,7 +117,7 @@ class SourceState:
 
     graph: KnowledgeGraph
     symbols: SymbolTable
-    replay_routes: bool = field(default=False, kw_only=True)
+    replay_routes: bool = field(default=False, kw_only=True)  # where a route can have moved, all are found from nothing
     words: Directory = field(default_factory=Directory, kw_only=True)  # of the stored graph: which of its files hold a word
     route_files: set[str] = field(default_factory=set, init=False)
 
@@ -126,6 +128,16 @@ class _Work(SourceState):
 
     manifest: BuildManifest
     store: GraphStore  # open, and holding the rows it read
+
+
+@dataclass(frozen=True)
+class DoneWhole:
+    """The languages whose phases an update runs again as a build does, by id, and all their files, before and now; of these,
+    the ``changed`` ones."""
+
+    languages: frozenset[str] = frozenset()
+    files: frozenset[str] = frozenset()
+    changed: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -142,6 +154,7 @@ class _Changes:
     be_head: str
     whole_graph: bool = False  # another file changed that only the stages over the whole graph read
     ts_settings: bool = False  # another file changed that says where TypeScript imports lead
+    whole: DoneWhole = field(default_factory=DoneWhole)
     waits: frozenset[str] | None = None  # for a question that does not wait for all (``waited_for``)
     left: frozenset[str] = frozenset()  # the changed files that it leaves to the next build
 
@@ -167,11 +180,17 @@ class _Changes:
 
     @cached_property
     def paths(self) -> set[str]:
-        return self.be_paths | self.fe_paths
+        """The files whose nodes are made again: the changed ones, and all of a language that is done whole."""
+        return self.be_paths | self.fe_paths | self.whole.files
+
+    @cached_property
+    def edited(self) -> set[str]:
+        """The files whose text is another one: for the search index, which holds the text of each symbol."""
+        return self.be_paths | self.fe_paths | self.whole.changed
 
     @property
     def count(self) -> int:
-        return self.be.total_count + self.fe.total_count
+        return len(self.paths)
 
 
 def in_backend_tree(path: str) -> bool:
@@ -230,7 +249,9 @@ def refresh(
 
     with closing(work.store):
         work.words = Directory(db_path)
-        changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths, history, seen.now, for_a_question=for_a_question)
+        changes = _find_changes(
+            repo_path, frontend_root, work, scan, log, disabled, ts_real_paths, history, seen.now, for_a_question=for_a_question
+        )
         if isinstance(changes, Fallback):
             return changes
         if work.graph.unanswered:
@@ -249,7 +270,7 @@ def refresh(
         renew(work.store, Mounts.by_root(default_source_roots(repo_path, frontend_root)))
     _write_search_and_manifest(
         work,
-        stale_records(work.graph, rows, changes.paths),
+        stale_records(work.graph, rows, changes.edited),
         output_dir,
         repo_path,
         frontend_root,
@@ -270,6 +291,8 @@ def refresh_sources(
     python: ChangedFileSet,
     typescript: ChangedFileSet,
     ts_settings: bool,
+    whole_graph: bool,
+    whole: DoneWhole,
     root: Path,
     ts: TsSource,
     log: Log,
@@ -280,7 +303,7 @@ def refresh_sources(
     The exported tree is authoritative even for a non-Python edit, which can
     affect File nodes without invalidating a single definition.
     """
-    changes = _Changes(python, typescript, be_head="", ts_settings=ts_settings)
+    changes = _Changes(python, typescript, be_head="", whole_graph=whole_graph, ts_settings=ts_settings, whole=whole)
     done = _update_sources(work, changes, root, None, ts.scan, log, disabled, ts.real_paths)
     return done if isinstance(done, Fallback) else None
 
@@ -369,6 +392,7 @@ def _find_changes(
     work: _Work,
     scan: ScanContext,
     log: Log,
+    disabled: AbstractSet[str] = frozenset(),
     ts_real_paths: bool = False,
     history: BuildHistory | None = None,
     now: Mapping[str, FileState] | None = None,
@@ -399,9 +423,9 @@ def _find_changes(
     moved = next((path for files in (changed, beside) for path in files.added + files.removed), None)
     if moved is not None and not tests_say_the_same(repo_path, manifest.looked_for):
         return Fallback(f"{moved} came or went, and the settings for pytest take other files for tests now")
-    be, fe, other = by_language(changed, {path: state.language for path, state in {**manifest.read_files, **now}.items() if state.language})
-    if other:
-        return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
+    programs = {path: state.language for path, state in {**manifest.read_files, **now}.items() if state.language}
+    be, fe = by_language(changed, programs)
+    whole = done_whole(repo_path, scan, disabled, _tracked_files(work.graph)[0], looked_for, changed, beside, programs)
     be_head = history.head if history else _git_rev_parse(repo_path)
     fe_head = _git_rev_parse(frontend_root) if frontend_root and frontend_root.exists() and manifest.fe_commit_sha else ""
     changes = _Changes(
@@ -410,6 +434,7 @@ def _find_changes(
         be_head,
         whole_graph=any(asked(files, looked_for.whole_graph) for files in (changed, beside)),
         ts_settings=any(asked(files, looked_for.ts_imports) for files in (changed, beside)),
+        whole=whole,
         waits=waits,
         left=frozenset(left),
     )
@@ -417,7 +442,9 @@ def _find_changes(
         too_much = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head, history) or _too_broad(changes, work.graph)
         if too_much is not None:
             return too_much
-    log(f"Incremental: {changes.count} files changed (BE={changes.be.total_count}, FE={changes.fe.total_count})")
+    log(f"Incremental: {_changed_alone(changes)} files changed (BE={be.total_count}, FE={fe.total_count})")
+    if whole.files:
+        log(f"Doing all {len(whole.files)} files of {', '.join(sorted(whole.languages))} again")
     return changes
 
 
@@ -429,11 +456,14 @@ def asked(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
 
 
 def python_settings_changed(root: Path, graph: KnowledgeGraph, notes: RepoReads, *changed: ChangedFileSet) -> str | None:
-    """A changed file that says how a Python project is installed, where that is another way now: one came or went, or their
-    text gives other import names or folders. A new version or a new dependency gives the same."""
+    """A changed file that says how a Python project is installed or tested, where that is another way now: one came or went, or their
+    text gives other import names, folders or tests. A new version or a new dependency gives the same."""
     for files in changed:
         if (moved := asked(ChangedFileSet(added=files.added, removed=files.removed), notes.python)) is not None:
             return moved
+    came_or_went = next((path for files in changed for path in files.added + files.removed), None)
+    if came_or_went is not None and not tests_say_the_same(root, notes):
+        return came_or_went  # the first file, or the last, in a place where pytest looks
     edited = next((path for files in changed if (path := asked(files, notes.python)) is not None), None)
     if edited is None or says_the_same(root, (path for path in _tracked_files(graph)[0] if path.endswith((".py", ".pyi"))), notes):
         return None
@@ -442,36 +472,69 @@ def python_settings_changed(root: Path, graph: KnowledgeGraph, notes: RepoReads,
 
 def decides_links(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
     """A changed file of git's that decides links of unchanged ones. A new or removed module is no such file: the cascade finds
-    the files that import it. A ``setup.py`` is one, though it is a module too."""
-    sources = [path for path in changed.added + changed.removed if _is_source(path) and not looked_for.reads(path)]
+    the files that import it. A ``setup.py`` is one, though it is a module too, and so is a ``_speedups.c`` that a Python file imports."""
+    modules = [path for path in changed.added + changed.removed if _is_python_source(path) or _is_ts_source(path)]
+    sources = [path for path in modules if not looked_for.reads(path)]
     others = ChangedFileSet(*([p for p in paths if p not in sources] for paths in (changed.added, changed.modified, changed.removed)))
     return asked(others, looked_for)
 
 
-def _is_source(path: str) -> bool:
-    return any(plugin.owns(path) for plugin in load_plugins())
+def done_whole(
+    repo_path: Path,
+    scan: ScanContext,
+    disabled: AbstractSet[str],
+    files: set[str],
+    notes: RepoReads,
+    changed: ChangedFileSet,
+    beside: ChangedFileSet,
+    programs: Mapping[str, str],
+) -> DoneWhole:
+    """The languages that a change makes an update do whole: a source file of theirs changed, or one that their phases asked for
+    (it may be in ``beside``). With each goes the language whose code it shares, for its names lead there. ``files``: those of
+    the stored graph; ``programs``: as :func:`by_language`."""
+
+    def is_of(plugin: LanguagePlugin, path: str) -> bool:
+        return plugin.owns(path) or programs.get(path) == plugin.id
+
+    plugins = [
+        p
+        for p in legacy_plans(repo_path, None, load_plugins(), disabled=set(disabled), scan=scan)[0].plugins
+        if p.id not in UPDATED_BY_FILE
+    ]
+    paths = {*changed.added, *changed.modified, *changed.removed}
+    hit = {
+        p.id
+        for p in plugins
+        if any(is_of(p, path) for path in paths)
+        or any(asked(each, notes.languages.get(p.id, LookedFor())) is not None for each in (changed, beside))
+    }
+    again = [p for p in plugins if p.id in hit or not hit.isdisjoint(p.shares_code_with)]
+    of_these, changed_ones = (frozenset(path for path in some if any(is_of(p, path) for p in again)) for some in (files | paths, paths))
+    return DoneWhole(frozenset(p.id for p in again), of_these, changed_ones)
 
 
-def by_language(changed: ChangedFileSet, programs: Mapping[str, str]) -> tuple[ChangedFileSet, ChangedFileSet, list[str]]:
-    """The changed Python files, the changed TS/JS, and the files of every language with no incremental path here. ``programs``: the
-    language of the files without an ending, as they are now, or were where they are gone."""
+def by_language(changed: ChangedFileSet, programs: Mapping[str, str]) -> tuple[ChangedFileSet, ChangedFileSet]:
+    """The changed Python files and the changed TS/JS. ``programs``: the language of the files without an ending, as they are now, or
+    were where they are gone."""
 
     def only(keep: Callable[[str], bool]) -> ChangedFileSet:
         return ChangedFileSet(*(list(filter(keep, paths)) for paths in (changed.added, changed.modified, changed.removed)))
 
-    def python(path: str) -> bool:
-        return _is_python_source(path, programs.get(path, ""))
+    return only(lambda path: _is_python_source(path, programs.get(path, ""))), only(_is_ts_source)
 
-    other = only(lambda path: (path in programs or _is_source(path)) and not (python(path) or _is_ts_source(path)))
-    return only(python), only(_is_ts_source), sorted(other.added + other.modified + other.removed)
+
+def _changed_alone(changes: _Changes) -> int:
+    """The changed files, without a language that is done whole."""
+    return changes.be.total_count + changes.fe.total_count
 
 
 def _too_broad(changes: _Changes, graph: KnowledgeGraph) -> Fallback | None:
-    """More than MAX_CHANGED_FILE_SHARE of the graph's files changed: a full build costs about the same."""
+    """More than MAX_CHANGED_FILE_SHARE of the graph's files changed: a full build costs about the same. A language that is done
+    whole does not count, for it costs the same in both."""
     file_count = sum(1 for n in graph.iter_nodes() if n.kind == NodeKind.FILE)
-    if file_count > 0 and changes.count / file_count > MAX_CHANGED_FILE_SHARE:
-        share = changes.count / file_count
-        return Fallback(f"{changes.count}/{file_count} files changed ({share:.0%} > {MAX_CHANGED_FILE_SHARE:.0%})")
+    count = _changed_alone(changes)
+    if file_count > 0 and count / file_count > MAX_CHANGED_FILE_SHARE:
+        return Fallback(f"{count}/{file_count} files changed ({count / file_count:.0%} > {MAX_CHANGED_FILE_SHARE:.0%})")
     return None
 
 
@@ -549,7 +612,7 @@ def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], re
     """Keep parsed definitions for tracked Python consumers, but recheck all their derived edges."""
     stage("cascade")
     graph = work.graph
-    if changes.count:  # else no stage after this one draws them again
+    if changes.count:  # `_reanalyze_changed` draws them again
         unlink_requests(graph)
     old_defs = graph_definitions(graph, changes.be_paths)
     old_fields = {node.name for node in graph.iter_nodes() if node.kind == NodeKind.FIELD}
@@ -566,7 +629,7 @@ def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], re
     changed = changes.paths | changes.packages
     readers = graph.files_reading(changed)
     cascade |= ts_importers
-    # Reuse only when every dependent has a known Python parse. Mixed-language edits keep the old budget.
+    # Reuse only when every dependent has a known Python parse. An edit of Python and TS/JS keeps the old budget.
     reuse = changes.fe.is_empty and cascade | readers <= tracked_py
     # With reuse, readers of a redone file's imports wait until those are resolved: most still bind what they bound.
     if reuse:
@@ -687,7 +750,9 @@ def _reparse(
 ) -> None:
     """Update the file skeleton and parse only files whose definitions were invalidated."""
     # Also without a changed source file: the sizes of the other files change too.
-    _resync_structure(work, changes, repo_path, scan, log, disabled, ts_real_paths, ts_walk if ts_real_paths else None)
+    walk = _resync_structure(work, changes, repo_path, scan, log, disabled, ts_real_paths, ts_walk if ts_real_paths else None)
+    if changes.whole.files:
+        _redo_whole(work, changes.whole, walk, repo_path, scan, log, disabled)
     if not changes.be.is_empty:
         stage("parse")
         python = (changes.be_paths | _python_among(cascade, work.graph)) - changes.be_gone
@@ -706,10 +771,13 @@ def _resync_structure(
     disabled: AbstractSet[str],
     ts_real_paths: bool = False,
     ts_walk: KnowledgeGraph | None = None,
-) -> None:
+) -> KnowledgeGraph:
+    """Returns the root repository's walk, as a full build has it before its language phases."""
     log("Refreshing tracked files and folders...")
     stage("walk")
-    fresh_walk, covered = _root_skeleton(repo_path, scan, disabled, ts_real_paths, _counted(work), ts_walk)
+    counted = _counted(work)
+    root_walk = _root_walk(repo_path, scan, disabled, counted)  # the enabled plug-ins' files, as a full build walks
+    fresh_walk, covered = _root_skeleton(root_walk, repo_path, scan, counted, ts_real_paths, ts_walk)
     fresh_walk.remove_nodes({node.id for node in fresh_walk.iter_nodes() if node.file_path in changes.left})
     for node in fresh_walk.iter_nodes():
         if node.file_path in changes.be_paths:
@@ -717,6 +785,26 @@ def _resync_structure(
     # Folder/File skeleton: rebuild from the walk (new folders, deleted files, non-source files).
     sync_stats = sync_file_structure(work.graph, fresh_walk, in_scope=lambda path: covered(path) and path not in changes.left)
     log(f"File structure synced: {sync_stats}")
+    return root_walk
+
+
+def _redo_whole(
+    work: SourceState, whole: DoneWhole, walk: KnowledgeGraph, repo_path: Path, scan: ScanContext, log: Log, disabled: AbstractSet[str]
+) -> None:
+    """Languages with no phases for single files: a build's own phases, for these languages alone, and what they make put in the
+    place of what the graph had. Every other language keeps its nodes and links."""
+    [plan] = legacy_plans(
+        repo_path, None, load_plugins(), disabled=set(disabled), scan=scan, log=log, root_languages=sorted(whole.languages)
+    )
+    built = language_phases([plan], walk_root=lambda _plan: walk)
+    for node in built.graph.iter_nodes():
+        if node.file_path in whole.files or work.graph.get_node(node.id) is None:  # the second: a package from outside
+            work.graph.add_node(node)
+    for edge in built.graph.iter_edges():
+        source = built.graph.get_node(edge.source_id)
+        if source is not None and source.file_path in whole.files:
+            work.graph.add_edge(edge)
+    work.symbols.merge(built.symtab)
 
 
 def _counted(work: SourceState) -> dict[str, tuple[int, int]]:
@@ -736,17 +824,16 @@ def _counted(work: SourceState) -> dict[str, tuple[int, int]]:
 
 
 def _root_skeleton(
+    walk: KnowledgeGraph,
     repo_path: Path,
     scan: ScanContext,
-    disabled: AbstractSet[str],
-    ts_real_paths: bool,
     counted: Mapping[str, tuple[int, int]],
+    ts_real_paths: bool,
     ts_walk: KnowledgeGraph | None,
 ) -> tuple[KnowledgeGraph, Callable[[str], bool]]:
-    """The root repository's File/Folder walk, and the part of the graph it covers: all but a ``--frontend`` tree, or,
-    when the graph holds the root's own TS/JS at real paths, all of it (that TS/JS walked, unless ``ts_walk`` is that already,
-    and moved there too)."""
-    walk = _root_walk(repo_path, scan, disabled, counted)  # the enabled plug-ins' files, as a full build walks
+    """The File/Folder skeleton for the root repository's ``walk``, and the part of the graph it covers: all but a ``--frontend`` tree, or,
+    when the graph holds the root's own TS/JS at real paths, all of it (that TS/JS walked, unless ``ts_walk`` is that already, and
+    moved there too)."""
     if not ts_real_paths:
         return walk, in_backend_tree
     from pipeline.ts_real_paths import skeleton_at_real_paths
@@ -759,8 +846,6 @@ def _root_skeleton(
 def _root_walk(repo_path: Path, scan: ScanContext, disabled: AbstractSet[str], counted: Mapping[str, tuple[int, int]]) -> KnowledgeGraph:
     """The root skeleton with the files of every enabled plug-in, as a full build walks it: a Python edit must not
     drop the files another language owns."""
-    from pipeline.build import legacy_plans
-
     plan = legacy_plans(repo_path, None, load_plugins(), disabled=set(disabled), scan=scan)[0]
     language = language_of(repo_path, plan.plugins)
     return walk_repo(repo_path, extensions=plan.walk_extensions, counted=counted, language=language, **scan.walk_kwargs("be", repo_path))
@@ -893,16 +978,19 @@ def _reanalyze_changed(
 ) -> None:
     """Scoped analysis stages: only over the changed and cascade files. Routes are found again in every file, also when only
     a file that is no source changed and a stage over the whole graph read it (``package.json`` tells a Next app)."""
-    if changes.count == 0 and not changes.whole_graph and not work.replay_routes:
-        return
-    reanalyze = changes.paths | cascade
-    log("Re-detecting entry points...")
     stage("entry_points")
-    # The scope covers workflows and activities. Framework endpoints are found again in every file: a router mounted
-    # with a prefix in one file moves the paths of routes declared in another.
-    routes = None if work.replay_routes else changes.paths | work.route_files
-    work.graph = detect_entry_points(work.graph, repo_path, changed_files=routes, frontend_root=frontend_root)
-    match_api_calls(work.graph)
+    routes_can_move = _routes_can_move(work, changes, repo_path)
+    if routes_can_move:
+        log("Re-detecting entry points...")
+        if work.replay_routes:
+            _forget_routes(work.graph)
+        # The scope covers workflows and activities. Framework endpoints are found again in every file: a router mounted
+        # with a prefix in one file moves the paths of routes declared in another.
+        routes = None if work.replay_routes else changes.paths | work.route_files
+        work.graph = detect_entry_points(work.graph, repo_path, changed_files=routes, frontend_root=frontend_root)
+    if routes_can_move or changes.count:  # after any edit, for `_invalidate` took the requests' links out
+        match_api_calls(work.graph)
+    reanalyze = changes.paths | cascade
     if not reanalyze:
         return
     log("Running scoped analysis stages...")
@@ -910,6 +998,19 @@ def _reanalyze_changed(
     work.graph = analyze_heritage(work.graph, work.symbols, repo_path, changed_files=reanalyze)
     stage("types")
     work.graph = analyze_types(work.graph, work.symbols, repo_path, changed_files=reanalyze)
+
+
+def _routes_can_move(work: SourceState, changes: _Changes, repo_path: Path) -> bool:
+    """Routes are in Python and TypeScript, or where a plug-in for a framework looks for them, and in files that the search asked for."""
+    if changes.be_paths or changes.fe_paths or changes.whole_graph or work.route_files:
+        return True
+    return bool(changes.whole.languages) and finds_routes_in(changes.whole.languages, repo_path)
+
+
+def _forget_routes(graph: KnowledgeGraph) -> None:
+    """All registrations, to find them again together: the same route may be declared in several files."""
+    graph.remove_nodes({node.id for node in graph.iter_nodes() if node.kind in ROUTE_NODE_KINDS})
+    graph.remove_edges_of_type(EdgeType.ROUTES_TO)
 
 
 def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log, history: BuildHistory | None, coupled: list[Edge]) -> None:

@@ -408,8 +408,7 @@ class RustPlugin(BaseLanguagePlugin):
                 ext_id = f"<external>:{crate}:ExternalModule"
                 if crate not in externals:
                     externals.add(crate)
-                    graph.add_node(Node(id=ext_id, name=crate, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>",
-                                        metadata={"language": "rust"}))
+                    graph.add_node(Node(id=ext_id, name=crate, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>"))
                 key = (src_id, ext_id)
                 stats["external"] += 1
             else:
