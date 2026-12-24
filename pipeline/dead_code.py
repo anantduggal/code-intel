@@ -100,14 +100,6 @@ def _classify_framework(node: Node, graph: KnowledgeGraph, rules: list[tuple[str
     return None
 
 
-def _classify_protocol(node: Node, graph: KnowledgeGraph) -> str | None:
-    """DEAD-003: Protocol/ABC implementations are alive."""
-    edges = graph.get_edges(edge_type=EdgeType.IMPLEMENTS, source_id=node.id)
-    if edges:
-        return f"alive_protocol: implements {edges[0].target_id}"
-    return None
-
-
 def _classify_dunder(node: Node, graph: KnowledgeGraph) -> str | None:
     """DEAD-004: Dunder methods on classes are alive."""
     if node.kind == NodeKind.METHOD and node.name in DUNDER_METHODS:
@@ -209,7 +201,6 @@ def _classify_signal(node: Node, graph: KnowledgeGraph) -> str | None:
 
 DEFAULT_CLASSIFIERS: list[Classifier] = [
     _classify_framework,  # DEAD-002, DEAD-008 (@property, Celery, signal handlers)
-    _classify_protocol,  # DEAD-003
     _classify_dunder,  # DEAD-004
     _classify_exported,  # DEAD-008 (__init__.py exports)
     _classify_test,  # DEAD-007
@@ -1766,8 +1757,8 @@ def _direct_calls(graph: KnowledgeGraph) -> list[Edge]:
 
 
 def _implied_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
-    """(user, used, confidence) for the uses that are not direct calls: nested defs, and overrides reached by
-    dispatch."""
+    """(user, used, confidence) for the uses that are not direct calls: nested defs, overrides reached by dispatch, and
+    methods that implement one of a base, an interface or a trait."""
     return _nested_uses(graph) + _dispatch_uses(graph)
 
 
@@ -1795,12 +1786,19 @@ def _unread_nested_lines(graph: KnowledgeGraph) -> dict[str, set[int]]:
 def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
     """An override reached by dispatch (``self.m()`` in a base class) runs only on an instance of its class or of a
     subclass, so those classes are its users, not the calling site (rapid type analysis). Taking the calling site
-    kept every override of a never-built subclass alive."""
+    kept every override of a never-built subclass alive. The same holds for a method that implements another, which
+    whoever has the interface may call."""
     dispatch = [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if _is_dispatch(e)]
-    if not dispatch:
+    implementing = [e for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS) if e.source_id.endswith(f":{NodeKind.METHOD}")]
+    if not dispatch and not implementing:
         return []
     class_of, subclasses = _method_classes(graph), _subclass_index(graph)
     uses: list[tuple[str, str, float]] = []
+    for e in implementing:
+        cls = class_of.get(e.source_id)
+        users = _with_subclasses(cls, subclasses) if cls is not None else {e.target_id}
+        sure = 1.0 if (e.metadata or {}).get("by_shape") else e.confidence  # Go: it does fit, and nobody says so in the code
+        uses.extend((user, e.source_id, sure) for user in sorted(users))
     for e in dispatch:
         cls = class_of.get(e.target_id)
         caller = graph.get_node(e.source_id)
@@ -1898,12 +1896,6 @@ def detect_dead_code(
         users.discard(nid)
 
     # 2b. Pre-compute indices for expensive classifiers (Phase 19 perf fix)
-    # Protocol: source_id -> first IMPLEMENTS target_id
-    implements_target: dict[str, str] = {}
-    for edge in graph.get_edges(edge_type=EdgeType.IMPLEMENTS):
-        if edge.source_id not in implements_target:
-            implements_target[edge.source_id] = edge.target_id
-
     # Pydantic: set of method IDs defined by Pydantic classes
     all_nodes = graph.iter_nodes()
     pydantic_class_ids = {n.id for n in all_nodes if n.kind == NodeKind.CLASS and n.metadata and n.metadata.get("is_pydantic")}
@@ -1921,12 +1913,6 @@ def detect_dead_code(
                 depends_names.update(_DEPENDS_RE.findall(text))
 
     # Build optimized classifiers that use O(1) lookups instead of O(N) scans
-    def _fast_classify_protocol(node: Node, _graph: KnowledgeGraph) -> str | None:
-        target = implements_target.get(node.id)
-        if target:
-            return f"alive_protocol: implements {target}"
-        return None
-
     def _fast_classify_pydantic(node: Node, _graph: KnowledgeGraph) -> str | None:
         if node.metadata and node.metadata.get("is_pydantic"):
             return "alive_pydantic: Pydantic model"
@@ -1947,15 +1933,13 @@ def detect_dead_code(
     # Swap expensive classifiers with fast versions
     classifier_replacements: dict[Classifier, Classifier] = {
         _classify_framework: _fast_classify_framework,
-        _classify_protocol: _fast_classify_protocol,
         _classify_pydantic: _fast_classify_pydantic,
         _classify_fastapi_depends: _fast_classify_fastapi_depends,
     }
     optimized_classifiers = [classifier_replacements.get(c, c) for c in active_classifiers]
 
     logger.info(
-        "Pre-computed indices: %d IMPLEMENTS, %d pydantic methods, %d Depends names",
-        len(implements_target),
+        "Pre-computed indices: %d pydantic methods, %d Depends names",
         len(pydantic_method_ids),
         len(depends_names),
     )
