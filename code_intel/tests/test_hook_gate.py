@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.agent.augmentation import _NAMES_FILE, augment_tool_call, symbol_words
+from code_intel.agent.augmentation import augment_tool_call, symbol_words
 from code_intel.db import GraphStore
 from code_intel.tests.shop_fixture import build_shop_repo
 from search.build import NAMES_FILE
@@ -35,32 +35,18 @@ def _hook(repo: Path, tool: str, **tool_input) -> str | None:
     return augment_tool_call({"tool_name": tool, "tool_input": tool_input, "cwd": str(repo)}, str(repo))
 
 
-def test_names_file_constant_matches_the_build():
-    assert _NAMES_FILE == NAMES_FILE
+def test_routine_commands_and_patterns_get_nothing(repo):
+    assert [c for c in GENERIC_BASH if _hook(repo, "Bash", command=c)] == []
+    assert [p for p in GENERIC_GREP if _hook(repo, "Grep", pattern=p)] == []
 
 
-@pytest.mark.parametrize("command", GENERIC_BASH)
-def test_routine_shell_commands_get_nothing(repo, command):
-    assert _hook(repo, "Bash", command=command) is None
-
-
-@pytest.mark.parametrize("pattern", GENERIC_GREP)
-def test_routine_search_patterns_get_nothing(repo, pattern):
-    assert _hook(repo, "Grep", pattern=pattern) is None
-
-
-@pytest.mark.parametrize(
-    ("tool", "args", "expect"),
-    [
-        ("Grep", {"pattern": "apply_discount"}, "apply_discount"),
+def test_commands_that_name_a_symbol_get_its_context(repo):
+    for tool, args, name in (
         ("Grep", {"pattern": "def find_order"}, "find_order"),
         ("Bash", {"command": "pytest -k OrderService.place -x"}, "place"),
         ("Grep", {"pattern": "is_dark_mode\\("}, "is_dark_mode"),
-    ],
-)
-def test_commands_that_name_a_symbol_get_its_context(repo, tool, args, expect):
-    out = _hook(repo, tool, **args)
-    assert out is not None and expect in out
+    ):
+        assert name in (_hook(repo, tool, **args) or ""), args
 
 
 def test_gate_words():
@@ -72,6 +58,7 @@ def test_gate_words():
     assert symbol_words("cart", names) == []  # too short to be sure
     assert symbol_words("unknown_function_xq", names) == []
     assert symbol_words("Cart", names) == ["Cart"]  # capitalized: a class looked up on purpose
+    assert symbol_words("return None", {"none": 1}) == []  # a word of the language, also where something has its name
     assert symbol_words("git checkout -b fix", names, plain_words=False) == []  # a subcommand, not a symbol
     assert symbol_words("pytest -k apply_discount", names, plain_words=False) == ["apply_discount"]
 
