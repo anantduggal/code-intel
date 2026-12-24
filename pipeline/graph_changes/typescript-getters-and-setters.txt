@@ -1,0 +1,2 @@
+In TypeScript, reading a getter and writing a setter are calls, also where an object is taken apart; a getter, a setter and a static member
+of one name are symbols of their own, numbered by their order; a getter that an abstract class declares is a symbol.

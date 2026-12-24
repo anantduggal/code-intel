@@ -242,3 +242,4 @@ class CppPlugin(_CFamilyPlugin):
     extensions = SPEC_CPP.extensions
     shares_code_with = frozenset({"c"})
     grammar_module = SPEC_CPP.grammar_module
+    import_statements = frozenset({"using_declaration"})

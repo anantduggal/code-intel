@@ -1,0 +1,3 @@
+A TypeScript or JavaScript class or interface notes the bases in its head that are none of the project's or cannot be followed
+(outside_bases). Its methods, and those of the classes below it, are alive but for the private ones; where no other reason keeps one,
+alive_reason names the base. A class is linked to a base that is all that a CommonJS module of the project gives (module.exports = Model).

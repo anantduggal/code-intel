@@ -10,12 +10,15 @@ Tools are wired in via ``register_tools(mcp, adapter, ...)``.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import functools
 import hmac
 import json
 import logging
 import os
-from collections.abc import AsyncIterator
+import tempfile
+from collections.abc import AsyncIterator, Callable
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -31,51 +34,66 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
 from code_intel.advanced.trace import DEFAULT_MAX_HOPS, DEFAULT_MAX_PATHS, TRACE_EDGE_TYPES
 from code_intel.advanced.trace import trace as trace_paths
-from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, RUNS, EdgeType, NodeKind
+from code_intel.db import LINKS, SYMBOL_COLUMNS, BadQuestion, GraphStore, UnreadableDatabase, among, by_place
 from code_intel.explorer.changes import changes_payload
-from code_intel.extras import MissingExtraError, has_module
-from code_intel.freshness.revisions import graph_dir, is_a_copy, resolve_graph
+from code_intel.explorer.drawing import draw, how
+from code_intel.explorer.project import SURE, Project, about, find
+from code_intel.extras import EXTRA_PACKAGES, MissingExtraError, has_extra, has_module, how_to_add
+from code_intel.freshness.options import project_of
+from code_intel.freshness.revisions import graph_dir, resolve_graph, state_of
+from code_intel.mcp.code import Source
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
     CONTEXT_DESCRIPTION,
-    CYPHER_DESCRIPTION,
+    EXPLAIN_DESCRIPTION,
     IMPACT_DESCRIPTION,
     SEARCH_DESCRIPTION,
+    SQL_DESCRIPTION,
 )
-from code_intel.mcp.envelope import Status, ref_error, tool_error
+from code_intel.mcp.envelope import Status, ref_error, text_of, tool_error
 from code_intel.mcp.flagged import REVIEW_CONTEXT_DESCRIPTION, Flagged, load_review_context, review_context_reply
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState
 from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.resources import register_resources
 from code_intel.mcp.serving import ServingGraph, serving_graph
-from code_intel.mcp.staleness import check_staleness, format_staleness_header
-from code_intel.mcp.surface import REVIEW_TOOL, compact_tools, enabled_tools, prune_tools
+from code_intel.mcp.surface import (
+    LONG_ANSWERS,
+    REVIEW_TOOL,
+    SHORT_ANSWER,
+    compact_tools,
+    enabled_tools,
+    in_json,
+    mark_tools,
+    prune_tools,
+    why_short,
+)
 from code_intel.mcp.surface import instructions as surface_instructions
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
-from code_intel.mcp.tools.callers import format_callers
-from code_intel.mcp.tools.context import format_context
+from code_intel.mcp.tools.callers import callers_of_each, format_callers, symbols_of, which_of
+from code_intel.mcp.tools.context import CODE_ALONE, CODE_SHORT, about_each, format_context
 from code_intel.mcp.tools.coupling import format_coupling
-from code_intel.mcp.tools.cypher import _inject_limit, format_cypher, validate_read_query
 from code_intel.mcp.tools.dead_code import forbid_unknown_arguments, format_dead_code
 from code_intel.mcp.tools.detect_changes import format_detect_changes
 from code_intel.mcp.tools.diff_impact import format_diff_impact
+from code_intel.mcp.tools.explain import WHOLE, explain_topic, not_here, shorter
 from code_intel.mcp.tools.feature_context import register_feature_context_tool
-from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _batch_callees
-from code_intel.mcp.tools.impact_answer import MAX_CALLEE_DEPTH, format_callees, format_impact_answer
+from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _batch_callees, name_places
+from code_intel.mcp.tools.impact_answer import MAX_CALLEE_DEPTH, format_callees, format_impact_answer, impact_of_each
 from code_intel.mcp.tools.link_doc import register_link_doc_tool
 from code_intel.mcp.tools.list_features import register_list_features_tool
 from code_intel.mcp.tools.query import format_query_results
 from code_intel.mcp.tools.query_feature import register_query_feature_tool
 from code_intel.mcp.tools.query_intent import register_query_intent_tool
+from code_intel.mcp.tools.sql import DEFAULT_ROWS, answer_sql
 from search.bm25 import BM25Index
 from search.build import BODY_INDEX_FILE, load_source_roots
 from search.embeddings import EmbeddingIndex, _init_genai_client, make_cached_embed_query
-from search.engine import SearchEngine, load_engine_neighbours, load_search_engine, looks_like_identifier, search_of
+from search.engine import SearchEngine, load_engine_neighbours, load_search_engine, looks_like_identifier
 from search.hybrid import SearchResult
 from search.literal import LiteralIndex, looks_like_literal
 from search.local_embed import load_local_semantic
-from search.symbols import load_symbol_index
+from search.symbols import load_symbol_index, normalize_name_query
 
 logger = logging.getLogger(__name__)
 
@@ -95,14 +113,14 @@ def _intent_tools_status() -> tuple[bool, str]:
     if not os.getenv("PINECONE_API_KEY"):
         return False, "PINECONE_API_KEY not set"
     if not has_module("pinecone"):
-        return False, "the optional 'intent' extra is not installed (pip install 'code-intel[intent]')"
+        return False, f"the optional 'intent' extra is not installed ({how_to_add(*EXTRA_PACKAGES['intent'])})"
     return True, ""
 
 
-_HYBRID_FALLBACK_WARNING = (
-    "Warning: Hybrid unavailable (embeddings not configured) -- BM25 only. "
-    "For hybrid search, install code-intel[embeddings] and set GCP_CREDENTIALS_JSON.\n\n"
-)
+def _hybrid_fallback_warning() -> str:
+    missing = "" if has_extra("embeddings") else f"the user can run {how_to_add(*EXTRA_PACKAGES['embeddings'])} and "
+    return ("Warning: Hybrid unavailable (embeddings not configured) -- BM25 only. "
+            f"For hybrid search, {missing}set GCP_CREDENTIALS_JSON.\n\n")
 
 _VALID_MODES = {"hybrid", "bm25", "semantic"}
 
@@ -130,17 +148,17 @@ def _resolve_search_mode(
 
 def register_tools(
     mcp: FastMCP,
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     repo_path: str | None = None,
     db_path: Path | None = None,
-) -> None:
-    """Register MCP tools against the FastMCP instance.
+) -> ServingGraph | GraphStore:
+    """Register MCP tools against the FastMCP instance; returns the graph that they read, in memory where it can be held.
 
     Args:
         mcp: The FastMCP server instance to register tools on.
-        adapter: KuzuAdapter for Cypher graph queries.
-        repo_path: Path to the git repository root (for staleness detection).
-        db_path: Path to the KuzuDB database directory (for index loading).
+        adapter: The stored graph.
+        repo_path: Path to the git repository root (for git).
+        db_path: Path to the graph database (for index loading).
     """
     files = graph_dir(db_path) if db_path else None  # of this graph, which need not lie beside its database
     if files:
@@ -150,12 +168,7 @@ def register_tools(
     # Each revision registers fresh closures, so an in-flight request keeps
     # its own graph and symbol index even when the next server is ready.
     graph = serving_graph(adapter)
-    # -- Compute staleness once (cached as closure variable) --
     staleness_header = ""
-    if repo_path and db_path:
-        is_stale, commits_behind = check_staleness(repo_path, db_path)
-        staleness_header = format_staleness_header(is_stale, commits_behind)
-
     # -- Load BM25 index (graceful degradation if not found) --
     bm25_index: BM25Index | None = None
     if files:
@@ -217,6 +230,7 @@ def register_tools(
     embeddings_available = (embedding_index is not None and genai_client is not None) or local is not None
     search_engine: SearchEngine | None = None
     roots = load_source_roots(files, repo_path) if files else {}
+    source = Source(roots, files) if files else None
     if bm25_index is not None:
         semantic = local[0] if local is not None else None
         if embeddings_available and embedding_index is not None and cached_embed is not None:
@@ -245,9 +259,6 @@ def register_tools(
         if local is not None:
             search_engine.semantic_weight = local[1].semantic_weight
         logger.info("Search engine ready (%s)", "BM25 + semantic" if semantic else "BM25 only")
-    elif db_path and is_a_copy(db_path):
-        search_engine = search_of(adapter.nodes())
-        bm25_index = search_engine.meta
 
     # -- The change under review, when the server is given its review context: the places its checks flagged go first
     # in every reply that names them, and review_context answers from it (code_intel.mcp.flagged); without it, replies
@@ -307,7 +318,7 @@ def register_tools(
         An exact symbol name ranks that symbol first; a pasted string (error message, log line) finds the code
         that contains it.
 
-        Output: Numbered results with symbol ID, kind, file:line, score. Process-grouped when available.
+        Output: Numbered results with symbol ID, kind, file:line, score. Grouped by process where include asks for it.
 
         Related: context (details for a result) | impact (blast radius) | dead_code (unreachable symbols)
         """
@@ -326,12 +337,11 @@ def register_tools(
         except ValueError as exc:
             return staleness_header + str(exc)
 
-        # Optional process grouping for expanded query results
-        needs_groups = include_hints or bool({"all", "process_groups"}.intersection(include or ()))
-        process_groups = _build_process_groups(results, graph) if needs_groups else None
+        asks_for_groups = bool({"all", "process_groups"}.intersection(include or ()))
+        process_groups = _build_process_groups(results, graph) if asks_for_groups else None
 
         # Build warning prefix if fallback
-        warning = _HYBRID_FALLBACK_WARNING if fallback else ""
+        warning = _hybrid_fallback_warning() if fallback else ""
 
         return warning + marked(format_query_results(
             results, process_groups, staleness_header + search_engine.notice,
@@ -356,6 +366,22 @@ def register_tools(
             prefiltered=search_engine.can_filter, query=query,
         ))
 
+    def short() -> str:
+        """Why the client that asks would get only a part of a long answer; "" where it gets all of it, or nobody asks over a connection."""
+        try:
+            client = mcp.get_context().session.client_params
+        except ValueError:
+            return ""
+        return why_short(client.clientInfo if client is not None else None)
+
+    @mcp.tool(description=EXPLAIN_DESCRIPTION, structured_output=False)
+    async def explain(topic: str) -> str | CallToolResult:
+        if search_engine is None:
+            return tool_error(Status.NO_INDEX, "Search index not available. Run `code-intel build` first.")
+        sizes = shorter(why) if (why := short()) else WHOLE
+        told = explain_topic(topic, search_engine, graph, source, sizes)
+        return marked(staleness_header + told) if told is not None else tool_error(Status.NOT_FOUND, not_here(topic, search_engine, graph, source, sizes))
+
     def _resolve(symbol_id: str) -> Resolution:
         return resolve_symbol(symbol_id, graph, search_engine.symbols if search_engine is not None else None)
 
@@ -366,19 +392,41 @@ def register_tools(
 
     @mcp.tool(description=CALLERS_DESCRIPTION, structured_output=False)
     async def callers(symbol: str) -> str | CallToolResult:
-        r = _resolve(symbol)
-        if r.node_id is None:
-            return _unresolved(r)
-        return marked(r.message + format_callers(r.node_id, graph, staleness_header))
+        r, asked = _resolve(symbol), normalize_name_query(symbol)
+        named = symbols_of(asked, r.candidates, graph)
+        if len(named) > 1 and (each := callers_of_each(asked, named, graph, staleness_header, source, adapter)):
+            return marked(each)
+        if r.node_id is not None or len(named) == 1:
+            return marked(r.message + format_callers(r.node_id or named[0], graph, staleness_header, source, adapter))
+        if named:
+            return tool_error(Status.AMBIGUOUS, which_of(asked, named, graph), candidates=named[:20], total_candidates=len(named))
+        return _unresolved(r)
 
     @mcp.tool(description=CONTEXT_DESCRIPTION, structured_output=False)
     async def context(symbol: str, include: list[str] | None = None) -> str | CallToolResult:
-        r = _resolve(symbol)
+        whole, names = _resolve(symbol), [name for name in map(str.strip, symbol.split(",")) if name]
+        if whole.node_id is not None or whole.candidates or len(names) < 2:
+            return _about(whole, include)
+        found = {name: _resolve(name) for name in names}
+        if all(r.node_id is None for r in found.values()):
+            return tool_error(Status.NOT_FOUND, "\n\n".join(r.message for r in found.values()))
+        most, room, weigh = (SHORT_ANSWER, CODE_SHORT, in_json) if short() else (LONG_ANSWERS["context"] - 3_000, CODE_ALONE, len)
+        return about_each(
+            list(found),
+            lambda name, room: text_of(_about(found[name], include, room)),
+            alone=include == ["code"],
+            most=most,
+            room=room,
+            weigh=weigh,
+        )
+
+    def _about(r: Resolution, include: list[str] | None, code_room: int | None = None) -> str | CallToolResult:
         if r.node_id is None:
             return _unresolved(r)
+        is_short = bool(short())
         return marked(r.message + format_context(
-            r.node_id, graph, staleness_header, include_hints=False, include=include or ["callers", "callees"],
-            source_roots=roots,
+            r.node_id, graph, staleness_header, include_hints=False, include=include or ["code", "callers", "callees"], source=source,
+            code_room=code_room or (CODE_SHORT if include == ["code"] and is_short else None), weigh=in_json if is_short else len,
         ))
 
     @mcp.tool(description=IMPACT_DESCRIPTION, structured_output=False)
@@ -387,15 +435,16 @@ def register_tools(
     ) -> str | CallToolResult:
         if direction not in ("callers", "callees", "both"):
             return tool_error(Status.BAD_INPUT, f"direction is callers, callees or both, not {direction!r}")
-        r = _resolve(symbol)
+        r, asked = _resolve(symbol), normalize_name_query(symbol)
+        index = search_engine.symbols if search_engine is not None else None
+        named = symbols_of(asked, r.candidates, graph) if direction == "callers" else []
+        if len(named) > 1 and (each := impact_of_each(asked, named, graph, max_depth, staleness_header, index, include)):
+            return marked(each)
         if r.node_id is None:
             return _unresolved(r)
         parts = []
         if direction != "callees":
-            parts.append(format_impact_answer(
-                r.node_id, graph, max_depth, staleness_header,
-                symbols=search_engine.symbols if search_engine is not None else None, include=include,
-            ))
+            parts.append(format_impact_answer(r.node_id, graph, max_depth, staleness_header, symbols=index, include=include))
         if direction != "callers":
             depth = MAX_CALLEE_DEPTH if max_depth is None else max_depth
             parts.append(format_callees(r.node_id, graph, depth, "" if parts else staleness_header, roots=roots))
@@ -549,22 +598,21 @@ def register_tools(
         """
         return format_coupling(adapter, file_path, staleness_header, include_hints=include_hints, scope=scope)
 
-    _cypher_schema = (
-        "Schema: CodeNode(id, name, kind, file_path, start_line, end_line, docstring, repo, metadata)\n"
-        "Edge: CodeRelation(type, confidence, metadata) FROM CodeNode TO CodeNode\n"
-        f"Node kinds: {', '.join(k.value for k in NodeKind)}\n"
-        f"Edge types: {', '.join(e.value for e in EdgeType)}"
+    _sql_schema = (
+        f"Table CodeNode({SYMBOL_COLUMNS})\n"
+        "Table CodeRelation(source_id, target_id, type, confidence, metadata): both ends are a CodeNode.id\n"
+        f"kind: {', '.join(k.value for k in NodeKind)}\n"
+        f"type: {', '.join(e.value for e in EdgeType)}"
     )
 
-    @mcp.tool(description=CYPHER_DESCRIPTION, structured_output=False)
-    async def cypher(query: str) -> str | CallToolResult:
-        reason = validate_read_query(query)
-        if reason is not None:
-            return tool_error(Status.REJECTED, f"Query rejected: {reason}. Only read-only queries run here.", reason=reason)
-        out = format_cypher(adapter, query, staleness_header, include_hints=False)
-        if "**Query error:**" in out:  # the full schema, so the next query can be right
-            return tool_error(Status.BAD_INPUT, out.rstrip() + "\n\n" + _cypher_schema)
-        return out
+    @mcp.tool(description=SQL_DESCRIPTION, structured_output=False)
+    async def sql(query: str, limit: int = DEFAULT_ROWS) -> str | CallToolResult:
+        try:
+            return await answer_sql(adapter, query, staleness_header, limit)
+        except BadQuestion as exc:
+            if exc.refused:
+                return tool_error(Status.REJECTED, f"Query rejected: {exc}.", reason=str(exc))
+            return tool_error(Status.BAD_INPUT, f"Query error: {exc}\n\n{_sql_schema}")  # so the next one can be right
 
     # -- Register intent tools (graceful degradation if the key or the 'intent' extra is missing) --
     intent_tools, intent_reason = _intent_tools_status()
@@ -606,21 +654,23 @@ def register_tools(
     # -- Register resources --
     register_resources(mcp, adapter, repo_path or "", db_path)
 
-    # -- Serve only the selected tools (CODE_INTEL_TOOLS; default: the five core tools) --
+    # -- Serve only the selected tools (CODE_INTEL_TOOLS; default: the six core tools) --
     prune_tools(mcp, enabled_tools() | set(advanced) | ({REVIEW_TOOL} if review is not None else set()))
     compact_tools(mcp)
+    mark_tools(mcp)
+    return graph
 
 
 def _build_process_groups(
     results: list[SearchResult],
-    adapter: KuzuAdapter | ServingGraph,
+    adapter: GraphStore | ServingGraph,
 ) -> dict[str, list[SearchResult]] | None:
     """Group results by process using STEP_IN_PROCESS edges in the graph.
 
-    Returns None if no results have process associations.
+    Empty when no result is in a process, None when the graph cannot say.
     """
     if not results:
-        return None
+        return {}
 
     node_ids = [r.node_id for r in results]
     result_map = {r.node_id: r for r in results}
@@ -634,9 +684,7 @@ def _build_process_groups(
         # Query STEP_IN_PROCESS edges for all result node_ids
         try:
             rows = adapter.query(
-                "MATCH (sym:CodeNode)-[r:CodeRelation]->(proc:CodeNode) "
-                "WHERE r.type = 'STEP_IN_PROCESS' AND sym.id IN $node_ids "
-                "RETURN sym.id, proc.name",
+                f"SELECT a.id, b.name FROM {LINKS} WHERE r.type = 'STEP_IN_PROCESS' AND a.id {among('node_ids')}",
                 {"node_ids": node_ids},
             )
         except Exception:
@@ -644,7 +692,7 @@ def _build_process_groups(
             return None
 
     if not rows:
-        return None
+        return {}
 
     # Build groups
     symbol_processes: dict[str, list[str]] = {}
@@ -666,21 +714,22 @@ def _build_process_groups(
     if ungrouped:
         groups["_ungrouped"] = ungrouped
 
-    return groups if groups else None
+    return groups
 
 
 #: Most dependents one /api/mcp `impact` answer carries (the counts always cover all of them).
 IMPACT_MAX_SYMBOLS = 2000
 
 
-def impact_payload(adapter: KuzuAdapter, symbol_id: str, max_depth: int = 3) -> dict[str, Any]:
+def impact_payload(adapter: GraphStore, symbol_id: str, max_depth: int = 3) -> dict[str, Any]:
     """The `impact` tool's blast radius as JSON for the explorer's overlay: the same BFS and tiers, ranked
     tier first, then path confidence (high first), then depth; plus what the symbol calls (downstream)."""
     depth = max(1, min(int(max_depth), 5))
     tiers = _batch_bfs(adapter, symbol_id, depth)
+    name_places(adapter, tiers)
     counts = {t: len(tiers[t]) for t in _TIER_ORDER}
     ranked = [
-        {**sym, "tier": tier}
+        {**{k: v for k, v in sym.items() if k != "uses"}, "tier": tier}
         for tier in _TIER_ORDER
         for sym in sorted(tiers[tier], key=lambda s: (-s["path_confidence"], s["depth"], s["id"]))
     ]
@@ -695,25 +744,46 @@ def impact_payload(adapter: KuzuAdapter, symbol_id: str, max_depth: int = 3) -> 
     }
 
 
-def trace_payload(adapter: KuzuAdapter, args: dict[str, Any]) -> dict[str, Any]:
+def trace_payload(adapter: GraphStore, args: dict[str, Any]) -> dict[str, Any]:
     """The path overlay's answer: the `trace` tool's own search and ranking as JSON, hops capped at 8, paths at 10.
 
     Served to the local page whether or not the opt-in MCP tool is enabled, since it only reads. `all_edges` means
-    the tool's whole TRACE_EDGE_TYPES list, so the page keeps no copy of it."""
-    types = tuple(TRACE_EDGE_TYPES) if args.get("all_edges") else (args.get("edge_types") or None)
+    the tool's whole TRACE_EDGE_TYPES list, so the page keeps no copy of it. Without it a path follows what runs what, as "calls only"
+    does in a drawing, and leads from a route to its handler. To a field it leads by who reads or sets it, the only links that a field has."""
+    types = tuple(TRACE_EDGE_TYPES) if args.get("all_edges") else (args.get("edge_types") or (*RUNS, EdgeType.ROUTES_TO))
+    ends = {"ids": [str(args.get("source", "")), str(args.get("target", ""))], "kinds": list(ASIDE_KINDS)}
+    if adapter.query(f"SELECT id FROM CodeNode WHERE id {among('ids')} AND kind {among('kinds')}", ends):
+        types = tuple(dict.fromkeys([*types, *ASIDE_EDGES]))
     result = trace_paths(
         adapter, str(args.get("source", "")), str(args.get("target", "")),
         max_hops=max(1, min(int(args.get("max_hops", DEFAULT_MAX_HOPS)), 8)),
         max_paths=max(1, min(int(args.get("max_paths", DEFAULT_MAX_PATHS)), 10)),
         edge_types=types,
     )
-    return result.as_dict()
+    said = result.as_dict()
+    for way in [*said["paths"], *([said["reverse"]] if said["reverse"] else [])]:
+        way["sure"] = way["confidence"] >= SURE
+        for step in way["steps"]:
+            step["sure"] = step["edge_confidence"] >= SURE
+            step["how"] = how(step["via"], step["edge_confidence"], step["called_at"]) if step["via"] else ""
+    return said
+
+
+def _empty_graph(load: Callable[[Path, str | None], GraphState]) -> GraphState:
+    """A graph without a symbol, in a folder that goes with it."""
+    folder = tempfile.TemporaryDirectory(prefix="code-intel-", ignore_cleanup_errors=True)
+    path = Path(folder.name) / "graph.db"
+    with contextlib.closing(GraphStore(path)) as adapter:
+        adapter.init_db()
+    state = load(path, None)
+    state.cached("folder", lambda: folder)
+    return state
 
 
 def create_mcp_server(
     db_path: Path,
     verbose: bool = False,
-    adapter: KuzuAdapter | None = None,
+    adapter: GraphStore | None = None,
     allowed_hosts: list[str] | None = None,
     allowed_origins: list[str] | None = None,
     repo_path: str | Path | None = None,
@@ -721,7 +791,7 @@ def create_mcp_server(
     """Create and configure the FastMCP server with registered tools.
 
     Args:
-        db_path: Path to the KuzuDB database directory.
+        db_path: Path to the graph database.
         verbose: Enable verbose logging when True.
         adapter: An open adapter to share; by default the database is opened read-only here.
         allowed_hosts: Host headers the HTTP transport accepts (DNS-rebinding protection); default loopback only.
@@ -739,7 +809,7 @@ def create_mcp_server(
     # in the published revision's build manifest, else the folder above the state directory.
     from pipeline.fingerprint import resolve_repo_root
 
-    repo_path = str(resolve_repo_root(Path(db_path), repo_path))
+    given, repo_path = repo_path, str(resolve_repo_root(Path(db_path), repo_path))
 
     transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -763,14 +833,24 @@ def create_mcp_server(
         return mcp
 
     def load(path: Path, rev: str | None) -> GraphState:
-        revision_adapter = KuzuAdapter(path)
+        revision_adapter = GraphStore(path)
         revision_adapter.init_db(read_only=True)
         inner = FastMCP(name=_MCP_NAME)
-        register_tools(inner, revision_adapter, repo_path=repo_path, db_path=path)
-        return GraphState(db_path=path, rev=rev, adapter=revision_adapter, mcp=inner)
+        graph = register_tools(inner, revision_adapter, repo_path=repo_path, db_path=path)
+        return GraphState(db_path=path, rev=rev, adapter=revision_adapter, mcp=inner, graph=graph)
 
-    follower = GraphFollower(db_path, load)
-    follower.get()  # load now, so a missing or broken graph fails at start
+    follower = GraphFollower(db_path, load, given)
+    can_build = project_of(db_path, given) is not None
+    if resolve_graph(db_path).exists() or not can_build:
+        try:
+            follower.get()  # load now, so a missing or broken graph fails at start
+        except UnreadableDatabase:  # mostly one of a version before: the first question builds it again, or it is read as it is
+            if can_build:
+                follower.start_with(_empty_graph(load))
+            else:
+                follower.ask()
+    else:  # a project without a graph: the tools are there at once, and the first question builds it
+        follower.start_with(_empty_graph(load))
     follower.watch()  # load each new revision when it is published, not on the first request after it
     return FollowingFastMCP(follower, **settings)
 
@@ -791,7 +871,7 @@ def create_serve_app(
     and with ``token`` every request needs ``Authorization: Bearer <token>``.
 
     Args:
-        db_path: Path to the KuzuDB database directory.
+        db_path: Path to the graph database.
         verbose: Enable verbose logging when True.
         host: The address the server binds (added to the accepted Host headers unless it is a wildcard).
         allowed_hosts: Further Host header names to accept (e.g. a public hostname in front of the server).
@@ -853,21 +933,15 @@ def create_serve_app(
 
     def _bridge_engine(state: GraphState) -> Any:
         index_dir = graph_dir(state.db_path)
-
-        def engine() -> SearchEngine | None:
-            if is_a_copy(state.db_path):
-                return search_of(state.adapter.nodes())
-            return load_search_engine(index_dir, repo_root) if (index_dir / "bm25_index.json").exists() else None
-
-        return state.cached("engine", engine)
+        return state.cached(
+            "engine",
+            lambda: load_search_engine(index_dir, repo_root) if (index_dir / "bm25_index.json").exists() else None,
+        )
 
     # REST bridge for the frontend explorer — translates JSON-RPC tool calls
     # into direct adapter calls so the frontend doesn't need MCP session setup.
     @app.post("/api/mcp")
     async def api_mcp_bridge(req: dict[str, Any]) -> dict[str, Any]:
-        state = follower.get()  # the current revision, the same read-only connection as the MCP tools
-        _adapter = state.adapter
-        _engine = _bridge_engine(state)
         body = req
         method = body.get("method", "")
         params = body.get("params", {})
@@ -879,20 +953,16 @@ def create_serve_app(
         tool_name = params.get("name", "")
         tool_args = params.get("arguments", {})
 
-        def _query_as_dicts(cypher: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-            result = _adapter._execute(cypher, params)
-            columns = result.get_column_names()
-            return [dict(zip(columns, row)) for row in result.get_all()]
-
         try:
-            if tool_name == "cypher":
-                query_str = tool_args.get("query", "")
-                reason = validate_read_query(query_str)
-                if reason is not None:
-                    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Query rejected: {reason}"}}
-                rows = _query_as_dicts(_inject_limit(query_str))
-                content = [{"type": "text", "text": json.dumps(rows, default=str)}]
-            elif tool_name in ("query", "search"):
+            state = await asyncio.to_thread(follower.ask)  # of the code as it is now, as for the MCP tools
+            _adapter = state.adapter
+            _engine = _bridge_engine(state)
+
+            def _query_as_dicts(columns: str, source: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                """The rows, each value under the name its column has in the query."""
+                return [dict(zip(columns.split(", "), row, strict=True)) for row in _adapter.query(f"SELECT {columns} {source}", params)]
+
+            if tool_name in ("query", "search"):
                 if _engine is None:
                     content = [{"type": "text", "text": "Search index not available."}]
                 else:
@@ -905,10 +975,8 @@ def create_serve_app(
             elif tool_name == "context":
                 symbol_id = tool_args.get("symbol_id", "")
                 rows = _query_as_dicts(
-                    "MATCH (n:CodeNode) WHERE n.id = $id "
-                    "OPTIONAL MATCH (n)-[r:CodeRelation]->(m:CodeNode) "
-                    "RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.docstring, "
-                    "r.type, m.id, m.name, m.kind, m.file_path",
+                    "n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.docstring, r.type, m.id, m.name, m.kind, m.file_path",
+                    "FROM CodeNode n LEFT JOIN Link r ON r.source = n.num LEFT JOIN CodeNode m ON m.num = r.target WHERE n.id = :id",
                     {"id": symbol_id},
                 )
                 content = [{"type": "text", "text": json.dumps(rows, default=str)}]
@@ -916,6 +984,20 @@ def create_serve_app(
                 # The changes overlay: a diff's blast radius as lists (diff_impact's pieces; see changes.py).
                 payload = changes_payload(_adapter, str(repo_root), tool_args.get("ref"), tool_args.get("max_depth", 3))
                 content = [{"type": "text", "text": json.dumps(payload, default=str)}]
+            elif tool_name in ("drawing", "find"):
+                # What the page draws, and its search box (see drawing.py).
+                project = state.cached("project", lambda: Project(_adapter, Path(repo_root), state_of(follower.db), state.graph))
+                payload: Any
+                if tool_name == "find":
+                    payload = find(project, _engine, str(tool_args.get("text", "")))
+                else:
+                    scope, question = ({k: str(v) for k, v in (tool_args.get(name) or {}).items()} for name in ("scope", "question"))
+                    asked = (scope, question, int(tool_args.get("names") or 0))
+                    # A diff is of the files as they are now, all else of this build: the last ones are kept.
+                    drawn = state.cached("drawn", lambda: functools.lru_cache(32)(lambda key: draw(project, *json.loads(key))))
+                    payload = draw(project, *asked) if "changes" in question else drawn(json.dumps(asked))
+                    payload = about(project) | payload
+                content = [{"type": "text", "text": json.dumps(payload)}]
             elif tool_name == "trace":
                 content = [{"type": "text", "text": json.dumps(trace_payload(_adapter, tool_args), default=str)}]
             elif tool_name == "impact":
@@ -924,8 +1006,8 @@ def create_serve_app(
             elif tool_name == "dead_code":
                 top_k = tool_args.get("top_k", 50)
                 rows = _query_as_dicts(
-                    "MATCH (n:CodeNode) WHERE n.metadata CONTAINS 'dead_reason' "
-                    f"RETURN n.id, n.name, n.kind, n.file_path, n.metadata ORDER BY n.file_path, n.start_line, n.id LIMIT {int(top_k)}"
+                    "n.id, n.name, n.kind, n.file_path, n.metadata",
+                    f"FROM CodeNode n WHERE instr(n.metadata, 'dead_reason') > 0 ORDER BY {by_place('n')} LIMIT {int(top_k)}",
                 )
                 content = [{"type": "text", "text": json.dumps(rows, default=str)}]
             else:

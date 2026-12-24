@@ -11,8 +11,9 @@ import pytest
 
 from code_intel.advanced.tests_for import tests_for as select_for  # not collected as a test
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
+from code_intel.mcp import room
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.callers import format_callers
 from code_intel.mcp.tools.context import format_context
@@ -49,7 +50,7 @@ def adapter(tmp_path: Path):
     g.add_edge(Edge(source_id=test.id, target_id=chain[0].id, type=EdgeType.CALLS, confidence=0.95))
     for n in loggers:
         g.add_edge(Edge(source_id=n.id, target_id=log.id, type=EdgeType.CALLS, confidence=0.95))
-    a = KuzuAdapter(tmp_path / "graph.db")
+    a = GraphStore(tmp_path / "graph.db")
     a.init_db()
     a.bulk_load(g)
     return a
@@ -67,24 +68,43 @@ def test_impact_lists_production_code_first_and_tests_as_files(adapter):
     assert "test_price" not in out.split("Tests to run")[0]
 
 
-def test_each_cut_list_names_the_call_that_gives_all_of_it(tmp_path):
+def test_a_list_that_fits_is_whole_and_of_a_longer_one_the_rest_stands_by_file_and_line(tmp_path, monkeypatch):
     graph = KnowledgeGraph()
     price = _node("shop/pricing.py", "price", 5)
-    users = [_node(f"shop/m{i:03d}.py", f"step_{i}", 10) for i in range(250)]
+    users = [_node("shop/a_many.py" if i < 150 else f"shop/m{i:03d}.py", f"step_{i}", i + 1) for i in range(250)]
     tests = [_node(f"tests/test_{i:03d}.py", f"test_price_{i}", i + 1, is_test=True) for i in range(30)]
     for node in [price, *users, *tests]:
         graph.add_node(node)
     for node in [*users, *tests]:
         graph.add_edge(Edge(node.id, price.id, EdgeType.CALLS, 1.0))
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
-    short, whole = (format_impact_answer(PRICE, adapter, include=include) for include in (None, ["all"]))
-    call = f'`impact(symbol="{PRICE}", include=["all"])`'
-    assert f"… 235 more production symbols: {call}" in short
-    assert f"… 20 more test files, and 30 tests by file and line: {call}" in short
-    assert "…" not in whole
-    assert all(f"{n.file_path}\n- `{n.name}`:{n.start_line} -- will break (direct caller)" in whole for n in [*users, *tests])
+    whole = format_impact_answer(PRICE, adapter, include=["all"])
+    assert format_impact_answer(PRICE, adapter) == whole == format_impact_answer(PRICE, adapter, 3).replace("has up to 3 steps", "has to the end")
+    monkeypatch.setattr(room, "ROOM", 3_000)
+    short = format_impact_answer(PRICE, adapter)  # one user more than there is room for takes none away: the rest stands by file and line
+    named = short.count("will break (direct caller)")
+    assert named > 40 and f"\n{len(users) - named} more, by file and line: shop/a_many.py: " in short
+    assert all(f"{n.file_path}: {n.start_line}" in short for n in [users[-1], *tests]) and f", {users[149].start_line}; shop/m150.py: 151; " in short
+    assert format_impact_answer(PRICE, adapter, include=["all"]) == whole
+
+
+def test_more_symbols_than_an_answer_names_the_way_of_are_counted_all_the_same(tmp_path):
+    graph = KnowledgeGraph()
+    price = _node("shop/pricing.py", "price", 5)
+    users = [_node("shop/many.py", f"step_{i}", i + 1) for i in range(620)]
+    far = _node("shop/far.py", "far", 1)
+    for node in [price, *users, far]:
+        graph.add_node(node)
+    for node, on in [*((user, price) for user in users), (far, users[7])]:
+        graph.add_edge(Edge(node.id, on.id, EdgeType.CALLS, 1.0))
+    adapter = GraphStore(tmp_path / "graph.db")
+    adapter.init_db()
+    adapter.bulk_load(graph)
+    for served in (adapter, ServingGraph(adapter)):
+        said = format_impact_answer(PRICE, served, 2)
+        assert "affects 621 symbols in 2 files" in said and "- `step_7`:8 -- will break (direct caller)" in said
 
 
 TESTS = {
@@ -107,13 +127,12 @@ def test_only_a_test_is_counted_as_one(tmp_path, path, case, attributes, helpers
     graph.add_edge(Edge(test.id, price.id, EdgeType.CALLS, 1.0))
     graph.add_edge(Edge(maker.id, price.id, EdgeType.CALLS, 1.0))
     graph.add_edge(Edge(file.id, price.id, EdgeType.IMPORTS, 1.0))
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     for served in (adapter, ServingGraph(adapter)):
-        short, whole = (format_impact_answer(PRICE, served, include=include) for include in (None, ["all"]))
-        assert "affects 0 symbols in 0 files, and 1 test in 1 file\n" in short
-        assert "Tests to run (2 files)" in short and "… 1 test by file and line: " in short
+        whole = format_impact_answer(PRICE, served)
+        assert "affects 0 symbols in 0 files, and 1 test in 1 file\n" in whole and "Tests to run (2 files)" in whole
         assert f"{path}\n- `{case}`:7 -- will break (direct caller)\n" in whole + "\n"
         assert f"{helpers}\n- `{helper}`:3 -- will break (direct caller, no test itself)" in whole
         assert Path(path).name + "`" not in whole
@@ -139,7 +158,7 @@ def test_a_fixture_named_like_a_test_is_none(tmp_path, head, decorator):
             "@pytest.mark.usefixtures('test_rate')\ndef test_marked():\n    assert tax()\n"
         ),
     }
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(build_python_graph(tmp_path / "repo", files))
     for served in (adapter, ServingGraph(adapter)):
@@ -171,7 +190,7 @@ def test_pytest_and_the_answer_agree_on_what_a_test_is(tmp_path):
         "def helper():\n    from pytest import fixture as same\n\n    return same\n"
         + "".join(f"\n\n{decorator}\ndef test_{name}():\n    tax()\n" for name, decorator in decorated.items()),
     }
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(build_python_graph(tmp_path / "repo", files))
     run = subprocess.run(
@@ -204,7 +223,7 @@ def test_a_test_is_found_through_the_fixture_it_uses(tmp_path, head, decorator):
         "tests/conftest.py": f"{head}\nfrom basket import tax\n\n\n{decorator}\ndef rate():\n    return tax()\n",
         "tests/test_basket.py": "def test_total(rate):\n    assert rate == 2\n",
     }
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(build_python_graph(tmp_path / "repo", files))
     assert {h.node.name: h.reason for h in select_for(adapter, "tax", roots={"": tmp_path / "repo"}).hits} == {"test_total": "fixture"}
@@ -217,7 +236,7 @@ def test_only_a_call_is_named_a_caller(tmp_path):
         graph.add_node(node)
     graph.add_edge(Edge(pay.id, price.id, EdgeType.CALLS, 1.0))
     graph.add_edge(Edge(table.id, price.id, EdgeType.REFERENCES, 1.0))
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     out = format_impact_answer(PRICE, adapter)
@@ -231,9 +250,9 @@ def test_no_callers_is_reported_as_unknown_risk(adapter):
     assert "Risk unknown, not zero" in out
 
 
-def test_a_depth_cut_makes_the_answer_a_lower_bound(adapter):
-    assert "Lower bound" in format_impact_answer(PRICE, adapter, max_depth=2)
-    assert "Lower bound" not in format_impact_answer(PRICE, adapter, max_depth=5)
+def test_a_depth_cut_leaves_farther_users_out_and_says_so(adapter):
+    assert "Users farther away than 2 steps are left out, as asked." in format_impact_answer(PRICE, adapter, max_depth=2)
+    assert "farther away" not in format_impact_answer(PRICE, adapter, max_depth=5)
 
 
 def test_context_counts_are_totals_not_list_lengths(adapter):

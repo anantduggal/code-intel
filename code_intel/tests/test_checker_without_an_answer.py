@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import sys
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import pytest
@@ -17,10 +17,7 @@ from pipeline import call_tracer, checker
 from pipeline.checker import TIER, native_program
 from pipeline.languages import python_checker
 
-pytestmark = [
-    pytest.mark.skipif(native_program("python") is None, reason="pyrefly is not installed"),
-    pytest.mark.skipif(sys.platform == "win32", reason="the program that is killed here is a shell script"),
-]
+pytestmark = pytest.mark.skipif(native_program("python") is None, reason="pyrefly is not installed")
 
 SHOP = {
     "shop/cart.py": "class Cart:\n    def total(self): ...\n\n\nclass Box:\n    def total(self): ...\n",
@@ -29,20 +26,28 @@ SHOP = {
 }
 
 
+def _says(root: Path, files: Iterable[str], project: Iterable[str] = ()) -> python_checker.PythonAnswers:
+    """What pyrefly says of these files, without its two seconds for each question: ``.total()`` is the one of the class that the
+    file imports from shop/cart.py. What it really says, test_python_checker.py asks it."""
+    cart = (root / "shop/cart.py").read_text().splitlines()
+    places, digests = {}, {}
+    for path in files:
+        text = (root / path).read_text()
+        taken = re.search(r"from shop\.cart import (\w+)", text)
+        leads = checker.Declaration("shop/cart.py", cart.index(f"class {taken[1]}:") + 2, 8, f"{taken[1]}.total") if taken else None
+        called = {(path, n, line.index("total")): [leads] for n, line in enumerate(text.splitlines(), 1) if leads and ").total()" in line}
+        places |= called
+        digests[path] = (text, repr(called))
+    return python_checker.PythonAnswers(places, digests=digests)
+
+
 @pytest.fixture
-def killed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[bool], None]:
-    """Whether the checker is killed as soon as it has started, as by a system that has no memory left."""
-    program = tmp_path / "killed"
-    program.write_text("#!/bin/sh\nkill -9 $$\n")
-    program.chmod(0o755)
+def killed(monkeypatch: pytest.MonkeyPatch) -> Callable[[bool], None]:
+    """Whether the checker is killed before it has answered, as by a system that has no memory left."""
+    now = {"killed": False}
     monkeypatch.setenv("CODE_INTEL_CHECKER", "1")
-
-    def switch(on: bool) -> None:
-        monkeypatch.setattr(
-            "pipeline.languages.python_checker.native_program", lambda language: program if on else native_program(language)
-        )
-
-    return switch
+    monkeypatch.setattr(python_checker, "ask", lambda *args: None if now["killed"] else _says(*args))
+    return lambda on: now.update(killed=on)
 
 
 @pytest.fixture
@@ -126,7 +131,7 @@ def test_a_review_takes_no_graph_that_was_made_without_the_checker(
 
 
 @pytest.fixture
-def asked(monkeypatch: pytest.MonkeyPatch, repo: Repo) -> list[str]:
+def asked(monkeypatch: pytest.MonkeyPatch, repo: Repo, killed) -> list[str]:
     """A word for each question to the checker. The repository has enough files for an update of two."""
     for n in range(9):
         repo.write(f"shop/beside{n}.py", f"N = {n}\n")

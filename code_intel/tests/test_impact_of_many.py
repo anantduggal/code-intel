@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import _batch_bfs, batch_bfs_each
 from code_intel.tests.graph_fixture import build_python_graph
@@ -21,7 +21,7 @@ FILES = {
 @pytest.mark.parametrize("served", [False, True], ids=["database", "served"])
 def test_many_at_once_is_each_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, served: bool) -> None:
     graph = build_python_graph(tmp_path / "repo", FILES)
-    adapter = KuzuAdapter(tmp_path / "graph.db")
+    adapter = GraphStore(tmp_path / "graph.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     source = ServingGraph(adapter) if served else adapter
@@ -29,7 +29,7 @@ def test_many_at_once_is_each_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     alone = {i: _batch_bfs(source, i, 3) for i in ids}
     asked: list[str] = []
     query = adapter.query
-    monkeypatch.setattr(adapter, "query", lambda cypher, parameters=None: asked.append(cypher) or query(cypher, parameters))
+    monkeypatch.setattr(adapter, "query", lambda sql, parameters=None: asked.append(sql) or query(sql, parameters))
     together = batch_bfs_each(source, ids, 3)
 
     def rows(tiers: dict) -> dict:

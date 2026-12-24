@@ -171,12 +171,12 @@ def _ignored(base: str, paths: Iterable[str]) -> set[str]:
     """Those of *paths* that are not to be read: git ignores them, they are its own (``.git/config`` can hold a
     password), or it gives no answer. Each repository is asked about its own files, all in one call; one that lies in
     *base*'s, such as a submodule, is a file of the repository around it, which is asked about it next."""
-    home = _repository(base)
+    home = repository_of(base)
     ignored: set[str] = set()
     about = {p: p for p in paths}  # what is asked about for a path: itself, then the repository that holds it
     while about:
         repositories: dict[str | None, set[str]] = {}
-        holds = {folder: _repository(folder) for folder in {os.path.dirname(name) for name in about.values()}}
+        holds = {folder: repository_of(folder) for folder in {os.path.dirname(name) for name in about.values()}}
         for name in about.values():
             repositories.setdefault(holds[os.path.dirname(name)], set()).add(name)
         said = {top: _said_ignored(top, base, names) for top, names in repositories.items()}
@@ -225,7 +225,7 @@ def _said_ignored(top: str | None, base: str, paths: set[str]) -> set[str]:
     return own | (said & paths)
 
 
-def _repository(folder: str) -> str | None:
+def repository_of(folder: str) -> str | None:
     """The top of the repository that *folder* lies in."""
     return next((at for at in (folder, *map(str, Path(folder).parents)) if os.path.lexists(os.path.join(at, ".git"))), None)
 
@@ -317,7 +317,7 @@ def _ignored_files(root: Path) -> set[str]:
     try:
         return set(_ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory"))
     except subprocess.CalledProcessError as exc:
-        if _repository(os.path.realpath(root)):  # a review can supply a list of files outside a checkout
+        if repository_of(os.path.realpath(root)):  # a review can supply a list of files outside a checkout
             _say_not_known(root, os.fsdecode(exc.stderr).strip())
         return set()
 
@@ -341,21 +341,22 @@ def held(root: Path, names: Iterable[str]) -> list[str]:
     try:
         listed = set(_source_files(root))
     except (OSError, subprocess.CalledProcessError):
-        listed = set() if _repository(os.path.realpath(root)) else set(names)
+        listed = set() if repository_of(os.path.realpath(root)) else set(names)
     names = [n for n in names if n in listed]
     left = set(leads_out(root, names))
     return [n for n in names if n not in left]
 
 
-def left_out(roots: Iterable[Path | None], verbose: bool = False, refused: Iterable[Path] = ()) -> str:
+def left_out(roots: Iterable[Path | None], scanner: Scanner, verbose: bool = False, refused: Iterable[Path] = ()) -> str:
     """The line that names what a build of *roots* did not read for the reason in ``LINKED``, all of it when
-    *verbose*; "" when there is nothing. *refused*: what its stages asked for besides the files git holds."""
+    *verbose*; "" when there is nothing. *scanner*: the build's, which has listed the files. *refused*: what its stages asked for
+    besides the files git holds."""
     names: list[str] = []
     present = [r for r in roots if r is not None and r.is_dir()]
     rest = list(refused)
     for root in present:
         try:
-            out = leads_out(root, _source_files(root))
+            out = scanner.led_out(root)
         except (OSError, subprocess.CalledProcessError):
             out = []  # not a git repository: the walk of it says so
         out += sorted({p.relative_to(root).as_posix() for p in rest if p.is_relative_to(root)}.difference(out))
@@ -381,6 +382,7 @@ class Scanner:
 
     def __init__(self) -> None:
         self._cache: dict[Path, list[str]] = {}
+        self._out: dict[Path, list[str]] = {}
         self._led: dict[Path, dict[str, tuple[str, bool]]] = {}
         self._ignored: dict[Path, set[str]] = {}
         self._states: dict[Path, FileState | None] = {}
@@ -393,8 +395,14 @@ class Scanner:
             names = _source_files(key)
             led = _followed(key, names)
             self._led[root] = led
+            self._out[key] = [f for f in names if f in led and led[f][1]]
             self._cache[key] = [f for f in names if f not in led or not led[f][1]]
         return self._cache[key]
+
+    def led_out(self, root: Path) -> list[str]:
+        """The files under *root* that a link takes out: not among :meth:`files`."""
+        self.files(root)
+        return list(self._out[root.resolve()])
 
     def leads_out(self, root: Path, name: str) -> bool:
         """Whether :func:`leads_out` names *name*. git is asked once for each place to which a link leads: a file may

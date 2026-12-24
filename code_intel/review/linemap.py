@@ -11,7 +11,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from code_intel.review.snapshot import OWN_DIR, WORKTREE, git, working_files
+from code_intel.review.snapshot import OWN_DIR, WORKTREE, diff_of_open_files, git, working_files
 from code_intel.review.sources import WorkingFiles, read_listed
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -168,10 +168,9 @@ def parse_unified(text: str, base: str = "", head: str = "") -> Diff:
 
 def git_diff(repo: Path, base_sha: str, head: str) -> Diff:
     """The diff base → head (a commit sha, or WORKTREE for the files on disk, untracked ones included)."""
-    args = ["diff", "-U0", "-M", "--end-of-options", base_sha]
-    if head != WORKTREE:
-        args.append(head)
-    diff = parse_unified(str(git(repo, *args)), base_sha, head)
+    args = ["-U0", "-M", "--end-of-options", base_sha]
+    text = diff_of_open_files(repo, *args) if head == WORKTREE else str(git(repo, "diff", *args, head))
+    diff = parse_unified(text, base_sha, head)
     if head == WORKTREE:
         known = diff.changed_paths()
         new = [rel for rel in new_files(repo) if rel not in known]

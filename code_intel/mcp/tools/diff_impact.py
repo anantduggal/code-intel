@@ -14,9 +14,9 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.gitref import BadRef, bad_ref_message
-from code_intel.mcp.formatting import format_symbol_ref
+from code_intel.mcp.formatting import field_places, format_changed_field, format_places, format_symbol_ref
 from code_intel.mcp.hints import diff_impact_hints
 from code_intel.mcp.scope import ScopeType
 from code_intel.mcp.tools.detect_changes import _get_changed_files
@@ -41,7 +41,7 @@ _MAX_PLACES = 5
 
 
 def format_diff_impact(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     repo_path: str,
     ref: str | None,
     max_depth: int,
@@ -53,7 +53,7 @@ def format_diff_impact(
     """Analyse blast radius for all changed symbols in a git diff.
 
     Args:
-        adapter: KuzuAdapter for Cypher queries.
+        adapter: The stored graph.
         repo_path: Path to the git repository root.
         ref: Git ref to diff against (e.g. "HEAD~3", "main..HEAD").
             If None, diffs working tree against HEAD.
@@ -86,7 +86,7 @@ def format_diff_impact(
     logger.info(f"diff_impact completed in {time.perf_counter() - start:.3f}s")
     parts += _report_lines(radius, include)
     if include_hints:
-        found = _tier_total(radius.merged) + sum(len(_places(x)) for x in change.removed.listed)
+        found = _tier_total(radius.merged) + sum(len(_places(x)) for x in change.removed.listed) + sum(len(field_places(f)) for f in change.fields)
         parts.append(diff_impact_hints(found, len(radius.merged["WILL BREAK"]), bool(change.notes)))
     return "\n".join(parts)
 
@@ -102,10 +102,10 @@ class _BlastRadius:
     processes: dict[str, list[str]]
 
 
-def _blast_radius(adapter: KuzuAdapter, change: Change, max_depth: int, scope: ScopeType) -> _BlastRadius:
+def _blast_radius(adapter: GraphStore, change: Change, max_depth: int, scope: ScopeType) -> _BlastRadius:
     """Traverse from every changed symbol across all repositories. The scope then filters the merged tiers, and so the
     summary and the tier lists; each changed symbol's own tiers, in the per-symbol section, stay unfiltered."""
-    found = dependents(adapter, change.code, change.removed, max_depth)
+    found = dependents(adapter, change, max_depth)
     merged = tiers_of(found.merged)
     if scope is not None:
         merged = _filter_tiers_by_scope(merged, scope)
@@ -124,7 +124,7 @@ def _report_lines(radius: _BlastRadius, include: list[str] | None) -> list[str]:
     """The title, the one-line summary, then the sections ``include`` expands, in a fixed order."""
     sections, everything = _expanded(include)
     process_names = _process_names(radius.processes)
-    lines = [*_header_lines(radius), *_note_lines(radius.change), _summary_line(radius.merged, process_names), "", *_removed_lines(radius.change.removed.listed, everything)]
+    lines = [*_header_lines(radius), *_note_lines(radius.change), _summary_line(radius.merged, process_names), "", *_removed_lines(radius.change.removed.listed, everything), *_field_lines(radius.change.fields, everything)]
     if "summary" in sections:
         lines += _tier_lists(radius.merged)
     if "processes" in sections:
@@ -159,6 +159,19 @@ def _header_lines(radius: _BlastRadius) -> list[str]:
 def _places(removed: dict[str, Any]) -> list[str]:
     """Every ``file:line`` that still uses a removed definition, those that break first."""
     return [f"{ref['file_path']}:{line}" for key in ("referenced_by", "rebound", "unclear") for ref in removed[key] for line in ref["lines"]]
+
+
+def _field_lines(fields: list[dict[str, Any]], everything: bool) -> list[str]:
+    """The changed fields, each with who sets and reads it and the other places that name it. These are in no tier."""
+    if not fields:
+        return []
+    most, at = (len(fields), None) if everything else (_MAX_REMOVED, _MAX_PLACES)
+    lines = [f"## Changed fields ({len(fields)})\n", *(f"- {format_changed_field(f, at)}" for f in fields[:most])]
+    if len(fields) > most:
+        lines.append(f"- … and {len(fields) - most} more fields")
+    if len(fields) > most or (at is not None and any(len(field_places(f)) > at for f in fields)):
+        lines += ["", '… every field and place: `include=["all"]`']
+    return [*lines, ""]
 
 
 def _removed_lines(removed: list[dict[str, Any]], everything: bool) -> list[str]:
@@ -215,9 +228,10 @@ def _summary_line(merged_tiers: dict[str, list[dict[str, Any]]], process_names: 
 
 
 def _affected_line(sym: dict[str, Any]) -> str:
-    """One affected symbol, with how far it is from the change and how sure the path to it is."""
+    """One affected symbol, with how far it is from the change, how sure the path to it is and the places of its calls."""
     ref_str = format_symbol_ref(sym["name"], sym["file_path"], sym["start_line"])
-    return f"- {ref_str} (depth: {sym['depth']}, path_confidence: {sym['path_confidence']:.2f})"
+    at = f" at {places}" if (places := format_places(sym.get("called_at", []))) else ""
+    return f"- {ref_str} (depth: {sym['depth']}, path_confidence: {sym['path_confidence']:.2f}){at}"
 
 
 def _tier_lists(merged_tiers: dict[str, list[dict[str, Any]]]) -> list[str]:

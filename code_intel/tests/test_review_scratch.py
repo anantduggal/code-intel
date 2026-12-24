@@ -21,7 +21,7 @@ ROOT = Path(code_intel.__file__).resolve().parents[1]
 
 # A review whose snapshot stalls at one stage (argv[3]) and says so by touching a file (argv[2]).
 STALLED_REVIEW = """
-import shutil, sys, time
+import hashlib, sys, time
 from pathlib import Path
 from types import SimpleNamespace
 import code_intel.review.snapshot as snapshot
@@ -34,8 +34,8 @@ def stall_after(step):
         time.sleep(300)
     return stalled
 
-if sys.argv[3] == "extract":  # after the first file: git archive still has the rest of the tree to write
-    snapshot.shutil = SimpleNamespace(copyfileobj=stall_after(shutil.copyfileobj))
+if sys.argv[3] == "extract":  # at the first file, whose content gets its name: git archive still has the rest of the tree to write
+    snapshot.hashlib = SimpleNamespace(new=stall_after(hashlib.new), sha256=hashlib.sha256)
 elif sys.argv[3] == "graph":
     snapshot.build_graph = stall_after(lambda *args, **kwargs: None)
 else:  # both sides building at once, each in its own process: stand-ins that never finish, their pids recorded
@@ -49,9 +49,14 @@ else:  # both sides building at once, each in its own process: stand-ins that ne
         started.append(proc.pid)
         if len(started) == 2:
             Path(sys.argv[2] + ".pids").write_text(" ".join(map(str, started)))
+            if sys.argv[3] == "starting":  # it runs, and the review does not know it yet: the stop comes just here
+                import os, signal
+                came, comes = os.pipe()
+                os.set_blocking(comes, False)
+                signal.set_wakeup_fd(comes)
             Path(sys.argv[2]).touch()
-            if sys.argv[3] == "starting":  # it runs, and the review does not know it yet
-                time.sleep(1)
+            if sys.argv[3] == "starting":
+                os.read(came, 1)
         return sha, proc, work
 
     snapshot.SnapshotBuilder._start_side = start_side

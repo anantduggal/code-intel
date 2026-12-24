@@ -7,6 +7,7 @@ embeds one of the library has its methods: `struct{ *net.TCPConn }` is a `net.Co
 `go_std.json` holds every exported type with all of its exported methods, and each type without export that one embeds
 with its own; the fields of a struct that ask for such an interface or for `error`; every exported generic function and every
 function with a parameter of such an interface; and the functions and variables that give one of the types which ask.
+The other exported fields of these structs are there by name alone.
 Every package is listed, so a type that is not here is not of the standard library. All of it is taken from the source of
 the Go release it names, and nothing of it enters the graph. To write it again:
 
@@ -18,13 +19,14 @@ from __future__ import annotations
 import json
 import re
 import sys
+from collections.abc import Iterable, Mapping
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.languages.go_build import build_condition, build_rank, head_of
-from pipeline.languages.go_parse import part
+from pipeline.languages.go_parse import parse_go, part
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -48,6 +50,11 @@ def std_name(path: str) -> str | None:
     return _facts()["names"].get(path) or (path.rsplit("/", 1)[-1] if path in std_declarations() else None)
 
 
+def std_fields() -> dict[str, dict[str, str]]:
+    """Import path -> type -> the exported fields that its declaration there leaves out."""
+    return _facts()["fields"]
+
+
 def read_release(goroot: Path) -> dict:
     """The release's name, and the declarations of each package another module can import."""
     grammar = Grammar(LanguageSpec(id="go", extensions=frozenset({".go"}), grammar_module="tree_sitter_go", queries=()))
@@ -64,7 +71,7 @@ def read_release(goroot: Path) -> dict:
             places.add(where.as_posix())
             if build_rank(condition):  # not what only `-tags` compiles, such as a script
                 names[where.as_posix()] = name
-                files.append(_File(where.as_posix(), grammar.parse(source).root_node, source, condition))
+                files.append(_File(where.as_posix(), parse_go(grammar, source).root_node, source, condition))
     aliases = [alias for file in files for alias in file.aliases()]
     interfaces = _with_aliases({_ERROR, *(name for file in files for name in file.interfaces())}, aliases)
     askers = _with_aliases({name for file in files for name in file.askers(interfaces)}, aliases)
@@ -92,7 +99,24 @@ def read_release(goroot: Path) -> dict:
             }
             for path, found in sorted(packages.items())
         },
+        "fields": _other_fields(files, packages, grammar),
     }
+
+
+def _other_fields(files: list[_File], packages: Mapping[str, Iterable[str]], grammar: Grammar) -> dict[str, dict[str, str]]:
+    """The exported fields of the structs that are listed, but for those that stand in their declaration."""
+    listed: dict[_Name, set[str]] = {}
+    for where, lines in packages.items():
+        source = "\n".join(["package p", *(line for line in lines if line.startswith("type ")), ""]).encode()
+        shown = _File(where, grammar.parse(source).root_node, source, "")
+        for name, spec in shown.specs.items():
+            listed[where, name] = shown.field_names(spec)
+    out: dict[str, dict[str, set[str]]] = {}
+    for file in files:
+        for name, spec in file.specs.items():
+            if left := file.field_names(spec) - listed.get((file.where, name), file.field_names(spec)):
+                out.setdefault(file.where, {}).setdefault(name, set()).update(left)
+    return {path: {name: " ".join(sorted(fields)) for name, fields in sorted(types.items())} for path, types in sorted(out.items())}
 
 
 def _by_build(found: dict[str, set[str]]) -> dict[str, list[str]]:
@@ -249,6 +273,11 @@ class _File:
         made_of = spec.child_by_field_name("type")
         bodies = made_of.named_children if made_of.type == "struct_type" else []
         return [f for body in bodies for f in body.named_children if f.type == "field_declaration"]
+
+    def field_names(self, spec) -> set[str]:
+        """The names of the exported fields of a struct, without those of embedded types."""
+        names = {text(name, self.source) for f in self._all_fields(spec) for name in f.children_by_field_name("name")}
+        return {name for name in names if name[:1].isupper()}
 
     def embedded(self, spec) -> list:
         """The fields of a struct that embed a type, and the types that an interface embeds."""

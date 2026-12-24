@@ -3,45 +3,122 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
-from typing import TYPE_CHECKING
+from collections.abc import Generator, Iterator
+from functools import lru_cache
+from typing import TYPE_CHECKING, TypeAlias, TypeVar
 
 from pipeline.languages.engine import Grammar, text
-from pipeline.languages.go_types import type_param_nodes
 
 if TYPE_CHECKING:
     from tree_sitter import Node, Tree
 
-_TOKEN = re.compile(  # Go spec, "Comments", "Rune literals" and "String literals": what stands in one is no code
-    rb"""//[^\n]*|/\*.*?\*/|`[^`]*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])+'|\bnew(?=\s*\()|[()]""", re.S
-)
+# Go spec, "Comments", "String literals" and "Rune literals": what stands in one is no code
+_NO_CODE = rb"""//[^\n]*|/\*.*?\*/|`[^`]*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])+'"""
+_TOKEN = re.compile(_NO_CODE + rb"|\b(?:new|make)(?=\s*\()|[()]", re.S)
+_LETTERS = rb"[\w\x80-\xff]"  # of names, also those beyond ASCII (Go spec, "Letters and digits")
+_WORDS = re.compile(_NO_CODE + rb"|" + _LETTERS + rb"+|[^\s\w]", re.S)
+_WORD = re.compile(_LETTERS)
+
+
+_Answer = TypeVar("_Answer")
+# a function that asks others like it, or itself, by `yield` and goes on with their answer
+Asking: TypeAlias = Generator["Asking[_Answer]", _Answer, _Answer]
+
+
+def settled(asking: Asking[_Answer]) -> _Answer:
+    """The answer of such a function. Its questions wait in a list and not on Python's stack, so an expression may be as deep as it
+    likes: generated code writes a text as a sum of thousands of lines, and each `+` holds the ones before it."""
+    waiting: list[Asking[_Answer]] = []
+    given: list[_Answer] = []  # the answer to the last question, until it is handed on
+    question: Asking[_Answer] | None = asking
+    while True:
+        try:
+            if question is None:
+                question = waiting[-1].send(given.pop())
+            else:
+                waiting.append(question)
+                question = next(question)
+        except StopIteration as done:
+            waiting.pop()
+            question = None
+            given.append(done.value)
+            if not waiting:
+                return given.pop()
 
 
 def parse_go(grammar: Grammar, source: bytes) -> Tree:
-    """The syntax tree of a file or a part of one. ``new`` takes any expression since Go 1.26 (Go spec, "Allocation"),
-    but the grammar reads only a type there: a call it cannot read is read as one of a function with a name as long, so
-    the tree's positions are those of ``source``."""
+    """The syntax tree of a file or a part of one, its positions those of ``source``. ``new`` takes any expression since Go 1.26
+    (Go spec, "Allocation"), but the grammar reads only a type there, as in ``make``, whose name a local function may have:
+    a call it cannot read is read as one of a function with a name as long. A method has type parameters of its own since Go 1.27 ("Method declarations"): it is read without them, and
+    :func:`own_type_parameters` gives them."""
     tree = grammar.parse(source)
     if not tree.root_node.has_error:
         return tree
     read = source
+    for start, end in _own_type_parameters(source):
+        read = read[:start] + re.sub(rb"[^\n]", b" ", read[start:end]) + read[end:]
     for start, end in _calls_of_new(source):
         call = read[start:end]
-        as_function = b"neu" + call[3:]
+        as_function = b"_" + call[1:]
         if _fails(grammar, call) and not _fails(grammar, as_function):
             read = read[:start] + as_function + read[end:]
     return tree if read == source else grammar.parse(read)
 
 
-_BODY = re.compile(rb"^((?:func\b|\))[^\n]*\{)\n.*?^\}", re.S | re.M)  # of a function, as gofmt sets it: `)` ends a long signature
-_NUMBERS = re.compile(rb"^const \(\n(?:[ \t]*(?://[^\n]*|\w+[ \t]*=[ \t]*(?:[-+]?\d[\w.]*|\"[^\"\n]*\"))?\n)+\)", re.M)
+# What looks like the body of a function, as gofmt sets it, from the line after its brace; `)` ends a long signature.
+_BODY = rb"^(?:func\b|\))[^\n]*\{[^\n{}]*\n(?P<block>(?>(?:" + _NO_CODE + rb"|(?!^\}).)*+))^\}"
+_NUMBERS = rb"^(?P<source_file>const \(\n(?:[ \t]*(?://[^\n]*|\w+[ \t]*=[ \t]*(?:[-+]?\d[\w.]*|\"[^\"\n]*\"))?\n)+\))"
+_MAY_GO = re.compile(rb"(?>" + _NO_CODE + rb")|" + _BODY + rb"|" + _NUMBERS, re.S | re.M)  # each named by the node that it has to stand in
+_DECLARES = re.compile(rb"(?>" + _NO_CODE + rb")|\b(type\b(?!\s*\))|interface\b(?!\s*\{\s*\}))", re.S)  # not `x.(type)`
+_COMMENT_OR_TEXT = re.compile(_NO_CODE, re.S)
+_NO_BRACES = bytes(each for each in range(256) if each not in b"{}")
+_AS_BLANK = bytes(each if each == ord("\n") else ord(" ") for each in range(256))
+
+Span = tuple[int, int, str]  # from, to, and the kind of node that it has to stand in
 
 
-def declarations(grammar: Grammar, source: bytes) -> bytes:
-    """A file without what says nothing about types: the bodies of its functions, and lists of constants that are numbers
-    or strings. The whole file where the rest cannot be read."""
-    short = _NUMBERS.sub(b"", _BODY.sub(rb"\1}", source))
-    return source if grammar.parse(short).root_node.has_error else short
+def _declares(body: bytes) -> bool:
+    return (b"type" in body or b"interface" in body) and any(word[1] for word in _DECLARES.finditer(body))
+
+
+def _closes_all(code: bytes) -> bool:
+    """Whether each brace of a piece of code has its other one in it, so that the next one closes what was open before."""
+    braces = _COMMENT_OR_TEXT.sub(b" ", code).translate(None, _NO_BRACES)
+    while b"{}" in braces:
+        braces = braces.replace(b"{}", b"")
+    return not braces
+
+
+def declarations(grammar: Grammar, source: bytes, *, own: bool) -> Tree:
+    """The syntax tree of a file with blanks for the bodies of its functions; all else stands where it does in ``source``. ``own``: a
+    file of the project. There a body that declares a type, or an interface with methods, is read; in one of another module it is not,
+    nor are lists of constants that are numbers or strings, which say nothing about types.
+
+    The patterns only propose what may go: of `func rows() []struct {` they take the fields for a body. The tree says whether a blank stands in
+    a block. The text before it is the same, so the brace before it opens that block in the whole file, too, and what is left out closes
+    all that it opens, so the brace after it is the one that ends the block. Where the rest cannot be read, the whole file is."""
+    gone: list[Span] = []
+    for m in _MAY_GO.finditer(source):
+        if (kind := m.lastgroup) is not None and (text_of := m[kind]).strip():
+            if (_closes_all(text_of) and not (own and _declares(text_of))) if kind == "block" else not own:
+                gone.append((*m.span(kind), kind))
+    while gone:
+        root = (tree := grammar.parse(_blanked(source, gone))).root_node
+        if root.has_error:
+            break
+        sure = [span for span in gone if (at := root.named_descendant_for_byte_range(*span[:2])) is not None and at.type == span[2]]
+        if len(sure) == len(gone):
+            return tree
+        gone = sure
+    return parse_go(grammar, source)
+
+
+def _blanked(source: bytes, spans: list[Span]) -> bytes:
+    out, at = [], 0
+    for start, end, _kind in spans:
+        out += source[at:start], source[start:end].translate(_AS_BLANK)
+        at = end
+    return b"".join((*out, source[at:]))
 
 
 def imports_of(root: Node, source: bytes) -> list[tuple[str, str]]:
@@ -72,31 +149,36 @@ _DECLARING = {
 _FUNCTIONS = ("function_declaration", "method_declaration", "func_literal")
 
 
-def not_declared(root: Node, source: bytes) -> set[str]:
-    """The names with which a file selects something exported, as with the name of a package, where no block around the
-    place declares them: each is imported, or declared in the package, or the language's own."""
-    out: set[str] = set()
-    blocks: list[set[str]] = [set()]
+def in_scope(root: Node, source: bytes) -> Iterator[tuple[Node, list[dict[str, Node]]]]:
+    """Each node of a file in the order of the text, with the names that are declared where it stands, each with the node that
+    declares it: of the file first, the innermost block last. The lists change as the walk goes on."""
+    blocks: list[dict[str, Node]] = [{}]
     todo: list[Node | list[Node] | None] = [root]  # names: declared from here on; None: the end of a block
     while todo:
         node = todo.pop()
         if node is None:
             blocks.pop()
         elif isinstance(node, list):
-            blocks[-1] |= {text(name, source) for name in node}
+            blocks[-1].update((text(name, source), name) for name in node)
         else:
-            if node.type in ("selector_expression", "qualified_type"):
-                before, name = (
-                    part(node, f) for f in (("operand", "field") if node.type == "selector_expression" else ("package", "name"))
-                )
-                if before.type in ("identifier", "package_identifier") and text(name, source)[:1].isupper():
-                    out |= {text(before, source)}.difference(*blocks)
+            yield node, blocks
             if node.type in ("type_spec", "type_alias"):  # the type sees its own name
-                blocks[-1].add(text(part(node, "name"), source))
+                blocks[-1][text(part(node, "name"), source)] = part(node, "name")
             if node.type in _BLOCKS:
-                blocks.append({text(name, source) for name, _constraint in type_param_nodes(node)})
+                blocks.append({text(name, source): name for name, _constraint in type_param_nodes(node, source)})
                 todo.append(None)
             todo += reversed(_in_order(node))
+
+
+def not_declared(root: Node, source: bytes) -> set[str]:
+    """The names with which a file selects something exported, as with the name of a package, where no block around the
+    place declares them: each is imported, or declared in the package, or the language's own."""
+    out: set[str] = set()
+    for node, blocks in in_scope(root, source):
+        if node.type in ("selector_expression", "qualified_type"):
+            before, name = (part(node, f) for f in (("operand", "field") if node.type == "selector_expression" else ("package", "name")))
+            if before.type in ("identifier", "package_identifier") and text(name, source)[:1].isupper():
+                out |= {text(before, source)}.difference(*blocks)
     return out
 
 
@@ -127,12 +209,83 @@ def _names_in(node: Node, field: str) -> list[Node]:
     return [n for each in found for n in (each.named_children if each.type == "expression_list" else [each]) if n.type == "identifier"]
 
 
+def top_level(root: Node, source: bytes, *, types_only: bool = False) -> set[str]:
+    """The names a file declares at package level."""
+    out: set[str] = set()
+    for decl in root.named_children:
+        if decl.type == "type_declaration" or (not types_only and decl.type in ("var_declaration", "const_declaration")):
+            specs = [s for c in decl.named_children for s in (c.named_children if c.type == "var_spec_list" else [c])]
+            out.update(text(name, source) for spec in specs for name in spec.children_by_field_name("name"))
+        elif decl.type == "function_declaration" and not types_only:
+            out.add(text(part(decl, "name"), source))
+    return out
+
+
+def _own_type_parameters(source: bytes) -> Iterator[tuple[int, int]]:
+    """Where each method declares type parameters: the `[K any]` in `func (s *Shelf) Find[K any](key K)`."""
+    words = [m for m in _WORDS.finditer(source) if not m[0].startswith((b"//", b"/*"))]
+
+    def closed(i: int) -> int:
+        """The place after the bracket that closes the one at ``i``."""
+        depth = 0
+        for j in range(i, len(words)):
+            depth += (words[j][0] in (b"(", b"[", b"{")) - (words[j][0] in (b")", b"]", b"}"))
+            if not depth:
+                return j + 1
+        return len(words)
+
+    for i, word in enumerate(words[:-1]):
+        if word[0] == b"func" and words[i + 1][0] == b"(":
+            name = closed(i + 1)
+            opened = name + 1
+            if opened < len(words) and words[opened][0] == b"[" and _WORD.match(words[name][0]):
+                after = closed(opened)
+                if after < len(words) and words[after][0] == b"(" and after > opened + 2:
+                    yield words[opened].start(), words[after - 1].end()
+
+
+def type_param_nodes(decl, source: bytes) -> list[tuple[Node, Node | None]]:
+    """The type parameters a declaration introduces: the node of each name and of its constraint. A method's are the
+    names its receiver gives to those of its type, and then its own."""
+    receiver, params = decl.child_by_field_name("receiver"), decl.child_by_field_name("type_parameters")
+    declared, out = params.named_children if params is not None else [], []
+    if receiver is not None:
+        declared, stack = own_type_parameters(decl, source), [receiver]
+        while stack:
+            n = stack.pop()
+            if n.type == "type_arguments":
+                out = [(next(iter(a.named_children), a), None) for a in n.named_children]
+                break
+            stack.extend(n.named_children)
+    return [*out, *((name, d.child_by_field_name("type")) for d in declared for name in d.children_by_field_name("name"))]
+
+
+def own_type_parameters(method: Node, source: bytes) -> list[Node]:
+    """The declarations between the name and the parameters of a method, which its tree leaves out: read where they stand, as those of a function."""
+    name, params = part(method, "name"), part(method, "parameters")
+    written = source[name.end_byte : params.start_byte]
+    return _type_parameters(written, name.end_byte, name.end_point, params.start_point) if b"[" in written else []
+
+
+@lru_cache(maxsize=4096)
+def _type_parameters(written: bytes, at: int, begins: tuple[int, int], ends: tuple[int, int]) -> list[Node]:
+    import tree_sitter_go  # as in engine.py: only where Go is read
+    from tree_sitter import Language, Parser, Range
+
+    before, after = b"func _", b"()"  # the first stands where the receiver and the name are, which are longer
+    start, function = at - len(before), before + written + after
+    ranges = [Range((0, 0), (0, len(before)), start, at), Range(begins, (ends[0], ends[1] + len(after)), at, start + len(function))]
+    tree = Parser(Language(tree_sitter_go.language()), included_ranges=ranges).parse(lambda byte, _point: function[byte - start :])
+    declared = tree.root_node.named_children[0].child_by_field_name("type_parameters")
+    return [d for d in declared.named_children if d.type == "type_parameter_declaration"] if declared is not None else []
+
+
 def _calls_of_new(source: bytes) -> Iterator[tuple[int, int]]:
-    """Where each `new(...)` starts and ends, one inside another first."""
+    """Where each `new(...)` and `make(...)` starts and ends, one inside another first."""
     start: int | None = None
-    opened: list[int | None] = []  # for each parenthesis that is open, where the `new` before it starts
+    opened: list[int | None] = []  # for each parenthesis that is open, where the word before it starts
     for m in _TOKEN.finditer(source):
-        if m[0] == b"new":
+        if m[0] in (b"new", b"make"):
             start = m.start()
         elif m[0] == b"(":
             opened.append(start)
@@ -156,6 +309,6 @@ def instantiated(call: Node) -> Node | None:
     """The type that a call with type arguments is read to convert to. `*f[T](x)` is read as a conversion to a pointer,
     but that one has parentheses (Go spec, "Conversions"): it takes what the call returns."""
     written = call.child_by_field_name("type")
-    while written is not None and written.type == "pointer_type":
+    while written is not None and written.type in ("pointer_type", "parenthesized_type"):
         written = written.named_children[0]
     return written

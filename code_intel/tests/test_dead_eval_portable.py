@@ -12,6 +12,8 @@ import pytest
 
 from eval.dead import fixtures, tools
 
+pytestmark = pytest.mark.measuring
+
 
 def test_background_uses_taskpolicy_where_it_exists(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fixtures.shutil, "which", lambda name: f"/usr/sbin/{name}")

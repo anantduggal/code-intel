@@ -45,9 +45,10 @@ from code_intel.constants import BUILTIN_BLOCKLIST, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.call_tracer import import_bound_names
+from pipeline.languages.of_file import is_python
 from pipeline.parser import extract_file_symbols
 from pipeline.py_imports import PyImport, imported_module, module_keys, records
-from pipeline.source import read_source_text
+from pipeline.source import python_tree, read_source_text
 
 _DEF_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.CONSTANT})  # what an import or a bare call binds
 
@@ -177,7 +178,7 @@ def changed_definition_names(
     present = set(present_files)
     for f in set(old_by_file) | present:
         old = old_by_file.get(f, set())
-        new = parsed_definitions(repo_path, f) if f in present and f.endswith(".py") else set()
+        new = parsed_definitions(repo_path, f) if f in present else set()
         changed |= {name for name, _ in old ^ new}
     added_or_gone = set(added_or_gone_files)
     modules = {m for f in added_or_gone for m in module_names(f)}
@@ -368,7 +369,7 @@ class GraphBindings:
             own = _own_bindings(node, defs, recs)
             if own:
                 bound.setdefault(node.file_path, set()).update(own)
-        changed = {f for f in changed_files if f.endswith(".py")}
+        changed = set(changed_files)
         aliases = _aliases(recs, defs)  # a file binding an alias itself is not in ``bound``: it is matched, a superset
         bound_by_file = {f: frozenset(n) for f, n in bound.items()}
         return cls(_importers(recs, defs | aliases, changed), frozenset(recs), bound_by_file, aliases)
@@ -396,7 +397,7 @@ def _own_bindings(node: Node, defs: AbstractSet[str], recs: dict[str, list[PyImp
     """The changed names ``node`` binds in its own file: a top-level def or class (the call tracer's same-file index),
     or, for a File, its module-scope imports. A Python File's import records are kept in ``recs``."""
     if node.kind == NodeKind.FILE:
-        found = records(node) if node.file_path.endswith(".py") else []
+        found = records(node) if is_python(node) else []
         if found:
             recs[node.file_path] = found
         return import_bound_names(node) & defs if found else frozenset()
@@ -462,7 +463,7 @@ def _called_in_syntax(text: str, names: AbstractSet[str]) -> bool:
     """Whether the file's syntax holds a bare call or decorator of one of ``names``: the call tracer's name-only tier
     sees no other. A file Python cannot parse keeps the text's verdict, a superset."""
     try:
-        tree = ast.parse(text)
+        tree = python_tree(text)
     except (SyntaxError, ValueError, RecursionError):
         return True
     return any(_calls_one_of(node, names) for node in ast.walk(tree))

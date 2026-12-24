@@ -11,13 +11,14 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.freshness.refresh import MAX_CASCADE_FILES, Fallback, SourceState, by_language, decides_links, refresh_sources
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from code_intel.review.snapshot import WORKTREE, _plans, git
+from code_intel.review.snapshot import WORKTREE, _plans, diff_of_open_files, git
 from pipeline.build import POST_CALLS
 from pipeline.build_memory import build_collection_interval
 from pipeline.dead_code import detect_dead_code
 from pipeline.entry_points import ROUTE_NODE_KINDS
-from pipeline.fingerprint import ChangedFileSet
+from pipeline.fingerprint import ChangedFileSet, _is_python_source
 from pipeline.languages import load_plugins
+from pipeline.languages.of_file import LANGUAGE, is_python, language_of
 from pipeline.module_roots import ANY_NAME, repo_tops
 from pipeline.parse_cache import with_parse_session
 from pipeline.references import _python_sources, _registered_names, collect_name_reads
@@ -33,9 +34,9 @@ _RULES = {".code-intel.toml", ".gitattributes"}  # what is read, and what git ar
 
 def _changed(repo: Path, before: str, after: str) -> set[str]:
     # Both sides of a rename matter. Never run Git under the exported scratch tree.
-    refs = [before] if after == WORKTREE else [before, after]
-    names = git(repo, "diff", "--name-only", "--no-renames", "-z", *refs, "--")
-    return set(str(names).split("\0")) - {""}
+    args = ("--name-only", "--no-renames", "-z", before)
+    names = diff_of_open_files(repo, *args, "--") if after == WORKTREE else str(git(repo, "diff", *args, after, "--"))
+    return set(names.split("\0")) - {""}
 
 
 def _inputs(
@@ -46,13 +47,19 @@ def _inputs(
         return Fallback("build configuration or export rules changed")
     if POST_CALLS.get() or not graph.sources_kept:
         return Fallback("overlay or missing type dependencies")
-    there, now = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE}, set(files)
+    known = [n for n in graph.iter_nodes() if n.kind == NodeKind.FILE]
+    there, now = {n.file_path for n in known}, set(files)
+    # Of the files without an ending: what they were written in at the base, and what they are now.
+    ask = language_of(ts.repo, [plugin for plugin in load_plugins() if plugin.id not in disabled])
+    programs = {n.file_path: language for n in known if (language := (n.metadata or {}).get(LANGUAGE)) is not None}
+    programs_now = {path: language for path in now if (language := ask(path)) is not None}
     changed = ChangedFileSet(added=sorted(now & paths - there), removed=sorted(paths - now), modified=sorted(now & paths & there))
     if (decides := decides_links(changed, asked)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
     read = ts.scan.source_predicate("be", lambda _path: True)
-    *_, other = by_language(ChangedFileSet(*(list(filter(read, some)) for some in (changed.added, changed.modified, changed.removed))))
-    if any(plugin.owns(path) for plugin in load_plugins() if plugin.id not in disabled for path in other):
+    read_ones = ChangedFileSet(*(list(filter(read, some)) for some in (changed.added, changed.modified, changed.removed)))
+    *_, other = by_language(read_ones, programs | programs_now)
+    if any(path in programs_now or plugin.owns(path) for plugin in load_plugins() if plugin.id not in disabled for path in other):
         return Fallback("changed language has no review refresh")
     if "python" in disabled:
         return Fallback("Python analysis disabled")
@@ -63,7 +70,10 @@ def _inputs(
         old, new = set(filter(keep, there)), set(filter(keep, read_now))
         return ChangedFileSet(added=sorted(new - old), removed=sorted(old - now), modified=sorted(old & now & paths))
 
-    python = of(lambda path: path.endswith(".py"), now)
+    keep = ts.scan.source_predicate("be", lambda _path: True)
+    old, new = {n.file_path for n in known if is_python(n)}, {p for p in now if _is_python_source(p, programs_now.get(p, ""))}
+    old, new = set(filter(keep, old)), set(filter(keep, new))
+    python = ChangedFileSet(added=sorted(new - old), removed=sorted(old - new), modified=sorted(old & new & paths))
     typescript = of(is_ts_path, ts.sources.kept) if "typescript" not in disabled else ChangedFileSet()
     if not typescript.is_empty and not (ts.real_paths and any(map(is_ts_path, there))):
         return Fallback("the first or the last TypeScript of the project")
@@ -97,7 +107,7 @@ def _state(base: KnowledgeGraph) -> SourceState:
             continue
         fresh = _private(node)
         graph.add_node(fresh)
-        if fresh.kind in _DECLARATIONS and fresh.file_path.endswith(".py"):
+        if fresh.kind in _DECLARATIONS and is_python(fresh):
             symbols.add(fresh)
     graph._edges = [e for e in base.iter_edges() if e.type != EdgeType.ROUTES_TO]
     return SourceState(graph, symbols, replay_routes=True)

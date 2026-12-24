@@ -8,14 +8,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import textwrap
+import tomllib
 from pathlib import Path
 
 import pytest
 
-from code_intel.extras import MissingExtraError, has_extra, has_module, require
+from code_intel import extras
+from code_intel.extras import EXTRA_MODULES, EXTRA_PACKAGES, LOCAL_SEARCH, MissingExtraError, has_extra, has_module, how_to_add, require
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -123,8 +126,112 @@ def test_require_missing_names_the_extra() -> None:
     with pytest.raises(MissingExtraError) as exc:
         require("intent", "no_such_module_for_code_intel_test")
     assert exc.value.extra == "intent"
-    assert "pip install 'code-intel[intent]'" in str(exc.value)
+    assert str(exc.value).endswith(f"the optional 'intent' extra: {how_to_add('pinecone>=5.0', 'notion-client>=2.0')}")
     assert isinstance(exc.value, ImportError)
+
+
+def _environment(monkeypatch: pytest.MonkeyPatch, prefix: Path, *modules: str) -> None:
+    """code-intel runs in *prefix*, where these modules are."""
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(sys, "executable", str(prefix / "bin" / "python"))
+    monkeypatch.setattr(extras, "has_module", lambda module: module in modules)
+
+
+def test_an_extra_is_added_to_the_environment_that_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only its packages: with our repository in the line, pip would put the newest version in place of the user's checkout."""
+    intent = EXTRA_PACKAGES["intent"]
+    _environment(monkeypatch, tmp_path, "pip", "anthropic")
+    assert how_to_add(*intent) == f'{tmp_path}/bin/python -m pip install "pinecone>=5.0" "notion-client>=2.0"'
+    _environment(monkeypatch, tmp_path)  # `uv venv` puts no pip in
+    assert how_to_add(LOCAL_SEARCH) == f'uv pip install --python {tmp_path}/bin/python "fastembed>=0.10,<0.11"'
+    _environment(monkeypatch, tmp_path / "with space", "pip")
+    assert how_to_add(LOCAL_SEARCH).startswith(f'"{tmp_path}/with space/bin/python" -m pip install ')
+
+
+PYTHON = f"{sys.version_info.major}.{sys.version_info.minor}"
+US = "https://github.com/anantduggal/code-intel"
+
+
+@pytest.mark.parametrize(("receipt", "command"), [  # the receipts are uv 0.7.5's own
+    ([{"name": "code-intel", "git": US}], f'"code-intel @ git+{US}"'),
+    ([{"name": "code-intel", "extras": ["embeddings"], "git": f"{US}?rev=v1.2"}, {"name": "pinecone"}],
+     f'--with "pinecone" --with "anthropic>=0.40" "code-intel[embeddings] @ git+{US}@v1.2"'),
+    ([{"name": "code-intel", "directory": "/my work/code-intel"}, {"name": "team-rules", "editable": "/plug"}],
+     '--with-editable "/plug" --with "anthropic>=0.40" "code-intel @ file:///my%20work/code-intel"'),
+    ([{"name": "code-intel", "editable": "/code-intel"}, {"name": "idna", "marker": "python_full_version >= '3.9'", "specifier": ">=3"}],
+     """--with "idna>=3 ; python_full_version >= '3.9'" --with "anthropic>=0.40" -e "/code-intel\""""),
+    ([{"name": "code-intel", "extras": ["intent"], "editable": "/code-intel"}, {"name": "plug", "extras": ["a", "b"], "editable": "/plug"}],
+     '--with-editable "/plug[a,b]" --with "anthropic>=0.40" -e "/code-intel[intent]"'),
+    ([{"name": "code-intel", "path": "/w/code_intel-1-py3-none-any.whl"}, {"name": "x", "git": "https://y/z?subdirectory=a&branch=b#c0"}],
+     '--with "x @ git+https://y/z@b#subdirectory=a" --with "anthropic>=0.40" "code-intel @ file:///w/code_intel-1-py3-none-any.whl"'),
+    ([{"name": "code-intel", "specifier": ">=1"}], f'"code-intel @ git+{US}"'),  # from its repository, not by its bare name
+])
+def test_uv_tool_is_given_the_same_installation_again(receipt: list, command: str) -> None:
+    """`uv tool install --force` drops what its command does not name: a pinned version, an extra, somebody's own plug-in."""
+    if "anthropic" not in command:
+        command = f'--with "anthropic>=0.40" {command}'
+    tool = {"requirements": receipt, "python": "3.12", "entrypoints": []}
+    assert extras._uv_tool_again(tool, EXTRA_PACKAGES["synthesis"]) == f"uv tool install --force --python {PYTHON} {command}"
+
+
+@pytest.mark.parametrize("more", [{"options": {"index": [{"url": "https://pypi.example.com"}]}}, {"constraints": [{"name": "numpy"}]}, {"python": "3.12", "new": 1},
+                                  {"requirements": [{"name": "code-intel", "virtual": "/x"}]},
+                                  # uv keeps an address as it was typed, and this text goes to logs and to a model: no password, no signature in it
+                                  {"requirements": [{"name": "code-intel", "git": US}, {"name": "plug", "url": "https://robot:WORD@example.com/plug.whl"}]},
+                                  {"requirements": [{"name": "code-intel", "git": US}, {"name": "plug", "url": "https://example.com/plug.whl?token=WORD"}]},
+                                  {"requirements": [{"name": "code-intel", "git": US}, {"name": "plug", "git": "https://robot:WORD@example.com/plug?rev=v1"}]},
+                                  {"requirements": [{"name": "code-intel", "git": US}, {"name": "plug", "git": "https://WORD@example.com/plug"}]},
+                                  {"requirements": [{"name": "code-intel", "url": "https://robot:WORD@example.com/code_intel.whl"}]}])
+def test_what_we_cannot_repeat_is_left_to_the_users_own_command(more: dict) -> None:
+    tool = {"requirements": [{"name": "code-intel", "git": US}], "python": "3.12", "entrypoints": [], **more}
+    said = extras._uv_tool_again(tool, (LOCAL_SEARCH,))
+    assert said == 'repeat the `uv tool install` command of this installation, with --force and --with "fastembed>=0.10,<0.11" added'
+
+
+def test_the_receipt_of_uv_tool_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "uv-receipt.toml").write_text(f'[tool]\nrequirements = [{{ name = "code-intel", git = "{US}" }}]\npython = "3.12"\n')
+    _environment(monkeypatch, tmp_path, "pip")
+    assert how_to_add(LOCAL_SEARCH).startswith("uv tool install --force ")
+
+
+@pytest.mark.parametrize("there", [True, False])
+def test_the_api_backend_names_the_package_only_where_it_is_missing(monkeypatch: pytest.MonkeyPatch, there: bool) -> None:
+    from code_intel.review import backend
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(backend, "find_spec", lambda name: there or None)
+    with pytest.raises(backend.NoBackend) as exc:
+        backend.pick("api")
+    assert "ANTHROPIC_API_KEY" in str(exc.value) and ("anthropic>=0.40" in str(exc.value)) is not there
+
+
+def test_the_packages_of_each_extra_are_those_of_the_project() -> None:
+    declared = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["optional-dependencies"]
+    assert {extra: list(packages) for extra, packages in EXTRA_PACKAGES.items()} == {extra: declared[extra] for extra in EXTRA_MODULES}
+
+
+#: Where a text that a user reads can stand.
+TEXTS = ("README.md", "docs/**/*.md", "code_intel/**/*.py", "code_intel/**/*.md", "pipeline/**/*.py", "search/**/*.py", ".env.example", "CONTRIBUTING.md")
+#: code-intel is installed from its repository, not by its bare name, so such a command does not install it.
+BARE_NAME = re.compile(
+    r"""(?:\b(?:(?:pip|pipx|uv\ tool|uv\ pip)\ (?:install|inject|run)|uv\ add|uvx)\b[^\n&|;]*?[\ '"=]   # an installer, up to a word of its own
+        |\binstall\ ['"`]*(?=code-intel\[))                                                      # or the words "install code-intel[..."
+        code-intel(?:\[[\w,\ ]*\])?+(?![\w/.-]|['"]?\ *@)                                          # our name, and no address behind it""",
+    re.VERBOSE,
+)
+
+
+def test_no_text_installs_code_intel_by_its_bare_name() -> None:
+    for bare in ("pip install 'code-intel[intent]'", "pip install -U code-intel", "uv tool install --python 3.13 code-intel", "uvx code-intel build",
+                 "uvx --from code-intel code-intel", "uv add code-intel==1.0", "pipx install code-intel", "install code-intel[embeddings] and set"):
+        assert BARE_NAME.search(bare), bare
+    for right in ('pip install "git+https://github.com/anantduggal/code-intel"', "pip install 'fastembed>=0.10' && code-intel models pull",
+                  'uv tool install "code-intel[intent] @ git+https://github.com/anantduggal/code-intel"', "uv run code-intel build", "pip install -e .", "uvx ruff check\ncode-intel build"):
+        assert not BARE_NAME.search(right), right
+    files = [file for place in TEXTS for file in REPO_ROOT.glob(place) if "tests" not in file.parts]
+    assert len(files) > 100
+    found = [f"{file.relative_to(REPO_ROOT)}: {m[0]}" for file in files for m in BARE_NAME.finditer(file.read_text(encoding="utf-8"))]
+    assert not found, found
 
 
 def test_has_module_and_has_extra() -> None:
@@ -196,7 +303,7 @@ def test_build_and_core_mcp_tools_without_vendor_sdks(tmp_path: Path) -> None:
                 "query_hybrid_fallback": {{"query": "cart total", "mode": "hybrid"}},
                 "context": {{"symbol": fn}},
                 "impact": {{"symbol": f"shop/cart.py:price_of:{{NodeKind.FUNCTION}}", "include": ["all"]}},
-                "cypher": {{"query": "MATCH (n:CodeNode) RETURN count(n)"}},
+                "sql": {{"query": "SELECT count(*) FROM CodeNode"}},
                 "dead_code": {{"include": ["all"]}},
                 "detect_changes": {{}},
             }}
@@ -222,16 +329,16 @@ def test_build_and_core_mcp_tools_without_vendor_sdks(tmp_path: Path) -> None:
     assert out["loaded"] == []
 
     tools = set(out["tools"])
-    assert {"query", "context", "impact", "detect_changes", "diff_impact", "dead_code", "coupling", "cypher"} <= tools
+    assert {"query", "context", "impact", "detect_changes", "diff_impact", "dead_code", "coupling", "sql"} <= tools
     assert not tools & {"query_intent", "link_doc", "query_feature"}
     assert "query_intent" not in out["instructions"] and "query_feature" not in out["instructions"]
 
     outputs = out["outputs"]
     assert "place_order" in outputs["query"]
-    assert "Hybrid unavailable" in outputs["query_hybrid_fallback"]
+    assert "Hybrid unavailable" in outputs["query_hybrid_fallback"] and "set GCP_CREDENTIALS_JSON" in outputs["query_hybrid_fallback"]
     assert "place_order" in outputs["context"]
     assert "total" in outputs["impact"], outputs["impact"]  # Cart.total calls price_of
-    assert outputs["cypher"].strip()
+    assert outputs["sql"].strip()
     assert "unused_helper" in outputs["dead_code"]
     assert outputs["detect_changes"].strip()
 
@@ -249,7 +356,7 @@ def test_synthesize_without_extra_exits_with_hint(tmp_path: Path) -> None:
         env_extra={"ANTHROPIC_API_KEY": "test-not-a-real-key"},
     )
     assert out["exit"] == 1
-    assert "pip install 'code-intel[synthesis]'" in out["out"]
+    assert "Next: " in out["out"] and '"anthropic>=0.40"' in out["out"]
     assert out["loaded"] == []
 
 
@@ -261,6 +368,6 @@ def test_instructions_list_intent_tools_only_when_registered() -> None:
     assert "query_intent" not in instructions(without_intent)
     assert "query_intent" in instructions(everything)
     assert "GCP_CREDENTIALS_JSON" not in instructions(everything)
-    # core tools (cypher among them) are named by their own descriptions, not the instructions
+    # core tools (sql among them) are named by their own descriptions, not the instructions
     for always in ("list_features", "feature_context", "api_surface"):
         assert always in instructions(without_intent)

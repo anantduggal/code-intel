@@ -9,25 +9,28 @@ of this file or another, and the base address a client was made with. What is co
 from __future__ import annotations
 
 import weakref
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING, overload
 
 from code_intel.constants import INSIDE, SET_BASES, UNLISTED_CLIENTS
 from pipeline.api_client_mapper import Address, Request, joined
 from pipeline.frameworks.route_match import ANY
 from pipeline.languages.http_clients import GLOBALS, PACKAGES, VERBS, Client
+from pipeline.languages.ts_changed import Changes
 from pipeline.ts_modules import is_node_module
+from pipeline.ts_parser import unwrap_expression
 
 if TYPE_CHECKING:
     from tree_sitter import Node
 
-    from pipeline.languages.ts_calls import Module, TsCallTracer, _Walker
+    from pipeline.languages.ts_calls import ClassInfo, Module, TsCallTracer, _Walker
 
 _ADDRESS_STARTS = ("/", "http://", "https://")
 _NAMES = ("identifier", "shorthand_property_identifier")  # the second one is both key and value: ``{ baseURL }``
 _INNER = {"member_expression": "object", "call_expression": "function", "new_expression": "constructor"}
 _INNER |= dict.fromkeys(("parenthesized_expression", "non_null_expression"), "")
 _GLOBAL_NAMES = frozenset({"globalThis", "require", *(name.split(".")[0] for name in GLOBALS)})
+Beyond = Callable[["Module", "Node", int], str]
 _Base = tuple[str, bool]  # a base address, and whether an address is resolved against it
 _NO_BASE: _Base = ("", False)
 _UNREAD: _Base = (ANY, False)
@@ -44,8 +47,6 @@ def _unwrap(node: Node) -> Node: ...
 @overload
 def _unwrap(node: None) -> None: ...
 def _unwrap(node: Node | None) -> Node | None:
-    from pipeline.ts_parser import unwrap_expression
-
     return unwrap_expression(node)
 
 
@@ -60,6 +61,8 @@ class Requests:
         self.bases: dict[str, list[str]] = {}  # file -> clients whose base address it sets later
         self.inside: dict[str, str] = {}  # file -> its path inside its package
         self._foreign: dict[tuple[str, str], bool] = {}  # (file, specifier) -> whether it means a package
+        self.changes = Changes(self)
+        self._unsure: set[str] = set()  # of the call that is read now: "address", "method", where an object that says it may change
 
     def notes(self) -> dict[str, Mapping[str, object]]:
         """What the File nodes have to say for ``place_requests``."""
@@ -75,6 +78,7 @@ class Requests:
         """A call whose function is none of the repository."""
         if not arguments:
             return
+        self._unsure = set()
         opened = self._opened(walker, call, arguments)
         if opened is not None:
             self._note(walker, call, *opened)
@@ -85,7 +89,7 @@ class Requests:
             return
         first = _unwrap(arguments[0])
         alone = first.type == "object"  # axios({ url, method })
-        address = self._option(walker.m, first, "url") if alone else first
+        address = self.option(walker.m, first, "url") if alone else first
         text = self.text(walker.m, address) if address is not None else ANY
         if package and not text.startswith(_ADDRESS_STARTS):
             return
@@ -156,20 +160,22 @@ class Requests:
         if made is not None:
             return (made[1], made[2]) if made[0] == "package" else None
         owner = _unwrap(value.child_by_field_name("object"))
-        held = self._field(walker, owner)
+        held = self.field_of(walker.cls(), owner)
         made = type(walker)(self.tr, held[0]).infer(held[1]) if held is not None else None
         return (made[1], f"{made[2]}.{_text(value.child_by_field_name('property'))}") if made and made[0] == "package" else None
 
     def new(self, walker: _Walker, node: Node, arguments: list[Node]) -> None:
         """``new EventSource(address)`` sends a GET (https://html.spec.whatwg.org/multipage/server-sent-events.html)."""
         if arguments and walker.origin(node) == ("", "EventSource"):
+            self._unsure = set()
             self._note(walker, node, "GET", self.text(walker.m, arguments[0]))
 
     def _note(self, walker: _Walker, call: Node, method: str, text: str, settable: tuple[str, ...] = ()) -> None:
         if not _may_be_address(text):
             return
         line = walker.line_of(call)
-        self.found.append(Request(method, Address.read(text), walker.m.path, line, call.start_point[1] + 1, walker.owner(line), settable))
+        place = (walker.m.path, line, walker.written_at(call)[1] + 1, walker.owner(line))
+        self.found.append(Request(method, Address.read(text), *place, settable, tuple(sorted(self._unsure))))
 
     def _opened(self, walker: _Walker, call: Node, arguments: list[Node]) -> tuple[str, str] | None:
         """(method, address) of ``x.open("GET", address)`` on an XMLHttpRequest (https://xhr.spec.whatwg.org/#the-open()-method)."""
@@ -182,7 +188,10 @@ class Requests:
         made = _unwrap(value[1].child_by_field_name("constructor"))
         if made is None or _text(made) != "XMLHttpRequest" or not self.tr.is_builtin(value[0], made):
             return None
-        return _verb(self.text(walker.m, arguments[0])), self.text(walker.m, arguments[1])
+        before, self._unsure = self._unsure, set()
+        method = _verb(self.text(walker.m, arguments[0]))
+        self._unsure = before | ({"method"} if self._unsure else set())
+        return method, self.text(walker.m, arguments[1])
 
     # -- values ----------------------------------------------------------------------------------------------------
 
@@ -206,29 +215,32 @@ class Requests:
         if bound is not None and bound[0] == "local":
             _, at, name = bound
             value = _unwrap(at.variables.get(name, (None, None))[1])
-            return (at, value) if value is not None and name not in self.tr.assigned_in(at, at.tree.root_node) else None
+            return (at, value) if value is not None and name not in at.assigned else None
         if node.type != "member_expression":
             return None
         held = self.declared(m, _unwrap(node.child_by_field_name("object")))
-        value = self._option(*held, _text(node.child_by_field_name("property"))) if held is not None else None
+        value = self.option(*held, _text(node.child_by_field_name("property"))) if held is not None else None
         return (held[0], value) if held is not None and value is not None else None
 
-    def text(self, m: Module, node: Node | None, steps: int = 0) -> str:
-        """The text an expression gives, with ANY for each part that is computed when the code runs."""
+    def text(self, m: Module, node: Node | None, steps: int = 0, beyond: Beyond | None = None) -> str:
+        """The text an expression gives, with ANY for each part that is computed when the code runs. *beyond*: what else can be read."""
         node = _unwrap(node)
         if node is None or steps > _MAX_STEPS:
             return ANY
         if node.type in ("string", "template_string"):
-            return "".join(self._piece(m, c, steps) for c in node.named_children)
+            return "".join(self._piece(m, c, steps, beyond) for c in node.named_children)
         if node.type == "binary_expression" and any(c.type == "+" for c in node.children):
-            return "".join(self.text(m, node.child_by_field_name(side), steps + 1) for side in ("left", "right"))
+            return "".join(self.text(m, node.child_by_field_name(side), steps + 1, beyond) for side in ("left", "right"))
         value = self.declared(m, node) if node.type in (*_NAMES, "member_expression") else None
-        return self.text(*value, steps + 1) if value is not None else ANY
+        if value is not None:
+            return self.text(*value, steps + 1, beyond)
+        return beyond(m, node, steps) if beyond is not None else ANY
 
-    def _piece(self, m: Module, piece: Node, steps: int) -> str:
+    def _piece(self, m: Module, piece: Node, steps: int, beyond: Beyond | None) -> str:
         if piece.type == "string_fragment":
             return _text(piece)
-        return self.text(m, piece.named_children[0], steps + 1) if piece.type == "template_substitution" and piece.named_children else ANY
+        inner = piece.named_children[0] if piece.type == "template_substitution" and piece.named_children else None
+        return self.text(m, inner, steps + 1, beyond) if inner is not None else ANY
 
     def _object(self, m: Module, value: Node | None) -> tuple[Module, Node] | None:
         """(module, object literal) that a value is, written in its place or held by a constant."""
@@ -236,7 +248,7 @@ class Requests:
         held = (m, value) if value is not None and value.type == "object" else self.declared(m, value)
         return held if held is not None and held[1].type == "object" else None
 
-    def _option(self, m: Module, options: Node | None, name: str) -> Node | None:
+    def option(self, m: Module, options: Node | None, name: str) -> Node | None:
         """The value an object literal gives a key; None when it has none, or when what it spreads may give another."""
         options = _unwrap(options)
         found = None
@@ -247,19 +259,23 @@ class Requests:
                 found = part.child_by_field_name("value")
             elif part.type == "shorthand_property_identifier" and _text(part) == name:
                 found = part
+        if options is not None and options.type == "object" and self.changes.may_differ(m, options, name):
+            self._unsure.add("address")
         return _unwrap(found)
 
     def _method(self, m: Module, options: Node | None) -> str:
         """The method the options give; GET where they give none, "ANY" where they cannot be read."""
         if options is None:
             return "GET"
+        before, self._unsure = self._unsure, set()
         held = self._object(m, options)
-        if held is None:
-            return "ANY"
-        given = self._option(*held, "method")
-        if given is not None:
-            return _verb(self.text(held[0], given))
-        return "ANY" if _is_open(held[1], "method") else "GET"
+        given = self.option(*held, "method") if held is not None else None
+        if held is None or (given is None and _is_open(held[1], "method")):
+            method = "ANY"
+        else:
+            method = _verb(self.text(held[0], given)) if given is not None else "GET"
+        self._unsure = before | ({"method"} if self._unsure else set())  # what was unsure here is not the address
+        return method
 
     def assigned(self, walker: _Walker, assignment: Node) -> None:
         """``axios.defaults.baseURL = address``: the base address of a client, set after the client was made."""
@@ -298,7 +314,7 @@ class Requests:
 
     def _given_base(self, options: tuple[Module, Node], client: Client) -> _Base | None:
         """The base address that options give; None when they give none."""
-        given = [(name, value) for name in client.base if (value := self._option(*options, name)) is not None]
+        given = [(name, value) for name in client.base if (value := self.option(*options, name)) is not None]
         if len(given) == 1:
             return self.text(options[0], given[0][1]), given[0][0] in client.resolved
         return _UNREAD if given or any(_is_open(options[1], name) for name in client.base) else None
@@ -311,7 +327,7 @@ class Requests:
                 return None
             m, value = at
             if value.type != "call_expression":
-                at = self._field(walker, value) or self.declared(m, value)
+                at = self.field_of(walker.cls(), value) or self.declared(m, value)
                 continue
             fn = _unwrap(value.child_by_field_name("function"))
             if fn is None or fn.type != "member_expression" or _text(fn.child_by_field_name("property")) not in client.makers:
@@ -332,13 +348,11 @@ class Requests:
         return None
 
     @staticmethod
-    def _field(walker: _Walker, node: Node | None) -> tuple[Module, Node] | None:
+    def field_of(c: ClassInfo | None, node: Node | None) -> tuple[Module, Node] | None:
         """(module, expression) that ``this.client`` was given where the class declares it, or in its constructor."""
-        if node is None or node.type != "member_expression" or _text(node.child_by_field_name("object")) != "this":
+        if c is None or node is None or node.type != "member_expression" or _text(node.child_by_field_name("object")) != "this":
             return None
-        c, name = walker.cls(), _text(node.child_by_field_name("property"))
-        if c is None:
-            return None
+        name = _text(node.child_by_field_name("property"))
         how, value = c.fields.get(name, ("", None))
         if how != "expr":  # its type is declared, and what it is given stands beside that
             value = c.typed[name].child_by_field_name("value") if name in c.typed else None

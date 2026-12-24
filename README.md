@@ -1,33 +1,59 @@
 # code-intel
 
-**A code knowledge graph for coding agents and the people who work with them.** It covers every function, class,
-import, call, entry point, test and dead symbol in a repository, resolved and cited to `path:line`. Agents query it
-over MCP; people read it as generated docs. It handles Python in depth, plus TypeScript/JavaScript, Go, Java and more, runs locally, and
+**A code knowledge graph for coding agents and the people who work with them.** It links functions, classes,
+imports, calls, entry points, tests and dead symbols of a repository, each cited to `path:line`; a call that it cannot place is
+left out, not guessed. Agents query it over MCP; people read it as generated docs. It handles Python in depth, plus TypeScript/JavaScript, Go, Java and more, runs locally, and
 needs no account or API key.
 
-## 30-second demo
+## Try it in a minute or two
+
+You need git and [uv](https://docs.astral.sh/uv/getting-started/installation/), which brings the right Python (3.11 to 3.13).
 
 ```bash
-pip install "git+https://github.com/anantduggal/code-intel"
-git clone --depth 1 --branch 8.1.8 https://github.com/pallets/click
-
-code-intel build --repo click --db click/.code-intel/graph.db   # parse, resolve, analyse: a few seconds
-code-intel docs  --repo click --out /tmp/click-docs              # module pages: call maps, tests, dead code, owners
-code-intel setup --repo click                                    # register the MCP server for Claude Code, Codex, Cursor
+uv tool install --python 3.13 "git+https://github.com/anantduggal/code-intel"
+export PATH="$(uv tool dir --bin):$PATH"
+git clone --branch 8.1.8 https://github.com/pallets/click
+code-intel build --repo click
 ```
 
-Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it?". It answers from `callers` and
-`impact` instead of grepping.
+The `export` line lets this terminal find `code-intel`; `uv tool update-shell` does the same for every new one. The build parses,
+resolves and analyses the repository in a few seconds. Now ask who calls a method:
+
+```console
+$ code-intel callers Context.invoke --repo click
+Callers of Method src.click.core:Context.invoke  src/click/core.py:737
+5 callers
+caller                                 ┃ kind     ┃ where                       ┃ at              ┃ via   ┃ conf
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━
+Context.forward                        │ Method   │ src/click/core.py:790       │ 807 (uncertain) │ CALLS │ 0.60
+Command.invoke                         │ Method   │ src/click/core.py:1432      │ 1443            │ CALLS │ 0.80
+MultiCommand.invoke._process_result    │ Function │ src/click/core.py:1664      │ 1666            │ CALLS │ 0.80
+make_pass_decorator.decorator.new_func │ Function │ src/click/decorators.py:76  │ 92              │ CALLS │ 0.80
+pass_meta_key.decorator.new_func       │ Function │ src/click/decorators.py:115 │ 118             │ CALLS │ 0.80
+```
+
+These are all five in click's own code. Its tests have six more, where `ctx` is a parameter without a type: a call that
+code-intel cannot place is left out, not guessed.
+
+Then give it to your coding agent, and write pages for people:
+
+```bash
+code-intel setup --repo click
+code-intel docs --repo click --out /tmp/click-docs
+```
+
+`docs` writes call maps, tests, dead code and owners into `/tmp/click-docs`. `setup` registers the MCP server for Claude Code, Codex
+and Cursor: start the agent in the folder `click`, approve the server `codeintel` when it asks, and say "who calls `Context.invoke`?" or
+"what breaks if I change it?". It can now ask `callers` and `impact` instead of grepping.
 
 ## What you get
 
 - **A resolved graph:** files, symbols, imports, calls, inheritance, type use, entry points (HTTP routes, CLI
   commands, tasks), communities, execution flows and git co-change. Each call edge records how it was resolved,
   and a call the resolver cannot place is left out rather than guessed.
-- **Precise mode:** `build --scip index.scip` lays a SCIP index's calls over the graph, site by site, where only
-  types tell the target. On the PyCG micro-benchmark, CALLS recall goes from 0.406 to 0.463 and precision from 0.887
-  to 0.877 (`eval/precise_mode.py pycg`). Without `--scip` nothing changes ([Precise mode](docs/precise-mode.md)).
-- **MCP tools for agents:** five by default (`search`, `callers`, `impact`, `context`, `cypher`), to keep tool
+- **Precise mode:** where only types tell what a call reaches, `build --scip index.scip` adds or corrects calls from what a
+  compiler-grade indexer (SCIP) has found. Without `--scip` nothing changes ([Precise mode, with its numbers](docs/precise-mode.md)).
+- **MCP tools for agents:** five by default (`search`, `callers`, `impact`, `context`, `sql`), to keep tool
   definitions small. `dead_code`, `diff_impact`, `coupling`, `trace` (call paths from A to B), `span`, `why` (the
   history behind a symbol), `tests_for` (the tests that exercise a symbol or a diff), `overview` (the shape of a
   folder, file or community), `changes` (what changed lately, in and around a symbol, file or folder) and more are
@@ -52,13 +78,14 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
 - **Companion files:** before you commit, `code-intel companions` lists up to three tracked files that often change
   with your staged paths or have similar filenames, each shared change with the commit to inspect. Pass paths to ask
   before staging. It needs only local git, no graph ([Companion files](docs/companions.md)).
-- **See it:** `code-intel explore` opens a 3D map of the graph in the browser. You can drill into a community, search
-  a name, and overlay a symbol's blast radius, the dead code, or what a diff changes and may break: your uncommitted
-  work, or any ref such as `main...HEAD` ([Graph explorer](docs/explorer.md)).
+- **See it:** `code-intel explore` draws the project in the browser: what it is made of, what hangs on what, and in red what can
+  break if you change a function, what a diff touches (your uncommitted work, or any ref such as `main...HEAD`), or the dead
+  code ([Graph explorer](docs/explorer.md)).
 - **Semantic search on your machine:** with an open model, `search` also finds code from a description whose words
   are not in the code. No API key, and no network at build or query time:
-  `pip install 'fastembed>=0.10,<0.11' && code-intel models pull`. On click, concept recall@10 goes from 0.800 to
-  1.000 (`eval/retrieval/run.py`; [Local embeddings](docs/local-embeddings.md)).
+  see [Install](#install). The right code is among the first ten answers for 30 of 30 written questions about click (24 without it),
+  28 of 30 about rich (24) and 22 of 28 about code-intel (17); its settings were chosen on these questions,
+  so expect somewhat less on other code (`eval/retrieval/run.py`; [Local embeddings](docs/local-embeddings.md)).
 - **Frameworks:** plug-ins for FastAPI, Flask, Django, Celery, Click/Typer, pytest, Temporal, Ray, Alembic and more,
   and for Express-style routers, NestJS and Next.js in a `--frontend` repository, turn each route into an `Endpoint`
   node linked to its handler, and mark the code a framework calls for you
@@ -66,7 +93,7 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   ([Frameworks](docs/frameworks.md)).
 - **Fresh:** every build publishes a new graph revision atomically. A failed build leaves the last one current, and
   running servers switch to a new revision on their next request, with no restart. `--incremental` rebuilds only
-  what changed. `code-intel status` shows how far the graph is behind HEAD, and with `--max-lag` it fails a CI job
+  what changed, and a question does that first when Python, TypeScript or JavaScript has changed, whether you ask on the command line, an agent asks the server, or you use the explorer. `code-intel status` shows how far the graph is behind HEAD, and with `--max-lag` it fails a CI job
   when the graph falls too far behind. `code-intel check` validates graph invariants
   ([Keeping the graph fresh](docs/freshness.md)).
 - **General:** a plug-in per language (`code-intel languages` lists them and how deep each goes), `.code-intel.toml` for excludes and
@@ -91,10 +118,22 @@ Measured by `python eval/doc_numbers.py` at code-intel `9146e9e12` on Linux x86_
 
 ## Install
 
+With [uv](https://docs.astral.sh/uv/getting-started/installation/), which brings the right Python. It puts `code-intel` into a folder of its own programs; if your
+terminal does not find it there, `uv tool update-shell` puts that folder on the path of every new terminal:
+
 ```bash
-pip install "git+https://github.com/anantduggal/code-intel"   # core: build, docs, serve, every structural tool
-pip install 'fastembed>=0.10,<0.11' && code-intel models pull   # + semantic search on your machine (Python 3.11-3.12)
+uv tool install --python 3.13 "git+https://github.com/anantduggal/code-intel"
 ```
+
+That is the core: build, docs, serve and every structural tool. Or with semantic search on your machine. The first build after it takes longer, because every symbol is embedded once:
+
+```bash
+uv tool install --force --python 3.13 --with 'fastembed>=0.10,<0.11' "git+https://github.com/anantduggal/code-intel"
+code-intel models pull
+```
+
+With pip, in an environment of its own, under Python 3.11 to 3.13: `python3 -m venv .venv && .venv/bin/pip install "git+https://github.com/anantduggal/code-intel"`, then
+`.venv/bin/code-intel` in place of `code-intel`.
 
 Extras are optional and the core needs none of them: `embeddings` (semantic search with Gemini instead, which needs a
 cloud key), `synthesis` (LLM feature docs), `intent` (commits, PRs, issues and design docs as a "why" layer), `all`.
@@ -103,9 +142,13 @@ Docker: `docker build --target builder -t code-intel:builder .`.
 
 ## Use it from an agent
 
+In your repository:
+
 ```bash
-code-intel setup            # Claude Code, Codex and Cursor; --agents claude to pick, --dry-run to preview
+code-intel setup
 ```
+
+That is for Claude Code, Codex and Cursor; `--agents claude` picks one, and `--dry-run` shows first what it would write.
 
 `setup` registers the stdio MCP server in `.mcp.json`, `.codex/config.toml` (Codex reads it for trusted projects)
 and `.cursor/mcp.json`. It also writes a short managed block of trigger rules into `CLAUDE.md`, `AGENTS.md` and
@@ -113,23 +156,25 @@ and `.cursor/mcp.json`. It also writes a short managed block of trigger rules in
 rewritten, so re-running is safe, and `code-intel setup --remove` takes it all out. Where `.claude`, `.codex` or
 `.cursor` is a link to another folder, the entry is written there.
 
-Any other MCP client can start the server itself: `python -P -m code_intel.mcp.server --db /abs/path/.code-intel/graph.db`.
-Over HTTP, `code-intel serve --db .code-intel/graph.db` binds localhost and opens the graph read-only, and
+Any other MCP client can start the same server: give it the `command` and the `args` that `setup` has written into `.mcp.json`,
+with the full path of the graph after `--db`. Keep its name, `codeintel`: the review's agents look for its tools under it.
+Over HTTP, `code-intel serve` binds localhost and opens the graph read-only, and
 `--token` requires a bearer token.
 
 ## MCP server
 
-The default surface is five tools, so an agent loads about 1.1k tokens of tool definitions rather than about 4k.
+The default surface is six tools, so an agent loads about 1.1k tokens of tool definitions rather than about 4k.
 Each core tool takes a symbol name or an id. Each answers in plain text, or fails with `isError` and a `status`:
 `not_found`, `ambiguous_id` (with `candidates`), `index_missing`, `rejected`, `bad_input` or `bad_ref`.
 
 | Tool | Description |
 |------|-------------|
 | `search` | Where is X defined or handled? Exact names first, then literal strings, then BM25 (and semantic, with [local embeddings](docs/local-embeddings.md)). A pasted issue, traceback or long question works too ([docs](docs/issue-search.md)) |
-| `callers` | Who calls X? Direct callers with file:line |
-| `context` | Tell me about X: signature, docstring, callers, callees (`include` for more) |
+| `explain` | How does X work? In your own words ("messages and bells"): the way through it in one answer, function by function, with the code |
+| `callers` | Who calls X? Every direct user that the graph has, with its line of code, and every other line in the files that names X: no text search is needed after it |
+| `context` | Tell me about X, or X, Y, Z: the code as the file is now, callers, callees (`include` for more) |
 | `impact` | What breaks if I change X? Ranked production callers by file, plus the tests to run |
-| `cypher` | Any other question about the graph: read-only Cypher (MATCH ... RETURN only) |
+| `sql` | Any other question about the graph: one read-only SELECT |
 
 More tools are opt-in. Set `CODE_INTEL_TOOLS=all`, or name some, e.g. `CODE_INTEL_TOOLS=core,dead_code,coupling`.
 These keep the optional `scope` parameter (`fe` / `be` / null).
@@ -147,7 +192,7 @@ These keep the optional `scope` parameter (`fe` / `be` / null).
 | `why` | Why is this code like this? The commits, PRs, issues and stated reasons behind a symbol's current lines, from local git history ([docs](docs/why.md)) |
 | `overview` | What is this part of the codebase? A folder's, file's or community's entry points, hubs, dependencies both ways and packages, counted from the graph ([docs](docs/overview.md)) |
 | `changes` | What changed in and around a symbol, a file or a folder since a date or a ref: the commits (PRs and reasons), the symbols changed with lines added and removed, and a symbol's callers and callees that changed too ([docs](docs/changes.md)) |
-| `tests_for` | Which tests exercise this? The tests that reach a symbol, a file or a diff, closest first, with the pytest / go test / cargo test / vitest command that runs them ([docs](docs/tests-for.md)) |
+| `tests_for` | Which tests exercise this? The tests that reach a symbol, a file or a diff, closest first, with the pytest / go test / cargo test command that runs them, in JavaScript and TypeScript the project's own ([docs](docs/tests-for.md)) |
 | `review_skills` | Which review skills apply to this change? The skills whose triggers fire on a ref, with where and why, one line each ([docs](docs/review.md)) |
 | `review_skill` | What does a review skill check? One skill's checks and the views it reads ([docs](docs/review.md)) |
 | `review_view` | What does a view show for this symbol? One view of one symbol of the change, by the review's fact ids ([docs](docs/review.md)) |
@@ -185,4 +230,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Run the tests with `uv run --extra dev p
 
 ## License
 
-MIT
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE): free for everyone except Anthropic. You can use code-intel with any agent you
+like, Claude Code included. What was published before this change stays under MIT.

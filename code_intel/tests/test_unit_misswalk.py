@@ -8,6 +8,8 @@ import pytest
 
 from eval.review import unit_misswalk as uw
 
+pytestmark = pytest.mark.measuring
+
 GOLD = {"id": "g", "path": "shop/cart.py", "start": 40, "end": 42}
 
 

@@ -14,6 +14,7 @@ from pathlib import Path
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.languages.of_file import LANGUAGE, language_of, suffix
 from pipeline.scan import tracked_files
 
 DEFAULT_EXTENSIONS: frozenset[str] = frozenset(
@@ -37,13 +38,6 @@ DEFAULT_NAMES: frozenset[str] = frozenset(
         ".env.example",
     }
 )
-
-
-def suffix(path: str) -> str:
-    """``PurePath(path).suffix``, for a list of every file: without an object for each one."""
-    name = path.rpartition("/")[2]
-    dot = name.rfind(".")
-    return name[dot:] if 0 < dot < len(name) - 1 else ""
 
 
 def is_walked(path: str, extensions: AbstractSet[str], names: AbstractSet[str] = DEFAULT_NAMES) -> bool:
@@ -76,6 +70,7 @@ def walk_repo(
     files: list[str] | None = None,
     path_filter: Callable[[str], bool] | None = None,
     counted: Mapping[str, tuple[int, int]] | None = None,
+    language: Callable[[str], str | None] | None = None,
 ) -> KnowledgeGraph:
     """Walk a git repository and build a KnowledgeGraph of File/Folder nodes.
 
@@ -88,6 +83,8 @@ def walk_repo(
         files: Tracked files already listed by ``pipeline.scan`` (skips the ``git ls-files`` call).
         path_filter: Predicate on repo-relative paths; files it rejects are left out.
         counted: Size and number of lines of files that did not change since: these are not opened.
+        language: The language of a file without an ending (:func:`pipeline.languages.of_file.language_of`); a File node is made for
+            one that has any. Defaults to those of all plug-ins.
 
     Returns:
         A :class:`KnowledgeGraph` populated with File and Folder nodes
@@ -106,8 +103,13 @@ def walk_repo(
         files = tracked_files(repo_path)
     all_tracked = files if path_filter is None else [f for f in files if path_filter(f)]
 
-    # 2. Filter by extension or exact name
-    matched_files = [f for f in all_tracked if is_walked(f, extensions, names)]
+    # 2. Filter by extension or exact name, and the programs without an ending
+    if language is None:
+        from pipeline.languages import load_plugins  # the plug-ins import this module
+
+        language = language_of(repo_path, load_plugins())
+    programs = {f: found for f in all_tracked if (found := language(f)) is not None}
+    matched_files = [f for f in all_tracked if f in programs or is_walked(f, extensions, names)]
 
     # 3. Build pruned folder set (only folders containing matched files)
     folders: set[str] = set()
@@ -152,6 +154,7 @@ def walk_repo(
                 file_path=file_path,
                 size_bytes=size_bytes,
                 line_count=line_count,
+                metadata={LANGUAGE: programs[file_path]} if file_path in programs else None,
             )
         )
 

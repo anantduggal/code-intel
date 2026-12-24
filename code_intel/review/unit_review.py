@@ -57,6 +57,8 @@ from code_intel.review.cited import sides
 from code_intel.review.linemap import Diff, FileDiff, git_diff
 from code_intel.review.model import Report
 from code_intel.review.package_contracts import Packages, called
+from code_intel.review.py_names import defers_annotations
+from pipeline.languages.of_file import is_python_text
 
 if TYPE_CHECKING:
     from code_intel.review.peers import Peers
@@ -268,7 +270,7 @@ def cut_units(diff: Diff, old: Reader, new: Reader) -> Units:
 
 def _not_reviewed(fd: FileDiff, new: Reader) -> str:
     path = fd.new_path or fd.old_path or ""
-    if not path.endswith(".py"):
+    if not is_python_text(path, "\n".join(new(fd.new_path)[:1]) if fd.new_path else ""):
         return "not a Python file"
     if is_test_path(path):
         return "a test file: its tests are items of the units they reach"
@@ -578,7 +580,7 @@ def _placement(tree: ast.Module, scope: str) -> _Placement:
     body = tree.body
     for name in filter(None, scope.split(".")):
         body = next((n.body for n in body if isinstance(n, ast.ClassDef) and n.name == name), [])
-    lazy = _defers_annotations(tree)
+    lazy = defers_annotations(tree)
     seen: set[str] = set()
     above: dict[tuple[str, int], frozenset[str]] = {}
     copies: Counter[str] = Counter()
@@ -624,13 +626,6 @@ def _annotations(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.expr]:
     a = fn.args
     params = [*a.posonlyargs, *a.args, *filter(None, [a.vararg]), *a.kwonlyargs, *filter(None, [a.kwarg])]
     return [x for x in (*(p.annotation for p in params), fn.returns) if x is not None]
-
-
-def _defers_annotations(tree: ast.Module) -> bool:
-    """Whether the module has ``from __future__ import annotations``: its annotations are then never run."""
-    return any(
-        isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names) for n in tree.body
-    )
 
 
 def _code(text: str) -> bool:

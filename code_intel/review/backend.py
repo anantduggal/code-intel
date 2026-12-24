@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote, urlsplit
 
+from code_intel.extras import EXTRA_PACKAGES, how_to_add
 from code_intel.review import folder_tools
 from code_intel.review.price import Reply, Use, counted
 from code_intel.review.scratch import ScratchDir
@@ -53,6 +54,11 @@ ISOLATION_ENV = {
     "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
 }
+#: The CLI writes each prompt to a cache: with an API key for five minutes, at 1.25 times the input price, with a claude.ai login for an
+#: hour, at twice that price (https://code.claude.com/docs/en/prompt-caching). No later call has the prompt of a call with one turn, so
+#: nothing reads what it would write; more turns follow each other in seconds, so five minutes are enough for them.
+ONE_TURN_ENV = {"DISABLE_PROMPT_CACHING": "1"}
+MORE_TURNS_ENV = {"FORCE_PROMPT_CACHING_5M": "1"}
 CLI_TIMEOUT = 900  # seconds for one answer
 
 
@@ -187,7 +193,8 @@ def pick(name: str) -> tuple[str, Complete]:
     cli = shutil.which("claude") is not None
     if name == "api" or (name == "auto" and api):
         if not api:
-            raise NoBackend("the api backend needs ANTHROPIC_API_KEY and the anthropic package (code-intel[synthesis])")
+            package = "" if find_spec("anthropic") else f" and the anthropic package: {how_to_add(*EXTRA_PACKAGES['synthesis'])}"
+            raise NoBackend(f"the api backend needs ANTHROPIC_API_KEY{package}")
         return "api", api_complete
     if name == "claude" or (name == "auto" and cli):
         if not cli:
@@ -306,9 +313,8 @@ def _claude(prompt: str, model: str, cwd: str, *, turns: int, tools: str, timeou
         "--permission-mode",
         "dontAsk",
     ]
-    proc = subprocess.run(
-        argv, input=prompt, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=os.environ | ISOLATION_ENV, check=False
-    )
+    env = os.environ | ISOLATION_ENV | (ONE_TURN_ENV if turns == 1 else MORE_TURNS_ENV)
+    proc = subprocess.run(argv, input=prompt, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env, check=False)
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
@@ -859,12 +865,15 @@ def _no_answer(proc: subprocess.CompletedProcess[str]) -> RuntimeError:
     return NoBackend(f"codex gave no answer, and there is no login in its auth.json: {LOG_IN}")
 
 
-def pick_codex(repo: Path, sha: str, into: Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> tuple[str, Complete]:
-    """``(backend name, complete)`` for ``codex``, reading *repo* at *sha* (:func:`head_of`). *into*: a folder for what that needs."""
+def pick_codex(
+    repo: Path, sha: str, into: Path, *, note: bool = True, graph_tools: GraphTools | None = None, head: folder_tools.Head | None = None
+) -> tuple[str, Complete]:
+    """``(backend name, complete)`` for ``codex``, reading *repo* at *sha* (:func:`head_of`). *into*: a folder for what that needs.
+    *head*: what :func:`head_of` gave, when the caller reads it, too."""
     if shutil.which("codex") is None:
         raise NoBackend("the codex backend needs the codex CLI on PATH")
     folder = export_tree(repo, sha, into) if exec_bin() else None  # code runs in files
-    return "codex", codex_review_complete(folder or head_of(repo, sha, into), note=note, graph_tools=graph_tools)
+    return "codex", codex_review_complete(folder or head or head_of(repo, sha, into), note=note, graph_tools=graph_tools)
 
 
 def codex_review_complete(files: folder_tools.Head | Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> Complete:

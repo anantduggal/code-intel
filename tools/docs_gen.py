@@ -179,10 +179,11 @@ SHOP_PAGE = ROOT / "docs" / "terminal.md"  # the files of its worked example are
 #: One call per core tool on that repository. The MCP page shows each call and the reply a server gives to it.
 TOOL_EXAMPLES: dict[str, dict[str, object]] = {
     "search": {"query": "format a price", "kinds": ["Function", "Method"]},
+    "explain": {"topic": "how do discounts work"},
     "callers": {"symbol": "Cart.add_item"},
     "impact": {"symbol": "Cart.add_item"},
     "context": {"symbol": "Cart"},
-    "cypher": {"query": "MATCH (n:CodeNode) WHERE n.kind = 'Function' RETURN n.name, n.file_path ORDER BY n.name"},
+    "sql": {"query": "SELECT name, file_path FROM CodeNode WHERE kind = 'Function' ORDER BY name"},
 }
 _FIXED_AUTHOR = {
     **{f"GIT_{who}_NAME": "Dana Shop" for who in ("AUTHOR", "COMMITTER")},

@@ -21,6 +21,7 @@ class NodeKind(_Stored):
     CLASS = "Class"
     METHOD = "Method"
     CONSTANT = "Constant"
+    FIELD = "Field"  # of a class, a struct, an interface; `ASIDE_KINDS`
     INTERFACE = "Interface"
     TYPE_ALIAS = "TypeAlias"
     ENUM = "Enum"
@@ -36,7 +37,8 @@ class NodeKind(_Stored):
     API_CALL = "APICall"
 
 
-#: What source code defines and a person asks for by name. Every other kind is a file, a folder or made by an analysis.
+#: What source code defines and a person asks for by name. Every other kind is a file, a folder, made by an analysis, or one of
+#: `ASIDE_KINDS`.
 DEFINITION_KINDS = frozenset(
     {
         NodeKind.FUNCTION,
@@ -57,6 +59,9 @@ SCOPE_KINDS = DEFINITION_KINDS - {NodeKind.CONSTANT}
 #: The confidence of a link that only may be: an override, one of several imports or definitions of a name.
 MAY_RUN = 0.6
 
+#: In the metadata of a Python method that each of its definitions keeps for type checkers alone (``if TYPE_CHECKING:``).
+TYPING_ONLY = "typing_only"
+
 #: ``resolution_tier`` of the CALLS edge from a class to the constructor that building it runs.
 CONSTRUCTOR_INIT = "constructor_init"
 
@@ -67,6 +72,10 @@ UNLISTED_CLIENTS = "unlisted_clients"
 SET_BASES = "set_bases"
 #: Its path inside the package it belongs to, for a TypeScript file of a package that is not the root's.
 INSIDE = "inside"
+#: What the file loads by a path that is not written out, or imports without that it leads to a file (pipeline/languages/ts_loads.py).
+LOADS = "loads"
+#: The paths of the project that the file gives to packages (pipeline/languages/ts_given.py).
+GIVEN = "given"
 
 
 class EdgeType(_Stored):
@@ -87,7 +96,15 @@ class EdgeType(_Stored):
     RENDERS = "RENDERS"
     USES_HOOK = "USES_HOOK"
     CALLS_ENDPOINT = "CALLS_ENDPOINT"
+    READS = "READS"  # takes the value of a field
+    WRITES = "WRITES"  # sets a field, a constant or a variable of a module
 
+
+#: What is in the graph for one question only: these symbols, and the edges that lead to them. No search, no list of members, no
+#: callers, no group and no dead code meets them. So such a symbol has no other edge: a field has no DEFINES edge from its class
+#: (its metadata ``owner`` names it). A further kind goes in here with its edges, and nowhere else.
+ASIDE_KINDS = frozenset({NodeKind.FIELD})
+ASIDE_EDGES = (EdgeType.READS, EdgeType.WRITES)
 
 #: The edges whose source runs its target: a call, a component it renders, a hook it uses. What has any other edge only refers
 #: to the target (passes it on, extends it, imports it).
@@ -302,6 +319,9 @@ TYPE_WRAPPERS: frozenset[str] = frozenset(
 # ---------------------------------------------------------------------------
 # Dead code detection constants -- used by pipeline/dead_code.py
 # ---------------------------------------------------------------------------
+
+#: The functions of a module that Python itself calls (PEP 562).
+MODULE_HOOKS: frozenset[str] = frozenset({"__getattr__", "__dir__"})
 
 DUNDER_METHODS: frozenset[str] = frozenset(
     {

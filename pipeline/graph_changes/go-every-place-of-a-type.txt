@@ -1,0 +1,2 @@
+In Go a link to a type has every line of its user that names it (`places`), and each place that hands a value over as an interface has
+a link of its own; both had the place of the first alone.

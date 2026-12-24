@@ -1,0 +1,2 @@
+In Go a type assertion or a case of a type switch with an interface has no link to the methods that the value's own interface asks for, but a possible
+one to those that both ask for.

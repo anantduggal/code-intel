@@ -83,6 +83,11 @@ class Head:
     def git(self, *args: str, ok: tuple[int, ...] = (0,)) -> str:
         return run_git(self.repo, *args, timeout=SEARCH_TIMEOUT_S, ok=ok, more_env=self.env())
 
+    def read(self, path: str) -> bytes | None:
+        """The file at *path* as it is; None when there is none."""
+        held = _held(self).get(path)
+        return run_git_bytes(self.repo, "cat-file", "blob", held[1], timeout=SEARCH_TIMEOUT_S, more_env=self.env()) if held else None
+
     def content(self, oid: str) -> str:
         said = run_git_bytes(self.repo, "cat-file", "blob", oid, timeout=SEARCH_TIMEOUT_S, more_env=self.env())
         return said.decode(errors="replace")

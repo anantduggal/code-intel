@@ -1,8 +1,7 @@
 name: Tests
 
 on:
-  push:
-    branches: [main]
+  workflow_call:
   pull_request:
   workflow_dispatch:
 
@@ -56,7 +55,7 @@ jobs:
   page:
     # The explorer's page lies in the repository as it was built, so that code-intel needs no Node to be installed. Whoever
     # changes its source builds it again and commits both; this job makes the same files or says that they are missing.
-    # A change without the page ends after the first question. The question is a step and no `if:` on the job: GitHub calls
+    # A PR without the page ends after the first question. The question is a step and no `if:` on the job: GitHub calls
     # a job that it leaves out "skipped", and a release counts a run only when each of its jobs ended with "success".
     name: explorer page (tests, built from its source)
     runs-on: ubuntu-latest
@@ -69,11 +68,11 @@ jobs:
 
       - name: Is the page in this change?
         id: page
-        # A push is main itself, which has nothing to be compared with: the page is always built there.
+        # A candidate can supply the result for main, so both must build and test the page.
         run: |
           files=(:/code_intel/explorer/frontend :/code_intel/explorer/static :/.github/workflows/test.yml)
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
-            changed="a push to main"
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            changed="full run"
           else
             git fetch --quiet --depth=1 origin main
             changed=$(git diff --name-only FETCH_HEAD HEAD -- "${files[@]}")
@@ -114,7 +113,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python: ["3.11", "3.12", "3.13"]
+        python: >-
+          ${{ fromJSON(github.event_name == 'pull_request' &&
+              github.event.pull_request.user.login == github.repository_owner &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              '["3.13"]' || '["3.11", "3.12", "3.13"]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -132,7 +135,7 @@ jobs:
         # guard fails any test that changes the environment, by name.
         env:
           UV_NO_SYNC: "1"
-        run: uv run --python ${{ matrix.python }} python -m pytest -q -n auto code_intel/tests
+        run: uv run --python ${{ matrix.python }} python -m pytest -q -n auto --durations=60 --durations-min=0.5 code_intel/tests
 
   dogfood:
     # code-intel on its own repository (eval/dogfood.py): full build + `code-intel check` (fails on any violation). On a

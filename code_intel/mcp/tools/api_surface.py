@@ -17,7 +17,7 @@ from typing import Any, cast
 from mcp.server.fastmcp import FastMCP
 
 from code_intel.constants import UNLISTED_CLIENTS, EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import LINKS, GraphStore, among, by_place
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import api_surface_hints
 from code_intel.mcp.scope import SCOPE_VALUES, ScopeType, build_scope_clause
@@ -35,25 +35,25 @@ def _build_path_match_clause(
     node_alias: str,
     param_name: str,
 ) -> tuple[str, dict[str, str]]:
-    """Build Cypher WHERE clause for path matching against node.name.
+    """Build the condition for path matching against node.name.
 
-    Node names store ``"METHOD /v1/path"`` format, so we use CONTAINS
-    on the path portion to match regardless of HTTP method.
+    Node names store ``"METHOD /v1/path"`` format, so the path
+    portion is looked for anywhere in it, to match regardless of HTTP method.
 
-    CONTAINS already matches anywhere in the name, so trailing ``*`` add
+    It already matches anywhere in the name, so trailing ``*`` add
     nothing and are dropped: ``"/v1/invoice*"`` asks what ``"/v1/invoice"``
     asks, and a bare ``"*"`` matches every name. A ``*`` elsewhere in the
     path is matched literally.
 
     Args:
         path: URL path, optionally with trailing ``*`` (see above).
-        node_alias: Cypher node alias (e.g. ``"ep"``).
-        param_name: Cypher parameter name for the match value.
+        node_alias: What the query calls the node (e.g. ``"b"``).
+        param_name: Parameter name for the match value.
 
     Returns:
         Tuple of (clause_string, params_dict).
     """
-    return (f"{node_alias}.name CONTAINS ${param_name}", {param_name: path.rstrip("*")})
+    return (f"instr({node_alias}.name, :{param_name}) > 0", {param_name: path.rstrip("*")})
 
 
 def _names_file(module: str, file_path: str) -> bool:
@@ -152,14 +152,14 @@ def _format_unlisted(unlisted: dict[str, dict[str, int]]) -> str:
 
 def register_api_surface_tool(
     mcp: FastMCP,
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     staleness_header: str,
 ) -> None:
     """Register the api_surface tool on the given MCP server.
 
     Args:
         mcp: The FastMCP server instance.
-        adapter: KuzuAdapter for Cypher graph queries.
+        adapter: The stored graph.
         staleness_header: Pre-computed staleness warning string.
     """
 
@@ -221,7 +221,7 @@ class _Surface:
     unlisted: dict[str, dict[str, int]] = field(default_factory=dict)  # package not known as a client -> file -> calls
 
 
-def _path_surface(adapter: KuzuAdapter, path: str, scope: ScopeType) -> _Surface:
+def _path_surface(adapter: GraphStore, path: str, scope: ScopeType) -> _Surface:
     """The BE endpoints whose name contains ``path`` (in ``scope``, at most ``_MAX_ENDPOINTS``), the FE calls that reach
     them, the FE calls whose name contains ``path`` (in any repo) that reach none of those endpoints, and the endpoints
     no FE call reaches. A call to an endpoint outside the scope or past the cap counts as unmatched; so does every call
@@ -236,35 +236,33 @@ def _path_surface(adapter: KuzuAdapter, path: str, scope: ScopeType) -> _Surface
     return surface
 
 
-def _endpoints_matching(adapter: KuzuAdapter, path: str, scope: ScopeType) -> list[dict[str, Any]]:
+def _endpoints_matching(adapter: GraphStore, path: str, scope: ScopeType) -> list[dict[str, Any]]:
     """At most ``_MAX_ENDPOINTS`` Endpoint nodes. A failed query raises ``_QueryFailed`` (an error reply); a row of the
     wrong width raises out of the tool, as it always has."""
-    match_clause, match_params = _build_path_match_clause(path, "ep", "path_match")
-    scope_clause, scope_params = build_scope_clause("ep", scope, param_name="scope_ep")
-    cypher = (
-        f"MATCH (ep:CodeNode) WHERE ep.kind = '{NodeKind.ENDPOINT.value}' "
-        f"AND {match_clause}{scope_clause} "
-        f"RETURN ep.id, ep.name, ep.file_path, ep.start_line ORDER BY ep.file_path, ep.start_line, ep.id LIMIT {_MAX_ENDPOINTS}"
+    match_clause, match_params = _build_path_match_clause(path, "n", "path_match")
+    scope_clause, scope_params = build_scope_clause("n", scope, param_name="scope_ep")
+    sql = (
+        f"SELECT n.id, n.name, n.file_path, n.start_line FROM CodeNode n WHERE n.kind = '{NodeKind.ENDPOINT.value}' "
+        f"AND {match_clause}{scope_clause} ORDER BY {by_place('n')} LIMIT {_MAX_ENDPOINTS}"
     )
     try:
-        rows = adapter.query(cypher, {**match_params, **scope_params})
+        rows = adapter.query(sql, {**match_params, **scope_params})
     except Exception:
         logger.exception("Failed to query endpoints for path=%s", path)
         raise _QueryFailed(f"Error: Failed to query endpoints for path '{path}'.") from None
     return [{"id": ep_id, "name": name, "file_path": fp, "start_line": line} for ep_id, name, fp, line in rows]
 
 
-def _add_fe_callers(adapter: KuzuAdapter, endpoint_ids: list[str], callers: dict[str, list[dict[str, Any]]]) -> set[str]:
+def _add_fe_callers(adapter: GraphStore, endpoint_ids: list[str], callers: dict[str, list[dict[str, Any]]]) -> set[str]:
     """Add each endpoint's FE callers (CALLS_ENDPOINT) to ``callers``, and return the ids of those calls. If the query
     fails partway, the callers added so far stay, and no call counts as reaching an endpoint."""
-    cypher = (
-        "MATCH (api:CodeNode)-[r:CodeRelation]->(ep:CodeNode) "
-        f"WHERE ep.id IN $ep_ids AND r.type = '{EdgeType.CALLS_ENDPOINT.value}' "
-        "RETURN api.id, api.name, api.file_path, api.start_line, ep.id"
+    sql = (
+        f"SELECT a.id, a.name, a.file_path, a.start_line, b.id FROM {LINKS} "
+        f"WHERE b.id {among('ep_ids')} AND r.type = '{EdgeType.CALLS_ENDPOINT.value}' ORDER BY {by_place('a')}"
     )
     called: set[str] = set()
     try:
-        for api_id, name, fp, line, ep_id in adapter.query(cypher, {"ep_ids": endpoint_ids}):
+        for api_id, name, fp, line, ep_id in adapter.query(sql, {"ep_ids": endpoint_ids}):
             callers.setdefault(ep_id, []).append({"name": name, "file_path": fp, "start_line": line})
             called.add(api_id)
     except Exception:
@@ -273,18 +271,17 @@ def _add_fe_callers(adapter: KuzuAdapter, endpoint_ids: list[str], callers: dict
     return called
 
 
-def _fe_calls_not_in(adapter: KuzuAdapter, path: str, called: set[str]) -> list[dict[str, Any]]:
+def _fe_calls_not_in(adapter: GraphStore, path: str, called: set[str]) -> list[dict[str, Any]]:
     """The APICall nodes whose name contains ``path`` and that are not in ``called``. A failed query is logged; the
     calls found before it stay."""
-    match_clause, match_params = _build_path_match_clause(path, "api", "api_path_match")
-    cypher = (
-        f"MATCH (api:CodeNode) WHERE api.kind = '{NodeKind.API_CALL.value}' "
-        f"AND {match_clause} "
-        "RETURN api.id, api.name, api.file_path, api.start_line"
+    match_clause, match_params = _build_path_match_clause(path, "n", "api_path_match")
+    sql = (
+        f"SELECT n.id, n.name, n.file_path, n.start_line FROM CodeNode n WHERE n.kind = '{NodeKind.API_CALL.value}' AND {match_clause} "
+        f"ORDER BY {by_place('n')}"
     )
     unmatched: list[dict[str, Any]] = []
     try:
-        for api_id, name, fp, line in adapter.query(cypher, match_params):
+        for api_id, name, fp, line in adapter.query(sql, match_params):
             if api_id not in called:
                 unmatched.append({"name": name, "file_path": fp, "start_line": line})
     except Exception:
@@ -292,16 +289,16 @@ def _fe_calls_not_in(adapter: KuzuAdapter, path: str, called: set[str]) -> list[
     return unmatched
 
 
-def _unlisted_clients(adapter: KuzuAdapter, module: str | None = None) -> dict[str, dict[str, int]]:
+def _unlisted_clients(adapter: GraphStore, module: str | None = None) -> dict[str, dict[str, int]]:
     """Package -> file -> calls, for the packages that are given an address but are not known as clients: in the files
     that ``module`` names, or in all. A failed query is logged; what was read before it stays."""
-    cypher = (
-        f"MATCH (f:CodeNode) WHERE f.kind = '{NodeKind.FILE.value}' AND f.metadata CONTAINS '\"{UNLISTED_CLIENTS}\"' "
-        "RETURN f.file_path, f.metadata"
+    sql = (
+        f"SELECT file_path, metadata FROM CodeNode WHERE kind = '{NodeKind.FILE.value}' "
+        f"AND instr(metadata, '\"{UNLISTED_CLIENTS}\"') > 0"
     )
     unlisted: dict[str, dict[str, int]] = {}
     try:
-        for fp, metadata in adapter.query(cypher, {}):
+        for fp, metadata in adapter.query(sql, {}):
             if module is None or _names_file(module, fp):
                 for package, calls in json.loads(metadata)[UNLISTED_CLIENTS].items():
                     unlisted.setdefault(package, {})[fp] = calls
@@ -310,7 +307,7 @@ def _unlisted_clients(adapter: KuzuAdapter, module: str | None = None) -> dict[s
     return unlisted
 
 
-def _module_surface(adapter: KuzuAdapter, module: str, scope: ScopeType) -> _Surface:
+def _module_surface(adapter: GraphStore, module: str, scope: ScopeType) -> _Surface:
     """The APICall nodes in the files that ``module`` names, the endpoints (in ``scope``) they reach, and the calls that
     reach none. A module question has no "uncalled endpoints": it starts from the calls."""
     ids, calls = _module_calls(adapter, module)
@@ -322,16 +319,15 @@ def _module_surface(adapter: KuzuAdapter, module: str, scope: ScopeType) -> _Sur
     return surface
 
 
-def _module_calls(adapter: KuzuAdapter, module: str) -> tuple[list[str], dict[str, dict[str, Any]]]:
+def _module_calls(adapter: GraphStore, module: str) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """The module's APICall ids as returned (repeats kept), and each id's call. A failed query raises ``_QueryFailed``
     (an error reply); a row of the wrong width raises out of the tool, as it always has."""
-    cypher = (
-        f"MATCH (api:CodeNode) WHERE api.kind = '{NodeKind.API_CALL.value}' "
-        "AND api.file_path CONTAINS $module "
-        "RETURN api.id, api.name, api.file_path, api.start_line"
+    sql = (
+        f"SELECT id, name, file_path, start_line FROM CodeNode WHERE kind = '{NodeKind.API_CALL.value}' "
+        f"AND instr(file_path, :module) > 0 ORDER BY {by_place()}"
     )
     try:
-        rows = [row for row in adapter.query(cypher, {"module": module.strip("/")}) if _names_file(module, row[2])]
+        rows = [row for row in adapter.query(sql, {"module": module.strip("/")}) if _names_file(module, row[2])]
     except Exception:
         logger.exception("Failed to query API calls in module=%s", module)
         raise _QueryFailed(f"Error: Failed to query API calls in module '{module}'.") from None
@@ -341,7 +337,7 @@ def _module_calls(adapter: KuzuAdapter, module: str) -> tuple[list[str], dict[st
 
 
 def _add_endpoint_targets(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     module: str,
     ids: list[str],
     calls: dict[str, dict[str, Any]],
@@ -350,17 +346,16 @@ def _add_endpoint_targets(
 ) -> set[str]:
     """Add the endpoints the calls reach (each once, in the order first reached) and their callers to ``surface``, and
     return the ids of the calls that reach one. If the query fails partway, what was added so far stays."""
-    scope_clause, scope_params = build_scope_clause("ep", scope, param_name="scope_m")
-    cypher = (
-        "MATCH (api:CodeNode)-[r:CodeRelation]->(ep:CodeNode) "
-        f"WHERE api.id IN $api_ids AND r.type = '{EdgeType.CALLS_ENDPOINT.value}'"
-        f"{scope_clause} "
-        "RETURN api.id, ep.id, ep.name, ep.file_path, ep.start_line"
+    scope_clause, scope_params = build_scope_clause("b", scope, param_name="scope_m")
+    sql = (
+        f"SELECT a.id, b.id, b.name, b.file_path, b.start_line FROM {LINKS} "
+        f"WHERE a.id {among('api_ids')} AND r.type = '{EdgeType.CALLS_ENDPOINT.value}'{scope_clause} "
+        f"ORDER BY {by_place('a')}, {by_place('b')}"
     )
     reached: set[str] = set()
     try:
         seen: set[str] = set()
-        for api_id, ep_id, name, fp, line in adapter.query(cypher, {"api_ids": ids, **scope_params}):
+        for api_id, ep_id, name, fp, line in adapter.query(sql, {"api_ids": ids, **scope_params}):
             reached.add(api_id)
             if ep_id not in seen:
                 surface.endpoints.append({"id": ep_id, "name": name, "file_path": fp, "start_line": line})

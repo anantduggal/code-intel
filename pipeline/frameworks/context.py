@@ -18,7 +18,9 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline import repo_files
+from pipeline.languages.of_file import LANGUAGE
 from pipeline.source import read_source
+from pipeline.ts_components import code_of
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +42,8 @@ _EXT_LANG: dict[str, str] = {
     ".jsx": "typescript",
     ".mjs": "typescript",
     ".cjs": "typescript",
+    ".vue": "typescript",
+    ".svelte": "typescript",
     ".go": "go",
     ".java": "java",
     ".kt": "kotlin",
@@ -58,6 +62,11 @@ def language_for_path(path: str) -> str | None:
     if dot <= path.rfind("/"):
         return None
     return _EXT_LANG.get(path[dot:])
+
+
+def language_of_node(node: Node) -> str | None:
+    """The language of a node's file: by its ending, or by the first line of a program without one."""
+    return language_for_path(node.file_path) or (node.metadata or {}).get(LANGUAGE)
 
 
 @dataclass
@@ -131,6 +140,8 @@ class FrameworkCtx:
             src = self.source(graph_path)
             # "<T>x" is a type assertion in .ts and a JSX element in .tsx: each file gets the grammar it is written in
             plain = language == "typescript" and graph_path.endswith(_TS_PLAIN)
+            if language == "typescript" and src is not None and (component := code_of(graph_path, src)) is not None:
+                src, plain = component.source, component.language == "ts"
             parser = _parser("typescript-plain" if plain else language)
             tree = parser.parse(src) if src is not None and parser is not None else None
             self._trees[key] = tree
@@ -144,7 +155,9 @@ class FrameworkCtx:
         """Graph paths of this language's files."""
         out = self._files_by_lang.get(language)
         if out is None:
-            out = self._files_by_lang[language] = [p for p in self.file_paths if language_for_path(p) == language]
+            out = self._files_by_lang[language] = sorted(
+                n.file_path for n in self.graph.iter_nodes() if n.kind == NodeKind.FILE and language_of_node(n) == language
+            )
         return out
 
     @staticmethod
@@ -165,7 +178,7 @@ class FrameworkCtx:
         key = frozenset(languages)
         out = self._symbols_by_langs.get(key)
         if out is None:
-            out = self._symbols_by_langs[key] = [n for n in self._symbols if language_for_path(n.file_path) in key]
+            out = self._symbols_by_langs[key] = [n for n in self._symbols if language_of_node(n) in key]
         return out
 
     @cached_property
@@ -299,7 +312,7 @@ class FrameworkCtx:
         for node in self._symbols:
             if node.kind != NodeKind.CLASS:
                 continue
-            if langs is not None and language_for_path(node.file_path) not in langs:
+            if langs is not None and language_of_node(node) not in langs:
                 continue
             anc = self.ancestry(node)
             if not anc:
@@ -367,6 +380,11 @@ class FrameworkCtx:
                 if cand in known:
                     return cand
         return None
+
+    def noted(self, graph_path: str) -> Mapping[str, Any]:
+        """What the parser has noted about a file: its ``imports``, and the names that it reads (``name_reads``)."""
+        node = self.graph.get_node(f"{graph_path}:{PurePosixPath(graph_path).name}:File")
+        return (node.metadata or {}) if node is not None else {}
 
     @cached_property
     def _file_set(self) -> frozenset[str]:

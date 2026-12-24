@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from code_intel.review.folder_tools import Head
 
 SCHEMA = "code-intel.review/1"
 #: Of the JSON that ``code-intel review`` prints: this report, with the issues before it. In ``/1`` an issue's ``severity`` was its ``proof``.
@@ -134,9 +137,12 @@ class Report:
     notes: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)  # why there is no change to review (an empty explicit range)
     not_in_graph: list[str] = field(default_factory=list)  # changed files the graphs lack: reviewed from diff + text
+    compared: str = ""  # what was compared, in words, when the review was given no range of commits
     facts: list[Any] = field(default_factory=list)  # review.facts.Fact: what a model review can cite, by id
     findings_cut: int = 0  # ranked findings past --max-findings, left out (engine.filter_report)
     context: Any = field(default=None, repr=False, compare=False)  # the checks' Context (graph lookups); not serialized
+    tree: Head | None = field(default=None, repr=False, compare=False)  # of changes that are not committed: the files as the model reads them
+    change: str = field(default="", repr=False, compare=False)  # the diff that the model was asked about
 
     def ranked(self) -> list[Finding]:
         order = list(RULES)
@@ -171,6 +177,7 @@ class Report:
             "notes": self.notes,
             "problems": self.problems,
             "not_in_graph": self.not_in_graph,
+            "compared": self.compared,
             "facts": [f.to_dict() for f in self.facts],
         }
 
@@ -202,6 +209,7 @@ REPORT_SCHEMA: dict[str, Any] = {
                       "grammar, a grammar not installed), one line per side and cause: the review reads them from "
                       "their diff and text alone, with no graph check or context for them; stats.not_in_graph has "
                       "one {path, side, why, deliberate} per file",
+    "compared": "what was compared, in words, when no range was given: this branch's work, or a pull request (else empty)",
     "findings[]": (
         "{id (stable across runs: rule+symbol), rule, severity, confidence 0-1, title, message, "
         "path, line, side (RIGHT=head / LEFT=base; the anchor is on a changed line when one exists), symbol, "

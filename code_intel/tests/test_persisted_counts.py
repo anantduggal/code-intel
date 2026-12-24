@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
@@ -61,7 +62,7 @@ def test_normalized_order_keeps_first_winner_without_encoding_metadata(monkeypat
     monkeypatch.setattr("code_intel.graph.json.dumps", unexpected_dump)
     graph.canonicalize_order(normalize=True)
     assert [n.id for n in graph.iter_nodes()] == ["a", "b"]
-    assert graph.edges() == [first, other, reverse]
+    assert graph.edges() == [replace(first, metadata={"line": 9, "places": [[1], [9]]}), other, reverse]  # with every place
 
 
 def _summary_edges(output: str) -> dict[str, int]:
@@ -89,8 +90,10 @@ def test_summary_pickle_and_db_agree(tmp_path: Path, monkeypatch) -> None:
     pickled: dict[str, int] = {}
     for e in load(db).iter_edges():
         pickled[e.type.value] = pickled.get(e.type.value, 0) + 1
-    adapter = KuzuAdapter(resolve_graph(db))
+    adapter = GraphStore(resolve_graph(db))
     adapter.init_db()
-    rows = adapter.query("MATCH ()-[r:CodeRelation]->() RETURN r.type, count(*)")
+    rows = adapter.query(
+        "SELECT r.type, count(*) FROM Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON b.num = r.target GROUP BY r.type"
+    )
     stored = {t: int(n) for t, n in rows}
     assert summary == pickled == stored

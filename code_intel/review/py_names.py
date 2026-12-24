@@ -23,14 +23,22 @@ _DOTTED = re.compile(r"\w+(\.\w+)+")
 
 
 @dataclass(frozen=True)
+class Else:
+    """The other branch of an ``if``: where its condition does not hold."""
+
+    of: ast.If
+
+
+@dataclass(frozen=True)
 class Place:
     """Where a node stands. ``scopes``: the file and what is open around the node, outermost first. ``owners``: the first
     lines of the definitions around it. ``guards``: the ``try``, ``except``, ``with`` and ``if`` it is under, up to the
-    function that runs it."""
+    function that runs it. ``unread``: it is in an annotation that a type checker reads and a running program does not."""
 
     scopes: tuple[ast.AST, ...]
     owners: tuple[int, ...] = ()
-    guards: tuple[ast.AST, ...] = ()
+    guards: tuple[ast.AST | Else, ...] = ()
+    unread: bool = False
 
     @property
     def function(self) -> ast.AST:
@@ -77,9 +85,11 @@ class OwnAttributes:
 
 
 class Module:
-    def __init__(self, path: str, tree: ast.Module) -> None:
+    def __init__(self, path: str, tree: ast.Module, *, lazy: bool = False) -> None:
+        """*lazy*: the project runs on a Python that reads no annotation by itself (3.14)."""
         self.path = path
         self.tree = tree
+        self._lazy = lazy or defers_annotations(tree)
         self.classes: dict[str, ast.ClassDef] = {}  # by qualified name
         self.stars: list[Import] = []  # ``from module import *`` at the top level
         self.place: dict[int, Place] = {}  # of each class statement
@@ -98,7 +108,7 @@ class Module:
             node, at = todo.pop()
             self._note(node, at)
             self._nodes.append((node, at))
-            todo.extend(reversed(list(_children(node, at))))
+            todo.extend(reversed(list(_children(node, at, self._lazy))))
         for scopes, name, by in self._later:  # the nearest function around that binds it, which can come further down
             to = next((s for s in reversed(scopes) if name in self.bound_in(s)), scopes[-1])
             self._bound[id(to)][name].append(by)
@@ -235,6 +245,26 @@ class Module:
                     return True
         return False
 
+    @cached_property
+    def reaches_itself(self) -> bool:
+        """It uses ``sys.modules`` in a way that can be about itself, so it can become another module as it runs: any use but by a key that
+        is proven to be another module's."""
+        others = {id(n.value) for n, at in self._nodes if isinstance(n, ast.Subscript) and self._is_of_another(n.slice, at)}
+        uses = ((n, at) for n, at in self._nodes if isinstance(n, (ast.Name, ast.Attribute)) and id(n) not in others)
+        return any(self.origin(n, at) == "sys.modules" for n, at in uses)
+
+    def _is_of_another(self, key: ast.expr, at: Place) -> bool:
+        """Whether *key* is proven to be another module's name: a text that ends otherwise, or its own name with more behind it."""
+        match key:
+            case ast.Constant(value=str(said)):
+                return said.rpartition(".")[2] != self.path.removesuffix(".py").removesuffix("/__init__").rpartition("/")[2]
+            case (
+                ast.JoinedStr(values=[ast.FormattedValue(value=own, conversion=-1, format_spec=None), ast.Constant(), *_])
+                | ast.BinOp(left=own, op=ast.Add(), right=ast.Constant(value=str()))
+            ):
+                return self.origin(own, at) == "builtins.__name__"
+        return False
+
     def place_of(self, call: ast.Call) -> Place | None:
         """Where *call* stands, which can come from another parse of the same text."""
         return self._call_places.get(_span(call))
@@ -314,6 +344,11 @@ class Module:
     def tested(self, name: str, at: Place) -> list[tuple[ast.expr, Place]]:
         return [found for scope in at.scopes for found in self._tested.get((id(scope), name), ())]
 
+    def calls(self) -> Iterator[tuple[ast.Call, Place]]:
+        for node, at in self._nodes:
+            if isinstance(node, ast.Call):
+                yield node, at
+
     # -- uses
 
     @cached_property
@@ -338,6 +373,19 @@ class Module:
         """The lines on which an import gives something else this *name* (``import price as name``): no use of it."""
         imports = [node for node, _ in self._nodes if isinstance(node, (ast.Import, ast.ImportFrom))]
         return [a.lineno for node in imports for a in node.names if a.asname == name != a.name]
+
+    def said_otherwise(self, name: str) -> set[int]:
+        """The lines that have the *name* where the look-up does not look: in a text (``methodcaller("total")``), and in a pattern that takes
+        a member of an object (``case Cart(total=t)``)."""
+        word = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
+        out: set[int] = set()
+        for node, _ in self._nodes:
+            match node:
+                case ast.Constant(value=str(text)) if word.search(text):
+                    out |= set(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+                case ast.MatchClass(kwd_attrs=names, kwd_patterns=patterns):
+                    out |= {pattern.lineno for said, pattern in zip(names, patterns, strict=True) if said == name}
+        return out
 
     def _reference(self, node: ast.AST, at: Place, name: str) -> Ref | None:
         if isinstance(node, ast.ImportFrom):
@@ -421,15 +469,24 @@ def _creates(call: ast.Call) -> bool:
     return any(k.arg in ("create", None) for k in call.keywords)
 
 
-def _children(node: ast.AST, at: Place) -> Iterator[tuple[ast.AST, Place]]:
+def defers_annotations(tree: ast.Module) -> bool:
+    """Whether the module has ``from __future__ import annotations``: its annotations are then never run."""
+    return any(
+        isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names) for n in tree.body
+    )
+
+
+def _children(node: ast.AST, at: Place, lazy: bool) -> Iterator[tuple[ast.AST, Place]]:
     for name, value in ast.iter_fields(node):
         for child in value if isinstance(value, list) else [value]:
             if isinstance(child, ast.AST):
-                yield child, _placed(node, name, child, at)
+                yield child, _placed(node, name, child, at, lazy)
 
 
-def _placed(node: ast.AST, part: str, child: ast.AST, at: Place) -> Place:
+def _placed(node: ast.AST, part: str, child: ast.AST, at: Place, lazy: bool) -> Place:
     """The place of a *child* that is the *part* of *node*."""
+    if part in ("annotation", "returns") and (lazy or (isinstance(node, ast.AnnAssign) and isinstance(at.scopes[-1], FUNCTIONS))):
+        at = replace(at, unread=True)  # of a function's own variables Python reads none, in any version
     if isinstance(node, (*DEFS, ast.Lambda)):
         owners = (*at.owners, node.lineno) if isinstance(node, DEFS) else at.owners
         if part != "body":
@@ -444,5 +501,7 @@ def _placed(node: ast.AST, part: str, child: ast.AST, at: Place) -> Place:
         while isinstance(at.scopes[outer - 1], _COMPREHENSIONS):
             outer -= 1
         return replace(at, scopes=at.scopes[:outer])
+    if isinstance(node, ast.If) and part == "orelse":
+        return replace(at, guards=(*at.guards, Else(node)))
     guards = isinstance(node, (ast.Try, ast.TryStar, ast.With, ast.AsyncWith, ast.If, ast.ExceptHandler))
     return replace(at, guards=(*at.guards, node)) if guards and part == "body" else at

@@ -1,12 +1,11 @@
 """Shared scope utilities for repo-scoped filtering.
 
-Provides Cypher clause generation, result partitioning, and output
-formatting for the repo-scoped MCP tools.
+A condition for a query, and a filter for results that are already there, for
+the repo-scoped MCP tools.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any, Literal
 
 # Type alias for the scope parameter accepted by all MCP tools.
@@ -28,12 +27,12 @@ def build_scope_clause(
     scope: ScopeType,
     param_name: str = "scope",
 ) -> tuple[str, dict[str, Any]]:
-    """Generate a parameterized Cypher WHERE fragment for repo filtering.
+    """A condition for repo filtering, to add to a WHERE.
 
     Args:
-        node_alias: The Cypher node alias (e.g. "n", "sym").
+        node_alias: What the query calls the symbol (e.g. "a").
         scope: The repo scope to filter by, or None for no filter.
-        param_name: The Cypher parameter name (default "scope").
+        param_name: The parameter's name (default "scope").
 
     Returns:
         Tuple of (clause_string, params_dict). Empty if scope is None
@@ -41,62 +40,7 @@ def build_scope_clause(
     """
     if scope is None or scope not in SCOPE_VALUES:
         return ("", {})
-    return (f" AND {node_alias}.repo = ${param_name}", {param_name: scope})
-
-
-def partition_results_by_repo(
-    results: list[dict[str, Any]],
-    repo_key: str = "repo",
-) -> dict[str, list[dict[str, Any]]]:
-    """Group results by their repo field.
-
-    Args:
-        results: List of result dicts containing a repo field.
-        repo_key: The key name for the repo value (default "repo").
-
-    Returns:
-        Dict with only non-empty repo keys mapped to their result lists.
-    """
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for item in results:
-        repo = item.get(repo_key, "")
-        if repo:
-            grouped.setdefault(repo, []).append(item)
-    return grouped
-
-
-def format_repo_sections(
-    items: list[dict[str, Any]],
-    format_item: Callable[[dict[str, Any]], str],
-    repo_key: str = "repo",
-) -> str:
-    """Format items as markdown sections grouped by repo.
-
-    Sections appear in order: Backend, Frontend.
-    Empty sections are omitted.
-
-    Args:
-        items: List of result dicts containing a repo field.
-        format_item: Callable that formats a single item as a string.
-        repo_key: The key name for the repo value (default "repo").
-
-    Returns:
-        Markdown string with ## headers per repo section.
-    """
-    grouped = partition_results_by_repo(items, repo_key)
-    parts: list[str] = []
-
-    for repo in _REPO_ORDER:
-        section_items = grouped.get(repo)
-        if not section_items:
-            continue
-        label = _REPO_LABELS[repo]
-        parts.append(f"## {label} ({len(section_items)} results)")
-        for item in section_items:
-            parts.append(format_item(item))
-        parts.append("")  # blank line after section
-
-    return "\n".join(parts)
+    return (f" AND {node_alias}.repo = :{param_name}", {param_name: scope})
 
 
 def filter_results_by_scope(
@@ -106,7 +50,7 @@ def filter_results_by_scope(
 ) -> list[Any]:
     """Filter search results by repo scope using node_id prefix.
 
-    For BM25 search results that aren't Cypher-based. Uses node_id
+    For BM25 search results, which come from no query. Uses node_id
     prefix conventions:
     - "fe": keep items where node_id starts with "frontend/"
     - "be": keep items where node_id does NOT start with "frontend/"

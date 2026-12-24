@@ -6,7 +6,7 @@ from pathlib import Path
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Node
+from code_intel.models import Node, is_listed
 from pipeline.scan import leads_out
 from pipeline.source import read_source_text
 
@@ -144,9 +144,8 @@ _TYPE_SOURCE_CHARS = 1000
 
 
 def _repr_ts_function(node: Node) -> str:
-    """Component / Hook: like a function, plus the kind word ("component", "hook") and the layer."""
-    layer = (node.metadata or {}).get("layer", "")
-    return " ".join(p for p in (_repr_function(node), node.kind.value.lower(), layer) if p)
+    """Component / Hook: like a function, plus the kind word ("component", "hook")."""
+    return f"{_repr_function(node)} {node.kind.value.lower()}"
 
 
 def _repr_type_definition(node: Node) -> str:
@@ -217,12 +216,13 @@ def generate_text_representations(graph: KnowledgeGraph) -> dict[str, str]:
 
     Returns a mapping of node_id -> text string suitable for BM25 indexing.
     Each node kind has a tailored template that puts the most searchable
-    fields (name, file_path) first; a kind without one gets name + path + docstring, so no node is unfindable.
+    fields (name, file_path) first; a kind without one gets name + path + docstring, so no node is unfindable. What is not
+    `is_listed` has none.
     """
     result: dict[str, str] = {}
 
     for node in graph.iter_nodes():
-        text = _REPR_DISPATCH.get(node.kind, _repr_generic)(node)
+        text = _REPR_DISPATCH.get(node.kind, _repr_generic)(node) if is_listed(node) else ""
         if text:
             result[node.id] = text
 

@@ -10,7 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.mcp.hubs import load_hubs, save_hubs
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs
@@ -71,11 +71,11 @@ def test_a_test_six_calls_away_is_among_the_tests_to_run(tmp_path: Path, grammar
     adapter = _built(tmp_path, files)
     for source in (adapter, ServingGraph(adapter)):
         out = format_impact_answer(changed, source)
-        assert f"Tests to run (1 file): {test}" in out and "Lower bound" not in out
+        assert f"Tests to run (1 file): {test}" in out and "farther away" not in out
         rows = {s["name"]: s["depth"] for found in _batch_bfs(source, changed).values() for s in found}
         assert {name: rows.get(name) for name in STEPS[1:]} == {name: n for n, name in enumerate(STEPS[1:], 1)}
         cut = format_impact_answer(changed, source, max_depth=3)
-        assert "Tests to run" not in cut and "Lower bound: the search stopped at 3 hops" in cut
+        assert "Tests to run" not in cut and "Users farther away than 3 steps are left out, as asked." in cut
 
 
 def test_the_terminal_searches_to_the_end_too(tmp_path: Path) -> None:
@@ -123,7 +123,7 @@ def test_a_circle_of_calls_ends_and_all_readers_agree(tmp_path: Path) -> None:
 def test_the_shortcuts_answer_only_the_whole_search(tmp_path: Path) -> None:
     adapter, graph = _graph(tmp_path, [("a", "seed", 1.0), ("b", "seed", 1.0), ("c", "a", 1.0), ("d", "c", 1.0), ("e", "d", 1.0)])
     save_hubs(graph, tmp_path)
-    reader: KuzuAdapter = adapter
+    reader: GraphStore = adapter
     reader.impact_hubs, reader.process_names = load_hubs(tmp_path)  # type: ignore[attr-defined]
     assert set(_rows(_batch_bfs(reader, "a.py:seed:Function"))) == {"a", "b", "c", "d", "e"}
     assert set(_rows(_batch_bfs(reader, "a.py:seed:Function", 3))) == {"a", "b", "c", "d"}

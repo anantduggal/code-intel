@@ -10,6 +10,8 @@ import pytest
 
 from eval.review import miss_stage as ms
 
+pytestmark = pytest.mark.measuring
+
 GOLD = {"id": "g1", "path": "shop/cart.py", "start": 40, "end": 42}
 ELSEWHERE = [{"path": "shop/other.py", "line": n, "what": f"other {n}"} for n in range(1, 8)]
 DIFF = "--- a/shop/cart.py\n+++ b/shop/cart.py\n@@ -33,9 +35,11 @@ def total(items):\n"  # base 33-41, head 35-45

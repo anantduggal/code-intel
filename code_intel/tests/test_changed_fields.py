@@ -1,0 +1,545 @@
+"""One field of a class changes: the answer names the field, who sets and reads it, and the places that name it, and who calls the class's methods
+is not said to break. Each case is a two-commit repository with a graph built at its head by the command line."""
+
+from __future__ import annotations
+
+import itertools
+import sys
+import types
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from code_intel.db import GraphStore
+from code_intel.explorer.changes import changes_payload
+from code_intel.mcp.tools.diff_impact import format_diff_impact
+from code_intel.pr.markdown import render_markdown
+from code_intel.pr.report import build_report
+from code_intel.tests.graph_fixture import write_repo
+from code_intel.tests.review_fixture import git
+from code_intel.tests.test_tier_rule import _built
+
+SPEC = "HEAD~1..HEAD"
+
+PY = {
+    "order.py": """class Base:
+    pass
+
+
+class Order(Base):
+    total: int = 0
+    note = ""
+
+    def ship(self):
+        return self.note
+
+    def pay(self):
+        return self.total
+""",
+    "use.py": """from order import Order
+
+
+def ships(order: Order):
+    return order.ship()
+
+
+def ships_new():
+    order = Order()
+    return order.ship()
+
+
+def reads(order: Order):
+    return order.total
+
+
+def pays():
+    return Order().pay()
+""",
+}
+TS = {
+    "order.ts": """export class Base {}
+export class Order extends Base {
+  total: number = 0;
+  note = "";
+
+  ship() {
+    return this.note;
+  }
+
+  pay() {
+    return this.total;
+  }
+}
+""",
+    "use.ts": """import { Order } from "./order";
+
+export function ships(order: Order) {
+  return order.ship();
+}
+
+export function reads(order: Order) {
+  return order.total;
+}
+
+export function pays(order: Order) {
+  return order.pay();
+}
+""",
+}
+GO = {
+    "go.mod": "module shop\n\ngo 1.22\n",
+    "order.go": """package shop
+
+type Base struct{}
+
+type Order struct {
+	Base
+	total int
+	note  string
+}
+
+func (o *Order) ship() string { return o.note }
+
+func (o *Order) pay() int { return o.total }
+""",
+    "use.go": """package shop
+
+func ships(o *Order) string { return o.ship() }
+
+func reads(o *Order) int { return o.total }
+
+func pays(o *Order) int { return o.pay() }
+""",
+}
+RUST = {
+    "Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
+    "src/lib.rs": "pub mod order;\npub mod usage;\n",
+    "src/order.rs": """#[derive(Clone)]
+pub struct Order {
+    pub total: i32,
+    pub note: String,
+}
+
+impl Order {
+    pub fn ship(&self) -> usize {
+        self.note.len()
+    }
+
+    pub fn pay(&self) -> i32 {
+        self.total
+    }
+}
+""",
+    "src/usage.rs": """use crate::order::Order;
+
+pub fn ships(order: &Order) -> usize {
+    order.ship()
+}
+
+pub fn reads(order: &Order) -> i32 {
+    order.total
+}
+
+pub fn pays(order: &Order) -> i32 {
+    order.pay()
+}
+""",
+}
+#: files, the declaration, a field's old and new line, a method's old and new line, the type's old and new header
+LANGUAGES: dict[str, tuple[dict[str, str], str, tuple[str, str], tuple[str, str], tuple[str, str]]] = {
+    "python": (
+        PY,
+        "order.py",
+        ("total: int = 0", "total: float = 0"),
+        ("return self.total", "return self.total + 1"),
+        ("class Order(Base)", "class Order(Base, dict)"),
+    ),
+    "typescript": (
+        TS,
+        "order.ts",
+        ("total: number = 0", "total: bigint = 0n"),
+        ("return this.total", "return this.total + 1"),
+        ("class Order extends Base", "class Order"),
+    ),
+    "go": (GO, "order.go", ("total int", "total int64"), ("{ return o.total }", "{ return o.total + 1 }"), ("\tBase\n", "\t*Base\n")),
+    "rust": (
+        RUST,
+        "src/order.rs",
+        ("pub total: i32", "pub total: i64"),
+        ("        self.total", "        self.total + 1"),
+        ("pub struct Order {", "pub(crate) struct Order {"),
+    ),
+}
+
+
+#: Those whose fields are symbols of the graph, linked from who sets and who reads them
+LINKED = ("python", "go")
+
+
+def _changed(tmp_path: Path, files: dict[str, str], path: str, *edits: tuple[str, str]) -> tuple[GraphStore, dict[str, Any]]:
+    """The graph and the report after *edits* in *path*."""
+    root = tmp_path / "repo"
+    write_repo(root, files)
+    git(root, "commit", "-q", "-m", "base")
+    text = files[path]
+    for old, new in edits:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    adapter = _built(tmp_path, {**files, path: text})
+    return adapter, build_report(adapter, str(root), SPEC)
+
+
+def _tier(report: dict[str, Any], name: str) -> str | None:
+    return next((tier for tier, rows in report["tiers"].items() for r in rows if r["name"] == name), None)
+
+
+def _field(report: dict[str, Any], name: str) -> tuple[str, dict[str, list[int]]]:
+    (found,) = [f for f in report["fields"] if f["name"] == name]
+    at: dict[str, list[int]] = {}
+    for ref in (*(found["set_at"] or ()), *(found["read_at"] or ()), *found["named_at"]):
+        at[ref["file_path"]] = sorted({*at.get(ref["file_path"], ()), *ref["lines"]})
+    return found["change"], at
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_a_changed_field_breaks_no_caller_of_a_method(tmp_path: Path, language: str) -> None:
+    files, path, edit, _, _ = LANGUAGES[language]
+    adapter, report = _changed(tmp_path, files, path, edit)
+    assert report["tiers"]["will_break"] == []
+    if language == "rust":  # there a type is not linked to the code that only names it
+        assert _tier(report, "ships") is None and _tier(report, "pays") is None
+    use = next(p for p in files if p.rsplit("/", 1)[-1].startswith("us"))
+    line = next(n for n, text in enumerate(files[use].splitlines(), 1) if ".total" in text)
+    change, named = _field(report, "total")
+    assert change == "changed" and named[use] == [line]
+    assert [c["name"] for c in report["changed"]] == ["Order"]
+    reply = format_diff_impact(adapter, str(tmp_path / "repo"), SPEC, 3, "")
+    said = "read at " if language in LINKED else "who reads it is not known from the graph; "
+    assert f"## Changed fields (1)\n\n- Order.total changed: {said}" in reply
+    assert f"{use}:{line}" in reply and "WILL BREAK" not in reply and "safe to ship" not in reply
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_a_changed_method_breaks_its_own_callers(tmp_path: Path, language: str) -> None:
+    files, path, field, method, _ = LANGUAGES[language]
+    _, report = _changed(tmp_path, files, path, field, method)
+    assert _tier(report, "pays") == "will_break"
+    assert _tier(report, "ships") != "will_break"
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_a_changed_header_counts_for_the_whole_class(tmp_path: Path, language: str) -> None:
+    files, path, field, _, header = LANGUAGES[language]
+    for name, edits in {"alone": [header], "with a field": [header, field]}.items():
+        _, report = _changed(tmp_path / name, files, path, *edits)
+        assert (_tier(report, "ships"), _tier(report, "pays")) == ("will_break", "will_break"), name
+        assert [f["name"] for f in report["fields"]] == (["total"] if field in edits else [])
+
+
+def test_who_only_names_the_class_is_likely_affected(tmp_path: Path) -> None:
+    files, path, edit, _, _ = LANGUAGES["python"]
+    _, report = _changed(tmp_path, files, path, edit)
+    assert {name: _tier(report, name) for name in ("reads", "ships", "ships_new")} == dict.fromkeys(
+        ("reads", "ships", "ships_new"), "likely_affected"
+    )
+
+
+DATA = {
+    "order.py": "from dataclasses import dataclass\n\n\n@dataclass\nclass Order:\n    total: int\n    note: str = ''\n\n    def ship(self):\n        return 1\n",
+    "use.py": "from order import Order\n\n\ndef builds():\n    return Order(1)\n\n\ndef ships(order: Order):\n    return order.ship()\n",
+}
+HEAD = "import dataclasses\nimport typing as t\nfrom dataclasses import KW_ONLY, InitVar, dataclass, field\nfrom typing import ClassVar, NamedTuple\n\n\n"
+FUTURE = "from __future__ import annotations\n\n"
+TOTAL = "    total: int\n"
+#: what stands before the class's fields, the fields before, the fields after, the call that builds one
+CONSTRUCTORS = {
+    "a required field": ("@dataclass\nclass Order:\n", TOTAL, TOTAL + "    units: int\n", "Order(1)"),
+    "renamed": ("@dataclass\nclass Order:\n", TOTAL, "    amount: int\n", "Order(total=1)"),
+    "renamed, given by its place": ("@dataclass\nclass Order:\n", TOTAL, "    amount: int\n", "Order(1)"),
+    "moved, given by name": (
+        "@dataclass\nclass Order:\n",
+        TOTAL + "    tax: str\n",
+        "    tax: str\n" + TOTAL,
+        "Order(total=1, tax='x').total + 1",
+    ),
+    "a required field, arguments from a list": ("@dataclass\nclass Order:\n", TOTAL, TOTAL + "    units: int = 0\n", "Order(*[1])"),
+    "retyped": ("@dataclass\nclass Order:\n", TOTAL, "    total: float\n", "Order(1)"),
+    "with a default": ("@dataclass\nclass Order:\n", TOTAL, TOTAL + "    units: int = 1\n", "Order(1)"),
+    "field() without a default": ("@dataclass\nclass Order:\n", TOTAL, TOTAL + "    units: int = field()\n", "Order(1)"),
+    "field(repr=False)": (
+        "@dataclasses.dataclass\nclass Order:\n",
+        TOTAL,
+        TOTAL + "    units: int = dataclasses.field(repr=False)\n",
+        "Order(1)",
+    ),
+    "field(default=1)": ("@dataclass\nclass Order:\n", TOTAL, TOTAL + "    units: int = field(default=1)\n", "Order(1)"),
+    "field(default_factory=list)": (
+        "@dataclass\nclass Order:\n",
+        TOTAL,
+        TOTAL + "    units: list = field(default_factory=list)\n",
+        "Order(1)",
+    ),
+    "field(init=False)": ("@dataclass\nclass Order:\n", TOTAL, TOTAL + "    units: int = field(init=False)\n", "Order(1)"),
+    "a default taken away": ("@dataclass\nclass Order:\n", "    total: int = 0\n", TOTAL, "Order()"),
+    "a class variable": ("@dataclass\nclass Order:\n", TOTAL, TOTAL + "    units: ClassVar[int]\n", "Order(1)"),
+    "a class variable in quotes": ("@dataclass\nclass Order:\n", TOTAL, TOTAL + "    units: 't.ClassVar[int]'\n", "Order(1)"),
+    "a class variable in quotes, all annotations kept as text": (
+        FUTURE + "@dataclass\nclass Order:\n",
+        TOTAL,
+        TOTAL + "    units: 't.ClassVar[int]'\n",
+        "Order(1)",
+    ),
+    "an argument that is no field": ("@dataclass\nclass Order:\n", TOTAL, TOTAL + "    units: InitVar[int]\n", "Order(1)"),
+    "moved": ("@dataclass\nclass Order:\n", TOTAL + "    tax: str\n", "    tax: str\n" + TOTAL, "Order(1, 'x').total + 1"),
+    "moved, by keyword only": (
+        "@dataclass(kw_only=True)\nclass Order:\n",
+        TOTAL + "    tax: str\n",
+        "    tax: str\n" + TOTAL,
+        "Order(total=1, tax='x').total + 1",
+    ),
+    "by keyword only from here": ("@dataclass\nclass Order:\n", TOTAL, "    _: KW_ONLY\n" + TOTAL, "Order(1)"),
+    "no constructor made": ("@dataclass(init=False)\nclass Order:\n", TOTAL, TOTAL + "    units: int\n", "Order()"),
+    "a constructor of its own": (
+        "@dataclass\nclass Order:\n    def __init__(self):\n        pass\n\n",
+        TOTAL,
+        TOTAL + "    units: int\n",
+        "Order()",
+    ),
+    "a base's field said again": (
+        "@dataclass\nclass Base:\n    units: int\n\n\n@dataclass\nclass Order(Base):\n",
+        TOTAL,
+        TOTAL + "    units: float\n",
+        "Order(1, 2)",
+    ),
+    "a named tuple": ("class Order(NamedTuple):\n", TOTAL, TOTAL + "    units: int\n", "Order(1)"),
+    "a named tuple, with a default": ("class Order(t.NamedTuple):\n", TOTAL, TOTAL + "    units: int = 1\n", "Order(1)"),
+    "a plain class": ("class Order:\n", TOTAL, TOTAL + "    units: int\n", "Order()"),
+    "a plain base": ("class Record:\n    pass\n\n\nclass Order(Record):\n", TOTAL, TOTAL + "    units: int\n", "Order()"),
+    "a plain class on a dataclass": (
+        "@dataclass\nclass Base:\n    a: int\n\n\nclass Order(Base):\n",
+        TOTAL,
+        TOTAL + "    units: int\n",
+        "Order(1)",
+    ),
+}
+
+
+def test_who_builds_a_class_breaks_when_python_refuses_the_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Python is the judge: each call runs on the old class, and on the new one or not. Each class is a module of one repository."""
+
+    def runs(text: str, call: str) -> bool:
+        module = types.ModuleType("order")
+        monkeypatch.setitem(sys.modules, "order", module)  # where the dataclasses module looks up an annotation in quotes
+        exec(compile(text, "order.py", "exec", dont_inherit=True), module.__dict__)
+        try:
+            eval(call, module.__dict__)
+        except TypeError:
+            return False
+        return True
+
+    old, new, uses, tiers = {}, {}, {}, {}
+    for n, (way, (head, before, after, call)) in enumerate(CONSTRUCTORS.items()):
+        head = (FUTURE if head.startswith(FUTURE) else "") + HEAD + head.removeprefix(FUTURE)
+        assert runs(head + before, call), way
+        tiers[way] = "likely_affected" if runs(head + after, call) else "will_break"
+        old[f"order{n}.py"], new[f"order{n}.py"] = head + before, head + after
+        uses[f"use{n}.py"] = f"from order{n} import Order\n\n\ndef builds{n}():\n    return {call}\n"
+    write_repo(root := tmp_path / "repo", old | uses)
+    git(root, "commit", "-q", "-m", "base")
+    report = build_report(_built(tmp_path, new | uses), str(root), SPEC)
+    assert {way: _tier(report, f"builds{n}") for n, way in enumerate(CONSTRUCTORS)} == tiers
+    assert {line for r in report["tiers"]["will_break"] for line, *_ in r["called_at"]} == {5}  # the call, not the def around it
+
+
+def test_what_a_library_makes_of_a_field_may_break(tmp_path: Path) -> None:
+    """A library's class makes the constructor: what it does with a field is not in this repository."""
+    text = "from pydantic import BaseModel, Field\n\n\nclass Base(BaseModel):\n    pass\n\n\nclass Order(Base):\n    total: int\n"
+    files = {"order.py": text, "use.py": "from order import Order\n\n\ndef builds():\n    return Order(total=1)\n"}
+    for i, line in enumerate(("units: int", "units: int = Field(gt=0)", "units: int = 1")):
+        _, report = _changed(tmp_path / str(i), files, "order.py", ("    total: int\n", f"    total: int\n    {line}\n"))
+        assert _tier(report, "builds") == "likely_affected", line
+
+
+#: How a class whose field changes makes its constructor
+MAKERS = {
+    "dataclass": "@dataclass\nclass Rate{n}:\n",
+    "by keyword": "@dataclass(kw_only=True)\nclass Rate{n}:\n",
+    "slots": "@dataclass(slots=True)\nclass Rate{n}:\n",
+    "named tuple": "class Rate{n}(NamedTuple):\n",
+    "plain": "class Rate{n}:\n",
+}
+#: What becomes of its one field ``total: int``
+CHANGES = {
+    "required": TOTAL + "    units: int\n",
+    "with a default": TOTAL + "    units: int = 1\n",
+    "first, with a default": "    units: int = 1\n    total: int = 0\n",
+    "required, by keyword": TOTAL + "    units: int = field(kw_only=True)\n",
+    "not in the constructor": TOTAL + "    units: int = field(init=False, default=1)\n",
+    "a list": TOTAL + "    units: list = []\n",
+    "a default for total": "    total: int = 0\n",
+    "renamed": "    amount: int\n",
+}
+#: The class below it
+BELOW = {
+    "dataclass, required": "@dataclass\nclass Below{n}(Rate{n}):\n    extra: str\n",
+    "dataclass, with a default": "@dataclass\nclass Below{n}(Rate{n}):\n    extra: str = ''\n",
+    "dataclass, by keyword": "@dataclass(kw_only=True)\nclass Below{n}(Rate{n}):\n    extra: str\n",
+    "dataclass, no field": "@dataclass\nclass Below{n}(Rate{n}):\n    pass\n",
+    "dataclass, the field said again": "@dataclass\nclass Below{n}(Rate{n}):\n    units: int\n",
+    "dataclass, the field said again with a default": "@dataclass\nclass Below{n}(Rate{n}):\n    units: int = 2\n",
+    "dataclass without a constructor": "@dataclass(init=False)\nclass Below{n}(Rate{n}):\n    extra: str\n",
+    "plain": "class Below{n}(Rate{n}):\n    pass\n",
+    "a constructor of its own": "class Below{n}(Rate{n}):\n    def __init__(self, *args):\n        self.args = args\n",
+    "two steps down": "class Between{n}(Rate{n}):\n    pass\n\n\n@dataclass\nclass Below{n}(Between{n}):\n    extra: str\n",
+}
+#: The calls that are tried; one that Python takes before the change is what the code says
+CALLS = ("(1, 'a')", "(total=1, extra='a')", "(1, extra='a')", "(1, 2)", "(total=1, units=2)", "(1)", "(total=1)", "()")
+
+
+def _defined(text: str) -> dict[str, Any] | None:
+    space: dict[str, Any] = {"__name__": __name__}
+    try:
+        exec(compile(HEAD + text, "order.py", "exec", dont_inherit=True), space)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return space
+
+
+def _object(space: dict[str, Any], call: str) -> dict[str, Any] | None:
+    """What the fields of the object that a call builds hold; None when Python refuses the call."""
+    try:
+        made = eval(call, space)
+    except (TypeError, AttributeError):  # the second: a dataclass below a named tuple, whose fields cannot be set
+        return None
+    return {name: getattr(made, name) for name in ("total", "units", "extra") if hasattr(made, name)}
+
+
+def test_python_judges_every_call_of_a_changed_class_and_of_one_below(tmp_path: Path) -> None:
+    """Every maker, change and class below together, in one repository. A class is in the first tier exactly where Python
+    refuses its statement now, and a function that builds one where Python refuses its call or gives a value to another field."""
+    before, after, uses, breaks = [], [], ["import order\n"], {}
+    for n, (maker, change, below) in enumerate(itertools.product(MAKERS.values(), CHANGES.values(), BELOW.values())):
+        if maker == MAKERS["named tuple"] and "@dataclass" in below:
+            continue  # it could not set its fields: those of a tuple are read-only, so no such class builds an object
+        rate, new, under = ((text + "\n\n").replace("{n}", str(n)) for text in (maker + TOTAL, maker + change, below))
+        for name, old_text, new_text in ((f"Rate{n}", rate, new), (f"Below{n}", rate + under, new + under)):
+            then, now = _defined(old_text), _defined(new_text)
+            if then is None:
+                continue
+            if name.startswith("Below"):
+                breaks[name] = now is None
+            took = [(call, held) for call in CALLS if (held := _object(then, name + call)) is not None]
+            for i, (call, held) in enumerate({took[0][0]: took[0], took[-1][0]: took[-1]}.values() if took else ()):
+                uses.append(f"def {name.lower()}_{i}():\n    return order.{name}{call}\n")
+                holds = _object(now, name + call) if now is not None else None
+                breaks[f"{name.lower()}_{i}"] = holds is None or any(holds.get(k, v) != v for k, v in held.items())
+        before.append(rate + under)
+        after.append(new + under)
+    files = {"order.py": HEAD + "".join(before), "use.py": "\n\n".join(uses)}
+    write_repo(root := tmp_path / "repo", files)
+    git(root, "commit", "-q", "-m", "base")
+    report = build_report(_built(tmp_path, {**files, "order.py": HEAD + "".join(after)}), str(root), SPEC)
+    said = {r["name"] for r in report["tiers"]["will_break"]}
+    assert 100 < sum(breaks.values()) < len(breaks) - 100
+    assert {name for name, broken in breaks.items() if broken != (name in said)} == set()
+
+
+def test_a_function_that_a_type_declares_breaks_its_own_callers(tmp_path: Path) -> None:
+    """The graph has a symbol for it, whichever way it is written; a plain field beside it is one all the same."""
+    form = (
+        'import type { Props } from "./props";\n\nexport function Form({ onSave }: Props) {\n  onSave(1);\n}\n\n'
+        "export function Other(props: Props) {\n  props.onSave(1);\n}\n\nexport function Closes(props: Props) {\n  props.onClose();\n}\n"
+    )
+    for i, (head, how) in enumerate(
+        [
+            ("interface Props", "onSave: (n: number) => void;"),
+            ("interface Props", "onSave(n: number): void;"),
+            ("type Props =", "onSave: (n: number) => void;"),
+        ]
+    ):
+        files = {"props.ts": f"export {head} {{\n  note: string;\n  {how}\n  onClose: () => void;\n}}\n", "form.tsx": form}
+        _, report = _changed(tmp_path / str(i), files, "props.ts", ("n: number", "n: number, m: number"), ("note: string", "note: number"))
+        assert [_tier(report, name) for name in ("Form", "Other", "Closes")] == ["will_break", "will_break", None], (head, how)
+        assert [f["name"] for f in report["fields"]] == ["note"], (head, how)
+
+
+def test_a_renamed_field_is_one_removed_and_one_added(tmp_path: Path) -> None:
+    files = {**DATA, "bill.py": "def bill(order, row):\n    return order.total + row['total'], 'the total'\n"}
+    adapter, report = _changed(tmp_path, files, "order.py", ("total: int", "amount: int"))
+    assert _field(report, "total") == ("removed", {"bill.py": [2]})
+    assert _field(report, "amount") == ("added", {"use.py": [5]})  # the graph knows that ``Order(5, ...)`` sets it
+    root = str(tmp_path / "repo")
+    assert "`Order.total`" in render_markdown(report)
+    assert any("Order.total removed" in note and "bill.py:2" in note for note in changes_payload(adapter, root, SPEC)["notes"])
+
+
+def test_a_comment_on_a_field_changes_no_code(tmp_path: Path) -> None:
+    for language, comment in {"python": "  # cents", "typescript": " // cents", "go": " // cents", "rust": " // cents"}.items():
+        files, path, (line, _), _, _ = LANGUAGES[language]
+        whole = next(x for x in files[path].splitlines() if line in x)
+        _, report = _changed(tmp_path / language, files, path, (whole + "\n", whole + comment + "\n"))
+        assert ([c["change"] for c in report["changed"]], report["fields"], report["counts"]["affected"]) == (["text"], [], 0), language
+
+
+def test_the_places_are_those_of_the_commit_whatever_is_checked_out(tmp_path: Path) -> None:
+    files, path, edit, _, _ = LANGUAGES["python"]
+    adapter, _ = _changed(tmp_path, files, path, edit)
+    root = tmp_path / "repo"
+    (root / "use.py").write_text("")
+    (root / "later.py").write_text("def later(order):\n    return order.total\n")
+    assert _field(build_report(adapter, str(root), SPEC), "total")[1] == {"order.py": [13], "use.py": [14]}
+    assert "later.py" not in format_diff_impact(adapter, str(root), SPEC, 3, "")
+
+
+def test_an_attribute_of_a_rust_field_is_the_fields(tmp_path: Path) -> None:
+    files, path, _, _, _ = LANGUAGES["rust"]
+    text = files[path].replace("    pub total", '    #[doc(alias = "sum")]\n    // in cents\n    pub total')
+    _, report = _changed(tmp_path, {**files, path: text}, path, ('"sum"', '"all"'))
+    assert ([f["name"] for f in report["fields"]], report["tiers"]["will_break"]) == (["total"], [])
+
+
+def test_no_filter_of_the_repository_runs_on_the_searched_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A filter that ``.gitattributes`` names and that fails (one that is not installed) stopped the whole answer."""
+    files, path, edit, _, _ = LANGUAGES["python"]
+    adapter, _ = _changed(tmp_path, {**files, ".gitattributes": "# total\n*.py filter=gone\n"}, path, edit)
+    for i, (key, value) in enumerate({"filter.gone.clean": "false", "filter.gone.required": "true"}.items()):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", value)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    assert _field(build_report(adapter, str(tmp_path / "repo"), SPEC), "total")[1] == {"order.py": [13], "use.py": [14]}
+
+
+def test_who_sets_and_who_reads_a_changed_field_is_told_by_its_links(tmp_path: Path) -> None:
+    """Beside them the places that only have its name: ``other`` can be anything."""
+    use = "from order import Order\n\n\ndef sets(order: Order, other):\n    order.total = 3\n    other.total = 4\n\n\ndef reads(order: Order):\n    return order.total\n"
+    adapter, report = _changed(tmp_path, {**PY, "use.py": use}, "order.py", ("total: int = 0", "total: float = 0"))
+    (field,) = report["fields"]
+    assert field["set_at"] == [{"file_path": "use.py", "lines": [5], "possible": False}]
+    assert {"file_path": "use.py", "lines": [10], "possible": False} in field["read_at"]
+    assert field["named_at"] == [{"file_path": "use.py", "lines": [6]}]
+    reply = format_diff_impact(adapter, str(tmp_path / "repo"), SPEC, 3, "")
+    assert "Order.total changed: set at use.py:5; read at " in reply
+    assert "; 1 other place in code names it, unproven: use.py:6" in reply
+    page = render_markdown(report)
+    assert "| field | change | set in | read in | only named in |" in page
+
+
+@pytest.mark.parametrize("change", [("total: int = 0", "total: float = 0"), ("    total: int = 0\n", "")], ids=["changed", "removed"])
+def test_a_field_of_a_program_without_an_ending_is_told_as_one_of_a_file_with_it(tmp_path: Path, change: tuple[str, str]) -> None:
+    program = "#!/usr/bin/env python3\n" + PY["order.py"] + "\n\ndef reads(order: Order, other):\n    return order.total + other.total\n"
+    told = []
+    for name in ("ship", "ship.py"):
+        _, report = _changed(tmp_path / name, {name: program}, name, change)
+        told.append(str((report["fields"], report["tiers"])).replace(str(tmp_path / name), "").replace("ship.py", "ship"))
+    assert "'total'" in told[0]
+    assert told[0] == told[1]
+
+
+def test_a_field_that_the_diff_removed_goes_by_its_name(tmp_path: Path) -> None:
+    adapter, report = _changed(tmp_path, PY, "order.py", ("    total: int = 0\n", ""))
+    (field,) = report["fields"]
+    assert (field["change"], field["set_at"], field["read_at"]) == ("removed", None, None)
+    assert "Order.total removed: who reads it is not known from the graph; " in format_diff_impact(
+        adapter, str(tmp_path / "repo"), SPEC, 3, ""
+    )

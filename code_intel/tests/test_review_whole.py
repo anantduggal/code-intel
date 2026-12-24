@@ -510,6 +510,26 @@ def test_a_part_that_nobody_answered_for_makes_the_review_incomplete_and_is_name
         issues_pass(long_change.path, _report(long_change), lambda *_a: (_ for _ in ()).throw(RuntimeError("no network")), facts=False)
 
 
+def test_of_a_part_that_is_read_twice_a_lost_answer_is_said(long_change, monkeypatch):
+    """Every part was read, so nothing was said: that half of a second look is missing."""
+    monkeypatch.setattr(llm, "room", lambda _model: SIZE)
+    lost: list[str] = []
+
+    def reads(prompt: str, _model: str) -> str:
+        if "PLANTED_C" in prompt and not lost:
+            lost.append(prompt)
+            raise RuntimeError("too many requests")
+        return json.dumps({"issues": [_claim("pkg/a.py", 3, "found")]})
+
+    out = _review(long_change, monkeypatch, reads, "--quick", "--format", "json")
+    data = json.loads(out.stdout)
+    assert out.exit_code == 0 and data["verdict"] != "incomplete"
+    assert any(
+        n.startswith("1 of 10 answers did not come, so some problems may be missing here") and "too many requests" in n
+        for n in data["notes"]
+    )
+
+
 def _review(repo, monkeypatch, reads, *options: str):
     """The command as a user types it, with *reads* in place of Codex."""
     monkeypatch.setattr(backend.shutil, "which", lambda name: f"/bin/{name}" if name == "codex" else None)

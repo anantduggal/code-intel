@@ -62,8 +62,10 @@ setup exits with code 1. `--dry-run` shows the changes without writing them.
 
 ## `code-intel sites`: the graph and a word search, joined
 
+Inside a clone of pallets/click 8.1.8:
+
 ```console
-$ code-intel sites Context.fail                     # pallets/click 8.1.8
+$ code-intel sites Context.fail
 sites of src.click.core:Context.fail (Method, src/click/core.py:685); names searched: fail
 47 text hits classified (+3 in tests: --tests lists them); nothing is dropped.
 
@@ -90,7 +92,7 @@ outside git). Every hit lands in exactly one class:
 
 | Class | Meaning |
 |---|---|
-| calls-target | the graph resolves the call on this line to the symbol (or this def's call of it on the same receiver) |
+| calls-target | the graph resolves the call on this line to the symbol (or this def's call of it on the same receiver); `(uncertain)` where it may also reach another definition, such as an override |
 | calls-other | the graph resolves it to a different symbol with the same name, which is named |
 | unresolved-call | a call or a decoration the graph has no edge for: read the line |
 | decorator | `@name`, resolved by the graph to the symbol |

@@ -71,7 +71,7 @@ shrinks: a file leaves it in the fix-up that follows its branch's merge.
 
 ## Consequences
 
-- A new `except Exception` fails `ruff check` (CI and `test_lint.py`) until it re-raises, logs with the traceback, or
+- A new `except Exception` fails `ruff check` (the `lint` job in CI) until it re-raises, logs with the traceback, or
   carries `# noqa: BLE001 - <reason>`. The reason is what a reviewer reads.
 - The debug-level traces stay silent by default; turn on debug logging to see them.
 - `[tool.ruff.lint.per-file-ignores]` holds the ratchet's remaining files. Shrinking it to zero, and narrowing the

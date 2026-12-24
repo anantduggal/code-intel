@@ -20,9 +20,10 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph_diff import load_graph
-from pipeline.frameworks import routes
+from pipeline.frameworks import routes, tsast
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.ts_express import ExpressPlugin
+from pipeline.frameworks.tsindex import TsIndex
 
 _GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
 
@@ -239,6 +240,22 @@ def test_next_pages_and_app_router(tmp_path: Path) -> None:
     assert "alive_framework" not in _status(graph, f"{r}:helper:Function")[1]
 
 
+def test_next_reads_the_exports_of_its_own_files_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A page, a route, a module of server actions; not the other files, however many the project has."""
+    read: list[str] = []
+    real = TsIndex.module
+
+    def module(self: TsIndex, file_path: str) -> tsast.ModuleInfo:
+        read.append(file_path)
+        return real(self, file_path)
+
+    monkeypatch.setattr(TsIndex, "module", module)
+    files = {f"components/part{n}.tsx": f"export function Part{n}() {{ return <i />; }}\n" for n in range(20)}
+    _build(tmp_path, NEXT | files)
+    assert f"{F}app/actions.ts" in read and f"{F}pages/index.tsx" in read
+    assert not [f for f in read if "components/" in f or "_lib/" in f]
+
+
 def test_without_a_next_config_or_dependency_pages_are_just_folders(tmp_path: Path) -> None:
     files = {k: v for k, v in NEXT.items() if k != "package.json"}
     graph = _build(tmp_path, files)
@@ -348,6 +365,91 @@ def test_a_build_looks_for_express_routes_in_a_file_once(tmp_path: Path, monkeyp
     assert ("GET", "/orders") in _routes(graph)
     assert "middleware" in _status(graph, f"{F}src/app.ts:guard:Function")[1]
     assert sorted(looked) == [f"{F}src/app.ts", f"{F}src/other.ts"]
+
+
+APACHE = """/*
+ * Licensed under the Apache License, Version 2.0 ... on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ */
+"""
+
+
+def test_only_files_that_can_have_a_router_are_parsed_for_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each file here says "express" somewhere, most in the licence. Counted are the trees that the whole framework stage asks for."""
+    parsed: list[str] = []
+    tree = FrameworkCtx.tree
+
+    def counted(self: FrameworkCtx, path: str, language: str = "python"):
+        parsed.append(Path(path).name)
+        return tree(self, path, language)
+
+    monkeypatch.setattr(FrameworkCtx, "tree", counted)
+    app = 'import express from "express";\nconst app = express();\napp.get("/orders", (req, res) => res.json([]));\n'
+    files = {
+        "src/price.ts": APACHE + "export const price = (n: number) => n * 2;\n",
+        "src/second.ts": "/* eslint-disable */\n" + APACHE + "export const second = 2;\n",
+        "src/strict.js": "'use strict';\n" + APACHE + "module.exports = 3;\n",
+        "src/below.ts": 'import { price } from "./price";\n' + APACHE + "export const below = price(4);\n",
+        "src/words.ts": 'export const expression = "express, hono and fastify";\n',
+        "src/app.ts": APACHE + app,
+    }
+    graph = _build(tmp_path, files)
+    assert ("GET", "/orders") in _routes(graph)
+    assert set(parsed) == {"app.ts"}
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"a.js": 'const x = require("express");\nconst app = x();\napp.get("/orders", list);\nfunction list() {}\n'},
+        {
+            "a.ts": 'import type { Router } from "express";\nexport function add(r: Router) {\n  r.get("/orders", list);\n}\nfunction list() {}\n'
+        },
+        {"a.ts": 'import { Hono } from "hono/tiny";\nconst app = new Hono();\napp.get("/orders", list);\nfunction list() {}\n'},
+        {
+            "web.ts": 'export { Router } from "express";\n',
+            "a.ts": 'import type { Router } from "./web";\nexport function add(r: Router) {\n  r.get("/orders", list);\n}\nfunction list() {}\n',
+        },
+        {
+            "a.ts": 'const { Hono } = await import("hono");\n'
+            'export function add(app: Hono) {\n  app.get("/orders", list);\n}\nfunction list() {}\n'
+        },
+        {"a.ts": 'import Router from "@koa/router";\nconst r = new Router();\nr.get("/orders", list);\nfunction list() {}\n'},
+        {
+            "app.js": 'const app = require("fastify")();\napp.register(require("./routes"));\n',
+            "routes.js": 'module.exports = async function (app) {\n  app.get("/orders", list);\n};\nfunction list() {}\n',
+        },
+    ],
+    ids=["require", "a type", "a part of a package", "a type through another file", "import()", "koa", "a plugin that names nothing"],
+)
+def test_each_way_to_name_a_package_keeps_its_routes(tmp_path: Path, files: dict[str, str]) -> None:
+    assert ("GET", "/orders") in _routes(_build(tmp_path, {path: APACHE + text for path, text in files.items()}))
+
+
+@pytest.mark.parametrize(
+    ("before", "written"),
+    [
+        ('import { Router } from "express-serve-static-core";', "Router"),
+        ('import type { Application } from "@feathersjs/express";', "Application"),
+        ('import { Hono } from "npm:hono@4";', "Hono"),
+        ('import type { FastifyInstance } from "./types";', "FastifyInstance"),
+        ('import type { Router } from "./declared";', "Router"),
+        ('import type * as web from "./types";', "web.Router"),
+        ('/// <reference types="express" />\nexport {};', "Express.Application"),
+        ("interface Router {\n  get(path: string, handler: () => void): void;\n}", "Router"),
+    ],
+    ids=["its types' package", "a package on top", "Deno", "two files away", "a .d.ts", "behind a dot", "global", "of this file"],
+)
+def test_a_parameter_is_a_router_by_the_name_of_its_type(tmp_path: Path, before: str, written: str) -> None:
+    """Wherever the type comes from. Nobody visible calls the method, so its type is all that is known of the parameter."""
+    files = {
+        "types/index.ts": 'export * from "./http";\n',
+        "types/http.ts": 'export type { FastifyInstance } from "fastify";\nexport type { Router } from "express";\n',
+        "declared.d.ts": 'export type { Router } from "express";\n',
+        "orders.ts": f"{APACHE}{before}\n"
+        f'export class Orders {{\n  mount(on: {written}) {{\n    on.get("/orders", list);\n  }}\n}}\nfunction list() {{}}\n',
+    }
+    assert ("GET", "/orders") in _routes(_build(tmp_path, files))
 
 
 def test_express_imported_by_path_from_its_own_package(tmp_path: Path) -> None:

@@ -36,6 +36,8 @@ from eval.oracle.core import (
 )
 from pipeline.symbol_table import SymbolTable
 
+pytestmark = pytest.mark.measuring
+
 # ---------------------------------------------------------------------------
 # Mutation (tree-sitter)
 # ---------------------------------------------------------------------------

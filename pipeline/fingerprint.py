@@ -16,6 +16,7 @@ Phase 44 (v1.3 Self-Healing Graph): Foundation for incremental builds.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import os
 import subprocess
@@ -25,12 +26,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pipeline
-from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, FileState, as_read, aside, file_state, is_source, was_read
-from pipeline.file_walker import DEFAULT_EXTENSIONS, is_walked, suffix
+from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, FileState, as_known, as_read, aside, file_state, is_source, was_read
+from pipeline.file_walker import DEFAULT_EXTENSIONS, is_walked
 from pipeline.git_head import damaged_branch
 from pipeline.languages import all_extensions, load_plugins
+from pipeline.languages.of_file import language_of, suffix
 from pipeline.repo_files import RepoReads, folded
-from pipeline.scan import ScanContext, leads_out
+from pipeline.scan import ScanContext, Scanner, leads_out
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import is_ts_path
 
@@ -62,6 +64,12 @@ class BuildManifest:
     checkers: list[str] = field(default_factory=list)
     # Those that were asked and gave no answer: the next update asks these first, about the whole project.
     unanswered: list[str] = field(default_factory=list)
+    # Those of them that had given none to the build before either: a question does not wait for them again until something changes.
+    silent: list[str] = field(default_factory=list)
+    # The Python files that had a syntax error, by graph path: read as an earlier build read them, or not at all.
+    as_before: list[str] = field(default_factory=list)
+    # Digest of the names that git gave to the build (:func:`listed`). None where the build did not keep it.
+    listed: str | None = None
     # Files left out per pattern, by repo side ("be"/"fe").
     excluded: dict[str, dict[str, int]] = field(default_factory=dict)
     # Digest of the build's non-git inputs (tool version, config file, patterns, frontend, disabled
@@ -71,8 +79,10 @@ class BuildManifest:
     # Absolute roots of the repositories the graph was built from; the MCP tools run git there.
     repo_root: str | None = None
     frontend_root: str | None = None
+    # Each repository's commit, by name, for a graph of several ([[repos]]).
+    commits: dict[str, str] = field(default_factory=dict)
     # What the build read of each source file, by graph path (:func:`source_states`): the next incremental build
-    # compares the files on disk with it. None when the build did not record it (an older one, several repositories).
+    # compares the files on disk with it. None when the build did not record it (an older one).
     read_files: dict[str, FileState] | None = None
     # The other files its stages looked for (:class:`pipeline.repo_files.RepoReads`); those found are in read_files too.
     looked_for: RepoReads = field(default_factory=RepoReads)
@@ -112,14 +122,16 @@ class BuildManifest:
         except (json.JSONDecodeError, TypeError, KeyError):
             return None
 
-    def changed_since_build(self, graph_path: str) -> bool | None:
-        """Whether a source file was edited or deleted after this build read it; None when the build did not record it."""
+    def changed_since_build(self, graph_path: str, path: Path | None = None) -> bool | None:
+        """Whether a source file was edited or deleted after this build read it; None when the build did not record it.
+        ``path``: where the file is now, for a project that was moved since; without it, where the build found it."""
         stored = (self.read_files or {}).get(graph_path)
-        if stored is None or self.repo_root is None:
+        if stored is None or (path is None and self.repo_root is None):
             return None
-        path = Path(self.repo_root, graph_path)
-        if self.frontend_root and graph_path.startswith("frontend/") and _is_ts_source(graph_path):
-            path = Path(self.frontend_root, graph_path.removeprefix("frontend/"))
+        if path is None:
+            path = Path(self.repo_root or "", graph_path)
+            if self.frontend_root and graph_path.startswith("frontend/") and _is_ts_source(graph_path):
+                path = Path(self.frontend_root, graph_path.removeprefix("frontend/"))
         now = file_state(path, stored)
         return now is None or now.sha256 != stored.sha256
 
@@ -194,13 +206,9 @@ def _git_commit_count_between(repo_path: Path, old_sha: str, new_sha: str) -> in
 # ---------------------------------------------------------------------------
 
 
-def _is_python_source(path: str) -> bool:
-    """Check if path is a Python source file (.py only).
-
-    Per D-02: filter to .py only for BE change detection, not all
-    DEFAULT_EXTENSIONS, because only .py files get parsed into the graph.
-    """
-    return Path(path).suffix == ".py"
+def _is_python_source(path: str, language: str = "") -> bool:
+    """Whether a file is Python source: by its ending, or by the ``language`` that its first line names."""
+    return language == "python" or suffix(path) == ".py"
 
 
 def _is_ts_source(path: str) -> bool:
@@ -212,6 +220,12 @@ def _is_ts_source(path: str) -> bool:
 # ---------------------------------------------------------------------------
 # High-level API
 # ---------------------------------------------------------------------------
+
+
+def listed(scanner: Scanner, roots: Iterable[Path]) -> str:
+    """A digest of the names that git gave for these repositories, and of those that it ignores."""
+    names = {str(root.resolve()): (sorted(scanner.files(root)), sorted(scanner.ignored(root))) for root in roots if root.is_dir()}
+    return hashlib.sha256(json.dumps(names, sort_keys=True).encode()).hexdigest()
 
 
 def source_states(
@@ -239,8 +253,13 @@ def source_states(
     plugins = [p for p in load_plugins() if ts_at_real_paths or p.id != "typescript"]
     walked = DEFAULT_EXTENSIONS | all_extensions(plugins)
     readers = {ext: [p for p in plugins if ext in p.extensions] for ext in walked}
+    program = functools.cache(language_of(repo_path, plugins))  # of a file without an ending
+
+    def reads_it(rel: str) -> bool:
+        return any(p.owns(rel) for p in readers.get(suffix(rel), ())) or program(rel) is not None
+
     sides: list[tuple[str, Path, str, Callable[[str], bool], Callable[[str], bool]]] = [
-        ("be", repo_path, "", lambda rel: any(p.owns(rel) for p in readers.get(suffix(rel), ())), lambda rel: is_walked(rel, walked))
+        ("be", repo_path, "", reads_it, lambda rel: is_walked(rel, walked) or program(rel) is not None)
     ]
     if frontend_root is not None and frontend_root.exists():
         sides.append(("fe", frontend_root, "frontend/", _is_ts_source, _is_ts_source))
@@ -286,7 +305,9 @@ def source_states(
             elif state is not None and state != UNREAD and not indexed and (owned(rel) or rel not in tracked):
                 state = aside(state, is_ignored)
             if state is not None:
-                states[mount + rel.removesuffix("/")] = state
+                if side == "be" and indexed and (language := program(rel)) is not None:
+                    state = state._replace(language=language)
+                states[mount + rel.removesuffix("/")] = as_known(state, stored_state)
     return states
 
 
@@ -409,17 +430,14 @@ def create_manifest(
     )
 
 
-def resolve_repo_root(db_path: Path, explicit: str | Path | None = None) -> Path:
-    """The repository a graph belongs to: ``explicit`` (``--repo`` / ``CODE_INTEL_REPO``) when given, else the root
-    recorded in the build manifest next to the database when it still exists, else the folder above the database
-    folder (``<repo>/.code-intel/graph.db``, or ``<repo>/.code-intel/graphs/<rev>/graph.db`` once revisions are
-    published)."""
-    from code_intel.freshness.revisions import folder_of, graph_dir, resolve_graph, state_dir_of
+def resolve_repo_root(db_path: str | Path, explicit: str | Path | None = None) -> Path:
+    """The repository a graph belongs to: ``explicit`` (``--repo`` / ``CODE_INTEL_REPO``) when given, else the project that it
+    is of (:func:`code_intel.freshness.options.project_of`), else the folder above the database folder
+    (``<repo>/.code-intel/graph.db``, or ``<repo>/.code-intel/graphs/<rev>/graph.db`` once revisions are published)."""
+    from code_intel.freshness.options import project_of
+    from code_intel.freshness.revisions import folder_of, resolve_graph, state_dir_of
 
     if explicit:
         return Path(explicit).expanduser().resolve()
-    db = resolve_graph(Path(db_path))  # the manifest sits next to the published revision's database
-    manifest = BuildManifest.load(graph_dir(db))
-    if manifest is not None and manifest.repo_root and Path(manifest.repo_root).is_dir():
-        return Path(manifest.repo_root)
-    return folder_of(state_dir_of(db.resolve())).parent
+    db = resolve_graph(Path(db_path).absolute())
+    return (project_of(db) or folder_of(state_dir_of(db.resolve())).parent).resolve()

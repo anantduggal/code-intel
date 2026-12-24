@@ -15,6 +15,12 @@
 
 Qualified names are Rust paths with the crate name: `mini_redis::db::Db::get`, `<Frame as fmt::Display>::fmt`.
 
+**Uses of a type.** A function that builds a struct or an enum of the project (`Twig { .. }`, `Leaf(1)`, `.map(Leaf)`, a unit struct,
+a variant), or takes one apart in a pattern, has a `USES_TYPE` link to it. `metadata.source_line` is the first line, `metadata.places` holds
+all of them when there are several, and `metadata.built` those that build a value. A type that is only named, as in `fn f(t: &Twig)` or
+`schema_for!(Twig)`, has no link. Nor has a place in a macro that stands outside a function (`thread_local! { .. }`) or in the body of a
+`macro_rules!`.
+
 ## How the crate and module structure is found
 
 - **Crates come from `Cargo.toml`.** That covers workspace members, the lib, bins (`src/main.rs`, `src/bin/*`,
@@ -43,19 +49,44 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
 - **Types come from the code around the call:** `self`, parameter and `let` types, struct literals, return types
   (through `?`, `.await`, `unwrap`, Option/Result combinators), fields, and `for` / `if let` / `match` / closure
   bindings. References, `Box`/`Rc`/`Arc`, lock guards and `impl Deref` are followed to the inner type.
+- **A parameter's pattern is read as a `let`'s,** with the type beside it: `(key, app): (Key, App)`, `Pair { a, .. }: Pair`,
+  `State(app): State<App>`. Where `State` is a type of another crate, its field is not known. One with one type argument, taken apart
+  into one part, most likely holds that argument, so a call on `app`, and on what comes from it, is possible (0.6), with
+  `metadata.receiver = "likely"`.
 - **An empty container takes its types from what is put in it:** after `let mut v = vec![]` (or `Vec::new()`,
   `BTreeMap::new()`, `HashSet::new()`), the first `v.push(x)`, `insert(..)` or `entry(k)` gives the element, key and
   value types, as rust-analyzer infers them, so `v.iter()` and closures over the elements resolve further down.
   A type written on the `let` is never replaced.
+- **Awaiting a value** uses the output of its resolved standard `IntoFuture` or `Future` implementation.
+  Awaiting an async function once yields its declared return type, even when that type can itself be awaited.
+  For an async block the tail expression supplies the output. Pinning or boxing a future preserves it.
+- **Collection element types** flow from the iterator into placeholders in `collect::<Vec<_>>()` and
+  `collect::<Result<Vec<_>, _>>()`. The latter collects the success values. A type on the
+  receiving `let` works too, including `anyhow::Result<Vec<_>>` and `indexmap::IndexSet<_>`.
 - **A block's value is its last expression, read with the block's own `let`s:** so a closure such as
   `|| { let mut c = dir.command(); c.set(); c }`, or `let made = { let c = make(); c };`, gives `c`'s type to what
   calls it or reads it.
+- **Type names** resolve through the module and its imports before the prelude. A local type
+  or alias called `String` keeps its own methods. The full path `std::string::String` still names the standard type.
 - **Generic and trait-object receivers** (`T: Trait`, `impl Trait`, `dyn Trait`) link to the trait's declaration of
-  the method, with `metadata.dispatch = "trait"`, as rust-analyzer does. Ask `impact` on the trait method to reach
-  those callers.
+  the method, with `metadata.dispatch = "trait"`, as rust-analyzer does. Such a call may run each impl, so `callers`,
+  `impact` and `trace` of an impl's method show it as possible, in one step, also when only one impl is known: a macro,
+  an impl for a type parameter or another crate can add one. `metadata.dispatches` and `dispatches_open` mark the
+  trait's method.
+- **Function items** can receive methods from blanket implementations constrained by a callable
+  trait and from traits that extend those implementations. The receiver must resolve to a function
+  and the argument count must match. A unique visible candidate stays possible (0.5) because
+  other bounds and the return type may still rule it out.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.
+
+For a macro invoked in a module, trait or impl, `callers` names the file once per macro,
+however many times the file invokes it. A generated function with its own node owns its
+invocation instead. Only the macro itself is called at an item site. Its arguments may be
+declarations or data.
+An unqualified macro from a dependency needs an import, including a matching `#[macro_use]`.
+Rust keeps imports and exports inside `cfg_attr` across build configurations.
 
 ## How dead code decides
 
@@ -69,11 +100,18 @@ A Rust function is alive when an alive function calls it, or when it is a root
 | A trait's declaration of a method that an impl implements | `alive_protocol` |
 | A library crate's public API: `pub` and reachable from the crate root through `pub mod` or `pub use`, or a `pub` type that an exposed signature or field names | `alive_public_api` |
 | `#[no_mangle]`, `#[export_name]`, a declaration in an `extern` block | `alive_exported` |
+| A function that an attribute macro hands out of the crate, on the function, its `impl` or a `mod` around it: `#[pyfunction]`, `#[pymethods]`, `#[napi]`, `#[wasm_bindgen]`, `#[tauri::command]`, `#[uniffi::export]`, `#[cxx::bridge]`, `#[program]`, `#[Object]`, `#[interface]`, `#[OpenApi]`, `#[ctor]` and more | `alive_exported` |
 | A function an attribute names (`#[arg(value_parser = parse_millis)]`, `#[serde(default = "port")]`) | `alive_reference` |
 
 Some uses are not calls: a function passed as a value (`.map(Error::regex)`) and a call written in a
 `macro_rules!` body. These keep a function alive only while the function using it is alive. They are in
 `metadata.dead_code_refs` of the user, and are not CALLS edges.
+
+**Attribute macros.** A macro is known by the crate it comes from (the `use` lines, a glob import, `#[macro_use] extern crate`, a renamed
+dependency), and what it hands out by its own source: `#[napi] impl` only the methods marked `#[napi]`, `#[wasm_bindgen] impl` only the `pub` ones.
+Macros such as `#[tracing::instrument]` leave the function to the crate, so it is judged as without them. What any other macro does with its
+function is not known: where nothing uses the function, it is `suspected` with `dead_detail: given_to_macro`, not dead, and what it calls is
+kept. The tables are in `pipeline/languages/rust_macros.py`.
 
 ## What to expect
 
@@ -96,11 +134,13 @@ rust-analyzer index of the default features does not see. The calls phase takes 
 
 - **Items behind every `cfg` gate are kept, with the gate in `metadata.cfg`.** The index does not depend on the
   platform. Items with one name under different gates keep separate IDs, numbered `#2`, `#3` and so on in file order.
-- **Only test-generating macros are expanded.** Items made by other `macro_rules!`, by proc macros or by
-  `include!` of build output are not in the graph.
+- **Macro expansion is partial.** For a local `macro_rules!` in textual scope, the index reads a single
+  generated function or method signature from positional `ident` and `ty` arguments. It also handles a
+  rule that adds attributes and calls the same macro. Test generators and table macros have separate
+  support. Arbitrary expansions, procedural macros and `include!` of build output remain outside the graph.
 - **Visibility is not checked.** Code that compiles only names items it can see.
 - **Dead code judges functions and methods only.** Structs, enums, consts, statics and macros keep
-  `dead_code_roots: false` and get no verdict: a struct literal, a const read and a macro use are not CALLS edges yet.
+  `dead_code_roots: false` and get no verdict. Struct literals and const reads have no CALLS edges.
   Neither do functions in a file outside every module tree (`orphan`), which `include!` or a build script may
   still compile.
 - **Test helpers are never called dead.** Like every test symbol, a helper in a `#[cfg(test)]` module is alive. On

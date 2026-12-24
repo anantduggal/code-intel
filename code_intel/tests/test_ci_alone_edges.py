@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.tests.test_ci_alone import finding
 from eval.review import ci_alone
+
+pytestmark = pytest.mark.measuring
 
 TWO = {  # two functions that now return None, each with a caller: two contract-change findings, in two files
     "shop/a.py": ("def fa(x):\n    return x + 1\n", "def fa(x):\n    if x is None:\n        return None\n    return x + 1\n"),

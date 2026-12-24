@@ -9,8 +9,15 @@ class PythonPlugin(BaseLanguagePlugin):
     id = "python"
     display_name = "Python"
     extensions = frozenset({".py"})
+    programs = frozenset({"python", "pypy", "platform-python"})  # the last one is the system's own of Red Hat
     maturity = "L4"
     grammar_module = "tree_sitter_python"
+    quick_update = True
+    import_statements = frozenset({"import_statement", "import_from_statement"})
+
+    def runs_through_its_class(self, method: str) -> bool:
+        # https://docs.python.org/3/reference/lexical_analysis.html#reserved-classes-of-identifiers: the interpreter's own names
+        return method.startswith("__") and method.endswith("__")
 
     def parse(self, graph, symtab, ctx):
         from pipeline.parser import parse_repo
@@ -39,5 +46,9 @@ class PythonPlugin(BaseLanguagePlugin):
 
         ctx.log("Tracing calls...")
         graph = trace_calls(graph, symtab, ctx.root, answers=ctx.answers)
+        if ctx.answers is not None:
+            from pipeline.py_fields import add_fields
+
+            add_fields(graph, ctx.root, ctx.answers, ctx.answers.digests)
         # Names each file reads (dead code demotes a symbol whose name is read to "suspected")
         return collect_name_reads(graph, ctx.root)

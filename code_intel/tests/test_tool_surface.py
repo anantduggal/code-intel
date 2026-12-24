@@ -1,4 +1,4 @@
-"""The MCP tool surface: five core tools by default, short trigger-phrase descriptions, names accepted for symbols."""
+"""The MCP tool surface: six core tools by default, short trigger-phrase descriptions, names accepted for symbols."""
 
 from __future__ import annotations
 
@@ -10,14 +10,15 @@ import pytest
 from mcp.types import CallToolResult
 
 from code_intel.advanced import ADVANCED_TOOLS
-from code_intel.mcp.surface import CORE_TOOLS, OPTIONAL_TOOLS, compact_schema, enabled_tools
-from code_intel.tests.mcp_fixture import build_mcp_db, release_databases  # noqa: F401
+from code_intel.db import SYMBOL_COLUMNS
+from code_intel.mcp.surface import CORE_TOOLS, LONG_ANSWERS, OPTIONAL_TOOLS, compact_schema, enabled_tools
+from code_intel.mcp.tools.context import CODE_ALONE
+from code_intel.tests.mcp_fixture import build_mcp_db
 
-#: Bytes of tools/list + instructions the default surface may use: about 360 tokens at the ~4.7 bytes/token
+#: Bytes of tools/list + instructions the default surface may use: about 425 tokens at the ~4.7 bytes/token
 #: measured by eval/agent_ab (the 12-tool base surface was 16.8 KB, 3,581 tokens).
-SURFACE_BUDGET_BYTES = 1700
+SURFACE_BUDGET_BYTES = 2000
 
-pytestmark = pytest.mark.usefixtures("release_databases")
 
 
 def _content(out):
@@ -49,17 +50,29 @@ def _call(mcp, name: str, **args) -> str:
 
 def _surface_bytes(mcp) -> int:
     tools = asyncio.run(mcp.list_tools())
-    listing = json.dumps({"tools": [t.model_dump(by_alias=True, exclude_none=True) for t in tools]})
+    listing = json.dumps({"tools": [t.model_dump(by_alias=True, exclude_none=True, exclude={"meta"}) for t in tools]})  # as a model reads them
     return len(listing.encode()) + len((mcp.instructions or "").encode())
 
 
 # -- which tools are served ------------------------------------------------------------------------------------
 
-def test_default_surface_is_the_five_core_tools(db, monkeypatch):
+def test_default_surface_is_the_six_core_tools(db, monkeypatch):
     mcp = _server(db, monkeypatch)
     assert {t.name for t in asyncio.run(mcp.list_tools())} == set(CORE_TOOLS)
     # the instructions say when to reach for the tools; the descriptions say what each one does
     assert mcp.instructions and "grep" in mcp.instructions and len(mcp.instructions) < 120
+
+
+def test_an_agent_sees_what_the_tools_are_for_before_it_searches_for_them(db, monkeypatch):
+    """Claude Code shows of a tool without this mark no more than its name, and begins with grep."""
+    told = {t.name: (t.meta or {}).get("anthropic/alwaysLoad") for t in asyncio.run(_server(db, monkeypatch, "core,dead_code").list_tools())}
+    assert told == {**dict.fromkeys(CORE_TOOLS, True), "sql": None, "dead_code": None}
+
+
+def test_a_tool_with_long_answers_says_so(db, monkeypatch):
+    """Else Claude Code puts an answer over 50,000 characters into a file, and the agent has to open that."""
+    told = {t.name: (t.meta or {}).get("anthropic/maxResultSizeChars") for t in asyncio.run(_server(db, monkeypatch).list_tools())}
+    assert told["explain"] == LONG_ANSWERS["explain"] and (told["context"] or 0) > CODE_ALONE and told["callers"] is None
 
 
 def test_extras_are_opt_in(db, monkeypatch):
@@ -69,7 +82,7 @@ def test_extras_are_opt_in(db, monkeypatch):
     assert {"query", "detect_changes", "diff_impact", "dead_code", "coupling", "api_surface"} <= names
 
 
-@pytest.mark.parametrize("setting", ["core,feature_flag", "feature_flag,search,callers,impact,context,cypher"])
+@pytest.mark.parametrize("setting", ["core,feature_flag", "feature_flag,search,explain,callers,impact,context,cypher"])
 def test_a_setting_that_still_names_the_removed_flag_tool_does_no_harm(db, monkeypatch, setting):
     mcp = _server(db, monkeypatch, setting)
     assert {t.name for t in asyncio.run(mcp.list_tools())} == set(CORE_TOOLS)
@@ -148,14 +161,14 @@ def test_default_surface_fits_its_budget(db, monkeypatch):
         ("callers", "Who calls X?"),
         ("impact", "What breaks if I change X?"),
         ("context", "Tell me about X"),
-        ("cypher", "Any other question about the code graph"),
+        ("sql", "Any other question about the code graph"),
     ],
 )
 def test_descriptions_open_with_the_question_they_answer(db, monkeypatch, tool, opening):
     tools = {t.name: t for t in asyncio.run(_server(db, monkeypatch).list_tools())}
     desc = tools[tool].description or ""
     assert desc.startswith(opening)
-    assert len(desc) <= (1200 if tool == "cypher" else 450)  # cypher carries the schema
+    assert len(desc) <= (1200 if tool == "sql" else 450)  # sql carries the schema
 
 
 # -- names resolve -------------------------------------------------------------------------------------------
@@ -175,10 +188,10 @@ def test_callers_accepts_full_ids_and_backticked_calls(db, monkeypatch):
 
 
 def test_an_ambiguous_name_lists_its_candidates(db, monkeypatch):
-    out = _call(_server(db, monkeypatch), "callers", symbol="save")
+    out = _call(_server(db, monkeypatch), "context", symbol="save")
     assert "names 2 symbols" in out
     assert "shop/cart.py:Cart.save:Method" in out and "shop/orders.py:Order.save:Method" in out
-    assert "Callers of" not in out
+    assert "**Kind:**" not in out
 
 
 def test_an_unknown_name_points_to_search(db, monkeypatch):
@@ -313,8 +326,9 @@ def test_compacted_tools_still_take_null_and_omitted_optionals(db, monkeypatch):
         assert "checkout" in _call(mcp, "search", **args)
 
 
-def test_a_failed_cypher_query_gets_the_full_schema(db, monkeypatch):
+def test_a_failed_query_gets_the_full_schema(db, monkeypatch):
     monkeypatch.delenv("CODE_INTEL_TOOLS", raising=False)
-    out = asyncio.run(_server(db, monkeypatch).call_tool("cypher", {"query": "MATCH (n:Nope) RETURN n"}))
+    out = asyncio.run(_server(db, monkeypatch).call_tool("sql", {"query": "SELECT 1 FROM Nope"}))
     text = "".join(c.text for c in out.content)
-    assert out.isError and "Node kinds:" in text and "Edge types:" in text and "USES_TYPE" in text
+    assert out.isError and "kind: " in text and "type: " in text and "USES_TYPE" in text
+    assert f"CodeNode({SYMBOL_COLUMNS})" in text

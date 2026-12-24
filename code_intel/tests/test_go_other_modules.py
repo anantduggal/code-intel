@@ -9,7 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import LINKS, GraphStore
 from code_intel.tests.differential import Repo
 from code_intel.tests.go_fixture import RecordingGraph, link_module
 
@@ -71,6 +71,23 @@ def test_a_value_from_another_module_has_its_type(tmp_path: Path, downloads: Pat
     graph = shop(tmp_path, f'package shop\nimport "example.com/table"\n{use}\n')
     assert graph.calls("use.go:use") == ["row.go:Row.add"]
     assert graph.calls("use.go:use", certain=False) == []
+
+
+def test_the_fields_of_a_result_that_is_written_out_are_known(tmp_path: Path, downloads: Path) -> None:
+    """The braces of `[]struct {` hold fields; those of the function come after them."""
+    rows = """
+        package table
+        type Table[V any] struct { Last V }
+        func Rows[V any](t *Table[V]) []struct {
+            Key   string
+            Value V
+        } {
+            return nil
+        }
+        """
+    put(downloads, {"example.com/table@v1.2.0/table.go": rows})
+    use = "func use(t *table.Table[*Row]) { for _, r := range table.Rows(t) { r.Value.add() } }"
+    assert shop(tmp_path, f'package shop\nimport "example.com/table"\n{use}\n').calls("use.go:use") == ["row.go:Row.add"]
 
 
 def test_nothing_of_the_module_enters_the_graph(tmp_path: Path, downloads: Path) -> None:
@@ -198,9 +215,9 @@ def test_an_update_sees_a_module_that_came_or_changed(tmp_path: Path, downloads:
     def callers(*how: str) -> tuple[list[str], str]:
         said = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--verbose", *how])
         assert said.exit_code == 0, said.output
-        with KuzuAdapter(db) as graph:
+        with GraphStore(db) as graph:
             graph.init_db(read_only=True)
-            rows = graph.query("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' AND b.name = 'add' RETURN a.id")
+            rows = graph.query(f"SELECT a.id FROM {LINKS} WHERE r.type = 'CALLS' AND b.name = 'add'")
         return [row[0] for row in rows], said.output
 
     assert callers()[0] == []

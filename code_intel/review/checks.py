@@ -12,7 +12,7 @@ import difflib
 import re
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import PurePosixPath
@@ -22,6 +22,8 @@ from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
+from code_intel.review.go_breaks import removed_from_go
+from code_intel.review.go_uses import lost_to, new_signature, of_another_type, refused, type_stays
 from code_intel.review.libraries import RULE_PACKS, own_names
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.model import ChangedSymbol, Evidence, Finding
@@ -37,13 +39,16 @@ from code_intel.review.signatures import (
     index_calls,
 )
 from code_intel.review.snapshot import Snapshot
-from pipeline.languages.go_build import build_condition, compiled_beside, head_of
+from code_intel.review.written import ONLY_BEHIND, Does, does, language_of
+from pipeline.languages.of_file import as_written, is_python, with_ending
 
 if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
     from code_intel.advanced.tests_for import SelectedTest, Selector
     from code_intel.review.drift import SiblingIndex
-    from code_intel.review.removed_uses import _Head
+    from code_intel.review.go_uses import GoUses
+    from code_intel.review.removed_uses import Verdict, _Head
+    from pipeline.languages.go_surface import Surface
 
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
                           NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM})
@@ -331,7 +336,7 @@ def _ev_fact(e: Edge) -> str:
 
 
 def _signature_checkable(n: Node, ix: Index) -> bool:
-    if not n.file_path.endswith(".py") or n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+    if not is_python(n) or n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
         return False
     for d in n.decorators or []:
         if decorator_base(d) not in SIGNATURE_KEEPING_DECORATORS:
@@ -357,7 +362,7 @@ _CTOR_SKIP_DECOS = ("dataclass", "dataclasses.dataclass", "attr.s", "attrs.defin
 
 def constructor_of(cls: Node, ix: Index) -> Node | None:
     """The ``__init__`` that a call of *cls* binds to, when the class's own source makes that certain."""
-    if not cls.file_path.endswith(".py") or cls.kind != NodeKind.CLASS:
+    if not is_python(cls) or cls.kind != NodeKind.CLASS:
         return None
     if any(decorator_base(d) in _CTOR_SKIP_DECOS for d in (cls.decorators or [])):
         return None
@@ -388,6 +393,9 @@ class Context:
     hub_min: int
     unknown_authors: set[tuple[str, int]] = field(default_factory=set)  # removed lines that the history check looked at and
     # that are older than a shallow clone's history: (base path, line)
+    go_sides: tuple[Surface, Surface] | None = None  # see go_breaks.sides
+    go_uses: GoUses | None = None  # see go_uses.kept
+    unsettled_in_go: dict[str, int] = field(default_factory=dict)  # why -> of how many removed names it cannot be said that others lose them
 
     @cached_property
     def names(self) -> _Head:
@@ -500,7 +508,7 @@ def _class_level_change(ctx: Context, cls: Node) -> bool:
             continue
         a, b = own_span(n, snap)
         members = [own_span(m, snap) for m in ix.by_file.get(n.file_path, []) if m is not n and a < span(m)[0] and span(m)[1] <= b]
-        comment = "#" if n.file_path.endswith(".py") else None  # in JS, "#count = 0" is a field
+        comment = "#" if is_python(n) else None  # in JS, "#count = 0" is a field
         for ln in lines_outside(by_file.get(n.file_path, set()), [(a, b)], members):
             text = snap.line(n.file_path, ln).strip()
             if text and not (comment and text.startswith(comment)):
@@ -580,6 +588,17 @@ def _resolves_in_head(
     return False
 
 
+def _led_elsewhere(ctx: Context, e: Edge, src_id: str, was: int, now: int, name: str) -> bool:
+    """Whether the uses of *name* on a line that nobody touched lead to new definitions of that name, as many as they lost: it moved, and
+    the old place still gives it. The links know the line and not the use, so one that found nothing is not covered by another beside it."""
+    def led(ix: Index, sid: str, line: int) -> set[str]:
+        links = (x for x in ix.outgoing.get(sid, []) if x.type == e.type and (x.metadata or {}).get("call_line") == line)
+        return {x.target_id for x in links if (tgt := ix.nodes.get(x.target_id)) is not None and tgt.name == name}
+
+    before, after = led(ctx.bix, e.source_id, was), led(ctx.hix, src_id, now)
+    return bool(before) and len(after - before) >= len(before - after)
+
+
 def _reachable_from(ctx: Context, src_path: str, tgt: Node, home: Node | None) -> bool:
     """*tgt* (a head symbol named like the removed *home*) is one the file *src_path* can mean.
 
@@ -594,20 +613,9 @@ def _reachable_from(ctx: Context, src_path: str, tgt: Node, home: Node | None) -
     if tgt.file_path in (home.file_path, src_path):
         return True
     path = PurePosixPath(tgt.file_path)
-    if path.suffix == ".go" and path.parent == PurePosixPath(home.file_path).parent:
-        # all files of a folder are one package: each build that has the file has to have one that declares the name
-        there = {n.file_path for n in ctx.hix.by_name.get(home.name, ()) if PurePosixPath(n.file_path).parent == path.parent and n.kind != NodeKind.METHOD}
-        seen = sorted(f for f in there if src_path.endswith("_test.go") or not f.endswith("_test.go"))
-        return bool(seen) and compiled_beside(_go_builds(ctx, src_path), tuple(_go_builds(ctx, f) for f in seen)) is True
     module = path.parent.name if path.stem == "__init__" else path.stem
     word = re.compile(rf"(?<![\w]){re.escape(module)}(?![\w])")
     return any(_IMPORT_LINE.match(ln) and word.search(ln) for ln in ctx.head.lines(src_path))
-
-
-def _go_builds(ctx: Context, path: str) -> str:
-    """When Go compiles a file, see build_condition."""
-    head, _package, cgo = head_of("\n".join(ctx.head.lines(path)))
-    return build_condition(path, head, cgo)
 
 
 _IMPORT_LINE = re.compile(r"^\s*(?:from\s+\S+\s+import\b|import\b)")
@@ -771,31 +779,37 @@ def check_removed_overrides(ctx: Context) -> list[Finding]:
 
 
 def check_removed_references(ctx: Context) -> list[Finding]:
-    """What the head still names although it is gone. In Python a name is looked up where it is used: one that an import, a
-    re-export or an alias leads to a definition is not gone. Other languages go by the links of the graph, which know their line
-    and not which use on it is theirs: a link that stands there is no sign that this use has found something."""
+    """What the head still names although it is gone. A name is looked up where it is used, in Python, TypeScript and JavaScript: one
+    that an import, a re-export or an alias leads to a definition is not gone. Other languages go by the links of the graph, which know
+    their line and not which use on it is theirs (:func:`_led_elsewhere`)."""
     from code_intel.review.removed_uses import Verdict, uses_left  # here: that module reads this one
 
     findings: list[Finding] = []
-    left = uses_left(ctx.names, [ctx.bix.symbols[sid] for sid in sorted(ctx.removed_ids) if ctx.bix.symbols[sid].file_path.endswith(".py")])
+    looked_up = (".py", *ctx.names.ts.extensions)
+    left = uses_left(ctx.names, [ctx.bix.symbols[sid] for sid in sorted(ctx.removed_ids) if as_written(ctx.bix.symbols[sid]).endswith(looked_up)])
     for sid in sorted(ctx.removed_ids):
         bn = ctx.bix.symbols[sid]
         if ctx.bix.is_test(bn) or (bn.name.startswith("__") and bn.name.endswith("__")):
             continue
         if _inherited_in_head(ctx, bn):
             continue
-        if class_id_of(bn) in ctx.removed_ids:
+        in_go = bn.file_path.endswith(".go") and "#" not in qual_of(sid)  # with one it has no name of its own that others could write
+        if class_id_of(bn) in ctx.removed_ids and not (in_go and type_stays(ctx, bn)):
             continue  # its class is gone too: a use of the class has its own finding, and its bare name is someone else's
+        lost_where: set[str] = set()  # in Go: "" for every build
         new_id = ctx.moved.get(sid) or ctx.renamed.get(sid)
         new_name = ctx.hix.symbols[new_id].name if new_id else None
         said: dict[tuple[str, int], set[Verdict]] = defaultdict(set)
         for u in left.get(sid, []):
             said[u.path, u.line].add(u.verdict)
-        broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts}
+        broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts and ctx.head.is_python(at[0])}
         found = {at for at, verdicts in said.items() if verdicts == {Verdict.FOUND}}  # not REBOUND: what takes the use over may not fit
+        names_it = _Names(ctx, bn, said if sid in left else None)
         sites = [_broken_use(ctx, bn, path, line) for path, line in sorted(broken)]
         site_conf = [0.95] * len(sites)
         seen_sites = {(s.path, s.line or 0) for s in sites}
+        # what is defined inside a function has its name only there, and no other: ``package.kinds`` is another thing
+        written = re.compile(rf"(?<![\w$.]){re.escape(bn.name)}(?![\w$])") if _is_in_a_function(ctx.bix, bn) else _word(bn.name)
         for e in ctx.bix.incoming.get(sid, []):
             if e.source_id == sid or e.source_id.startswith(sid.rsplit(":", 1)[0] + "."):
                 continue  # a symbol's own members
@@ -817,18 +831,25 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                 # the referencing line was edited: still broken only if its new text keeps the old name
                 fd = ctx.diff.by_old().get(src_b.file_path)
                 h = fd.hunk_for_old(bline) if fd else None
-                hit = next((ln for ln, t in sorted((h.added if h else {}).items()) if _word(bn.name).search(t)), None)
+                hit = next((ln for ln, t in sorted((h.added if h else {}).items()) if written.search(t) and names_it.at(hpath, ln)), None)
                 if hit is None:
                     continue
                 hline, conf = hit, 0.8
             else:
                 conf = 0.95
             text = ctx.head.line(hpath, hline)
-            if not _word(bn.name).search(text) or (hpath, hline) in found:
+            if not written.search(text) or (hpath, hline) in found or not names_it.at(hpath, hline):
                 continue
             hline_owner = src_h_id
-            if _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None, bn):
+            if in_go:
+                where = None if hline is None or of_another_type(ctx, bn, hline_owner, hline) else lost_to(ctx, bn, hpath, hline)
+                if where is None:
+                    continue
+                lost_where.add(where)
+            elif _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None, bn):
                 continue
+            if conf == 0.95 and not (hpath.endswith(".go") or ctx.head.is_python(hpath)) and _led_elsewhere(ctx, e, src_h_id, bline, hline, bn.name):
+                continue  # Python and Go have been asked by their own rules: a use can lead to what moved and no longer compile
             tier = (e.metadata or {}).get("resolution_tier")
             if tier in _RECEIVER_TIERS:
                 conf -= 0.1
@@ -843,13 +864,19 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`"
             sites.append(Evidence(hpath, hline, note, text.strip()[:160], "RIGHT",
                                   f"base {_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(hpath, hline)))
-        sites += [s for s in _text_references(ctx, bn, seen_sites) if (s.path, s.line or 0) not in found]
+        for site in (s for s in _text_references(ctx, bn, seen_sites) if (s.path, s.line or 0) not in found and names_it.at(s.path, s.line or 0)):
+            where = "" if not in_go else lost_to(ctx, bn, site.path, site.line) if site.line is not None else None
+            if where is not None:
+                sites.append(site)
+                lost_where.update([where] if in_go else [])
         if not sites:
             continue
         graph_sites = [s for s in sites if not s.fact.startswith("text")]
         conf = max(site_conf) if site_conf else 0.55
         outside = [s for s in sites if not ctx.changed_file(s.path)]
         what = f"renamed to `{new_name}`" if sid in ctx.renamed else ("moved" if sid in ctx.moved else "removed")
+        if lost_where and "" not in lost_where:
+            what = f"removed{min(lost_where)}"
         title = f"`{qual_of(sid)}` was {what} but {len(sites)} reference(s) still use `{bn.name}`"
         anchor_path, anchor_line, side = bn.file_path, bn.start_line, "LEFT"
         if new_id:
@@ -883,12 +910,42 @@ def _broken_use(ctx: Context, bn: Node, path: str, line: int) -> Evidence:
     return Evidence(path, line, note, text[:160], "RIGHT", f"`{bn.name}` leads to no definition there", ctx.in_diff(path, line))
 
 
+class _Names:
+    """Whether a line of the head that has the name of the removed definition *gone* can mean it. It cannot where every place of the name on
+    the line is certainly something else: a variable of that name, which is set and read, and no method is used by it. Any other form can.
+    *said*: what the look-up by name says of a Python project."""
+
+    def __init__(self, ctx: Context, gone: Node, said: Mapping[tuple[str, int], set[Verdict]] | None) -> None:
+        self._ctx, self._gone, self._said = ctx, gone, said
+        self._does: dict[str, dict[int, set[Does]] | None] = {}
+
+    def at(self, path: str, line: int) -> bool:
+        if self._ctx.head.is_python(path):
+            module = self._ctx.names.module(path)
+            if self._said is None or module is None:
+                return True  # not looked for, or a file that cannot be parsed
+            there = self._said.get((path, line), set())  # what is loaded, read behind a dot or imported there, and no name that is set
+            looked_up = there - {"unseen"} if class_id_of(self._gone) is not None else there
+            return bool(looked_up) or line in module.said_otherwise(self._gone.name)
+        written = with_ending(path, self._ctx.head.language(path))
+        if path not in self._does:
+            self._does[path] = does(written, "\n".join(self._ctx.head.lines(path)), self._gone.name)
+        if (lines := self._does[path]) is None or line not in lines:
+            return True
+        a_variable = {Does.BOUND, Does.NOTED}
+        if self._gone.kind == NodeKind.METHOD and language_of(written) in ONLY_BEHIND:
+            a_variable.add(Does.READ)
+        return not lines[line] <= a_variable
+
+
 def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list[Evidence]:
     """References the graph did not resolve: the name used as code (a call, an attribute, an import) in files that
     imported its module in the base graph, when no head symbol of that name could satisfy it."""
     name = bn.name
     if len(name) < 4 or name in _COMMON_NAMES or name in BUILTIN_BLOCKLIST or ctx.hix.by_name.get(name):
         return []
+    if _is_in_a_function(ctx.bix, bn):
+        return []  # nobody else can name it, and a use of it in that function has a link in the base
     importers: set[str] = {bn.file_path}
     file_id = f"{bn.file_path}:{PurePosixPath(bn.file_path).name}:{NodeKind.FILE}"
     for e in ctx.bix.incoming.get(file_id, []) + ctx.bix.incoming.get(bn.id, []):
@@ -900,7 +957,7 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
         if not hpath:
             continue
         lines = ctx.head.lines(hpath)
-        for i in code_uses(lines, name, python=hpath.endswith(".py")):
+        for i in code_uses(lines, name, python=ctx.head.is_python(hpath)):
             if (hpath, i) in seen:
                 continue
             out.append(Evidence(hpath, i, f"still uses `{name}`", lines[i - 1].strip()[:160], "RIGHT",
@@ -910,6 +967,13 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
             if len(out) >= 10:
                 return out
     return out
+
+
+def _is_in_a_function(ix: Index, n: Node) -> bool:
+    """Whether *n* is defined inside a function or a method: then its name stands for it only there."""
+    path, qual = n.file_path, qual_of(n.id)
+    around = qual.rpartition(".")[0]
+    return any(f"{path}:{around}:{kind}" in ix.nodes for kind in (NodeKind.FUNCTION, NodeKind.METHOD))
 
 
 def code_uses(lines: list[str], name: str, python: bool) -> list[int]:
@@ -1027,7 +1091,7 @@ def _handed_over(ctx: Context) -> Iterator[tuple[Edge, str]]:
     elsewhere, or a method went from a class whose base has one of that name."""
     for sid, edges in ctx.hix.outgoing.items():
         before = ctx.bix.outgoing.get(sid, [])
-        if not ctx.hix.file_of(sid).endswith(".py") or [e.target_id for e in before] == [e.target_id for e in edges]:
+        if not ctx.head.is_python(ctx.hix.file_of(sid)) or [e.target_id for e in before] == [e.target_id for e in edges]:
             continue
         was = _reached(before, partial(_line_now, ctx.diff, ctx.bix.file_of(sid)))
         now = _reached(edges, lambda line: line)
@@ -1076,7 +1140,7 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
     for sid in sig_changed:
         candidates[sid].extend(ix.callers(sid))
     for path in ctx.added_by_file:
-        if not path.endswith(".py") or not (touched := _touched_calls(ctx, path)):
+        if not ctx.head.is_python(path) or not (touched := _touched_calls(ctx, path)):
             continue
         for sid in (*(n.id for n in ix.by_file.get(path, [])), f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}"):
             for e in ix.outgoing.get(sid, []):
@@ -1101,7 +1165,7 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
         for e in edges:
             said = e.metadata or {}
             line, path, at = said.get("call_line"), ix.file_of(e.source_id), _place(e)
-            if not line or not path.endswith(".py") or at is None:
+            if not line or not ix.snap.is_python(path) or at is None:
                 continue  # nothing is written there that calls it (a route that a test client asks for)
             if (path, at) in seen:
                 continue
@@ -1158,6 +1222,42 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
     return findings
 
 
+def check_go_calls(ctx: Context) -> list[Finding]:
+    """The calls of a Go function or method that its new signature does not take any more, one finding for each function. Only those
+    that Go surely refuses: a constant takes the type that is asked for, and what an interface takes the text does not say."""
+    findings: list[Finding] = []
+    for sid in sorted(ctx.modified_ids):
+        hn, bn = ctx.hix.symbols[sid], ctx.bix.symbols[sid]
+        if not hn.file_path.endswith(".go") or hn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or (change := new_signature(ctx, bn, hn)) is None:
+            continue
+        bad: dict[tuple[str, int], Evidence] = {}
+        places: set[tuple[str, int, int]] = set()  # of the calls: a line can have several
+        for e in ctx.hix.callers(sid):
+            path, at = ctx.hix.file_of(e.source_id), (e.metadata or {}).get("call_at")
+            if at is None or e.confidence < 0.7 or (path, *at) in places or not refused(ctx, change, hn, path, at):
+                continue
+            places.add((path, *at))
+            line = at[0]
+            bad[path, line] = Evidence(path, line, "does not fit it", ctx.head.line(path, line).strip()[:160], "RIGHT",
+                                       f"{_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(path, line))
+        if not bad:
+            continue
+        sites = sorted(bad.values(), key=lambda b: (b.path, b.line))
+        outside = sum(not ctx.changed_file(path) for path, *_ in places)
+        findings.append(Finding(
+            rule="broken-call", severity="error", confidence=0.9,
+            title=f"{len(places)} call(s) of `{qual_of(sid)}` no longer match its signature",
+            message=(f"`{qual_of(sid)}` is `{change.written[1]}` (was `{change.written[0]}`); Go refuses {len(places)} call(s)"
+                     + (f", {outside} in files this change does not touch." if outside else ".")),
+            path=hn.file_path, line=ctx.anchor_head(hn), side="RIGHT", symbol=sid, evidence=sites[:20],
+            facts={"callers": ctx.hix.fan_in(sid), "broken_sites": len(places), "sites_outside_diff": outside, "signature": change.written[1],
+                   "signature_changed": True},
+            suggestion="Update the calls listed, or keep the old function beside one with a new name.",
+            tests=ctx.hix.tests_reaching(sid, limit=8),
+        ))
+    return findings
+
+
 # ---------------------------------------------------------------------------
 # Check 3: public API changes
 # ---------------------------------------------------------------------------
@@ -1173,14 +1273,24 @@ def _base_with_same_break(ctx: Context, hn: Node, breaking: dict[str, list[str]]
     return same[-1] if same else None
 
 
+def missing_tags_note(ctx: Context) -> str:
+    """What :func:`removed_from_go` could not tell; "" when it could."""
+    return "; ".join(
+        f"for {n} removed Go definition(s) that another module could import it is not known whether that breaks others: {why}"
+        for why, n in ctx.unsettled_in_go.items()
+    )
+
+
 def check_public_api(ctx: Context) -> list[Finding]:
     """One finding per break: a removed class carries the members removed with it, and a base method carries the
     overrides that change the same way."""
-    out: list[Finding] = []
+    out = removed_from_go(ctx)
     removed = []
     for sid in sorted(ctx.removed_ids):
         bn = ctx.bix.symbols[sid]
         if not ctx.bix.is_public(bn) or bn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS):
+            continue
+        if bn.file_path.endswith(".go"):
             continue
         if sid in ctx.moved and ctx.hix.is_public(ctx.hix.symbols[ctx.moved[sid]]):
             continue
@@ -1216,7 +1326,7 @@ def check_public_api(ctx: Context) -> list[Finding]:
         hn, bn = ctx.hix.symbols[sid], ctx.bix.symbols[sid]
         if not (ctx.bix.is_public(bn) or ctx.hix.is_public(hn)) or (hn.parameters or "") == (bn.parameters or ""):
             continue
-        if not hn.file_path.endswith(".py") or hn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+        if not is_python(hn) or hn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
             continue
         old, new = Signature.parse(bn.parameters), Signature.parse(hn.parameters)
         if old is None or new is None:
@@ -1258,7 +1368,7 @@ def check_override_drift(ctx: Context) -> list[Finding]:
     out: list[Finding] = []
     for sid in sorted(ctx.modified_ids):
         hn, bn = ix.symbols[sid], bix.symbols[sid]
-        if hn.kind != NodeKind.METHOD or not hn.file_path.endswith(".py") or hn.name.startswith("__"):
+        if hn.kind != NodeKind.METHOD or not is_python(hn) or hn.name.startswith("__"):
             continue
         if (hn.parameters or "") == (bn.parameters or ""):
             continue
@@ -1486,7 +1596,7 @@ def check_new_dead_code(ctx: Context) -> list[Finding]:
     return out
 
 
-ALL_CHECKS = (check_call_bindings, check_async_contracts, check_removed_references, check_removed_overrides, check_public_api,
+ALL_CHECKS = (check_call_bindings, check_go_calls, check_async_contracts, check_removed_references, check_removed_overrides, check_public_api,
               check_override_drift, check_hub_changes, check_new_dead_code)
 
 

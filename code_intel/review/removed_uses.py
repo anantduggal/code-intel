@@ -18,6 +18,7 @@ import copy
 import enum
 import re
 import sys
+import tomllib
 import typing
 from collections import defaultdict
 from collections.abc import Callable, Iterable
@@ -28,17 +29,19 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, TypeAlias
 
 from code_intel.constants import NodeKind
+from code_intel.db import LINKS
 from code_intel.models import Node
 from code_intel.review.checks import Index, class_id_of, code_uses, module_file, qual_of
 from code_intel.review.decorated import Decorators, Home, Stands
 from code_intel.review.linemap import Diff
 from code_intel.review.listed import DEFS
-from code_intel.review.py_names import Bindings, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
+from code_intel.review.py_names import Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
 from code_intel.review.snapshot import working_files
 from code_intel.review.sources import WORKTREE, WorkingFiles, read_blob, read_listed
 from code_intel.review.ts_names import TsFiles
 from code_intel.review.word_search import lines_naming
-from pipeline.languages import load_plugins
+from pipeline.languages import code_that_can_use
+from pipeline.languages.of_file import as_text_says, as_written, is_python, is_python_text, suffix
 
 #: Standard modules whose classes are asked what they define when a class of the repository extends one.
 _ASKED = {"builtins": builtins, "abc": abc, "enum": enum, "typing": typing, "collections.abc": collections.abc}
@@ -77,7 +80,7 @@ class Use:
 
 
 class Queryable(Protocol):
-    def query(self, cypher: str, params: dict[str, Any] | None = None) -> list[Any]: ...
+    def query(self, sql: str, params: dict[str, Any] | None = None) -> list[Any]: ...
 
 
 class _Side(Protocol):
@@ -99,6 +102,10 @@ class _Side(Protocol):
         """name -> path -> line number -> text, for each line that has the name as a word."""
         ...
 
+    def leads(self, path: str, specifier: str) -> str | None:
+        """The file that an import of a TypeScript or JavaScript file leads to, as the build resolved it."""
+        ...
+
 
 @dataclass
 class _Stored:
@@ -109,12 +116,11 @@ class _Stored:
     diff: Diff
 
     def files(self) -> set[str]:
-        return {r[0] for r in self.adapter.query("MATCH (f:CodeNode) WHERE f.kind = 'File' RETURN f.file_path")}
+        return {r[0] for r in self.adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")}
 
     def bases(self) -> Iterable[tuple[str, str]]:
         return self.adapter.query(
-            "MATCH (c:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type IN ['EXTENDS', 'IMPLEMENTS'] "
-            "AND c.kind = 'Class' AND b.kind = 'Class' RETURN c.id, b.id"
+            f"SELECT a.id, b.id FROM {LINKS} WHERE r.type IN ('EXTENDS', 'IMPLEMENTS') AND a.kind = 'Class' AND b.kind = 'Class'"
         )
 
     def text(self, path: str) -> str:
@@ -132,6 +138,9 @@ class _Stored:
 
     def lines_with(self, names: list[str]) -> dict[str, dict[str, dict[int, str]]]:
         return lines_naming(self.repo, self.diff.head, names)
+
+    def leads(self, path: str, specifier: str) -> str | None:
+        """Not asked here: such a use stays unclear, and is told as that."""
 
 
 @dataclass
@@ -162,6 +171,10 @@ class _InMemory:
             else lines_naming(snap.home, snap.sha if snap.sha == WORKTREE else None, names)
         )
 
+    def leads(self, path: str, specifier: str) -> str | None:
+        links = self.head.outgoing.get(f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}", ())
+        return next((self.head.file_of(e.target_id) for e in links if (e.metadata or {}).get("source_specifier") == specifier), None)
+
 
 def removed_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Node]) -> dict[str, list[Use]]:
     """Those of :func:`uses_left`, on a graph in the database, that are or can be lost or go to another definition."""
@@ -176,7 +189,7 @@ def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
     if not wanted:
         return {}
     hits = head.side.lines_with(sorted({n.name for n in wanted}))
-    return {n.id: _uses_of(head, n, _related(hits.get(n.name, {}), n.file_path)) for n in wanted if class_id_of(n) not in head.gone}
+    return {n.id: _uses_of(head, n, _related(hits.get(n.name, {}), n, head.text)) for n in wanted if class_id_of(n) not in head.gone}
 
 
 def is_dunder(name: str) -> bool:
@@ -185,17 +198,14 @@ def is_dunder(name: str) -> bool:
 
 def named_in_code(adapter: Queryable, repo: Path, head: str, names: set[str]) -> set[str]:
     """Those of *names* that a file of the graph still has as a word (in a comment or a string too)."""
-    files = {r[0] for r in adapter.query("MATCH (f:CodeNode) WHERE f.kind = 'File' RETURN f.file_path")}
+    files = {r[0] for r in adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")}
     return {name for name, by_path in lines_naming(repo, head, sorted(names)).items() if files & by_path.keys()}
 
 
-def _related(by_path: dict[str, dict[int, str]], home: str) -> dict[str, dict[int, str]]:
-    """The files in the languages that can use a definition of the file *home*."""
-    suffix = PurePosixPath(home).suffix
-    plugins = load_plugins()
-    ids = {i for p in plugins if suffix in p.extensions for i in (p.id, *p.shares_code_with)}
-    suffixes = {suffix}.union(*(p.extensions for p in plugins if p.id in ids))
-    return {p: lines for p, lines in by_path.items() if PurePosixPath(p).suffix in suffixes}
+def _related(by_path: dict[str, dict[int, str]], gone: Node, text: Callable[[str], str]) -> dict[str, dict[int, str]]:
+    """The files in the languages that can use the definition *gone*. ``text``: of a file, for one without an ending."""
+    endings = code_that_can_use(as_written(gone))
+    return {p: lines for p, lines in by_path.items() if suffix(p if suffix(p) else as_text_says(p, text(p))) in endings}
 
 
 def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[Use]:
@@ -205,7 +215,7 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
     home = head.moved.get(gone.file_path, gone.file_path)
     if PurePosixPath(home).suffix in head.ts.extensions:
         return sorted((Use(p, ln, Verdict(v)) for p in hits for ln, v in head.ts.uses(p, gone, home)), key=lambda u: (u.path, u.line))
-    if not home.endswith(".py"):
+    if not is_python(gone):
         return [Use(p, ln, Verdict.UNCLEAR) for p in sorted(hits) for ln in code_uses(head.text(p).splitlines(), gone.name, python=False)]
     now = replace(gone, file_path=home, id=home + gone.id.removeprefix(gone.file_path))
     out: set[Use] = set()
@@ -257,6 +267,8 @@ def _name_verdict(head: _Head, module: Module, ref: Ref, gone: Node) -> Verdict 
     if ref.path:
         return head.lost(head.dotted_module(ref.path), ref.path, gone)
     if ref.imported is not None:
+        if head.from_a_library(module.path, ref.imported.module):
+            return Verdict.FOUND  # that one's name, and no use of the removed one
         return head.lost(head.resolve_module(module.path, ref.imported.module), ref.imported.module, gone)
     if ref.on is not None:
         thing = head.type_of(module, ref.on, ref.at)
@@ -264,7 +276,9 @@ def _name_verdict(head: _Head, module: Module, ref: Ref, gone: Node) -> Verdict 
             return None
         return head.lost(thing.id if thing.what == "module" else None, thing.id, gone)
     bound = module.binding(ref.bare, ref.at)
-    if bound is not None:
+    if bound is not None and not ref.at.unread:
+        bound = (head.at_run_time(module, bound[0]), bound[1])
+    if bound is not None and bound[0]:
         at_the_top = bound[1].scopes == (module.tree,)  # else it is a name of the function's own, and no use of the removed one
         return _as_verdict(head.all_of(module.path, bound[0], gone, defined=not at_the_top or gone.name in module.defined))
     found = _as_verdict(head.find(module.path, gone.name, gone))
@@ -343,8 +357,18 @@ class _Head:
         return self.side.files()
 
     @cached_property
+    def _lazy(self) -> bool:
+        """The project runs on Python 3.14 and later alone, which reads an annotation only when something asks for it."""
+        try:
+            needs = tomllib.loads(self.text("pyproject.toml")).get("project", {}).get("requires-python", "")
+        except tomllib.TOMLDecodeError:
+            return False
+        least = re.search(r"(?:>=|~=|==)\s*3\.(\d+)", str(needs))
+        return least is not None and int(least[1]) >= 14
+
+    @cached_property
     def ts(self) -> TsFiles:
-        return TsFiles(self.files, self.text)
+        return TsFiles(self.files, self.text, self.side.leads)
 
     @cached_property
     def _by_tail(self) -> dict[str, list[str]]:
@@ -377,7 +401,7 @@ class _Head:
     def module(self, path: str) -> Module | None:
         """The parsed file; None when it is not there or this Python cannot parse it."""
         if path not in self._modules:
-            self._modules[path] = _parsed(path, self.text(path)) if path in self.files else None
+            self._modules[path] = _parsed(path, self.text(path), lazy=self._lazy) if path in self.files else None
         return self._modules[path]
 
     def _before(self, path: str) -> dict[str, Bindings]:
@@ -440,7 +464,7 @@ class _Head:
             return _Found.NEVER
         self._open.add((path, name))
         try:
-            bound = module.bound_in(module.tree).get(name)
+            bound = self.at_run_time(module, module.bound_in(module.tree).get(name) or [])
             if bound:
                 return self.all_of(path, bound, gone, defined=name in module.defined)
             if self._submodule(path, name) is not None:
@@ -510,6 +534,7 @@ class _Head:
         return _Found.HERE if _Found.HERE in found else _Found.OTHER
 
     def _imported_from(self, path: str, by: Import, gone: Node) -> _Found:
+        module = self.module(path)
         if by.name is None:
             return _Found.OTHER
         found = self._candidates(path, by.module)
@@ -517,10 +542,8 @@ class _Head:
             if by.name == gone.name and gone.file_path in found:
                 return _Found.UNKNOWN
             # a library's: the import gives the name or ends the module there, unless the code around goes on without it
-            module = self.module(path)
             sure = (
-                not found
-                and not self._of_the_project(by.module)
+                self.from_a_library(path, by.module)
                 and module is not None
                 and not self._runs_without(module, by.at, ModuleNotFoundError)  # what Python raises for a library that is not there
             )
@@ -528,13 +551,39 @@ class _Head:
         if self._submodule(found[0], by.name) is not None:
             return _Found.OTHER
         there = self.find(found[0], by.name, gone)
-        module = self.module(path)
         return _Found.UNKNOWN if there is _Found.LOST and module is not None and self._runs_without(module, by.at, ImportError) else there
 
-    def _of_the_project(self, written: str) -> bool:
-        """The import is of a package of this repository, so a file that is not here is nowhere."""
+    def from_a_library(self, path: str, written: str) -> bool:
+        """The import is of no package of this repository. One of this repository whose file is not here is nowhere."""
         top = written.partition(".")[0]
-        return not top or top in self._folders or bool(self._candidates("", top))
+        return bool(top) and top not in self._folders and not self._candidates(path, written) and not self._candidates("", top)
+
+    def at_run_time(self, module: Module, bound: Bindings) -> Bindings:
+        """The bindings that a running program has: an import for type checkers alone gives it no name. A module that can change
+        itself as it runs often says by such an import what it will have then."""
+        return bound if module.reaches_itself else [by for by in bound if by is None or not self._for_type_checkers(module, by.at)]
+
+    def _for_type_checkers(self, module: Module, at: Place) -> bool:
+        """It stands where no running program comes: under ``if TYPE_CHECKING:``, or in the other branch of ``if not TYPE_CHECKING:``."""
+        return any(
+            self._at_run_time_is(module, g.of.test, at) is True
+            if isinstance(g, Else)
+            else isinstance(g, ast.If) and self._at_run_time_is(module, g.test, at) is False
+            for g in at.guards
+        )
+
+    def _at_run_time_is(self, module: Module, test: ast.expr, at: Place) -> bool | None:
+        """What a condition is when the program runs, as far as ``TYPE_CHECKING``, False there, and what is written out settle it."""
+        match test:
+            case ast.Constant(value=value):
+                return bool(value)
+            case ast.UnaryOp(op=ast.Not(), operand=part):
+                return None if (of := self._at_run_time_is(module, part, at)) is None else not of
+            case ast.BoolOp(op=op, values=parts):
+                settles = isinstance(op, ast.Or)
+                known = {self._at_run_time_is(module, part, at) for part in parts}
+                return settles if settles in known else None if None in known else not settles
+        return False if module.origin(test, at) == "typing.TYPE_CHECKING" else None
 
     def _was(self, path: str, name: str, gone: Node) -> bool:
         """The file at *path* had *gone* under *name* before: its own definition, or one it took from elsewhere. Another
@@ -567,8 +616,8 @@ class _Head:
                 caught = [h.type for h in guard.handlers]
             elif isinstance(guard, ast.ExceptHandler):  # the second choice of an import
                 caught = [guard.type] if issubclass(error, ImportError) else []
-            elif isinstance(guard, ast.If):
-                if module.origin(guard.test, at) == "typing.TYPE_CHECKING":
+            elif isinstance(guard, (ast.If, Else)):
+                if self._for_type_checkers(module, replace(at, guards=(guard,))):
                     return True
                 continue
             else:
@@ -841,7 +890,7 @@ class _Head:
         self._set.update({name: set() for name in new})  # what one is set on is looked up in names that may be read from here
         for name, hits in self.side.lines_with(new).items():
             told = re.compile(rf"""[.'"]{re.escape(name)}\b""")
-            there = [p for p, lines in hits.items() if p.endswith(".py") and any(map(told.search, lines.values()))]
+            there = [p for p, lines in hits.items() if any(map(told.search, lines.values())) and is_python_text(p, self.text(p))]
             for module in filter(None, map(self.module, there)):
                 things = [self.type_of(module, on, at) for on, at in module.set_from_outside(name)]
                 self._set[name] |= {t.id for t in things if t is not None and t.what == "module" and t.id != module.path}
@@ -1034,9 +1083,9 @@ def _values(module: Module, node: ast.expr, at: Place) -> list[tuple[ast.expr, P
     return [(v, found[1]) for v in held if v is not None and not isinstance(v, ast.Constant)]
 
 
-def _parsed(path: str, source: str) -> Module | None:
+def _parsed(path: str, source: str, *, lazy: bool = False) -> Module | None:
     try:
-        return Module(path, ast.parse(source))
+        return Module(path, ast.parse(source), lazy=lazy)
     except (SyntaxError, ValueError, RecursionError):
         return None
 

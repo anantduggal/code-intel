@@ -1,4 +1,5 @@
-"""Pipeline stage: record where each name is *read* in every Python file.
+"""Pipeline stage: record where each name is *read* in every Python file, and (:func:`names_read`, at its end) in every TypeScript and
+JavaScript file.
 
 A read is any load of a bare name or an attribute name (``foo``, ``x.foo``), including
 inside f-string interpolations (``f"{foo}"``), a string literal passed to ``getattr``/``hasattr``/``setattr``/``delattr``, an
@@ -23,19 +24,23 @@ import functools
 import logging
 import re
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
+from itertools import chain, pairwise
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import tree_sitter_python
-from tree_sitter import Language, Parser
+from tree_sitter import Language, Parser, Query, QueryCursor, Tree
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
+from pipeline.frameworks import tsast
+from pipeline.languages.of_file import is_python
 from pipeline.module_roots import foreign_roots, repo_tops
 from pipeline.parse_cache import cached_parse
 from pipeline.source import read_source
+from pipeline.ts_scopes import names_bound_by
 from pipeline.unused_imports import unread_imports
 from pipeline.unused_nested import unread_nested
 
@@ -108,7 +113,7 @@ def _python_sources(
     graph: KnowledgeGraph, repo_path: Path, changed_files: set[str] | None
 ) -> Iterator[tuple[Node, bytes]]:
     for node in graph.iter_nodes():
-        if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
+        if node.kind != NodeKind.FILE or not is_python(node):
             continue
         if changed_files is not None and node.file_path not in changed_files:
             continue
@@ -156,7 +161,7 @@ def _every_identifier(root: Any) -> dict[str, list[int]]:
 
     def add(name: str, line: int) -> None:
         lines = reads.setdefault(name, [])
-        if len(lines) < MAX_LINES_PER_NAME and (not lines or lines[-1] != line):
+        if not lines or lines[-1] != line:
             lines.append(line)
 
     for node, key in sorted(found, key=lambda pair: (pair[0].start_byte, pair[1])):
@@ -171,7 +176,7 @@ def _every_identifier(root: Any) -> dict[str, list[int]]:
                 add(run.group(0) + "*", line)
         elif _getattr_on_self(node):
             add("self.*", line)
-    return reads
+    return {name: _kept(lines) for name, lines in reads.items()}
 
 
 def _getattr_on_self(call: Any) -> bool:
@@ -205,9 +210,9 @@ def _file_reads(
         if kind in _NOT_NAME_READS or (name, line) in foreign:
             continue
         lines = reads.setdefault(name, [])
-        if len(lines) < MAX_LINES_PER_NAME and (not lines or lines[-1] != line):
+        if not lines or lines[-1] != line:
             lines.append(line)
-    return reads, import_uses
+    return {name: _kept(sorted(set(lines))) for name, lines in reads.items()}, import_uses
 
 
 def _foreign_lines(tree: Any, reads: list[Read], tops: frozenset[str]) -> set[tuple[str, int]]:
@@ -727,3 +732,145 @@ _READERS: dict[str, Reader] = {
     **dict.fromkeys(_TARGET_GROUPS, _read_targets),
     **dict.fromkeys(("global_statement", "nonlocal_statement", "comment", "keyword_identifier"), _read_nothing),
 }
+
+
+# -- TypeScript and JavaScript --------------------------------------------------------------------------------------------
+
+#: Where a file names a member of any object, or what another module defines. A key, a field and a tag's attribute only declare a name.
+#: ts_parser.py looks for these together with what else it wants from a file: a walk through the tree costs more than what is found.
+NAMED = (
+    "(member_expression property: (_) @name)",
+    "(nested_identifier property: (_) @name)",
+    "(nested_type_identifier name: (_) @name)",
+    "(pair_pattern key: (property_identifier) @name)",
+    "(shorthand_property_identifier_pattern) @name",  # ``const { total } = cart``
+    "(subscript_expression index: [(string) (template_string)] @text)",
+    # ``this["on" + kind]()``: every member whose name begins so may be meant
+    "(subscript_expression index: (binary_expression left: (string) @start))",
+    "(subscript_expression index: (binary_expression left: (binary_expression left: (string) @start)))",
+    "(import_specifier name: (_) @name)",
+    "(import_clause (identifier) @name)",  # often the name of the default export, and all that is known of a path that is not resolved
+    "(export_statement (export_clause (export_specifier name: (_) @name)) source: (_))",
+    "(export_specifier name: (_) @name alias: (_))",  # ``export { quote }`` alone uses nothing: who takes it has to name it
+)
+_BARE = frozenset({"identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern", "type_identifier"})
+#: What gives a name to a definition or a variable, and the field that holds it ("" for any part).
+_DECLARES = {
+    "variable_declarator": "name", "function_declaration": "name", "generator_function_declaration": "name", "function_signature": "name",
+    "class_declaration": "name", "abstract_class_declaration": "name", "interface_declaration": "name", "type_alias_declaration": "name",
+    "enum_declaration": "name", "type_parameter": "name", "export_specifier": "alias", "required_parameter": "pattern",
+    "optional_parameter": "pattern", "arrow_function": "parameter", "catch_clause": "parameter", "for_in_statement": "left",
+    "assignment_pattern": "left", "pair_pattern": "value", "array_pattern": "", "rest_pattern": "", "object_pattern": "",
+}  # fmt: skip
+
+
+def names_read(tree: Tree, source: bytes, own: Mapping[str, bool], named: Mapping[str, list[Any]]) -> dict[str, list[int]]:
+    """The names that a TypeScript or JavaScript file reads, as :func:`collect_name_reads` stores them for Python: the members of any
+    object, what it imports, and what it defines itself. *own*: the names of its definitions, each with whether one of them stands inside
+    a function. *named*: what :data:`NAMED` finds in it. Which definition a name means is not asked: that keeps more alive, never less."""
+    root = tree.root_node
+    lines: dict[str, set[int]] = {}
+    for node in named.get("name", ()):
+        lines.setdefault((node.text or b"").decode("utf-8", errors="replace"), set()).add(node.start_point[0] + 1)
+    for node in chain(named.get("text", ()), named.get("start", ())):
+        name = tsast.string_value(node) if node.parent is not None and node.parent.type == "subscript_expression" else None
+        if name is None and (start := tsast.string_start(node)):  # stored as Python's computed names are: ``on*``, ``self.on*`` for its own class
+            name = f"{'self.' if _on_this(node) else ''}{start}*"
+        if name:
+            lines.setdefault(name, set()).add(node.start_point[0] + 1)
+    for name in [name for name in lines if "\\" in name]:  # ``cart.t\u006ftal``
+        lines.setdefault(tsast.unescaped(name), set()).update(lines[name])
+    # what a script defines a module can name, too: dead code looks for that (``_named_by_modules``), it is rare
+    module = not is_script(root)
+    bound: dict[int, set[str]] = {}
+    for name, found in _bare_names(root, tree.language, source, own, module).items():
+        declared = {node.start_byte for node in found if declares(node)}
+        hidden = len(declared) > 1 and own.get(name) is False  # a variable of a function may have the name, too
+        for node in found:
+            if node.start_byte not in declared and not _only_exports(node) and not (hidden and _is_variable(node, name, bound)):
+                lines.setdefault(name, set()).add(node.start_point[0] + 1)
+    # a query gives its nodes in another order at each parse, and a graph is compared as it is written
+    return {name: _kept(sorted(at)) for name, at in sorted(lines.items())}
+
+
+def _kept(lines: list[int]) -> list[int]:
+    """At most MAX_LINES_PER_NAME of the lines that read a name, the last one among them: a definition may name itself on more lines than
+    that, and what reads it stands before or behind it."""
+    return lines if len(lines) <= MAX_LINES_PER_NAME else [*lines[: MAX_LINES_PER_NAME - 1], lines[-1]]
+
+
+def is_script(root: Any) -> bool:
+    """Whether a file has no import and no export: what it defines at its top every other file of the page can name."""
+    return not any(child.type in ("import_statement", "export_statement") for child in root.children)
+
+
+def _only_exports(node: Any) -> bool:
+    """``export { quote }``. With another name it stays a use: an import of that name may lead nowhere, and then nothing says ``quote``."""
+    return node.parent.type == "export_specifier" and node.parent.child_by_field_name("alias") is None
+
+
+def _on_this(index: Any) -> bool:
+    while index.type != "subscript_expression":
+        index = index.parent
+    of = index.child_by_field_name("object")
+    return of is not None and of.type == "this"
+
+
+def shared_lines(root: Any) -> list[int]:
+    """The lines on which a statement of the file ends and another begins (``function f() {} export default f``). Reads are kept by line, so
+    there a definition's own line does not say that it reads itself."""
+    statements = [child for child in root.children if child.type not in ("comment", "empty_statement")]
+    return sorted({b.start_point[0] + 1 for a, b in pairwise(statements) if a.end_point[0] == b.start_point[0]})
+
+
+def _bare_names(root: Any, grammar: Language, source: bytes, own: Collection[str], module: bool) -> dict[str, list[Any]]:
+    """name -> where a file has it without an object before it: in a module the names of its own definitions, else every name."""
+    out: dict[str, list[Any]] = {}
+    if not module or len(own) > _MANY_NAMES:  # one walk through all names
+        for node in QueryCursor(_bare_query(grammar)).captures(root).get("name", ()):
+            if (name := _text(node)) in own or not module:
+                out.setdefault(name, []).append(node)
+        return out
+    for name in filter(None, own):
+        if found := list(places_of(name, root, source)):
+            out[name] = found
+    return out
+
+
+def places_of(name: str, inside: Any, source: bytes) -> Iterator[Any]:
+    """Where a file, or one node of it, has a name without an object before it. The text is searched, not the tree."""
+    text = name.encode()
+    start = source.find(text, inside.start_byte, inside.end_byte)
+    while start >= 0:
+        end = start + len(text)
+        node = inside.descendant_for_byte_range(start, end)
+        if node is not None and (node.start_byte, node.end_byte) == (start, end) and node.type in _BARE:
+            yield node
+        start = source.find(text, end, inside.end_byte)
+
+
+#: Searching the text for each name is faster than a walk through all names while they are few: most files define fewer than ten.
+_MANY_NAMES = 40
+
+
+def _is_variable(node: Any, name: str, bound: dict[int, set[str]]) -> bool:
+    """Whether a function or a block around a name binds it. *bound*: what each of them binds, worked out once for the file."""
+    around = node.parent
+    while around is not None and around.type != "program":
+        if around.id not in bound:
+            bound[around.id] = names_bound_by(around)
+        if name in bound[around.id]:
+            return True
+        around = around.parent
+    return False
+
+
+def declares(node: Any) -> bool:
+    """Whether a name stands there as the name of a definition or a variable."""
+    field = _DECLARES.get(node.parent.type)
+    return field == "" or (field is not None and node.parent.child_by_field_name(field) == node)
+
+
+@functools.cache
+def _bare_query(grammar: Language) -> Any:
+    return Query(grammar, " ".join(f"({kind}) @name" for kind in _BARE))

@@ -1,8 +1,8 @@
-"""KuzuView vs MemoryView on a real repository, over the graph `code-intel review` builds in memory.
+"""StoreView vs MemoryView on a real repository, over the graph `code-intel review` builds in memory.
 
 usage: python eval/tests_for/view_check.py <repo root> <hits.jsonl from coverage_truth.py with DUMP> <scratch dir> <out.json>
 
-Builds the review-stage graph of the repository (review.snapshot.build_graph), loads it into a scratch Kuzu
+Builds the review-stage graph of the repository (review.snapshot.build_graph), loads it into a scratch
 database, then runs select_tests for every function of the dump through both views, with the source from the
 folder. Reports: identical selections (count), index build time of MemoryView, per-call latency of each view, and
 leaves the scratch database for scoring the review graph with coverage_truth.py.
@@ -16,9 +16,9 @@ import sys
 import time
 from pathlib import Path
 
-from code_intel.advanced.graphview import KuzuView, MemoryView
+from code_intel.advanced.graphview import MemoryView, StoreView
 from code_intel.advanced.tests_for import select_tests
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.review.snapshot import build_graph
 
 
@@ -39,38 +39,38 @@ def main() -> None:
     build_s = time.perf_counter() - t0
     scratch.mkdir(parents=True, exist_ok=True)
     db = scratch / "graph.db"
-    a = KuzuAdapter(db)
+    a = GraphStore(db)
     a.init_db()
     a.bulk_load(graph)
     t0 = time.perf_counter()
     mem = MemoryView(graph)
     index_ms = (time.perf_counter() - t0) * 1000
-    kuzu = KuzuView(a)
+    stored = StoreView(a)
     roots = {"": root.resolve()}
     same, differ, missing = 0, [], 0
-    k_ms: list[float] = []
+    s_ms: list[float] = []
     m_ms: list[float] = []
     for fid in fids:
-        info = kuzu.infos([fid]).get(fid)
+        info = stored.infos([fid]).get(fid)
         if info is None:
             missing += 1  # not a node of the review graph
             continue
         t0 = time.perf_counter()
-        hk = select_tests(kuzu, [info], roots=roots)
-        k_ms.append((time.perf_counter() - t0) * 1000)
+        hs = select_tests(stored, [info], roots=roots)
+        s_ms.append((time.perf_counter() - t0) * 1000)
         t0 = time.perf_counter()
         hm = select_tests(mem, [info], roots=roots)
         m_ms.append((time.perf_counter() - t0) * 1000)
-        if key(hk) == key(hm):
+        if key(hs) == key(hm):
             same += 1
         else:
             differ.append(
                 {
                     "f": fid,
-                    "kuzu": len(hk),
+                    "stored": len(hs),
                     "memory": len(hm),
-                    "only_kuzu": sorted({h.node_id for h in hk} - {h.node_id for h in hm})[:5],
-                    "only_memory": sorted({h.node_id for h in hm} - {h.node_id for h in hk})[:5],
+                    "only_stored": sorted({h.node_id for h in hs} - {h.node_id for h in hm})[:5],
+                    "only_memory": sorted({h.node_id for h in hm} - {h.node_id for h in hs})[:5],
                 }
             )
     report = {
@@ -84,7 +84,7 @@ def main() -> None:
         "nodes": graph.node_count,
         "edges": graph.edge_count,
         "memoryview_index_ms": round(index_ms, 1),
-        "kuzu_ms": {"p50": pct(k_ms, 0.5), "p95": pct(k_ms, 0.95)} if k_ms else {},
+        "stored_ms": {"p50": pct(s_ms, 0.5), "p95": pct(s_ms, 0.95)} if s_ms else {},
         "memory_ms": {"p50": pct(m_ms, 0.5), "p95": pct(m_ms, 0.95)} if m_ms else {},
         "scratch_db": str(db),
     }

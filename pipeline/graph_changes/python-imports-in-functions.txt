@@ -1,0 +1,5 @@
+A name that a Python function or class body imports itself is that import there, and in the functions inside, before the file's own import
+of the name. Several that one function has are all possible. An import in one function no longer changes what a name of Python's own
+(print) is in another.
+A name in the type of a class's field is stored with the line of the method that imports it (attr_types), and read there.
+A file keeps what each import in its functions and class bodies binds, with its line (own_imports).

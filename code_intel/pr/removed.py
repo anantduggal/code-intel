@@ -6,11 +6,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from code_intel.constants import SCOPE_KINDS
+from code_intel.constants import PYTHON_EXTENSIONS, SCOPE_KINDS
+from code_intel.db import among
+from code_intel.graph import joined_places, sure_places
 from code_intel.models import Node
 from code_intel.pr.diff import symbols_in_files
 from code_intel.review.linemap import Diff
 from code_intel.review.removed_uses import Use, Verdict, is_dunder, removed_uses
+from pipeline.languages.of_file import suffix
 
 #: Confidence of a row: the name is gone from there, or another definition of it answers now.
 _PROVEN, _REBOUND = 1.0, 0.5
@@ -19,7 +22,7 @@ _PROVEN, _REBOUND = 1.0, 0.5
 @dataclass
 class RemovedImpact:
     listed: list[dict[str, Any]]  # the report's ``removed`` section
-    users: dict[str, dict[str, Any]]  # symbol id -> its row, with ``path_confidence`` and the ids it ``uses``
+    users: dict[str, dict[str, Any]]  # symbol id -> its row, with ``path_confidence``, the ids it ``uses`` and ``called_at``
     names: dict[str, str]  # id -> name of each removed definition
 
 
@@ -54,7 +57,7 @@ def removed_impact(adapter: Any, repo: str, diff: Diff, removed: list[Node]) -> 
 
 def _defined_nowhere(adapter: Any, names: list[str]) -> set[str]:
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.name IN $names AND n.kind IN $kinds RETURN DISTINCT n.name",
+        f"SELECT DISTINCT name FROM CodeNode WHERE name {among('names')} AND kind {among('kinds')}",
         {"names": names, "kinds": sorted(SCOPE_KINDS)},
     )
     return set(names) - {r[0] for r in rows}
@@ -79,9 +82,10 @@ def _users(adapter: Any, uses: dict[str, list[Use]]) -> dict[str, dict[str, Any]
         if at is None or at["id"] == nid:
             continue
         confidence = _REBOUND if use.verdict is Verdict.REBOUND else _PROVEN
-        row = out.setdefault(at["id"], {**at, "depth": 1, "via": "REMOVED", "path_confidence": confidence, "uses": set()})
+        row = out.setdefault(at["id"], {**at, "depth": 1, "via": "REMOVED", "path_confidence": confidence, "uses": set(), "called_at": []})
         row["path_confidence"] = max(row["path_confidence"], confidence)
         row["uses"].add(nid)
+        row["called_at"] = joined_places([*sure_places(1.0, row["called_at"]), (use.line, None, confidence)])
     return out
 
 
@@ -90,7 +94,7 @@ def _around(symbols: list[dict[str, Any]], use: Use) -> dict[str, Any] | None:
     if use.owners:
         by_line = {s["start_line"]: s for s in symbols}
         return next((by_line[line] for line in reversed(use.owners) if line in by_line), None)
-    if use.path.endswith((".py", ".pyi")):
+    if suffix(use.path) in ("", *PYTHON_EXTENSIONS):  # what stands in a Python function has its owners
         return None
     inside = [s for s in symbols if (s["start_line"] or 0) <= use.line <= (s["end_line"] or 0)]
     return max(inside, key=lambda s: s["start_line"], default=None)

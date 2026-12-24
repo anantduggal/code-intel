@@ -27,6 +27,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
+from pipeline.agent_guides import folder_purposes
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +95,7 @@ def detect_communities(
     matched_existing: set[str] = set()
 
     # Load AGENTS.md intents
-    intents = _load_agents_intents(repo_path)
+    intents = folder_purposes(repo_path)
 
     # Process Leiden partitions — match against existing or create new. In a content order (by smallest member), not
     # Leiden's output order: labels are disambiguated first come, first served, so a new community must not reorder
@@ -315,10 +316,7 @@ def community_id(member_ids: Iterable[str]) -> str:
     return f"community:{digest}:Community"
 
 
-def _label_community(
-    members: list[Node],
-    common_prefix: str = "example/services/",
-) -> str:
+def _label_community(members: list[Node]) -> str:
     """Derive a unique community label from directory + top symbols.
 
     Uses 2-level directory paths for specificity. When a label would collide
@@ -327,8 +325,6 @@ def _label_community(
     dir_counts: Counter[str] = Counter()
     for member in members:
         fp = member.file_path
-        if fp.startswith(common_prefix):
-            fp = fp[len(common_prefix) :]
         parts = [p for p in fp.split("/") if p]
         if len(parts) >= 3:
             directory = "/".join(parts[:2])
@@ -370,46 +366,6 @@ def _label_community(
     return label
 
 
-def _load_agents_intents(repo_path: Path) -> dict[str, str]:
-    """Parse first-paragraph intents from AGENTS.md files in the repository.
-
-    Returns:
-        Mapping of directory (relative to repo_path) to intent paragraph text.
-    """
-    intents: dict[str, str] = {}
-    guides = repo_files.named(repo_path, "AGENTS.md")
-    repo_files.look_for_listed(repo_path, "AGENTS.md")
-    for agents_file in guides:
-        try:
-            text = repo_files.read_text(repo_path, agents_file)
-        except OSError:
-            continue
-
-        directory = str(agents_file.parent.relative_to(repo_path))
-        lines = text.splitlines()
-
-        # Skip title line (starts with #) and any blank lines after it
-        para_lines: list[str] = []
-        past_title = False
-        for line in lines:
-            if not past_title:
-                if line.startswith("#"):
-                    past_title = True
-                continue
-            # Skip blank lines between title and first paragraph
-            if not para_lines and not line.strip():
-                continue
-            # Stop at next blank line or heading after collecting paragraph
-            if para_lines and (not line.strip() or line.startswith("##")):
-                break
-            para_lines.append(line.strip())
-
-        if para_lines:
-            intents[directory] = " ".join(para_lines)
-
-    return intents
-
-
 def _build_community_metadata(
     members: list[Node],
     call_graph: CallGraph | None,
@@ -421,8 +377,6 @@ def _build_community_metadata(
     Includes top symbols, directories, decorator patterns, member count,
     intent from AGENTS.md, and directory concentration metric.
     """
-    common_prefix = "example/services/"
-
     # top_symbols: top 5 by in-degree within the call network
     if call_graph is not None and call_graph.vertex_ids:
         member_degrees: list[tuple[str, int]] = [(m.name, call_graph.in_degree.get(m.id, 0)) for m in members]
@@ -435,8 +389,6 @@ def _build_community_metadata(
     dir_counts: Counter[str] = Counter()
     for m in members:
         fp = m.file_path
-        if fp.startswith(common_prefix):
-            fp = fp[len(common_prefix) :]
         parts = [p for p in fp.split("/") if p]
         if len(parts) >= 3:
             directory = "/".join(parts[:2])

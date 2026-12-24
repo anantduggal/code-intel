@@ -6,17 +6,20 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
+from code_intel.skills import source
 from code_intel.skills.report import render
 from code_intel.skills.sites import OPEN_CLASSES, Hit, Sites, find_sites
-from code_intel.skills.source import LineView, Match, PythonView, Shape, search, use_shape, view_of
-from code_intel.tests.graph_fixture import build_python_graph
+from code_intel.skills.source import LineView, Match, PythonView, Shape, receiver, search, use_shape, view_of
+from code_intel.tests.graph_fixture import build_graph, build_python_graph
 
 FILES = {
     "shop/__init__.py": "",
@@ -79,9 +82,8 @@ def built(root: Path, files: dict[str, str]) -> Path:
     """Write ``files`` under ``root``, build their graph, and return the graph's path."""
     graph = build_python_graph(root, files)
     db = root.parent / "graph.db"
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db()
-    adapter.drop_and_recreate()
     adapter.bulk_load(graph)
     del adapter
     return db
@@ -94,15 +96,31 @@ def shop(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
 
 
 @pytest.fixture(scope="module")
-def adapter(shop: tuple[Path, Path]) -> KuzuAdapter:
-    a = KuzuAdapter(shop[1])
+def adapter(shop: tuple[Path, Path]) -> GraphStore:
+    a = GraphStore(shop[1])
     a.init_db(read_only=True)
     return a
 
 
 @pytest.fixture(scope="module")
-def cart_total(shop: tuple[Path, Path], adapter: KuzuAdapter) -> Sites:
+def cart_total(shop: tuple[Path, Path], adapter: GraphStore) -> Sites:
     return find_sites(adapter, CART_TOTAL, shop[0])
+
+
+def test_the_links_into_a_name_are_found_by_the_symbols_that_have_it(
+    shop: tuple[Path, Path], adapter: GraphStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without that SQLite walks through every link of the project for each question."""
+    asked, query = list[tuple[str, Any]](), GraphStore.query
+
+    def noted(self: GraphStore, sql: str, parameters: Any = None) -> list[tuple[Any, ...]]:
+        asked.append((sql, parameters))
+        return query(self, sql, parameters)
+
+    monkeypatch.setattr(GraphStore, "query", noted)
+    find_sites(adapter, CART_TOTAL, shop[0])
+    of_links = [query(adapter, f"EXPLAIN QUERY PLAN {sql}", given) for sql, given in asked if " Link " in sql]
+    assert of_links and all(any("links_into (target=?" in step for *_, step in plan) for plan in of_links)
 
 
 def class_at(sites: Sites, path: str, line: int) -> str:
@@ -147,20 +165,20 @@ def test_hits_in_tests_are_counted_but_listed_only_on_request(cart_total: Sites)
     assert "tests/test_cart.py" in render(cart_total, include_tests=True)
 
 
-def test_an_import_alias_is_searched_and_its_calls_are_callers(shop: tuple[Path, Path], adapter: KuzuAdapter) -> None:
+def test_an_import_alias_is_searched_and_its_calls_are_callers(shop: tuple[Path, Path], adapter: GraphStore) -> None:
     sites = find_sites(adapter, "shop/cart.py:checkout:Function", shop[0])
     assert "co" in sites.names
     assert class_at(sites, "shop/api.py", 7) == "calls-target"  # co(Cart(), Order())
     assert sites.callers() == ["shop/api.py:handle"]
 
 
-def test_with_no_open_line_the_answer_says_it_is_complete(shop: tuple[Path, Path], adapter: KuzuAdapter) -> None:
+def test_with_no_open_line_the_answer_says_it_is_complete(shop: tuple[Path, Path], adapter: GraphStore) -> None:
     sites = find_sites(adapter, "shop/cart.py:checkout:Function", shop[0])
     assert not sites.graph_only  # the module-level import edge is covered by the import line
     assert "complete for these names" in render(sites)
 
 
-def test_a_decorator_use_is_a_caller(shop: tuple[Path, Path], adapter: KuzuAdapter) -> None:
+def test_a_decorator_use_is_a_caller(shop: tuple[Path, Path], adapter: GraphStore) -> None:
     sites = find_sites(adapter, "shop/cart.py:registry:Function", shop[0])
     assert class_at(sites, "shop/api.py", 5) == "decorator"
     assert sites.callers() == ["shop/api.py:handle"]
@@ -266,16 +284,16 @@ FRESH = "lib/fresh.py", "from lib.core import helper\n\n\ndef late():\n    retur
 
 
 @pytest.fixture(scope="module")
-def edge_repo(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, KuzuAdapter]:
+def edge_repo(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, GraphStore]:
     root = tmp_path_factory.mktemp("edges") / "repo"
     db = built(root, EDGE_FILES)
     (root / FRESH[0]).write_text(FRESH[1])  # written after the build: the graph does not have it
-    a = KuzuAdapter(db)
+    a = GraphStore(db)
     a.init_db(read_only=True)
     return root, a
 
 
-def sites_of(edge_repo: tuple[Path, KuzuAdapter], node_id: str, *, follow_import_aliases: bool = True) -> Sites:
+def sites_of(edge_repo: tuple[Path, GraphStore], node_id: str, *, follow_import_aliases: bool = True) -> Sites:
     root, adapter = edge_repo
     return find_sites(adapter, node_id, root, follow_import_aliases=follow_import_aliases)
 
@@ -287,59 +305,80 @@ def hit_at(sites: Sites, path: str, needle: str) -> Hit:
     return next(h for h in sites.hits if (h.path, h.line) == (path, line))
 
 
-def test_a_decorator_the_graph_cannot_resolve_is_open(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_decorator_the_graph_cannot_resolve_is_open(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "lib/core.py:Registry.register:Method")
     assert hit_at(sites, "lib/core.py", "@registry.register").cls == "unresolved-call"
     assert sites.open_items() >= 1
 
 
-def test_a_same_name_call_on_another_receiver_stays_open(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_same_name_call_on_another_receiver_stays_open(edge_repo: tuple[Path, GraphStore]) -> None:
     hit = hit_at(sites_of(edge_repo, "lib/core.py:B.fail:Method"), "lib/core.py", "return b.fail()")
     assert hit.cls == "unresolved-call" and "A.fail" in hit.note
 
 
-def test_a_second_call_on_the_same_receiver_is_credited_like_the_first(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_second_call_on_the_same_receiver_is_credited_like_the_first(edge_repo: tuple[Path, GraphStore]) -> None:
     assert hit_at(sites_of(edge_repo, "lib/core.py:A.fail:Method"), "lib/core.py", "    return a.fail()").cls == "calls-target"
 
 
-def test_a_code_file_the_graph_lacks_is_open_not_unindexed(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_code_file_the_graph_lacks_is_open_not_unindexed(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "lib/core.py:helper:Function")
     assert hit_at(sites, FRESH[0], "return helper(4)").cls == "unresolved-call"
     assert any(FRESH[0] in note and "not in the graph" in note for note in sites.notes)
 
 
-def test_a_module_level_call_is_listed_as_a_module_caller(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_module_level_call_is_listed_as_a_module_caller(edge_repo: tuple[Path, GraphStore]) -> None:
     assert "lib/core.py:<module>" in sites_of(edge_repo, "lib/core.py:helper:Function").callers()
 
 
-def test_on_a_one_line_def_only_the_defined_name_is_the_definition(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_on_a_one_line_def_only_the_defined_name_is_the_definition(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "lib/core.py:C.fail:Method")
     line = hit_at(sites, "lib/core.py", "return self.inner.fail()").line
     classes = sorted(h.cls for h in sites.hits if (h.path, h.line) == ("lib/core.py", line))
     assert len(classes) == 2 and classes.count("definition") == 1
 
 
-def test_a_multi_line_import_is_an_import_and_its_alias_is_followed(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_multi_line_import_is_an_import_and_its_alias_is_followed(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "lib/core.py:helper:Function")
     assert "h" in sites.names
     assert hit_at(sites, "lib/use.py", "helper as h,").cls == "import"
 
 
-def test_an_edge_from_a_def_whose_only_mention_is_prose_is_graph_only(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_an_edge_from_a_def_whose_only_mention_is_prose_is_graph_only(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "lib/core.py:helper:Function", follow_import_aliases=False)
     assert "lib/use.py:commented:Function" in [g.caller for g in sites.graph_only]
 
 
-def test_a_parameter_its_keyword_label_and_its_uses_are_local_not_open(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_a_parameter_its_keyword_label_and_its_uses_are_local_not_open(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "lib/core.py:helper:Function")
     for needle in ("def configure(helper=None", "if helper:", "dict(helper=helper", "return helper"):
         assert hit_at(sites, "lib/local.py", needle).cls == "local", needle
     assert not [h for h in sites.hits if h.path == "lib/local.py" and h.cls in OPEN_CLASSES]
 
 
-def test_in_name_mode_a_parameter_of_that_name_is_wanted_not_local(edge_repo: tuple[Path, KuzuAdapter]) -> None:
+def test_in_name_mode_a_parameter_of_that_name_is_wanted_not_local(edge_repo: tuple[Path, GraphStore]) -> None:
     sites = sites_of(edge_repo, "name:helper")
     assert hit_at(sites, "lib/local.py", "if helper:").cls == "reference"
+
+
+@pytest.mark.parametrize(
+    ("path", "define", "blanks", "cls"),
+    [
+        ("bundle.js", "function c(n){return n}", "", "unresolved-call"),  # a build leaves minified files out of the graph
+        ("bundle.js", "function c(n){return n}", "  ", "unresolved-call"),
+        ("table.py", "def c(n): return n", "", "calls-target"),
+    ],
+)
+def test_a_line_of_a_whole_bundle_is_answered(tmp_path: Path, path: str, define: str, blanks: str, cls: str) -> None:
+    """One statement of 200,000 characters that JavaScript and Python both read, as a bundler or a data table writes it."""
+    line = "x=[" + ",".join(["a" + "[0].b(1)" * 249 + ",c(1)"] * 100) + "]"
+    adapter = GraphStore(tmp_path / "graph.db")
+    adapter.init_db()
+    adapter.bulk_load(build_graph(tmp_path, {path: f"{define}\n{blanks}{line}\n"}))
+    sites = find_sites(adapter, "name:c", tmp_path / "repo")
+    assert [(h.line, h.code) for h in sites.hits] == [(1, define), (2, line[:160])]
+    if path.endswith(".py"):
+        sites = find_sites(adapter, "table.py:c:Function", tmp_path / "repo")
+    assert [h.cls for h in sites.hits] == ["definition", cls]
 
 
 # ------------------------------------------------------------------------------------------------ source.py
@@ -363,6 +402,11 @@ def match(text: str, name: str = "total") -> Match:
         ("x = total(1)", Shape.CALL),
         ("total <int>(1)", Shape.CALL),
         ("total!(x)", Shape.CALL),
+        ("total<Map<K, V> >(1)", Shape.OTHER),  # only one pair of brackets is read
+        ("a = total < b; c > (d)", Shape.CALL),  # as the pattern has it: the first ``>`` stands before a bracket
+        ("a = total < b > c, d > (e)", Shape.OTHER),
+        ("@pkg.total", Shape.DECORATOR),
+        ("@a.b(total)", Shape.OTHER),
         ("@total", Shape.DECORATOR),
         ("f(total)", Shape.OTHER),
     ],
@@ -371,10 +415,129 @@ def test_use_shape_reads_the_characters_around_the_name(text: str, shape: Shape)
     assert use_shape(match(text)) == shape
 
 
+class _Text(str):
+    """A line that counts the characters which are read of it."""
+
+    read = 0
+
+    def __getitem__(self, at):  # type: ignore[no-untyped-def]
+        part = super().__getitem__(at)
+        _Text.read += len(part)
+        return part
+
+    def _over(self, name: str, *args):  # type: ignore[no-untyped-def]
+        _Text.read += len(range(*slice(*args[1:3]).indices(len(self)))) if len(args) > 1 else len(self)
+        return getattr(super(), name)(*args)
+
+    def find(self, *args):  # type: ignore[no-untyped-def]
+        return self._over("find", *args)
+
+    def rfind(self, *args):  # type: ignore[no-untyped-def]
+        return self._over("rfind", *args)
+
+    def strip(self, *args):  # type: ignore[no-untyped-def]
+        return self._over("strip")
+
+
+class _Pattern:
+    """A pattern that counts what it searches; one that only looks at a place (``match``) counts what it matched."""
+
+    def __init__(self, pattern: re.Pattern[str]) -> None:
+        self.pattern = pattern
+
+    def search(self, text: str, start: int = 0, end: int | None = None) -> re.Match[str] | None:
+        _Text.read += (len(text) if end is None else end) - start
+        return self.pattern.search(text, start, len(text) if end is None else end)
+
+    def finditer(self, text: str) -> Iterator[re.Match[str]]:
+        _Text.read += len(text)
+        return self.pattern.finditer(text)
+
+    def match(self, text: str, start: int = 0) -> re.Match[str] | None:
+        found = self.pattern.match(text, start)
+        _Text.read += found.end() - start if found else 1
+        return found
+
+
+class _Re:
+    escape = staticmethod(re.escape)
+
+    @staticmethod
+    def compile(pattern: str) -> _Pattern:
+        return _Pattern(re.compile(pattern))
+
+    @staticmethod
+    def finditer(pattern: str, text: str) -> Iterator[re.Match[str]]:
+        return _Re.compile(pattern).finditer(text)
+
+    @staticmethod
+    def search(pattern: str, text: str) -> re.Match[str] | None:
+        return _Re.compile(pattern).search(text)
+
+
+@pytest.mark.parametrize(
+    "around",
+    ["a.b(c)[d].total(1),", "fn total <x, ", "'total' + `${total}` /* total */ ", "\u00e9 total ", "import total as t "],
+    ids=["members", "keywords", "strings", "other-letters", "imports"],
+)
+def test_a_line_is_read_once_however_many_places_of_the_name_it_holds(monkeypatch: pytest.MonkeyPatch, around: str) -> None:
+    for name, pattern in vars(source).copy().items():
+        if isinstance(pattern, re.Pattern):
+            monkeypatch.setattr(source, name, _Pattern(pattern))
+    monkeypatch.setattr(source, "re", _Re)
+
+    def read_of_each_character(times: int) -> float:
+        line, _Text.read = _Text(around * times), 0
+        view = LineView(slash_comments=True)
+        for found in re.finditer(r"\btotal\b", line):
+            m = Match("app.js", 1, found.start(), line, "total")
+            for ask in (view.text_at, view.defines, view.imports, view.import_alias, view.local, view.stands, use_shape, receiver):
+                ask(m)
+        return _Text.read / len(line)
+
+    assert read_of_each_character(400) <= 1.1 * read_of_each_character(100)
+
+
+def test_the_places_of_a_line_share_its_text(tmp_path: Path) -> None:
+    (tmp_path / "app.js").write_text("first()\n" + "total(1);" * 50 + "\n\ntotal(2)")
+    found = search(tmp_path, ["total"])
+    assert [(m.line, m.col) for m in found] == [(2, 9 * i) for i in range(50)] + [(4, 0)]
+    assert len({id(m.text) for m in found}) == 2 and found[-1].text == "total(2)"
+
+
+def test_the_value_of_a_string_is_found_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    line, asked, value_of = 'x = "' + "total " * 50 + '"', list[str](), source._literal
+    monkeypatch.setattr(source, "_literal", lambda token: asked.append(token) or value_of(token))
+    view = PythonView.parse(line + "\n")
+    assert view is not None
+    assert {view.text_at(Match("x.py", 1, m.start(), line, "total")) for m in re.finditer("total", line)} == {"total " * 50}
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "on"),
+    [
+        ("total()", ""),
+        ("x = self.total()", "self"),
+        ("f(a, self.ctx[0].get().total)", "self.ctx[0].get()"),
+        ("a.b . total", ""),  # a blank ends it
+        ("x = a.\u00e9t\u00e9. total", "a.\u00e9t\u00e9"),
+        ("...total", ".."),
+        (".total", ""),
+    ],
+)
+def test_the_receiver_is_all_that_stands_before_the_last_dot(text: str, on: str) -> None:
+    assert receiver(match(text)) == on
+
+
 @pytest.mark.parametrize(
     ("text", "seen_as"),
     [
         ("x = total()", None),  # code
+        (r"x = 'it\'s the total'", ""),  # an escaped quote: in a string, its value is not known
+        (r"x = 'it\'s'; total()", None),
+        ("x = `a ${b} total`", "a ${b} total"),
+        ("x = `a ${b + total}`", None),
         ("// the total", ""),  # a comment
         ("  * the total", ""),  # a block comment's continuation
         ("-- the total", ""),
@@ -407,6 +570,26 @@ def test_files_git_lists_are_searched_even_under_a_build_folder_but_never_the_gr
     assert [m.path for m in search(tmp_path, ["total"])] == ["lib/build/tool.py"]
 
 
+def test_a_submodule_is_searched_with_the_repository(tmp_path: Path) -> None:
+    for folder in (tmp_path, tmp_path / "vendor" / "sums"):
+        folder.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
+    (tmp_path / "vendor" / "sums" / "a.py").write_text("total()\n")
+    subprocess.run(["git", "add", "a.py"], cwd=tmp_path / "vendor" / "sums", check=True)
+    who = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", *who, "commit", "-q", "-m", "sums"], cwd=tmp_path / "vendor" / "sums", check=True)
+    assert search(tmp_path, ["total"]) == []  # a repository of its own that this one does not hold, as a work tree inside it
+    subprocess.run(["git", "add", "vendor/sums"], cwd=tmp_path, check=True, capture_output=True)
+    assert [m.path for m in search(tmp_path, ["total"])] == ["vendor/sums/a.py"]
+
+
+def test_a_file_too_big_to_hold_gives_each_line_with_the_text_around(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(source, "MAX_FILE_BYTES", 100)
+    (tmp_path / "data.js").write_text("é = 1\n" + "x" * 5_000 + " total(1) total(2)" + "y" * 5_000 + "\n\nsubtotal\ntotal")
+    first, last = search(tmp_path, ["total"])
+    assert (first.line, first.text[first.col :][:8], last.line, last.text) == (2, "total(1)", 5, "total") and len(first.text) < 2_000
+
+
 def test_line_numbers_count_newlines_only_as_the_parser_does(tmp_path: Path) -> None:
     (tmp_path / "a.py").write_text("x = 1\f\ny = 2\ntotal()\n")  # a form feed is not a line break to Python
     assert [m.line for m in search(tmp_path, ["total"])] == [3]
@@ -423,6 +606,7 @@ def test_line_numbers_count_newlines_only_as_the_parser_does(tmp_path: Path) -> 
         ("tool.py", "n = a // total(b)"),  # Python's // divides (a file that does not parse falls back to lines)
         ("app.js", 'u = "http://x/" + total(1);'),  # // inside a string
         ("app.js", "/* a */ total(1);"),  # a block comment closed before the name
+        ("app.js", "f('/*'); total(1);"),  # and one that a string holds
     ],
 )
 def test_line_patterns_never_read_code_as_prose(path: str, text: str) -> None:
@@ -436,6 +620,7 @@ def test_line_patterns_never_read_code_as_prose(path: str, text: str) -> None:
         ("main.go", "x := 1 /* the total */"),
         ("Lib.java", 'int x = f("a"); // total'),
         ("lib.rs", "let x = 1; // total"),
+        ("app.js", "f('//', 1); /* a */ g(); /* total"),  # the comment that is still open
     ],
 )
 def test_a_trailing_comment_is_prose(path: str, text: str) -> None:
@@ -499,6 +684,13 @@ def test_a_local_use_after_non_ascii_text_on_its_line_is_still_local(before: str
     line = f"    s = {before}total = 1"
     view = PythonView.parse(f"def f():\n{line}\n    return total\n")
     assert view is not None and view.local(Match("a.py", 2, line.index("total"), line, "total"))
+
+
+def test_each_string_of_a_line_has_its_own_value() -> None:
+    line = 'x = ["a total", total, "total", "b"] # total'
+    view = PythonView.parse(line + "\n")
+    assert view is not None
+    assert [view.text_at(Match("x.py", 1, m.start(), line, "total")) for m in re.finditer("total", line)] == ["a total", None, "total", ""]
 
 
 def test_a_call_inside_an_f_string_is_code() -> None:

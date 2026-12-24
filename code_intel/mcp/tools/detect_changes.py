@@ -7,16 +7,19 @@ symbols are reported as unmapped changes.
 
 from __future__ import annotations
 
+import json
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore, among, by_place
+from code_intel.git_settings import without_writing
 from code_intel.gitref import BadRef, bad_ref_message, check_ref, check_repository
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import detect_changes_hints
 from code_intel.mcp.scope import _REPO_LABELS, _REPO_ORDER, ScopeType
 from pipeline.languages import all_extensions, load_plugins
+from pipeline.languages.of_file import LANGUAGE, suffix, with_ending
 
 # The installed language plug-ins.
 _PLUGINS = load_plugins()
@@ -37,12 +40,23 @@ def _is_graph_file(file_path: str) -> bool:
     return any(file_path.endswith(ext) for ext in _GRAPH_EXTENSIONS)
 
 
-def _in_scope(graph_files: list[str], scope: ScopeType) -> list[str]:
+def _programs(adapter: GraphStore, changed: list[str]) -> dict[str, str]:
+    """The language of each changed file without an ending that the graph has, as its first line named it."""
+    asked = [path for path in changed if not suffix(path)]
+    rows = (
+        adapter.query(f"SELECT file_path, metadata FROM CodeNode WHERE kind = 'File' AND file_path {among('files')}", {"files": asked})
+        if asked
+        else []
+    )
+    return {path: language for path, metadata in rows if (language := json.loads(metadata or "{}").get(LANGUAGE)) is not None}
+
+
+def _in_scope(graph_files: list[str], scope: ScopeType, programs: Mapping[str, str]) -> list[str]:
     """The changed graph files a scope keeps. "be" and "fe" keep their language's files. Without a scope, or with
     any other value, every file is kept."""
     if isinstance(scope, str) and scope in _SCOPE_LANGUAGE:
         extensions = _scope_extensions(scope)
-        return [f for f in graph_files if f.endswith(extensions)]
+        return [f for f in graph_files if with_ending(f, programs.get(f)).endswith(extensions)]
     return graph_files
 
 
@@ -66,13 +80,8 @@ def _get_changed_files(repo_path: str, ref: str | None) -> list[str]:
     cmd = ["git", "diff", "--name-only", "--diff-filter=ACMR", "HEAD" if ref is None else ref]
 
     try:
-        result = subprocess.run(
-            cmd,
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        with without_writing(repo_path) as env:
+            result = subprocess.run(cmd, cwd=repo_path, env=env, capture_output=True, text=True, timeout=30)
     except (subprocess.SubprocessError, OSError):
         return []
 
@@ -83,29 +92,28 @@ def _get_changed_files(repo_path: str, ref: str | None) -> list[str]:
     return [f for f in result.stdout.strip().splitlines() if f]
 
 
-def _map_files_to_nodes(adapter: KuzuAdapter, file_paths: list[str]) -> list[dict[str, Any]]:
+def _map_files_to_nodes(adapter: GraphStore, file_paths: list[str]) -> list[dict[str, Any]]:
     """Query graph for all symbols defined in the changed files."""
     rows = adapter.query(
-        "MATCH (n:CodeNode) "
-        "WHERE n.file_path IN $files "
-        "AND n.kind IN ['Function', 'Class', 'Method'] "
-        "RETURN n.id, n.name, n.kind, n.file_path, n.start_line "
-        "ORDER BY n.file_path, n.start_line, n.id",
+        f"SELECT id, name, kind, file_path, start_line FROM CodeNode WHERE file_path {among('files')} "
+        f"AND kind IN ('Function', 'Class', 'Method') ORDER BY {by_place()}",
         {"files": file_paths},
     )
     return [{"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4]} for r in rows]
 
 
-def _map_changes(adapter: KuzuAdapter, changed: list[str], scope: ScopeType) -> tuple[list[dict[str, Any]], list[str]]:
+def _map_changes(adapter: GraphStore, changed: list[str], scope: ScopeType) -> tuple[list[dict[str, Any]], list[str]]:
     """The symbols defined in the changed files the scope keeps, and the changed files no symbol was mapped to.
 
     Only files some language reads can map to symbols, and the scope narrows those. So a changed file no language
     reads is always unmapped, and a graph file outside the scope is not listed at all.
     """
-    graph_files = _in_scope([f for f in changed if _is_graph_file(f)], scope)
+    programs = _programs(adapter, changed)
+    read = [f for f in changed if f in programs or _is_graph_file(f)]
+    graph_files = _in_scope(read, scope, programs)
     nodes = _map_files_to_nodes(adapter, graph_files) if graph_files else []
     mapped_files = {n["file_path"] for n in nodes}
-    not_read = [f for f in changed if not _is_graph_file(f)]
+    not_read = [f for f in changed if f not in read]
     without_symbols = [f for f in graph_files if f not in mapped_files]
     return nodes, not_read + without_symbols
 
@@ -164,7 +172,7 @@ def _unmapped_lines(files: list[str]) -> list[str]:
 
 
 def format_detect_changes(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     repo_path: str,
     ref: str | None,
     staleness_header: str,
@@ -174,7 +182,7 @@ def format_detect_changes(
     """Map git diff to graph nodes showing which symbols changed.
 
     Args:
-        adapter: KuzuAdapter for Cypher graph queries.
+        adapter: The stored graph.
         repo_path: Path to the git repository root.
         ref: Git ref to diff against, or None for working tree changes.
         staleness_header: Pre-formatted staleness warning (may be empty).

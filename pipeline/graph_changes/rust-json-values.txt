@@ -1,0 +1,1 @@
+A Rust macro that is given a map, `json!({"id": order.id()})`, has links for the calls and the types in the values of the map.

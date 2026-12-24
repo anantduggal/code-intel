@@ -9,6 +9,8 @@ import pytest
 from eval.dead.polyglot.declarations import Claim, locate, mentions
 from eval.dead.polyglot.deletion import Checks, grade
 
+pytestmark = pytest.mark.measuring
+
 
 @pytest.mark.parametrize(
     ("file", "source", "line", "name", "expected"),

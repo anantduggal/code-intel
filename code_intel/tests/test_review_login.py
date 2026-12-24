@@ -7,7 +7,7 @@ import json
 import os
 import subprocess
 import sys
-import time
+from threading import Thread
 
 import pytest
 from click.testing import CliRunner
@@ -26,11 +26,40 @@ for line in sys.stdin:
     if "id" not in asked: continue
     said = SAYS.get(str(asked["params"].get("refreshToken")), {{"result": {{}}}})
     if said == "ends": sys.exit(1)
-    if said == "waits": time.sleep(60)
+    if said == "waits": open({waits!r}, "w").write("x"); time.sleep(5); said = {gone!r}
     print(json.dumps({{"method": "account/updated", "params": {{}}}}), flush=True)
     print("no json" if said == "noise" else json.dumps({{"id": asked["id"]}} | said), flush=True)
 """
 REFUSED = {"error": {"code": -32603, "message": "workspace routing discovery unauthorized (401)"}}
+
+
+@pytest.fixture
+def limit(tmp_path, monkeypatch):
+    """The time limit passes when the program writes into this pipe that it waits: no test waits for a clock."""
+    os.mkfifo(pipe := tmp_path / "waits")
+    held = os.open(pipe, os.O_RDWR)  # so that no writer ever waits for a reader
+    threads = []
+
+    class Limit:
+        def __init__(self, seconds, end):
+            assert seconds == backend.ACCOUNT_TIMEOUT
+            self.end = end
+
+        def start(self):
+            threads.append(Thread(target=lambda: (os.read(held, 1), self.end())))
+            threads[-1].start()
+
+        def cancel(self):
+            self.end = lambda: None
+            os.write(held, b"x")
+
+    monkeypatch.setattr(backend.threading, "Timer", Limit)
+    yield pipe
+    for thread in threads:
+        thread.join(10)
+    os.close(held)
+
+
 GONE, KNOWN = ({"result": {"account": a, "requiresOpenaiAuth": True}} for a in (None, {"type": "chatgpt"}))
 
 
@@ -47,15 +76,12 @@ GONE, KNOWN = ({"result": {"account": a, "requiresOpenaiAuth": True}} for a in (
         (REFUSED, "waits", False),
     ],
 )
-def test_a_login_is_out_only_when_codex_itself_has_no_account_to_it(tmp_path, monkeypatch, first, renewed, gone):
+def test_a_login_is_out_only_when_codex_itself_has_no_account_to_it(tmp_path, limit, first, renewed, gone):
     log, program = tmp_path / "asked", tmp_path / "codex"
     says = json.dumps({"False": first, "True": renewed})
-    program.write_text(CODEX.format(python=sys.executable, says=says, log=str(log)))
+    program.write_text(CODEX.format(python=sys.executable, says=says, log=str(log), waits=str(limit), gone=GONE))
     program.chmod(0o755)
-    monkeypatch.setattr(backend, "ACCOUNT_TIMEOUT", 2)
-    began = time.monotonic()
-    assert ASK_THE_SERVICE({"PATH": f"{tmp_path}:{os.environ['PATH']}"}, str(tmp_path)) is gone
-    assert time.monotonic() - began < 30  # one that never answers is ended
+    assert ASK_THE_SERVICE({"PATH": f"{tmp_path}:{os.environ['PATH']}"}, str(tmp_path)) is gone  # one that waits is ended: it would say so
     asked = [json.loads(line) for line in log.read_text().splitlines()]
     assert [a["method"] for a in asked] == ["initialize", "initialized", "account/read", "account/read"][: 3 if first == KNOWN else 4]
 
@@ -131,21 +157,23 @@ def test_findings_of_another_review_do_not_go_to_a_codex_that_cannot_log_in(shop
     assert (res.exit_code, shop.asked) == (2, []) and "codex cannot use its login right now" in res.stderr
 
 
-def test_a_wrapper_is_ended_with_the_program_that_it_started(tmp_path, monkeypatch):
-    (tmp_path / "codex").write_text(f"#!/bin/sh\n'{sys.executable}' -c 'import time; time.sleep(40)' &\nwait\n")
+#: Says that it waits, and leaves a file when nobody ends it. One program: what starts another just then could outlive its group.
+WAITS = "import sys, time; print('x', file=open(sys.argv[1], 'w'), flush=True); time.sleep(5); open(sys.argv[2], 'w')"
+
+
+def test_a_wrapper_is_ended_with_the_program_that_it_started(tmp_path, limit):
+    (tmp_path / "codex").write_text(f"#!/bin/sh\n'{sys.executable}' -c \"{WAITS}\" '{limit}' '{tmp_path / 'outlived'}' &\nwait\n")
     (tmp_path / "codex").chmod(0o755)
-    monkeypatch.setattr(backend, "ACCOUNT_TIMEOUT", 1)
-    began = time.monotonic()
     assert ASK_THE_SERVICE({"PATH": f"{tmp_path}:{os.environ['PATH']}"}, str(tmp_path)) is False
-    assert time.monotonic() - began < 20  # its child holds the output, so to end the wrapper alone would wait for it
+    assert not (tmp_path / "outlived").exists()  # its child holds the output: to end the wrapper alone would wait for it
 
 
-def test_a_system_without_process_groups_ends_the_program_itself(tmp_path, monkeypatch):
-    (tmp_path / "codex").write_text(f"#!{sys.executable}\nimport time\ntime.sleep(40)\n")
+def test_a_system_without_process_groups_ends_the_program_itself(tmp_path, monkeypatch, limit):
+    (tmp_path / "codex").write_text(f"#!/bin/sh\nexec '{sys.executable}' -c \"{WAITS}\" '{limit}' '{tmp_path / 'outlived'}'\n")
     (tmp_path / "codex").chmod(0o755)
-    monkeypatch.setattr(backend, "ACCOUNT_TIMEOUT", 1)
     monkeypatch.delattr(os, "killpg")  # as on Windows
     assert ASK_THE_SERVICE({"PATH": f"{tmp_path}:{os.environ['PATH']}"}, str(tmp_path)) is False
+    assert not (tmp_path / "outlived").exists()
 
 
 @pytest.mark.parametrize("how", [["--backend", "claude"], ["--model", "claude-sonnet-5-6"], ["--reach"]])

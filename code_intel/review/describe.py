@@ -33,13 +33,16 @@ import re
 import subprocess
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
 from code_intel.models import Node
-from code_intel.review.checks import Context, is_test_path, qual_of, span
+from code_intel.review.checks import Context, _external_may_define, is_test_path, qual_of, span
+from code_intel.review.listed import DEFS
 from code_intel.review.model import Evidence, Finding, Report
 from code_intel.review.own_code import drop_docstring
+from code_intel.review.py_names import Place
 from code_intel.review.snapshot import git
 
 logger = logging.getLogger(__name__)
@@ -96,7 +99,9 @@ _TESTS = re.compile(
     r"\b(adds?|added|adding|new|with|includes?|included|write|wrote|written)\s+(a\s+|an\s+|unit\s+|regression\s+|more\s+|"
     r"some\s+)?tests?\b|\btested\s+(by|in|with)\b|\bcovered\s+by\s+(a\s+)?tests?\b|\btests?\s+(added|included)\b",
     re.IGNORECASE)
-_TEST_NAME = re.compile(r"\b(test_\w+|tests?/[\w/.-]+\.py(::\w+)?|[\w/.-]+_test\.py)\b")
+#: A test file with its folders and what is named in it, another file of a test folder, or the name of a test alone. ``*`` can stand in them.
+_TEST_NAME = re.compile(
+    r"(?<![\w/.*-])(?:\./)?((?:[\w.*-]+/)*(?:test_[\w*]+|[\w*]+_test)\.py\b(?:::\w+)*)|\b(tests?/[\w/.-]+\.py\b(?:::\w+)*)|\b(test_[\w*]+)(?![\w*]|\.py)")
 _REF = re.compile(r"(?<![\w&])#(\d{1,6})\b")
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 _REASON = re.compile(r"\b(fix(es|ed)?|bug|regression|workaround|work around|race|security|cve-\d|crash|leak|deadlock|"
@@ -172,6 +177,57 @@ def _removes(sentence: str) -> list[str]:
     return []
 
 
+def _tests_named(sentence: str) -> list[str]:
+    """The tests that it names, without the ``**`` of Markdown, which is a folder's name before a slash (``tests/**/test_api.py``); not one
+    that breaks off, as ``test_go_<language>.py`` does for us."""
+    names = ("".join(found) for found in _TEST_NAME.findall(re.sub(r"\*\*(?!/)", "", sentence)))
+    return [name for name in names if not name.endswith("_")]
+
+
+def _tests_of(ctx: Context, name: str) -> list[str]:
+    """The tests of the head that *name* means, by their full names, as pytest reads one (``tests/test_api.py::TestCart::test_total``): the
+    file first, then the class in it, then the test in that. A name without a file is looked for in all of them, and a file alone is
+    itself. ``*`` stands for any letters, and ``**/`` for any folders or none."""
+    file, *inside = name.split("::")
+    if not file.endswith(".py"):
+        return [_full_name(n) for known, nodes in ctx.hix.by_name.items() if fnmatchcase(known, name) for n in nodes if ctx.hix.is_test(n)]
+    files = [path for path in ctx.head.files for way in {file, file.replace("**/", "")} if fnmatchcase(f"/{path}", f"*/{way}")]
+    if not inside:
+        return files
+    if any("*" in part for part in inside):
+        nodes = (n for path in files for n in ctx.hix.by_file.get(path, []))
+        return [_full_name(n) for n in nodes if fnmatchcase(qual_of(n.id), ".".join(inside))]
+    return [found for path in files if (found := _in_module(ctx, path, inside))]
+
+
+def _full_name(n: Node) -> str:
+    """As :func:`code_intel.advanced.tests_for.runner_id` writes it, by which the report lists the tests that reach the change."""
+    return f"{n.file_path}::{qual_of(n.id).replace('.', '::') if n.file_path.endswith('.py') else n.name}"
+
+
+def _in_module(ctx: Context, path: str, inside: list[str]) -> str:
+    """The full name of what the file has under these names, "" for nothing: defined there or imported, in a class also from a base. What
+    comes from a library, or can, is taken to be there: nobody has read it."""
+    head, module = ctx.names, ctx.names.module(path)
+    itself = "::".join([path, *inside])
+    if module is None:
+        return itself
+    at = Place((module.tree,))
+    read: ast.expr = ast.Name(inside[0], ast.Load())
+    if head.is_library(module, read, at):
+        return itself
+    for name in inside[1:]:
+        read = ast.Attribute(read, name, ast.Load())
+    if home := head.home_of(module, read, at):
+        around = [scope.name for scope in home.inside.scopes if isinstance(scope, DEFS)]
+        return "::".join([home.module.path, *around, home.name])
+    on = head.type_of(module, read.value, at) if isinstance(read, ast.Attribute) else None
+    if on is None or on.what != "class":
+        return ""
+    bases = (base for c in (on.id, *ctx.hix.ancestors(on.id)) for base in ctx.hix.external_bases(c))
+    return itself if any(_external_may_define(base, inside[-1]) for base in bases) else ""
+
+
 def parse(text: str, source: str) -> Description:
     d = Description(text=text, source=source, words=set(_WORD.findall(_clean(text))), refs=set(_REF.findall(text)))
     for w in list(d.words):
@@ -201,8 +257,9 @@ def parse(text: str, source: str) -> Description:
             d.claims.append(Claim("rename", s, [m.group("a")], new_name=m.group("b")))
         if targets := _removes(s):
             d.claims.append(Claim("remove", s, targets, confidence=0.7))
-        if _TESTS.search(s) or _TEST_NAME.search(s):
-            d.claims.append(Claim("tests", s, [m.group(1) for m in _TEST_NAME.finditer(s)]))
+        named = _tests_named(s)
+        if named or _TESTS.search(s):
+            d.claims.append(Claim("tests", s, named))
     return d
 
 
@@ -434,7 +491,7 @@ def _resolve(ctx, name: str) -> list[str]:
 def _ast_changed(ctx, path: str) -> bool:
     """Did the code of *path* change, docstrings and comments aside? Python: compare syntax trees without
     docstrings. Other files: any added or removed line that is not blank or a comment."""
-    if path.endswith(".py"):
+    if ctx.head.is_python(path):
         trees = []
         for snap in (ctx.base, ctx.head):
             src = "\n".join(snap.lines(path))
@@ -564,17 +621,15 @@ def check_description(report: Report, d: Description, repo: str | Path | None = 
                 facts={"claim": "tests"},
             ))
         for t in c.targets:
-            leaf = t.rsplit("::", 1)[-1]
-            in_head = (any(p == t or p.endswith("/" + t) for p in ctx.head.files) if t.endswith(".py")
-                       else any(ctx.hix.is_test(n) for n in ctx.hix.by_name.get(leaf, [])))
-            if not in_head:
+            named = _tests_of(ctx, t)
+            if not named:
                 out.append(Finding(
                     rule="description-tests", severity="warning", confidence=0.75,
                     title=f"The description names the test `{t}`, which is not in the repository after this change",
                     message="", path=paths[0] if paths else "", line=None, evidence=[_quote(c)],
                     suggestion="Add the test, or name the test that covers the change.", facts={"test": t},
                 ))
-            elif reaching and not any(leaf in r or r.startswith(t) for r in reaching) and not t.endswith(".py"):
+            elif reaching and not t.endswith(".py") and not any(f"{r}::".startswith(f"{n}::") for r in reaching for n in named):
                 out.append(Finding(
                     rule="description-tests", severity="info", confidence=0.5,
                     title=f"The test `{t}` that the description names does not reach the changed code in the graph",

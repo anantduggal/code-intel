@@ -20,6 +20,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 from code_intel.constants import NodeKind
+from pipeline.languages.base import uses_are_resolved
 from pipeline.source import read_source_text
 
 if TYPE_CHECKING:
@@ -40,6 +41,7 @@ def mark_roots(graph, files: Iterable[GoFile], packages: dict[str, GoPackage], d
         reason = _reason(node, gf, bound.get(gf.path, frozenset()))
         if reason is not None:
             node.metadata["dead_code_root"] = reason
+    uses_are_resolved(graph, by_path)
     for nodes in declared_twice:
         for a, b in ((nodes[0], other) for other in nodes[1:]):
             graph.get_node(a).metadata.setdefault("dead_code_refs", []).append(b)

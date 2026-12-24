@@ -1,0 +1,223 @@
+"""How a JavaScript or TypeScript project runs some of its test files: by its own ``test`` script in package.json.
+
+The files stand behind the script then, and so behind its last command. That is right only where this command is a test program that
+takes files, by its own documentation (`_TAKES_FILES`). Of any other nobody knows what it does with them: it could leave them out and
+be green. There a file that imports ``node:test`` or ``bun:test`` runs by itself, as every such file can, and for others it is the whole
+script, which the command says. What a script means is not read: only which command is its last one, through ``npm run unit``, too.
+"""
+
+from __future__ import annotations
+
+import json
+import posixpath
+import re
+import shlex
+from collections.abc import Iterable
+from pathlib import PurePosixPath
+from typing import NamedTuple, Protocol
+
+from tree_sitter import Parser
+
+from pipeline.frameworks.tsast import as_call, string_value, walk
+from pipeline.ts_parser import _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
+
+#: Program, and the word that it needs behind it -> where its documentation says that test files can be given as arguments.
+_TAKES_FILES = {
+    ("vitest", ""): "https://vitest.dev/guide/cli",
+    ("jest", ""): "https://jestjs.io/docs/cli",
+    ("mocha", ""): "https://mochajs.org/running/cli/",
+    ("ava", ""): "https://github.com/avajs/ava/blob/main/docs/05-command-line.md",
+    ("tap", ""): "https://node-tap.org/cli/",
+    ("jasmine", ""): "https://jasmine.github.io/setup/nodejs.html",
+    ("tape", ""): "https://github.com/tape-testing/tape",
+    ("qunit", ""): "https://qunitjs.com/cli/",
+    ("node", "--test"): "https://nodejs.org/api/test.html",
+    ("tsx", "--test"): "https://tsx.is/node-enhancement#test-runner",
+    ("bun", "test"): "https://bun.sh/docs/cli/test",
+    ("playwright", "test"): "https://playwright.dev/docs/test-cli",
+}
+# Programs that start the one that is named behind them, with what stands behind that.
+_LAUNCHERS = frozenset({"npx", "bunx", "yarn", "pnpm", "env", "cross-env", "dotenv", "c8", "nyc", "xargs"})
+_MANAGERS = frozenset({"npm", "yarn", "pnpm", "bun"})
+_ELSEWHERE = re.compile(r"-w|-C|-F|-r|--(workspaces?|prefix|dir|cwd|filter|recursive)(=.*)?")  # their options that name another package
+# Options of node that take the next word as their value (https://nodejs.org/api/cli.html), and those whose value is the program itself.
+_WITH_VALUE = frozenset(
+    {
+        *("-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--env-file", "--env-file-if-exists"),
+        *(
+            "--input-type",
+            "--title",
+            "--icu-data-dir",
+            "--openssl-config",
+            "--watch-path",
+            "--max-http-header-size",
+            "--unhandled-rejections",
+        ),
+    }
+)
+_CODE = frozenset({"-e", "--eval", "-p", "--print", "-pe"})
+_BUILT_IN = {"node:test": "node --test", "bun:test": "bun test"}
+_LOCKS = (("pnpm-lock.yaml", "pnpm test"), ("yarn.lock", "yarn test"), ("bun.lock", "bun run test"), ("package-lock.json", "npm test --"))
+_NONE = 'echo "Error: no test specified" && exit 1'  # what ``npm init`` writes
+
+
+class Files(Protocol):
+    """The project's files: `code_intel.advanced.tests_for.Source`."""
+
+    def lines(self, path: str) -> list[str]: ...
+
+    def has(self, path: str) -> bool: ...
+
+
+class Way(NamedTuple):
+    """How a file is tested: the folder, the command before its name (without one: the command of before), and what the reader has to know."""
+
+    folder: str
+    command: str
+    note: str = ""
+    named: bool = True  # False: the command runs without the name of the file
+    together: bool = True  # False: one command for each file
+
+
+def commands(paths: Iterable[str], files: Files) -> list[str]:
+    """The commands that run these test files, one for each package and way to run them."""
+    groups: dict[tuple[Way, str], list[str]] = {}
+    for path in paths:
+        way = _way(path, files)
+        name = shlex.quote(path[len(way.folder) + 1 :] if way.folder else path)
+        groups.setdefault((way, "" if way.together else name), []).append(name)
+    out = []
+    for (way, _), names in groups.items():
+        given = " ".join(names)
+        # where no script says it, one of the two that most projects have
+        whole = (
+            f"npx vitest run {given}   # or: npx jest {given}"
+            if not way.command
+            else f"{way.command} {given}"
+            if way.named
+            else way.command
+        )
+        out.append((f"(cd {shlex.quote(way.folder)} && {whole})" if way.folder else whole) + way.note)
+    return out
+
+
+def _way(path: str, files: Files) -> Way:
+    folders = [folder for folder in _folders(path) if files.has(_in(folder, "package.json"))]
+    built_in = next((name for name in _BUILT_IN if name in _imported(path, "\n".join(files.lines(path)))), "")
+    for folder in folders:
+        scripts = _scripts(_in(folder, "package.json"), files)
+        if (script := scripts.get("test", "")) in ("", _NONE):
+            continue
+        if folder != folders[0] and re.search(r"(?<![\w./-])test(?![\w./-])", script):
+            break  # ``turbo run test``, ``npm test --workspaces``: it starts the script of this name in each package, and here is none
+        manager = next(
+            (command for above in _folders(_in(folder, "x")) for lock, command in _LOCKS if files.has(_in(above, lock))), "npm test --"
+        )
+        # with CI set vitest does not stay open and watch (https://vitest.dev/config/watch)
+        whole = Way(folder, f"CI=true {manager}")
+        last = _last_command(scripts)
+        if _takes_files(last):
+            return whole
+        whole = whole._replace(command=whole.command.removesuffix(" --"), named=False)
+        before, program = _node(last)
+        if program and _in(folder, posixpath.normpath(program)) == path:
+            return whole
+        if built_in:
+            note = f"   # by itself: without the rest of the test script, {' '.join(script.split())!r}"
+            return Way(folder, before if before and built_in == "node:test" else _BUILT_IN[built_in], note, together=False)
+        return whole._replace(
+            note="   # the whole test script: it takes no names of files, so it says nothing of a file that it does not run"
+        )
+    return Way((folders or [""])[0], _BUILT_IN[built_in]) if built_in else Way("", "")
+
+
+def _last_command(scripts: dict[str, str], name: str = "test", through: tuple[str, ...] = ()) -> list[str]:
+    """The words of the command that gets what stands behind the script; [] where a shell would not read it either."""
+    reader = shlex.shlex(scripts[name], posix=True, punctuation_chars=True)
+    reader.whitespace_split = True
+    try:
+        words = [*reader]
+    except ValueError:  # an open quote
+        return []
+    ends = [at for at, word in enumerate(words) if word and set(word) <= set("|&;()")]
+    words = words[ends[-1] + 1 :] if ends else words
+    if words and words[0] in _MANAGERS and not any(_ELSEWHERE.fullmatch(word) for word in words):
+        called = [word for word in words[1:] if not word.startswith("-")]
+        if called[:1] in (["run"], ["run-script"]):
+            called = called[1:]
+        elif words[0] == "bun":
+            called = []  # ``bun test`` is a program of its own
+        following = {"t": "test"}.get(called[0], called[0]) if called else ""
+        if following in scripts and following not in (*through, name):
+            return _last_command(scripts, following, (*through, name))
+    return words
+
+
+def _without_settings(words: list[str]) -> list[str]:
+    """The command without ``NODE_ENV=test`` before it."""
+    return words[next((at for at, word in enumerate(words) if not re.match(r"\w+=", word)), len(words)) :]
+
+
+def _takes_files(command: list[str]) -> bool:
+    words = _without_settings(command)
+    if not words:
+        return False
+    if PurePosixPath(words[0]).name in _LAUNCHERS:
+        found = (at for at, word in enumerate(words) if at and any(PurePosixPath(word).name == name for name, _ in _TAKES_FILES))
+        words = words[next(found, len(words)) :]
+    if not words:
+        return False
+    _, program = _node(words)
+    if "node_modules" in PurePosixPath(program).parts:  # ``node node_modules/jest/bin/jest.js``
+        return (PurePosixPath(program).stem, "") in _TAKES_FILES
+    given = words[1 : words.index(program)] if program in words[1:] else words[1:]
+    return any(PurePosixPath(words[0]).name == name and (not needs or needs in given) for name, needs in _TAKES_FILES)
+
+
+def _node(command: list[str]) -> tuple[str, str]:
+    """Of a command that is node: all of it up to the file, and the file, "" for code (``-e``). Of another one nothing."""
+    words = _without_settings(command)
+    if not words or PurePosixPath(words[0]).name != "node":
+        return "", ""
+    before, rest = command[: len(command) - len(words) + 1], words[1:]
+    while rest and rest[0].startswith("-"):
+        option = rest.pop(0)
+        value = [rest.pop(0)] if option in (*_WITH_VALUE, *_CODE) and rest else []
+        before += [] if option in _CODE else [option, *value]
+    return " ".join(map(_quoted, before)), rest[0] if rest else ""
+
+
+def _quoted(word: str) -> str:
+    name, equals, value = word.partition("=")
+    return f"{name}={shlex.quote(value)}" if equals and re.fullmatch(r"\w+", name) else shlex.quote(word)
+
+
+def _imported(path: str, text: str) -> set[str]:
+    """The modules that a file imports by name."""
+    language = TS_LANGUAGE if PurePosixPath(path).suffix in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE
+    out = set[str | None]()
+    for node in walk(Parser(language).parse(text.encode()).root_node, {"import_statement", "call_expression"}, language):
+        if node.type == "import_statement":
+            out.add(string_value(node.child_by_field_name("source")))
+        elif (call := as_call(node)) and call.name in ("require", "import") and call.args:
+            out.add(string_value(call.args[0]))
+    return {name for name in out if name}
+
+
+def _folders(path: str) -> list[str]:
+    """The folders above the file, the nearest first; "" is the root."""
+    parts = path.split("/")[:-1]
+    return ["/".join(parts[:size]) for size in range(len(parts), -1, -1)]
+
+
+def _in(folder: str, name: str) -> str:
+    return f"{folder}/{name}" if folder else name
+
+
+def _scripts(manifest: str, files: Files) -> dict[str, str]:
+    try:
+        read = json.loads("\n".join(files.lines(manifest)))
+    except ValueError:
+        return {}
+    scripts = read.get("scripts") if isinstance(read, dict) else None
+    return {name: script for name, script in scripts.items() if isinstance(script, str)} if isinstance(scripts, dict) else {}

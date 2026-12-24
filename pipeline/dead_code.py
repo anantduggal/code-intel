@@ -19,23 +19,34 @@ from __future__ import annotations
 import ast
 import logging
 import re
+import textwrap
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
+from types import MappingProxyType
+from typing import NamedTuple
 
-from code_intel.constants import DUNDER_METHODS, EdgeType, NodeKind
+from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
+from pipeline.agent_guides import folder_purposes
+from pipeline.handed_over import handed_over
+from pipeline.languages.of_file import is_python
+from pipeline.languages.ts_given import given_paths
+from pipeline.languages.ts_loads import loaded_exports
 from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
-from pipeline.source import read_source_text
-from pipeline.unused_imports import mark_dead_imports
+from pipeline.source import python_tree, read_source, read_source_text
+from pipeline.test_paths import is_test_path
+from pipeline.ts_file_walker import _TS_EXTENSIONS
+from pipeline.unseen_uses import unseen_uses
+from pipeline.unused_imports import NOQA, mark_dead_imports, unread_imports_of
 
 logger = logging.getLogger(__name__)
 
@@ -98,17 +109,9 @@ def _classify_framework(node: Node, graph: KnowledgeGraph, rules: list[tuple[str
     return None
 
 
-def _classify_protocol(node: Node, graph: KnowledgeGraph) -> str | None:
-    """DEAD-003: Protocol/ABC implementations are alive."""
-    edges = graph.get_edges(edge_type=EdgeType.IMPLEMENTS, source_id=node.id)
-    if edges:
-        return f"alive_protocol: implements {edges[0].target_id}"
-    return None
-
-
 def _classify_dunder(node: Node, graph: KnowledgeGraph) -> str | None:
-    """DEAD-004: Dunder methods on classes are alive."""
-    if node.kind == NodeKind.METHOD and node.name in DUNDER_METHODS:
+    """DEAD-004: what Python itself calls is alive: a class's dunder methods, and a module's ``__getattr__`` and ``__dir__``."""
+    if node.name in (DUNDER_METHODS if node.kind == NodeKind.METHOD else MODULE_HOOKS if node.kind == NodeKind.FUNCTION else ()):
         return f"alive_dunder: {node.name}"
     return None
 
@@ -120,26 +123,10 @@ def _classify_exported(node: Node, graph: KnowledgeGraph) -> str | None:
     return None
 
 
-# Test files by layout, in every language: Python (tests/, test_*.py, *_test.py), Go (*_test.go), JS / TS (*.test.ts,
-# *.spec.tsx, __tests__/, test/). Why: the rule knew only Python's layout, so a TS function called only by its
-# spec file looked alive instead of "only reachable through test files".
-_TEST_PATH_RE = re.compile(
-    r"(^|/)(tests?|__tests__|spec|specs)/"
-    r"|(^|/)test_[^/]*\.py$"
-    r"|_test\.(py|go)$"
-    r"|\.(test|spec)\.[cm]?[jt]sx?$"
-)
-
-
-def is_test_path(file_path: str) -> bool:
-    """True when *file_path* is test code by its location or name (see ``_TEST_PATH_RE``)."""
-    return bool(_TEST_PATH_RE.search(file_path))
-
-
 def _in_test_code(node: Node) -> bool:
     """``is_test`` from the parser, else (languages whose parser does not set it, such as TS) the file's path.
     Python keeps the parser's answer alone, so its results do not change."""
-    return node.is_test is True or (not node.file_path.endswith(".py") and is_test_path(node.file_path))
+    return node.is_test is True or (not is_python(node) and is_test_path(node.file_path))
 
 
 def _is_test_site(node: Node) -> bool:
@@ -207,7 +194,6 @@ def _classify_signal(node: Node, graph: KnowledgeGraph) -> str | None:
 
 DEFAULT_CLASSIFIERS: list[Classifier] = [
     _classify_framework,  # DEAD-002, DEAD-008 (@property, Celery, signal handlers)
-    _classify_protocol,  # DEAD-003
     _classify_dunder,  # DEAD-004
     _classify_exported,  # DEAD-008 (__init__.py exports)
     _classify_test,  # DEAD-007
@@ -698,6 +684,7 @@ def _name_read_demotions(
     dead_candidates: set[str],
     callers_of: dict[str, set[str]],
     in_text: dict[str, list[tuple[str, int]]],
+    by_modules: Mapping[str, list[tuple[str, int]]] = MappingProxyType({}),
 ) -> tuple[dict[str, str], dict[str, str], set[str], set[str]]:
     """Dead candidates whose bare name is read outside their own definition -> reason; for every candidate that
     stays dead, what the name-read check found (its evidence must say why reads did not count, not "0 reads");
@@ -715,16 +702,21 @@ def _name_read_demotions(
     # the parser keeps at most MAX_LINES_PER_NAME lines per (file, name): a full list may hide a later read in live
     # code, so reads from a full list are never discounted as "inside dead code"
     capped: set[tuple[str, str]] = set()
+    # lines with several definitions or statements on them: such a line does not say which of them reads
+    shared: set[tuple[str, int]] = set()
     for node in graph.iter_nodes():
         if node.kind == NodeKind.FILE and node.metadata and "name_reads" in node.metadata:
             files_with_reads.add(node.file_path)
+            shared.update((node.file_path, line) for line in node.metadata.get("shared_lines", ()))
             for name, lines in (node.metadata["name_reads"] or {}).items():
                 reads[name].extend((node.file_path, line) for line in lines)
                 if len(lines) >= MAX_LINES_PER_NAME:
                     capped.add((node.file_path, name))
-    not_collected = "name reads not collected for this language"
+    for name, places in by_modules.items():
+        reads[name].extend(places)
+    resolved = "0 uses outside its definition (each use is resolved, not searched by its name)"
     if not reads and not in_text:
-        return {}, {nid: not_collected for nid in dead_candidates if symbol_by_id[nid].file_path not in files_with_reads}, set(), set()
+        return {}, {nid: resolved for nid in dead_candidates if symbol_by_id[nid].file_path not in files_with_reads}, set(), set()
 
     # A read inside dead code keeps nothing alive. The read is charged to its innermost enclosing function, method or
     # class, and that reader is dead when it is a dead candidate, or a method of a dead class: nothing can run a
@@ -743,8 +735,12 @@ def _name_read_demotions(
             class_of[edge.target_id] = edge.source_id
 
     def enclosing(file_path: str, line: int) -> str | None:
-        inside = [(e - s, sid) for s, e, sid in spans.get(file_path, ()) if s <= line <= e]
-        return min(inside)[1] if inside else None
+        inside = sorted((e - s, sid) for s, e, sid in spans.get(file_path, ()) if s <= line <= e)
+        if len(inside) > 1 and inside[0][0] == inside[1][0]:
+            shared.add((file_path, line))
+        if (file_path, line) in shared:
+            return None
+        return inside[0][1] if inside else None
 
     wanted = {symbol_by_id[nid].name.rsplit(".", 1)[-1] for nid in dead_candidates}
     # getattr(x, "do_" + cmd) is stored as "do_*", getattr(self, "do_" + cmd) as "self.do_*"
@@ -824,7 +820,7 @@ def _name_read_demotions(
             bare = node.name.rsplit(".", 1)[-1]
             start, end = node.start_line or 0, node.end_line or node.start_line or 0
             for file_path, line, key in sites(nid, bare):
-                if file_path == node.file_path and start <= line <= end:
+                if file_path == node.file_path and start <= line <= end and (file_path, line) not in shared:
                     continue
                 if (file_path, key) not in capped and not can_run((file_path, line)):
                     continue
@@ -843,7 +839,7 @@ def _name_read_demotions(
         cls = class_of.get(nid)
         dead_class = f"its class {symbol_by_id[cls].name} is dead, so it cannot run" if cls and is_dead(cls) else ""
         if node.file_path not in files_with_reads:
-            notes[nid] = dead_class or not_collected
+            notes[nid] = dead_class or resolved
             continue
         others = _reads_outside(node, sites(nid, node.name.rsplit(".", 1)[-1]))
         if others:
@@ -858,6 +854,42 @@ def _name_read_demotions(
         if any(not is_test_path(path) for path, _ in _reads_outside(symbol_by_id[nid], text_sites[nid]))
     }
     return demoted, notes, referenced, in_live_text
+
+
+class _Dead(NamedTuple):
+    """The symbols that nothing uses, and what _name_read_demotions says of them."""
+
+    candidates: set[str]
+    in_cycles: set[str]
+    gaps: dict[str, str]
+    notes: dict[str, str]
+    read_in_dead: set[str]
+    in_live_text: set[str]
+
+
+def _named_by_modules(
+    graph: KnowledgeGraph, repo_path: Path, symbol_by_id: dict[str, Node], dead_candidates: set[str]
+) -> dict[str, list[tuple[str, int]]]:
+    """Name -> where a JavaScript or TypeScript module may name a function that a script defines for all files of the page. A module's
+    ``name_reads`` leave out what it neither defines nor imports; this is asked for a candidate in a script only, so hardly ever."""
+    files = [n for n in graph.iter_nodes() if n.kind == NodeKind.FILE and Path(n.file_path).suffix in _TS_EXTENSIONS]
+    scripts = {n.file_path for n in files if (n.metadata or {}).get("script")}
+    wanted = {symbol_by_id[nid].name for nid in dead_candidates if symbol_by_id[nid].file_path in scripts}
+    found: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    for path in (n.file_path for n in files if wanted and n.file_path not in scripts):
+        try:
+            text = read_source_text(repo_path / path, encoding="utf-8", errors="replace")
+        except OSError:  # it cannot be told, so it counts
+            text = " ".join(wanted)
+        if wanted.isdisjoint(_BARE_WORD.findall(text)):
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            for name in wanted.intersection(_BARE_WORD.findall(line)):
+                found[name].append((path, number))
+    return found
+
+
+_BARE_WORD = re.compile(r"(?<![\w$.])[A-Za-z_$][\w$]*")
 
 
 def _reads_outside(node: Node, sites: list[tuple[str, int, str]]) -> list[tuple[str, int]]:
@@ -926,49 +958,6 @@ def _detect_suspected(
 # ---------------------------------------------------------------------------
 
 
-def _load_agents_intents(repo_path: Path) -> dict[str, str]:
-    """Parse first-paragraph intents from AGENTS.md files in the repository.
-
-    Duplicated from pipeline/community.py for module independence
-    (consistent with project pattern of duplicating small helpers).
-
-    Returns:
-        Mapping of directory (relative to repo_path) to intent paragraph text.
-    """
-    intents: dict[str, str] = {}
-    guides = repo_files.named(repo_path, "AGENTS.md")
-    repo_files.look_for_listed(repo_path, "AGENTS.md")
-    for agents_file in guides:
-        try:
-            text = repo_files.read_text(repo_path, agents_file)
-        except OSError:
-            continue
-
-        directory = str(agents_file.parent.relative_to(repo_path))
-        lines = text.splitlines()
-
-        # Skip title line (starts with #) and any blank lines after it
-        para_lines: list[str] = []
-        past_title = False
-        for line in lines:
-            if not past_title:
-                if line.startswith("#"):
-                    past_title = True
-                continue
-            # Skip blank lines between title and first paragraph
-            if not para_lines and not line.strip():
-                continue
-            # Stop at next blank line or heading after collecting paragraph
-            if para_lines and (not line.strip() or line.startswith("##")):
-                break
-            para_lines.append(line.strip())
-
-        if para_lines:
-            intents[directory] = " ".join(para_lines)
-
-    return intents
-
-
 # Patterns that indicate a directory IS deprecated/legacy (strict matching)
 _DEPRECATED_DIR_RE: re.Pattern[str] = re.compile(r"\b(legacy|deprecated)\b", re.IGNORECASE)
 
@@ -994,7 +983,7 @@ def _detect_deprecated(
             deprecated[nid] = "deprecated_warning: DeprecationWarning in source"
 
     # AGENTS.md directory-level deprecated detection
-    intents = _load_agents_intents(repo_path)
+    intents = folder_purposes(repo_path)
     deprecated_dirs: dict[str, str] = {}
     for directory, intent_text in intents.items():
         if _DEPRECATED_DIR_RE.search(intent_text):
@@ -1037,8 +1026,22 @@ def _dead_kind(called: bool, in_dead_cycle: bool, read_in_dead_code: bool) -> tu
     return "zero callers, no alive classification", "confirmed"
 
 
+def _unread_imports_of(graph: KnowledgeGraph, dead: set[str]) -> dict[str, str]:
+    """Dead symbol -> the place of an import that takes it and is never read: without the symbol, that file no longer loads."""
+    found: dict[str, str] = {}
+    for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
+        if edge.target_id not in dead:
+            continue
+        file_node, target = graph.get_node(edge.source_id), graph.get_node(edge.target_id)
+        bound = edge.metadata.get("alias") or (target.name if target is not None else "")
+        line = next((u.line for u in unread_imports_of(file_node) if u.bound == bound), None) if file_node is not None else None
+        if file_node is not None and line is not None:
+            found.setdefault(edge.target_id, f"{file_node.file_path}:{line}")
+    return found
+
+
 def _dead_evidence(
-    node: Node, callers: set[str], symbol_by_id: dict[str, Node], in_cycle: bool, read_note: str | None = None
+    node: Node, callers: set[str], symbol_by_id: dict[str, Node], in_cycle: bool, read_note: str | None = None, taken_at: str | None = None
 ) -> str:
     """Why this symbol is dead, as the checks that came back empty, so a reader can audit the verdict.
 
@@ -1060,6 +1063,8 @@ def _dead_evidence(
         if len(callers) > 3:
             head += f" and {len(callers) - 3} more"
     parts = [head, read_note or "0 name reads outside its definition", "not exported, not an entry point"]
+    if taken_at is not None:
+        parts.insert(1, f"imported at {taken_at}, where nothing reads it: that import goes with it")
     decorators = [d for d in (node.decorators or []) if d]
     if decorators:
         parts.append("decorators " + ", ".join(f"@{d.lstrip('@')}" for d in decorators[:2]) + " (no known registry)")
@@ -1396,7 +1401,7 @@ def _whitelist_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], repo_
 _REGISTER_CALLS = frozenset({"append", "add", "register", "setdefault", "update", "insert", "extend", "appendleft"})
 
 
-def _stores_a_parameter(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+def _stores_a_parameter(fn: ast.AST) -> bool:
     """True when *fn*, or a function nested in it, stores one of the parameters in a container: the body of a
     registering decorator (`REGISTRY[name] = fn`, `HOOKS.append(fn)`, `setattr(ns, name, fn)`)."""
     params: set[str] = set()
@@ -1423,6 +1428,30 @@ def _stores_a_parameter(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return False
 
 
+#: What :func:`_stores_a_parameter` looks for has one of these in its text.
+_STORING = ("[", "setattr", *sorted(_REGISTER_CALLS))
+
+
+def _function_of(own_text: str, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """The function whose lines these are; None where they do not stand alone (a string in it begins further left)."""
+    try:
+        body = python_tree(textwrap.dedent(own_text)).body
+    except (SyntaxError, ValueError):
+        return None
+    alone = body[0] if len(body) == 1 else None
+    return alone if isinstance(alone, (ast.FunctionDef, ast.AsyncFunctionDef)) and alone.name == name else None
+
+
+def _function_at(text: str, name: str, first: int) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """The function in a file's text that starts at the line *first*, or whose first decorator does."""
+    try:
+        tree = python_tree(text)
+    except (SyntaxError, ValueError):
+        return None
+    found = [d for d in ast.walk(tree) if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef)) and d.name == name]
+    return min((d for d in found if first <= d.lineno < first + 20), key=lambda d: d.lineno, default=None)
+
+
 def _registry_decorator_roots(symbol_by_id: dict[str, Node], repo_path: Path) -> dict[str, str]:
     """Symbols decorated by an in-repo decorator (or decorator factory) that stores what it decorates in a registry.
 
@@ -1441,24 +1470,22 @@ def _registry_decorator_roots(symbol_by_id: dict[str, Node], repo_path: Path) ->
         return {}
     candidates: dict[str, list[Node]] = defaultdict(list)
     for node in symbol_by_id.values():
-        if node.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and node.file_path.endswith(".py"):
+        if node.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and is_python(node):
             if node.name.rsplit(".", 1)[-1] in users and node.start_line:
                 candidates[node.file_path].append(node)
     registrars: dict[str, str] = {}
     for file_path, nodes in candidates.items():
         try:
-            tree = ast.parse(read_source_text(repo_path / file_path, encoding="utf-8", errors="replace"))
-        except (OSError, SyntaxError, ValueError):
+            text = read_source_text(repo_path / file_path, encoding="utf-8", errors="replace")
+        except OSError:
             continue
-        defs = {
-            (d.name, d.lineno): d
-            for d in ast.walk(tree)
-            if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
+        lines = text.split("\n")
         for node in nodes:
             bare, first = node.name.rsplit(".", 1)[-1], node.start_line or 0
-            # the node's start line may be its first decorator's line; the def is within a few lines of it
-            fn = next((defs[(bare, ln)] for ln in range(first, first + 20) if (bare, ln) in defs), None)
+            own = "\n".join(lines[first - 1 : node.end_line])
+            if not any(word in own for word in _STORING):  # nearly all
+                continue
+            fn = _function_of(own, bare) or _function_at(text, bare, first)
             if fn is not None and _stores_a_parameter(fn):
                 registrars.setdefault(bare, f"{file_path}:{node.start_line}")
     roots: dict[str, str] = {}
@@ -1481,16 +1508,16 @@ def _marker_decorator_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]
     """
     markers: dict[str, str] = {}
     for node in graph.iter_nodes():
-        if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
+        if node.kind != NodeKind.FILE or not is_python(node):
             continue
         try:
-            text = read_source_text(repo_path / node.file_path, encoding="utf-8", errors="replace")
+            source = read_source(repo_path / node.file_path)
         except OSError:
             continue
-        if "Marker(" not in text:
+        if b"Marker(" not in source:
             continue
         try:
-            tree = ast.parse(text)
+            tree = python_tree(source.decode("utf-8", "replace"))
         except (SyntaxError, ValueError):
             continue
         for stmt in tree.body:
@@ -1515,12 +1542,18 @@ def _marker_decorator_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]
 
 
 def _export_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> dict[str, str]:
-    """Symbols a module explicitly exports: ``__all__`` entries and ``import X as X`` re-exports (PEP 484)."""
+    """Symbols a module explicitly exports: ``__all__`` entries, ``import X as X`` re-exports (PEP 484), and what it imports without reading
+    it and says so (``# noqa: F401``)."""
     roots: dict[str, str] = {}
     dunder_all: dict[str, set[str]] = {}
+    on_purpose: dict[tuple[str, str], int] = {}
     for node in graph.iter_nodes():
-        if node.kind == NodeKind.FILE and node.metadata and node.metadata.get("dunder_all"):
-            dunder_all[node.file_path] = set(node.metadata["dunder_all"])
+        if node.kind == NodeKind.FILE and node.metadata:
+            if node.metadata.get("dunder_all"):
+                dunder_all[node.file_path] = set(node.metadata["dunder_all"])
+            for unread in unread_imports_of(node):
+                if NOQA in unread.flag_set:  # the line says that it stays: others take the name from here
+                    on_purpose[(node.file_path, unread.bound)] = unread.line
     # names a module binds by import -> target symbol
     for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
         if edge.target_id not in symbol_by_id or edge.metadata.get("deferred"):
@@ -1532,6 +1565,8 @@ def _export_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]) -> dict[
             roots.setdefault(edge.target_id, f"alive_exported: explicit re-export in {file_path}")
         elif bound in dunder_all.get(file_path, ()):
             roots.setdefault(edge.target_id, f"alive_exported: in __all__ of {file_path}")
+        elif (file_path, bound) in on_purpose:
+            roots.setdefault(edge.target_id, f"alive_exported: imported on purpose at {file_path}:{on_purpose[(file_path, bound)]}")
     for nid, node in symbol_by_id.items():
         if node.kind != NodeKind.METHOD and node.name in dunder_all.get(node.file_path, ()):
             roots.setdefault(nid, f"alive_exported: in __all__ of {node.file_path}")
@@ -1555,8 +1590,9 @@ def _library_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
     setting = _public_api_setting(repo_path)
     if isinstance(setting, bool):
         return [""] if setting else []
-    own = [""] if _is_library(repo_path, repo_path) else []
-    return own + [d for d in _subproject_dirs(graph, repo_path) if _is_library(repo_path, repo_path / d)]
+    inits = [Path(n.file_path) for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.name == "__init__.py"]
+    own = [""] if _is_library(repo_path, repo_path, inits) else []
+    return own + [d for d in _subproject_dirs(graph, repo_path) if _is_library(repo_path, repo_path / d, inits)]
 
 
 def _public_api_setting(repo_path: Path) -> bool | str:
@@ -1564,16 +1600,39 @@ def _public_api_setting(repo_path: Path) -> bool | str:
     return setting if isinstance(setting, bool) else "auto"
 
 
-def _is_library(repo_path: Path, project_dir: Path) -> bool:
-    """A library has packaging metadata ([project], [tool.poetry], setup.py or setup.cfg) and declares no console or
-    GUI scripts in any of them."""
+def _is_library(repo_path: Path, project_dir: Path, inits: Iterable[Path]) -> bool:
+    """A library has packaging metadata ([project], [tool.poetry], setup.py or setup.cfg), and declares no console or GUI scripts in any
+    of them, or a package of it exports names for others to import: Flask has a command, and is a library. *inits*: the ``__init__.py``
+    files of the repository, by their path in it."""
     data = pyproject(repo_path, project_dir)
     project, poetry = table(data, "project"), table(data, "tool", "poetry")
     packaged = bool(project or poetry) or any(
         repo_files.is_file(repo_path, project_dir / name) for name in ("setup.py", "setup.cfg"))
-    if not packaged or project.get("scripts") or project.get("gui-scripts") or poetry.get("scripts"):
+    if not packaged:
         return False
-    return not _setup_declares_scripts(repo_path, project_dir)
+    is_program = project.get("scripts") or project.get("gui-scripts") or poetry.get("scripts") or _setup_declares_scripts(repo_path, project_dir)
+    return not is_program or _exports_names(repo_path, project_dir, inits)
+
+
+def _exports_names(repo_path: Path, project_dir: Path, inits: Iterable[Path]) -> bool:
+    """Whether a package of the project says which names it is imported for: ``__all__``, or ``from .app import Flask as Flask``."""
+    folders = {project_dir, project_dir / "src", project_dir / "lib"}
+    for init in sorted(inits):
+        package = (repo_path / init).parent
+        if package.parent not in folders or package.name in _NON_PACKAGE_DIRS or _private_or_vendored((package.name,)):
+            continue
+        try:
+            tree = python_tree(repo_files.read_text(repo_path, repo_path / init))
+        except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+            continue
+        for statement in tree.body:
+            if isinstance(statement, ast.ImportFrom) and any(a.asname == a.name for a in statement.names):
+                return True
+            if isinstance(statement, (ast.Assign, ast.AnnAssign)) and statement.value is not None:
+                targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                if any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets) and getattr(statement.value, "elts", True):
+                    return True
+    return False
 
 
 def _setup_declares_scripts(repo_path: Path, project_dir: Path) -> bool:
@@ -1592,7 +1651,7 @@ def _subproject_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
     someone else's library is not this repository's API."""
     dirs: set[str] = set()
     for node in graph.iter_nodes():
-        if node.kind == NodeKind.FILE and node.file_path.endswith(".py"):
+        if node.kind == NodeKind.FILE and is_python(node):
             parts = Path(node.file_path).parts[:-1]
             dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
     return sorted(
@@ -1617,16 +1676,42 @@ def _public_api_roots(
         str(Path(n.file_path).parent) for n in graph.iter_nodes()
         if n.kind == NodeKind.FILE and n.file_path.endswith("__init__.py")
     }
-    launched = launched_modules(repo_path, {node.file_path for node in symbol_by_id.values()})
+    files = {node.file_path for node in symbol_by_id.values()}
+    launched = launched_modules(repo_path, files)
+    modules = {f: _api_module(f, library_dirs, package_dirs) for f in files - launched}
     roots: dict[str, str] = {}
     for nid, node in symbol_by_id.items():
-        module = _api_module(node, library_dirs, package_dirs, launched)
+        module = modules.get(node.file_path) if not node.is_test else None
         qual = nid.rsplit(":", 2)[1]  # "Cls.method" for methods; Node.name is the bare name
         if module is not None and not any(p.startswith("_") for p in qual.split(".")):
             roots[nid] = f"alive_public_api: public API of a library, in {module}"
     for nid, reason in _reexport_roots(graph, symbol_by_id, _public_inits(package_dirs, library_dirs)).items():
         roots.setdefault(nid, reason)
+    exported = {nid for nid in _export_roots(graph, symbol_by_id) if _project_parts(Path(symbol_by_id[nid].file_path).parts, library_dirs, package_dirs)}
+    for nid, reason in _public_methods(graph, symbol_by_id, roots.keys() | exported).items():
+        roots.setdefault(nid, reason)
     return roots
+
+
+def _public_methods(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], public: set[str]) -> dict[str, str]:
+    """The public methods of each public class, its own and those it inherits: ``httpx.Client.get``, whose class stands in a private module."""
+    above: dict[str, list[str]] = defaultdict(list)
+    for edge in graph.get_edges(edge_type=EdgeType.EXTENDS):
+        above[edge.source_id].append(edge.target_id)
+    of_public = {nid: symbol_by_id[nid].name for nid in sorted(public) if symbol_by_id[nid].kind == NodeKind.CLASS}
+    todo = list(of_public)
+    while todo:
+        cls = todo.pop()
+        for base in above.get(cls, ()):
+            if base not in of_public:
+                of_public[base] = of_public[cls]
+                todo.append(base)
+    return {
+        edge.target_id: f"alive_public_api: a public method of {of_public[edge.source_id]}, which the library exports"
+        for edge in graph.get_edges(edge_type=EdgeType.DEFINES)
+        if edge.source_id in of_public and (method := symbol_by_id.get(edge.target_id)) is not None
+        and method.kind == NodeKind.METHOD and not method.name.rpartition(".")[2].startswith("_")
+    }
 
 
 def _reexport_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], public_inits: set[str]) -> dict[str, str]:
@@ -1642,12 +1727,12 @@ def _reexport_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], public
     return roots
 
 
-def _api_module(node: Node, library_dirs: list[str], package_dirs: set[str], launched: set[str]) -> str | None:
-    """The dotted public module *node* is defined in, or None: a test, outside every library's packages, in a
-    private module or package, or in a module a launcher runs."""
-    path = Path(node.file_path)
-    if node.is_test or str(path.parent) not in package_dirs or path.suffix != ".py" or node.file_path in launched:
-        return None
+def _api_module(file_path: str, library_dirs: list[str], package_dirs: set[str]) -> str | None:
+    """The dotted public module that a file is, or None: outside every library's packages, or a private module or in a
+    private package."""
+    path = Path(file_path)
+    if path.suffix != ".py" or not any(str(p) in package_dirs for p in path.parents):
+        return None  # a folder in a package needs no __init__.py of its own to be imported
     parts = _project_parts(path.parts, library_dirs, package_dirs)
     if not parts or parts[0] in _NON_PACKAGE_DIRS or _is_private_module(parts[:-1], path.stem):
         return None
@@ -1729,9 +1814,16 @@ def _direct_calls(graph: KnowledgeGraph) -> list[Edge]:
 
 
 def _implied_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
-    """(user, used, confidence) for the uses that are not direct calls: nested defs, and overrides reached by
-    dispatch."""
-    return _nested_uses(graph) + _dispatch_uses(graph)
+    """(user, used, confidence) for the uses that are not direct calls: nested defs, overrides reached by dispatch,
+    methods that implement one of a base, an interface or a trait, and what a class is built on."""
+    return _nested_uses(graph) + _dispatch_uses(graph) + _base_uses(graph)
+
+
+def _base_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
+    """A class that is used needs the classes and interfaces it is built on: ``class Sub extends Live``, ``new Sub()``."""
+    classes = tuple(f":{kind}" for kind in (NodeKind.CLASS, NodeKind.INTERFACE))
+    links = [e for kind in (EdgeType.EXTENDS, EdgeType.IMPLEMENTS) for e in graph.get_edges(edge_type=kind)]
+    return [(e.source_id, e.target_id, e.confidence) for e in links if e.source_id.endswith(classes)]
 
 
 def _nested_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
@@ -1758,12 +1850,22 @@ def _unread_nested_lines(graph: KnowledgeGraph) -> dict[str, set[int]]:
 def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
     """An override reached by dispatch (``self.m()`` in a base class) runs only on an instance of its class or of a
     subclass, so those classes are its users, not the calling site (rapid type analysis). Taking the calling site
-    kept every override of a never-built subclass alive."""
+    kept every override of a never-built subclass alive. The same holds for a method that implements another, which
+    whoever has the interface may call; for one that takes the place of code (``replaces_code``) only if somebody calls that."""
     dispatch = [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if _is_dispatch(e)]
-    if not dispatch:
+    implementing = [e for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS) if e.source_id.endswith(f":{NodeKind.METHOD}")]
+    if not dispatch and not implementing:
         return []
     class_of, subclasses = _method_classes(graph), _subclass_index(graph)
     uses: list[tuple[str, str, float]] = []
+    wanted = _wanted_methods(graph, implementing)
+    for e in implementing:
+        if e.metadata.get("replaces_code") and e.target_id not in wanted:
+            continue
+        cls = class_of.get(e.source_id)
+        users = _with_subclasses(cls, subclasses) if cls is not None else {e.target_id}
+        sure = 1.0 if (e.metadata or {}).get("by_shape") else e.confidence  # Go: it does fit, and nobody says so in the code
+        uses.extend((user, e.source_id, sure) for user in sorted(users))
     for e in dispatch:
         cls = class_of.get(e.target_id)
         caller = graph.get_node(e.source_id)
@@ -1772,6 +1874,24 @@ def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
         users = _with_subclasses(cls, subclasses) if cls is not None else {e.source_id}
         uses.extend((user, e.target_id, e.confidence) for user in sorted(users))
     return uses
+
+
+def _wanted_methods(graph: KnowledgeGraph, implementing: list[Edge]) -> set[str]:
+    """The methods with code of their own that a call may reach through another one: those that something names, but for the methods
+    that take their place (``super.save()``), and those that stand for one that is wanted themselves."""
+    below: dict[str, set[str]] = defaultdict(set)
+    for e in implementing:
+        below[e.target_id].add(e.source_id)
+    if not any(e.metadata.get("replaces_code") for e in implementing):
+        return set()
+    named = {e.target_id for e in (*_direct_calls(graph), *graph.get_edges(edge_type=EdgeType.REFERENCES)) if e.source_id not in below[e.target_id]}
+    wanted: set[str] = set()
+    todo = [*named, *(e.source_id for e in implementing if not e.metadata.get("replaces_code"))]
+    while todo:
+        if (method := todo.pop()) not in wanted:
+            wanted.add(method)
+            todo += below[method]
+    return wanted
 
 
 def _method_classes(graph: KnowledgeGraph) -> dict[str, str]:
@@ -1819,6 +1939,9 @@ def detect_dead_code(
     # 1. Collect symbol nodes
     symbol_by_id: dict[str, Node] = {}
     symbol_ids: set[str] = set()
+    # nobody looked for the uses in these files: neither were the names collected that they read, nor did their plug-in resolve each use
+    files = [n for n in graph.iter_nodes() if n.kind == NodeKind.FILE]
+    unproven = {n.file_path for n in files if (n.metadata or {}).keys().isdisjoint(("name_reads", "dead_code_uses"))}
     for node in graph.iter_nodes():
         # a language plug-in below L3 marks its symbols calls_traced=False: with no CALLS edges, every one of
         # them would look dead, so they are left out (no dead_status, reported as alive). A plug-in whose calls are
@@ -1826,7 +1949,7 @@ def detect_dead_code(
         # (docs/decisions/0012-dead-code-roots-before-dead-code.md)
         meta = node.metadata or {}
         skipped = meta.get("calls_traced") is False or meta.get("dead_code_roots") is False
-        if node.kind in _SYMBOL_KINDS and not skipped:
+        if node.kind in _SYMBOL_KINDS and not skipped and node.file_path not in unproven:
             symbol_by_id[node.id] = node
             symbol_ids.add(node.id)
 
@@ -1845,6 +1968,9 @@ def detect_dead_code(
     for edge in chain(graph.get_edges(edge_type=EdgeType.REFERENCES), graph.get_edges(edge_type=EdgeType.USES_TYPE)):
         if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
             continue
+        used = symbol_by_id.get(edge.target_id) if edge.type == EdgeType.REFERENCES else None
+        if used is not None and (used.metadata or {}).get("other_name"):
+            continue  # ``OLD = Order``: the name-read rule sees every read of it, a link only the places that hand it on
         callers_of[edge.target_id].add(edge.source_id)
         pair = (edge.source_id, edge.target_id)
         caller_confidence[pair] = max(caller_confidence.get(pair, 0.0), edge.confidence)
@@ -1855,18 +1981,19 @@ def detect_dead_code(
         for target in (node.metadata or {}).get("dead_code_refs") or ():
             callers_of[target].add(node.id)
             caller_confidence[(node.id, target)] = 1.0  # also where a possible call names the same two
+    loaded, perhaps_loaded = loaded_exports(graph)
+    given, perhaps_given = handed_over(graph, given_paths(graph))
+    perhaps_loaded = perhaps_given | perhaps_loaded
+    for loader, targets in loaded.items():
+        for target in targets:
+            callers_of[target].add(loader)
+            caller_confidence[(loader, target)] = 1.0
     # A symbol's use of itself keeps nothing alive: a function only it calls (recursion) is as dead as one nothing
     # calls. The Python tracer records no such edge; the C, C++ and Rust plug-ins do, as their compilers' indexes do.
     for nid, users in callers_of.items():
         users.discard(nid)
 
     # 2b. Pre-compute indices for expensive classifiers (Phase 19 perf fix)
-    # Protocol: source_id -> first IMPLEMENTS target_id
-    implements_target: dict[str, str] = {}
-    for edge in graph.get_edges(edge_type=EdgeType.IMPLEMENTS):
-        if edge.source_id not in implements_target:
-            implements_target[edge.source_id] = edge.target_id
-
     # Pydantic: set of method IDs defined by Pydantic classes
     all_nodes = graph.iter_nodes()
     pydantic_class_ids = {n.id for n in all_nodes if n.kind == NodeKind.CLASS and n.metadata and n.metadata.get("is_pydantic")}
@@ -1884,12 +2011,6 @@ def detect_dead_code(
                 depends_names.update(_DEPENDS_RE.findall(text))
 
     # Build optimized classifiers that use O(1) lookups instead of O(N) scans
-    def _fast_classify_protocol(node: Node, _graph: KnowledgeGraph) -> str | None:
-        target = implements_target.get(node.id)
-        if target:
-            return f"alive_protocol: implements {target}"
-        return None
-
     def _fast_classify_pydantic(node: Node, _graph: KnowledgeGraph) -> str | None:
         if node.metadata and node.metadata.get("is_pydantic"):
             return "alive_pydantic: Pydantic model"
@@ -1910,15 +2031,13 @@ def detect_dead_code(
     # Swap expensive classifiers with fast versions
     classifier_replacements: dict[Classifier, Classifier] = {
         _classify_framework: _fast_classify_framework,
-        _classify_protocol: _fast_classify_protocol,
         _classify_pydantic: _fast_classify_pydantic,
         _classify_fastapi_depends: _fast_classify_fastapi_depends,
     }
     optimized_classifiers = [classifier_replacements.get(c, c) for c in active_classifiers]
 
     logger.info(
-        "Pre-computed indices: %d IMPLEMENTS, %d pydantic methods, %d Depends names",
-        len(implements_target),
+        "Pre-computed indices: %d pydantic methods, %d Depends names",
         len(pydantic_method_ids),
         len(depends_names),
     )
@@ -1946,8 +2065,10 @@ def detect_dead_code(
     # 3a'''. Framework plug-ins: handlers, hooks and conventions a framework calls (pipeline/frameworks). Computed
     # first: a class a plug-in claims is left to it by the override rule, but overrides keep their place as reasons.
     framework_roots, claimed = _framework_roots(graph, repo_path, symbol_by_id)
-    for nid, reason in override_roots(graph, symbol_by_id, repo_path, claimed).items():
-        alive_reasons.setdefault(nid, reason)
+    overrides = override_roots(graph, symbol_by_id, repo_path, claimed)
+    for nid, reason in overrides.items():
+        if is_python(symbol_by_id[nid]):
+            alive_reasons.setdefault(nid, reason)
     for nid, reason in framework_roots.items():
         alive_reasons.setdefault(nid, reason)
 
@@ -1964,8 +2085,23 @@ def detect_dead_code(
         reason = (node.metadata or {}).get("dead_code_root")
         if isinstance(reason, str) and reason.startswith("alive_"):
             alive_reasons.setdefault(nid, reason)
+    # Of a base in TypeScript nothing says which methods it calls: any reason that knows more comes first
+    for nid, reason in overrides.items():
+        alive_reasons.setdefault(nid, reason)
+
+    # 3a'''''. What a language plug-in cannot judge: something it cannot read may use the symbol (a Rust attribute macro). Such a
+    # symbol keeps what it uses, and where nothing else uses it, it is suspected with that reason (rust_macros.py)
+    unsure = {
+        nid: reason
+        for nid, node in symbol_by_id.items()
+        if nid not in alive_reasons and isinstance(reason := (node.metadata or {}).get("dead_code_unsure"), str)
+    }
 
     logger.info("Alive classifications: %d", len(alive_reasons))
+
+    for nid, reason in given.items():  # a package has them, and calls what it wants
+        if nid in symbol_by_id:
+            alive_reasons.setdefault(nid, f"alive_reference: {reason}")
 
     # 3b. Forward BFS from entry points (FWD-01 through FWD-05)
     forward_alive = _forward_bfs(graph, symbol_ids, alive_reasons)
@@ -1973,23 +2109,35 @@ def detect_dead_code(
     # 3c. Router mount verification (FWD-09)
     unmounted_endpoints = _verify_router_mounts(graph, symbol_ids)
 
-    # 4. Multi-pass fixed-point (DEAD-001)
-    dead_candidates = _run_fixed_point(symbol_ids, alive_reasons, callers_of)
+    # 4. Multi-pass fixed-point and 5. SCC detection (DEAD-001), 5b. name-read rule
+    in_text = _paths_in_text(graph)
 
-    # 5. SCC detection (DEAD-001)
-    scc_dead = _detect_dead_sccs(symbol_ids, dead_candidates, alive_reasons, callers_of)
-    dead_candidates.update(scc_dead)
+    def dead_without(kept: dict[str, str]) -> _Dead:
+        dead_candidates = _run_fixed_point(symbol_ids, kept, callers_of)
+        scc_dead = _detect_dead_sccs(symbol_ids, dead_candidates, kept, callers_of)
+        dead_candidates.update(scc_dead)
+        by_modules = _named_by_modules(graph, repo_path, symbol_by_id, dead_candidates)
+        read = _name_read_demotions(graph, symbol_by_id, dead_candidates, callers_of, in_text, by_modules)
+        return _Dead(dead_candidates - read[0].keys(), scc_dead, *read)
 
-    # 5b. Name-read rule: a zero-caller symbol whose name is read anywhere outside its own definition is ALIVE,
+    # Name-read rule: a zero-caller symbol whose name is read anywhere outside its own definition is ALIVE,
     # not "possibly dead". Why: an unresolved read is a gap in the call graph (a value reference, an attribute
     # call the resolver missed), not evidence of death. On click 8.1.8 the old "possibly dead" tier listed 51
     # such symbols and nearly all were alive (convert/_clamp overrides, Config, the Windows console classes).
     # The read is kept as ``dead_gap`` so the gaps can be reported to the call-graph owners and counted.
-    in_text = _paths_in_text(graph)
-    name_read_gaps, read_notes, read_in_dead, in_live_text = _name_read_demotions(
-        graph, symbol_by_id, dead_candidates, callers_of, in_text
-    )
-    dead_candidates -= name_read_gaps.keys()
+    found = dead_without(alive_reasons | unsure)
+    # 5c. No use is seen, but a load by an unknown path may mean it, or there may be a use that nothing here shows, or a symbol like that uses
+    # it: at most suspected
+    perhaps_loaded = {nid: reason for nid, reason in perhaps_loaded.items() if nid in found.candidates}
+    others = {nid: symbol_by_id[nid] for nid in found.candidates - perhaps_loaded.keys()}
+    unseen = unseen_uses(graph, others, repo_path)
+    if in_doubt := perhaps_loaded | unseen:
+        before, found = found.candidates, dead_without(alive_reasons | unsure | in_doubt)
+        for nid in sorted(before - found.candidates - in_doubt.keys()):
+            user = next((symbol_by_id[c] for c in sorted(callers_of.get(nid, ())) if c in in_doubt), None)
+            of = f"by {user.name} ({user.file_path}:{user.start_line})" if user is not None else "in code"
+            unseen[nid] = f"it is used only {of} that may be in use, though nothing shows it"
+    dead_candidates, scc_dead, name_read_gaps, read_notes, read_in_dead, in_live_text = found
 
     # 6. Suspected detection
     test_node_ids: set[str] = set()
@@ -1998,6 +2146,11 @@ def detect_dead_code(
             test_node_ids.add(node.id)
 
     suspected = _detect_suspected(symbol_ids, dead_candidates, alive_reasons, callers_of, caller_confidence, test_node_ids, in_live_text)
+    suspected |= perhaps_loaded
+
+    for nid, reason in unsure.items():
+        if not callers_of.get(nid, set()) - dead_candidates:
+            suspected[nid] = reason
 
     # 7. Deprecated detection
     deprecated = _detect_deprecated(symbol_ids, symbol_by_id, repo_path)
@@ -2008,6 +2161,7 @@ def detect_dead_code(
     )
 
     # 8. Store metadata on nodes (DEAD-010) + dead_detail (FWD-06)
+    taken_at = _unread_imports_of(graph, dead_candidates)
     for nid in symbol_ids:
         node = symbol_by_id[nid]
         if node.metadata is None:
@@ -2022,8 +2176,13 @@ def detect_dead_code(
                 bool(callers), nid in scc_dead, nid in read_in_dead
             )
             node.metadata["dead_evidence"] = _dead_evidence(
-                node, callers, symbol_by_id, nid in scc_dead, read_notes.get(nid)
+                node, callers, symbol_by_id, nid in scc_dead, read_notes.get(nid), taken_at.get(nid)
             )
+        elif nid in unseen:
+            node.metadata["dead_status"] = "suspected"
+            node.metadata["dead_confidence"] = 0.7
+            node.metadata["dead_reason"] = f"not seen in use, but {unseen[nid]}"
+            node.metadata["dead_detail"] = "unseen_use"
         elif nid in name_read_gaps:
             node.metadata["dead_status"] = "alive"
             node.metadata["alive_reason"] = f"kept alive: {name_read_gaps[nid]}"
@@ -2034,7 +2193,11 @@ def detect_dead_code(
             node.metadata["dead_reason"] = suspected[nid]
             # Determine suspected dead_detail
             reason_text = suspected[nid]
-            if "test" in reason_text:
+            if nid in perhaps_loaded:
+                node.metadata["dead_detail"] = "perhaps_loaded"
+            elif reason_text == unsure.get(nid):
+                node.metadata["dead_detail"] = "given_to_macro"
+            elif "test" in reason_text:
                 node.metadata["dead_detail"] = "test_only"
             elif "low-confidence" in reason_text or "low_confidence" in reason_text:
                 node.metadata["dead_detail"] = "low_confidence"

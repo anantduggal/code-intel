@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from code_intel.mcp.formatting import format_places
 from code_intel.mcp.tools.impact import tier_limits
 
 MARKER = "<!-- code-intel:pr-report -->"
@@ -35,9 +36,10 @@ class _Links:
     def __init__(self, repo: str | None, sha: str | None, server: str = "https://github.com") -> None:
         self.base = f"{server.rstrip('/')}/{repo}/blob/{sha}/" if repo and sha else ""
 
-    def loc(self, file_path: str | None, line: int | None = None) -> str:
+    def loc(self, file_path: str | None, line: int | None = None, at: str = "") -> str:
+        """A place as a link; *at*: the text of its line, where it names more of them."""
         fp = file_path or ""
-        text = f"{fp}:{line}" if line else fp
+        text = f"{fp}:{at or line}" if line else fp
         if not self.base or not fp:
             return f"`{text}`"
         return f"[`{text}`]({self.base}{fp}" + (f"#L{line}" if line else "") + ")"
@@ -164,8 +166,11 @@ def _rebound(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
 
 
 def _still_named_in(refs: list[dict[str, Any]], links: _Links) -> str:
-    """The first three places that still name a removed symbol, then how many more."""
-    shown = ", ".join(links.loc(ref["file_path"], ref["lines"][0] if ref["lines"] else None) for ref in refs[:3])
+    """The first three files that still name a removed symbol, with the lines, then how many more."""
+    shown = "; ".join(
+        links.loc(ref["file_path"], ref["lines"][0] if ref["lines"] else None, format_places([[line] for line in ref["lines"]]))
+        for ref in refs[:3]
+    )
     return shown + (f" +{len(refs) - 3}" if len(refs) > 3 else "")
 
 
@@ -177,6 +182,7 @@ def _outside_callers(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
         [
             f"`{_label(x)}`",
             links.loc(x["file_path"], x["start_line"]),
+            format_places(x.get("called_at", [])),
             f"{TIER_ICON[x['tier']]} {TIER_LABEL[x['tier']]}",
             ", ".join(f"`{n}`" for n in x["reaches"][:3]),
             x.get("via", ""),
@@ -184,7 +190,24 @@ def _outside_callers(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
         for x in oc[:limit]
     ]
     intro = ["#### Callers outside the diff", "", "Code that depends on what changed but that this pull request does not touch:", ""]
-    return _list(intro, ["caller", "where", "tier", "depends on", "via"], rows, len(oc) - limit)
+    return _list(intro, ["caller", "where", "at", "tier", "depends on", "via"], rows, len(oc) - limit)
+
+
+def _changed_fields(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
+    fields = r.get("fields") or []
+    if not fields:
+        return []
+    kinds = ("set_at", "read_at", "named_at")
+    rows = [
+        [
+            f"`{x['class']}.{x['name']}`",
+            x["change"],
+            *("not known" if x[kind] is None else _still_named_in(x[kind], links) for kind in kinds),
+        ]
+        for x in fields[:limit]
+    ]
+    intro = ["#### Changed fields", "", "Who sets and reads one, by the graph, and where else code has the name, which proves nothing:", ""]
+    return _list(intro, ["field", "change", "set in", "read in", "only named in"], rows, len(fields) - limit)
 
 
 def _changed_symbols(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
@@ -244,6 +267,7 @@ _SECTIONS: tuple[Callable[[dict[str, Any], _Links, int], list[str]], ...] = (
     _rebound,
     _unclear,
     _outside_callers,
+    _changed_fields,
     _changed_symbols,
     _dead_code,
     _hubs,

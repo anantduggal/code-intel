@@ -34,6 +34,7 @@ from typing import Protocol
 
 from code_intel.constants import NodeKind
 from code_intel.models import Node
+from pipeline.languages.base import uses_are_resolved
 from pipeline.languages.cfamily import _ALL_SUFFIXES
 from pipeline.languages.cfamily_builds import Builds, Repo
 from pipeline.languages.cfamily_calls import _BODY_CALL, _HEADER_SUFFIXES, _LITERALS, Functions, _is_macro, _outermost, function_bodies
@@ -474,6 +475,7 @@ def write(graph, collector: Collector, judged: Callable[[Node], bool], root: Cal
     """The refs on every user (one a default build may skip uses things too, and dead code counts it alive), and on
     each judged function its root, if any, without the `dead_code_roots: False` that kept it out."""
     stats: dict[str, int] = defaultdict(int)
+    files: set[str] = set()
     for n in graph.iter_nodes():
         meta = n.metadata if n.metadata is not None else {}
         targets = sorted(collector.refs.get(n.id, set()) - {n.id})
@@ -487,6 +489,8 @@ def write(graph, collector: Collector, judged: Callable[[Node], bool], root: Cal
                 meta["dead_code_root"] = reason
                 stats[reason.split(":", 1)[0]] += 1
             stats["judged"] += 1
+            files.add(n.file_path)
         if meta:  # every language's nodes pass here: one that had no metadata keeps none
             n.metadata = meta
+    uses_are_resolved(graph, files)
     return dict(stats)

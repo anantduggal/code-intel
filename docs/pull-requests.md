@@ -8,7 +8,8 @@ The comment shows:
 
 - the changed symbols (hunk-level, most-called first) and every dependent by tier (will break / likely / may need
   testing);
-- **callers outside the diff**: code that depends on the change but that the pull request does not touch;
+- **callers outside the diff**: code that depends on the change but that the pull request does not touch, with the lines of
+  its calls;
 - **removed but still referenced**: a deleted definition that code still uses, and, listed apart, uses that another
   definition answers now and uses that the code does not settle;
 - dead code the diff adds, and hubs (8+ callers) it touches, with the tests that reach them;
@@ -136,18 +137,18 @@ way: [decision 0026](decisions/0026-committed-docs-pull-request.md).
 
 Nothing is posted without `--post`; without it, `code-intel pr` prints the comment it would post.
 
-```bash
-code-intel pr --base main --head HEAD             # the comment for your branch, as markdown
-code-intel pr --base main --head HEAD --previous last.md   # plus what changed since an earlier run's --output
-code-intel prepush                                # the same report as tables, working tree included
-code-intel prepush --markdown                     # exactly what the comment will say
-code-intel prepush --fail-on removed-referenced   # exit 1 when a deleted name is still used: a pre-push hook
-```
+| Command | Prints |
+|---|---|
+| `code-intel pr --base main --head HEAD` | the comment for your branch, as markdown |
+| `code-intel pr --base main --head HEAD --previous last.md` | the same, plus what changed since an earlier run's `--output` |
+| `code-intel prepush` | the same report as tables, working tree included |
+| `code-intel prepush --markdown` | exactly what the comment will say |
+| `code-intel prepush --fail-on removed-referenced` | the report, and exits with 1 when a deleted name is still used: for a pre-push hook |
 
 As a git hook (`.git/hooks/pre-push`, executable):
 
 ```bash
-code-intel build --incremental --repo . >/dev/null && code-intel prepush --fail-on removed-referenced
+code-intel prepush --fail-on removed-referenced
 ```
 
 `bash examples/pr-report-demo.sh` runs the whole flow without GitHub. It creates a throwaway two-commit repository,

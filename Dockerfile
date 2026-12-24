@@ -1,6 +1,6 @@
 FROM python:3.11-slim AS base
 
-# System deps for native extensions (kuzu, igraph, numpy, tree-sitter)
+# System deps for native extensions (numpy, tree-sitter)
 RUN apt-get update && \
     apt-get install -y --no-install-recommends git build-essential && \
     rm -rf /var/lib/apt/lists/* && \

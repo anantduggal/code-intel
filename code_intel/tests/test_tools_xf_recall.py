@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.measuring
+
 _SPEC = importlib.util.spec_from_file_location("xf_recall", Path(__file__).parents[2] / "tools" / "xf_recall.py")
 assert _SPEC is not None and _SPEC.loader is not None
 xf = importlib.util.module_from_spec(_SPEC)

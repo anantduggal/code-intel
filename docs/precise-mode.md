@@ -3,18 +3,28 @@
 The language plug-ins trace calls with tree-sitter alone: fast, with no environment to set up, but blind where only
 types tell the target. In `def checkout(cart): cart.total()` nothing says what `cart` is, so the tracer leaves the call
 out rather than guess ([decision 0003](decisions/0003-resolution-tiers-and-confidence.md)). On the PyCG
-micro-benchmark that rule keeps precision at 0.887, and recall is 0.406.
+micro-benchmark that rule keeps precision at 0.887, and recall is 0.406. That benchmark is no ordinary code: it is 696 small
+programs that try many ways in which Python code can make a call, their right answers written by hand and checked by running them.
 
 Precise mode reads a **SCIP index** that a compiler-grade indexer wrote beforehand, and lays its call edges over the
 graph site by site: where the index resolves a call site, its answer wins; everywhere else, the plug-in's edges stay.
 The index is an input you pass to one build. The build never runs the indexer, and without `--scip` nothing changes.
 
+First index the repository, from its root. For Python with scip-python (MIT: `npm install -g @sourcegraph/scip-python`):
+
 ```bash
-# 1. index the repository, from its root (scip-python, MIT: npm install -g @sourcegraph/scip-python)
 scip-python index --project-name shop --output index.scip
-#    or, for Java (scip-java, Apache-2.0), from the root of a Maven or Gradle build
+```
+
+Or for Java with scip-java (Apache-2.0), from the root of a Maven or Gradle build:
+
+```bash
 scip-java index --output index.scip
-# 2. build with it
+```
+
+Then build with it:
+
+```bash
 code-intel build --repo . --scip index.scip
 ```
 
@@ -24,8 +34,10 @@ lands where the build mounts the folder it was made in:
 
 ```bash
 scip-typescript index --cwd web/packages/core --output core.scip
-code-intel build --repo . --frontend web --scip core.scip      # placed at frontend/packages/core/
+code-intel build --repo . --frontend web --scip core.scip
 ```
+
+This one is placed at `frontend/packages/core/`.
 
 The build reports what the index changed and which files it covers (click 8.1.7):
 
@@ -49,6 +61,9 @@ conditional imports, an import shadowed by a later `def`) is called through its 
 follows the file's bindings in that order, while scip-python follows the first one. Other languages have no such case:
 Java names are not rebound, and scip-java is javac, so there the index's choice of overload replaces the plug-in's.
 
+A call is found by the line and column of the name it calls. So of two calls on one line, `add(1); add(2L)`, each is settled for
+itself. Go, C and Kotlin edges say the line alone, and are settled by it.
+
 Calls the index does not resolve, and files it has no document for, keep the plug-in's edges. The caller follows the
 graph's conventions: a call in a function body comes from that function, a call in a nested function from the
 function around it, a call at module level from the file, a call in a class body (decorators of its methods too) from
@@ -60,12 +75,8 @@ plug-ins leave them out.
 
 ### Java
 
-Four rules follow the Java plug-in's graph, which differs from Python's in each:
+Three rules follow the Java plug-in's graph, which differs from Python's in each:
 
-- **One edge per caller and callee.** The Java plug-in writes one `CALLS` edge per pair, at its first call, with a
-  `sites` count. Any call of the pair confirms that edge, and an added pair gets one edge with its own `sites` count.
-  The plug-in's edge to another overload of the same name is removed only when the index links none of that caller's
-  calls to it: if `run()` calls `add(1)` and `add(2L)`, its edge to `add(long)` is right for the second call.
 - **Constructors.** scip-java names a constructor `<init>`; the graph names it after its class. `new Cart(3)` and
   `this(0)` reach the matching constructor node, never the class. A class that declares no constructor has none in
   the graph, so `new Receipt()` links nothing, as in the plug-in.
@@ -80,11 +91,10 @@ Four rules follow the Java plug-in's graph, which differs from Python's in each:
 
 The TS plug-in writes its graph differently again (decision 0057):
 
-- **One edge per caller and callee, of three types.** The TS plug-in links a call with `CALLS`, a JSX tag with
-  `RENDERS` and a hook with `USES_HOOK`, one edge per pair across the three, at the line where the first call's
-  expression starts. So any call of a pair confirms the pair's edge, of whichever type, even when a chained call
-  (`client` on one line, `.getQueryCache()` on the next) puts the index's name a line below the plug-in's. An added
-  pair gets one `CALLS` edge, without a `sites` count, which the TS plug-in does not write.
+- **Edges of three types.** The TS plug-in links a call with `CALLS`, a JSX tag with `RENDERS` and a hook with `USES_HOOK`.
+  The index confirms the edge, of whichever type, where the name of the callee is written (`call_at`), also in a chained
+  call (`client` on one line, `.getQueryCache()` on the next), which starts on another line. A call that the plug-in missed
+  gets a `CALLS` edge.
 - **Constructors.** `new Cart(1)` reaches the class, where the plug-in links it, though scip-typescript names Cart's
   constructor when Cart declares one. Calls in a constructor's body belong to the graph's `Cart.constructor`.
 - **Components, hooks and arrow functions.** Components and hooks are callers and callees like functions, and
@@ -130,14 +140,22 @@ and TypeScript each needed rules of their own (above).
 ## How well it works
 
 Measured with scip-python 0.6.8 by `eval/precise_mode.py`. Neither grader is pyright or Jedi, since scip-python is
-built on pyright. Each grader indexes every case or repository itself:
+built on pyright. Each grader indexes every case or repository itself, with scip-python (MIT):
 
 ```bash
-npm install -g @sourcegraph/scip-python                       # MIT
-# PyCG micro-benchmark: vitsalis/PyCG at 855432172f91 (Apache-2.0)
+npm install -g @sourcegraph/scip-python
+```
+
+The PyCG micro-benchmark, vitsalis/PyCG at `855432172f91` (Apache-2.0):
+
+```bash
 git clone https://github.com/vitsalis/PyCG /tmp/PyCG && git -C /tmp/PyCG checkout 855432172f91
 uv run python eval/precise_mode.py pycg --bench /tmp/PyCG/evaluation/micro-benchmark/snippets --out pycg.json
-# human labels: the labelled repositories at the labels' commits (eval/labels/README.md)
+```
+
+The human labels, with the labelled repositories at the labels' commits (`eval/labels/README.md`):
+
+```bash
 git clone -q --depth 1 --branch 8.1.8 https://github.com/pallets/click /tmp/src/click
 git clone -q --depth 1 --branch v13.9.4 https://github.com/Textualize/rich /tmp/src/rich
 git worktree add /tmp/src/code-intel d5d1d2c

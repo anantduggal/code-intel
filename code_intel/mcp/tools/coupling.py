@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import LINKS, GraphStore
 from code_intel.mcp.formatting import format_symbol_table
 from code_intel.mcp.hints import coupling_hints
 from code_intel.mcp.scope import ScopeType, build_scope_clause
@@ -20,12 +20,12 @@ _HEADERS = ["File", "Score", "Co-changes", "Recent Commits"]
 
 
 def _query_coupling(
-    adapter: KuzuAdapter, file_path: str, scope: ScopeType = None
+    adapter: GraphStore, file_path: str, scope: ScopeType = None
 ) -> list[dict[str, Any]]:
     """Get files coupled with the given file, sorted by score descending.
 
     Args:
-        adapter: KuzuAdapter for Cypher queries.
+        adapter: The stored graph.
         file_path: The file to find coupling partners for.
         scope: When set, both nodes must match the scope (same-repo coupling only).
 
@@ -34,12 +34,14 @@ def _query_coupling(
     """
     scope_clause_a, scope_params_a = build_scope_clause("a", scope, param_name="scope_a")
     scope_clause_b, scope_params_b = build_scope_clause("b", scope, param_name="scope_b")
+    pairs = (
+        "SELECT a.file_path AS one, b.file_path AS other, r.confidence AS confidence, r.metadata "
+        f"FROM {LINKS} WHERE r.type = 'COUPLED_WITH'{scope_clause_a}{scope_clause_b}"
+    )
+    # two questions, not an OR: that would read every link
     query_str = (
-        "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) "
-        f"WHERE r.type = 'COUPLED_WITH' AND (a.file_path = $fp OR b.file_path = $fp)"
-        f"{scope_clause_a}{scope_clause_b} "
-        "RETURN a.file_path, b.file_path, r.confidence, r.metadata "
-        "ORDER BY r.confidence DESC, a.file_path, b.file_path"
+        f"SELECT * FROM ({pairs} AND a.file_path = :fp UNION {pairs} AND b.file_path = :fp) "
+        "ORDER BY confidence IS NOT NULL, confidence DESC, one, other"
     )
     params: dict[str, Any] = {"fp": file_path}
     params.update(scope_params_a)
@@ -69,7 +71,7 @@ def _query_coupling(
 
 
 def format_coupling(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     file_path: str,
     staleness_header: str,
     include_hints: bool = True,
@@ -78,7 +80,7 @@ def format_coupling(
     """Show files that historically change together with the given file.
 
     Args:
-        adapter: KuzuAdapter for Cypher graph queries.
+        adapter: The stored graph.
         file_path: The file to analyze coupling for.
         staleness_header: Pre-formatted staleness warning (may be empty).
         include_hints: Include the Next Steps hint section (default True).
@@ -101,9 +103,9 @@ def format_coupling(
     return "\n".join(parts)
 
 
-def _file_in_graph(adapter: KuzuAdapter, file_path: str) -> bool:
+def _file_in_graph(adapter: GraphStore, file_path: str) -> bool:
     """Whether the graph has a node whose file_path is exactly ``file_path`` (a non-zero count)."""
-    rows = adapter.query("MATCH (n:CodeNode) WHERE n.file_path = $fp RETURN count(n)", {"fp": file_path})
+    rows = adapter.query("SELECT count(*) FROM CodeNode WHERE file_path = :fp", {"fp": file_path})
     return (int(rows[0][0]) if rows else 0) != 0
 
 
