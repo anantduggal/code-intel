@@ -919,6 +919,7 @@ class _Ways:
         self._path: list[int] = []  # the option taken at each question of this run
         self._sizes: list[int] = []
         self._names: dict[tuple[str, ...], int] = {}  # a name keeps its choice for a whole run
+        self._first: tuple[object, Any] | None = None  # what ``once`` was asked for in this run, and the answer
         self._running = False
 
     def answers(self, work: Callable[[], _T]) -> tuple[list[_T], bool]:
@@ -929,12 +930,12 @@ class _Ways:
     def each(self, work: Callable[[], _T]) -> tuple[list[_T], bool]:
         """The different values of ``work()``, and whether it may be something else, too: a name with several choices had a part in them, or
         nobody knows one of them. Without that it surely is one of these: ``x: Cart | Box``."""
-        outer = self.unsure, self._path, self._sizes, self._names, self._running
+        outer = self.unsure, self._path, self._sizes, self._names, self._first, self._running
         found: list[_T] = []
         unsure, path = False, []
         try:
             while True:
-                self.unsure, self._path, self._sizes, self._names, self._running = False, path, [], {}, True
+                self.unsure, self._path, self._sizes, self._names, self._first, self._running = False, path, [], {}, None, True
                 value = work()
                 if value not in found:
                     found.append(value)
@@ -945,7 +946,7 @@ class _Ways:
                     return found, unsure
                 path[-1] += 1
         finally:
-            self.unsure, self._path, self._sizes, self._names, self._running = outer
+            self.unsure, self._path, self._sizes, self._names, self._first, self._running = outer
 
     def take(self, options: Sequence[_T], unsure: bool) -> _T:
         """One of the options, in the end each of them; the first outside ``answers``."""
@@ -957,6 +958,15 @@ class _Ways:
         if at == len(self._path):
             self._path.append(0)
         return options[self._path[at]]
+
+    def once(self, asked: object, work: Callable[[], _T]) -> _T:
+        """What ``work()`` gives for *asked*, handed on to who asks the same right after it in this run: worked out again it would be a
+        question of its own, and all that the first answer may be would meet all that the second may."""
+        if not self._running:
+            return work()
+        if self._first is None or self._first[0] is not asked:
+            self._first = asked, work()
+        return self._first[1]
 
     def choice(self, key: tuple[str, ...], options: Sequence[ImportChoice]) -> ImportChoice:
         """The choice for a name, the same one all through a run."""
@@ -6745,7 +6755,7 @@ def _resolve_tier3(
                 )
 
     # x.method() where x has a known type: from the caller's scope, or from the module an imported x comes from
-    typed = _receiver_type(call, classes) if call.call_type == "attribute" else None
+    typed = classes.ways.once(call, lambda: _receiver_type(call, classes)) if call.call_type == "attribute" else None
     method_id = classes.lookup(typed[0], call.call_name) if typed is not None else None
     if typed is None or method_id is None:
         return None
@@ -6806,7 +6816,7 @@ def _owner_of_called(call: RawCall, classes: _ClassResolver) -> tuple[str, _Exac
     if call.call_type == "self_attr_method" and call.enclosing_class_id and call.attr_chain:
         cls = classes.attr_type(call.enclosing_class_id, call.attr_chain[0])
         return (cls, classes.exact_attr(call.enclosing_class_id, call.attr_chain[0], None)) if cls is not None else None
-    return _receiver_type(call, classes) if call.call_type == "attribute" else None
+    return classes.ways.once(call, lambda: _receiver_type(call, classes)) if call.call_type == "attribute" else None
 
 
 def _by_default(call: RawCall, classes: _ClassResolver, given: tuple[str, str]) -> tuple[str, _Exact] | None:
