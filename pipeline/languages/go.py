@@ -1,4 +1,4 @@
-"""Go: definitions from the vendored tags query, imports by go.mod module path, calls with local type inference.
+"""Go: definitions by a tree-sitter query, imports by go.mod module path, calls with local type inference.
 
 Graph model (same id shapes as Python):
   Function  ``{path}:{name}:Function``          qualified ``{import_path}:{name}``
@@ -120,7 +120,7 @@ SPEC = LanguageSpec(
     id="go",
     extensions=frozenset({".go"}),
     grammar_module="tree_sitter_go",
-    queries=("go-tags.scm", "go.scm"),
+    queries=("go.scm",),
     builtins=GO_BUILTINS,
     default_excludes=("vendor/",),
 )
@@ -418,6 +418,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._hidden: dict[str, frozenset[str]] = {}  # import path -> GoPackage.hides
         self._sources: dict[str, list[tuple[bytes, int, bool, str]]] = defaultdict(list)  # import path -> its files, while read: build_rank, whether tests, build_condition
         self._declares: dict[tuple[str, bool], dict[str, int]] = {}  # see _names_of
+        self._tops: dict[bytes, tuple[set[str], set[str]]] = {}  # the text of a file -> see _top_level
         self._as_used: dict[str, str] = {}  # import path -> name, see _learn_names
         self._may_be: dict[str, list[str]] = {}  # the names of one that has no certain one
         self._names: dict[str, str] = {}  # import path -> name in the package clause, for the module's packages
@@ -489,6 +490,7 @@ class GoPlugin(BaseLanguagePlugin):
             listed = [item for path in imported for item in waiting.pop(path, ())]  # nothing can import a program
         self._sources.clear()
         self._declares.clear()
+        self._tops.clear()
         self._link_methods(graph)
         ctx.log(f"Parsed {len(self._files)} Go files, {len(self._packages)} packages")
         return graph
@@ -520,7 +522,10 @@ class GoPlugin(BaseLanguagePlugin):
 
     def _top_level(self, source: bytes, *, types_only: bool = False) -> set[str]:
         """The names a file declares at package level."""
-        return top_level(parse_go(self._grammar, source).root_node, source, types_only=types_only)
+        if source not in self._tops:
+            root = declarations(self._grammar, source, own=True).root_node
+            self._tops[source] = top_level(root, source), top_level(root, source, types_only=True)
+        return self._tops[source][types_only]
 
     def _add_dot_import(self, gf: GoFile, path: str, source: bytes) -> None:
         """Learn what the names of ``import . "path"`` mean in a file. Where its package declares one of them as well, the
@@ -542,8 +547,8 @@ class GoPlugin(BaseLanguagePlugin):
                 gf.dots[name] = path if rank > ranks.get(name, -1) else ""
 
     def _parse_file(self, graph, symtab, fnode: Node, abs_path: Path, source: bytes, ipath: str, rank: int,
-                    generated: bool = False, condition: str = "", release: int = 0) -> None:
-        tree = parse_go(self._grammar, source)
+                    generated: bool = False, condition: str = "", release: int = 0, *, own: bool = True) -> None:
+        tree = declarations(self._grammar, source, own=own)
         root = tree.root_node
         path = fnode.file_path
         is_test = path.endswith("_test.go")
@@ -590,18 +595,17 @@ class GoPlugin(BaseLanguagePlugin):
                             qualified_name=f"{ipath}:{name}", parameters=self._params_text(decl, source),
                             is_test=is_test, source=text(decl, source)[:4000],
                             metadata={"language": "go", "exported": name[:1].isupper()})
-                node_id = add(node, fnode.id)
+                node_id, made = add(node, fnode.id), read_type(decl, source, gf)
                 if pkg.takes(name, rank, node_id if name not in ("init", "_") else "", gf.condition):
                     pkg.funcs[name] = node.id
-                    pkg.func_types[name] = read_type(decl, source, gf)
+                    pkg.func_types[name] = made
                 elif not pkg.ties(name, rank):
                     pkg.tagged_funcs.setdefault(name, node.id)
                 else:
                     pkg.funcs.setdefault(name, node.id)  # the other may be a variable
-                    made = read_type(decl, source, gf)
                     pkg.func_types[name] = agreed(pkg.func_types[name], made) if name in pkg.func_types else made
-                gf.func_types[name] = read_type(decl, source, gf)
-                pkg.given.setdefault(name, []).append(Given(gf, written=gf.func_types[name]))
+                gf.func_types[name] = made
+                pkg.given.setdefault(name, []).append(Given(gf, written=made))
             elif "interface.method" in caps:
                 method = caps["interface.method"][0]
                 if method.parent.parent.type != "type_spec":  # the methods of an interface with a name come with it
@@ -633,16 +637,16 @@ class GoPlugin(BaseLanguagePlugin):
                 for (method, method_type, _key), method_id in zip(members if not in_function else [], method_ids, strict=False):
                     pkg.declared.setdefault(f"{name}.{method.name}", []).append((method_id, gf.condition))
                     pkg.given.setdefault(f"{name}.{method.name}", []).append(Given(gf, written=method_type))
-                old = pkg.types.get(name)
+                old, shape = pkg.types.get(name), read_type(spec, source, seen_from)
                 if not in_function:
-                    pkg.shapes.setdefault(name, []).append((gf, read_type(spec, source, seen_from), False))
+                    pkg.shapes.setdefault(name, []).append((gf, shape, False))
                 if in_function:
                     name, old = _local_key(name, node_id), None
                 elif not pkg.takes(name, rank, node_id, gf.condition) and old is not None and old.node_id:
                     tied = old if pkg.ties(name, rank) else None
                     if tied is None or tied.kind != NodeKind.TYPE_ALIAS:
                         if tied is not None and kind != NodeKind.INTERFACE:
-                            tied.underlying = agreed(tied.underlying, read_type(spec, source, seen_from))
+                            tied.underlying = agreed(tied.underlying, shape)
                             tied.embedded = tied.underlying.embedded if isinstance(tied.underlying, StructOf) else ()
                         continue
                     # beside an alias of the same name in another build, the type is the one whose members are known
@@ -654,7 +658,7 @@ class GoPlugin(BaseLanguagePlugin):
                         pkg.func_types[f"{name}.{method.name}"] = method_type
                     info.embedded = self._embedded_interfaces(spec, source, seen_from)
                 else:
-                    info.underlying = read_type(spec, source, seen_from)
+                    info.underlying = shape
                     info.embedded = info.underlying.embedded if isinstance(info.underlying, StructOf) else ()
             elif "definition.alias" in caps:
                 spec, name = caps["definition.alias"][0], text(caps["name"][0], source)
@@ -834,13 +838,13 @@ class GoPlugin(BaseLanguagePlugin):
         symtab.add(node)
         self._sigs[node_id] = signature(decl, source, gf)
         info = pkg.types.setdefault(ref.name, TypeInfo("", NodeKind.CLASS))
-        pkg.given.setdefault(f"{ref.name}.{name}", []).append(Given(gf, written=read_type(decl, source, gf)))
-        if pkg.takes(f"{ref.name}.{name}", gf.rank, node_id, gf.condition):
+        key, made = f"{ref.name}.{name}", read_type(decl, source, gf)
+        pkg.given.setdefault(key, []).append(Given(gf, written=made))
+        if pkg.takes(key, gf.rank, node_id, gf.condition):
             info.methods[name] = node_id
-            pkg.func_types[f"{ref.name}.{name}"] = read_type(decl, source, gf)
-        elif pkg.ties(f"{ref.name}.{name}", gf.rank):
-            key = f"{ref.name}.{name}"
-            pkg.func_types[key] = agreed(pkg.func_types.get(key), read_type(decl, source, gf))
+            pkg.func_types[key] = made
+        elif pkg.ties(key, gf.rank):
+            pkg.func_types[key] = agreed(pkg.func_types.get(key), made)
 
     def _add_vars(self, decl, source: bytes, gf: GoFile, add: Callable[[Node], str]) -> None:
         """The package variables of one ``var``, or constants of one ``const``: their written type, or the value to read it from later."""
@@ -1195,7 +1199,7 @@ class GoPlugin(BaseLanguagePlugin):
             head, package, cgo = head_of(source.decode("utf-8", errors="replace"))
             condition = build_condition(path.name, head, cgo)
             if rank := build_rank(condition):  # not what only `-tags` compiles, such as a script
-                read.append((rank, package, path, declarations(self._grammar, source), condition))
+                read.append((rank, package, path, source, condition))
         name = max(read, key=lambda item: item[0])[1] if read else ""
         read = [item for item in read if item[1] == name]
         if any(_BUILTIN_TYPE.search(source) for *_head, source, _condition in read):
@@ -1204,7 +1208,7 @@ class GoPlugin(BaseLanguagePlugin):
         for rank, _package, path, source, condition in read:
             at = f"{ipath}/{path.name}"
             self._parse_file(KnowledgeGraph(), SymbolTable(), Node(f"{at}:{path.name}:File", path.name, NodeKind.FILE, at), path,
-                             source, ipath, rank, condition=condition)
+                             source, ipath, rank, condition=condition, own=False)
 
     def _name_outside(self, ipath: str) -> str | None:
         """The name in the package clause of a package of another module."""
@@ -1649,7 +1653,7 @@ def _std_package(path: str) -> GoPackage | None:
         fnode = Node(f"{path}/{file}:{file}:File", file, NodeKind.FILE, f"{path}/{file}")
         whole = f"package {name}\n{source}".encode()
         _std()._parse_file(
-            KnowledgeGraph(), SymbolTable(), fnode, Path(fnode.file_path), whole, path, build_rank(condition), condition=condition
+            KnowledgeGraph(), SymbolTable(), fnode, Path(fnode.file_path), whole, path, build_rank(condition), condition=condition, own=False
         )
     return _std()._packages[path]
 
