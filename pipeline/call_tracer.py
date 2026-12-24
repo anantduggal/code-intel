@@ -1701,6 +1701,9 @@ def _trace_def_scope(
         _own_object(func_ts) if _in_class_body(func_ts) else outer.own if outer.own not in local_names | local_imports else "",
         (outer.set_anew - local_names) | _set_anew(func_ts, found),
     )
+    for raw in out[start:]:
+        if raw.receiver_hint is not None and "sent" in _pack(raw.receiver_hint):  # ``(yield a).f()``
+            raw.receiver_hint = _changed_at_heads(raw.receiver_hint, functools.partial(_sent_in_words, func_ts, graph, place))
     _apply_closure(out[start:], closure)
     _type_comprehension_calls(comps, out)
 
@@ -1940,6 +1943,20 @@ def _apply_closure(raws: list[RawCall], closure: _Closure) -> None:
             raw.receiver_hint = closure.hints.get(raw.receiver)
         raw.set_anew = raw.receiver in closure.set_anew
         raw.on_own = raw.call_type in ("attribute", "self_method", "named") and raw.receiver == closure.own != ""
+
+
+def _changed_at_heads(hint: tuple[str, str], change: Callable[[tuple[str, str]], tuple[str, str]]) -> tuple[str, str]:
+    """A hint with each one that it starts from changed: that of ``x`` in ``x.a.b()``, those of all the values of ``x or y``."""
+    how, text = hint
+    if how == "call_item":
+        index, *call = text.split("|", 2)
+        return how, "|".join([index, *change((call[0], call[1]))])
+    if how == "one_of":
+        return how, _joined(_changed_at_heads(part, change) for part in _options(hint))[1]
+    if how not in ("elem", "falsy", "item") and (how == "name" or how not in _CHAIN_HOWS):
+        return change(hint)
+    step, bar, packed = ("", "", text) if how in _STEPLESS or how in ("elem", "falsy") else text.partition("|")
+    return how, f"{step}{bar}{_pack(_changed_at_heads(_unpack(packed), change))}"
 
 
 def _own_object(method: Any) -> str:
@@ -2840,7 +2857,8 @@ def _receiver_expr_hint(node: Any | None, depth: int = 0) -> tuple[str, str] | N
     ``("name", a)`` is typed later from the caller's scope (``self``/``cls``: the enclosing class); ``T(...)`` and
     ``a.f(...)`` keep their call hints (``constructor`` / ``call_attr``). Each further step wraps the hint before it:
     ``attr_of`` ``b|<base>``, ``item_of`` ``<base>``, ``slice_of`` ``<base>``, ``returns_of`` ``f|<base>``,
-    ``await_of`` ``<base>`` (``await a.f()``). ``(a or b).f()``: ``one_of`` them. Anything else -> None.
+    ``await_of`` ``<base>`` (``await a.f()``). ``(a or b).f()``: ``one_of`` them. ``(yield a).f()``: ``_sent_hint``. Anything
+    else -> None.
     """
     if node is None or depth > 4:
         return None
@@ -2854,7 +2872,26 @@ def _receiver_expr_hint(node: Any | None, depth: int = 0) -> tuple[str, str] | N
     if node.type == "await":
         base = _receiver_expr_hint(node.named_children[0], depth + 1) if node.named_children else None
         return ("await_of", _pack(base)) if base is not None else None
+    if node.type == "yield":
+        return _sent_hint(node)
     return _attribute_step_hint(node, depth)
+
+
+def _sent_hint(node: SyntaxNode) -> tuple[str, str] | None:
+    """``yield a``: what is sent in, S of the ``Generator[Y, S, R]`` or ``AsyncGenerator[Y, S]`` that the def around it is declared
+    to return (the documentation of ``typing``). None for ``yield from``."""
+    around = node.parent
+    while around is not None and around.type not in _SCOPE_NODES:
+        around = around.parent
+    ret = around.child_by_field_name("return_type") if around is not None and around.type == "function_definition" else None
+    m = re.match(r"^(?:[\w.]*\.)?(?:Async)?Generator\[(.*)\]$", name_text(ret).strip().strip("'\""), re.DOTALL) if ret is not None else None
+    args = _split_top_level(m[1]) if m is not None and not any(c.type == "from" for c in node.children) else []
+    return ("sent", args[1]) if len(args) > 1 else None
+
+
+def _sent_in_words(func: SyntaxNode, graph: KnowledgeGraph, place: Node, hint: tuple[str, str]) -> tuple[str, str]:
+    """A type that ``_sent_hint`` took from the signature of ``func``, as that reads it: ``Item`` is ``Cart.Item`` in a method of ``Cart``."""
+    return ("annotation", read_at(names_in_full(graph, hint[1], place), imported_in(func), _line_around(func))) if hint[0] == "sent" else hint
 
 
 _ENTERS = frozenset({"__enter__", "__aenter__"})  # a ``with`` statement is no step of a chain: it does not count in its depth
@@ -2937,7 +2974,7 @@ def _chain_value_hint(value: Any | None) -> tuple[str, str] | None:
     (never a bare name: ``x = y`` is an alias), a value written out."""
     if value is not None and value.type in _WRITTEN_OUT:
         return _written_out(value)
-    hint = _receiver_expr_hint(value) if value is not None and value.type in ("attribute", "subscript", "call", "await") else None
+    hint = _receiver_expr_hint(value) if value is not None and value.type in ("attribute", "subscript", "call", "await", "yield") else None
     return hint if hint is not None and hint[0] != "name" else None
 
 
@@ -3359,11 +3396,16 @@ def _collect_receiver_hints(
     text = name_text
 
     def annotated(n: Any, *, inside: bool = True) -> tuple[str, str]:
-        found = text(n) if scope is None else names_in_full(scope[0], text(n), scope[1], inside=inside)
+        return in_words(text(n), inside=inside)
+
+    def in_words(written: str, *, inside: bool) -> tuple[str, str]:
+        found = written if scope is None else names_in_full(scope[0], written, scope[1], inside=inside)
         return "annotation", found if inside else read_at(found, imported, line)
 
     def note(name_node: Any | None, hint: tuple[str, str] | None) -> None:
         if name_node is not None and name_node.type == "identifier":
+            if hint is not None and "sent" in _pack(hint):
+                hint = _changed_at_heads(hint, lambda h: in_words(h[1], inside=False) if h[0] == "sent" else h)
             seen.setdefault(text(name_node), set()).add(hint)
 
     def unknown_targets(n: Any | None) -> None:
