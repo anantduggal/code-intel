@@ -645,6 +645,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A Next.js project's graph is updated faster.** Each build and each update parsed every TypeScript file once more to see what it exports,
+  though only pages, routes and modules of server actions matter to Next.js. Now only those are read.
 - **`code-intel review` without a range reviews all that a pull request of your branch would hold**: its commits since it left
   the branch it goes to, and the staged, unstaged and new work. It used to see the uncommitted work alone, so after a commit
   there was nothing to review; `code-intel review HEAD` still does that. It finds the other branch in git (what `gh pr create`
