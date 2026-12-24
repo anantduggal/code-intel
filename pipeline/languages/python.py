@@ -11,6 +11,7 @@ class PythonPlugin(BaseLanguagePlugin):
     extensions = frozenset({".py"})
     maturity = "L4"
     grammar_module = "tree_sitter_python"
+    quick_update = True
 
     def parse(self, graph, symtab, ctx):
         from pipeline.parser import parse_repo
@@ -31,7 +32,7 @@ class PythonPlugin(BaseLanguagePlugin):
         from pipeline.languages.python_checker import ask, ask_project
 
         ctx.log("Asking pyrefly...")
-        return ask_project(graph, ctx.root) if files is None else ask(ctx.root, files)
+        return ask_project(graph, ctx.root, ctx.said.get(self.id)) if files is None else ask(ctx.root, files)
 
     def trace_calls(self, graph, symtab, ctx):
         from pipeline.call_tracer import trace_calls

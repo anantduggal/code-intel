@@ -13,6 +13,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.models import Edge
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.languages.rust import Crate, Item, Module, Resolver, RustPlugin, Use, _args, _norm, _RepoState, discover_crates
 
@@ -115,6 +116,11 @@ FILES = {
             "windows"
         }
 
+        #[macro_export]
+        macro_rules! selected { () => {} }
+        #[macro_export]
+        macro_rules! another { () => {} }
+
         macro_rules! shop_test {
             ($name:ident, $body:expr) => {
                 #[test]
@@ -202,6 +208,7 @@ FILES = {
         path = "src/main.rs"
     """,
     "crates/orders/src/lib.rs": """
+        #[macro_use(selected)]
         extern crate shop_cart as cart_crate;
 
         use std::collections::HashMap;
@@ -221,6 +228,15 @@ FILES = {
     """,
     "crates/orders/src/calls.rs": """
         use shop_cart::{Cart, Item, Owner, Priced};
+        use widgets::another;
+        pub fn imported() {
+            selected!();
+            another!();
+        }
+        pub fn explicit() {
+            use shop_cart::another as renamed;
+            renamed!();
+        }
 
         pub enum Event {
             Added(Item),
@@ -283,6 +299,16 @@ FILES = {
             assert_eq!(charge(&Cart::new()), out);
             shop_cart::platform();
             out
+        }
+
+        pub struct Record;
+        macro_rules! convert {
+            ($ty:ty) => { impl From<$ty> for Record { fn from(_: $ty) -> Self { Record } } };
+        }
+        convert!(&str);
+        mod nested {
+            use shop_cart::another as imported;
+            impl super::Record { imported!(); }
         }
 
         macro_rules! table_tests {
@@ -485,7 +511,7 @@ def test_impl_of_a_type_from_another_module(built) -> None:
     assert ("crates/cart/src/lib.rs:Owner:Class", "crates/cart/src/item.rs:Owner.greet:Method") in defines
 
 
-def _calls(g) -> dict[tuple[str, str], object]:
+def _calls(g) -> dict[tuple[str, str], Edge]:
     return {(e.source_id, e.target_id): e for e in g.iter_edges() if e.type == EdgeType.CALLS}
 
 
@@ -688,13 +714,53 @@ def test_a_block_s_value_is_its_last_expression_read_with_the_block_s_own_lets(t
     ]
 
 
+@pytest.mark.parametrize("attribute, imports_all", [
+    ("cfg_attr(not(test), macro_use)", True),
+    ('cfg_attr(any(test, feature = "a,b"), allow(unused), cfg_attr(unix, macro_use(selected)))', False),
+])
+def test_conditional_macro_imports(tmp_path: Path, attribute: str, imports_all: bool) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    lib, orders, calls_rs = "crates/cart/src/lib.rs", "crates/orders/src/lib.rs", "crates/orders/src/calls.rs"
+    files = dict(FILES)
+    files[lib] = files[lib].replace("#[macro_export]", "#[cfg_attr(unix, macro_export)]")
+    files[orders] = files[orders].replace("macro_use(selected)", attribute)
+    files[orders] += """
+        #[cfg_attr(unix, macro_use)] mod helpers;
+        #[cfg_attr(unix, macro_use)] mod inner { macro_rules! local { () => {} } }
+        fn invoke() { helper!(); local!(); }
+    """
+    files["crates/orders/src/helpers.rs"] = "macro_rules! helper { () => {} }"
+    files[calls_rs] = files[calls_rs].replace("use widgets::another;", "")
+    repo = _repo(tmp_path, files)
+    db = tmp_path / "out" / "graph.db"
+    result = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)])
+    assert result.exit_code == 0, result.output
+    calls = _calls(load_graph(db.parent))
+    caller = f"{calls_rs}:imported:Function"
+    assert (caller, f"{lib}:selected!:Function") in calls
+    assert ((caller, f"{lib}:another!:Function") in calls) == imports_all
+    assert (f"{orders}:invoke:Function", "crates/orders/src/helpers.rs:helper!:Function") in calls
+    assert (f"{orders}:invoke:Function", f"{orders}:inner.local!:Function") in calls
+
+
 def test_macro_calls_and_table_macros(built) -> None:
     _repo_path, _db, g = built
     calls = _calls(g)
     lib, calls_rs = "crates/cart/src/lib.rs", "crates/orders/src/calls.rs"
     edge = calls[(f"{lib}:tests.generated_case:Function", f"{lib}:shop_test!:Function")]
     assert edge.metadata["macro"] is True
+    assert (f"{calls_rs}:imported:Function", f"{lib}:selected!:Function") in calls
+    assert (f"{calls_rs}:imported:Function", f"{lib}:another!:Function") not in calls
+    assert (f"{calls_rs}:explicit:Function", f"{lib}:another!:Function") in calls
     lines = textwrap.dedent(FILES[calls_rs]).lstrip().splitlines()
+    file_id = f"{calls_rs}:calls.rs:File"
+    for target, invocation in ((f"{calls_rs}:convert!:Function", "convert!(&str)"),
+                               (f"{lib}:another!:Function", "imported!()")):
+        line = calls[file_id, target].metadata["call_line"]
+        assert invocation in lines[line - 1]
+    assert (file_id, f"{calls_rs}:table_tests!:Function") not in calls
     for name in ("one", "two"):  # one fn per table row, spanning its row
         node = _node(g, f"{calls_rs}:{name}:Function")
         assert node.is_test and node.metadata["macro_generated"] == "table_tests"

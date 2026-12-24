@@ -213,7 +213,7 @@ def test_callees_that_tie_on_file_and_line_keep_one_order():
             self.order = order
 
         def query(self, cypher, params=None):
-            return [] if "DEFINES" in cypher or "CONTAINS" in cypher else list(self.order)
+            return [] if "DEFINES" in cypher or "metadata" in cypher else list(self.order)  # no member, no interface
 
     import code_intel.mcp.tools.impact as impact
 

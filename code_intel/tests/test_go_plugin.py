@@ -12,7 +12,8 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph_diff import load_graph
-from pipeline.languages.go import GoPlugin, default_alias
+from code_intel.tests.go_fixture import link_module
+from pipeline.languages.go import GoPlugin
 
 pytest.importorskip("tree_sitter_go")
 
@@ -184,10 +185,11 @@ def test_definitions_and_ids(built) -> None:
     assert g.get_node("orders/orders_test.go:TestPlace:Function").is_test
 
 
-def test_build_rules_skip_generated_vendor_testdata_examples(built) -> None:
+def test_build_rules_skip_vendor_testdata_examples(built) -> None:
     _repo_path, _db, g = built
     names = {n.name for n in g.iter_nodes() if n.kind == NodeKind.FUNCTION}
-    assert not names & {"GeneratedThing", "ProtoThing", "Vendored", "Fixture", "main"}
+    assert not names & {"Vendored", "Fixture", "main"}
+    assert {"GeneratedThing", "ProtoThing"} <= names  # read, and marked (test_go_generated.py)
 
 
 def test_imports(built) -> None:
@@ -219,11 +221,14 @@ def test_call_matrix(built) -> None:
         assert calls.get(pair) == tier, (pair, calls.get(pair))
     targets = {t for (_s, t) in calls}
     assert not any(t.endswith((":len", ":append", ":int")) for t in targets)  # builtins, conversions
-    # a call through the Store interface reaches the types that embed or implement it, not name-alikes
+    # a call through the Store interface reaches its method, and the types that embed or implement it, not name-alikes
     saves = {t for (s, t) in calls if s == o + "Place" and t.endswith("Save")}
-    assert saves == {o + "loggingStore.Save", o + "memStore.Save"}, saves
-    dispatch = [e for e in g.iter_edges() if e.type == EdgeType.CALLS and e.metadata.get("dispatch") == "interface"]
-    assert dispatch and all(e.confidence == 0.5 and e.metadata["resolution_tier"] == "receiver_method" for e in dispatch)
+    assert saves == {o + "Store.Save"}, saves
+    store_save = next(n for n in g.iter_nodes() if n.qualified_name == o + "Store.Save")
+    assert store_save.metadata["dispatches"] == store_save.id
+    fits = [e for e in g.iter_edges() if e.type == EdgeType.IMPLEMENTS and e.target_id == store_save.id]
+    assert {g.get_node(e.source_id).qualified_name for e in fits} == {o + "loggingStore.Save", o + "memStore.Save"}
+    assert all(e.confidence == 0.5 for e in fits)
     scopes = {e.metadata.get("scope") for e in g.iter_edges() if e.type == EdgeType.CALLS and e.metadata["resolution_tier"] == "same_file"}
     assert scopes == {"file", "package"}
     file_callers = [e for e in g.iter_edges() if e.type == EdgeType.CALLS and e.source_id == "orders/orders.go:orders.go:File"]
@@ -252,18 +257,11 @@ def test_no_language_go_and_incremental_falls_back_on_go_changes(tmp_path: Path)
     assert "pricing/pricing.go:Markup:Function" in {n.id for n in load_graph(db.parent).iter_nodes()}
 
 
-@pytest.mark.parametrize("path, alias", [
-    ("github.com/acme/widget", "widget"), ("example.com/api/v2", "api"), ("gopkg.in/yaml.v3", "yaml"),
-    ("github.com/acme/go-cart", "cart"), ("fmt", "fmt"),
-])
-def test_default_alias(path: str, alias: str) -> None:
-    assert default_alias(path) == alias
-
-
 def test_owns() -> None:
     p = GoPlugin()
-    assert p.owns("cart/cart.go") and p.owns("cart/cart_test.go")
-    assert not any(p.owns(x) for x in ("vendor/x/y.go", "a/b.pb.go", "a/testdata/c.go", "_examples/d.go", ".hidden/e.go", "f.py"))
+    # an import can lead to the last three, though ./... leaves them out
+    assert all(map(p.owns, ("cart/cart.go", "cart/cart_test.go", "a/testdata/c.go", "_examples/d.go", ".hidden/e.go")))
+    assert not any(map(p.owns, ("vendor/x/y.go", "a/_b.go", "a/.c.go", "f.py")))
 
 
 def test_truth_scorer(tmp_path: Path, built) -> None:
@@ -292,3 +290,43 @@ def test_truth_scorer(tmp_path: Path, built) -> None:
     assert notes["closure_callee"] == 1
     _repo_path, db, _g = built
     assert main(["--graph", str(db.parent), "--truth", str(fx)]) == 0
+
+
+def test_a_package_is_known_by_its_clause_not_by_its_directory(tmp_path: Path) -> None:
+    files = {
+        "go-cart/v2x/cart.go": "// Package cart.\npackage basket\nfunc Open() {}\n",
+        "a.go": 'package app\nimport "shop/go-cart/v2x"\nimport "other.org/basket"\nfunc f() { basket.Open() }\n',
+    }
+    assert link_module(tmp_path, files).calls("a.go:f") == ["go-cart/v2x/cart.go:Open"]
+
+
+def test_imports_whose_names_look_alike_are_all_linked(tmp_path: Path) -> None:
+    source = 'package app\nimport (\n"other.org/cart"\n"else.org/go-cart"\n"shop/cart"\n)\nfunc f() { cart.Open() }\n'
+    graph = link_module(tmp_path, {"cart/cart.go": "package cart\nfunc Open() {}\n", "a.go": source})
+    assert graph.calls("a.go:f") == ["cart/cart.go:Open"]
+    assert {e.target_id.split(":")[1] for e in graph.added if e.type == EdgeType.IMPORTS} == {"other.org/cart", "else.org/go-cart", "cart.go"}
+
+
+def test_a_package_that_wildcards_skip_is_read_when_it_is_imported(tmp_path: Path) -> None:
+    graph = link_module(tmp_path, {
+        "main.go": 'package main\nimport (\n"shop/testdata/fix"\n"example.com/real"\n)\nfunc main() { fix.Do(); real.Run() }\n',
+        "testdata/fix/fix.go": 'package fix\nimport "shop/_old"\nfunc Do() { old.Deep() }\n',
+        "_old/old.go": "package old\nfunc Deep() {}\n",
+        "_old/_skipped.go": "package old\nfunc Never() {}\n",
+        "testdata/unused/unused.go": "package unused\nfunc Fixture() {}\n",
+        "testdata/fake/go.mod": "module example.com/real\n",
+        "testdata/fake/real.go": "package real\nfunc Run() {}\n",
+        "vendor/example.com/real/real.go": "package real\nfunc Run() {}\n",
+    })
+    assert graph.calls("main.go:main") == ["testdata/fix/fix.go:Do"]
+    assert graph.calls("testdata/fix/fix.go:Do") == ["_old/old.go:Deep"]
+    assert {n.name for n in graph.iter_nodes() if n.kind == NodeKind.FUNCTION} == {"main", "Do", "Deep"}
+
+
+def test_a_folder_named_go_mod_makes_no_module(tmp_path: Path) -> None:
+    files = {
+        "main.go": 'package main\nimport "shop/testdata/tools"\nfunc main() { tools.Count() }\n',
+        "testdata/tools/tool.go": "package tools\nfunc Count() int { return 7 }\n",
+        "testdata/tools/go.mod/readme.txt": "example\n",
+    }
+    assert link_module(tmp_path, files).calls("main.go:main") == ["testdata/tools/tool.go:Count"]

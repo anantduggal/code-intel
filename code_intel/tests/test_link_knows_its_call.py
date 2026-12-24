@@ -186,6 +186,43 @@ def test_a_function_that_is_imported_under_another_name_is_found_by_it(shop):
     assert _broken(shop, "def tax(x):", "def tax(x, rate):") == [("tax", 1, 5)]
 
 
+LONG = """\
+def total(goods: Goods, shipping: Shipping):
+    return shipping.price(
+        2,
+        3,
+    )
+"""
+
+
+@pytest.mark.parametrize(
+    ("before", "old", "new", "told"),
+    [
+        (LONG, "        3,\n", "", [("Shipping.price", 1, 5)]),  # taken out: no line is new
+        (LONG, "        3,\n", "        z=3,\n", [("Shipping.price", 1, 5)]),
+        (LONG, "        3,\n", "        4,\n", []),
+        (
+            LONG.replace("shipping.price(", "(shipping\n    .price(").replace("    )\n", "    ))\n"),
+            "2,\n        3,",
+            "2,",
+            [("Shipping.price", 1, 5)],
+        ),
+        # what it is handed changes inside, and the call itself was wrong before
+        (
+            LONG.replace("        3,\n", "").replace("2,", "max(\n            1,\n            2,\n        ),"),
+            "            1,\n",
+            "            5,\n",
+            [],
+        ),
+        (LONG.replace("2,", "max(\n            1,\n            2,\n        ),"), "            1,\n", "", []),
+    ],
+)
+def test_a_call_is_judged_when_the_change_touches_any_line_of_it(shop, before, old, new, told):
+    shop.write("shop/use.py", HEAD + before)
+    shop.commit("over several lines")
+    assert _broken(shop, old, new, "shop/use.py") == told
+
+
 def test_a_changed_line_is_judged_call_by_call(shop):
     assert _broken(shop, "goods.price(2) + shipping.price(2, 3)", "goods.price(2) + shipping.price(3)", "shop/use.py") == [
         ("Shipping.price", 1, 5)

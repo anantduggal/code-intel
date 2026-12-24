@@ -17,13 +17,18 @@ interface Props {
   onSelect: (id: string) => void;
 }
 
-/** The dead-code overlay's list: where the dead code is (galaxy) or what is dead here and why (community). */
+/** The dead-code overlay's list: how much of it is in each star and what is in none (galaxy), or what is dead here (community). */
 export function DeadCodePanel({ mode, counts, communities, members, loading, error, onClose, onFocusCommunity, onSelect }: Props) {
   const byId = useMemo(() => new Map(communities.map((c) => [c.id, c])), [communities]);
   const totals = useMemo(() => {
-    if (mode === "galaxy") return (counts ?? []).reduce((t, c) => ({ dead: t.dead + c.dead, possibly: t.possibly + c.possibly }), { dead: 0, possibly: 0 });
-    return { dead: members?.filter((m) => m.status === "dead").length ?? 0, possibly: members?.filter((m) => m.status !== "dead").length ?? 0 };
-  }, [mode, counts, members]);
+    const t = { dead: 0, possibly: 0 };
+    for (const c of counts ?? []) {
+      t.dead += c.dead;
+      t.possibly += c.possibly;
+    }
+    for (const m of members ?? []) t[m.status === "dead" ? "dead" : "possibly"] += 1;
+    return t;
+  }, [counts, members]);
 
   return (
     <div className="glass animate-fade-in flex h-full flex-col overflow-hidden rounded-xl" data-testid="dead-panel">
@@ -55,7 +60,7 @@ export function DeadCodePanel({ mode, counts, communities, members, loading, err
           {loading && <div className="px-2 py-3 text-xs text-muted-foreground">Finding dead code…</div>}
           {error && <div className="px-2 py-3 text-xs text-destructive">{error}</div>}
           {mode === "galaxy" &&
-            (counts ?? []).filter((c) => byId.has(c.id)).slice(0, 200).map((c) => {
+            (counts ?? []).filter((c) => byId.has(c.id)).map((c) => {
               const s = byId.get(c.id)!;
               return (
                 <button key={c.id} onClick={() => onFocusCommunity(c.id)} className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs hover:bg-white/6" title={s.name}>
@@ -66,10 +71,13 @@ export function DeadCodePanel({ mode, counts, communities, members, loading, err
                 </button>
               );
             })}
-          {mode === "community" && members && members.length === 0 && !loading && (
-            <div className="px-2 py-3 text-xs text-muted-foreground">No dead code flagged in this community.</div>
+          {!loading && !error && totals.dead + totals.possibly === 0 && (
+            <div className="px-2 py-3 text-xs text-muted-foreground">No dead code flagged{mode === "community" ? " in this community" : ""}.</div>
           )}
-          {mode === "community" &&
+          {mode === "galaxy" && !!counts?.length && !!members?.length && (
+            <div className="px-2 pt-3 pb-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">In no community</div>
+          )}
+          {!loading &&
             (["dead", "possibly"] as const).map((tier) => {
               const list = (members ?? []).filter((m) => (tier === "dead" ? m.status === "dead" : m.status !== "dead"));
               if (!list.length) return null;

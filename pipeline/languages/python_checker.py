@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -49,6 +49,7 @@ class PythonAnswers(Answers):
 
     calls: Mapping[tuple[str, Span], Sequence[Declaration]] = field(default_factory=dict)
     digests: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+    project: frozenset[str] = frozenset()  # all files of the project, where it was asked of all
 
     def called(self, file: str, span: Span) -> Sequence[Declaration] | None:
         return self.calls.get((file, span))
@@ -96,11 +97,19 @@ def ask(root: Path, files: Iterable[str], project: Iterable[str] = ()) -> Python
             for run in runs:
                 run.kill()
                 run.wait()
-        if not names.exists() or not (calls / _INDEX_OF_CALLS).exists():
-            logger.warning("pyrefly gave no report (exit %s); calls are resolved without it", [run.returncode for run in runs])
+        ends = [run.returncode for run in runs]
+        if min(ends) < 0 or not names.exists() or not (calls / _INDEX_OF_CALLS).exists():  # below 0: ended from outside, by its number
+            logger.warning("pyrefly gave no report (exit %s); calls are resolved without it", ends)
             return None
-        modules = _Modules(roots, known)
-        return _read(names.read_bytes(), root, modules, _Report(calls, root).calls(set(paths)))
+        try:
+            report = _Report(calls, root)
+            answers = _read(names.read_bytes(), root, _Modules(roots, known), report.calls(set(paths)))
+            if missing := {*paths} & {*report.files.values()} - answers.digests.keys():
+                raise ValueError(f"its index of names has nothing of {len(missing)} files that its calls name")
+        except (OSError, ValueError, LookupError) as error:  # written in part: a full disk, or not enough memory
+            logger.warning("pyrefly's report is not whole (exit %s, %s); calls are resolved without it", ends, error)
+            return None
+        return answers
 
 
 def _is_text(path: str) -> bool:
@@ -117,9 +126,18 @@ def _toml(texts: list[str]) -> str:
     return json.dumps(texts, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def ask_project(graph: KnowledgeGraph, root: Path) -> PythonAnswers | None:
-    """For a full build: what pyrefly says of every Python file."""
-    answers = ask(root, _python_files(graph))
+def ask_ahead(graph: KnowledgeGraph, root: Path, there: set[str], gone: set[str]) -> PythonAnswers | None:
+    """For an update of a graph that has no answers, as pyrefly gave none when it was made: what it says now of every Python file, with those
+    that have come or changed since (``there``), without those that are ``gone``. None again: a full build would get no more."""
+    project = frozenset((_python_files(graph) | {path for path in there if path.endswith(".py")}) - gone)
+    answers = ask(root, project)
+    return None if answers is None else replace(answers, project=project)
+
+
+def ask_project(graph: KnowledgeGraph, root: Path, said: Answers | None = None) -> PythonAnswers | None:
+    """For a full build: what pyrefly says of every Python file, or has ``said`` of these files a moment ago (:func:`ask_ahead`)."""
+    files = _python_files(graph)
+    answers = said if isinstance(said, PythonAnswers) and said.project == files else ask(root, files)
     if answers is not None:
         for path, digests in answers.digests.items():
             graph.set_checked(path, digests)
@@ -202,7 +220,10 @@ def _read(
     signatures: dict[str, list[bytes]] = {}
     for document in (value for number, value in _fields(index) if number == _DOCUMENTS and isinstance(value, bytes)):
         parts = list(_fields(document))
-        path = next(value.decode() for number, value in parts if number == _PATH and isinstance(value, bytes))
+        path = dict(parts)[_PATH]
+        if not isinstance(path, bytes):
+            raise ValueError("a SCIP index with a document of no file")
+        path = path.decode()
         # what other files can see of it: each global symbol with its type, and the text that holds bases and imports
         signatures[path] = [
             value for number, value in parts if number == _SYMBOLS and isinstance(value, bytes) and b"local " not in value[:9]
@@ -442,6 +463,8 @@ def _fields(message: bytes) -> Iterator[tuple[int, int | bytes]]:
             yield key >> 3, value
         elif key & 7 == 2:
             size, at = _number(message, at)
+            if size > len(message) - at:
+                raise ValueError("a SCIP index that ends in the middle")
             yield key >> 3, message[at : at + size]
             at += size
         else:

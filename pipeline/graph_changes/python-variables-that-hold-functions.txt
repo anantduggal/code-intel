@@ -1,0 +1,3 @@
+A call through a local variable of Python code leads to the function that the variable holds at that place, not to the last one that
+its block gives it. Where it can hold several, or something that no name says, each link is a possible one. A bare call of a name that a
+`case`, a `with` or a `del` binds in the function is a local one.

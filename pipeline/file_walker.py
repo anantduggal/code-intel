@@ -7,7 +7,7 @@ and returns a populated :class:`~code_intel.graph.KnowledgeGraph`.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 
@@ -64,6 +64,10 @@ def count_lines(path: Path) -> int:
     return total + int(last not in (b"", b"\n", b"\r"))
 
 
+def _folder_id(folder: str) -> str:
+    return f"{folder}:{folder.rpartition('/')[2]}:Folder"
+
+
 def walk_repo(
     repo_path: Path,
     extensions: frozenset[str] | None = None,
@@ -71,6 +75,7 @@ def walk_repo(
     *,
     files: list[str] | None = None,
     path_filter: Callable[[str], bool] | None = None,
+    counted: Mapping[str, tuple[int, int]] | None = None,
 ) -> KnowledgeGraph:
     """Walk a git repository and build a KnowledgeGraph of File/Folder nodes.
 
@@ -82,6 +87,7 @@ def walk_repo(
             Defaults to :data:`DEFAULT_NAMES`.
         files: Tracked files already listed by ``pipeline.scan`` (skips the ``git ls-files`` call).
         path_filter: Predicate on repo-relative paths; files it rejects are left out.
+        counted: Size and number of lines of files that did not change since: these are not opened.
 
     Returns:
         A :class:`KnowledgeGraph` populated with File and Folder nodes
@@ -106,38 +112,42 @@ def walk_repo(
     # 3. Build pruned folder set (only folders containing matched files)
     folders: set[str] = set()
     for file_path in matched_files:
-        for parent in Path(file_path).parents:
-            s = str(parent)
-            if s != ".":
-                folders.add(s)
+        folder = file_path.rpartition("/")[0]
+        while folder and folder not in folders:
+            folders.add(folder)
+            folder = folder.rpartition("/")[0]
 
     # 4. Create graph and add Folder nodes
     graph = KnowledgeGraph()
     for folder in sorted(folders):
         graph.add_node(
             Node(
-                id=f"{folder}:{Path(folder).name}:Folder",
-                name=Path(folder).name,
+                id=_folder_id(folder),
+                name=folder.rpartition("/")[2],
                 kind=NodeKind.FOLDER,
                 file_path=folder,
             )
         )
 
     # 5. Create File nodes with metadata
+    counted = counted or {}
     for file_path in matched_files:
-        abs_path = repo_path / file_path
-        if not abs_path.is_file():
-            continue  # Skip submodule directory entries
-        stat = abs_path.stat()
-        size_bytes = stat.st_size
-        try:
-            line_count = count_lines(abs_path)
-        except OSError:
-            line_count = 0
+        if (known := counted.get(file_path)) is not None:
+            size_bytes, line_count = known
+        else:
+            abs_path = repo_path / file_path
+            if not abs_path.is_file():
+                continue  # Skip submodule directory entries
+            size_bytes = abs_path.stat().st_size
+            try:
+                line_count = count_lines(abs_path)
+            except OSError:
+                line_count = 0
+        name = file_path.rpartition("/")[2]
         graph.add_node(
             Node(
-                id=f"{file_path}:{Path(file_path).name}:File",
-                name=Path(file_path).name,
+                id=f"{file_path}:{name}:File",
+                name=name,
                 kind=NodeKind.FILE,
                 file_path=file_path,
                 size_bytes=size_bytes,
@@ -147,25 +157,25 @@ def walk_repo(
 
     # 6. Create CONTAINS edges (Folder -> File)
     for file_path in matched_files:
-        parent_dir = str(Path(file_path).parent)
-        if parent_dir == ".":
+        parent_dir, _, name = file_path.rpartition("/")
+        if not parent_dir:
             continue  # Top-level files have no parent folder node
         graph.add_edge(
             Edge(
-                source_id=f"{parent_dir}:{Path(parent_dir).name}:Folder",
-                target_id=f"{file_path}:{Path(file_path).name}:File",
+                source_id=_folder_id(parent_dir),
+                target_id=f"{file_path}:{name}:File",
                 type=EdgeType.CONTAINS,
             )
         )
 
     # 6b. Create CONTAINS edges (Folder -> Folder)
     for folder in folders:
-        folder_parent = str(Path(folder).parent)
-        if folder_parent != "." and folder_parent in folders:
+        folder_parent = folder.rpartition("/")[0]
+        if folder_parent:
             graph.add_edge(
                 Edge(
-                    source_id=f"{folder_parent}:{Path(folder_parent).name}:Folder",
-                    target_id=f"{folder}:{Path(folder).name}:Folder",
+                    source_id=_folder_id(folder_parent),
+                    target_id=_folder_id(folder),
                     type=EdgeType.CONTAINS,
                 )
             )
