@@ -575,8 +575,9 @@ def test_who_makes_one_is_a_step_from_its_constructor_and_who_calls_that_two(hol
         ("shop.ts:Disk.fetch:Method", {"fetch": [["shop.ts", 10]]}, {}, {}),
         ("shop.ts:Tape.fetch:Method", {"fetch": [["shop.ts", 10]]}, {}, {}),
         ("shop.go:Lone.Weight:Method", {"Weight": [["shop.go", 11]]}, {}, {}),
-        ("lib.py:far_right:Function", {}, {}, {"far_right": [["kept.py", 16]]}),
-        ("lib.py:renamed:Function", {}, {}, {"renamed": [["kept.py", 17]]}),
+        # ``run`` calls what stands in the table, so it is among the users, and another line has its name: ``subprocess.run``
+        ("lib.py:far_right:Function", {"run": [["text.py", 19]]}, {}, {"far_right": [["kept.py", 16]]}),
+        ("lib.py:renamed:Function", {"run": [["text.py", 19]]}, {}, {"renamed": [["kept.py", 17]]}),
         ("kept.py:nightly:Function", {}, {}, {"nightly": [["kept.py", 11]]}),
         ("shop.ts:Kept.jump:Method", {}, {}, {"jump": [["shop.ts", 15]]}),
         ("shop.ts:Routed:Class", {}, {}, {"Routed": [["shop.ts", 21]]}),
