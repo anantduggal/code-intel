@@ -515,6 +515,16 @@ class ModuleFiles:
         self._projects = ProjectFolders(repo_path)
         self._folders = _python_folders(self.files)
         self._holders = _package_holders(self.files)
+        self._repo_path = repo_path
+        files = (n for n in graph.iter_nodes() if n.kind == NodeKind.FILE)
+        self.with_stars = {n.file_path for n in files if any(rec.get("is_star") for rec in (n.metadata or {}).get("py_imports") or ())}
+
+    def may_be_taken_over(self, node: Node) -> bool:
+        """Whether a star import stands after a constant of its module: it may bind the name to something else."""
+        if node.kind != NodeKind.CONSTANT or node.file_path not in self.with_stars:
+            return False
+        scope = read_module_scope(self._repo_path / node.file_path)
+        return scope is not None and node.name in scope.after
 
     def options(self, importing_file: str, dots: int, module: str, name: str = "") -> tuple[list[str], bool]:
         """Each module it may be, as the file index names it, and whether it is certain that it is this one. When it may
@@ -641,7 +651,7 @@ def _build_reexport_map(modules: ModuleFiles, symbol_table: SymbolTable, repo_pa
     for _ in range(len(packages) + 1):  # a pass that changes the map resolves at least one more hop
         changed = False
         for module_path in packages:
-            exports = _init_exports(statements[module_path], symbol_table, reexport_map)
+            exports = _init_exports(statements[module_path], modules, symbol_table, reexport_map)
             if exports and exports != reexport_map.get(module_path):
                 reexport_map[module_path] = exports
                 changed = True
@@ -651,20 +661,23 @@ def _build_reexport_map(modules: ModuleFiles, symbol_table: SymbolTable, repo_pa
 
 
 def _init_exports(
-    statements: list[tuple[str, RawImport]], symbol_table: SymbolTable, existing_map: ReExportMap
+    statements: list[tuple[str, RawImport]], modules: ModuleFiles, symbol_table: SymbolTable, existing_map: ReExportMap
 ) -> dict[str, str]:
     """The names an __init__.py's ``from X import name [as alias]`` statements bind, each under the name the package
     binds (the alias, if any), resolved via:
     1. Direct symbol_table lookup (module:name)
     2. Existing reexport_map lookup (for multi-hop chains)
 
-    A later statement binding the same name wins, as it does when the package runs.
+    A later statement binding the same name wins, as it does when the package runs. A constant that a star import may take over is left
+    to ``_module_binding``.
     """
     exports: dict[str, str] = {}
     for resolved, raw in statements:
         for name, alias in raw.imported_names:
             target = symbol_table.get(f"{resolved}:{name}")
-            if target and target.qualified_name:
+            if target and modules.may_be_taken_over(target):
+                exports.pop(alias or name, None)
+            elif target and target.qualified_name:
                 exports[alias or name] = target.qualified_name
             elif resolved in existing_map and name in existing_map[resolved]:
                 exports[alias or name] = existing_map[resolved][name]
@@ -1119,7 +1132,10 @@ def _resolve_imported_name(
     # Tier 1: exact match in symbol table
     candidate = f"{resolved_module}:{name}"
     target = symbol_table.get(candidate)
-    if target:
+    if target and not (
+        modules.may_be_taken_over(target)
+        and isinstance(_module_binding(name, target.file_path, modules, symbol_table, repo_path, reexports), Node)
+    ):
         return Edge(
             source_id=source_node_id,
             target_id=target.id,
@@ -1268,10 +1284,9 @@ def _binding(
     if name in scope.imports:
         dots, module, original = scope.imports[name]
         return (yield from _imported_binding(module_file, dots, module, original, modules, symbol_table, reexports))
-    if name in scope.names or name in _MODULE_ATTRIBUTES or _maybe_submodule(name, module_file, repo_path):
-        return True
-    maybe = scope.dynamic
-    for dots, module in reversed(scope.stars):  # the last star import that binds the name wins
+    own = name in scope.names or name in _MODULE_ATTRIBUTES or _maybe_submodule(name, module_file, repo_path)
+    maybe = own or scope.dynamic
+    for dots, module in reversed(scope.after.get(name, ()) if own else scope.stars):  # the last star import that binds the name wins
         source = modules.find(module_file, dots, module)
         there = read_module_scope(repo_path / source) if source is not None else None
         if source is not None and there is not None and not there.gives(name):
@@ -1316,6 +1331,9 @@ def _imported_binding(
     if source_file is None:
         return True  # outside the index: bound to something not followed here
     node = symbol_table.get(f"{source}:{name}")
+    if node is not None and modules.may_be_taken_over(node):
+        other = yield source_file, name
+        return other if isinstance(other, Node) else node
     if node is not None:
         return node
     if f"{source}.{name}" in modules.files:

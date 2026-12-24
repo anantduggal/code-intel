@@ -1,4 +1,4 @@
-"""``from m import Y``, where Y is a name m defines without a node (a type alias, a constant), binds nothing to m's File.
+"""``from m import Y``, where Y is a name m defines without a node (what a call gave, a number), binds nothing to m's File.
 
 The import resolver still points such an import at m's File, so the file keeps its dependency on m. But that edge
 used to bind m's own name in the importing file, as ``from pkg import m`` does, so a builtin of the same name became a
@@ -18,7 +18,7 @@ FORMAT = "stock/format.py:format.py:File"
 MONEY = "stock/format.py:money:Function"
 SHOP = {
     "stock/__init__.py": "",
-    "stock/format.py": "Price = float\n\n\ndef money(value):\n    return value\n",
+    "stock/format.py": "from functools import partial\n\nprice = partial(round, ndigits=2)\n\n\ndef money(value):\n    return value\n",
 }
 
 
@@ -31,22 +31,22 @@ def _callees(graph: KnowledgeGraph) -> set[str]:
 
 
 def test_a_builtin_named_like_the_module_a_name_comes_from_is_the_builtin(tmp_path: Path) -> None:
-    graph = _graph(tmp_path, "from .format import Price\n\n\ndef show(value: Price):\n    return format(value, '.2f')\n")
+    graph = _graph(tmp_path, "from .format import price\n\n\ndef show(value):\n    return format(price(value), '.2f')\n")
     assert _callees(graph) == set()
 
 
 def test_the_import_still_records_the_dependency_on_the_module(tmp_path: Path) -> None:
-    graph = _graph(tmp_path, "from .format import Price\n\n\ndef show(value: Price):\n    return format(value, '.2f')\n")
+    graph = _graph(tmp_path, "from .format import price\n\n\ndef show(value):\n    return format(price(value), '.2f')\n")
     imports = {e.target_id for e in graph.get_edges(edge_type=EdgeType.IMPORTS) if e.source_id.startswith("stock/show.py:")}
     assert FORMAT in imports
 
 
 def test_an_alias_of_a_name_without_a_node_does_not_call_the_module(tmp_path: Path) -> None:
-    graph = _graph(tmp_path, "from .format import Price as P\n\n\ndef show(value):\n    return P(value)\n")
+    graph = _graph(tmp_path, "from .format import price as P\n\n\ndef show(value):\n    return P(value)\n")
     assert _callees(graph) == set()
 
 
 def test_a_module_imported_by_name_is_still_the_module(tmp_path: Path) -> None:
     """Also when the same file imports a name without a node from it: each import binds what it names."""
-    show = "from . import format\nfrom .format import Price\n\n\ndef show(value: Price):\n    return format.money(value)\n"
+    show = "from . import format\nfrom .format import price\n\n\ndef show(value):\n    return format.money(price(value))\n"
     assert _callees(_graph(tmp_path, show)) == {MONEY}

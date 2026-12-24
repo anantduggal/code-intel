@@ -3051,8 +3051,9 @@ class _ClassResolver:
         return self.same_file.get((source, name)) or self.imports.get((source, name)) or self.constant(source, name)
 
     def constant(self, file_path: str, name: str) -> str | None:
-        """The constant ``name`` of a module."""
-        return _existing(self.graph, f"{file_path}:{name}:{NodeKind.CONSTANT}")
+        """The constant ``name`` of a module, unless a star import after it takes the name over."""
+        found = _existing(self.graph, f"{file_path}:{name}:{NodeKind.CONSTANT}")
+        return found if found is not None and self._star_source(file_path, name) in (None, file_path) else None
 
     @functools.cached_property
     def _others(self) -> frozenset[str]:
@@ -3114,19 +3115,17 @@ class _ClassResolver:
 
     def _star_source(self, file_path: str, name: str) -> str | None:
         """The module whose own statement binds the ``name`` that a star import brings into ``file_path``. The last
-        star import that has it wins; a name the file binds itself is not looked for."""
-        if file_path not in self._with_stars:
+        star import that has it wins; for a name the file binds itself, only those after that."""
+        if file_path not in self._module_files.with_stars:
             return None
         return self._memo(self._star_cache, (file_path, name), None, self._find_star_source, file_path, name)
 
-    @functools.cached_property
-    def _with_stars(self) -> set[str]:
-        files = (n for n in self.graph.iter_nodes() if n.kind == NodeKind.FILE)
-        return {n.file_path for n in files if any(rec.get("is_star") for rec in (n.metadata or {}).get("py_imports") or ())}
-
     def _find_star_source(self, file_path: str, name: str) -> str | None:
         scope = self._scope(file_path)
-        return self._from_stars(file_path, scope.stars, name) if scope is not None and not self._own_name(file_path, scope, name) else None
+        if scope is None:
+            return None
+        stars = scope.after.get(name, ()) if self._own_name(file_path, scope, name) else scope.stars
+        return self._from_stars(file_path, stars, name)
 
     def _own_name(self, file_path: str, scope: ModuleScope, name: str) -> bool:
         return name in scope.names or name in scope.imports or self.imports.is_choice((file_path, name))
@@ -3141,7 +3140,7 @@ class _ClassResolver:
                 continue
             seen.add(here)
             if self._own_name(here, scope, name):
-                return here
+                return self._star_source(here, name) or here
             todo += self._giving(here, scope.stars, name)
         return None
 
@@ -3175,7 +3174,7 @@ class _ClassResolver:
     def _replacing(self) -> dict[str, list[str]]:
         """Name -> the modules that bind it after a star import."""
         out: dict[str, list[str]] = {}
-        for file_path in sorted(self._with_stars):
+        for file_path in sorted(self._module_files.with_stars):
             for name in scope.replaced if (scope := self._scope(file_path)) is not None else ():
                 out.setdefault(name, []).append(file_path)
         return out
@@ -4446,7 +4445,7 @@ def _resolve_call(
         return None
 
     # Tier 1: Same-file (confidence 1.0) -- simple calls only
-    edge = None if local_import else _resolve_tier1(call, same_file_index, graph)
+    edge = None if local_import else _resolve_tier1(call, same_file_index, graph, classes)
     if edge is not None:
         stats.resolved += 1
         stats.same_file += 1
@@ -4522,6 +4521,7 @@ def _resolve_tier1(
     call: RawCall,
     same_file_index: dict[tuple[str, str], str],
     graph: KnowledgeGraph,
+    classes: _ClassResolver | None,
 ) -> Edge | None:
     """Tier 1: Same-file resolution (confidence 1.0). Simple calls only. A class body's own statements see the classes
     it holds first (``class Manager: ...`` then ``objects = Manager()``)."""
@@ -4529,8 +4529,9 @@ def _resolve_tier1(
         return None
     body, _, kind = call.caller_node_id.rpartition(":")
     held = f"{body}.{call.call_name}:{kind}" if kind == NodeKind.CLASS else None
-    constant = f"{call.caller_file}:{call.call_name}:{NodeKind.CONSTANT}"
-    target_id = _existing(graph, held) or same_file_index.get((call.caller_file, call.call_name)) or _existing(graph, constant)
+    target_id = _existing(graph, held) or same_file_index.get((call.caller_file, call.call_name))
+    if target_id is None and classes is not None:
+        target_id = classes.constant(call.caller_file, call.call_name)
     if target_id is None:
         return None
     # Don't create self-referential edges
