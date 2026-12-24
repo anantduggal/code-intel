@@ -349,6 +349,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a field is found by its path, too.** `callers Price::cost` said that there is no such symbol, and `callers Price::rate`, where `rate` is a field and a
+  method, left the field out. `Price::cost`, `crate::Price::cost` and `shop::Price::cost` answer as `Price.cost` does, in the terminal and for agents.
 - **Python: a call on a value that is sent into a generator is linked.** In a function that returns `Generator[Request, Response, None]`,
   `response = yield request` gives a `Response`; `response.read()` had no link.
 - **Python: code that assigns to a property is linked to it.** `app.debug = True` runs the setter of `debug`, and `del box.size` the deleter. Only code
