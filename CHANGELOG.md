@@ -913,6 +913,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **An update after a Python edit reads fewer files again.** The possible links from a call on a base class to the methods of its subclasses are
+  derived anew by every update, so an edit of a subclass's file no longer has the calls of all those callers read again.
 - **Your agent asks once who uses a function, and has it all.** The tool `callers` gives every direct user with its lines of code; the limit of 50 is
   gone. In the same call it searches the project's files for the name, as they are at that moment, so no text search is needed after it:
   - A line of code that names it and that no link explains stands in the answer, with its code.
