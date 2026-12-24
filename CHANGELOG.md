@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **Python: who reads a field, and who sets it, to what.** With the type checker (`CODE_INTEL_CHECKER=1`), each field of a class is in the
+  graph with its type and default, and each function that reads or sets it is linked, with the lines and the written values:
+  `order.total = 4`, `Order(4)`, `Order(*row)`, `case Order(total)`. Without the checker nothing changes.
 - **Go: the graph knows who reads and who sets a field, a constant and a package variable.** Each field of a struct with a name, each constant and each
   package variable is a symbol, and each place that reads or sets one is linked, with its line and with what is put in: `t.count = 4`, `Till{count: 4}`,
   `t.count++`, also through embedded types. `&t.count`, which others may set, counts as possible. Where systems declare one each, the file's own is meant.
