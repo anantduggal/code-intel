@@ -1362,6 +1362,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Dead code in a large Python project takes less time.** Whether a function is a fixture of pytest was looked up in a list of all fixtures of
+  the project, also for one without a decorator, which can be none.
 - **Dead code in a Python project with large files takes less time.** Six patterns for commands of Typer, Fire, Click and argparse went
   through each file that has the letters "fire" in it, also in "firefox". They go only through files that hold their own words now.
 - **After an edit of a Go file, only its own package is read again.** An update read what every Go file of the project declares, and hundreds of
