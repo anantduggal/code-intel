@@ -12,7 +12,7 @@ from code_intel.graph import joined_places, sure_places
 from code_intel.models import Node
 from code_intel.pr.diff import symbols_in_files
 from code_intel.review.linemap import Diff
-from code_intel.review.removed_uses import Use, Verdict, is_dunder, removed_uses
+from code_intel.review.removed_uses import Use, Verdict, is_dunder, passed_on_uses, removed_uses
 from pipeline.languages.of_file import suffix
 
 #: Confidence of a row: the name is gone from there, or another definition of it answers now.
@@ -29,12 +29,15 @@ class RemovedImpact:
 def removed_impact(adapter: Any, repo: str, diff: Diff, removed: list[Node]) -> RemovedImpact:
     """The *removed* definitions that the graph no longer has anywhere or that something still uses, most used first:
     ``referenced_by`` is where the code breaks, ``unclear`` where the code does not settle it, ``rebound`` where another
-    definition of the name (a base class's, a builtin) answers now.
+    definition of the name (a base class's, a builtin) answers now. With them the names that a file only passed on, by an import, and that
+    somebody still takes from there.
     """
-    if not removed:
+    passed = passed_on_uses(adapter, Path(repo), diff, removed)
+    if not removed and not passed:
         return RemovedImpact([], {}, {})
-    uses = removed_uses(adapter, Path(repo), diff, removed)
+    uses = removed_uses(adapter, Path(repo), diff, removed) | {n.id: found for n, found in passed}
     gone = _defined_nowhere(adapter, sorted({n.name for n in removed}))
+    removed = [*removed, *(n for n, _ in passed)]
     listed = []
     told: set[tuple[str, str, int]] = set()  # one unclear use, though several classes lost a method of its name
     for n in removed:
