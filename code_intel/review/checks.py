@@ -781,7 +781,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
     """What the head still names although it is gone. A name is looked up where it is used, in Python, TypeScript and JavaScript: one
     that an import, a re-export or an alias leads to a definition is not gone. Other languages go by the links of the graph, which know
     their line and not which use on it is theirs (:func:`_led_elsewhere`)."""
-    from code_intel.review.removed_uses import Verdict, uses_left  # here: that module reads this one
+    from code_intel.review.removed_uses import Verdict, passed_on, uses_left  # here: that module reads this one
 
     findings: list[Finding] = []
     looked_up = (".py", *ctx.names.ts.extensions)
@@ -899,7 +899,32 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             tests=ctx.bix.tests_reaching(sid, limit=8),
         )
         findings.append(f)
+    for gone, uses in passed_on(ctx.names, [ctx.bix.symbols[sid] for sid in ctx.removed_ids]):
+        if at := sorted({(u.path, u.line) for u in uses if u.verdict is Verdict.BROKEN}):
+            findings.append(_passed_on_no_more(ctx, gone, [_broken_use(ctx, gone, path, line) for path, line in at]))
     return findings
+
+
+def _passed_on_no_more(ctx: Context, gone: Node, sites: list[Evidence]) -> Finding:
+    outside = sum(not ctx.changed_file(s.path) for s in sites)
+    return Finding(
+        rule="removed-still-referenced",
+        severity="error",
+        confidence=0.95,
+        title=f"{gone.file_path} does not give `{gone.name}` any more but {len(sites)} reference(s) still take it from there",
+        message=(
+            f"`{gone.name}` was there by an import. {len(sites)} site(s) still use it"
+            + (f", {outside} of them in files this change does not touch" if outside else "")
+            + ". They will fail at import or call time."
+        ),
+        path=gone.file_path,
+        line=gone.start_line,
+        side="LEFT",
+        symbol=f"{gone.file_path}:{PurePosixPath(gone.file_path).name}:{NodeKind.FILE}",
+        evidence=sites[:20],
+        facts={"sites": len(sites), "sites_outside_diff": outside, "change": "passed on no more"},
+        suggestion=f"Take `{gone.name}` from where it is defined, or keep the import in {gone.file_path}.",
+    )
 
 
 def _broken_use(ctx: Context, bn: Node, path: str, line: int) -> Evidence:

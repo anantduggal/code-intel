@@ -21,7 +21,7 @@ import sys
 import tomllib
 import typing
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import cached_property
@@ -33,7 +33,7 @@ from code_intel.db import LINKS
 from code_intel.models import Node
 from code_intel.review.checks import Index, class_id_of, code_uses, module_file, qual_of
 from code_intel.review.decorated import Decorators, Home, Stands
-from code_intel.review.linemap import Diff
+from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.listed import DEFS
 from code_intel.review.py_names import Bindings, Else, Import, Module, Place, Ref, bound_before, own_nodes, params, qualified
 from code_intel.review.snapshot import working_files
@@ -50,6 +50,11 @@ _ADDS_NO_PLAIN_NAME = frozenset(
 )
 #: Methods that Python passes the class to without a decorator (data model, "Basic customization" and "__init_subclass__").
 _IMPLICIT_CLASS_METHODS = frozenset({"__new__", "__init_subclass__", "__class_getitem__"})
+
+
+_FROM = re.compile(r"(?:.*[;:])?\s*from\s+([.\w]+)\s+import\b(.*)")
+#: A line of a longer import or export: ``rate,``, ``LIMIT as MOST, Base)``.
+_ONLY_NAMES = re.compile(r"(?!\s*import\b)[\s\w,(){}]*(?:[#\\].*)?")
 
 
 class Verdict(StrEnum):
@@ -181,6 +186,11 @@ def removed_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Node]
     return {nid: [u for u in uses if u.verdict not in (Verdict.FOUND, Verdict.UNSEEN)] for nid, uses in left.items()}
 
 
+def passed_on_uses(adapter: Queryable, repo: Path, diff: Diff, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
+    """:func:`passed_on`, on a graph in the database."""
+    return passed_on(_Head(_Stored(adapter, repo, diff), diff, {n.id for n in removed}), removed)
+
+
 def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
     """The uses left of each *removed* definition, by its id. Dunder methods are used without being named, and a
     function defined in another is used only there: neither is looked for."""
@@ -189,6 +199,71 @@ def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
         return {}
     hits = head.side.lines_with(sorted({n.name for n in wanted}))
     return {n.id: _uses_of(head, n, _related(hits.get(n.name, {}), n.file_path)) for n in wanted if class_id_of(n) not in head.gone}
+
+
+def passed_on(head: _Head, removed: list[Node]) -> list[tuple[Node, list[Use]]]:
+    """The names that a changed file only passed on (an import of Python, a re-export) and gives no more, each like a definition that was
+    removed there, with who still takes it from there. The graph has no node for such a name, so nothing else says that it went. One that
+    a *removed* definition had is told with that one (:meth:`_Head._was`)."""
+    told = {n.name for n in removed if class_id_of(n) is None}
+    paths = sorted(f.old_path for f in head.diff.files if f.old_path and _may_lose_an_import(f))
+    gone = [n for path in paths for n in head.passed_on(path) if n.name not in told]
+    hits = head.lines_with({n.name for n in gone}.union(*(_written_as(n.file_path) for n in gone if n.file_path.endswith(".py"))))
+    found = [(n, _uses_of(head, n, _who_can_take(head, n, _related(hits.get(n.name, {}), n.file_path)))) for n in gone]
+    left = [(n, [u for u in uses if u.verdict not in (Verdict.FOUND, Verdict.UNSEEN)]) for n, uses in found]
+    return [(n, uses) for n, uses in left if uses]
+
+
+def _may_lose_an_import(file: FileDiff) -> bool:
+    lines = (text for hunk in file.hunks for text in hunk.removed.values())
+    return file.old_path != file.new_path or any("import" in text or "export" in text or _ONLY_NAMES.fullmatch(text) for text in lines)
+
+
+def _who_can_take(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> dict[str, dict[int, str]]:
+    """Of the files that have the name those whose lines say that it can come from *gone*'s file, or from one that passes it on. Else each
+    file with ``Path`` in it would be read because one file imports it no more."""
+    if not gone.file_path.endswith(".py"):
+        return hits
+    out, todo = {p: lines for p, lines in hits.items() if p == head.moved.get(gone.file_path, gone.file_path)}, {gone.file_path}
+    seen: set[str] = set()
+    while todo:
+        seen |= todo
+        packages = [PurePosixPath(p).parent for p in todo if p.endswith("__init__.py")]
+        words = set[str]().union(*map(_written_as, todo))
+        modules = words - {"import"}
+        beside: defaultdict[str, list[str]] = defaultdict(list)  # the lines that name the module; in its package every import, too
+        for word, by_path in head.lines_with(words).items():
+            for path in by_path.keys() - seen:
+                if word in modules or any(PurePosixPath(path).is_relative_to(one) for one in packages):
+                    beside[path] += by_path[path].values()
+        everything = {p for p, lines in beside.items() if _takes_everything(modules, lines)}  # it passes on what it does not even write
+        new = {p for p in beside.keys() & hits.keys() if p in everything or _can_take(gone.name, modules, hits[p].values())}
+        out |= {p: hits[p] for p in sorted(new)}
+        todo = everything | {p for p in new if (m := head.module(p)) is not None and gone.name in m.bound_in(m.tree)}
+    return out
+
+
+def _written_as(path: str) -> set[str]:
+    """The words of an import that leads to this file. In its own package a package is a dot, so there it is every import."""
+    file = PurePosixPath(path)
+    return {file.parent.name, "import"} - {""} if file.name == "__init__.py" else {file.stem}
+
+
+def _takes_everything(modules: set[str], lines: Iterable[str]) -> bool:
+    """``from shop.api import *``."""
+    return any((m := _FROM.match(text)) and "*" in m[2] and _is_from(m, modules) for text in lines)
+
+
+def _is_from(said: re.Match[str], modules: set[str]) -> bool:
+    """``from`` names one of the *modules*, or the package that the file is in: a dot."""
+    return said[1].rpartition(".")[2] in modules or not said[1].strip(".")
+
+
+def _can_take(name: str, modules: set[str], lines: Iterable[str]) -> bool:
+    """Whether the *lines* of a file that have *name* can take it from one of the *modules*: by ``from shop.api import rate`` on one line or
+    more, or read off something: ``api.rate``, ``getattr(api, "rate")``."""
+    read_off = re.compile(rf"""\.\s*{re.escape(name)}(?!\w)|(['"]){re.escape(name)}\1""")
+    return any(_is_from(m, modules) if (m := _FROM.match(text)) else _ONLY_NAMES.fullmatch(text) or read_off.search(text) for text in lines)
 
 
 def is_dunder(name: str) -> bool:
@@ -347,7 +422,8 @@ class _Head:
     diff: Diff
     gone: set[str]  # the ids of everything the diff removed
     _modules: dict[str, Module | None] = field(default_factory=dict)
-    _old: dict[str, dict[str, Bindings]] = field(default_factory=dict)
+    _old: dict[str, Module | None] = field(default_factory=dict)
+    _lines: dict[str, dict[str, dict[int, str]]] = field(default_factory=dict)
     _set: dict[str, set[str]] = field(default_factory=dict)  # a variable -> the files that another file sets it in
     _open: set[tuple[str, str] | tuple[str, str, int]] = field(default_factory=set)  # the names being worked out: a circle of them ends
 
@@ -397,20 +473,49 @@ class _Head:
     def text(self, path: str) -> str:
         return self.side.text(path)
 
+    def lines_with(self, names: set[str]) -> dict[str, dict[str, dict[int, str]]]:
+        """Those of the side; each name is searched for once."""
+        if new := sorted(names - self._lines.keys()):
+            found = self.side.lines_with(new)
+            self._lines |= {name: found.get(name, {}) for name in new}
+        return {name: self._lines[name] for name in names}
+
     def module(self, path: str) -> Module | None:
         """The parsed file; None when it is not there or this Python cannot parse it."""
         if path not in self._modules:
             self._modules[path] = _parsed(path, self.text(path), lazy=self._lazy) if path in self.files else None
         return self._modules[path]
 
-    def _before(self, path: str) -> dict[str, Bindings]:
-        """What the file, by its path now or its old one, bound at its top level before."""
+    def _module_before(self, path: str) -> Module | None:
+        """The file as it was, by its path now or its old one."""
         if path not in self._old:
             f = self.diff.by_new().get(path) or self.diff.by_old().get(path)
             source = self.side.before(f.old_path) if f is not None and f.old_path else None
-            old = _parsed(path, source) if source is not None else None
-            self._old[path] = old.bound_in(old.tree) if old is not None else {}
+            self._old[path] = _parsed(path, source) if source is not None else None
         return self._old[path]
+
+    def _before(self, path: str) -> dict[str, Bindings]:
+        """What the file bound at its top level before."""
+        old = self._module_before(path)
+        return old.bound_in(old.tree) if old is not None else {}
+
+    def passed_on(self, path: str) -> Iterator[Node]:
+        """The names that the file with this old path gave without defining them, and does not give now."""
+        if PurePosixPath(path).suffix in self.ts.extensions:
+            before = self.side.before(path)
+            for name, line in self.ts.exported_no_more(self.moved.get(path, path), path, before or ""):
+                yield Node(f"{path}:{name}:{NodeKind.CONSTANT}", name, NodeKind.CONSTANT, path, line)
+        elif (old := self._module_before(path)) is not None:
+            now = self.module(path)
+            if now is not None and now.reaches_itself:  # it can set any name on itself as it runs
+                return
+            still = {name for name, by in now.bound_in(now.tree).items() if self.at_run_time(now, by)} if now is not None else set[str]()
+            for name in self._before(path).keys() - still:
+                bound = self._before(path)[name]
+                brought = [by for by in self.at_run_time(old, bound) if by is not None and by.module != "__future__"]
+                gone = Node(f"{path}:{name}:{NodeKind.CONSTANT}", name, NodeKind.CONSTANT, path, brought[0].line if brought else None)
+                if brought and self.find(path, name, gone) is _Found.LOST:
+                    yield gone
 
     # -- modules
 
