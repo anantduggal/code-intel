@@ -277,6 +277,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust follows calls on items collected into a vector with an inferred element type.** This also
+  works for a vector inside a `Result` or `Option` when the iterator yields matching values.
 - **Python: a name that is set anew many times no longer slows the build down.** Twenty-eight steps like `if a: x = x.f()` / `else: x = x.g()` in
   one function took a minute; now they take under a second. The work grows with the number of steps, not with all the ways through them.
 - **Two agents that ask at the same moment both get their answer.** After an edit the second one could end with `FileNotFoundError` on a
