@@ -62,8 +62,10 @@ setup exits with code 1. `--dry-run` shows the changes without writing them.
 
 ## `code-intel sites`: the graph and a word search, joined
 
+Inside a clone of pallets/click 8.1.8:
+
 ```console
-$ code-intel sites Context.fail                     # pallets/click 8.1.8
+$ code-intel sites Context.fail
 sites of src.click.core:Context.fail (Method, src/click/core.py:685); names searched: fail
 47 text hits classified (+3 in tests: --tests lists them); nothing is dropped.
 

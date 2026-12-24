@@ -14,10 +14,14 @@ want in one command. For another installation, use the command that code-intel p
 
 ```sh
 uv tool install --force --python 3.13 --with 'fastembed>=0.10,<0.11' "git+https://github.com/anantduggal/code-intel"
-code-intel models pull                     # once: fetches the default model (~200 MB) into ~/.cache/code-intel/models
-code-intel build --repo .                  # embeds the code's symbols after the lexical indexes
-code-intel serve                           # `search` is now hybrid: exact names, literals, BM25 and semantic
+code-intel models pull
+code-intel build --repo .
+code-intel serve
 ```
+
+- `models pull` is needed once. It fetches the default model (~200 MB) into `~/.cache/code-intel/models`.
+- `build` embeds the code's symbols after the lexical indexes.
+- With `serve`, `search` is now hybrid: exact names, literals, BM25 and semantic.
 
 `code-intel models list` shows the supported models and which ones are on disk (`--json` for scripts). Settings:
 
@@ -49,7 +53,7 @@ before.
 ## Freshness: only changed records are embedded again
 
 Vectors are cached by content: the key is a hash of the exact text embedded, plus `model:dimension:record-version`.
-A rebuild (or `code-intel update`) embeds only records whose text changed, so a one-function edit re-embeds that
+A rebuild (or `code-intel build --incremental`) embeds only records whose text changed, so a one-function edit re-embeds that
 one record (`test_local_embed.py`). A moved or renamed symbol with the same text keeps its vector. Switching model or
 dimension embeds everything again, because vectors from two models can't be compared.
 
