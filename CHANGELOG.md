@@ -260,6 +260,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **An edit of a TypeScript file that uses a class with a getter and a setter of one name is an update again.** Since both are symbols of
+  their own, each such edit built the whole project anew. The answers were right, but they took as long as a first build.
 - **"Who uses this function?" names who hands it on in TypeScript.** `chunks.map(check)`, `core.save.bind(core)` and
   `const table = { check }` reference the function they name, so `callers` and `impact` reach who names it.
   Existing graphs are rebuilt once.
