@@ -471,6 +471,21 @@ def test_overrides_stay_where_a_surer_call_leads_to_the_same_method(tmp_path: Pa
     assert step.incremental_path_taken and step.db_diff == ""
 
 
+def test_an_edit_of_a_python_file_leaves_the_overrides_of_another_language(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_cpp")
+    store = "class Store {\npublic:\n  virtual int get() { return 1; }\n};\n\nclass Redis : public Store {\npublic:\n  int get() override { return 2; }\n};\n"
+    files = {"cpp/store.cpp": f"{store}\nint use(Store* s) {{ return s->get(); }}\n"} | {f"app/m{n}.py": "PAD = 1\n" for n in range(9)}
+    steps = [
+        ("an edit of Python", lambda repo: repo.write("app/m0.py", "PAD = 2\n")),
+        ("an edit of C++", lambda repo: repo.write("cpp/store.cpp", files["cpp/store.cpp"].replace("return 2", "return 3"))),
+        ("Python again", lambda repo: repo.write("app/m0.py", "PAD = 3\n")),
+    ]
+    done = run_replay(tmp_path, steps, initial_files=files)
+    for step in done:
+        assert any("Redis::get" in edge.target_id and "use" in edge.source_id for edge in step.full.iter_edges())
+    assert done[0].incremental_path_taken and [step.name for step in done if step.db_diff] == []
+
+
 def test_a_stored_link_that_is_joined_once_more_keeps_its_marks() -> None:
     sure = Edge("a", "b", EdgeType.CALLS, 0.8, {"call_at": [1, 0]})
     may = Edge("a", "b", EdgeType.CALLS, 0.6, {"call_at": [2, 0], "dispatch_from": "Base"})
