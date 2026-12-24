@@ -97,6 +97,14 @@ def call_pairs(graph: KnowledgeGraph) -> set[tuple[str, str]]:
     return {(e.source_id, e.target_id) for e in graph.get_edges(edge_type=EdgeType.CALLS)}
 
 
+def called_by(graph: KnowledgeGraph, source_id: str) -> dict[str, list[float]]:
+    """What the source calls, and how sure each of its links to it is, the least sure first."""
+    found: dict[str, list[float]] = {}
+    for edge in graph.get_edges(edge_type=EdgeType.CALLS, source_id=source_id):
+        found.setdefault(edge.target_id, []).append(edge.confidence)
+    return {target: sorted(sure) for target, sure in found.items()}
+
+
 def call_edge(graph: KnowledgeGraph, source_id: str, target_id: str):
     """The CALLS edge source -> target, or None."""
     for edge in graph.get_edges(edge_type=EdgeType.CALLS, source_id=source_id):
