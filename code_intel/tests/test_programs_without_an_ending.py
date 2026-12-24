@@ -228,12 +228,13 @@ def _reviewed(git_repo, path: str) -> list[str]:
 
     repo = git_repo(path.replace("/", "-"))
     more = "\n\ndef pack(order):\n    return order\n\n\ndef send(order):\n    return pack(order) + deliver(order)\n"
+    more += "\n\ndef boxed(order):\n    return pack(order)\n"
     repo.write("bin/lib.py", "def cost():\n    return 1\n")
     repo.write(path, SHIP + more)
     before = repo.commit("before")
-    repo.write(
-        path, (SHIP + more).replace("def deliver(order):", "def deliver(order, where):").replace("def pack(order):\n    return order\n", "")
-    )
+    now = (SHIP + more).replace("def deliver(order):", "def deliver(order, where):").replace("def pack(order):\n    return order\n", "")
+    # where the call stood, a variable has the name now: that is no use of the function
+    repo.write(path, now.replace("    return pack(order)\n", "    pack = 1\n    return pack\n"))
     after = repo.commit("after")
     report = review(repo.path, base=before, head=after)
     said = [(f.rule, f.severity, f.title, f.line, sorted((e.path, e.line) for e in f.evidence)) for f in report.findings]
