@@ -247,6 +247,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Go: "where is this type used?" names every line.** A function that named `Order` in lines 12, 15 and 30 was told with line 12 alone, as if
+  that were all. `callers`, `impact` and `context` name all of them now, and so they do for a value that is handed over as an interface in
+  several places. Where one of these places is sure and the first is only possible, the answer is sure.
 - **"Who calls this, and where?" names every place in TypeScript and JavaScript.** The graph held one link from a function to another, with the line on
   which its first call starts. Each call, JSX tag and hook has a link of its own now, and the uses of a constant have one that holds them all, each with
   the line and column of the name that is written there. So `goods.price(2) + shipping.price(2, 3)` are two places on one line, and in a chain over
