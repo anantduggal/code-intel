@@ -8,6 +8,7 @@ import hashlib
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
@@ -64,13 +65,19 @@ def from_the_code_as_it_is(command: Callable[P, R]) -> Callable[P, R]:
     return wrapper
 
 
-def up_to_date(db: str | Path, repo: str | Path | None = None) -> Path:
+def _on_stderr(text: str) -> None:
+    click.echo(text, err=True)
+
+
+def up_to_date(db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Callable[[str], None] = _on_stderr) -> Path:
     """The database file to read for a question on ``db``, once the graph is that of the files as they are now. ``repo`` is where
     the user says that the project is, for a graph whose own project is not found.
 
     Read as it is, for there is nothing to compare it with: a graph whose project is not on this machine, or one where git gives
     no answer. So is a revision that is named by its own path. A project without a graph gets its first one here, in a folder of
     the user's own, as nobody asked for one in the project. So does a graph that nothing may be written beside.
+    ``apart``: an update runs in a process of its own, for a server, which holds the graph open and lives on. ``tell`` gets a line
+    for who asks when a changed file is not in the graph (:func:`~code_intel.freshness.current.waited_for`).
     """
     db = Path(db).absolute()
     if state_dir_of(db) != state_of(db):
@@ -84,15 +91,15 @@ def up_to_date(db: str | Path, repo: str | Path | None = None) -> Path:
         store = RevisionStore(state_of(home))
         if _is_current(store, root, options, left):
             if left:
-                click.echo(_as_of_the_last_build(left), err=True)
+                tell(_as_of_the_last_build(left))
             return resolve_graph(home)
         if home == db and not ((there or store.current() is not None) and _may_write(store.state_dir)):  # a torn one was asked for here too
             home = _private(db, root)
         elif not store.wait():  # a build that ran may have been just the one that is needed
             last = store.input_dir()
-            _update(home, root, options, last)
+            _update(home, root, options, last, apart=apart)
             if left and _still_left(left, last, store.input_dir()):
-                click.echo(_as_of_the_last_build(left), err=True)
+                tell(_as_of_the_last_build(left))
             return resolve_graph(home)
 
 
@@ -179,12 +186,10 @@ def _is_current(store: RevisionStore, root: Path, options: BuildOptions, left: s
     return matching_revision(root, [current], *_given(options), worktree_status(root), left=left) is not None
 
 
-def _update(home: Path, root: Path, options: BuildOptions, last: Path | None) -> None:
+def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, *, apart: bool) -> None:
     """``code-intel build --incremental``, as a user would run it, and why. What it prints is not the answer: a build of the
     whole graph shows its steps on stderr, an update after a change of the code only what went wrong. ``last``: the folder of
     the graph that is there."""
-    from code_intel.cli import build  # the build's libraries: a question that finds its graph up to date does without
-
     whole = last is None or not has_same_inputs(last, root, *_given(options))
     if last is None:
         why = f"Building the graph of {root}, once..."
@@ -194,6 +199,14 @@ def _update(home: Path, root: Path, options: BuildOptions, last: Path | None) ->
         why = "The code changed since the graph was built: updating it..."
     click.echo(why, err=True)
     arguments = ["--repo", str(root), "--db", str(home), "--incremental", "--wait", "--for-a-question", *options.arguments()]
+    if apart:
+        command = [sys.executable, "-P", "-c", "from code_intel.cli import cli; cli()", "build", *arguments]
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", check=False)
+        if done.returncode:
+            raise UpdateFailed(f"The graph could not be brought up to date:\n{(done.stderr or done.stdout).strip()}")
+        return
+    from code_intel.cli import build  # the build's libraries: a question that finds its graph up to date does without
+
     said = sys.stderr if whole else io.StringIO()
     try:
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):

@@ -21,6 +21,7 @@ from pathlib import Path
 import click
 
 from code_intel.explorer.app import create_mcp_server
+from code_intel.freshness.options import project_of
 from code_intel.freshness.revisions import resolve_graph, state_dir_of
 from code_intel.git_settings import for_reading
 from code_intel.repo_top import graph_meant, how_to_build, refuse_another, repository_of
@@ -50,9 +51,10 @@ def cli(db: str | None, repo: str | None, verbose: bool) -> None:
     named = Path(repo).resolve() if repo else None
     given, db = db, db or str(graph_meant(named or Path.cwd(), by_repo=True)[1])
     db_path = resolve_graph(db)  # the published revision (or the legacy layout)
-    if not db_path.exists():
+    if not db_path.exists() and project_of(db, repo) is None:
         click.echo(
-            f"Error: Database not found at '{db_path}'.\nRun `{how_to_build(db)}` first to create the graph.",
+            f"Error: Database not found at '{db_path}', and that is no folder of a git repository.\n"
+            "Start the server in your project, or name a graph with --db.",
             err=True,
         )
         sys.exit(1)

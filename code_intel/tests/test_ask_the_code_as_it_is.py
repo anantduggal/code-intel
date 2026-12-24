@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -9,15 +10,23 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from fastapi.testclient import TestClient
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.types import CallToolResult, TextContent
 
 from code_intel.cli import cli
+from code_intel.explorer.app import create_mcp_server, create_serve_app
 from code_intel.freshness.ask import ASKS, up_to_date
 from code_intel.freshness.revisions import RevisionStore, graph_dir
+from code_intel.mcp.graph_state import FollowingFastMCP, GraphState
+from code_intel.mcp.server import cli as stdio
 from code_intel.tests.differential import Repo, as_it_was, build, load_search, stored_db_diff
 from pipeline.checker import native_program
 from pipeline.fingerprint import resolve_repo_root
@@ -578,6 +587,10 @@ def test_a_revision_named_by_its_path_stays(repo: Repo) -> None:
     _saved(repo)
     assert up_to_date(revision) == revision
     assert _callers("shop/cart.py:total", "--db", str(revision)) == {"order"}
+    server = create_mcp_server(revision, repo_path=repo.path)
+    for _ in range(2):  # the first question does not lead the server to the graph that is kept up to date
+        answer = _ask(server, "shop/cart.py:total")
+        assert "order" in answer and "quote" not in answer
 
 
 def test_a_graph_that_this_version_cannot_read_is_built_again(repo: Repo) -> None:
@@ -662,3 +675,207 @@ def test_every_command_that_answers_from_a_graph_asks_the_code_as_it_is() -> Non
     marked = {name for name, command in cli.commands.items() if hasattr(command.callback, ASKS)}
     assert asking - marked == on_the_graph_itself | servers | after_their_own_checks
     assert {name for name in marked if any(p.name == "repo" for p in cli.commands[name].params)} == QUESTIONS.keys()
+
+
+# -- servers
+
+
+def _ask(server: FastMCP, symbol: str) -> str:
+    asked = asyncio.run(server.call_tool("callers", {"symbol": f"{symbol}:Function"}))
+    blocks = asked[0] if isinstance(asked, tuple) else asked
+    return "".join(block.text for block in blocks if isinstance(block, TextContent))
+
+
+async def _as_a_client(server: FastMCP, symbol: str) -> CallToolResult:
+    async with create_connected_server_and_client_session(server._mcp_server) as client:
+        return await client.call_tool("callers", {"symbol": f"{symbol}:Function"})
+
+
+def test_a_server_is_told_the_project_of_a_graph_that_is_not_built_yet(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    served: list[FastMCP] = []
+    monkeypatch.setattr(FastMCP, "run", lambda server, transport: served.append(server))
+    told = ["--db", str(tmp_path / "kept" / "graph.db"), "--repo", str(repo.path)]
+    started = CliRunner().invoke(stdio, told, catch_exceptions=False)
+    assert started.exit_code == 0, started.output
+    assert "order" in _ask(served[0], "shop/cart.py:total")
+
+
+@pytest.mark.parametrize("change", [_saved, _committed])
+def test_a_server_answers_for_the_code_as_it_is(repo: Repo, change: Callable[[Repo], None]) -> None:
+    build(repo.path, _db(repo), incremental=False)
+    server = create_mcp_server(_db(repo))
+    assert "order" in _ask(server, "shop/cart.py:total")
+    change(repo)
+    new = "quote" if change is _saved else "gift"
+    assert new in _ask(server, "shop/cart.py:total")
+    published = RevisionStore(_db(repo).parent).current()
+    assert new in _ask(server, "shop/cart.py:total")
+    assert RevisionStore(_db(repo).parent).current() == published  # the second question had nothing to update
+
+
+def test_a_server_says_which_edit_its_answer_lacks(repo: Repo) -> None:
+    _with_go_and_rust(repo)
+    server = create_mcp_server(_db(repo))
+    said = _ask(server, "cart.go:Total")
+    assert "Order" in said and "changed since" not in said
+    repo.write("cart.go", NOT_QUICK["cart.go"].replace("Order", "Bill"))
+    published = RevisionStore(_db(repo).parent).current()
+    said = _ask(server, "cart.go:Total")
+    assert "Order" in said and "cart.go changed since the graph was built" in said
+    refused = asyncio.run(_as_a_client(server, "cart.go:Totals"))
+    assert refused.isError and (refused.structuredContent or {})["status"] == "not_found"
+    [why, lacks] = [block.text for block in refused.content if isinstance(block, TextContent)]
+    assert "cart.go:Totals" in why and "cart.go changed since the graph was built" in lacks
+    assert RevisionStore(_db(repo).parent).current() == published
+    _new_caller(repo)
+    said = _ask(server, "shop/cart.py:total")
+    assert "gift" in said and "cart.go changed since the graph was built" in said
+    build(repo.path, _db(repo), incremental=True)
+    said = _ask(server, "cart.go:Total")
+    assert "Bill" in said and "changed since" not in said
+
+
+def test_the_explorer_answers_for_the_code_as_it_is(repo: Repo) -> None:
+    build(repo.path, _db(repo), incremental=False)
+    query = {"name": "cypher", "arguments": {"query": "MATCH (n:CodeNode) WHERE n.file_path = 'shop/order.py' RETURN n.name AS name"}}
+    with TestClient(create_serve_app(_db(repo)), base_url="http://localhost") as client:
+        _saved(repo)
+        said = client.post("/api/mcp", json={"method": "tools/call", "params": query}).text
+    assert "quote" in said
+
+
+def test_a_graph_that_is_published_while_a_server_starts(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    from code_intel.explorer import app
+
+    make = app._empty_graph
+
+    def while_a_build_ends(load: Callable[[Path, str | None], GraphState]) -> GraphState:
+        build(repo.path, _db(repo), incremental=False)
+        return make(load)
+
+    monkeypatch.setattr(app, "_empty_graph", while_a_build_ends)
+    assert "order" in _ask(create_mcp_server(_db(repo)), "shop/cart.py:total")
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["each with its own state", "from when they shared one"])
+def test_two_servers_on_graphs_in_one_folder(tmp_path: Path, shared: bool) -> None:
+    """Each stays with its own project while the other one is updated."""
+    projects, folder = _two(tmp_path), tmp_path / "graphs"
+    for name, project in projects.items():
+        build(project.path, folder / f"{name}.db", incremental=False)
+    if shared:
+        as_it_was(folder, "one.db", "two.db")
+    servers = {name: create_mcp_server(folder / f"{name}.db") for name in projects}
+    known = {name: [f"{name}_a"] for name in projects}
+    for turn, name in enumerate(("two", "one", "two")):
+        _calls_more(projects[name], f"{name}_b{turn}")
+        known[name].append(f"{name}_b{turn}")
+        for each, server in servers.items():
+            answer = _ask(server, "lib.py:base")
+            assert all(caller in answer for caller in known[each]) and not any(
+                caller in answer for other in known if other != each for caller in known[other]
+            )
+
+
+def test_a_server_whose_graph_may_not_be_written_follows_the_one_in_the_cache(repo: Repo, tmp_path: Path) -> None:
+    build(repo.path, _db(repo), incremental=False)
+    state = _db(repo).parent
+    state.rename(tmp_path / "elsewhere")
+    state.symlink_to(tmp_path / "elsewhere")
+    server = create_mcp_server(_db(repo))
+    _saved(repo)
+    assert "quote" in _ask(server, "shop/cart.py:total")
+    _new_caller(repo)
+    _git(repo, "add", "-A")
+    assert "gift" in _ask(server, "shop/cart.py:total")
+
+
+def test_questions_that_come_together_are_compared_once(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    build(repo.path, _db(repo), incremental=False)
+    server = create_mcp_server(_db(repo))
+    assert isinstance(server, FollowingFastMCP)
+    compared, begun, go_on = [], threading.Event(), threading.Event()
+
+    def compare(db: Path, repo: Path | None, *, apart: bool, tell: Callable[[str], None]) -> Path:
+        compared.append(apart)
+        begun.set()
+        assert go_on.wait(30)
+        return up_to_date(db, repo, apart=apart, tell=tell)
+
+    monkeypatch.setattr("code_intel.mcp.graph_state.up_to_date", compare)
+    first = threading.Thread(target=server.graph_follower.ask)
+    first.start()
+    assert begun.wait(30)
+    later = [threading.Thread(target=server.graph_follower.ask) for _ in range(5)]  # the first comparison may have missed an edit
+    for thread in later:
+        thread.start()
+    time.sleep(0.2)  # they wait by now; one that came later only shares less
+    go_on.set()
+    for thread in [first, *later]:
+        thread.join(60)
+    assert compared == [True, True]
+
+
+def test_a_server_starts_in_a_project_without_a_graph(repo: Repo) -> None:
+    """As in a new worktree, where the settings of the agent are in git and the graph is not."""
+    server = create_mcp_server(_db(repo))
+    assert "callers" in {tool.name for tool in asyncio.run(server.list_tools())}
+    assert "order" in _ask(server, "shop/cart.py:total")
+    _saved(repo)
+    assert "quote" in _ask(server, "shop/cart.py:total")
+    assert not _db(repo).parent.exists()
+
+
+def test_the_stdio_server_starts_there_too_and_says_nothing_but_answers(repo: Repo) -> None:
+    start = [sys.executable, "-m", "code_intel.mcp.server"]
+    env = os.environ | {"PYTHONPATH": str(Path(__file__).parents[2])}
+    talk = [
+        {
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+        },
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/call", "params": {"name": "callers", "arguments": {"symbol": "shop/cart.py:total:Function"}}},
+    ]
+    with subprocess.Popen(start, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env) as server:
+        assert server.stdin and server.stdout
+        for message in talk:
+            server.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+            server.stdin.flush()
+        said = [json.loads(server.stdout.readline()) for _ in range(2)]  # each line is an answer, none is the build's
+        server.stdin.close()
+    assert [message["id"] for message in said] == [1, 2] and "order" in json.dumps(said[1]["result"])
+
+
+def test_a_server_is_told_where_the_project_is_now(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = tmp_path / "kept" / "graph.db"
+    build(repo.path, db, incremental=False)
+    monkeypatch.chdir(tmp_path)
+    there = Repo(Path(shutil.move(repo.path, tmp_path / "there")))
+    server = create_mcp_server(db, repo_path=there.path)
+    _saved(there)
+    assert "quote" in _ask(server, "shop/cart.py:total")
+
+
+def test_an_update_that_fails_is_told_and_no_older_answer_given(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    build(repo.path, _db(repo), incremental=False)
+    server = create_mcp_server(_db(repo))
+    _saved(repo)
+    real = subprocess.run
+
+    def fail(command: list[str], **options: object) -> object:
+        if command[0] == sys.executable:
+            return subprocess.CompletedProcess(command, 1, "", "Error: No space left on device")
+        return real(command, **options)  # type: ignore[call-overload]
+
+    monkeypatch.setattr("code_intel.freshness.ask.subprocess.run", fail)
+    with pytest.raises(Exception, match="No space left on device"):
+        _ask(server, "shop/cart.py:total")
+
+
+def test_the_list_of_tools_is_no_question(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    build(repo.path, _db(repo), incremental=False)
+    server = create_mcp_server(_db(repo))
+    monkeypatch.setattr("code_intel.mcp.graph_state.up_to_date", lambda *_args, **_options: pytest.fail("no question was asked"))
+    assert "callers" in {tool.name for tool in asyncio.run(server.list_tools())}

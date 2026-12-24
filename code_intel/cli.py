@@ -764,7 +764,7 @@ def serve(
     # Imported here: fastapi + mcp cost ~0.35-1 s at import, which every other command would pay.
     from code_intel.explorer.app import create_serve_app
 
-    db_path = _validate_db(db)
+    db_path = _validate_db(str(up_to_date(db, repo)))
     logging.basicConfig(level=logging.DEBUG if verbose else logging.WARNING)
     if review_context:  # read by every revision the server loads (code_intel.mcp.flagged)
         os.environ["CODE_INTEL_REVIEW_CONTEXT"] = str(Path(review_context).resolve())
