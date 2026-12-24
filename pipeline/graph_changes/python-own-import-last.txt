@@ -1,0 +1,1 @@
+In Python, a name that one function imports counts in that function alone, and no longer as a last resort for its whole file and for who asks the module for it.

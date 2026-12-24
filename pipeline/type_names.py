@@ -51,11 +51,12 @@ class TypeNames:
         """(file, local name) -> node id: what each file's imports bind, as call tracing reads them."""
         return self._classes.imports
 
-    def resolve(self, text: str, user: Node, *, runs_in_order: bool = False) -> dict[str, float]:
+    def resolve(self, text: str, user: Node, *, runs_in_order: bool = False, inside: bool = False) -> dict[str, float]:
         """The node ``text`` names where ``user`` is defined, with the confidence of the link to it; none for a
         first-party name of no class, and all it may be, none of them certain, when imports in different branches bind
         the name. A variable that is another name for a class (``Old = Order``) is one of its users' types, and so is that class.
-        ``runs_in_order`` for a base class, which is read as the ``class`` statement runs."""
+        ``runs_in_order`` for a base class, which is read as the ``class`` statement runs; ``inside`` for what its body writes, where
+        the imports of the body count, too."""
 
         def target() -> str | None:
             if "." in text:
@@ -66,7 +67,7 @@ class TypeNames:
             return None if found.endswith(f":{NodeKind.FILE}") else found
 
         imports = self._classes.imports
-        outer, imports.own = imports.own, self._classes.own_imports.seen_from(user.id, inside=False)
+        outer, imports.own = imports.own, self._classes.own_imports.seen_from(user.id, inside=inside)
         try:
             found, unsure = self._classes.ways.answers(target)
             links = {node_id: MAY_RUN if unsure else 1.0 for node_id in found if node_id is not None}
