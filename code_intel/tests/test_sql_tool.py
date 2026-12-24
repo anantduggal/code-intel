@@ -157,10 +157,8 @@ def test_the_process_of_a_question_ends_also_when_nobody_waits_for_it(db: Path) 
 @pytest.mark.parametrize(
     "asked",
     [
-        # reading the text alone, before any step: each name stands for twice the one before it
-        "WITH c0(x) AS (SELECT 1)"
-        + "".join(f", c{i}(x) AS (SELECT a.x FROM c{i - 1} a, c{i - 1} b)" for i in range(1, 24))
-        + " SELECT x FROM c23",
+        # reading the text alone, before any step. It is long: what grows out of a short one, newer versions of SQLite refuse
+        "SELECT 1 IN (" + "1," * 3_000_000 + "1)",
         "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT group_concat(printf('%.*c', 9000000, 'a')) FROM (SELECT x FROM n LIMIT 60)",
     ],
     ids=["reading it", "one value"],
