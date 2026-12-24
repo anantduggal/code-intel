@@ -3,7 +3,8 @@
     divide N               before the tests: gives each test file to one of N parts, by the seconds that it took in a run whose commit is on
                            main by now. All parts get their files from this one place, so two of them never divide by different seconds.
     report XML OUT FILE..  after the tests of one part: what it was given, what ran, and how long each file took.
-    gather N DIR OUT       after all parts: red when a part is missing, or when a file of the repository was given to none of them or to two.
+    gather N DIR OUT       after all parts, by the last attempt of each: red when a part is missing, or when a file of the repository was
+                           given to none of them or to two.
 
 Plain Python: nothing is installed for it. The seconds only decide how even the parts are; without them a file counts by its size.
 """
@@ -60,7 +61,7 @@ def seconds_of_main(get: Get, repo: str) -> tuple[dict[str, float], str]:
     """The seconds by file of the newest commit of main whose tests left them, and which run that was."""
     commits = [c["sha"] for c in json.loads(get(f"/repos/{repo}/commits?sha=main&per_page=100"))]
     left = json.loads(get(f"/repos/{repo}/actions/artifacts?name={SECONDS}&per_page=100"))["artifacts"]
-    by_commit = {a["workflow_run"]["head_sha"]: a for a in reversed(left) if not a["expired"]}  # of two for one commit, the newer
+    by_commit = {a["workflow_run"]["head_sha"]: a for a in reversed(left) if not a["expired"]}  # of two for one commit, either will do
     for sha in commits:
         if found := by_commit.get(sha):
             with zipfile.ZipFile(io.BytesIO(get(f"/repos/{repo}/actions/artifacts/{found['id']}/zip"))) as archive:
@@ -141,7 +142,11 @@ def _report(xml: str, out: str, given: list[str]) -> None:
 
 
 def _gather(parts: int, folder: str, out: str) -> int:
-    reports = {p.stem.rpartition("-")[2]: json.loads(p.read_text(encoding="utf-8")) for p in sorted(Path(folder).rglob("part-*.json"))}
+    last: dict[str, tuple[int, Path]] = {}
+    for path in Path(folder).rglob("part-*.json"):  # part-PYTHON-PART-ATTEMPT
+        part, attempt = path.stem.split("-")[-2:]
+        last[part] = max(last.get(part, (0, path)), (int(attempt), path))
+    reports = {part: json.loads(path.read_text(encoding="utf-8")) for part, (_, path) in sorted(last.items())}
     said = problems(files_of(Path()), reports, parts)
     slowest = sorted(((s, name) for r in reports.values() for name, s in r["tests"].items()), reverse=True)
     print(

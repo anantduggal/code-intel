@@ -164,13 +164,13 @@ jobs:
 
       - name: What ran
         if: ${{ !cancelled() }}
-        run: python3 .github/scripts/test_parts.py report ${{ runner.temp }}/tests.xml ${{ runner.temp }}/part-${{ matrix.python }}-${{ matrix.part }}.json $FILES
+        run: python3 .github/scripts/test_parts.py report ${{ runner.temp }}/tests.xml ${{ runner.temp }}/part-${{ matrix.python }}-${{ matrix.part }}-${{ github.run_attempt }}.json $FILES
 
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: part-${{ matrix.python }}-${{ matrix.part }}
-          path: ${{ runner.temp }}/part-${{ matrix.python }}-${{ matrix.part }}.json
+          name: part-${{ matrix.python }}-${{ matrix.part }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/part-${{ matrix.python }}-${{ matrix.part }}-${{ github.run_attempt }}.json
           retention-days: 14
 
   pytest:
@@ -204,7 +204,7 @@ jobs:
         if: ${{ !cancelled() }}
 
       # "Re-run failed jobs" leaves the green parts out, and their reports belong to the attempt before. Without a token this step lists
-      # the newest attempt only; with one it asks for the whole run, and takes the newest report of each part.
+      # the newest attempt only; with one it asks for the whole run. test_parts.py goes by the last attempt of each part.
       - uses: actions/download-artifact@v4
         if: ${{ !cancelled() }}
         with:

@@ -27,15 +27,16 @@ parts = _load()
 TOOK = {f"code_intel/tests/test_{n}.py": float(n) for n in range(1, 41)}
 
 
-def _run(folder: Path, given: dict[int, list[str]], red: int | None = None) -> None:
+def _run(folder: Path, given: dict[int, list[str]], red: int | None = None, attempt: int = 1) -> None:
     """What the parts leave behind: each reports what it was given, through pytest's own report. *red*: this one never got to its end."""
     for n, files in given.items():
         if n == red:
             continue
         cases = "".join(f'<testcase classname="{f[:-3].replace("/", ".")}" name="test_a[{f}]" file="{f}" time="1.5"/>' for f in files)
         (folder / f"{n}.xml").write_text(f"<testsuites><testsuite>{cases}</testsuite></testsuites>")
-        (folder / f"part-3.13-{n}").mkdir()
-        parts.main(["report", str(folder / f"{n}.xml"), str(folder / f"part-3.13-{n}" / f"part-3.13-{n}.json"), *files])
+        name = f"part-3.13-{n}-{attempt}"
+        (folder / name).mkdir()
+        parts.main(["report", str(folder / f"{n}.xml"), str(folder / name / f"{name}.json"), *files])
 
 
 @pytest.fixture
@@ -101,6 +102,16 @@ def test_a_part_that_never_ended_a_new_file_and_one_that_is_gone_are_named(repo:
         "code_intel/tests/test_new.py was given to no part" in said
         and f"{given[1][0]} was given to a part, and the repository has no such file" in said
     )
+
+
+def test_of_two_attempts_each_part_counts_by_its_last(repo: Path, capsys) -> None:
+    given = dict(enumerate(parts.divide(TOOK, 5), 1))
+    _run(repo, given, attempt=9)
+    _run(repo, {2: given[2], 4: given[4]}, attempt=10)  # "Re-run failed jobs"
+    assert _gather(repo, capsys) == (0, [])
+    again = dict(enumerate(parts.divide({f: s % 7 + 1 for f, s in TOOK.items()}, 5), 1))
+    _run(repo, again, attempt=11)  # "Re-run all jobs": other seconds, another division
+    assert again != given and _gather(repo, capsys) == (0, [])
 
 
 def test_the_files_are_those_that_pytest_finds(repo: Path) -> None:

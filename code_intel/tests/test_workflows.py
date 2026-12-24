@@ -185,6 +185,11 @@ def test_the_tests_run_in_five_parts_and_the_check_that_a_merge_asks_for_waits_f
         ran = subprocess.run(["bash", "-e", "-c", green["run"]], env={"PARTS": result}, capture_output=True, check=False)
         assert ran.returncode == code, result
     # "Re-run failed jobs" runs the red parts and this job again, not the green parts: without a token the download lists the newest attempt only
+    # each attempt's report has a name of its own: of two with one name the action takes the one with the higher id, not the newer
+    [left] = [step["with"] for step in tests["steps"] if step.get("uses", "").startswith("actions/upload-artifact@")]
+    assert left["name"] == "part-${{ matrix.python }}-${{ matrix.part }}-${{ github.run_attempt }}" and left["path"].endswith(
+        f"/{left['name']}.json"
+    )
     [reports] = [step for step in gather["steps"] if step.get("uses", "").startswith("actions/download-artifact@")]
     assert reports["with"]["github-token"] == "${{ github.token }}" and gather["permissions"] == {"actions": "read", "contents": "read"}
 
