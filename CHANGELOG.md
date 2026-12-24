@@ -255,6 +255,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript getter runs where it is read, and a setter where it is written.** `box.size` leads to `get size()`, and so do
+  `box["size"]` and `const { size } = box`, so `callers` and `impact` of a getter name who reads it. A getter that an
+  abstract class declares is a symbol. A getter, a setter and a static member of one name are three symbols, not one.
+  Existing graphs are rebuilt once.
 - **A half-written line takes no function out of the answers any more, in any language.** An open brace, bracket or string above a
   function in TypeScript, JavaScript, Go, Rust, Java and others put the functions below it out of the graph until the line was finished.
   Now such a file stays as it was when it could be read last, and the answer names the line. An error that takes nothing away holds
