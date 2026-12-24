@@ -1,0 +1,1 @@
+Rust names that a parameter's pattern binds, `State(app): State<App>`, have their types, so the calls on them have links.
