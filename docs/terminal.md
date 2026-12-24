@@ -5,7 +5,7 @@ where a name is defined, what is dead, and what a diff can break. The commands u
 so the terminal and an agent give the same answer for the same graph.
 
 ```bash
-code-intel build                             # once; then code-intel build --incremental after changes
+code-intel build                             # once; after an edit in Python, TypeScript or JavaScript the next question updates it by itself
 code-intel where format_price                # every definition of a name, with callers and dead/alive
 code-intel callers Cart.add_item             # who calls it, and who only refers to it
 code-intel impact shop/cart.py:42 --depth 2  # dependents by tier, and the tests that reach the symbol
@@ -14,8 +14,9 @@ code-intel diff-impact main...HEAD           # what this branch changes, and wha
 ```
 
 Every command takes `--json` (for scripts and agents), `--db` (default: the graph of `--repo`) and `--repo` (default: the
-repository you stand in, from any folder of it). Each warns when the graph was built at a commit other than `HEAD`,
-because answers from an old graph can be wrong.
+repository you stand in, from any folder of it). Each answers for the files as they are now, saved or committed: it compares
+them with the graph and [updates it first](freshness.md#a-question-brings-the-graph-up-to-date) when Python, TypeScript or
+JavaScript differs. An edited file of another language counts from the next build on, and the answer names it.
 
 ## What the answers look like
 
@@ -208,7 +209,7 @@ code-intel diff-impact main...HEAD           # this branch since it left main, a
 code-intel diff-impact --json                # the same report as JSON (the `tests` key lists the tests to run)
 ```
 
-Build the graph at the diff's new side (check it out, then `code-intel build --incremental`).
+Check the diff's new side out: the graph follows the files that you have.
 
 On the shop from [What the answers look like](#what-the-answers-look-like), give `format_price` a thousands
 separator:
@@ -217,10 +218,6 @@ separator:
  def format_price(cents):
 -    return f"${cents / 100:.2f}"
 +    return f"${cents / 100:,.2f}"
-```
-
-```console
-$ code-intel build --incremental
 ```
 
 ```console

@@ -31,11 +31,15 @@ if TYPE_CHECKING:
     from code_intel.review.router import Plan
 
 _RANGE_HELP = """RANGE: A..B (B against A), A...B (B against its merge base with A: what a PR shows), A (the working
-tree against A), or nothing (uncommitted changes against HEAD)."""
+tree against A), or nothing: all that a pull request of this branch would hold, its commits and the uncommitted work
+(HEAD: the uncommitted work alone)."""
 
 
 #: What may be said beside ``--backend codex`` and still asks for the model's review alone.
-_ASKS_NOTHING_MORE = {"range_spec", "repo", "fmt", "out_path", "verbose", "cache", "backend", "review_model", "max_issues", "draws", "checker"}
+_ASKS_NOTHING_MORE = {
+    "range_spec", "target", "repo", "fmt", "out_path", "verbose", "cache", "backend", "review_model", "max_issues", "draws", "checker",
+    "description",
+}
 
 
 def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -> tuple[str, ...]:
@@ -50,6 +54,8 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 
 @click.command("review", epilog=_RANGE_HELP)
 @click.argument("range_spec", metavar="[RANGE]", required=False)
+@click.option("--base", "target", default=None, metavar="BRANCH",
+              help="Without RANGE: the branch that this one goes to (default: the one git knows)")
 @click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: the whole change is reviewed")
 @click.option("--format", "fmt", type=click.Choice(["text", "json", "markdown"]), default="text", show_default=True,
               help="Output: text for a terminal, markdown for a pull-request body, json for tools (the "
@@ -140,7 +146,8 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
               help="Interpreter for --run-tests-here (default: the one running code-intel)")
 @click.option("--test-env", multiple=True, metavar="NAME", help="Also pass this variable to --run-tests-here. Repeat for more.")
 @click.option("--description", default=None, metavar="FILE",
-              help="Also check this pull-request description against the diff ('-' reads stdin)")
+              help="The pull request's title and text ('-' reads stdin): an issue that it names and accepts is left out, and "
+                   "listed as such. A review with the graph also checks the text against the change")
 @click.option("--rules", "with_rules", is_flag=True, default=False,
               help="Also note what the repository's own contributor rules (AGENTS.md, CONTRIBUTING, the PR template...; "
                    "read from the base side) ask for and the change does not do: tests, a changelog entry, "
@@ -193,7 +200,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False,
               help="Print progress on stderr: the graph snapshots as they build, and each model call")
-def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
+def review_command(range_spec: str | None, target: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
                    no_model: bool, plain: bool, backend: str, review_model: str | None, max_issues: int | None, draws: int | None, checker: str | None,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
                    with_context: bool, with_reach: bool, reach_tokens: int, reach_order: str,
@@ -253,6 +260,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         raise click.BadParameter("needs --units", param_hint="--units-only")
     if units and (plain or graph_tools or prompt_file):
         raise click.BadParameter("unit review has its own prompt and arms (--no-graph-context for no graph)", param_hint="--units")
+    if range_spec and target:
+        raise click.UsageError("--base names the branch for a review without RANGE: give one of the two")
     repo_path = _top(repo)
     if not (no_model or dump_units or verify_path):
         if backend == "codex" and os.environ.get(EXEC_ENV):
@@ -290,7 +299,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         click.echo("Note: --run-tests-here runs the change's own code on this machine, with your network and your tokens: use it "
                    "only on changes you trust", err=True)
     # a changed file the graphs will lack is said before they build (reviewed anyway, from its diff and text)
-    report = _review(repo_path, range_spec, cache=cache, graphs=graphs, log=log,
+    report = _review(repo_path, range_spec, target=target, cache=cache, graphs=graphs, log=log,
                      note=lambda m: click.echo(f"Note: {m}", err=True))
     _exit_if_nothing_to_review(report, fmt, out_path)  # before any model call: never after minutes of drafts
     if not (no_model or dump_units or verify_path):
@@ -313,7 +322,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         checkers = None if no_model or checker == "none" else _checkers(checker, review_model, backend)
         _emit_verify(report, click.open_file(verify_path).read(), fmt, out_path, repo_path, checkers)
         return
-    _describe(repo_path, report, description)
+    said = click.open_file(description).read() if description else ""  # for the end: neither the search nor the check sees it
     if with_rules and report.context is not None:
 
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
@@ -330,11 +339,10 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
     routed = None
     if (with_skills or time_budget is not None) and not plain and not no_model:
         routed = _plan(repo_path, report, draws, checker, time_budget, started)
-    told = Path(description).read_text() if description and description != "-" else ""
     if units_alone and not no_model:
         answer = _unit_answer(repo_path, report, backend, model=review_model, draws=draws, checker=checker, log=log,
-                              graph=not no_graph_context, packages=packages if package_contracts else None, peers=peers,
-                              description=told)
+                              graph=not no_graph_context, packages=packages if package_contracts else None, peers=peers, said=said)
+        _describe(repo_path, report, said, description)
         answer.worst_first()
         if flags_last:
             answer.flags_last()
@@ -349,13 +357,13 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
 
         units_ran = meanwhile(functools.partial(_unit_drafts, repo_path, report, backend, model=review_model, draws=draws, log=log,
                                                 graph=True, packages=packages if package_contracts else None, peers=peers,
-                                                description=told, alone=False))
+                                                alone=False))
     try:
         answer = _answer(repo_path, report, None if no_model else backend, model=review_model, reach=reach or "",
                          max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
                          checks=routed.checks if routed else "",
                          template=prompt_file.read_text() if prompt_file else None, graph_tools=graph_tools,
-                         description=told, extra=units_ran, alone=alone)
+                         description=said, extra=units_ran, alone=alone)
     except (Exception, SystemExit):
         if units_ran is not None:  # the unit calls end with the review, never after it
             with contextlib.suppress(Exception, SystemExit):
@@ -363,12 +371,15 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         raise
     if units_ran is not None:
         _record_units(report, units_ran())
+    if not no_model:
+        _leave_out(report, answer, said, backend, review_model)
     if not alone and (routed is None or _admit(report, answer, routed, started)):
         checking = time.perf_counter()
         _check(repo_path, report, answer, None if no_model else checker, reviewer="codex" if backend == "codex" else "claude",
                none="one model reviews with --backend codex; --checker claude has Claude check it" if unnamed else "--checker none")
         if not no_model and answer.checked_by:
             report.stats.setdefault("timings", {})["checker_s"] = time.perf_counter() - checking
+    _describe(repo_path, report, said, description)
     answer.worst_first()
     if flags_last:
         answer.flags_last()
@@ -390,14 +401,14 @@ def _top(folder: str) -> Path:
         sys.exit(2)
 
 
-def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Callable[[str], None],
+def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Callable[[str], None], target: str | None = None,
             note: Callable[[str], None] = lambda _m: None) -> Report:
     """The graph review of *spec* (or, with ``graphs`` False, just the diff), exiting 2 with the reason on an error.
     *note* hears each changed file the graphs will lack, before they build."""
     from code_intel.review.engine import review
 
     try:
-        return review(repo, spec, cache_dir=(repo / ".code-intel" / "review-cache") if cache else None, log=log,
+        return review(repo, spec, target=target, cache_dir=(repo / ".code-intel" / "review-cache") if cache else None, log=log,
                       graphs=graphs, note=note)
     except (ValueError, RuntimeError) as exc:
         click.echo(f"Error: {exc}", err=True)
@@ -458,13 +469,28 @@ def _admit(report: Report, answer: Answer, routed: Plan, started: float) -> bool
     return run
 
 
-def _describe(repo: Path, report: Report, description: str | None) -> None:
-    if description is None:
+def _leave_out(report: Report, answer: Answer, said: str, backend: str, model: str) -> None:
+    """What the author names and accepts leaves the issues, before they are checked: the model that reviewed is asked
+    (:mod:`code_intel.review.accepted`)."""
+    from code_intel.review.accepted import leave_out
+    from code_intel.review.backend import codex_complete, pick
+    from code_intel.review.price import counted
+
+    if not said:
+        return
+    started = time.perf_counter()
+    complete = codex_complete if backend == "codex" else pick("claude" if backend == "claude-agent" else backend)[1]
+    leave_out(answer, said, counted(complete, _calls(report)), model)
+    report.stats.setdefault("timings", {})["author_s"] = time.perf_counter() - started
+
+
+def _describe(repo: Path, report: Report, said: str, source: str | None) -> None:
+    """Check the author's words against the change, where there is a graph: at the end, since these findings quote them."""
+    if source is None:
         return
     from code_intel.review.describe import check_description, parse
 
-    desc = parse(click.open_file(description).read(), description)
-    report.findings = _merge(report.findings + check_description(report, desc, repo=repo))
+    report.findings = _merge(report.findings + check_description(report, parse(said, source), repo=repo))
 
 
 def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int | None, draws: int,
@@ -572,7 +598,7 @@ def _units_dump(report: Report, *, graph: bool, repo: Path, packages: Any = None
 
 
 def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws: int, log: Callable[[str], None],
-                 graph: bool, packages: Any, peers: bool, description: str, alone: bool = True) -> Any:
+                 graph: bool, packages: Any, peers: bool, alone: bool = True) -> Any:
     """The unit review's calls (:func:`code_intel.review.unit_pass.run`): its claims, records and calls, unverified.
     *alone* (``--units-only``): a unit review that cannot answer is an error, as a whole-change review is. Else the
     whole-change review covers the change by itself: the unit review's failure is a note, and it adds no claims."""
@@ -589,7 +615,7 @@ def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws:
                 name, complete = pick_codex(repo, report.head_sha, Path(head), note=False)
             else:
                 name, complete = pick(backend)
-            ran = unit_pass.run(report, counted(complete, _calls(report)), model, repo=repo, graph=graph, draws=draws, description=description, log=log,
+            ran = unit_pass.run(report, counted(complete, _calls(report)), model, repo=repo, graph=graph, draws=draws, log=log,
                                 packages=packages, peers=peers)
     except Exception as exc:  # noqa: BLE001 -- any model or network failure: loud either way
         why = f"{type(exc).__name__}: {exc}"
@@ -617,7 +643,7 @@ def _record_units(report: Report, ran: Any) -> None:
 
 
 def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws: int, checker: str, graph: bool,
-                 description: str, log: Callable[[str], None], packages: Any = None, peers: bool = False) -> Answer:
+                 log: Callable[[str], None], packages: Any = None, peers: bool = False, said: str = "") -> Answer:
     """``--units``: one model call per unit (:mod:`code_intel.review.unit_pass`), the claims grounded as any model's
     (without the graph: on the diff alone, as the plain control), then one verify call per finding by the other
     family. A model that cannot answer is an error, as in a whole-change review."""
@@ -626,12 +652,12 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
     from code_intel.review.issues import answer
     from code_intel.review.linemap import git_diff
 
-    ran = _unit_drafts(repo, report, backend, model=model, draws=draws, log=log, graph=graph, packages=packages, peers=peers,
-                       description=description)
+    ran = _unit_drafts(repo, report, backend, model=model, draws=draws, log=log, graph=graph, packages=packages, peers=peers)
     name = ran.backend
     diff = None if graph else git_diff(repo, report.base_sha, report.head_sha)
     result = answer(report, ran.issues, model=f"{model} via {name} (units" + ("" if graph else ", no graph context") + ")",
                     plain=not graph, diff=diff)
+    _leave_out(report, result, said, backend, model)
     check = None
     if checker != "none":
         try:

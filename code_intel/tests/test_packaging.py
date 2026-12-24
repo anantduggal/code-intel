@@ -7,7 +7,7 @@ pins below must not drift silently:
   Python range is capped and the version is pinned exactly.
 - ``mcp`` 2.x removed ``mcp.server.fastmcp``, which the server imports.
 
-And a licence gate: code-intel is MIT, so nothing GPL-family may be in the core install
+And a licence gate: code-intel is MIT + NO CLAUDE, so nothing GPL-family may be in the core install
 (the dependency closure of ``[project].dependencies``, extras excluded).
 """
 

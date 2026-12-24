@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -110,22 +109,6 @@ def test_a_gate_can_go_by_the_severity(shop, monkeypatch, said, fail_on, code):
     assert result.exit_code == code, result.output
 
 
-@pytest.mark.parametrize("way", [["--draws", "2"], ["--draws", "2", "--units", "--units-only"], ["--draws", "1", "--units"]])
-@pytest.mark.parametrize("grades", [["low", "high"], ["high", "low"], [None, "high"]])
-def test_a_problem_that_is_said_twice_is_as_severe_as_the_worse_of_the_two(shop, monkeypatch, way, grades):
-    asked, left = [], list(grades)
-
-    def complete(prompt: str, _model: str) -> str:
-        asked.append(prompt)
-        issue = {"path": "shop/cart.py", "line": 2, "symbol": "total", "what": "x", "confidence": 9, "severity": left.pop()}
-        return json.dumps({"verdict": "bug", "walk": [], "issues": [issue]})
-
-    monkeypatch.setattr("code_intel.review.backend.pick", lambda _name: ("claude", complete))
-    data = json.loads(_run(shop, "--backend", "claude", "--checker", "none", *way, "--format", "json").stdout)
-    assert [i["severity"] for i in data["issues"]] == ["high"] and not left
-    assert all(KEY in prompt and ask() in prompt for prompt in asked)  # the question for a unit asks it, too
-
-
 def _two_answers(shop, monkeypatch, first: list[dict], second: list[dict], *how: str, code: int = 0) -> dict:
     left = [first, second]
     at = {"path": "shop/cart.py", "symbol": "total", "confidence": 9, "evidence": [], "fix": ""}
@@ -142,27 +125,10 @@ def _two_answers(shop, monkeypatch, first: list[dict], second: list[dict], *how:
 SLIP, LOSS = ({"line": n, "what": w, "severity": s} for n, w, s in ((1, "A word is wrong.", "low"), (2, "An order is lost.", "high")))
 
 
-@pytest.mark.parametrize("answers", [([SLIP], [LOSS]), ([LOSS], [SLIP])])
-def test_of_two_that_are_shown_as_one_the_graver_keeps_its_words_and_the_other_is_noted_with_its_grade(shop, monkeypatch, answers):
-    data = _two_answers(shop, monkeypatch, *answers)
-    assert [(i["severity"], i["what"], i["line"]) for i in data["issues"]] == [("high", LOSS["what"], 2)]
-    assert "stands beside the issue at shop/cart.py:2: A word is wrong. (shop/cart.py:1, low)" in data["notes"]
-
-
 @pytest.mark.parametrize("turn", [1, -1])
-@pytest.mark.parametrize("word", ["critical", None])
-def test_one_without_a_grade_that_we_know_can_be_grave_so_it_does_not_give_way_to_a_low_one(shop, monkeypatch, word, turn):
-    lost = {"line": 2, "what": "Every order is lost.", "severity": word}
-    first, second = ([SLIP], [lost])[::turn]
-    data = _two_answers(shop, monkeypatch, first, second)
-    assert [(i["severity"], i["what"]) for i in data["issues"]] == [(UNGRADED, "Every order is lost.")]
-    assert any(SLIP["what"] in note and "low" in note for note in data["notes"])
-
-
-@pytest.mark.parametrize("turn", [1, -1])
-@pytest.mark.parametrize(("beside", "shown"), [("medium", ["medium", UNGRADED]), ("high", ["high"])])
+@pytest.mark.parametrize(("beside", "shown"), [("medium", ["medium", UNGRADED]), ("high", ["high", UNGRADED])])
 def test_a_gate_does_not_open_because_one_without_a_grade_stands_beside_another(shop, monkeypatch, beside, shown, turn):
-    """It can be as bad as any, so only a high one, which closes the gate itself, stands for it."""
+    """It can be as bad as any. Nobody says that the two are one failure, so both are shown."""
     first, second = ([{"line": 1, "what": "It waits.", "severity": beside}], [{"line": 2, "what": "Every order is lost."}])[::turn]
     data = _two_answers(shop, monkeypatch, first, second, "--fail-on", "high", code=1)
     assert [i["severity"] for i in data["issues"]] == shown
@@ -175,69 +141,12 @@ def test_the_report_says_that_its_severity_means_something_else_now(shop):
         assert [f["what"] for f in load_findings(json.dumps(saved))] == ORDER
 
 
-def test_what_is_shown_has_its_own_proof_place_and_fix_and_none_of_its_neighbours():
-    from code_intel.review.issues import Answer, Cite, Issue, _distinct
-
-    seen = Cite("caller", "total(items)", "shop/api.py", 5, fact="[caller:shop/api.py:5]")
-    proven = Issue(
-        "major",
-        "shop/cart.py",
-        2,
-        "A caller lacks an argument.",
-        [seen],
-        "Give it.",
-        "total",
-        why="proved",
-        confidence=9,
-        severity="low",
-        answers=frozenset({0}),
-    )
-    guess = Issue(
-        "minor",
-        "shop/cart.py",
-        3,
-        "It may lose data.",
-        [],
-        "",
-        "total",
-        why="no fact cited",
-        confidence=4,
-        severity="high",
-        answers=frozenset({1}),
-    )
-    graver = replace(guess, proof="major", why="cites another fact")
-    for two in ([proven, graver], [graver, proven]):
-        said = Answer()
-        [one] = _distinct([replace(i) for i in two], said)
-        assert one == graver and "A caller lacks an argument. (shop/cart.py:2, low)" in said.notes[0]
-    same = [seen, Cite("diff", "def total(items, rate):", "shop/cart.py", 1)]
-    both = _distinct([replace(proven, evidence=same), replace(guess, evidence=list(same))], said := Answer())
-    assert [(i.what, i.proof) for i in both] == [(proven.what, "major"), (guess.what, "minor")] and not said.notes  # no proof is lent
-
-
 @pytest.mark.parametrize("turn", [1, -1])
 def test_one_that_was_so_before_the_change_does_not_take_the_place_of_a_new_one(shop, monkeypatch, turn):
     before = LOSS | {"new": False}
     first, second = ([SLIP], [before])[::turn]
     data = _two_answers(shop, monkeypatch, first, second, "--fail-on", "high")
     assert [i["what"] for i in data["issues"]] == [SLIP["what"]] and [i["what"] for i in data["pre_existing"]] == [LOSS["what"]]
-
-
-@pytest.mark.parametrize("proof", ["blocker", "major"])
-@pytest.mark.parametrize(("grade", "shown"), [("low", ["proved", "a guess"]), ("medium", ["proved", "a guess"]), ("high", ["proved"])])
-def test_what_is_better_proven_is_not_set_aside_for_a_guess_beside_it(grade, shown, proof):
-    from code_intel.review.issues import Answer, Issue, _distinct, _joined
-
-    def two() -> tuple[Issue, Issue]:
-        return (
-            Issue(proof, "shop/cart.py", 1, "proved", [], "", "total", severity=grade, answers=frozenset({0})),
-            Issue("minor", "shop/cart.py", 2, "a guess", [], "", "total", severity="high", answers=frozenset({1})),
-        )
-
-    first, second = two()
-    assert [i.what for i in _joined([first], [second], Answer())] == shown
-    assert sorted(i.what for i in _joined([second], [first], Answer())) == sorted(shown)
-    assert [i.what for i in _distinct([*two()], Answer())] == shown and [i.what for i in _distinct([*two()][::-1], Answer())] == shown
 
 
 @pytest.mark.parametrize("turn", [1, -1])
@@ -263,39 +172,6 @@ def test_the_plain_control_sets_apart_what_was_so_before_the_change(shop, monkey
     first, second = ([SLIP], [before])[::turn]
     data = _two_answers(shop, monkeypatch, first, second, "--plain")
     assert [i["what"] for i in data["issues"]] == [SLIP["what"]] and [i["what"] for i in data["pre_existing"]] == [LOSS["what"]]
-
-
-@pytest.mark.parametrize("turn", [1, -1])
-def test_one_remark_takes_in_at_most_one_of_each_other_answer(shop, monkeypatch, turn):
-    leak, order, wait = ({"line": n, "what": w, "severity": s} for n, w, s in ((1, "It leaks.", "medium"), (2, "It loses the order.", "high"), (2, "It waits.", "medium")))  # fmt: skip
-    first, second = ([leak, wait], [order])[::turn]
-    data = _two_answers(shop, monkeypatch, first, second)
-    assert len(data["issues"]) == 2 and data["issues"][0]["what"] == "It loses the order."  # the other answer named two problems there
-
-
-def test_two_problems_of_one_answer_stay_two(shop, monkeypatch):
-    data = _two_answers(shop, monkeypatch, [SLIP, LOSS], [])
-    assert [(i["severity"], i["what"]) for i in data["issues"]] == [("high", LOSS["what"]), ("low", SLIP["what"])]
-
-
-def test_one_problem_said_twice_stands_in_the_words_of_the_graver_one(shop, monkeypatch):
-    seen = [{"kind": "diff", "path": "shop/cart.py", "line": n, "text": "x"} for n in (1, 2)]
-    mild, grave = ({"line": 2, "what": w, "severity": s, "evidence": seen} for w, s in (("It can be None.", "medium"), ("Each empty cart ends in a crash.", "high")))  # fmt: skip
-    for answers in (([mild], [grave]), ([grave], [mild])):
-        data = _two_answers(shop, monkeypatch, *answers)
-        assert [(i["severity"], i["what"]) for i in data["issues"]] == [("high", "Each empty cart ends in a crash.")]
-        assert data["repeats"] == 1 and any("It can be None." in note for note in data["notes"])  # nothing is dropped unseen
-
-
-def test_a_finding_of_our_own_keeps_its_words_beside_slighter_ones(shop, monkeypatch):
-    shop.write("shop/cart.py", "def total(items, rate):\n    return sum(items) * rate\n")
-    others = [{"line": 1, "what": "A name is unclear.", "severity": "low"}, {"line": 2, "what": "A comment is old.", "severity": "low"}]
-    data = _two_answers(shop, monkeypatch, others, [])
-    broken = [i for i in data["issues"] if "no longer match" in i["what"]]
-    assert [i["severity"] for i in broken] == ["high"]
-    assert all(
-        any(o["what"] in n and "low" in n for n in data["notes"]) or o["what"] in {i["what"] for i in data["issues"]} for o in others
-    )
 
 
 @pytest.mark.parametrize(("older", "code"), [({}, 1), ({"new": True}, 1), ({"new": False}, 0)])

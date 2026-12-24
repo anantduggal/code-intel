@@ -161,7 +161,7 @@ def test_a_stopped_watcher_leaves_reloading_to_requests(tmp_path: Path) -> None:
     assert follower.get().rev == _current_rev(db) and loads[1][1] == threading.current_thread().name
 
 
-def test_a_revision_that_fails_to_load_keeps_the_old_one(tmp_path: Path) -> None:
+def test_a_revision_that_fails_to_load_is_replaced_by_the_next_question(tmp_path: Path) -> None:
     from code_intel.explorer.app import create_mcp_server
 
     repo = _shop(tmp_path)
@@ -176,15 +176,11 @@ def test_a_revision_that_fails_to_load_keeps_the_old_one(tmp_path: Path) -> None
     record = {"rev": "20990101T000000000000Z-broken", "sha": "", "published_at": "2099-01-01T00:00:00+00:00"}
     (db.parent / CURRENT_FILE).write_text(json.dumps(record))
 
-    assert "Cart" in _names(mcp)  # still serving the last good revision
-    assert _follower(mcp).get().rev == good and _follower(mcp).reloads == 0
-
+    assert _follower(mcp).get().rev == good and _follower(mcp).reloads == 0  # what is no question has the last good one
     repo.write("shop/cart/discount.py", DISCOUNT)
     repo.commit("add discount")
-    shutil.rmtree(store.graphs / "20990101T000000000000Z-broken")
-    (db.parent / CURRENT_FILE).write_text(json.dumps({**record, "rev": good}))
-    _build(repo, db, "--incremental")
-    assert "apply_discount" in _names(mcp)  # the next good revision is picked up
+    assert "apply_discount" in _names(mcp)
+    assert _follower(mcp).get().rev == _current_rev(db) != record["rev"]
 
 
 def test_server_on_a_legacy_layout_moves_to_the_first_revision(tmp_path: Path) -> None:

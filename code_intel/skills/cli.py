@@ -14,6 +14,8 @@ from typing import Any
 
 import click
 
+from code_intel.freshness.ask import from_the_code_as_it_is
+
 
 @click.command("sites")
 @click.argument("symbol")
@@ -31,6 +33,7 @@ import click
     help="SYMBOL is a plain word, not a graph symbol (a flag key, a config key, a name in another language)",
 )
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
+@from_the_code_as_it_is
 def sites(
     symbol: str,
     aliases: tuple[str, ...],
@@ -49,7 +52,7 @@ def sites(
     graph calls with no text match. Use it for "who calls X", before renaming or removing X, and before changing X's
     signature. SYMBOL: a name, Class.method, path:line (the def holding that line) or a node id.
     """
-    from code_intel.cli_graph.commands import _emit_json, _note, _resolve_or_exit, open_graph
+    from code_intel.cli_graph.commands import _emit_json, _resolve_or_exit, open_graph
     from code_intel.skills.report import render
     from code_intel.skills.sites import Mounts, find_sites
 
@@ -60,7 +63,6 @@ def sites(
     if as_json:
         _emit_json(result.as_dict())
         return
-    _note(db, repo, as_json)
     click.echo(render(result, include_tests=include_tests, limit=limit), nl=False)
 
 

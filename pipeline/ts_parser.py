@@ -84,29 +84,6 @@ _HOOK_NAME_RE = re.compile(r"^use[A-Z]")
 _WRAPPER_FUNCTIONS = frozenset({"memo", "forwardRef"})
 
 # ---------------------------------------------------------------------------
-# Phase 37: Layer derivation rules (ordered most specific first)
-# ---------------------------------------------------------------------------
-
-_LAYER_RULES: list[tuple[re.Pattern[str], str]] = [
-    # Module subdirectory overrides (most specific first)
-    (re.compile(r"packages/app/src/modules/[^/]+/hooks/"), "L5"),
-    (re.compile(r"packages/app/src/modules/[^/]+/redux/"), "L4"),
-    (re.compile(r"packages/app/src/modules/[^/]+/selector/"), "L4"),
-    (re.compile(r"packages/app/src/modules/[^/]+/utils/"), "L1"),
-    # Top-level directories
-    (re.compile(r"packages/app/src/types/"), "L0"),
-    (re.compile(r"packages/app/src/(utils|helpers|constants|featureflags|const)/"), "L1"),
-    (re.compile(r"packages/app/src/(components|components-ui)/"), "L2"),
-    (re.compile(r"packages/app/src/(api|services)/"), "L3"),
-    (re.compile(r"packages/app/src/redux/"), "L4"),
-    (re.compile(r"packages/app/src/(hooks|contexts)/"), "L5"),
-    (re.compile(r"packages/app/src/(modules|business|layout|wrappers|voice|monetization|labs)/"), "L6"),
-    (re.compile(r"packages/app/src/pages/"), "L7"),
-    (re.compile(r"packages/app/src/routes/"), "L8"),
-]
-
-
-# ---------------------------------------------------------------------------
 # Phase 37: Helper functions for Component/Hook classification
 # ---------------------------------------------------------------------------
 
@@ -206,22 +183,6 @@ def _find_inner_function(args_node: Any) -> Any | None:
             return child
 
     return None
-
-
-def _derive_layer(file_path: str) -> str | None:
-    """Derive architecture layer (L0-L8) from frontend/ file path."""
-    rel = file_path.removeprefix("frontend/")
-    for pattern, layer in _LAYER_RULES:
-        if pattern.search(rel):
-            return layer
-    return None
-
-
-def _add_layer_metadata(metadata: dict[str, Any], file_path: str) -> None:
-    """Add layer metadata to a node's metadata dict if derivable."""
-    layer = _derive_layer(file_path)
-    if layer is not None:
-        metadata["layer"] = layer
 
 
 # ---------------------------------------------------------------------------
@@ -534,7 +495,6 @@ def _holder(node: Any, at: dict[tuple[int | None, str], Node]) -> tuple[bool, No
 
 def _nested_function(node: Any, function: Any, name: str, qual: str, source: bytes, file_path: str, meta: dict[str, Any]) -> Node:
     params = function.child_by_field_name("parameters") or function.child_by_field_name("parameter")
-    _add_layer_metadata(meta, file_path)
     return Node(
         id=f"{file_path}:{qual}:{NodeKind.FUNCTION}",
         name=name,
@@ -581,7 +541,6 @@ def _build_function_node(
         kind = NodeKind.FUNCTION
 
     metadata = dict(meta_base)
-    _add_layer_metadata(metadata, file_path)
 
     return Node(
         id=f"{file_path}:{name}:{kind}",
@@ -617,7 +576,8 @@ def _build_class_node(
     qname = f"{file_path}:{cls_name}"
 
     metadata = dict(meta_base)
-    _add_layer_metadata(metadata, file_path)
+    if any(clause.type == "extends_clause" for child in cls_node.named_children for clause in child.named_children):
+        metadata["has_base"] = True
 
     cls_node_obj = Node(
         id=f"{file_path}:{cls_name}:{NodeKind.CLASS}",
@@ -681,7 +641,8 @@ def _build_method_node(
 
     method_meta = dict(meta_base)
     method_meta["is_static"] = is_static
-    _add_layer_metadata(method_meta, file_path)
+    if name_node.type == "private_property_identifier" or any(c.type == "accessibility_modifier" and c.text == b"private" for c in method_node.children):
+        method_meta["private"] = True  # only the class itself can use it
 
     return Node(
         id=f"{file_path}:{qualified_method_name}:{NodeKind.METHOD}",
@@ -728,7 +689,6 @@ def _build_interface_node(
     qname = f"{file_path}:{name}"
 
     metadata = dict(meta_base)
-    _add_layer_metadata(metadata, file_path)
 
     return Node(
         id=f"{file_path}:{name}:{NodeKind.INTERFACE}",
@@ -761,7 +721,6 @@ def _build_type_alias_node(
     qname = f"{file_path}:{name}"
 
     metadata = dict(meta_base)
-    _add_layer_metadata(metadata, file_path)
 
     return Node(
         id=f"{file_path}:{name}:{NodeKind.TYPE_ALIAS}",
@@ -794,7 +753,6 @@ def _build_enum_node(
     qname = f"{file_path}:{name}"
 
     metadata = dict(meta_base)
-    _add_layer_metadata(metadata, file_path)
 
     return Node(
         id=f"{file_path}:{name}:{NodeKind.ENUM}",
@@ -852,7 +810,6 @@ def _handle_lexical_declaration(
                 kind = NodeKind.FUNCTION
 
             metadata = dict(meta_base)
-            _add_layer_metadata(metadata, file_path)
 
             func_node = Node(
                 id=f"{file_path}:{name}:{kind}",
@@ -903,7 +860,6 @@ def _handle_lexical_declaration(
 
                 metadata = dict(meta_base)
                 metadata["wrapper"] = wrapper_name
-                _add_layer_metadata(metadata, file_path)
 
                 new_node = Node(
                     id=f"{file_path}:{name}:{kind}",
@@ -940,7 +896,6 @@ def _handle_lexical_declaration(
             qname = f"{file_path}:{name}"
 
             metadata = dict(meta_base)
-            _add_layer_metadata(metadata, file_path)
 
             const_node = Node(
                 id=f"{file_path}:{name}:{NodeKind.CONSTANT}",

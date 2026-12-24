@@ -20,9 +20,10 @@ and the exported functions of ``"use server"`` modules (server actions, which fo
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import PurePosixPath
 
+from pipeline.docker_copies import copied_places
 from pipeline.frameworks import routes, tsast
 from pipeline.frameworks.base import BaseFrameworkPlugin, EndpointHit
 from pipeline.frameworks.context import FrameworkCtx
@@ -57,6 +58,7 @@ _FRAMEWORK_EXPORTS = {
     "experimental_ppr",
     "config",
     "middleware",
+    "proxy",  # what middleware is called since Next.js 16: https://nextjs.org/docs/messages/middleware-to-proxy
     "register",
     "onRequestError",
     "size",
@@ -208,32 +210,48 @@ class NextPlugin(BaseFrameworkPlugin):
             if node is not None:
                 roots.setdefault(node.id, f"alive_framework: {self.id}: {why}")
 
-        routed = {fp: (kind, stem) for fp, kind, _p, stem in self._route_files(ctx)}
+        copied = {
+            f"{mount}{file}": {f"{mount}{place}" for place in places}
+            for mount, root in ctx.roots
+            for file, places in copied_places(root).items()
+        }
         for base, routers in self._apps(ctx).items():
             for fp in ctx.files(LANG):
-                if not fp.startswith(_join(base, "")):
-                    continue
-                kind, stem = routed.get(fp, (None, PurePosixPath(fp).name.rsplit(".", 1)[0]))
+                stem = next((s for place in (fp, *sorted(copied.get(fp, ()))) if (s := self._called_by_place(place, base, routers))), None)
+                actions = fp.startswith(_join(base, "")) and self._use_server(ctx, fp)
+                if stem is None and not actions:
+                    continue  # nearly every file: its exports are not read
                 info = idx.module(fp)
-                in_app = "app" in routers and fp.startswith(routers["app"] + "/")
-                rel_base = fp[len(_join(base, "")) :]
-                top_level = rel_base.count("/") == 0 or (rel_base.startswith("src/") and rel_base.count("/") == 1)
-                special = (
-                    kind in ("pages", "pages-special")
-                    or (in_app and (stem in _APP_FILES or stem in _METADATA_FILES or stem == "route"))
-                    or (top_level and stem in ("middleware", "instrumentation", "instrumentation-client"))
-                )
-                if special:
+                if stem is not None:
                     dflt = self._default_export(ctx, fp)
                     if dflt is not None:
                         roots.setdefault(dflt.id, f"alive_framework: {self.id}: default export of {stem}")
                     for exported, local in info.named_exports.items():
                         if exported in _FRAMEWORK_EXPORTS or (stem == "route" and exported in _VERBS):
                             keep(fp, local, f"{exported} export of {stem}")
-                if self._use_server(ctx, fp):
+                if actions:
                     for local in info.named_exports.values():
                         keep(fp, local, 'server action (exported from a "use server" module)')
         return roots
+
+    @staticmethod
+    def _called_by_place(place: str, base: str, routers: Mapping[str, str]) -> str | None:
+        """The name of a file that Next.js calls because of where it stands; None for any other."""
+        if not place.startswith(_join(base, "")) or not place.endswith(_PAGE_EXT):
+            return None
+        stem = PurePosixPath(place).name.rsplit(".", 1)[0]
+        below = place[len(_join(base, "")) :]
+        top_level = "/" not in below or (below.startswith("src/") and below.count("/") == 1)
+        called = (
+            ("pages" in routers and place.startswith(routers["pages"] + "/"))
+            or (
+                "app" in routers
+                and place.startswith(routers["app"] + "/")
+                and (stem in _APP_FILES or stem in _METADATA_FILES or stem == "route")
+            )
+            or (top_level and stem in ("middleware", "proxy", "instrumentation", "instrumentation-client"))
+        )
+        return stem if called else None
 
     @staticmethod
     def _use_server(ctx: FrameworkCtx, fp: str) -> bool:

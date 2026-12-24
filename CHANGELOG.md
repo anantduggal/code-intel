@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **Python: a call on what a pytest fixture gives has a link.** In `def test_total(cart): cart.total()` the call now leads to `Cart.total`
+  when the fixture `cart` returns or yields a `Cart`. The fixture is the one that pytest finds: in the class, in the file, in the nearest
+  `conftest.py`. So `impact` and `callers` name tests that they missed. Existing graphs are rebuilt once.
 - **`code-intel review` holds a call against what it reaches now.** Change one import line, so that `price` comes from another
   module, or take a method from a class whose base has one of that name, and each call that no longer fits its arguments is
   reported, also in files the change does not touch. Until now only calls on changed lines, and those of a definition that itself
@@ -244,6 +247,59 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer calls the exports of a TypeScript or JavaScript module dead when other code takes the
+  module as a whole:** `import * as schema from "./schema"` and `drizzle(db, { schema })`, `Object.values(all)`,
+  `all[key]`, `{ ...all }`, `Object.values(await import("./x"))`, also through an index with `export * from`. And a
+  function that is only exported by a line of its own, `export { total }`, and that no other code names is listed
+  again. A member name written with an escape (`cart["t\u006ftal"]`) counts as that name.
+- **`code-intel dead` no longer names the Rust functions that a macro hands out of the crate.** Tauri commands, what PyO3, napi-rs, wasm-bindgen
+  and UniFFI export, the Rust side of a cxx bridge, Anchor instructions, and the resolvers and handlers of async-graphql, zbus and
+  poem-openapi are called from JavaScript, Python, C++ or by a framework, so no Rust code calls them, and they were listed as confirmed
+  dead: 102 of the 136 in Tauri's own plug-ins, 758 of the 850 in napi-rs. The macro is known by the crate that it comes from. A function with a macro
+  that code-intel does not know is listed under "possibly dead", with the macro as the reason; `#[tracing::instrument]` and others that leave
+  the function to the crate change nothing.
+- **TypeScript and JavaScript: what an npm package gives its users is not called dead.** A method of an exported class that nothing in the
+  repository calls was "confirmed dead", though whoever installs the package calls it. What can be reached from the entries of a
+  `package.json` (`exports`, `main`, `module`, `types`) is alive now, also where these name compiled files that are not in the
+  repository, and so are the members of each class that such a package makes objects of, but for the private ones. A `"private": true`
+  package gives nobody anything, and what no entry leads to is judged as before.
+- **The explorer's browser tests open no window on a Mac.** Run with another `HOME`, their Chrome asked for a keychain that is not
+  there, a macOS window came up for each one, and the tests waited for it until they gave up.
+- **`code-intel dead` no longer calls the `proxy.ts` of a Next.js 16 app dead.** Next.js runs it for the requests that its `config`
+  selects, as it ran `middleware.ts` before the file was renamed. A file that a Dockerfile copies to a place where Next.js looks
+  (`COPY docker/proxy.ts ./src`) counts as standing there, and so do pages, layouts and routes that are copied in.
+- **A request whose options may change after they were written is no longer linked as certain:** with `const init = { headers }` and
+  `init.method = "POST"` below it, `fetch("/items", init)` was linked to the route for GET. Now both routes are possible. The same goes for
+  options, base addresses and paths in an object that is handed to another function.
+- **`code-intel dead` no longer calls TypeScript and JavaScript code dead that is used without a call:** a function
+  that is passed on, put in an object, exported by name or written as a tag, a member that is read
+  (`module.operations` after an `import()` of a computed path), a getter, an override that its base calls, a default
+  export that another file imports under a name of its own. "Confirmed" promised that no other code names the symbol,
+  and for these languages nobody had looked. Existing graphs are built once more, by the next build or update.
+- **A TypeScript or JavaScript function that calls itself is no longer linked to another one of the same name.** In `const use = function f(n) { return f(n - 1) }` the
+  call led to a different `f` of the file, as certain. The same held for a class written as a value, and for what a `namespace` exports: inside it, its own
+  `f` is meant and not the one around it. Existing graphs are rebuilt once.
+- **A TypeScript or JavaScript field that a class sets more than once stands for each value.** With `this.store = new Shop()` in the
+  constructor and `this.store = new Order()` in a method, `this.store.save()` was linked to `Shop.save`, for certain; both are
+  possible links now. A field that only another method sets had no link and has one, and in `this.store = store` the parameter
+  counts, not a `store` of the file. Existing graphs are rebuilt once.
+- **Rust callers now name the file that invokes a macro in a module, trait or impl.**
+  The file appears once per macro, however many times it invokes that macro. An export
+  from another crate needs an import before an unqualified call can reach it.
+- **The explorer's dead-code list names everything that it counts.** Over the whole graph it listed only communities of three and more,
+  so in a small project it said "2 confirmed dead" above an empty list, and it stopped at 200 communities. What is in no such community
+  is listed by name now, with its file, line and reason, and a click selects it.
+- **`code-intel explore` shows all of the graph on its first view.** A small project opened on an empty sky and "No communities in this
+  graph yet. Run `code-intel build` first", though it had just been built: only communities of three and more were drawn. What is in
+  none of them is drawn now, too, by name with its file and calls, or as the files or folders that hold it when there are more than 80.
+  A graph without a function or class says what the build looked at and why nothing came of it.
+- **Communities and TypeScript nodes no longer depend on one project's folder names.** A community of files below a folder
+  named `example/services` was named without it, and so missed the description in that folder's AGENTS.md. TypeScript
+  nodes below `packages/app/src` carried a `layer` (L0 to L8), of which only the search text of components and hooks
+  took a word such as `L5`; it is gone. Existing graphs are rebuilt once, by the next build or update.
+- **Python with the type checker: one that was killed takes no link away for good.** A checker that the system ended while it worked, or a full
+  disk, left links out without a word or stopped the build, and they stayed away until somebody edited a Python file. Now the next command asks
+  it again, also when nothing was edited.
 - **A call through a variable leads to what the variable holds at that place.** After `run = first`, `run()`, `run = second`, `run()` both
   calls were linked to `second`, with certainty, and `first` had no caller. Each call has its own link now. Where a branch, a loop or a
   parameter leaves several choices, there is a link to each function that is named there, marked as possible. And a name that a `match`, a
@@ -628,12 +684,50 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel review --description FILE` leaves out what the author names and accepts.** Once the review has found its issues, the model
+  is asked for each whether the pull request's text names this very consequence and accepts it. Such an issue stands under "Left out", with
+  its grade and the author's words, and the first line counts it. The search itself never reads the text, so it finds the same with and
+  without it, unless a prompt of your own has `{description}` in it. A review by Codex alone stays one with `--description`, and so it no
+  longer checks the text against the graph; with `--reach` it does. Where the text and the change do not agree, the text and markdown output
+  say so now, as the JSON did.
+- **An agent's answer is for the code as it is now.** Every tool call of the MCP server and every request of the explorer compares the
+  graph with the files first, committed or not, and has it updated when they differ. They answered from the last build before,
+  and did not say so. An answer waits for edits in Python, TypeScript and JavaScript. After an edit in another language, where an
+  update takes long, it comes from the last build as before, and ends with a line that names the changed file.
+  - A server starts in a project without a graph, as in a new worktree; the first question builds it.
+  - The resource `repo://staleness` is gone, and `code-intel setup` no longer tells agents to rebuild the graph.
+- **An answer on the command line is for the code as it is now.** `callers`, `impact`, `prepush` and every other question compare the
+  graph with your files first, saved or committed, and update it when they differ. They answered from the last build before, with
+  a note at most. A project without a graph gets its first one at the first question, in `~/.cache/code-intel`. This holds for several `[[repos]]` too.
+  - It waits for edits in Python, TypeScript and JavaScript. After an edit in Go, Rust, Java, Kotlin, C or C++, where an update takes
+    long, it answers from the last build as before and names the changed file; `code-intel build --incremental` brings it in. With
+    several `[[repos]]` it does so for all of them as soon as one has such a language.
+  - `build --wait` waits for a build that runs, instead of ending with exit code 3. A build keeps its options beside the graph.
+  - `plan --json` has no `staleness` any more, as there is nothing to say there.
+- **The license is MIT + NO CLAUDE (MITNC-1.0) now:** free for everyone except Anthropic. You can use code-intel with any
+  agent you like, Claude Code included. What was published before this change stays under MIT, and third-party parts keep
+  their own licenses.
+- **A Next.js project's graph is updated faster.** Each build and each update parsed every TypeScript file once more to see what it exports,
+  though only pages, routes and modules of server actions matter to Next.js. Now only those are read.
+- **`code-intel review` without a range reviews all that a pull request of your branch would hold**: its commits since it left
+  the branch it goes to, and the staged, unstaged and new work. It used to see the uncommitted work alone, so after a commit
+  there was nothing to review; `code-intel review HEAD` still does that. It finds the other branch in git (what `gh pr create`
+  was told, the branch yours follows, the default branch of the remote), or you name it with `--base`; `prepush` finds it the
+  same way. What is compared is said before a model is asked, and in the first line of the output.
+- **A review by Claude shows two remarks as one when they report the same failure, and only then.** It asks twice, and showed two remarks as
+  one that stood within two lines of each other, two different problems, too. Now the model that checks the remarks says which report the
+  same failure with the same cause. The graver one keeps its words, and what the other says stands under it (`also`). On 24 reviews of open
+  source projects it put 77 pairs together; two readers found the same failure in 75, half the same in 2 and two problems in none. Without a
+  checker only the same words of the same place are one.
+- **Python: a type checker that dies in a project every time no longer makes each update a full build.** `code-intel build --incremental` asks it
+  once, alone. When it answers, its links are back. When not, the update reads the edited files alone. Only with `CODE_INTEL_CHECKER=1`.
 - **A review with Codex finds more in long changes.** It walks the changed functions, the riskiest first and at most eight. For
   each of these it is now asked to name every kind of input, state and order that can reach it before it judges, and then every
   way the change breaks it for these. Together with the severity that every issue now has, on 36 changes of 200 lines or more from
   open source projects, one review each, it named 196 different real problems of the change where the question before named 161.
   There is a fifth more to read: of 354 remarks (295 before) 31 were wrong (26), 53 right but harmless (48), and 68 about older
-  problems (57). A long change takes about 13 seconds longer, and a review costs 7 % more.
+  problems (57). A long change takes about 15 seconds longer (the middle of the 35 of the 36 that were
+  answered both times) and costs 9 % more; over all 48 changes, the short ones with them, a review costs 7 % more.
 - **Every issue of `code-intel review` says how severe it is, and the worst come first.** High: a wrong result
   without a word, a crash, lost data or a security hole, in an ordinary use. Medium: one of these in a special but real use,
   or an error message, a refused valid input or a clear slowdown in an ordinary one. Low: the rest. Each issue is shown whole.

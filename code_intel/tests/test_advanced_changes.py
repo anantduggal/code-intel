@@ -259,7 +259,7 @@ def test_the_cli_and_the_mcp_tool_give_the_answer_the_function_gives(shop):
     adapter, repo, db, _ = shop
     text = format_changes(changes(adapter, "cart_total", "v1", repo=repo))
     cli = CliRunner().invoke(changes_cmd, ["cart_total", "--since", "v1", "--db", str(db), "--repo", str(repo)])
-    assert (cli.exit_code, cli.output) == (0, text + "\n")
+    assert (cli.exit_code, cli.stdout) == (0, text + "\n")
     bad = CliRunner().invoke(changes_cmd, ["cart_total", "--since", "v9", "--db", str(db), "--repo", str(repo)])
     assert bad.exit_code == 2
 
