@@ -1204,6 +1204,12 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The graph is in one file, `graph.db`.** `graph.pickle`, a second copy of it that every update read and wrote whole, is gone.
+  An update reads the graph from the database and changes the rows that differ. A pickle can name any function and have it
+  called when it is read; nothing in `.code-intel` can now.
+  - Your next build builds the graph once in full.
+  - For code that imports it: `code_intel.graph_diff.load_graph` reads a stored graph; `KnowledgeGraph.serialize` and
+    `deserialize` are gone. The manifest has no `symbol_names` and no `pickle_checksum`.
 - **An answer about a Go field, constant, variable or type knows where in the line the name stands.** `t.count + t.count` are two uses, and a word beside it that only
   looks the same is no longer left for you to check. A place where a value gets into a field without its name, `Till{4}` or `Till(other)`, says that.
 - **The tests of a pull request run on five machines at once.** One job divides the test files by the seconds that they took in an
