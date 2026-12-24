@@ -110,6 +110,16 @@ Every line in the project's files that names `add_item`, as they are now, is abo
 no more. A use under another name is not in the text.
 ```
 
+Where a class builds one of its own (`Node(..)` in a method of `Node`, `cls(..)`, `new this.constructor(..)`, `Leaf{..}`,
+`Self::new(..)`), a line above the tables says so. These places are no callers and in no number, but who changes how the class
+is built has to change them, too. `--json` has the members and their places under `own_uses`, and `impact` the places in its line "Inside itself":
+
+```console
+$ code-intel callers _IncludedRouter
+Callers of Class fastapi.routing:_IncludedRouter  fastapi/routing.py:1722
+In the class itself: 2 lines, 1753, 1787
+```
+
 `impact` follows dependents to the end: who calls a caller, and who calls that one. `--depth` stops it earlier. The
 package's `__init__.py` imports `quick_buy`, so it is two hops away, at 0.80 × 0.9 for the import. The two callers
 **use it directly**; the import is only **likely affected**. "Whole" stands there only when nobody can be missing. Else the answer

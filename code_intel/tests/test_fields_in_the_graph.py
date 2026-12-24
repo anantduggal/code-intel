@@ -17,7 +17,7 @@ from code_intel.freshness.refresh import cascade_files
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.resolve import _named, resolve_symbol
 from code_intel.mcp.serving import serving_graph
-from code_intel.mcp.tools.context import _query_outgoing_edges
+from code_intel.mcp.tools.context import _query_outgoing_edges, format_context
 from code_intel.models import Edge, Node
 from code_intel.tests.differential import load
 from code_intel.tests.test_skills_sites_languages import committed_repo
@@ -143,6 +143,13 @@ def test_a_field_moves_with_its_class(built: tuple[Path, Path]) -> None:
     about = {node.id: node.metadata or {} for node in whole.graph.iter_nodes()}
     assert about["apps/shop/shop.py:Till.total:Field"]["owner"] == f"apps/shop/{TILL}"
     assert about["apps/shop/a.rs:new:Function"]["owner"] == "Till"
+
+
+def test_the_context_of_a_field_names_who_sets_and_who_reads_it(built: tuple[Path, Path]) -> None:
+    with GraphStore(built[1]) as store:
+        store.init_db(read_only=True)
+        said = format_context("shop.py:Till.total:Field", store, "", include=["callers"])
+    assert re.search(r"Set by.*\n.*Till\.pay", said) and re.search(r"Read by.*\n.*check", said), said
 
 
 def test_the_context_of_a_function_lists_no_fields(built: tuple[Path, Path]) -> None:

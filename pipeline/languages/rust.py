@@ -32,7 +32,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import MAKES_SELF, EdgeType, NodeKind
 from code_intel.dispatch import DISPATCHES, OTHERS_FIT
 from code_intel.models import Edge, Node
 from pipeline import repo_files
@@ -60,6 +60,8 @@ _MACRO_EXPORT = re.compile(r"macro_export\b")
 _PROC_MACRO = re.compile(r"proc_macro(?:(_attribute)|_derive\s*\(\s*(\w+)\b.*\))?\s*\Z", re.DOTALL)
 _TEST_ATTRS = re.compile(r"^(?:[\w:]+::)?(?:test|bench|rstest|test_case|quickcheck)\b")
 _SOURCE_CAP = 4000
+#: The types of Rust's prelude that hold a value of another type, each as its owner (https://doc.rust-lang.org/std/prelude/#prelude-contents).
+_OWNS = frozenset({"Option", "Result", "Box", "Vec"})
 
 # item node type -> (NodeKind, internal kind)
 _TYPE_ITEMS = {
@@ -1633,6 +1635,24 @@ class _Emitter:
         meta = {k: True for k in ("unsafe", "const", "extern") if k in words}
         return "async" in words, meta
 
+    def _gives_a_new_one(self, decl, names: set[str]) -> bool:
+        """Whether a function gives one of *names* by value, alone or in what owns it (``Option<Self>``, ``(Self, Error)``). Of another
+        holder (``Arc<Self>``, ``MutexGuard<Self>``) its type does not say whether what it holds was there before, so it is none."""
+        ret = decl.child_by_field_name("return_type")
+        todo = [ret] if ret is not None else []
+        while todo:
+            node = todo.pop()
+            of = node.child_by_field_name("type") if node.type == "generic_type" else node
+            if of is not None and of.type == "type_identifier" and self.t(of) in names:
+                return True
+            if node.type == "tuple_type":
+                todo += node.named_children
+            elif node.type == "array_type":
+                todo += node.children_by_field_name("element")
+            elif node.type == "generic_type" and of is not None and self.t(of).rsplit("::", 1)[-1] in _OWNS:
+                todo += getattr(node.child_by_field_name("type_arguments"), "named_children", [])
+        return False
+
     def _params(self, decl) -> str | None:
         p = decl.child_by_field_name("parameters")
         return self.t(p) if p is not None else None
@@ -2082,6 +2102,8 @@ class _Emitter:
                     meta["trait"] = trait
                 has_self = params is not None and re.match(r"\(\s*(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b", params)
                 meta["associated"] = not has_self
+                if not has_self and reader._gives_a_new_one(signature, {"Self", owner}):
+                    meta[MAKES_SELF] = True
                 item = Item(name, "method", "", module, owner=owner,
                             trait=(trait.split("<", 1)[0].rsplit(".", 1)[-1] if trait else None))
                 node = self._add(kind=NodeKind.METHOD, symbol=f"{sym_owner}.{name}", name=name,

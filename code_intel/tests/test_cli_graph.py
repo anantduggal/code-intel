@@ -297,7 +297,7 @@ def test_a_path_with_brackets_is_printed_as_it_is(rich: bool, monkeypatch: pytes
     page, user = "app/[slug]/page.ts", "app/[bold]/use.ts"
     symbol = {"id": f"{page}:page:Function", "name": "page", "kind": "Function", "file_path": page, "start_line": 3}
     row = {**symbol, "id": f"{user}:use:Function", "name": "use", "file_path": user, "confidence": 1.0, "via": "CALLS", "target": "page"}
-    render.render_callers(render.Out(), {"symbol": symbol, "callers": [row], "count": 1, "may_call": 0, "references": []}, 20)
+    render.render_callers(render.Out(), {"symbol": symbol, "callers": [row], "count": 1, "may_call": 0, "references": [], "own_uses": []}, 20)
     render.Out().table("Uses of [slug]", ["where"], [[user]])
     counts = {"changed": 1, "files": 1, "affected": 1, "will_break": 1, "may_not_fit": 0, "uses_it": 0, "likely_affected": 0, "may_need_testing": 0, "outside_callers": 0}
     changed = {**symbol, "change": "modified", "lines_changed": 2, "callers": 1}

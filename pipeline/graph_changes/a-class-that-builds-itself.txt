@@ -1,0 +1,1 @@
+A class says where its own code builds one (`built`, `makes_self`), and `new this(..)`, `type(self)(..)` are links to the class.

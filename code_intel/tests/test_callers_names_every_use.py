@@ -82,18 +82,16 @@ def test_a_class_with_what_calls_its_methods_and_who_names_it(shop: Path) -> Non
     """Who makes one comes before who only calls a method, so that these never take its room."""
     assert (
         _tool(shop, "Mail")
-        == """## Callers of Mail [lib.py:1], its methods included: 5
+        == """## Callers of Mail [lib.py:1], its methods included: 4
 
-1. Mail.copy [lib.py:8] (Method)
+1. make [use.py:8] (Function)
    9 | return Mail()
-2. make [use.py:8] (Function)
-   9 | return Mail()
-3. post [use.py:12] (Function), calls `Mail`, `send`
+2. post [use.py:12] (Function), calls `Mail`, `send`
    13 | mail = Mail()
    14 | return mail.send()
-4. first [about.py:4] (Function), calls `send`
+3. first [about.py:4] (Function), calls `send`
    5 | return Mail.send(m)
-5. ship [use.py:4] (Function), calls `send`
+4. ship [use.py:4] (Function), calls `send`
    5 | return m.send()
 
 3 refer to it in other ways: 2 import it, 1 uses it as a type
@@ -103,6 +101,10 @@ def test_a_class_with_what_calls_its_methods_and_who_names_it(shop: Path) -> Non
    1 | from lib import Mail, price
 - ship [use.py:4] (Function), uses it as a type
    4 | def ship(m: Mail):
+
+In the class itself: 1 line, 9
+- Mail.copy [lib.py:8] (Method)
+   9 | return Mail()
 
 For the lines that name one of its methods ask with that method.
 

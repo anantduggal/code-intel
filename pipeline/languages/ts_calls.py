@@ -32,7 +32,7 @@ from typing import Any, Literal, NamedTuple, NotRequired, TypedDict, overload
 
 from tree_sitter import Node
 
-from code_intel.constants import ASKED_OF_SETTINGS, BASE_ASKED, BASES_GIVEN, GIVEN, LOADS, MAY_RUN, EdgeType, NodeKind
+from code_intel.constants import ASKED_OF_SETTINGS, BASE_ASKED, BASES_GIVEN, BUILT, GIVEN, LOADS, MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
 from code_intel.models import Node as GraphNode
@@ -349,6 +349,7 @@ class TsCallTracer:
         self.reads: dict[tuple[str, tuple[str, str]], list[_Read]] = defaultdict(list)
         self.walked: set[str] = set()
         self.called: dict[tuple[str, str], list[Place]] = defaultdict(list)  # (caller, what it calls, renders or uses as a hook) -> where
+        self.own_built: dict[str, set[tuple[int, int]]] = {}  # class -> the places where a field of its own builds one
         self.used: list[tuple[_Place, str, str]] = []  # (where, user, symbol): a constant whose name a call uses, a function that is named
         for e in graph.iter_edges():
             if e.type in (EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK) and e.source_id.startswith("frontend/"):
@@ -2008,6 +2009,9 @@ class TsCallTracer:
         added += self._link_module_values()
         self._link_constructors()
         link_given_bases(self.graph, self.bases_given, files)
+        for class_id, places in self.own_built.items():
+            if (node := self.graph.get_node(class_id)) is not None:
+                node.metadata = {**(node.metadata or {}), BUILT: [line for line, _ in sorted(places)]}
         link_dispatch(self.graph)
         again = self.given.finish()
         asked = {path: [[*question, answer] for question, answer in sorted(those.items())] for path, those in self._asked.items()}
@@ -3130,6 +3134,8 @@ class _Walker:
                 metadata = {"resolution_tier": tier, **place, "call_kind": kind, "language": "typescript"}
                 self.edges.append(Edge(source_id=caller, target_id=name, type=etype, metadata=metadata))
         if caller == target:
+            if kind == "new":  # ``static readonly ZERO = new Vec(0)``
+                self.tr.own_built.setdefault(target, set()).add((site.start_point[0] + 1, site.start_point[1]))
             return
         self.tr.called[caller, target] += places_of(place)
         conf = 0.8 if tier == "receiver_method" else 1.0
@@ -4696,6 +4702,8 @@ class _Walker:
         if c is not None and c.node_id is not None:
             self.edge(node, made, c.node_id, self._tier(c.module), "new")
             self.fields.made(node, c, _arguments(node))
+        elif c is None and (own := self.own_class(made)) is not None:
+            self.edge(node, made, own.node_id, "receiver_method", "new")
         elif c is None:
             self.tr.requests.new(self, node, _arguments(node))
             self.tr.given.outside(self, node, _arguments(node))
@@ -4703,6 +4711,20 @@ class _Walker:
             component = self.tr.graph.get_node(target) if target is not None else None
             if component is not None and component.kind == NodeKind.COMPONENT:
                 self.edge(node, made, target, tier, "new")  # ``new App({ target })``, as a Svelte app is started
+
+    def own_class(self, made: Any) -> ClassInfo | None:
+        """The class that ``new this(..)`` in a static member and ``new x.constructor(..)`` build: that of the object, which can
+        be one that extends it."""
+        if made is None:
+            return None
+        if made.type == "this":
+            of, side = made, "static"  # the class itself, and not an object of it
+        elif made.type == "member_expression" and _text(made.child_by_field_name("property")) == "constructor":
+            of, side = made.child_by_field_name("object"), "class"
+        else:
+            return None
+        ty = self.infer(of)
+        return ty[1] if ty is not None and ty[0] == side else None
 
     def link_possible(self) -> None:
         """One uncertain link to each method a call may run."""

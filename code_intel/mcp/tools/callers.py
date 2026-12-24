@@ -17,6 +17,7 @@ from code_intel.mcp.formatting import doubtful_lines, format_symbol_ref, qualifi
 from code_intel.mcp.room import Place, Room
 from code_intel.mcp.tools.asked_by_text import Asked, asking_lines
 from code_intel.mcp.tools.impact import _seed_members, how_called, only_shape
+from code_intel.mcp.tools.own_uses import outside_of, own_uses, own_uses_line
 from code_intel.mcp.tools.users import users_of
 from code_intel.models import is_aside, is_unnamed
 from code_intel.skills.beside import Home, by_form
@@ -155,6 +156,7 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
     users = {i: users_of(adapter, i, _seed_members(adapter, i)) for i in nodes}
     explained = [
         {(row["file_path"], line) for i in same for rows in users[i] for row in rows for line, *_ in row["places"]}
+        | {(row["file_path"], line) for i in same for row in own_uses(adapter, i) for line, *_ in row["called_at"]}
         for same in of_name.values()
     ]
     texts = _InText.of_each([(same, [nodes[i] for i in same]) for same in of_name.values()], source, store, explained)
@@ -226,14 +228,16 @@ def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> I
 def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, room: Room) -> tuple[list[str], set[Place]]:
     """The users of one symbol under their heading, and where they use it."""
     target, members = adapter.find_node(node_id), _seed_members(adapter, node_id)
-    running, others = (_by_user(rows, node_id) for rows in users_of(adapter, node_id, members))
+    built = own_uses(adapter, node_id)
+    running, others = (_by_user(rows, node_id) for rows in users_of(adapter, node_id, members, built))
     shape = only_shape(
         adapter, {rows[0]["id"]: dict(row["targets"]) for rows in others for row in rows if row["via"] in ("REFERENCES", "USES_TYPE")}
     )
     for row in (row for rows in others for row in rows if row["via"] in ("REFERENCES", "USES_TYPE")):
         if all((row["id"], target) in shape for target in row["targets"]):
             row["via"] = "SHAPE"
-    code = source.lines_of({rows[0]["file_path"] for rows in [*running, *others]}) if source is not None else {}
+    own: list[Rows] = [[{**row, "via": "CALLS", "places": row["called_at"], "targets": {node_id: row}}] for row in built]
+    code = source.lines_of({rows[0]["file_path"] for rows in [*running, *others, *own]}) if source is not None else {}
     _place_imports(others, text)
     moved = _take_moved(running, others, text, code, source) if source is not None and text.name else []
     start = target[4] if len(target) > 4 and isinstance(target[4], int) else None
@@ -246,14 +250,21 @@ def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, roo
         count = f"{len(running)}, {may_call} of them only may call it" if may_call else f"{len(running)}"
         lines = [f"## Callers of {ref}{inside}: {count}\n"]
     if not running and not moved and not aside:
+        there = outside_of(node_id, bool(own))
         lines.append(
-            "The graph has no call of it." if text.name else "No calls to it were found in the indexed code (dynamic calls are not seen)."
+            f"The graph has no call of it{there}."
+            if text.name
+            else f"No calls to it were found{there} in the indexed code (dynamic calls are not seen)."
         )
     room.left -= sum(map(len, lines))
     lines += room.show(((f"{n}. {_user(rows, node_id, code)}", _places(rows)) for n, rows in enumerate(running, 1)), "callers")
     if others:
         lines.append(_other_ways(others))
         lines += room.show(((f"- {_user(rows, node_id, code)}", _places(rows)) for rows in others), "callers")
+    if own:  # after those from outside: a class with many builders must not take their room
+        lines.append(f"\n{own_uses_line(node_id, [row for rows in own for row in rows])}")
+        room.left -= len(lines[-1])
+        lines += room.show(((f"- {_user(rows, node_id, code)}", _places(rows)) for rows in own), "callers")
     if moved:
         lines.append(
             f"\n{len(moved)} use{'s' if len(moved) > 1 else ''} of the last build at a line that does not name it now, in a file edited since "
@@ -265,7 +276,7 @@ def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, roo
         lines.append(
             f"\nWho makes one names the class: for every line that does, ask with `{qualified_name_of(node_id).rpartition('.')[0]}`."
         )
-    return lines, {place for rows in [*running, *others] for place in _places(rows)}
+    return lines, {place for rows in [*running, *others, *own] for place in _places(rows)}
 
 
 def _how_many(users: list[Rows], via: str, does: str) -> str:

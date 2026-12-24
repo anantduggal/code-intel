@@ -22,6 +22,7 @@ from code_intel.mcp.tools.impact import (
     rank_impact_files,
     who_reaches,
 )
+from code_intel.mcp.tools.own_uses import own_uses
 from code_intel.mcp.tools.users import users_of
 
 if TYPE_CHECKING:
@@ -115,10 +116,11 @@ def _whys(adapter: Any, targets: list[str]) -> dict[tuple[str, str], str]:
 def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
     """Its direct dependents (for a class, also those of its methods): ``callers``, what runs it (``may_call`` of their ``count`` only may),
     or sets or reads a field, and ``references``, what refers to it (passes it on, extends, imports or type-references it): of what runs it,
-    too, only where that has a place of its own."""
+    too, only where that has a place of its own. ``own_uses``: where the class builds one of its own."""
     seed = node_info(adapter, node_id)
     members = _seed_members(adapter, node_id)
-    running, others = users_of(adapter, node_id, members)
+    own = own_uses(adapter, node_id)
+    running, others = users_of(adapter, node_id, members, own)
     target_names = {node_id: seed.get("name", "")}
     if members:
         for r in adapter.query(f"SELECT id, name FROM CodeNode WHERE id {among('ids')}", {"ids": members}):
@@ -141,7 +143,7 @@ def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
     )
     calling = {r["id"] for r in running}
     may_call = {r["id"] for r in running if r["via"] in RUNS} - {r["id"] for r in running if r["confidence"] > MAY_RUN}
-    return {"symbol": seed, "callers": callers, "count": len(calling), "may_call": len(may_call), "references": references}
+    return {"symbol": seed, "callers": callers, "count": len(calling), "may_call": len(may_call), "references": references, "own_uses": own}
 
 
 def _why(row: dict[str, Any], whys: dict[tuple[str, str], str]) -> dict[str, Any]:
