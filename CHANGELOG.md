@@ -247,6 +247,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- An update keeps the calls and base classes of a class that a Python file imports under two names (`from shop import Box`
+  and `from shop import Box as Default`). It lost those of one name until the next full build.
 - **Rust follows calls on the result of `.await`.** When a future and its output both have a method
   with the same name, callers now point to the method on the output. Awaiting an async function
   once keeps its declared result, even when that result can be awaited again.
