@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,12 @@ from code_intel.agent.grep_hook import files_of
 from code_intel.commands import cli
 from code_intel.explorer.app import create_mcp_server
 from code_intel.git_settings import for_reading
+from code_intel.mcp.tools.detect_changes import _get_changed_files
+from code_intel.pr.diff import run_git_diff
+from code_intel.review.linemap import git_diff
+from code_intel.review.llm import diff_text
+from code_intel.review.refresh import _changed
+from code_intel.review.snapshot import WORKTREE
 from code_intel.tests.differential import Repo
 
 CALLS = "from shop.tax import rate\n\n\ndef total():\n    return rate()\n"
@@ -86,6 +93,29 @@ def test_what_a_project_brings_along_is_not_started_and_nothing_in_it_changes(
     assert not (repo.path / ".code-intel").exists()
     subprocess.run(["git", "status"], cwd=repo.path, capture_output=True, check=False)
     assert ran.exists() and index.read_bytes() != held  # what a plain look of git's does here, so the lines above prove something
+
+
+DIFFS: dict[str, Callable[[Path], object]] = {
+    "detect_changes, the explorer's changes and diff_impact": lambda root: _get_changed_files(str(root), None),
+    "a report on a pull request": lambda root: run_git_diff(str(root), None),
+    "the lines of a review": lambda root: [file.new_path for file in git_diff(root, "HEAD", WORKTREE).files],
+    "the text for a model": lambda root: diff_text(root, "HEAD", WORKTREE),
+    "the graph of a review": lambda root: _changed(root, "HEAD", WORKTREE),
+}
+
+
+@pytest.mark.parametrize("who", DIFFS)
+def test_who_compares_the_open_files_leaves_the_index_too(project: tuple[Repo, Path], who: str) -> None:
+    repo, ran = project
+    repo.git("config", "--remove-section", "filter.ours")  # one runs here: only it can say whether a touched file is another one
+    repo.write("shop/cart.py", CALLS + "\n\nMORE = 1\n")
+    _as_if_edited(repo)
+    held = (repo.path / ".git/index").read_bytes()
+    with for_reading():
+        said = str(DIFFS[who](repo.path))
+    assert "shop/cart.py" in said and "shop/tax.py" not in said
+    assert not ran.exists(), ran.read_text()
+    assert (repo.path / ".git/index").read_bytes() == held
 
 
 def test_neither_does_the_hook_of_a_grep(project: tuple[Repo, Path], monkeypatch: pytest.MonkeyPatch) -> None:

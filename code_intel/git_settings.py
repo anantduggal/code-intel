@@ -9,7 +9,9 @@ call has to remember them. All other settings stay the user's: which files to ig
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -30,6 +32,20 @@ def without_filters(folder: Path) -> dict[str, str]:
     said = subprocess.run(listed, cwd=folder, capture_output=True, check=False).stdout
     filters = {key.rpartition(".")[0] for key in os.fsdecode(said).split("\0") if key}
     return {**os.environ, **_more({f"{of}.{key}": value for of in filters for key, value in _NO_FILTER.items()})}
+
+
+@contextmanager
+def without_writing(folder: str | Path) -> Iterator[dict[str, str]]:
+    """The environment for a ``git diff`` of the open files, which stores the index again whatever it is told about locks, and then runs a
+    hook: it works on a copy of the index, which goes when this ends. A filter (git-lfs) runs all the same, for only it can say whether a
+    file that was touched is another one."""
+    said = subprocess.run(["git", "rev-parse", "--git-path", "index"], cwd=folder, capture_output=True, check=False).stdout
+    ours = _more({"core.hooksPath": os.devnull, "core.splitIndex": "false"})
+    with tempfile.TemporaryDirectory(prefix="code-intel-index-") as temp:
+        index = Path(folder, os.fsdecode(said).removesuffix("\n"))
+        if index.is_file():
+            ours["GIT_INDEX_FILE"] = str(shutil.copy2(index, temp))  # with its time: git reads a file again that changed in that moment
+        yield {**os.environ, **ours}
 
 
 def _more(settings: Mapping[str, str]) -> dict[str, str]:
