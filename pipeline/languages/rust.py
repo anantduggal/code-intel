@@ -1116,7 +1116,7 @@ class Resolver:
                     found = yield t[1], name, requester, macro, ns
                     if found is not None:
                         return found
-                elif t is not None and t[0] == "item" and t[1].kind == "enum" and ns != "type":
+                elif t is not None and t[0] == "item" and t[1].kind == "enum" and ns != "type" and name in t[1].variants:
                     return ("variant", t[1], name)
         return None
 
