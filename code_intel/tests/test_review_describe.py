@@ -165,6 +165,9 @@ def test_tests_claims(shop):
         ("https://example.com/shop/blob/main/tests/test_orders.py", ["tests/test_orders.py"]),
         ("https://example.com/shop/blob/main/test_orders.py", []),  # a link says itself where it leads
         ("test_orders.pyc", []),
+        ("test_or*.py, `tests/*_test.py` and `test_order_*`", ["test_or*.py", "tests/*_test.py", "test_order_*"]),
+        ("`pytest tests/**/test_*.py **/test_orders.py`", ["tests/**/test_*.py", "**/test_orders.py"]),
+        ("**test_total**, **tests/test_orders.py** and test_go_<language>.py", ["test_total", "tests/test_orders.py"]),
     ],
 )
 def test_a_test_file_is_read_with_its_whole_name(named, looked_for):
@@ -172,13 +175,99 @@ def test_a_test_file_is_read_with_its_whole_name(named, looked_for):
     assert claim.targets == looked_for
 
 
-@pytest.mark.parametrize("name", ["test_orders.py", "tests/test_orders.py", "tests/test_orders.py::test_order_total", "test_order_total"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "test_orders.py",
+        "tests/test_orders.py",
+        "tests/test_orders.py::test_order_total",
+        "test_order_total",
+        "test_or*.py",
+        "tests/test_*orders.py",
+        "tests/**/test_or*.py",
+        "**/tests/test_orders.py",
+        "test_*_total",
+        "test_orde*",
+    ],
+)
 def test_a_named_test_that_is_there_is_not_missed(shop, name):
     report = _break_round_price(shop)
     assert [f.title for f in _desc(report, f"`round_price` takes digits. `{name}` holds it.") if "is not in the repository" in f.title] == []
-    gone = name.replace("orders", "gone") if name.endswith(".py") else f"{name}_gone"
+    gone = name.replace("or", "gone") if name.endswith(".py") else f"{name}_gone"
     [found] = [f for f in _desc(report, f"`round_price` takes digits. `{gone}` holds it.") if f.rule == "description-tests"]
     assert f"names the test `{gone}`, which is not in the repository" in found.title
+
+
+BILLS = """\
+from tests.base import Rounds
+from shop.pricing import round_price
+
+
+def test_price():
+    assert round_price(1) == 1
+
+
+class TestBill:
+    def test_total(self):
+        assert round_price(2) == 2
+
+
+class TestOther(Rounds):
+    pass
+"""
+BASE = "class Rounds:\n    def test_rounds(self):\n        assert True\n\n\ndef test_contract():\n    assert True\n"
+NAMED = "from tests.base import Rounds as TestRounds, test_contract as test_it\nfrom unittest import TestCase\nfrom hypothesis.x import test_theirs\n\n\nclass TestCases(TestCase):\n    pass\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "there"),
+    [
+        ("tests/test_bills.py::TestBill::test_total", True),
+        ("tests/test_bills.py::TestBill", True),
+        ("test_bills.py::test_price", True),
+        ("tests/test_*.py::TestBill::test_total", True),
+        ("tests/test_bills.py::TestOther::test_rounds", True),  # its base has it, and pytest runs it under this name
+        ("test_total", True),
+        ("tests/test_named.py::test_it", True),  # pytest runs what the module has under the name, wherever it comes from
+        ("tests/test_named.py::TestRounds::test_rounds", True),
+        ("tests/test_star.py::Rounds::test_rounds", True),
+        ("tests/test_star.py::test_contract", True),
+        ("tests/test_named.py::test_theirs", True),  # a library's, which nobody has read
+        ("tests/test_named.py::TestCases::test_theirs", True),
+        ("tests/test_named.py::test_contract", False),
+        ("tests/test_named.py::TestRounds::test_gone", False),
+        ("tests/test_star.py::test_gone", False),
+        ("tests/test_gone.py::test_price", False),
+        ("tests/test_orders.py::test_price", False),
+        ("tests/test_bills.py::TestOther::test_total", False),
+        ("tests/test_bills.py::TestGone::test_total", False),
+        ("tests/test_bills.py::test_total", False),
+        ("tests/test_go*.py::TestBill::test_total", False),
+    ],
+)
+def test_a_test_is_looked_for_where_its_name_says(shop, name, there):
+    shop.write("tests/__init__.py", "")
+    shop.write("tests/test_named.py", NAMED)
+    shop.write("tests/test_star.py", "from tests.base import *\n")
+    shop.write("tests/base.py", BASE)
+    shop.write("tests/test_bills.py", BILLS)
+    shop.commit("bills")
+    found = [f.title for f in _desc(_break_round_price(shop), f"`round_price` takes digits. `{name}` holds it.") if f.rule == "description-tests"]
+    if there:
+        assert not any("is not in the repository" in title for title in found)
+    else:
+        assert found == [f"The description names the test `{name}`, which is not in the repository after this change"]
+
+
+def test_the_note_that_a_test_does_not_reach_the_change_is_about_that_test(shop):
+    shop.write("tests/base.py", BASE)
+    shop.write("tests/test_bills.py", BILLS + "\n\nclass TestFar:\n    def test_total(self):\n        assert True\n")
+    shop.commit("bills")
+    report = _break_round_price(shop)
+    says = "`round_price` takes digits. `tests/test_bills.py::{}::test_total` holds it."
+    assert not [f for f in _desc(report, says.format("TestBill")) if f.rule == "description-tests"]
+    [note] = [f for f in _desc(report, says.format("TestFar")) if f.rule == "description-tests"]
+    assert "does not reach the changed code" in note.title
 
 
 GUARD = "    value = value or 0\n"
