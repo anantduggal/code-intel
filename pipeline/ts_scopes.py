@@ -115,6 +115,8 @@ def block_names(block: Node) -> set[str]:
 def var_names(body: Node) -> set[str]:
     """Names a function body declares with ``var``, in any block of it but not in nested functions."""
     out: set[str] = set()
+    if b"var" not in (body.text or b""):  # nearly always: then its tree has none
+        return out
     stack = [body]
     while stack:
         for c in stack.pop().named_children:
