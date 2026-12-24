@@ -106,9 +106,11 @@ def own_work(repo: Path, target: str | None = None) -> tuple[str, str, str]:
     said = f"what this branch adds to {target}: {ours} and any uncommitted work"
     if left != resolve_ref(repo, "HEAD"):
         said += " (that work alone: code-intel review HEAD)"
-    for other in default_branches(repo):
-        if (more := commits(other)) != ours:
-            said += f". The whole branch against {other}: {more}; --base {other}"
+    others = [other for other in default_branches(repo) if commits(other) != ours]
+    for other in others:
+        said += f". The whole branch against {other}: {commits(other)}; --base {other}"
+    if others:
+        said += ", or --pr NUMBER, which asks GitHub"
     return left, WORKTREE, said
 
 
@@ -148,19 +150,19 @@ def review(
     base: str | None = None,
     head: str | None = None,
     target: str | None = None,
+    compared: str = "",
     cache_dir: Path | None = None,
     checks=DEFAULT_CHECKS,
     log: Callable[[str], None] = lambda _m: None,
     graphs: bool = True,
     note: Callable[[str], None] = lambda _m: None,
 ) -> Report:
-    """Review the change *spec* (or *base* → *head*; with neither, :func:`own_work` against *target*) of the git
-    repository at *repo*. ``graphs=False`` stops after the diff: no graph, no checks (the plain-model control of an
+    """Review the change *spec* (or *base* → *head*, called *compared*; with neither, :func:`own_work` against *target*) of
+    the git repository at *repo*. ``graphs=False`` stops after the diff: no graph, no checks (the plain-model control of an
     evaluation). *note* hears, before any graph is built, what a review without a range compares, and each changed file
     the graphs will lack (:func:`code_intel.review.coverage.before_build`)."""
     repo = repo.resolve()
     t0 = time.perf_counter()
-    compared = ""
     if base is None or head is None:
         base, head, compared = (*parse_range(repo, spec), "") if spec else own_work(repo, target)
     if compared:

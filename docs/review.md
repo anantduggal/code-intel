@@ -40,6 +40,12 @@ another. What is compared is said before a graph is built or a model is asked, a
 with each default branch that this branch has another number of commits against, as with a second remote, and the
 `--base` that takes it. Where git knows no such branch, that line says so, and the uncommitted work alone is reviewed.
 
+**`code-intel review --pr 123` reviews a pull request on GitHub**, yours or somebody else's, as it was last pushed. It is
+read through the `gh` CLI. What its title and text name and accept is left out and still counts for `--fail-on`
+([below](#the-model-review-the-default)), and a review with the graph also checks them against the change. Commits that
+your clone does not hold are fetched from the remote it belongs to; your branch, your files and what is not committed stay
+as they are and are not part of the review.
+
 Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, or `A` (the working tree against A,
 untracked files included). Files of the project that git
 ignores are not read, and of a file whose changes you hide from git (`git update-index --skip-worktree` or `--assume-unchanged`) a review

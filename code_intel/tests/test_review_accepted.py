@@ -19,6 +19,7 @@ from code_intel.review import cli as review_cli
 from code_intel.review.accepted import Accepted, leave_out
 from code_intel.review.issues import Answer, Issue
 from code_intel.review.model import Report
+from code_intel.review.pull_request import PushedChange
 from code_intel.review.render import issue_comment, render_answer, render_answer_markdown
 
 CART = "def total(items):\n    return sum(items)\n\n\ndef page(items):\n    return total(items) + 1\n"
@@ -359,6 +360,21 @@ def test_a_text_that_nobody_gave_opens_no_gate(shop, pull_request):
     shop.named = "no"
     code, out, said = _ran(shop, "--fail-on", "minor")
     assert (code, len(out["issues"])) == (1, 1) and "still counts" not in said
+
+
+def test_the_text_of_a_pull_request_that_is_asked_for_opens_no_gate_either(shop, pull_request, monkeypatch):
+    """`--pr`: what it accepts is left out and still counts, but for a text that is given; and nobody looks for the branch's own."""
+    shop.gh = lambda *_argv, **_kw: pytest.fail("gh is asked for the pull request of the branch")
+    ends = shop.git("rev-parse", "HEAD~1"), shop.head()
+    pushed = PushedChange(*ends, "pull request #7", pull_requests.PullRequest(7, "Easier totals", SAYS, ends[1]))
+    monkeypatch.setattr("code_intel.review.pull_request.pull_request", lambda *_a: pushed)
+    asks = ["--pr", "7", "--fail-on", "minor"]
+    code, out, said = _ran(shop, *asks, change="")
+    assert (code, out["issues"], len(out["accepted"]), out["pull_request"]) == (1, [], 1, 7)
+    assert "since #7 accepts it, and still counts here" in said
+    assert _ran(shop, *asks, "--description", shop.says, change="")[0] == 0
+    _, out, _ = _ran(shop, *asks, "--no-description", change="")
+    assert (len(out["issues"]), out["accepted"]) == (1, []) and not any(map(_of_the_author, shop.asked))
 
 
 def test_a_review_that_does_not_need_the_answer_does_not_wait_for_it(shop, pull_request, monkeypatch):

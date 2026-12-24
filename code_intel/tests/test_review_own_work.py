@@ -38,7 +38,7 @@ def clone(git_repo, tmp_path):
 
 
 ALONE = " (that work alone: code-intel review HEAD)"
-WHOLE = "The whole branch against origin/trunk: {}; --base origin/trunk"
+WHOLE = "The whole branch against origin/trunk: {}; --base origin/trunk, or --pr NUMBER, which asks GitHub"
 ALL = ["committed.py", "new.py", "shop.py", "staged.py"]
 
 
