@@ -1761,7 +1761,8 @@ def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
     for e in implementing:
         cls = class_of.get(e.source_id)
         users = _with_subclasses(cls, subclasses) if cls is not None else {e.target_id}
-        uses.extend((user, e.source_id, e.confidence) for user in sorted(users))
+        sure = 1.0 if (e.metadata or {}).get("by_shape") else e.confidence  # Go: it does fit, and nobody says so in the code
+        uses.extend((user, e.source_id, sure) for user in sorted(users))
     for e in dispatch:
         cls = class_of.get(e.target_id)
         caller = graph.get_node(e.source_id)

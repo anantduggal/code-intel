@@ -26,12 +26,13 @@ def test_an_unused_class_that_implements_a_protocol_is_dead(tmp_path: Path) -> N
     assert dead == {"shapes.py:Old:Class", "shapes.py:Old.area:Method"}
 
 
+@pytest.mark.parametrize("said", [True, False], ids=["the code says so", "it only fits, as in Go"])
 @pytest.mark.parametrize(
     ("used", "dead"),
     [("Old", {"Newer"}), ("Newer", set()), (None, {"Old", "Old.area", "Newer"})],
     ids=["its class is used", "a subclass is used", "neither is used"],
 )
-def test_a_method_that_implements_another_lives_with_its_class(tmp_path: Path, used: str | None, dead: set[str]) -> None:
+def test_a_method_that_implements_another_lives_with_its_class(tmp_path: Path, used: str | None, dead: set[str], said: bool) -> None:
     graph = KnowledgeGraph()
     kinds = {"Shape": "Interface", "Shape.area": "Method", "Old": "Class", "Old.area": "Method", "Newer": "Class", "main": "Function"}
     for line, (name, kind) in enumerate(kinds.items(), 1):
@@ -48,7 +49,10 @@ def test_a_method_that_implements_another_lives_with_its_class(tmp_path: Path, u
         ("Newer", "Old", EdgeType.EXTENDS),
         *([("main", used, EdgeType.CALLS)] if used else []),
     ):
-        graph.add_edge(Edge(ids[source], ids[target], edge_type))
+        fits = edge_type == EdgeType.IMPLEMENTS and not said
+        graph.add_edge(
+            Edge(ids[source], ids[target], edge_type, confidence=0.5 if fits else 1.0, metadata={"by_shape": True} if fits else {})
+        )
     detect_dead_code(graph, tmp_path)
-    found = {n.name for n in graph.iter_nodes() if (n.metadata or {}).get("dead_status") == "dead"}
+    found = {n.name for n in graph.iter_nodes() if (n.metadata or {}).get("dead_status") in ("dead", "suspected")}
     assert found == dead
