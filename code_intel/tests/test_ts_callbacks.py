@@ -42,3 +42,17 @@ def test_the_callback_of_a_promise_or_a_list(tmp_path: Path, code: str, called: 
     links = build_graph(tmp_path, {"shop.ts": SHOP, "use.ts": text}).iter_edges()
     found = {e.target_id.split(":")[1] for e in links if e.type == EdgeType.CALLS and e.source_id.startswith("use.ts")}
     assert {name.split(".")[1] for name in found if "." in name and not name.startswith("run.")} == called
+
+
+def test_a_constant_that_names_a_function_and_calls_it(tmp_path: Path) -> None:
+    """``[price].map((f) => f(1))``: the name in the list is a use of its own, beside the call through ``f`` on the same line."""
+    files = {
+        "own.ts": "export function price(n: number) { return n }\n",
+        "take.ts": "import { price } from './own'\nexport const all = [price].map((f) => f(1))\nexport const one = price(2)\n",
+    }
+    links = [e for e in build_graph(tmp_path, files).iter_edges() if e.target_id == "own.ts:price:Function" and ":Constant" in e.source_id]
+    assert {(e.source_id.split(":")[1], e.type, *(e.metadata or {})["call_at"]) for e in links} == {
+        ("all", EdgeType.REFERENCES, 2, 20),
+        ("all", EdgeType.CALLS, 2, 38),
+        ("one", EdgeType.REFERENCES, 3, 19),  # the file makes this call when it is loaded
+    }

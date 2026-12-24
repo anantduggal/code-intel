@@ -1942,12 +1942,12 @@ class TsCallTracer:
         Where the value is no symbol (``export const { a } = make()``), its readers link to ``make`` themselves."""
         found: list[Edge] = []
 
-        def link(user: str, used: dict[str, float], places: list[_Place], **more: Any) -> None:
+        def link(user: str, used: dict[str, float], places: list[_Place], *, by_another: bool = False, **more: Any) -> None:
             """One link to each symbol, with all the places of one name but those where the user calls it: a call has a link of its own.
-            Of what a name is ``built_by``, none where the user calls it, too: these places do not name it."""
+            *by_another*: the places name something that is made with the symbol, so there is none where the user calls it, too."""
             for symbol, sure in used.items():
                 calls = self.called.get((user, symbol))
-                here = places if not calls else [] if more else [place for place in places if places_of(place)[0] not in calls]
+                here = places if not calls else [] if by_another else [place for place in places if places_of(place)[0] not in calls]
                 if user != symbol and here:
                     each = in_order(at for place in here for at in places_of(place)) if len(here) > 1 else []
                     metadata = {"language": "typescript", **here[0], **more, **({"places": each} if len(each) > 1 else {})}
@@ -1962,14 +1962,15 @@ class TsCallTracer:
                 for (name, sure), places in uses.items():
                     symbols = self._symbols(name, sure)
                     link(constant, {s: c for s, c in symbols.items() if s in self.constants}, places)
-                    link(constant, {s: c for s, c in symbols.items() if s not in self.constants}, places, built_by=True)
+                    others = {s: c for s, c in symbols.items() if s not in self.constants}
+                    link(constant, others, places, by_another=not isinstance(name, str), built_by=True)
         for place, user, constant in self.used:
             link(user, {constant: 1.0}, [place])
         for (user, key), reads in self.reads.items():
             constant = self.constant(key)
             if used := {constant: 1.0} if constant is not None else self._symbols(key, 1.0):
                 places = [_Place(call_line=read[1][0] + 1, call_at=_at(read)) for read in reads]
-                link(user, used, places, **({} if constant is not None else {"built_by": True}))
+                link(user, used, places, **({} if constant is not None else {"by_another": True, "built_by": True}))
         for e in found:
             self.graph.add_edge(e)
         return len(found)
