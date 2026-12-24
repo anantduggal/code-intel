@@ -92,6 +92,10 @@
   build again.
 
 ### Added
+- **`code-intel review --pr NUMBER` reviews a pull request on GitHub** as it was last pushed. It is read through the `gh` CLI;
+  commits that are not here yet are fetched, and your branch and files stay as they are. What its author
+  names and accepts there is left out and still counts for `--fail-on`, and a review with the graph also checks its title and description
+  against the change.
 - **A Go call that a changed signature breaks is told.** `Price(x int)` becomes `Price(x int64)` or gets another parameter, and a call that
   the change did not touch no longer compiles. The review said nothing where the function stayed in its file. It now names the calls
   that Go surely refuses, with the old signature and the new one: by the number of values and results, and by their types.
