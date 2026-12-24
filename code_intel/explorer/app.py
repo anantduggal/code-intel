@@ -56,7 +56,7 @@ from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphSta
 from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.resources import register_resources
 from code_intel.mcp.serving import ServingGraph, serving_graph
-from code_intel.mcp.surface import REVIEW_TOOL, compact_tools, enabled_tools, prune_tools
+from code_intel.mcp.surface import REVIEW_TOOL, compact_tools, enabled_tools, prune_tools, show_first_tools
 from code_intel.mcp.surface import instructions as surface_instructions
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
 from code_intel.mcp.tools.callers import callers_of_each, format_callers, symbols_of, which_of
@@ -620,6 +620,7 @@ def register_tools(
     # -- Serve only the selected tools (CODE_INTEL_TOOLS; default: the five core tools) --
     prune_tools(mcp, enabled_tools() | set(advanced) | ({REVIEW_TOOL} if review is not None else set()))
     compact_tools(mcp)
+    show_first_tools(mcp)
     return graph
 
 
