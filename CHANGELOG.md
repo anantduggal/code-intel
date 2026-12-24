@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **Python: a call on what a pytest fixture gives has a link.** In `def test_total(cart): cart.total()` the call now leads to `Cart.total`
+  when the fixture `cart` returns or yields a `Cart`. The fixture is the one that pytest finds: in the class, in the file, in the nearest
+  `conftest.py`. So `impact` and `callers` name tests that they missed. Existing graphs are rebuilt once.
 - **`code-intel review` holds a call against what it reaches now.** Change one import line, so that `price` comes from another
   module, or take a method from a class whose base has one of that name, and each call that no longer fits its arguments is
   reported, also in files the change does not touch. Until now only calls on changed lines, and those of a definition that itself
