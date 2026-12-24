@@ -260,6 +260,14 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **An edit of a TypeScript file that uses a class with a getter and a setter of one name is an update again.** Since both are symbols of
+  their own, each such edit built the whole project anew. The answers were right, but they took as long as a first build.
+- **"Who uses this function?" names who hands it on in TypeScript.** `chunks.map(check)`, `core.save.bind(core)` and
+  `const table = { check }` reference the function they name, so `callers` and `impact` reach who names it.
+  Existing graphs are rebuilt once.
+- For contributors: the tests of what a command means where it is typed no longer start a new Python for each command, only
+  where the program itself is tested.
+- A test's server no longer goes on watching its graph after the test: its warning could land in the log of another test, which failed.
 - **`context` no longer shows the first half of a function as if it were all of it** when the file has a syntax error of three kinds: a
   `}` too many in a TypeScript method whose next lines begin with `this.`, a line of Python left at the margin in the middle of a function,
   such as `import pdb; pdb.set_trace()`, and a `{` of Go on a line of its own. It names the line with the fault, and that is the line
@@ -869,6 +877,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A question on a project where nothing changed compares nothing any more.** Since questions are answered for the code as it is, each
+  one asked git five times and compared every file, also when nothing had changed. Now the graph keeps a note of what lay on the disk when
+  it was last found up to date, and a question looks whether all of it is still there.
 - **The tests of what `include` opens, and of the "Next Steps" that can be left out, read one graph.** 38 cases are 30, 701 lines
   are 160, and each section has a row of its own. Nothing changes in how code-intel behaves.
 - The tests of the Python checker's updates, of a checker that was killed and of what an update stores build and ask much less

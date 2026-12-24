@@ -46,6 +46,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from code_intel.freshness.seen import NOTE
+
 CURRENT_FILE = "CURRENT"
 GRAPHS_DIR = "graphs"
 LOCK_FILE = "build.lock"
@@ -62,7 +64,7 @@ _STAGING_NAME = re.compile(re.escape(STAGING_PREFIX) + r"[0-9]+-[0-9a-f]{8}")  #
 # search sidecars, embedding and enrichment caches) seeds the next build. The entries
 # of a state directory are never seeded: ``--db`` can name a folder that is both.
 # graph.db.wal and graph.db.lock: beside a graph from before December 2026.
-_NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR)
+_NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR, NOTE)
 
 
 def clone_or_copy(src: Path, dst: Path) -> str:
@@ -242,6 +244,11 @@ class RevisionStore:
             return Revision(rev=rev, path=path, sha=str(data.get("sha", "")), published_at=str(data.get("published_at", "")))
         kept = self.revisions()
         return Revision(rev=kept[-1], path=self.graphs / kept[-1], sha="", published_at="") if kept else None
+
+    @property
+    def own_folder(self) -> Path:
+        """The folder in which nothing is the user's: ``--db`` can name one of theirs."""
+        return self.state_dir if _keeps_itself_out(self.state_dir, self._ours) else self.graphs
 
     def input_dir(self) -> Path | None:
         """Where the next build reads its previous state from."""
