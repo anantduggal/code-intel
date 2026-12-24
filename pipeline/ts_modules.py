@@ -544,6 +544,10 @@ class ModuleResolver:
             return None
         return next((hit for name in (inside, f"{inside}/index") if (hit := self._source_of(home, [name], [name])) is not None), None)
 
+    def output_folders(self, home: str) -> list[str]:
+        """The folders that the tsconfig files in *home* write to, relative to it."""
+        return list(dict.fromkeys(folder for folder, _ in self._layout(home)[0]))
+
     def _layout(self, home: str) -> tuple[list[tuple[str, str]], list[str]]:
         """What the tsconfig files of a package say: (output folder, source folder) pairs, and the source folders."""
         if home not in self._layouts:

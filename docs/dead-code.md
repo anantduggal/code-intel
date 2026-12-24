@@ -45,7 +45,10 @@ A symbol is confirmed dead only when every gate came back empty:
     common and the project itself takes from fewer than half of them (`default` in a folder of routes). All sources, which
     a tool only reads, as Tailwind does, change no verdict, and neither does an alias (`"@": "./src"`);
   - by a configuration that names its path: a value of a JSON or YAML file (`"globalSetup": "./config/setup.ts"`,
-    `<rootDir>` too) or a word of a script in `package.json` (`kysely migrate --folder src/migrations`). It is "possibly
+    `<rootDir>` too) or a word of a command: a script in `package.json` (`kysely migrate --folder src/migrations`), `run:`
+    of a workflow, `command:` of a container. A text of several words is a command where it has an option, `&&`, `||` or
+    `cd`. Its paths count from the folder of the file, from the root, from where a `cd` in it goes, and from each folder
+    that the file names (`working-directory: packages/api`, `build: ./api`). It is "possibly
     dead", as in the settings that a file exports, and the reason names the line. A key names nothing, and neither does a
     tsconfig, what stands under `files`, `include`, `exclude` or `ignore`, a file that a script runs (`node
     scripts/seed.mjs`), npm's own fields and lock files;
