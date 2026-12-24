@@ -153,7 +153,7 @@ A use under another name is not in the text."""
 
 def test_the_line_that_defines_it_is_no_open_question(shop: Path) -> None:
     said = _said(shop, "conf.py:RATE:Constant")
-    assert "\n1 more line of code names `RATE`, and no link says what is meant there:\n- conf.py:6 in rated | return RATE\n\nEvery" in said
+    assert "- rated [conf.py:5] (Function), uses it as a value\n   6 | return RATE\n" in said and "no link says" not in said
 
 
 def test_a_file_that_uses_it_at_its_top_has_each_line(shop: Path) -> None:
