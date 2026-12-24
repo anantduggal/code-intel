@@ -339,6 +339,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `docs/typescript.md` no longer shows a table typed in by hand, counted with a judge that left out calls of functions taken from an
+  object; it leads to `docs/benchmarks.md`, whose numbers a script writes.
 - **Python: who sets a constant is told, with the line and the value.** `conf.MODE = "off"`, and `MODE = "off"` in a function that says
   `global MODE`, stood among those that read it, or nowhere. `callers`, `impact` and the explorer name them as those that set it now, as
   they do for a field. And what stands in a constant is used by that constant: after `TABLE = {"a": table}` the way from `table` goes on to
