@@ -47,6 +47,9 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   `BTreeMap::new()`, `HashSet::new()`), the first `v.push(x)`, `insert(..)` or `entry(k)` gives the element, key and
   value types, as rust-analyzer infers them, so `v.iter()` and closures over the elements resolve further down.
   A type written on the `let` is never replaced.
+- **Collection element types** flow from the iterator into placeholders in `collect::<Vec<_>>()` and
+  `collect::<Result<Vec<_>, _>>()`. The latter collects the success values. A type on the
+  receiving `let` works too, including `anyhow::Result<Vec<_>>` and `indexmap::IndexSet<_>`.
 - **A block's value is its last expression, read with the block's own `let`s:** so a closure such as
   `|| { let mut c = dir.command(); c.set(); c }`, or `let made = { let c = make(); c };`, gives `c`'s type to what
   calls it or reads it.

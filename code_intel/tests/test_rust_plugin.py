@@ -270,6 +270,21 @@ FILES = {
             }
         }
 
+        pub fn collect_results(items: Vec<Result<Cart, ()>>) -> u32 {
+            let carts = items.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+            carts[0].total()
+        }
+
+        pub fn collect_plain(items: Vec<Item>) -> u32 {
+            let items = items.into_iter().collect::<Vec<_>>();
+            items[0].price()
+        }
+
+        pub fn custom_collection(source: widgets::Iter<Cart>) -> u32 {
+            let items = source.collect::<Vec<_>>();
+            items[0].total()
+        }
+
         pub fn charge<T: Priced>(thing: &T) -> u32 {
             thing.price()
         }
@@ -553,6 +568,8 @@ def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
         (f"{lib}:Cart.total:Method", f"{item}:Item.price:Method"): "receiver_method",
         (f"{calls_rs}:Ledger.first_total:Method", f"{lib}:Cart.total:Method"): "receiver_method",
         (f"{calls_rs}:Ledger.last_total:Method", f"{lib}:Cart.total:Method"): "receiver_method",
+        (f"{calls_rs}:collect_results:Function", f"{lib}:Cart.total:Method"): "receiver_method",
+        (f"{calls_rs}:collect_plain:Function", f"{item}:Item.price:Method"): "receiver_method",
         (f"{calls_rs}:handle:Function", f"{item}:Item.price:Method"): "receiver_method",
         (f"{calls_rs}:handle:Function", f"{calls_rs}:Ledger.last_total:Method"): "receiver_method",
         (f"{calls_rs}:handle:Function", f"{lib}:Cart.total:Method"): "receiver_method",  # inside a local closure
@@ -577,9 +594,59 @@ def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
     twins = [t for (s, t) in calls if s == f"{calls_rs}:handle:Function" and t.startswith(f"{lib}:platform")]
     assert len(twins) == 2 and all(calls[(f"{calls_rs}:handle:Function", t)].metadata["cfg_twin"] for t in twins)
     # no edge for an unrelated impl, a std receiver, or a closure variable
+    assert not any(s == f"{calls_rs}:custom_collection:Function" for s, _ in calls)
     assert (f"{calls_rs}:handle:Function", f"{lib}:<Owner as From<u32>>.from:Method") not in calls
     assert not any(s == f"{calls_rs}:handle:Function" and t.endswith((":type_id:Method", ":total:Function"))
                    for s, t in calls)
+
+
+def test_collect_into_external_collections_and_result_aliases(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    manifest = """
+        [package]
+        name = "orders"
+        version = "0.1.0"
+        [dependencies]
+        anyhow = "1"
+        indexmap = "2"
+    """
+    lib = """
+        use anyhow::Result;
+        use indexmap::IndexSet;
+        pub struct Cart;
+        impl Cart { pub fn total(&self) -> u32 { 1 } }
+        pub fn sure(_: &str) -> Result<Cart> { Ok(Cart) }
+        pub fn imported(items: Vec<Result<Cart>>) -> u32 {
+            let v: Result<Vec<_>> = items.into_iter().collect();
+            v.unwrap()[0].total()
+        }
+        pub fn qualified(items: Vec<std::result::Result<Cart, anyhow::Error>>) -> u32 {
+            let v: anyhow::Result<Vec<_>> = items.into_iter().collect();
+            v.unwrap()[0].total()
+        }
+        pub fn mapped(names: Vec<String>) -> u32 {
+            let v: Result<Vec<_>> = names.iter().map(|n| sure(n)).collect();
+            v.unwrap()[0].total()
+        }
+        pub fn typed(names: Vec<String>) -> u32 {
+            names.iter().map(|n| sure(n)).collect::<Result<Vec<_>>>().unwrap()[0].total()
+        }
+        pub fn set(items: Vec<Cart>) -> u32 {
+            let v: IndexSet<_> = items.into_iter().collect();
+            let mut n = 0;
+            for c in v { n += c.total(); }
+            n
+        }
+    """
+    repo = _repo(tmp_path, {"Cargo.toml": manifest, "src/lib.rs": lib})
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    calls = _calls(load_graph(db.parent))
+    assert {s.split(":")[1] for s, t in calls if t.endswith(":Cart.total:Method")} == {
+        "imported", "qualified", "mapped", "typed", "set",
+    }
 
 
 def test_type_bindings_shadow_the_prelude(tmp_path: Path) -> None:
