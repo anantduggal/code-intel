@@ -255,6 +255,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: `import shop` and then `shop.auth.Token` finds the class, also where the package never names `auth`.** Python puts a module there
+  when a file loads it, as `requests.auth` after `import requests`. Calls, base classes and types written so have links now, where a file of the
+  repository loads the module.
 - **Python: a class named through its module, `shop.views.View` after `import shop.views`, is found everywhere.** As a base class, a
   parameter's or a result's type, in `isinstance`, and before `.make()` it had no link; only a direct call `shop.views.run()` had one.
   A parameter whose default names a module (`def run(kit=kit)`) may be that module: the link is possible, as a caller can hand in another.
