@@ -342,6 +342,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a call on what a `with` statement gives is linked.** After `with client.stream("GET", url) as response:`, where `stream` is a
+  `@contextmanager`, `response.read()` had no link. The name is now what entering the value gives: what `__enter__` or `__aenter__` returns, what a
+  `@contextmanager` yields, or the `T` of a declared `ContextManager[T]`. **Fewer wrong links:** where `__enter__` returns an object of another class,
+  the calls went to the class of the manager.
 - **A TypeScript or JavaScript file that begins with a blank line no longer ends the build.** With one letter that is not ASCII behind it,
   `const é = 1`, a call in such a file stopped the build of the whole project with "list index out of range", or was shown at a wrong column.
   Without such a letter, the text of a method in an interface, and of a field that holds a function, was cut too late by as many letters, and an
