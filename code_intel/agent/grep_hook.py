@@ -50,7 +50,7 @@ CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, sha256 TEXT, waited INTEGER);
 CREATE TABLE defs (path TEXT, start INTEGER, end INTEGER, qual TEXT, kind TEXT, sid TEXT);
 CREATE TABLE calls (path TEXT, line INTEGER, caller TEXT, caller_qual TEXT, callee TEXT, callee_path TEXT,
-                    callee_qual TEXT);
+                    callee_qual TEXT, uncertain INTEGER);
 CREATE TABLE names (name TEXT, sid TEXT, path TEXT, start INTEGER, kind TEXT, n_callers INTEGER);
 """
 
@@ -156,9 +156,10 @@ class Index:
 
     def callees(self, rel: str, line: int) -> list[str]:
         return [
-            r[0]
-            for r in self.con.execute(
-                "SELECT DISTINCT callee_qual FROM calls WHERE path = ? AND line = ? ORDER BY callee_qual", (rel, line)
+            callee + (" (uncertain)" if uncertain else "")
+            for callee, uncertain in self.con.execute(
+                "SELECT callee_qual, min(uncertain) FROM calls WHERE path = ? AND line = ? GROUP BY callee_qual ORDER BY callee_qual",
+                (rel, line),
             )
         ]
 
@@ -235,12 +236,15 @@ def ident_lines(idx: Index, pattern: str) -> list[str]:
         for sid, path, start, kind, n, _t in rows[:MAX_DEFS]:
             qual = sid.rsplit(":", 1)[0][len(path) + 1 :]
             found = idx.con.execute(
-                "SELECT caller_qual, path, min(line) FROM calls WHERE callee = ? GROUP BY caller ORDER BY path, min(line)", (sid,)
+                "SELECT caller_qual, path, min(line), uncertain FROM calls c WHERE callee = ? AND uncertain = "  # its first sure call
+                "(SELECT min(uncertain) FROM calls WHERE callee = c.callee AND caller = c.caller) "
+                "GROUP BY caller ORDER BY path, min(line)",
+                (sid,),
             )
             callers = list(itertools.islice((row for row in found if not idx.moved(row[1])), MAX_CALLERS))
             line = f"- {path}:{qual} ({kind}, line {start}): {n} resolved caller(s)"
             if callers:
-                line += ": " + "; ".join(f"{cq} ({cp}:{cl})" for cq, cp, cl in callers)
+                line += ": " + "; ".join(f"{cq} ({cp}:{cl}{', uncertain' if doubt else ''})" for cq, cp, cl, doubt in callers)
                 if n > len(callers):
                     line += f"; +{n - len(callers)} more"
             out.append(line)

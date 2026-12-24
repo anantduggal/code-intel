@@ -4,8 +4,10 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from code_intel.advanced.budget import Budget
-from code_intel.advanced.resolve import NodeInfo, describe_candidates, edge_line, not_found_text, qualified_name, resolve
+from code_intel.advanced.resolve import NodeInfo, describe_candidates, not_found_text, qualified_name, resolve
 from code_intel.db import KuzuAdapter
+from code_intel.graph import Place, places_at
+from code_intel.mcp.formatting import format_places
 from code_intel.mcp.tools.impact import _is_test_path
 
 
@@ -17,7 +19,8 @@ class Call:
     name: str
     path: str
     definition: int | None
-    line: int | None
+    line: int | None  # of the first call
+    called_at: list[Place]
     parent: int
     confidence: float
 
@@ -27,7 +30,7 @@ class Call:
 
     def row(self, number: int) -> str:
         """Cite the caller definition separately from its call to the parent."""
-        return f"#{number} {_reference(self.path, self.name)} def={self.definition or '?'} calls #{self.parent} at {self.line or '?'} conf={self.confidence:.2f}"
+        return f"#{number} {_reference(self.path, self.name)} def={self.definition or '?'} calls #{self.parent} at {format_places(self.called_at) or '?'} conf={self.confidence:.2f}"
 
 
 def _reference(path: str, name: str) -> str:
@@ -58,12 +61,14 @@ def _calls(adapter: KuzuAdapter, frontier: dict[str, int]) -> Iterator[Call]:
     for caller, name, path, start, test, parent, confidence, metadata in rows:
         if caller == parent or test or _is_test_path(path):
             continue
+        called_at = places_at(confidence, metadata)
         yield Call(
             caller,
             qualified_name(caller, path, name),
             path,
             start,
-            edge_line(metadata),
+            called_at[0][0] if called_at else None,
+            called_at,
             frontier[parent],
             1.0 if confidence is None else confidence,
         )

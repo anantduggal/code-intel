@@ -74,7 +74,7 @@ def _affected_rows(merged: dict[str, list[dict[str, Any]]], root_map: dict[str, 
     symbols that reach it (the first few by id, and how many)."""
     return [
         {
-            **sym,
+            **{k: v for k, v in sym.items() if k != "uses"},
             "tier": tier,
             "changed": sym["id"] in changed_ids,
             "roots": sorted(root_map.get(sym["id"], ()))[:ROOTS_PER_SYMBOL],

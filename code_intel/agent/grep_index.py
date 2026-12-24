@@ -26,6 +26,8 @@ from code_intel.agent.grep_hook import MISSING, SCHEMA, files_of, hold, names_di
 from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.current import waited_for, waits_for
 from code_intel.freshness.revisions import DATABASE, LinkedState, graph_dir, refuse_links, state_of
+from code_intel.graph import places_at
+from code_intel.mcp.formatting import doubtful_lines
 from pipeline.file_state import FileState, as_read, file_state
 from pipeline.fingerprint import BuildManifest, resolve_repo_root
 
@@ -93,31 +95,29 @@ def build_index(db: Path, repo: Path, out: Path | None = None) -> dict:
     manifest = BuildManifest.load(pickle_path.parent)
     read = (manifest.read_files or {}) if manifest is not None else {}
     calls, n_callers = [], {}
-    seen = set()
     for e in graph.iter_edges():
         if str(getattr(e.type, "value", e.type)) != "CALLS":
             continue
         src, dst = nodes.get(e.source_id), nodes.get(e.target_id)
         if src is None or dst is None or str(getattr(dst.kind, "value", dst.kind)) not in DEF_KINDS:
             continue  # calls into external modules name no repo symbol
-        line = (e.metadata or {}).get("call_line") or (e.metadata or {}).get("source_line")
-        if not line:
-            continue
-        key = (src.file_path, int(line), e.source_id, e.target_id)
-        if key in seen:
-            continue
-        seen.add(key)
         src_kind = str(getattr(src.kind, "value", src.kind))
-        calls.append(
-            (
-                *key[:3],
-                _qual(src.id, src.file_path) if src_kind in DEF_KINDS else "<module>",
-                e.target_id,
-                dst.file_path,
-                _qual(dst.id, dst.file_path),
+        lines = doubtful_lines(places_at(e.confidence, e.metadata))
+        for line, uncertain in lines.items():
+            calls.append(
+                (
+                    src.file_path,
+                    line,
+                    e.source_id,
+                    _qual(src.id, src.file_path) if src_kind in DEF_KINDS else "<module>",
+                    e.target_id,
+                    dst.file_path,
+                    _qual(dst.id, dst.file_path),
+                    uncertain,
+                )
             )
-        )
-        n_callers.setdefault(e.target_id, set()).add(e.source_id)
+        if lines:
+            n_callers.setdefault(e.target_id, set()).add(e.source_id)
 
     # a path of another repository in the graph (--frontend, [[repos]]) need not be one under this folder
     here = manifest is not None and not manifest.frontend_root and not manifest.commits
@@ -137,7 +137,7 @@ def build_index(db: Path, repo: Path, out: Path | None = None) -> dict:
         waited = {rel: manifest is None or waits is None or waits_for(rel, waits, manifest.looked_for) for rel, *_ in file_rows}
         con.executemany("INSERT INTO files VALUES (?,?,?,?,?)", [(*row, waited[row[0]]) for row in file_rows])
         con.executemany("INSERT INTO defs VALUES (?,?,?,?,?,?)", defs)
-        con.executemany("INSERT INTO calls VALUES (?,?,?,?,?,?,?)", calls)
+        con.executemany("INSERT INTO calls VALUES (?,?,?,?,?,?,?,?)", calls)
         con.executemany(
             "INSERT INTO names VALUES (?,?,?,?,?,?)",
             [(q.rsplit(".", 1)[-1], sid, path, start, kind, len(n_callers.get(sid, ()))) for path, start, _end, q, kind, sid in defs],

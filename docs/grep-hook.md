@@ -18,7 +18,8 @@ other setting and hook in the file is kept.
 
 After each Grep, the agent's context also gets:
 - **per hit line:** the symbol the hit is in, and the callee the graph resolves for a call on that line. So
-  `self.fail(` in `Choice.convert` shows as `-> calls ParamType.fail`, not `Context.fail`.
+  `self.fail(` in `Choice.convert` shows as `-> calls ParamType.fail`, not `Context.fail`. A callee that the call may reach, but
+  not surely, has `(uncertain)` behind it.
 - **per identifier in the pattern:** its definitions, and the callers the graph resolved for each, including calls
   through `self`, `super()` and subclasses.
 

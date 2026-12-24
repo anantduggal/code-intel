@@ -46,7 +46,7 @@ nothing to build time or to the MCP tools.
   work by default, or any ref `diff_impact` takes (`HEAD~1`, `main...HEAD`). Changed symbols light up white and the
   rest in the `impact` tiers. In the galaxy a star takes its most severe member, and the panel ranks the communities
   the diff touches. In a community, its changed and at-risk members are pulled in and listed, each with the changes
-  that reach it. It is the `diff_impact` tool's answer, drawn.
+  that reach it and the lines where it calls them. It is the `diff_impact` tool's answer, drawn.
 - **Dead code.** Press `d` (or "Dead code" in the top bar). In the galaxy, stars light up by the share of their
   members the build flagged as dead, and the side panel ranks the communities and lists by name what is in none of
   them. In a community, confirmed-dead

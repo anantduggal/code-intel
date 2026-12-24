@@ -47,13 +47,14 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
         "1.0 direct resolved | 0.8 re-export/alias | 0.5 fuzzy match",
     ),
     "CALLS": (
-        "Function/method invocation; a constructed class to the __init__ it runs (tier constructor_init)",
+        "Function/method invocation; a constructed class to the __init__ it runs (tier constructor_init). Metadata places: each "
+        "call as [line, column] or [line], where there are several; else call_at and call_line",
         "Created by call_tracer from AST call-expression analysis",
         "1.0 same-file/import-resolved | 0.8 receiver method | 0.5 global fuzzy",
     ),
     "REFERENCES": (
         "A function or method used as a value, not called there: passed, stored, assigned or returned "
-        "(Thread(target=f), {'GET': handler}, register(callback=f)); metadata call_line is where. A property "
+        "(Thread(target=f), {'GET': handler}, register(callback=f)); metadata places is where, or call_line if it is one. A property "
         "read runs its getter: it is not one. In TypeScript also a read of a module-level constant, and from the "
         "constant to the function that built its value (const api = make(); metadata built_by). In Python also from a def "
         "or class to what its header or decorators call, which the code that runs the statement calls (metadata built_by)",

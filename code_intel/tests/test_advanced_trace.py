@@ -184,7 +184,7 @@ def test_a_class_that_an_attribute_holds_is_no_override(tmp_path) -> None:
     db.init_db()
     db.bulk_load(build_python_graph(tmp_path / "repo", {"boxes.py": source}))
     text = format_trace(trace(db, "make", "Box"))
-    assert "called at boxes.py:9, may build this class" in text
+    assert "called at boxes.py:9 (uncertain), may build this class" in text
     assert "override" not in text
 
 

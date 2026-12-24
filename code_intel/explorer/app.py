@@ -64,7 +64,7 @@ from code_intel.mcp.tools.dead_code import forbid_unknown_arguments, format_dead
 from code_intel.mcp.tools.detect_changes import format_detect_changes
 from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.mcp.tools.feature_context import register_feature_context_tool
-from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _batch_callees
+from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _batch_callees, name_places
 from code_intel.mcp.tools.impact_answer import MAX_CALLEE_DEPTH, format_callees, format_impact_answer
 from code_intel.mcp.tools.link_doc import register_link_doc_tool
 from code_intel.mcp.tools.list_features import register_list_features_tool
@@ -676,9 +676,10 @@ def impact_payload(adapter: KuzuAdapter, symbol_id: str, max_depth: int = 3) -> 
     tier first, then path confidence (high first), then depth; plus what the symbol calls (downstream)."""
     depth = max(1, min(int(max_depth), 5))
     tiers = _batch_bfs(adapter, symbol_id, depth)
+    name_places(adapter, tiers)
     counts = {t: len(tiers[t]) for t in _TIER_ORDER}
     ranked = [
-        {**sym, "tier": tier}
+        {**{k: v for k, v in sym.items() if k != "uses"}, "tier": tier}
         for tier in _TIER_ORDER
         for sym in sorted(tiers[tier], key=lambda s: (-s["path_confidence"], s["depth"], s["id"]))
     ]
