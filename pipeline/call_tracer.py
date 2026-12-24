@@ -1303,8 +1303,12 @@ def _hint_read_at(hint: tuple[str, str], names: Collection[str], line: int) -> t
 
     if how == "one_of":
         return how, _SEP.join(again(part) for part in text.split(_SEP))
+    if how == "decorated":
+        return how, _LAYER.join(again(layer) for layer in text.split(_LAYER))
     if how in ("elem", "applied") or how in _STEPLESS:
-        return how, again(text)
+        packed, *given = text.split(_GIVEN)
+        handed = ((name, is_name, read_at(value, names, line)) for name, is_name, value in (each.partition("=") for each in given))
+        return how, _GIVEN.join([again(packed), *map("".join, handed)])
     if how == "item" or how in ("attr_of", "returns_of"):
         step, _, base = text.partition("|")
         return how, f"{step}|{again(base)}"
@@ -2326,9 +2330,25 @@ def _bound_hint(hint: tuple[str, str] | None, bind: Callable[[str], tuple[str, s
         index, inner_how, inner_text = text.split("|", 2)
         call = _bound_hint((inner_how, inner_text), bind)
         return hint if call == (inner_how, inner_text) else ("item", f"{index}|{_pack(call)}") if call is not None else None
-    step, bar, packed = ("", "", text) if how in _STEPLESS or how in ("elem", "applied") else text.partition("|")
+    if how == "decorated":
+        layers = list(_until_unknown(_bound_hint(_unpack(layer), bind) for layer in text.split(_LAYER)))
+        return (how, _LAYER.join(map(_pack, layers))) if layers else None
+    if how == "applied":
+        packed, *given = text.split(_GIVEN)
+        inner = _bound_hint(_unpack(packed), bind)
+        return (how, _GIVEN.join([_pack(inner), *(_bound_name(each, bind) for each in given)])) if inner is not None else None
+    if how not in ("elem", "item") and how not in _CHAIN_HOWS:
+        return None
+    step, bar, packed = ("", "", text) if how in _STEPLESS or how == "elem" else text.partition("|")
     inner = _bound_hint(_unpack(packed), bind)
     return (how, f"{step}{bar}{_pack(inner)}") if inner is not None else None
+
+
+def _bound_name(given: str, bind: Callable[[str], tuple[str, str] | None]) -> str:
+    """An argument of ``_names_given`` out of the method: a name that is the method's own becomes one that no name says."""
+    name, is_name, value = given.partition("=")
+    found = bind(value.partition(".")[0]) if value else None
+    return f"{name}{is_name}{value if found is not None and found[0] == 'classref' else ''}"
 
 
 def _as_chain(hint: tuple[str, str], scope: dict[str, tuple[str, str]] | None) -> tuple[str, str]:

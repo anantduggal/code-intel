@@ -260,3 +260,66 @@ def uses(): gives().total()
     found = {source.split(":")[1]: target.split(":")[1] for source, target in call_pairs(graph) if target.endswith(".total:Method")}
     inside = ("awaits", "Shop.one", "Shop.both", "Shop.late", "uses")
     assert found == {"outside": "Wrong.total", **dict.fromkeys(inside, "Cart.total")}
+
+
+def test_a_decorated_def_that_a_method_keeps_is_what_its_decorators_make(tmp_path):
+    lib = """from typing import Callable, TypeVar
+
+class Command:
+    def go(self): ...
+class Group(Command):
+    def add(self): ...
+class Own(Command):
+    def add(self): ...
+F = TypeVar("F", bound=Callable)
+C = TypeVar("C", bound=Command)
+def command(fn) -> Command: ...
+def group(cls: type[C] = Group) -> Callable[[F], C]: ...
+def option(*names: str) -> Callable[[F], F]: ...
+"""
+    app = """from other import Own, command, group, option
+
+
+class Shop:
+    def __init__(self, own):
+        from lib import Own, command, group, option
+
+        @command
+        def one(): ...
+
+        @option("-x")
+        @group(cls=Own)
+        def many(): ...
+
+        @option("-x")
+        @group(own)
+        def unknown(): ...
+
+        self.one = one
+        self.many = many
+        self.unknown = unknown
+
+    def ones(self): self.one.go()
+    def manys(self): self.many.add()
+    def nobody_knows(self): self.unknown.add()
+
+
+def gives():
+    from lib import Own, group
+
+    @group(Own)
+    def many(): ...
+
+    return many
+
+
+def uses(): gives().add()
+"""
+    other = lib.replace("Command", "Wrong").replace("Group", "Bad")
+    graph = build_python_graph(tmp_path, {"lib.py": lib, "other.py": other, "app.py": app}, dead_code=False)
+    found = {
+        source.split(":")[1]: target.rsplit(":", 1)[0]
+        for source, target in call_pairs(graph)
+        if target.endswith((".go:Method", ".add:Method"))
+    }
+    assert found == {"Shop.ones": "lib.py:Command.go", "Shop.manys": "lib.py:Own.add", "uses": "lib.py:Own.add"}
