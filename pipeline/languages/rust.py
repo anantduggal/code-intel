@@ -151,6 +151,8 @@ class Item:
     assoc: dict[str, tuple[Module, str]] = field(default_factory=dict)  # impl `type X = T;` -> (impl module, text)
     assoc_bounds: dict[str, list[str]] = field(default_factory=dict)  # traits: `type X: B + C;` -> bound texts
     ext_key: str | None = None  # methods of impls on types outside the workspace: their key in st.ext_impls
+    around: tuple[tuple[str, tuple[str, ...]], ...] = ()  # functions and methods: (kind, attributes) of each impl and mod around
+    block: tuple[str, tuple[str, ...]] | None = None  # functions of an `extern "abi"` block: the abi, the types it declares
 
 
 @dataclass
@@ -364,7 +366,7 @@ class RustPlugin(BaseLanguagePlugin):
         ctx.log("Rust calls: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
         from pipeline.languages.rust_roots import mark_roots
 
-        roots = mark_roots(graph, st)  # after the calls: functions and methods join dead code (decision 0060)
+        roots = mark_roots(graph, st, ctx.root)  # after the calls: functions and methods join dead code (decision 0060)
         ctx.log("Rust dead-code roots: " + ", ".join(f"{k} {v}" for k, v in sorted(roots.items())))
         return graph
 
@@ -1057,15 +1059,22 @@ class _Emitter:
         docs.reverse()
         return attrs, ("\n".join(docs) or None)
 
-    def _cfgs(self, decl) -> list[str]:
-        """cfg(...) gates on the item, the items around it, the file (``#![cfg]``) and the ``mod`` declarations."""
-        out = list(self.rf.module.cfg) + self.file_cfg
-        n = decl
+    def _around(self, decl) -> list[tuple[str, list[str]]]:
+        """(kind, attributes) of the items around an item, innermost first."""
+        out = []
+        n = decl.parent
         while n is not None:
             if n.type in _ITEM_TYPES or n.type in ("macro_invocation", "expression_statement"):
-                out.extend(a for a in self._leading(n)[0] if re.match(r"cfg\s*\(", a))
+                out.append((n.type, self._leading(n)[0]))
             n = n.parent
-        return list(dict.fromkeys(out))
+        return out
+
+    def _cfgs(self, attrs: list[str], around: list[tuple[str, list[str]]]) -> list[str]:
+        """cfg(...) gates on the item, the items around it, the file (``#![cfg]``) and the ``mod`` declarations."""
+        assert self.rf.module is not None
+        written = (*attrs, *(a for _kind, outer in around for a in outer))
+        gates = (*self.rf.module.cfg, *self.file_cfg, *(a for a in written if re.match(r"cfg\s*\(", a)))
+        return list(dict.fromkeys(gates))
 
     def _q(self, module: Module, prefix: str, tail: str) -> str:
         """Qualified name: the module's path (inline modules included), then in-file nesting that is not a module."""
@@ -1093,7 +1102,8 @@ class _Emitter:
              meta: dict, item: Item | None, params: str | None = None, is_async: bool | None = None) -> Node:
         node_id, qual = self.ids.add(symbol, kind, qual)
         attrs, doc = self._leading(decl)
-        cfgs = self._cfgs(decl)
+        around = self._around(decl)
+        cfgs = self._cfgs(attrs, around)
         # `#[test]`, or `#[cfg(test)]` on the item itself (as on a module or an impl): test code, in the test build only
         test = is_test or _any(_TEST_ATTRS.match, attrs) or _any(_CFG_TEST.fullmatch, cfgs)
         if cfgs:
@@ -1121,6 +1131,7 @@ class _Emitter:
         self.symtab.add(node)
         if item is not None:
             item.node_id = node_id
+            item.around = tuple((k, tuple(outer)) for k, outer in around if k == "mod_item" or (outer and k == "impl_item"))
             self.st.items[node_id] = item
         return node
 
@@ -1237,11 +1248,13 @@ class _Emitter:
             body = child.child_by_field_name("body")
             if body is None:
                 return
+            abi = next((self.t(c) for c in child.named_children if c.type == "extern_modifier"), "").removeprefix("extern").strip(' "')
+            block = (abi, tuple(self.t(c.child_by_field_name("name")) for c in body.named_children if c.type == "associated_type"))
             for sig in body.named_children:
                 nn = sig.child_by_field_name("name")
                 if sig.type == "function_signature_item" and nn is not None:
                     name = self.t(nn)
-                    item = Item(name, "fn", "", module)
+                    item = Item(name, "fn", "", module, block=block)
                     self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}", name=name,
                               qual=self._q(module, prefix, f"{name}"), decl=sig, parent_id=parent_id,
                               is_test=is_test, meta={"extern": True, "foreign": True}, params=self._params(sig),

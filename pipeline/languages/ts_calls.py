@@ -2712,11 +2712,13 @@ def trace_ts_calls(graph: KnowledgeGraph, frontend_root: Path, changed_files: se
     """Add CALLS / RENDERS / USES_HOOK edges for call sites inside TS/JS files (all files, or only ``changed_files``)."""
     if not frontend_root or not Path(frontend_root).exists():
         return {}
+    from pipeline.languages.ts_public_api import mark_public_api  # it reads this module's tables
     from pipeline.ts_parser import PARSED
 
     tracer = TsCallTracer(graph, Path(frontend_root))
     try:
         added = tracer.run(changed_files)
+        mark_public_api(tracer)
     finally:
         PARSED.clear()  # trees are only shared within one build
         from pipeline import ts_import_resolver as tsr

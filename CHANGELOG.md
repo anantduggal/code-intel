@@ -247,6 +247,27 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer calls the exports of a TypeScript or JavaScript module dead when other code takes the
+  module as a whole:** `import * as schema from "./schema"` and `drizzle(db, { schema })`, `Object.values(all)`,
+  `all[key]`, `{ ...all }`, `Object.values(await import("./x"))`, also through an index with `export * from`. And a
+  function that is only exported by a line of its own, `export { total }`, and that no other code names is listed
+  again. A member name written with an escape (`cart["t\u006ftal"]`) counts as that name.
+- **`code-intel dead` no longer names the Rust functions that a macro hands out of the crate.** Tauri commands, what PyO3, napi-rs, wasm-bindgen
+  and UniFFI export, the Rust side of a cxx bridge, Anchor instructions, and the resolvers and handlers of async-graphql, zbus and
+  poem-openapi are called from JavaScript, Python, C++ or by a framework, so no Rust code calls them, and they were listed as confirmed
+  dead: 102 of the 136 in Tauri's own plug-ins, 758 of the 850 in napi-rs. The macro is known by the crate that it comes from. A function with a macro
+  that code-intel does not know is listed under "possibly dead", with the macro as the reason; `#[tracing::instrument]` and others that leave
+  the function to the crate change nothing.
+- **TypeScript and JavaScript: what an npm package gives its users is not called dead.** A method of an exported class that nothing in the
+  repository calls was "confirmed dead", though whoever installs the package calls it. What can be reached from the entries of a
+  `package.json` (`exports`, `main`, `module`, `types`) is alive now, also where these name compiled files that are not in the
+  repository, and so are the members of each class that such a package makes objects of, but for the private ones. A `"private": true`
+  package gives nobody anything, and what no entry leads to is judged as before.
+- **The explorer's browser tests open no window on a Mac.** Run with another `HOME`, their Chrome asked for a keychain that is not
+  there, a macOS window came up for each one, and the tests waited for it until they gave up.
+- **`code-intel dead` no longer calls the `proxy.ts` of a Next.js 16 app dead.** Next.js runs it for the requests that its `config`
+  selects, as it ran `middleware.ts` before the file was renamed. A file that a Dockerfile copies to a place where Next.js looks
+  (`COPY docker/proxy.ts ./src`) counts as standing there, and so do pages, layouts and routes that are copied in.
 - **A request whose options may change after they were written is no longer linked as certain:** with `const init = { headers }` and
   `init.method = "POST"` below it, `fetch("/items", init)` was linked to the route for GET. Now both routes are possible. The same goes for
   options, base addresses and paths in an object that is handed to another function.
@@ -663,6 +684,26 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel review --description FILE` leaves out what the author names and accepts.** Once the review has found its issues, the model
+  is asked for each whether the pull request's text names this very consequence and accepts it. Such an issue stands under "Left out", with
+  its grade and the author's words, and the first line counts it. The search itself never reads the text, so it finds the same with and
+  without it, unless a prompt of your own has `{description}` in it. A review by Codex alone stays one with `--description`, and so it no
+  longer checks the text against the graph; with `--reach` it does. Where the text and the change do not agree, the text and markdown output
+  say so now, as the JSON did.
+- **An agent's answer is for the code as it is now.** Every tool call of the MCP server and every request of the explorer compares the
+  graph with the files first, committed or not, and has it updated when they differ. They answered from the last build before,
+  and did not say so. An answer waits for edits in Python, TypeScript and JavaScript. After an edit in another language, where an
+  update takes long, it comes from the last build as before, and ends with a line that names the changed file.
+  - A server starts in a project without a graph, as in a new worktree; the first question builds it.
+  - The resource `repo://staleness` is gone, and `code-intel setup` no longer tells agents to rebuild the graph.
+- **An answer on the command line is for the code as it is now.** `callers`, `impact`, `prepush` and every other question compare the
+  graph with your files first, saved or committed, and update it when they differ. They answered from the last build before, with
+  a note at most. A project without a graph gets its first one at the first question, in `~/.cache/code-intel`. This holds for several `[[repos]]` too.
+  - It waits for edits in Python, TypeScript and JavaScript. After an edit in Go, Rust, Java, Kotlin, C or C++, where an update takes
+    long, it answers from the last build as before and names the changed file; `code-intel build --incremental` brings it in. With
+    several `[[repos]]` it does so for all of them as soon as one has such a language.
+  - `build --wait` waits for a build that runs, instead of ending with exit code 3. A build keeps its options beside the graph.
+  - `plan --json` has no `staleness` any more, as there is nothing to say there.
 - **The license is MIT + NO CLAUDE (MITNC-1.0) now:** free for everyone except Anthropic. You can use code-intel with any
   agent you like, Claude Code included. What was published before this change stays under MIT, and third-party parts keep
   their own licenses.

@@ -137,19 +137,16 @@ def test_a_new_branch_without_a_commit_is_updated(new):
     new.git("checkout", "-q", "--orphan", "fresh")
     with (new.path / "a.py").open("a") as code:
         code.write("\n\ndef more():\n    return key(2)\n")
-    note = _run("callers", "key").output
-    assert "Note: the graph is built at" in note and "HEAD names no commit" in note
-    assert _run("build", "--incremental").exit_code == 0 and _callers_of_key() == ["use", "more"]
+    assert _callers_of_key() == ["use", "more"]
+    assert "nothing to build" in _run("build", "--incremental").output
 
 
-def test_answers_say_that_the_graph_is_from_before_the_first_commit(new):
+def test_a_question_after_the_first_commit_is_answered_for_it(new):
     new.git("add", "-A")
     assert _run("build").exit_code == 0
-    assert "Note:" not in _run("callers", "key").output
     new.commit("first")
-    assert "built before the first commit" in _run("callers", "key").output
-    assert _run("build", "--incremental").exit_code == 0
-    assert "Note:" not in _run("callers", "key").output
+    assert _callers_of_key() == ["use"]
+    assert "up to date" in _run("status").output
 
 
 def test_the_tool_for_agents_does_not_answer_that_nothing_changed(new):
@@ -159,8 +156,8 @@ def test_the_tool_for_agents_does_not_answer_that_nothing_changed(new):
         _get_changed_files(str(new.path), None)
 
 
-def test_a_report_on_a_branch_says_that_the_graph_is_from_before_the_first_commit(new):
-    """An empty id was read as "not known", so the report came from the older graph without a word."""
+def test_a_report_on_a_branch_whose_graph_is_from_before_the_first_commit(new):
+    """It came from the older graph."""
     new.git("add", "-A")
     assert _run("build").exit_code == 0
     new.commit("first")
@@ -168,13 +165,10 @@ def test_a_report_on_a_branch_says_that_the_graph_is_from_before_the_first_commi
     new.write("a.py", "def key(x):\n    return x + 1\n\n\ndef use():\n    return key(1)\n")
     new.commit("second")
     report = _run("pr")
-    assert report.exit_code == 0 and "Warning: the graph was built before the first commit" in report.output
-    assert "graph from before the first commit" in report.output  # the footer, which is all that a comment shows
+    assert report.exit_code == 0 and "first commit" not in report.output
     for command in (["plan", "key returns the wrong value"], ["pack", "key"], ["prepush"]):
-        assert "built before the first commit" in _run(*command).output, command
-    assert "Graph revision differs from HEAD" in _run("plan", "key returns the wrong value").output
-    assert _run("build", "--incremental").exit_code == 0
-    assert "first commit" not in _run("pr").output
+        said = _run(*command).output
+        assert "first commit" not in said and "Graph revision differs from HEAD" not in said, command
 
 
 @pytest.mark.parametrize("damage", ["", "garbage\n"], ids=["empty", "garbage"])

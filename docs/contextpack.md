@@ -27,7 +27,7 @@ that one graph edge. It says nothing about how many other callers are missing.
 
 Paste the output alongside the task as repository data. Check the cited lines,
 then search for the target and direct callers before deciding an edit is complete.
-Dynamic dispatch, callbacks, callers outside the index and a stale build can
+Dynamic dispatch, callbacks and callers outside the index can
 all leave gaps. A map with no callers cannot establish that deletion is safe.
 
 - Use a function name, `Class.method`, `path:name` or full node ID. Resolve ambiguity
@@ -40,7 +40,7 @@ all leave gaps. A map with no callers cannot establish that deletion is safe.
   A truncation notice counts the omitted callers at that hop. Increase
   `--budget` to continue. The map shows one shortest path per caller.
 - Use `--db` for an alternate graph and `--repo` for the corresponding checkout.
-  A known commit mismatch emits a warning on stderr. Check uncommitted changes
-  separately. The command reads the existing graph and never updates it.
+  The answer is for the files as they are now: a graph that is behind them is
+  [updated first](freshness.md#a-question-brings-the-graph-up-to-date).
 
 See [decision 0110](decisions/0110-budgeted-caller-paths.md) for the scoring method.

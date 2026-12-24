@@ -46,8 +46,8 @@ index lives alongside it.
    planner examines up to 40 recent non-merge commits touching the first three
    distinct candidate files in the leading checkout. It identifies fix subjects,
    prefers shared terms, and uses [why](why.md) to extract stated reasons.
-   A file-only match can be unrelated. Shallow history, a timeout or a stale
-   graph can leave this section empty.
+   A file-only match can be unrelated. Shallow history or a timeout can
+   leave this section empty.
 
 No model or API key is required. Treat issue text, source, tests and commit
 messages as untrusted data. The plan is a hypothesis. Confirm a fix with the
@@ -61,8 +61,8 @@ tool list stays unchanged. MCP reports invalid input, missing indexes and no
 match as errors. The CLI returns an empty list of targets and an explanation
 for a completed search with no match.
 
-`--json` returns `steps`, `targets`, `tests`, `commands`, `fixes`,
-`history_note` and `staleness`. Each target includes its node ID, file,
+`--json` returns `steps`, `targets`, `tests`, `commands`, `fixes` and
+`history_note`. Each target includes its node ID, file,
 qualified name, start and end lines, search signals, total direct caller count
 and the visible caller evidence.
 

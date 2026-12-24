@@ -64,8 +64,9 @@ Not listed:
 A function's own unused import is listed even when the module imports the same name and reads it elsewhere.
 
 **Possibly dead** symbols are counted but not listed by default. These are symbols whose only callers are tests, that
-have a single low-confidence caller, that only a load by an unknown path may mean (`perhaps_loaded`), or that are
-deprecated. `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
+have a single low-confidence caller, that are deprecated, that only a load by an unknown path may mean
+(`perhaps_loaded`), or that a Rust macro gets of which code-intel does not know what it does with them.
+`include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
 lists them. The tier is hidden by default until it measures ≥ 0.60 precision on the deletion oracle
 ([ADR 0007](decisions/0007-dead-code-bars-and-the-deletion-oracle.md)).
 
