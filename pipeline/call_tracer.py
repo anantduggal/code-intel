@@ -545,6 +545,14 @@ def _add_override_dispatch(
     return len(added)
 
 
+def is_derived_again(edge: Edge) -> bool:
+    """Whether every update drops the link and derives it again for the whole graph (:func:`_add_override_dispatch`), so that the file it
+    starts in need not be read for it. Only a link to a method: a function can also name a class or a function bare (:func:`_resolve_tier4`),
+    storage keeps the stronger of the two links, and only reading the file brings the weaker one back."""
+    ours = edge.source_id.split(":", 1)[0].endswith(tuple(PYTHON_EXTENSIONS))
+    return ours and (edge.metadata or {}).get("resolution_tier") == _DISPATCH_TIER and edge.target_id.endswith(f":{NodeKind.METHOD}")
+
+
 def _open_targets(owner: str, below: list[str], name: str, classes: _ClassResolver, held: bool) -> Iterator[str]:
     """What an unresolved ``self.<name>(...)`` in ``owner`` may run: its own or a base's method, that of each class below
     it, and the class the attribute holds on ``owner``, a base or a class below. A private name

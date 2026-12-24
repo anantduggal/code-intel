@@ -30,7 +30,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
 from pipeline import checker
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
-from pipeline.call_tracer import trace_calls
+from pipeline.call_tracer import is_derived_again, trace_calls
 from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
 from pipeline.dead_code import detect_dead_code
@@ -556,7 +556,7 @@ def _invalidate_routes(graph: KnowledgeGraph, removed: set[str], cascade: set[st
 
 def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]:
     """Files whose imports, calls, value references or uses of a field targeted a removed symbol (one level, per D-03): they must be
-    re-resolved."""
+    re-resolved. A link that this update derives again by itself is no reason to."""
     removed_symbol_ids = {nid for nid in removed_node_ids if not nid.endswith(":File")}
     if not removed_symbol_ids:
         return set()
@@ -564,7 +564,7 @@ def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]
     for edge in graph.iter_edges():
         if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES, *ASIDE_EDGES) and edge.target_id in removed_symbol_ids:
             source = graph.get_node(edge.source_id)
-            if source:
+            if source and source.file_path not in files and not is_derived_again(edge):
                 files.add(source.file_path)
     return files
 
