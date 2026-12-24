@@ -412,13 +412,19 @@ def _fresh_sources(index: ScipIndex, files: dict[str, str], place: _Placement, s
     return fresh
 
 
-def _names_known(sources: list[_Source]) -> set[tuple[str, int, str]]:
-    """(file, line, name) of each use whose symbol the index tells, in the repository or outside."""
+def _names_known(sources: list[_Source]) -> set[tuple[str, int, int | None, str]]:
+    """(file, line, column, name) of each use whose symbol the index tells, in the repository or outside. No column: the index does not
+    tell which of its line it is."""
     return {
-        (doc.path, occ.line + 1, descriptor_name(occ.symbol))
-        for doc, _ in sources
+        (
+            doc.path,
+            occ.line + 1,
+            written[0] if (written := doc.columns(occ, lines[occ.line])) is not None else None,
+            descriptor_name(occ.symbol),
+        )
+        for doc, lines in sources
         for occ in doc.occurrences
-        if not occ.is_definition and occ.symbol and not is_local(occ.symbol)
+        if not occ.is_definition and occ.symbol and not is_local(occ.symbol) and occ.line < len(lines)
     }
 
 

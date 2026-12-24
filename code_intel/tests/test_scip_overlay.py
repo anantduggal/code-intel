@@ -21,6 +21,7 @@ from code_intel.graph_diff import load_graph
 from code_intel.models import Edge, Node
 from code_intel.scip.decode import DEFINITION, Document, Occurrence, ScipIndex
 from code_intel.scip.overlay import OverlayStats, apply_scip_overlay
+from code_intel.tests.graph_fixture import build_python_graph
 from pipeline.build import POST_CALLS
 from pipeline.invariants import CALL_RESOLUTION_TIERS
 
@@ -235,6 +236,37 @@ def test_a_call_the_plugin_could_not_type_is_added(shop: _Overlaid) -> None:
     added = shop.after[(CHECKOUT, CART_TOTAL)]
     assert added.metadata["resolution_tier"] == "scip" and added.confidence == 1.0 and added.metadata["call_line"] == 10
     assert "why" not in added.metadata and (CHECKOUT, INVOICE_TOTAL) not in shop.after
+
+
+@pytest.mark.parametrize(
+    ("line", "known", "left"),
+    [
+        ("return cart.total() + bill.total()", "cart.", {"bill."}),
+        ("return cart.total() + bill.total()", "bill.", {"cart."}),
+        ("return '\U0001f600é', cart.total(), bill.total()", "cart.", {"bill."}),
+        ("return total(cart.total())", "return ", {"cart."}),
+    ],
+)
+def test_a_value_is_known_by_its_own_call_and_not_by_another_of_the_name_on_the_line(
+    git_repo, line: str, known: str, left: set[str]
+) -> None:
+    repo = git_repo("shop")
+    pay = f"def pay(cart, bill):\n    {line}\n"
+    text = "    " + line
+    g = build_python_graph(repo.path, {"shop/cart.py": SOURCES["shop/cart.py"], "pay.py": pay}, dead_code=False)
+
+    def guessed() -> set[tuple[str, int]]:
+        found = [e for e in g.get_edges(edge_type=EdgeType.CALLS) if e.metadata["resolution_tier"] == USED_ON_VALUE]
+        return {(e.target_id, e.metadata["call_at"][1]) for e in found}
+
+    def at(before: str) -> int:
+        return text.index(before + "total") + len(before)
+
+    calls = {before for before in ("cart.", "bill.") if before + "total" in text}
+    assert guessed() == {(target, at(before)) for before in calls for target in (CART_TOTAL, INVOICE_TOTAL)}
+    use = Occurrence(1, len(text[: at(known)].encode()), 1, len(text[: at(known) + 5].encode()), SYM["Cart.total"], 0)
+    apply_scip_overlay(g, ScipIndex("scip-test", "1", "", [Document("pay.py", "python", [use], position_encoding=1)]), repo.path)
+    assert guessed() == {(target, at(before)) for before in left for target in (CART_TOTAL, INVOICE_TOTAL)}
 
 
 def test_a_receiver_guess_the_index_contradicts_is_replaced(shop: _Overlaid) -> None:
