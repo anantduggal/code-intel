@@ -191,6 +191,7 @@ class ClassInfo:
 class Module:
     path: str
     tree: Any
+    source: bytes  # what the tree is of; the text of its root begins at the first word only, and every place counts from here
     typed: bool = True  # TypeScript, not JavaScript
     code: Code | None = None  # of a component file, whose tree is of the code in it
     imports: dict[str, tuple[str, str]] = field(default_factory=dict)  # local -> (specifier, name | default | *)
@@ -289,7 +290,7 @@ class TsCallTracer:
             except OSError:
                 return None
             parsed = parse_file(path, source)
-        m = Module(path=path, tree=parsed.tree, typed=parsed.typed, code=parsed.code)
+        m = Module(path=path, tree=parsed.tree, source=parsed.source, typed=parsed.typed, code=parsed.code)
         self._index(m)
         self.modules[path] = m
         return m
@@ -1401,7 +1402,6 @@ class TsCallTracer:
             m = self.module(path) if files is None or path in files else None
             if m is None:
                 continue
-            source = b""
             for info in m.classes.values():
                 owner_id = m.decls.get(info.name) if info.shape else info.node_id
                 owner = self.graph.get_node(owner_id) if owner_id and info.typed else None
@@ -1410,8 +1410,7 @@ class TsCallTracer:
                 for name, member in info.typed.items():
                     if name in info.methods or self.typed_signatures(info, name) is None:
                         continue
-                    source = source or m.tree.root_node.text  # each time a copy of it
-                    node = declared_method(member, source, owner)
+                    node = declared_method(member, m.source, owner)
                     self.graph.add_node(node)
                     self.graph.remove_nodes({f"{node.id.rsplit(':', 1)[0]}:{NodeKind.FIELD}"})  # one symbol for it: it is no value
                     self.graph.add_edge(Edge(source_id=owner.id, target_id=node.id, type=EdgeType.DEFINES))
@@ -1979,7 +1978,7 @@ class _Walker:
         self.edges: list[Edge] = []
         self.names: list[str | None] = []  # constants whose name the current call uses for the function they hold
         self.possible: list[tuple[_Place, str, str]] = []  # (where, caller, target) where only the compiler can choose
-        source = (m.tree.root_node.text or b"") if m.code is None else m.code.file
+        source = m.source if m.code is None else m.code.file
         self.lines = None if source.isascii() else source.split(b"\n")
         spans = []
         for n in tracer.nodes_by_file.get(m.path, ()):
