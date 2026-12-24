@@ -333,6 +333,12 @@ def _word(name: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
 
 
+def by_name_alone(e: Edge) -> bool:
+    """A link that only an equal name makes: nothing in the code says that the name means that definition, so no finding that says
+    "this line fails" rests on it."""
+    return (e.metadata or {}).get("resolution_tier") == "global_fuzzy"
+
+
 def _ev_fact(e: Edge) -> str:
     tier = (e.metadata or {}).get("resolution_tier")
     t = str(e.type)
@@ -1086,11 +1092,11 @@ def _place(e: Edge) -> tuple[int, int] | None:
 
 
 def _reached(edges: list[Edge], line_now: Callable[[int], int | None]) -> dict[tuple[int, int], set[str]]:
-    """The place of each call -> the definitions that it reaches. A link by an equal name alone (``global_fuzzy``) says nothing."""
+    """The place of each call -> the definitions that it reaches (not :func:`by_name_alone`)."""
     out: dict[tuple[int, int], set[str]] = defaultdict(set)
     for e in edges:
         at = _place(e)
-        if e.type != EdgeType.CALLS or at is None or (e.metadata or {}).get("resolution_tier") == "global_fuzzy":
+        if e.type != EdgeType.CALLS or at is None or by_name_alone(e):
             continue
         if (line := line_now(at[0])) is not None:
             out[line, at[1]].add(e.target_id)
@@ -1176,8 +1182,8 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
         for e in edges:
             said = e.metadata or {}
             line, path, at = said.get("call_line"), ix.file_of(e.source_id), _place(e)
-            if not line or not ix.snap.is_python(path) or at is None:
-                continue  # nothing is written there that calls it (a route that a test client asks for)
+            if not line or not ix.snap.is_python(path) or at is None or by_name_alone(e):
+                continue  # nothing is written there that calls it (a route that a test client asks for), or not for certain
             if (path, at) in seen:
                 continue
             seen.add((path, at))
