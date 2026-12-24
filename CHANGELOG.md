@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **A TypeScript function that is written in the call that gets it is a symbol:** `app.get("/x", (c) => load(c))`, `socket.on("done", () => …)`.
+  `callers` and `impact` name the route or the event, where they named the function around it or the file. Only where the call says a text, a
+  path or an event; in a test file the calls stay the file's. Existing graphs are rebuilt once.
 - `docs/benchmarks.md` shows Go, Rust and TypeScript projects beside the Python ones: how many of a project's calls have a link to the
   definition that the language's own compiler names, and how many links it contradicts or cannot judge (`eval/doc_numbers.py --calls`).
   Every number is measured anew, by judges that now ask at the place of the call and read calls inside Rust macros, and 1.000 stands only
