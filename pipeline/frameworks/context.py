@@ -189,6 +189,12 @@ class FrameworkCtx:
             out.setdefault((node.file_path, local_name(node)), node)
         return out
 
+    @cached_property
+    def by_place(self) -> dict[tuple[str, int, int], Node]:
+        """(file path, line, column) -> the function that is written there without a name of its own."""
+        places = ((n, (n.metadata or {}).get("handed")) for n in self._symbols)
+        return {(n.file_path, n.start_line, column): n for n, column in places if n.start_line and column is not None}
+
     def symbol(self, file_path: str, local: str, kinds: Iterable[NodeKind] | None = None) -> Node | None:
         node = self.by_local.get((file_path, local))
         if node is not None and kinds is not None and node.kind not in set(kinds):

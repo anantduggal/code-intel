@@ -51,16 +51,18 @@ class FieldUses:
         one that nothing else can be meant instead of: no type that cannot be read, and none that is written in place, ``{ count: number }``,
         and is no symbol."""
         meant = {field for ty in types for field in self._meant(ty, name)}
-        sure = 1.0 if len(meant) == 1 and all(ty is None or ty[0] != "one of" for ty in types) else MAY_RUN
+        sure = 1.0 if len(meant) == 1 else MAY_RUN
         return dict.fromkeys(sorted(filter(None, meant)), sure)
 
     def _meant(self, ty: Any, name: str) -> list[str | None]:
         """Each declaration of a name in a type, None for one that is no symbol or not known: several in ``A & (B | C)``."""
         if ty is None or ty[0] in ("unknown", "package"):
             return [None]
-        if ty[0] == "one of":
-            return [field for option in ty[1] for field in self._meant(option, name)]
-        ways = self.walker.tr._ways(ty[1], name) if ty[0] in ("class", "static") else []
+        if ty[0] == "one of":  # one of them without the name keeps it from being certain
+            return [field for option in ty[1] for field in self._meant(option, name) or [None]]
+        if ty[0] == "obj" and len(ty) > 3:  # ``form = { count: 1 }`` where the first value has said what ``form`` is
+            return self._meant(ty[3], name)
+        ways = self.walker.tr._ways(ty[1].side(ty[0]), name) if ty[0] in ("class", "static") else []
         if ways is None:  # a part of it cannot be read, and may have the name
             return [None]
         # A part without a name of its own, ``type Seat = Readonly<{ no: number }> & ...``, has the fields of the type that it is part of.
@@ -68,12 +70,9 @@ class FieldUses:
         return [self._declared(holder, name, static=ty[0] == "static") for holder in holders]
 
     def _declared(self, info: ClassInfo, name: str, *, static: bool = False) -> str | None:
-        """A class can have a static field and one of its objects' with the same name."""
         path = info.node_id.rsplit(":", 1)[0] if info.node_id is not None else f"{info.module.path}:{info.name}"
-        fields = [
-            node for end in ("", "#2") if info.name and (node := self.graph.get_node(f"{path}.{name}{end}:{NodeKind.FIELD}")) is not None
-        ]
-        return next((node.id for node in fields if is_static(node) == static), None)  # ``Cat.name`` is what the class is called
+        field = _field(self.graph, path, name, static=static) if info.name else None
+        return field.id if field is not None else None
 
     def _of_an_enum(self, obj: Any, name: str) -> dict[str, float]:
         """``Kind.Big``."""
@@ -91,8 +90,6 @@ class FieldUses:
     def member(self, node: Any, obj: Any, name: str) -> None:
         """``x.count`` and ``x["count"]``. An expression always stands in something, the program at last."""
         ty = self.walker.infer(obj)
-        if obj.type == "this" and ty is not None and ty[0] == "class" and _is_the_class(obj):
-            ty = ("static", ty[1])
         fields = self.named(ty, name) or self._of_an_enum(obj, name)
         if not fields and obj.type == "this":
             fields = self.of_any(self.walker.said_of_this(obj), name)
@@ -192,31 +189,26 @@ class FieldUses:
             yield Edge(source_id=user, target_id=id_, type=kind, confidence=surest, metadata=metadata)
 
 
-def _is_the_class(this: Any) -> bool:
-    """Whether ``this`` stands in a static method, a static field or a ``static {}`` block: there it is the class, and no object of it."""
-    node = this.parent
-    while node is not None and node.type not in ("function_declaration", "function_expression", "generator_function", "program"):
-        if node.type == "class_static_block":
-            return True
-        if node.type in ("method_definition", "public_field_definition", "field_definition"):
-            return any(c.type == "static" for c in node.children)
-        node = node.parent
-    return False
+def _field(graph: Any, path: str, name: str, *, static: bool) -> Any:
+    """A class can have a static field and one of its objects' with the same name."""
+    found = (graph.get_node(f"{path}.{name}{end}:{NodeKind.FIELD}") for end in ("", "#2"))
+    return next(
+        (node for node in found if node is not None and is_static(node) == static), None
+    )  # ``Cat.name`` is what the class is called
 
 
 def set_anew(tr: Any, classes: Iterable[tuple[str, Any]]) -> Iterator[Edge]:
     """A field that a class declares anew sets the one above it: ``rate = 4`` in a class below ``Till``."""
-    for class_id, info in classes:
-        base = tr.base_of(info) if info is not None else None
-        if info is None or base is None:
-            continue
-        for name in info.fields:
-            own = tr.graph.get_node(f"{class_id.rsplit(':', 1)[0]}.{name}:{NodeKind.FIELD}")
+    sides = [(class_id, side) for class_id, info in classes if info is not None for side in (info, info.itself) if side is not None]
+    for class_id, info in sides:
+        base, static = tr.base_of(info), info.whose is not None
+        for name in info.fields if base is not None else ():
+            own = _field(tr.graph, class_id.rsplit(":", 1)[0], name, static=static)
             above = next((k for k in tr._chain(base, name) if name in k.fields), None) if own is not None else None
             path = above.node_id.rsplit(":", 1)[0] if above is not None and above.node_id is not None else ""
-            target = f"{path}.{name}:{NodeKind.FIELD}"
-            if own is not None and path and tr.graph.get_node(target) is not None:
+            target = _field(tr.graph, path, name, static=static) if path else None
+            if own is not None and target is not None:
                 lines: dict[str, Any] = {"lines": [own.start_line], "resolution_tier": TIER, "language": "typescript"}
                 if default := (own.metadata or {}).get("default"):
                     lines["values"] = [[own.start_line, default]]
-                yield Edge(source_id=own.id, target_id=target, type=EdgeType.WRITES, confidence=1.0, metadata=lines)
+                yield Edge(source_id=own.id, target_id=target.id, type=EdgeType.WRITES, confidence=1.0, metadata=lines)

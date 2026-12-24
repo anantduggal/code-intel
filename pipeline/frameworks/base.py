@@ -39,6 +39,7 @@ class EndpointHit:
     line: int  # 1-based line of the declaration
     framework: str  # plug-in id
     metadata: Mapping[str, object] = field(default_factory=dict)
+    sure: bool = True  # False: ``handler_id`` may be a function of something else
 
 
 @dataclass(frozen=True)

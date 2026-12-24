@@ -126,6 +126,8 @@ NO_JSON = {
     "code-intel serve": "a long-running MCP server on stdio",
     "code-intel explore": "a long-running web server for the explorer",
     "code-intel pack": "a token-budgeted text map that an agent reads as it is",
+    "code-intel rules": "a text that an agent reads as it is",
+    "code-intel skill": "a procedure that an agent reads as it is",
     "code-intel models pull": "a download: the exit code says whether it worked, and `models list --json` shows the result",
     "code-intel setup": "not yet: with --review, a second writer prints its own changes before setup's",
     "code-intel synthesize": "writes feature pages with a model: the pages are its output",

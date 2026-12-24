@@ -340,13 +340,13 @@ def _begin(command: list[str], held: int, folder: str) -> subprocess.Popen[bytes
     return subprocess.Popen(command, stdin=nowhere, stdout=nowhere, stderr=nowhere, start_new_session=True, cwd=folder, pass_fds=given)
 
 
-def bring_up_to_date(idx: Index, index_path: str) -> bool:
+def bring_up_to_date(idx: Index, index_path: str, wait_s: float | None = None) -> bool:
     """Have the graph and this index brought up to date with the files, and wait. Whether they are. One that takes longer goes on
     for the next Grep, and Greps that run together share one."""
     lock = os.path.splitext(index_path)[0] + ".refreshing"
     if "db" not in idx.meta or link_beside(index_path, lock):
         return False
-    until = time.monotonic() + WAIT_S
+    until = time.monotonic() + (WAIT_S if wait_s is None else wait_s)
     command = [sys.executable, "-P", "-m", "code_intel.agent.grep_index"]  # this one, never a program that a file names
     command += ["--db", idx.db, "--out", index_path]
     update, waited = None, False
@@ -370,7 +370,7 @@ def bring_up_to_date(idx: Index, index_path: str) -> bool:
         return False
 
 
-def annotate(data: dict, index_path: str) -> tuple[str, dict]:
+def annotate(data: dict, index_path: str, wait_s: float | None = None) -> tuple[str, dict]:
     if data.get("tool_name") != "Grep" or not os.path.exists(index_path):
         return "", {}
     ti = data.get("tool_input") or {}
@@ -383,7 +383,7 @@ def annotate(data: dict, index_path: str) -> tuple[str, dict]:
     root = os.path.realpath(os.environ.get("CLAUDE_PROJECT_DIR") or cwd)
     idx = Index(index_path, root)
     if idx.behind():
-        if not bring_up_to_date(idx, index_path):
+        if not bring_up_to_date(idx, index_path, wait_s):
             return "", {"behind": True}
         idx = Index(index_path, root)
     mode = tr.get("mode") or ti.get("output_mode") or "files_with_matches"
@@ -418,8 +418,10 @@ def main(argv: list[str]) -> int:
         index_path = os.path.expandvars(argv[argv.index("--index") + 1])
     text, stats = "", {}
     try:
+        # ``setup`` leaves it out. With it a test does not depend on how fast its machine is.
+        wait_s = float(argv[argv.index("--wait") + 1]) if "--wait" in argv else None
         data = json.load(sys.stdin)
-        text, stats = annotate(data, index_path)
+        text, stats = annotate(data, index_path, wait_s)
         if text:
             sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}))
     except Exception as e:  # noqa: BLE001 -- a hook must never break the agent's Grep

@@ -23,7 +23,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
-from code_intel.models import EdgeType
+from code_intel.constants import RUNS, EdgeType
 from code_intel.review.checks import Index, qual_of, span
 from code_intel.review.model import Report
 from code_intel.review.reach import Reached, changed_symbols, walk
@@ -93,10 +93,10 @@ def _facts(report: Report) -> tuple[dict[str, list[tuple[int, str]]], dict[str, 
 def edge_kinds(ix: Index, r: Reached) -> set[str]:
     """The kinds of edge (call, caller, import, inherit, type_use) between *r* and the symbol it was reached from."""
     if r.direction == "callee":
-        types = {e.type for e in ix.outgoing.get(r.via, []) if e.target_id == r.sid}
+        types = {e.type for e in ix.uses(r.via) if e.target_id == r.sid}
     else:
-        types = {e.type for e in ix.incoming.get(r.via, []) if e.source_id == r.sid}
-    return {r.direction.replace("callee", "call") if t == EdgeType.CALLS else _KIND.get(t, "") for t in types} - {""}
+        types = {e.type for e in ix.used_by(r.via) if e.source_id == r.sid}
+    return {r.direction.replace("callee", "call") if t in RUNS else _KIND.get(t, "") for t in types} - {""}
 
 
 def describe(report: Report, rank: Rank) -> dict[str, Any]:

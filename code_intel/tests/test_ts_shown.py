@@ -108,9 +108,9 @@ UNSEEN = {
         "open(): Cart { log(); const c = new Bag(); return c }",
     ),
     "the body of a method": ("log(); return this.cart }", "return new Cart() }"),
-    "the body of a function that returns no object": (
+    "the body of a function that returns nothing with a type": (
         "export function swap() { log() }",
-        "export function swap() { inner(); return inner() }",
+        "export function swap() { inner(); return `${current}` }",
     ),
     "a comment, and lines above": ("export class Cart {", "// carts\n\n\nexport class Cart {"),
     "a new function that nobody names": ("function inner() {", "export function other() { return new Bag() }\n\nfunction inner() {"),
@@ -125,6 +125,7 @@ UNSEEN = {
     "a new import, whose name others know": ('import { log } from "./log"', 'import { log } from "./log"\nimport { warn } from "./log"'),
 }
 SEEN = {
+    "a function that gives what another one gives": ("export function swap() { log() }", "export function swap() { return inner() }"),
     "a written type": ("export function open(): Cart", "export function open(): Bag"),
     "a member that a class gets in its constructor": ("this.held = new Cart()", "this.held = new Bag()"),
     "what stands in an object that a function returns": ("{ close() { return 1 }, lock }", "{ lock, close: inner }"),
@@ -212,7 +213,7 @@ def test_a_return_counts_for_the_function_that_it_is_in() -> None:
     """Behind another function in it, too: ``desk`` gives an object, ``bell`` only has one inside."""
     desk = "export function desk() { function lock() { return 2 } return { lock } }\n"
     assert _digest(desk) != _digest(desk.replace("{ lock }", "{ open: lock }"))
-    bell = "export function bell() { const ring = () => { return { tone: 1 } }; return ring() }\n"
+    bell = "export function bell() { const ring = () => { return { tone: 1 } }; return ring().tone > 1 }\n"
     assert _digest(bell) == _digest(bell.replace("tone: 1", "tone: 2"))
 
 
@@ -286,6 +287,20 @@ FORMS = {
     ),
     "a prototype": ("export class Till {}\nexport function put() { Till.prototype.go = function () {} }", "new Till().go()"),
     "a variable of the file": ("export let Till = new Cart()\nexport function put() { Till = null }", "Till.total()"),
+    "an instance in a variable": ("export function Till() { const made = new Cart(); return made }", "Till().total()"),
+    "one of several": ("export function Till(k) { if (k) { return new Cart() } ; return null }", "Till(1).total()"),
+    "what another function gives": ("function made() { return new Cart() }\nexport function Till() { return made() }", "Till().total()"),
+    "the object itself": ("export class Till { held = new Cart(); by() { return this } }", "new Till().by().held.total()"),
+    "a list": ("export function Till() { return [new Cart()] }", "Till().map((c) => c.total())"),
+    "a list that is filled": (
+        "export const Till: any[] = []\nexport function put() { Till.push(new Cart()) }",
+        "Till.map((c) => c.total())",
+    ),
+    "a list without a type": ("export const Till = []\nexport function put() { Till.push(new Cart()) }", "Till.map((c) => c.total())"),
+    "a list filled at a place": ("export const Till = []\nexport function put() { Till[0] = new Cart() }", "Till.map((c) => c.total())"),
+    "a field of the class itself": ("export class Till { static one; static make() { this.one = new Cart() } }", "Till.one.total()"),
+    "the same by its name": ("export class Till { static one; make() { Till.one = new Cart() } }", "Till.one.total()"),
+    "a text": ("export function Till() { const name = new Cart(); return `a ${name}` }", "Till()"),
     "a namespace": ("export namespace Till { export function make() { return { c: new Cart() } } }", "Till.make().c.total()"),
 }
 BODIES = {"cart.ts": "export class Cart { total() { return 1 } }\n"} | {

@@ -21,6 +21,14 @@ all of them when there are several, and `metadata.built` those that build a valu
 `schema_for!(Twig)`, has no link. Nor has a place in a macro that stands outside a function (`thread_local! { .. }`). In the body of a
 `macro_rules!` the macro is the user, and the name is looked up where the macro is used; where nobody uses it, the link is possible only.
 
+**Fields.** Each named, tuple and variant field is a node (`src/lib.rs:Order.paid:Field`, `State.Open.since`, `Pair.0`) that names its type in
+`metadata.owner`. A function has a `READS` or `WRITES` link to a field, with its `lines` and, where it sets the field, `values`. Whose field
+`x.paid` is, the type of `x` says: where the plug-in cannot tell the type, there is no link. What is put into an entry of a field
+(`x.lines[0] = line`) is put into the field. Possible writes are `&mut x.paid`, `ref mut` in a pattern and `*x.count = 1`. A literal that is
+given to a macro which may take it for a pattern (`case![Open { since }]`) is a possible read and a possible write. A name that a pattern
+gives to a field sets it, too: `Open { since } => *since += 1`. `callers` and `impact` of `Order.paid` answer with who sets and who reads it, and
+where the type has a method of that name, with the callers of the method as well. Search and dead code leave fields out.
+
 ## How the crate and module structure is found
 
 - **Crates come from `Cargo.toml`.** That covers workspace members, the lib, bins (`src/main.rs`, `src/bin/*`,
@@ -44,7 +52,10 @@ all of them when there are several, and `metadata.built` those that build a valu
 
 ## How method calls are resolved
 
-A method call links only when the receiver's type is known; there is no guessing by name.
+A method call is linked by the receiver's type; a name alone never makes a link. Where nobody here can say the type, since the value comes
+from another crate, the traits in scope decide, as in Rust: a call is a possible one (0.6, `metadata.receiver = "unknown"`) of the project's trait
+that alone has a method of that name with as many arguments, is implemented for a type of another crate or for a type parameter, and
+while no type of the project has such a method of its own.
 
 `impact` on a trait method lists both its callers and the impls a signature change breaks, through the IMPLEMENTS
 edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will break: the 9 impls and

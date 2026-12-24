@@ -122,11 +122,10 @@ def history(ctx: Context) -> Section:
             )
             break
         try:
-            blamed.append((path, label, why_of_lines(repo, ctx.base.sha, path, lines)))
+            blamed.append((path, label, why_of_lines(ctx.ancestry(repo), path, lines)))
         except _GIT_ERRORS:
             continue
-    dates = _dates(repo, {r.sha for _, _, rs in blamed for r in rs})
-    rows = [_history_row(path, label, rs, dates) for path, label, rs in blamed if rs]
+    rows = [_history_row(path, label, rs) for path, label, rs in blamed if rs]
     if rows:
         section.text = (
             "#### Why these lines exist: the newest commits that wrote each changed hunk "
@@ -150,23 +149,10 @@ def _hunks(ctx: Context) -> Iterator[tuple[str, str, list[int]]]:
                 yield fd.old_path, where, lines
 
 
-def _history_row(path: str, label: str, reasons: list[Reason], dates: dict[str, str]) -> str:
-    newest = sorted(reasons, key=lambda r: (dates.get(r.sha, ""), r.sha), reverse=True)[:COMMITS_PER_HUNK]
-    commits = "; ".join(
-        f'{dates.get(r.sha, "?")} {r.sha[:8]} "{r.subject[:100]}"' + (" (formatting)" if r.mechanical else "") for r in newest
-    )
+def _history_row(path: str, label: str, reasons: list[Reason]) -> str:
+    newest = sorted(reasons, key=lambda r: (r.day, r.sha), reverse=True)[:COMMITS_PER_HUNK]
+    commits = "; ".join(f'{r.day} {r.sha[:8]} "{r.subject[:100]}"' + (" (formatting)" if r.mechanical else "") for r in newest)
     return f"- `{path}` {label}: {commits}"
-
-
-def _dates(repo: Path, shas: set[str]) -> dict[str, str]:
-    """sha -> its commit date (YYYY-MM-DD), in one git call."""
-    if not shas:
-        return {}
-    try:
-        out = str(git(repo, "show", "-s", "--format=%H %cs", *sorted(shas), check=False, timeout=GIT_TIMEOUT))
-    except _GIT_ERRORS:
-        return {}
-    return dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
 
 
 # --- co-change: files that usually change with these ---------------------------------------------------------------

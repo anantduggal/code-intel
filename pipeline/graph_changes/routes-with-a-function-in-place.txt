@@ -1,0 +1,1 @@
+A route whose function is written in place leads to that function. It had no handler.

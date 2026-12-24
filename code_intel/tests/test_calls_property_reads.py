@@ -4,8 +4,8 @@
 or ``@cached_property`` and gets a ``CALLS`` edge to its getter, of call type ``property``, at the line it is read.
 The name is resolved as a call through the same receiver would be (``self``'s class and its bases, a typed
 parameter), so a getter read only as a property has callers like any other function. A plain attribute is no
-property, and ``Box.size`` on the class itself gives the property object without running it: neither is an edge. A
-method used as a value stays a ``REFERENCES`` edge.
+property: no edge. ``Box.size`` on the class itself gives the property object without running it: a value that is used, a
+``REFERENCES`` edge, as for a method used as one.
 """
 
 from __future__ import annotations

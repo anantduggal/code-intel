@@ -1,0 +1,2 @@
+In Python, an assignment to a property and a del of one are calls of the property, as a read is. A property that is named on a class is a REFERENCES
+edge, which it was not, or was a CALLS edge. The same source has more links.

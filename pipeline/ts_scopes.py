@@ -66,8 +66,8 @@ NO_CALLS = frozenset(
     }
 )
 
-_IN_A_PATH = re.compile(r"[^\s:#.\\]+\Z")  # a name that can stand in ``Outer.inner``
 # The parts of a statement or expression that run whenever it does; its other parts may not. (``do`` runs its body at least once.)
+_IN_A_PATH = re.compile(r"[^\s:#.\\]+\Z")  # a name that can stand in ``Outer.inner``
 _RUNS_ANYWAY = {
     "if_statement": ("condition",),
     "ternary_expression": ("condition",),

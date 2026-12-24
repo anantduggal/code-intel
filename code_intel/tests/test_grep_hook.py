@@ -69,8 +69,16 @@ def _repo(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def _hook(
-    repo: Path, index: Path, content: str, pattern: str = "fail", tool: str = "Grep", raw: str | None = None, log: Path | None = None
+    repo: Path,
+    index: Path,
+    content: str,
+    pattern: str = "fail",
+    tool: str = "Grep",
+    raw: str | None = None,
+    log: Path | None = None,
+    wait_s: float = 300,
 ) -> str:
+    """What the hook says, as a program of its own. It waits for an update until that is done, however slow the machine is."""
     payload = (
         raw
         if raw is not None
@@ -87,12 +95,12 @@ def _hook(
     if log:
         env["CODE_INTEL_HOOK_LOG"] = str(log)
     p = subprocess.run(
-        [sys.executable, "-I", "-S", str(HOOK), "--index", str(index)],
+        [sys.executable, "-I", "-S", str(HOOK), "--index", str(index), "--wait", str(wait_s)],
         input=payload,
         capture_output=True,
         text=True,
         env=env,
-        timeout=30,
+        timeout=330,
         check=False,
     )
     assert p.returncode == 0, p.stderr
@@ -403,13 +411,11 @@ def test_a_grep_in_a_folder_beside_the_project(built: tuple[Repo, Path], tmp_pat
     assert "Choice.convert" in gh.annotate(grep, str(idx))[0]
 
 
-def test_hook_gives_up_in_time_and_the_next_grep_has_it(built: tuple[Repo, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hook_gives_up_in_time_and_the_next_grep_has_it(built: tuple[Repo, Path]) -> None:
     repo, idx = built
     _edited(repo)
-    monkeypatch.setattr(gh, "WAIT_S", 0)
-    assert not gh.bring_up_to_date(gh.Index(str(idx), str(repo.path)), str(idx))
-    monkeypatch.setattr(gh, "WAIT_S", 60)
-    assert gh.bring_up_to_date(gh.Index(str(idx), str(repo.path)), str(idx))
+    assert _hook(repo.path, idx, "", wait_s=0) == ""
+    assert "Choice.change (pkg/types.py:9)" in _hook(repo.path, idx, "")
 
 
 def test_hook_is_silent_when_it_has_nothing_to_say_or_fails(tmp_path):
@@ -473,5 +479,5 @@ def test_setup_grep_hook_refusals(tmp_path):
 
 
 def test_rules_block_mentions_the_hook_only_when_it_is_on():
-    assert st.HOOK_RULE not in st.rules_block(["callers"], "g.db")
-    assert st.HOOK_RULE in st.rules_block(["callers"], "g.db", grep_hook=True)
+    assert st.HOOK_RULE not in st.rules_block()
+    assert st.HOOK_RULE in st.rules_block(grep_hook=True)

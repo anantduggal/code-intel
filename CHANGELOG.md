@@ -92,6 +92,13 @@
   build again.
 
 ### Added
+- **Rust: the graph knows who reads and who sets each field.** `order.paid`, `order.total += 1`, `Order { paid: true }`, `order.lines[0] = line`,
+  patterns, tuple and variant fields count, each with its line and with what is put in, also inside `assert!`, `println!` and `matches!`.
+  `Order { total, .. } => *total = 1` sets it, too. `&mut order.total`, which others may set, counts as possible. Asked for `Price.rate`, where `rate` is a
+  field and a method, `callers` and `impact` answer for both.
+- **Rust: a call of a project's own trait on another crate's value has a possible link.** With `use crate::RequestPartsExt;` the call
+  `request.into_parts().0.extract()` had none, for nobody here can say what type `into_parts()` gives. Where one trait in scope has the
+  method and no type of the project has one of that name, the call may be it.
 - **A TypeScript function that is written in the call that gets it is a symbol:** `app.get("/x", (c) => load(c))`, `socket.on("done", () => …)`.
   `callers` and `impact` name the route or the event, where they named the function around it or the file. Only where the call says a text, a
   path or an event; in a test file the calls stay the file's. Existing graphs are rebuilt once.
@@ -342,6 +349,34 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript or JavaScript call on a value whose type nobody wrote is linked.** Before, these had no link:
+  - what a function gives back: after `function open() { const bill = new Bill(); return bill }`, `open().pay()`, and chains such as
+    `new Cart().add(1).add(2).total()` where `add` returns `this`, which is what it is called on;
+  - the items of a list: `const shops = []; shops.push(new Shop())`, then `shops.forEach((shop) => shop.save())`, and `[first, second].map((s) => s.save())`;
+  - what a callback gets: `load().then((shop) => shop.save())`, `shops.forEach(({ item }) => item.sell())`;
+  - a function in a table, or one that is assigned, whose parameters have their types from the place it stands in: `Record<string, (r: Run) => void>`.
+  Where several values can be there, each is a possible call, as after `load().catch(() => new Other())` or where `open = () => new Other()` is set again. So is a call on what a JavaScript list holds, where that list has a second name, is
+  exported or is handed on and others may put more into it, and `save` for a parameter `run: typeof save`, which takes any function like it.
+  Existing graphs are rebuilt once.
+- **A TypeScript call on a value whose type has another name, or is put together from others, is linked.** Before, most of these had no link:
+  - a name for a type, `type Db = Repo<Schema>`, `typeof store`, `ReturnType<typeof make>`, `Awaited`, `Partial`, `Readonly`, and `x: T` with `<T extends Entity>`;
+  - `A & B`, also where only one part is known, or a condition decides the other: then the link says "possible" where nothing more can be said;
+  - `A | B`: the call goes to the one that has the member, and is a possible call of each where several do;
+  - what stands for `T` in a call: in `each(shops, (x) => x.save())` with `each<T extends Entity>(all: T[], run: (x: T) => void)`, `x` is a `Shop`;
+  - a method whose name is written in quotes, `schema["~run"]()`, and, of several overloads, the first that takes the arguments, as TypeScript chooses it.
+  A possible call of a TypeScript method has the confidence 0.6, as in Python, so what one call may run is no longer suspected of being dead.
+  Existing graphs are rebuilt once.
+- **A review knows who renders a component and who uses a hook.** `code-intel review` counted calls alone, so a React component or a hook that
+  a change touches had no users in the blast radius, however many pages use it.
+- **Rust: a field is found by its path, too.** `callers Price::cost` said that there is no such symbol, and `callers Price::rate`, where `rate` is a field and a
+  method, left the field out. `Price::cost`, `crate::Price::cost` and `shop::Price::cost` answer as `Price.cost` does, in the terminal and for agents.
+- **Python: a call on a value that is sent into a generator is linked.** In a function that returns `Generator[Request, Response, None]`,
+  `response = yield request` gives a `Response`; `response.read()` had no link.
+- **Python: code that assigns to a property is linked to it.** `app.debug = True` runs the setter of `debug`, and `del box.size` the deleter. Only code
+  that reads a property had a link, so `callers` and `impact` left out the code that sets it. **Fewer wrong links:** on a class (`k: type[Box]`, `k = Box`)
+  no getter runs, so `k.size` is linked as a use of the property and no longer as a call of it; so is `Box.size`, which had no link.
+- **A route whose function is written in place has a handler:** `app.get("/items", (req, res) => …)`, the usual way in Express, Hono and
+  Fastify. `callers`, `impact` and `trace` of it show the frontend that calls it.
 - A Rust name that an answer prints with a mark behind it, `cart::size#2` (one more of that name in a file) or `cart::err!` (a
   macro), can be asked for again, in the terminal and over MCP.
 - **Python: a call on what a `with` statement gives is linked.** After `with client.stream("GET", url) as response:`, where `stream` is a
@@ -1314,6 +1349,22 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **After an upgrade your agent goes by the rules of the new code-intel; `code-intel setup` need not run again.** The rules and the procedures were copied
+  into `CLAUDE.md`, `AGENTS.md` and the skill files on the day of `setup`, and stayed as they were. Now the server says them itself, and that they hold over
+  such a copy. The files keep a few lines that point there; `code-intel rules` and `code-intel skill NAME` print the texts of the installed version. A build
+  or setup that you run brings older files to this form and names each one. Where these files are in git, upgrade together: an older code-intel lacks the
+  two commands.
+- **A symbol is found by its name without reading all symbols of the graph.** Each command and tool that is given a name, and each question for the
+  places of a name, read every symbol, so it took longer the larger the project is. The graph's database has an index on the names now. A graph of an
+  older version is built anew once.
+- **Fewer tests for the hook that gives an agent its context, one for each behaviour, and none that goes by the clock.** 74 cases are 42
+  now. New among them: a word of the language such as `None` is never looked up, `rm` with a name behind it gets no context, and the graph,
+  its age and its search index are all read from the published build. The Grep hook takes `--wait SECONDS`, how long it may wait for an update;
+  `setup` leaves it out and the hook waits up to 8 seconds as before.
+- **A review is ready sooner.** For each changed function it asked git again whether the clone is cut, which formatting commits the project
+  lists, and for the message of commits it had read already. Now each thing is asked once a review, and the lines of one question go into
+  one `git blame`. The review says the same, but for a file that `.gitattributes` gives a `textconv`: who wrote a line is now asked of the
+  file's own lines, no longer of the converted ones.
 - **`callers`, `impact` and `sites` start no git where nothing changed.** Each of them asked git for the list of all files of the project. Now the note that
   says that the graph is up to date also says that the graph's directory of words has the very files that git lists. A question looks whether the folders,
   the lists of what is ignored, git's index, the branch and the settings are still as they were noted, and asks git only where one is not. A project with

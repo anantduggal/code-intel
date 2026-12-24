@@ -85,38 +85,6 @@ def test_a_file_in_place_of_a_link_is_not_more_open_than_a_new_one(tmp_path):
         assert target.read_text() == "theirs" and stat.S_IMODE(target.stat().st_mode) == there
 
 
-def test_rules_name_only_served_tools_and_stay_short():
-    core = st.rules_block(["search", "callers", "impact", "context", "sql"], ".code-intel/graph.db")
-    assert "`callers` on X" in core and "`search` with" in core and "dead_code" not in core
-    legacy = st.rules_block(st.LEGACY_TOOLS, "g.db")
-    assert "`context` on X" in legacy and "`query` with" in legacy and "`dead_code`" in legacy
-    for block in (core, legacy):
-        assert block.startswith(st.BLOCK_START) and block.rstrip().endswith(st.BLOCK_END)
-        assert block.count("\n") <= st.MAX_BLOCK_LINES and "MUST" in block
-
-
-def test_who_uses_it_has_one_rule_that_asks_one_tool_once():
-    """Three rules fitted the question, so an agent asked three tools and then searched the text all the same."""
-    core = st.rules_block(["search", "callers", "impact", "context", "sql"], "g.db")
-    [rule] = [line for line in core.splitlines() if "MUST" in line]
-    assert (
-        "`callers` on X (`path:X` where you know its file), once" in rule
-        and "every other line in the files that names X" in rule
-        and "no second tool" in rule
-    )
-
-
-def test_the_review_rule_starts_from_code_intels_review_context_and_asks_for_citations_when_impact_is_served():
-    review = st.rules_block(["search", "callers", "impact", "context", "sql"], "g.db")
-    assert "**Reviewing a change" in review and "`impact` on each changed symbol" in review and "UNVERIFIED" in review
-    # the MCP server serves no review context, so the rule names the command, in the form a model reads
-    assert "`code-intel review-context <base>...HEAD --format markdown`" in review
-    assert review.index("review-context") < review.index("`impact` on each changed symbol")
-    fmt = next(p for p in cli.commands["review-context"].params if p.name == "fmt")
-    assert "markdown" in getattr(fmt.type, "choices", ())  # the command the rule names exists, in that form
-    assert "**Reviewing a change" not in st.rules_block(["search", "callers", "context"], "g.db")
-
-
 @pytest.mark.parametrize("where", ["behind_the_block", "in_the_block", "before_any_setup"])
 def test_a_tool_that_the_user_always_allows_in_codex_stays_allowed(tmp_path, where):
     """Codex writes the yes into a table of the tool. A second one for the limit of its answers made a file that nobody can read."""
@@ -179,7 +147,7 @@ def test_the_tools_go_into_every_registration_and_the_rules_follow_them(tmp_path
     assert json.loads((tmp_path / ".mcp.json").read_text())["mcpServers"][st.SERVER_NAME]["env"] == want
     assert json.loads((tmp_path / ".cursor" / "mcp.json").read_text())["mcpServers"][st.SERVER_NAME]["env"] == want
     assert tomllib.loads((tmp_path / ".codex" / "config.toml").read_text())["mcp_servers"][st.SERVER_NAME]["env"].items() >= want.items()
-    assert "detect_changes" in (tmp_path / "AGENTS.md").read_text()
+    assert "`code-intel rules --tools core,detect_changes`" in (tmp_path / "AGENTS.md").read_text()
     assert st.ENV_TOOLS == ENV_VAR
 
 
@@ -187,7 +155,7 @@ GUIDE = "# Shop\n\nWhat the shop sells.\n"
 
 
 def test_what_setup_writes_is_no_purpose_of_the_folder(tmp_path):
-    for block in (st.rules_block(["callers"], "g.db"), index_block([], ".agents/skills")):
+    for block in (st.rules_block(), index_block([])):
         (tmp_path / "AGENTS.md").write_text(block)
         assert folder_purposes(tmp_path) == {}
         (tmp_path / "AGENTS.md").write_text(f"{GUIDE}\n{block}")

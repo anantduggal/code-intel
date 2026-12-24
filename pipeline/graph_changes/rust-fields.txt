@@ -1,0 +1,1 @@
+Rust types have a Field node for each field, and functions READS and WRITES links to the fields they read and set, with the lines and the values.

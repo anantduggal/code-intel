@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence, Set
 from pathlib import Path
 from typing import Any
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
@@ -158,31 +158,38 @@ def _place_routes(graph: KnowledgeGraph, hits: Sequence[EndpointHit]) -> None:
     for nid, node in nodes.items():
         if nid in ours or graph.get_node(nid) is None:
             graph.add_node(node)
-    for (nid, handler), framework in routes.items():
+    for (nid, handler), (framework, sure) in routes.items():
         if (nid, handler) not in holding:
-            graph.add_edge(Edge(source_id=nid, target_id=handler, type=EdgeType.ROUTES_TO, metadata={"framework": framework}))
+            metadata = {"framework": framework}
+            graph.add_edge(Edge(source_id=nid, target_id=handler, type=EdgeType.ROUTES_TO, confidence=sure, metadata=metadata))
 
 
-def _routes_of(graph: KnowledgeGraph, hits: Sequence[EndpointHit]) -> tuple[dict[str, Node], dict[tuple[str, str], str]]:
-    """The endpoint node of each route (its first declaration's), and (endpoint, handler) -> framework for each
-    handler the graph has, in declaration order."""
+def _routes_of(
+    graph: KnowledgeGraph, hits: Sequence[EndpointHit]
+) -> tuple[dict[str, Node], dict[tuple[str, str], tuple[str, float]]]:
+    """The endpoint node of each route (its first declaration's), and (endpoint, handler) -> (framework, how sure) for
+    each handler the graph has, in declaration order."""
     nodes: dict[str, Node] = {}
-    routes: dict[tuple[str, str], str] = {}
+    routes: dict[tuple[str, str], tuple[str, float]] = {}
     for hit in hits:
         node = endpoint_node(hit)
         node = nodes.setdefault(node.id, node)
         if hit.handler_id is not None and graph.get_node(hit.handler_id) is not None:
-            routes.setdefault((node.id, hit.handler_id), hit.framework)
+            routes.setdefault((node.id, hit.handler_id), (hit.framework, 1.0 if hit.sure else MAY_RUN))
     return nodes, routes
 
 
 def _keep_holding_routes(
-    graph: KnowledgeGraph, ours: set[str], nodes: Mapping[str, Node], routes: Mapping[tuple[str, str], str]
+    graph: KnowledgeGraph, ours: set[str], nodes: Mapping[str, Node], routes: Mapping[tuple[str, str], tuple[str, float]]
 ) -> set[tuple[str, str]]:
     """Remove the stored ROUTES_TO edges of framework endpoints that no route draws any more; returns the
     (endpoint, handler) pairs whose stored edge still holds."""
     stored = [e for e in graph.get_edges(EdgeType.ROUTES_TO) if e.source_id in nodes]
-    holding = {(e.source_id, e.target_id) for e in stored if routes.get((e.source_id, e.target_id)) == e.metadata.get("framework")}
+    holding = {
+        (e.source_id, e.target_id)
+        for e in stored
+        if routes.get((e.source_id, e.target_id)) == ((e.metadata or {}).get("framework"), e.confidence)
+    }
     graph.remove_edges([e for e in stored if e.source_id in ours and (e.source_id, e.target_id) not in holding])
     return holding
 

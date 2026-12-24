@@ -36,7 +36,7 @@ from code_intel.review.outside import lines_in_programs, lines_that_name
 from code_intel.review.pack import pack_context
 from code_intel.review.replies import plain_escapes
 from code_intel.review.snapshot import WORKTREE, diff_of_open_files, git, working_files
-from code_intel.review.sources import read_listed
+from code_intel.review.sources import read_listed, read_text
 from code_intel.review.whole import Whole, lines_in, room, split
 from code_intel.review.word_search import lines_naming
 
@@ -627,7 +627,7 @@ def unseen_files(repo: Path, report: Report) -> str:
                 continue
             text = data.decode(errors="replace")
         else:
-            text = str(git(repo, "show", f"{report.head_sha}:{path}", check=False))
+            text = read_text(repo, report.head_sha, path) or ""
         lines = text.splitlines()
         numbered, used = [], 0
         for k, line in enumerate(lines, 1):
