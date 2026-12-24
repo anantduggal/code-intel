@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
+from code_intel.cli import cli
 from code_intel.db import GraphStore
 from code_intel.explorer.changes import changes_payload
 from code_intel.mcp.tools.diff_impact import format_diff_impact
@@ -627,6 +629,26 @@ def test_who_sets_and_who_reads_a_changed_field_is_told_by_its_links(tmp_path: P
     assert "; 1 other place in code names it, unproven: use.py:6" in reply
     page = render_markdown(report)
     assert "| field | change | set in | read in | only named in |" in page
+
+
+def test_a_field_that_surely_is_another_types_is_no_place_of_the_changed_one(tmp_path: Path) -> None:
+    """The graph links ``b.total`` to ``Bill.total``: only the lines that nothing decides may be of ``Order.total``."""
+    bill = """package shop
+
+type Bill struct {
+	total int
+}
+
+func sum(b *Bill) int { return b.total }
+
+func clear(b *Bill) {
+	b.total = 3
+}
+"""
+    adapter, report = _changed(tmp_path, {**GO, "bill.go": bill}, "order.go", ("total int", "total int64"))
+    assert _field(report, "total")[1]["bill.go"] == [4]  # where Bill declares its own
+    run = CliRunner().invoke(cli, ["sites", "--name", "total", "--db", str(adapter.path), "--repo", str(tmp_path / "repo")])
+    assert "bill.go:7  in " in run.output and "bill.go:10  in " in run.output  # asked for the word, each line that has it is told
 
 
 @pytest.mark.parametrize("change", [("total: int = 0", "total: float = 0"), ("    total: int = 0\n", "")], ids=["changed", "removed"])

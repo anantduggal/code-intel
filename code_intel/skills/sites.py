@@ -132,6 +132,7 @@ KINDS: dict[str, Kind] = {
         evidence=True,
     ),
     "calls-other": Kind("CALLS ANOTHER SYMBOL WITH THIS NAME"),
+    "linked": Kind("NAMED WITHOUT A CALL (passed, assigned, attribute), and the graph knows whose name it is"),
     "import": Kind("IMPORTS / RE-EXPORTS", evidence=True),
     "definition": Kind("DEFINITIONS of this name"),
     "alone": Kind("THE NAME ALONE: a method is only reached through what it belongs to; not the target", sample=True),
@@ -183,7 +184,7 @@ class Hit:
     name: str  # which searched name matched
     enclosing: str = ""  # innermost def or class around the hit ("Class.method", "outer.inner"); "" at module level
     is_test: bool = False
-    resolved_to: str = ""  # node id the graph resolves this use to (calls-target / calls-other / decorator)
+    resolved_to: str = ""  # node id the graph resolves this use to (calls-target / calls-other / linked / decorator)
     how: str = ""  # how the use was matched to a graph edge: at its line, or by the receiver of the def's edge line
     note: str = ""
     uncertain: bool = False  # the call may reach the target, or another definition of the name
@@ -619,6 +620,8 @@ def _code_use(m: Match, graph_def: str, edges: _Edges, by_line: Mapping[int, Col
     if not res.reached or (shape is Shape.OTHER and not to_target and not res.exact):  # a bare mention beside an edge is not that edge
         return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)
     cls = ("decorator" if shape is Shape.DECORATOR else "calls-target") if to_target else "calls-other"
+    if shape is Shape.OTHER and not edges.target:  # asked for the word alone, the line is wanted, though the graph knows who is meant
+        cls = "linked"
     note = f"the graph credits the outer def {outer}" if outer else ""
     uncertain = to_target and (m.path, res.line) not in edges.certain
     return _Use(cls, edges.target if to_target else sorted(res.reached)[0], res.how, note, uncertain)
