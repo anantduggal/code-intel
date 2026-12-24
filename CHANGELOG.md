@@ -342,6 +342,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- A Rust name that an answer prints with a mark behind it, `cart::size#2` (one more of that name in a file) or `cart::err!` (a
+  macro), can be asked for again, in the terminal and over MCP.
 - **Python: a call on what a `with` statement gives is linked.** After `with client.stream("GET", url) as response:`, where `stream` is a
   `@contextmanager`, `response.read()` had no link. The name is now what entering the value gives: what `__enter__` or `__aenter__` returns, what a
   `@contextmanager` yields, or the `T` of a declared `ContextManager[T]`. **Fewer wrong links:** where `__enter__` returns an object of another class,
