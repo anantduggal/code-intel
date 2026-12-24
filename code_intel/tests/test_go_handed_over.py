@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.constants import EdgeType
+from code_intel.graph import one_for_each_pair, places_of
 from code_intel.tests.go_fixture import link_module
 
 pytest.importorskip("tree_sitter_go")
@@ -35,7 +36,7 @@ def _handed(tmp_path: Path, code: str) -> list[str]:
     graph = link_module(tmp_path, {"lib.go": LIB, "f.go": f"package app\n{code}\n"})
     edges = [e for e in graph.added if e.type == EdgeType.REFERENCES and e.source_id.startswith("f.go:")]
     assert all(e.confidence == 0.8 for e in edges)
-    return sorted(e.target_id.split(":")[1] for e in edges if "via_interface" in e.metadata)
+    return sorted({e.target_id.split(":")[1] for e in edges if "via_interface" in e.metadata})
 
 
 @pytest.mark.parametrize(
@@ -92,6 +93,40 @@ def _handed(tmp_path: Path, code: str) -> list[str]:
 )
 def test_a_place_that_hands_a_type_over_depends_on_the_methods_asked_for(tmp_path: Path, code: str, methods: list[str]) -> None:
     assert _handed(tmp_path, code) == methods
+
+
+def test_each_place_that_hands_a_type_over_is_told(tmp_path: Path) -> None:
+    code = """
+        package app
+        func f(d *Disk) {
+            take("a", d)
+            take("b", d,
+                New())
+            var s Store = d
+            _ = s
+        }
+    """
+    graph = link_module(tmp_path, {"lib.go": LIB, "f.go": code})
+    handed = [e for e in graph.added if e.type == EdgeType.REFERENCES and e.source_id == "f.go:f:Function"]
+    links, _dangling, _double = one_for_each_pair(handed, graph.node_ids())
+    places = {
+        target.split(":")[1]: places_of(link.metadata) for (_user, target, _kind), link in links.items() if "via_interface" in link.metadata
+    }
+    assert places == {method: [[3], [4], [5], [6]] for method in DISK}
+
+
+def test_a_place_that_is_surer_than_the_first_makes_the_link(tmp_path: Path) -> None:
+    """In `first` the type depends on the build, in `then` it does not."""
+    files = {
+        "lib.go": "package app\ntype Store interface{ Load() }\ntype Disk struct{}\nfunc (Disk) Load() {}\ntype Tape struct{}\nfunc (Tape) Load() {}\nfunc take(s Store) {}\n",
+        "a_linux.go": "package app\nfunc open() Disk { return Disk{} }\n",
+        "a_windows.go": "package app\nfunc open() Tape { return Tape{} }\n",
+        "f.go": "package app\nfunc f() {\n\ttake(open())\n\ttake(Disk{})\n}\n",
+    }
+    graph = link_module(tmp_path, files)
+    to_disk = (EdgeType.REFERENCES, "f.go:f:Function", "lib.go:Disk.Load:Method")
+    links = [e for e in graph.added if (e.type, e.source_id, e.target_id) == to_disk]
+    assert [((e.metadata or {})["source_line"], e.confidence) for e in links] == [(3, 0.5), (4, 0.8)]
 
 
 def test_the_blank_identifier_has_no_type(tmp_path: Path) -> None:
