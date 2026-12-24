@@ -8,7 +8,6 @@ from copy import copy
 from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.dispatch import OVERRIDES
 from code_intel.freshness.refresh import MAX_CASCADE_FILES, Fallback, SourceState, by_language, decides_links, refresh_sources
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
@@ -109,7 +108,7 @@ def _place(edge: Edge, path: str) -> tuple[int, int, str]:
     the rest, and only then come the passes over both. Each pass goes from file to file."""
     if edge.type == EdgeType.CALLS:
         phase = _CALL_PHASE.get(edge.metadata.get("resolution_tier", ""), 4)
-        if phase == 5 and OVERRIDES not in edge.metadata:
+        if phase == 5 and "dispatch_of" not in edge.metadata:
             phase = 6  # what a ``self.x()`` that resolves to nothing may run comes after the overrides of what was resolved
         if "wrapper" in edge.metadata:
             phase = _PHASE[EdgeType.DEFINES]  # ``memo(Row)``: the parser adds it with the component

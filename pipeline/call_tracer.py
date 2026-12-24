@@ -37,7 +37,6 @@ from tree_sitter import Language, Parser, Query, QueryCursor
 from tree_sitter import Node as SyntaxNode
 
 from code_intel.constants import BUILTIN_BLOCKLIST, CONSTRUCTOR_INIT, MAY_RUN, PYTHON_EXTENSIONS, TYPING_ONLY, EdgeType, NodeKind
-from code_intel.dispatch import OVERRIDES
 from code_intel.graph import KnowledgeGraph, dispatched_calls, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.checker import TIER as CHECKER
@@ -775,7 +774,7 @@ def _add_override_dispatch(
                 continue
             seen_edges.add(key)
             extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places", "dispatch_places", "dispatched")}
-            extra |= {"resolution_tier": _DISPATCH_TIER, OVERRIDES: target}
+            extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target)
             if len(places := meta.get("dispatch_places") or meta.get("places") or ()) > 1:  # a stored link: several calls
                 extra["places"] = [at[:2] for at in places]
             added.append(Edge(source_id=caller, target_id=override, type=EdgeType.CALLS, confidence=MAY_RUN, metadata=extra))

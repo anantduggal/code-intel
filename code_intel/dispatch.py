@@ -26,9 +26,6 @@ from code_intel.graph import KnowledgeGraph
 
 DISPATCHES = "dispatches"
 OTHERS_FIT = "dispatches_open"
-#: In a call link to a method that overrides another one: the id of the one that the call names. In Python and C++ each caller of that one has
-#: such a link, and the methods have no marks.
-OVERRIDES = "dispatch_of"
 #: The links into M that lead to what it may run: a call, and M given as a value (``s.Load`` without a call).
 _PASSED_ON = (EdgeType.CALLS, EdgeType.REFERENCES)
 
