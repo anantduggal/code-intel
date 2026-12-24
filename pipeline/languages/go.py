@@ -2365,9 +2365,9 @@ class _CallWalker:
                         return self._edge(caller, target, "import_resolved", 1.0, n, fld)
                     self.stats["unresolved"] += 1
                     return
-            recv = self.infer(operand)
+            recv, through = self.infer(operand), {}
             if recv is None and (made := self.conversion(operand)) is not None:  # `T.Method(x)`, which takes the receiver first
-                recv = made[0]
+                recv, through = made[0], {"through_type": True}
             local = self.scopes.get(text(operand, self.src)) if operand.type in _NAMES else None
             if recv is None and local is not None and local.given:
                 for may_be in local.given:
@@ -2376,7 +2376,7 @@ class _CallWalker:
             if recv is None:
                 self.stats["unresolved"] += 1
                 return
-            return self._method_links(caller, recv, fld, n, EdgeType.CALLS)
+            return self._method_links(caller, recv, fld, n, EdgeType.CALLS, **through)
         self.stats["unresolved"] += 1
 
     def _function_edge(self, caller: str, pkg: GoPackage, target: str, n, named) -> None:
@@ -2385,14 +2385,14 @@ class _CallWalker:
             return self._edge(caller, target, "same_file", 1.0, n, named, scope=scope)
         return self._edge(caller, target, "import_resolved", 1.0, n, named)
 
-    def _method_links(self, user: str, recv: GoType | None, named, n, kind: EdgeType, *, possible: bool = False) -> None:
+    def _method_links(self, user: str, recv: GoType | None, named, n, kind: EdgeType, *, possible: bool = False, **extra: bool) -> None:
         """Links to the method whose name stands at ``named`` behind a value of the type ``recv``, one of the module or of an interface from outside: a certain one if
         it is the same in every build that is likely, and possible ones to the others. ``possible``: ``recv`` is only what the
         value may be."""
         for method, certain, twin in self.meant(recv, text(named, self.src), outside=kind == EdgeType.CALLS or self.p.is_interface(recv)):
             conf = 0.8 if certain and not possible else 0.5
             if kind == EdgeType.CALLS:
-                self._link(user, method, "receiver_method", conf, n, named, kind=kind, **twin)
+                self._link(user, method, "receiver_method", conf, n, named, kind=kind, **twin, **extra)
             else:
                 self.method_reference(user, method, conf, n, named, kind=kind, **twin)
 

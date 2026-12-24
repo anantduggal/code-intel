@@ -23,7 +23,7 @@ from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
 from code_intel.review.go_breaks import removed_from_go
-from code_intel.review.go_uses import lost_to, of_another_type, type_stays
+from code_intel.review.go_uses import lost_to, new_signature, of_another_type, refused, type_stays
 from code_intel.review.libraries import RULE_PACKS, own_names
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.model import ChangedSymbol, Evidence, Finding
@@ -1220,6 +1220,42 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
     return findings
 
 
+def check_go_calls(ctx: Context) -> list[Finding]:
+    """The calls of a Go function or method that its new signature does not take any more, one finding for each function. Only those
+    that Go surely refuses: a constant takes the type that is asked for, and what an interface takes the text does not say."""
+    findings: list[Finding] = []
+    for sid in sorted(ctx.modified_ids):
+        hn, bn = ctx.hix.symbols[sid], ctx.bix.symbols[sid]
+        if not hn.file_path.endswith(".go") or hn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or (change := new_signature(ctx, bn, hn)) is None:
+            continue
+        bad: dict[tuple[str, int], Evidence] = {}
+        places: set[tuple[str, int, int]] = set()  # of the calls: a line can have several
+        for e in ctx.hix.callers(sid):
+            path, at = ctx.hix.file_of(e.source_id), (e.metadata or {}).get("call_at")
+            if at is None or e.confidence < 0.7 or (path, *at) in places or not refused(ctx, change, hn, path, at):
+                continue
+            places.add((path, *at))
+            line = at[0]
+            bad[path, line] = Evidence(path, line, "does not fit it", ctx.head.line(path, line).strip()[:160], "RIGHT",
+                                       f"{_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(path, line))
+        if not bad:
+            continue
+        sites = sorted(bad.values(), key=lambda b: (b.path, b.line))
+        outside = sum(not ctx.changed_file(path) for path, *_ in places)
+        findings.append(Finding(
+            rule="broken-call", severity="error", confidence=0.9,
+            title=f"{len(places)} call(s) of `{qual_of(sid)}` no longer match its signature",
+            message=(f"`{qual_of(sid)}` is `{change.written[1]}` (was `{change.written[0]}`); Go refuses {len(places)} call(s)"
+                     + (f", {outside} in files this change does not touch." if outside else ".")),
+            path=hn.file_path, line=ctx.anchor_head(hn), side="RIGHT", symbol=sid, evidence=sites[:20],
+            facts={"callers": ctx.hix.fan_in(sid), "broken_sites": len(places), "sites_outside_diff": outside, "signature": change.written[1],
+                   "signature_changed": True},
+            suggestion="Update the calls listed, or keep the old function beside one with a new name.",
+            tests=ctx.hix.tests_reaching(sid, limit=8),
+        ))
+    return findings
+
+
 # ---------------------------------------------------------------------------
 # Check 3: public API changes
 # ---------------------------------------------------------------------------
@@ -1558,7 +1594,7 @@ def check_new_dead_code(ctx: Context) -> list[Finding]:
     return out
 
 
-ALL_CHECKS = (check_call_bindings, check_async_contracts, check_removed_references, check_removed_overrides, check_public_api,
+ALL_CHECKS = (check_call_bindings, check_go_calls, check_async_contracts, check_removed_references, check_removed_overrides, check_public_api,
               check_override_drift, check_hub_changes, check_new_dead_code)
 
 

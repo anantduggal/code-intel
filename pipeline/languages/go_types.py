@@ -6,8 +6,8 @@ is the one builtin type that has one.
 
 from __future__ import annotations
 
-import ast
 import re
+import sys
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -334,7 +334,7 @@ def type_key(node, source: bytes, gf: GoFile, of: Mapping[str, str]) -> str:
         return " ".join(("func", *_function_key(node, source, gf, of)))
     if node.type == "array_type":
         element = type_key(node.child_by_field_name("element"), source, gf, of)
-        return f"[ {_length(text(node.child_by_field_name('length'), source))} ] {element}"
+        return f"[ {array_length(text(node.child_by_field_name('length'), source))} ] {element}"
     if node.type == "channel_type":
         return _channel_key(node, source, gf, of)
     if node.type == "struct_type":
@@ -359,7 +359,7 @@ def _channel_key(node, source: bytes, gf: GoFile, of: Mapping[str, str], words: 
     return f"{words} {type_key(value, source, gf, of)}"
 
 
-def _length(written: str) -> str:
+def array_length(written: str) -> str:
     """The length of an array as a number: one that a constant gives is not known here."""
     digits = written.replace("_", "")
     try:
@@ -378,7 +378,7 @@ def _struct_key(node, source: bytes, gf: GoFile, of: Mapping[str, str]) -> str:
 
     for decl in (d for body in node.named_children for d in body.named_children if d.type == "field_declaration"):
         tag = decl.child_by_field_name("tag")
-        label = _unquoted(text(tag, source)) if tag is not None else ""  # an empty one is as none
+        label = unquoted(text(tag, source)) if tag is not None else ""  # an empty one is as none
         written = decl.child_by_field_name("type")
         said = (f"#{label} " if label else "") + type_key(written, source, gf, of)
         names = [text(name, source) for name in decl.children_by_field_name("name")]
@@ -393,13 +393,24 @@ def _struct_key(node, source: bytes, gf: GoFile, of: Mapping[str, str]) -> str:
 _EMBEDDED_AS = re.compile(r"\w+")  # the last of `pkg.T`
 
 
-def _unquoted(literal: str) -> str:
-    """What a string literal says, as digits, so that no bracket in it counts."""
-    try:
-        said = literal[1:-1] if literal[0] == "`" else ast.literal_eval(literal)
-    except (SyntaxError, ValueError):
-        said = literal
-    return said.encode(errors="replace").hex()
+_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|([0-7]{3})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|(.))", re.S)
+_ESCAPED = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+
+
+def unquoted(literal: str) -> str:
+    """The bytes that a string literal says, as digits, so that no bracket in them counts. Go spec, "String literals": `\\xc3` and `\\303`
+    are a byte each, `\\u00e9` is a character; a raw one has no escapes, and no carriage return counts in it."""
+    if literal[0] == "`":
+        return literal[1:-1].replace("\r", "").encode(errors="replace").hex()
+    out, at = [], 1
+    for m in _ESCAPE.finditer(literal, 1, len(literal) - 1):
+        byte, octal, *characters, other = m.groups()
+        code = next(filter(None, characters), None)
+        said = chr(int(code, 16)) if code and int(code, 16) <= sys.maxunicode else _ESCAPED.get(other, other or "")
+        out += literal[at : m.start()], bytes([int(byte, 16) if byte else int(octal, 8) & 0xFF]) if byte or octal else said
+        at = m.end()
+    parts = (each if isinstance(each, bytes) else each.encode(errors="replace") for each in (*out, literal[at:-1]))
+    return b"".join(parts).hex()
 
 
 def repeated(spec):
