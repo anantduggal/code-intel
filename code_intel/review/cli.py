@@ -493,7 +493,7 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
             if backend == "claude-agent":
                 name, complete = pick_agent(export_tree(repo, report.head_sha, Path(head)))
             elif backend == "codex":
-                name, complete = pick_codex(export_tree(repo, report.head_sha, Path(head)), note=template is None,
+                name, complete = pick_codex(repo, report.head_sha, Path(head), note=template is None,
                                             graph_tools=tools)
             else:
                 name, complete = pick(backend)
@@ -589,7 +589,7 @@ def _unit_drafts(repo: Path, report: Report, backend: str, *, model: str, draws:
             if backend == "claude-agent":
                 name, complete = pick_agent(export_tree(repo, report.head_sha, Path(head)))
             elif backend == "codex":
-                name, complete = pick_codex(export_tree(repo, report.head_sha, Path(head)), note=False)
+                name, complete = pick_codex(repo, report.head_sha, Path(head), note=False)
             else:
                 name, complete = pick(backend)
             ran = unit_pass.run(report, counted(complete, _calls(report)), model, repo=repo, graph=graph, draws=draws, description=description, log=log,

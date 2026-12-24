@@ -721,6 +721,11 @@ def _texts(folder: Path) -> dict[str, str]:
     return {name: (folder / name).read_text(errors="replace") for name in _files(folder)}
 
 
+def _all_of(head: folder_tools.Head, path: str) -> str:
+    name = folder_tools._file(head, path)
+    return head.content(folder_tools._held(head)[name or ""][1])
+
+
 def _files(folder: Path) -> list[str]:
     return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
 
@@ -743,7 +748,8 @@ def test_codex_is_told_how_hard_to_think(monkeypatch, tmp_path, way, model, effo
         (tmp_path / "python").write_text("")
         (tmp_path / "python").chmod(0o755)
         monkeypatch.setenv(backend.EXEC_ENV, str(tmp_path))
-    complete = backend.codex_complete if way == "the check" else backend.codex_review_complete(tmp_path)
+    files = tmp_path if way == "the review that runs code" else folder_tools.Head(tmp_path, "HEAD")
+    complete = backend.codex_complete if way == "the check" else backend.codex_review_complete(files)
     complete("the question", model)
     (argv,) = seen
     assert [v for v in argv if v.startswith("model_reasoning_effort")] == effort
@@ -766,8 +772,8 @@ def _codex_and_claude(monkeypatch, calls: list[dict[str, Any]], verdict: str = "
         if argv[0] == "codex":
             call["settings"] = _codex_settings(kw["env"])
             for server in call["settings"].get("mcp_servers", {}).values():
-                tree = Path(server["args"][-1])
-                call |= {"tree": tree, "read": _files(tree), "texts": _texts(tree)}
+                head = folder_tools.Head.of(server["args"][3:])
+                call |= {"head": head, "texts": {name: _all_of(head, name) for name in folder_tools.files(head).splitlines()}}
             Path(argv[argv.index("-o") + 1]).write_text(json.dumps({"issues": issues or [CALLER]}))
             return type("Proc", (), {"stdout": "", "stderr": "", "returncode": 0})()
         n = kw["input"].count("### candidate ")
@@ -801,10 +807,11 @@ def test_the_codex_backend_reads_the_head_with_our_tools_alone_and_has_no_shell(
     assert set(backend.CODEX_HANDS) <= off
     [(name, server)] = settings["mcp_servers"].items()
     assert name == folder_tools.SERVER and server["enabled_tools"] == ["files", "search", "read"]
-    assert review["read"] == ["shop/api.py", "shop/cart.py"]  # what the tools read: the head's files, no .git
-    assert review["files"] == [] and not review["cwd"].is_relative_to(review["tree"])  # codex itself starts in an empty folder
-    assert not Path(argv[argv.index("-o") + 1]).is_relative_to(review["tree"])  # its answer is written outside them
-    assert not review["cwd"].exists() and not review["tree"].exists()  # removed once the review has its answer
+    assert review["head"] == folder_tools.Head(shop.path.resolve(), shop.head())  # what the tools read: the commit itself
+    assert sorted(review["texts"]) == ["shop/api.py", "shop/cart.py"]
+    assert review["files"] == [] and not review["cwd"].is_relative_to(shop.path)  # codex itself starts in an empty folder
+    assert not Path(argv[argv.index("-o") + 1]).is_relative_to(shop.path)  # its answer is written outside the project
+    assert not review["cwd"].exists()  # removed once the review has its answer
 
 
 @pytest.mark.parametrize("backend_name", ["codex", "claude-agent"])
@@ -892,7 +899,8 @@ def test_a_model_that_opens_files_reviews_changes_that_are_not_committed_yet(sho
     assert result.exit_code == 0 and len(calls) >= 1, result.stderr
     there = {str(f.relative_to(shop.path)): f for f in shop.path.rglob("*") if f.is_file() and not f.is_symlink()}
     mine = {name: f.read_text() for name, f in there.items() if not name.startswith((".git/", ".code-intel/")) and name != "secret.txt"}
-    assert seen == mine  # the files as they stand: edited and new ones, no deleted, ignored or foreign one
+    read = seen if backend_name == "claude-agent" else calls[0]["texts"]  # Claude opens files itself, codex reads through our tools
+    assert read == mine  # the files as they stand: edited and new ones, no deleted, ignored or foreign one
 
 
 def _noted(tree: Path, seen: dict[str, str]) -> Path:
@@ -1820,11 +1828,12 @@ def test_codex_events_are_kept_per_call_only_when_asked_and_the_answer_still_com
 
     monkeypatch.setattr(backend.subprocess, "run", fake_run)
     monkeypatch.delenv(backend.EVENTS_ENV, raising=False)
-    complete = backend.codex_review_complete(tmp_path, note=False)
+    head = folder_tools.Head(tmp_path, "HEAD")
+    complete = backend.codex_review_complete(head, note=False)
     assert complete("review", "m") == '{"issues": []}' and not list(tmp_path.iterdir())  # unset: nothing is kept
     folder = tmp_path / "events"
     monkeypatch.setenv(backend.EVENTS_ENV, str(folder))
-    complete = backend.codex_review_complete(tmp_path / "head", note=False)
+    complete = backend.codex_review_complete(head, note=False)
     assert complete("review", "m") == '{"issues": []}' and "--json" in seen[-1]  # the answer still comes from -o
     assert complete("hide the answer file", "m") == "from the events"  # stdout is events now: the last agent message
     assert sorted(p.name for p in folder.iterdir()) == ["001-1.jsonl", "002-1.jsonl"]
@@ -1847,7 +1856,9 @@ def test_codex_exec_lets_the_model_run_code_in_the_callers_env_named_by_absolute
     monkeypatch.setattr(backend.subprocess, "run", fake_run)
     monkeypatch.delenv(backend.EVENTS_ENV, raising=False)
     monkeypatch.delenv(backend.EXEC_ENV, raising=False)
-    backend.codex_review_complete(tmp_path)("review", "m")
+    with pytest.raises(TypeError):  # a folder is for a model that runs code: never a shell by mistake
+        backend.codex_review_complete(tmp_path)
+    backend.codex_review_complete(folder_tools.Head(tmp_path, "HEAD"))("review", "m")
     off = seen[-1]
     assert off["argv"][off["argv"].index("--sandbox") + 1] == "read-only" and not off["zdotdir_empty"]  # unset: as it was
     assert off["env"]["PATH"] == os.environ["PATH"]

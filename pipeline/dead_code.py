@@ -1854,6 +1854,7 @@ def detect_dead_code(
     for node in graph.iter_nodes():
         for target in (node.metadata or {}).get("dead_code_refs") or ():
             callers_of[target].add(node.id)
+            caller_confidence[(node.id, target)] = 1.0  # also where a possible call names the same two
     # A symbol's use of itself keeps nothing alive: a function only it calls (recursion) is as dead as one nothing
     # calls. The Python tracer records no such edge; the C, C++ and Rust plug-ins do, as their compilers' indexes do.
     for nid, users in callers_of.items():

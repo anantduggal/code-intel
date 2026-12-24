@@ -23,10 +23,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 
-from code_intel.constants import BUILTIN_TYPE_SKIP, TYPE_WRAPPERS, NodeKind
+from code_intel.constants import BUILTIN_TYPE_SKIP, MAY_RUN, TYPE_WRAPPERS, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
-from pipeline.call_tracer import MAY_RUN, class_resolver
+from pipeline.call_tracer import class_resolver
 
 #: What says nothing of the code where a type names it.
 _SAYS_NOTHING = BUILTIN_TYPE_SKIP | TYPE_WRAPPERS | {"Annotated"}

@@ -1,0 +1,156 @@
+"""Where Go itself has the source of the modules that a project's go.mod names, so that their types can be read.
+
+Nothing is fetched and `go` is not started. A module is looked for as `go build` does (go.dev/ref/mod): in the project's own
+`vendor` folder where there is one ("Vendoring"), else in the download folder ("Module cache"), in the version that go.mod
+names after its `replace` lines. Only `.go` files in the folder of that one module are read, and no link out of it is followed.
+A `replace` with a folder counts where the folder is in the project: its packages are the project's own.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from functools import cached_property
+from pathlib import Path, PurePosixPath
+
+from pipeline import repo_files
+
+_TOKEN = re.compile(r"""//.*|"(?:\\.|[^"\\])*"|`[^`]*`|[()]|=>|[^\s()"`]+""")  # go.dev/ref/mod, "Lexical elements"
+_VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)(?:-([\w.-]+))?(?:\+[\w.-]+)?")
+
+
+@dataclass
+class ModFile:
+    """What a go.mod or a go.work says about other modules."""
+
+    requires: dict[str, str] = field(default_factory=dict)  # module path -> version
+    replaces: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)  # (path, version or "") -> what stands for it
+
+
+def read_mod_file(written: str) -> ModFile:
+    said, verb = ModFile(), ""
+    for line in written.splitlines():
+        words = [w.strip('"`') for w in _TOKEN.findall(line) if not w.startswith("//")]
+        if words[-1:] == ["("]:
+            verb = words[0]
+        elif words == [")"]:
+            verb = ""
+        elif words:
+            told, rest = (verb, words) if verb else (words[0], words[1:])
+            if told == "require" and len(rest) == 2:
+                said.requires[rest[0]] = _later(rest[1], said.requires.get(rest[0], ""))
+            elif told == "replace" and "=>" in rest:
+                at = rest.index("=>")
+                old, new = [*rest[:at], ""], [*rest[at + 1 :], ""]
+                said.replaces[old[0], old[1]] = new[0], new[1]
+    return said
+
+
+def _later(a: str, b: str) -> str:
+    """The later of two versions: of all that are asked for, Go takes that one ("Minimal version selection")."""
+    return max(a, b, key=_order)
+
+
+def _order(version: str) -> tuple:
+    """Versions in the order of semver.org, 11. One before a release comes before it."""
+    m = _VERSION.fullmatch(version)
+    if m is None:
+        return ()
+    before = [(0, int(part), "") if part.isdigit() else (1, 0, part) for part in m[4].split(".")] if m[4] else []
+    return (*map(int, m.group(1, 2, 3)), not before, before)
+
+
+class OtherModules:
+    """The packages of the modules that the go.mod files of a project name."""
+
+    def __init__(self, root: Path, mod_files: Mapping[str, str]) -> None:
+        """``mod_files``: repository-relative directory -> the text of its go.mod or go.work."""
+        self._versions: dict[str, tuple[str, str]] = {}  # module path -> the module to read for it, and its version
+        self._vendored: dict[str, Path] = {}  # package -> its `vendor` folder, as modules.txt lists them
+        for vendor in (root / where / "vendor" for where in mod_files):
+            if repo_files.is_file(root, vendor / "modules.txt"):
+                listed = repo_files.read_text(root, vendor / "modules.txt", errors="replace").splitlines()
+                self._vendored |= {line.strip(): vendor for line in listed if line.strip() and not line.startswith("#")}
+        for said in map(read_mod_file, mod_files.values()):
+            for path, version in said.requires.items():
+                path_read, version_read = said.replaces.get((path, version)) or said.replaces.get((path, "")) or (path, version)
+                known = self._versions.get(path)
+                if known is None or _later(version_read, known[1]) != known[1]:
+                    self._versions[path] = path_read, version_read
+
+    @cached_property
+    def _downloads(self) -> Path | None:
+        return download_folder(os.environ)
+
+    def files(self, package: str) -> list[Path]:
+        """The `.go` files of a package, without its tests; none where Go has it nowhere on this machine."""
+        if not _is_path(package):
+            return []
+        if (vendor := self._vendored.get(package)) is not None and repo_files.look_in(vendor / package, fixed=False):
+            return _go_files(vendor / package, vendor)
+        parts = package.split("/")
+        for n in range(len(parts), 0, -1):  # the module with the longest path that holds the package
+            path, version = self._versions.get("/".join(parts[:n]), ("", ""))
+            if version and _is_path(path) and _VERSION.fullmatch(version) and self._downloads is not None:
+                module = self._downloads / f"{_escaped(path)}@{_escaped(version)}"
+                if repo_files.look_in(module, fixed=True) and module.resolve().is_relative_to(self._downloads.resolve()):
+                    if found := _go_files(module.joinpath(*parts[n:]), module):
+                        return found
+        return []
+
+
+def _is_path(path: str) -> bool:
+    """Whether this can be an import path from another module, and leads nowhere else on the disk."""
+    return bool(path) and not path.startswith("/") and "\\" not in path and not {"", ".", ".."} & set(path.split("/"))
+
+
+def _go_files(folder: Path, module: Path) -> list[Path]:
+    try:
+        found = sorted(f for f in folder.iterdir() if f.suffix == ".go" and not f.name.endswith("_test.go") and f.name[0] not in "._")
+        inside = module.resolve()
+        return [f for f in found if f.is_file() and os.access(f, os.R_OK) and f.resolve().is_relative_to(inside)]
+    except OSError:
+        return []
+
+
+def _escaped(path: str) -> str:
+    """As the download folder spells it: `!` and the small letter for a capital one (`module.EscapePath`)."""
+    return re.sub(r"[A-Z]", lambda m: f"!{m[0].lower()}", path)
+
+
+def download_folder(environ: Mapping[str, str]) -> Path | None:
+    """GOMODCACHE, else `pkg/mod` in the first folder of GOPATH, else in `~/go` (`go help environment`); each from the
+    environment or as `go env -w` wrote it."""
+    written = _env_file(environ)
+    if cache := environ.get("GOMODCACHE") or written.get("GOMODCACHE"):
+        return Path(cache) if Path(cache).is_absolute() else None
+    gopath = (environ.get("GOPATH") or written.get("GOPATH") or "").split(os.pathsep)[0]
+    if gopath:
+        return Path(gopath, "pkg/mod") if Path(gopath).is_absolute() else None
+    try:
+        return Path.home() / "go/pkg/mod"
+    except RuntimeError:  # nobody's home
+        return None
+
+
+def _env_file(environ: Mapping[str, str]) -> dict[str, str]:
+    """What `go env -w` wrote: the file GOENV names, else `go/env` in the user's configuration folder (os.UserConfigDir)."""
+    named = environ.get("GOENV", "")
+    if named == "off":
+        return {}
+    home = environ.get("HOME") or environ.get("USERPROFILE") or ""
+    if sys.platform == "win32":
+        config = environ.get("APPDATA", "")
+    elif sys.platform == "darwin":
+        config = home and f"{home}/Library/Application Support"
+    else:
+        config = environ.get("XDG_CONFIG_HOME") or (home and f"{home}/.config")
+    where = named or (config and f"{config}/go/env")
+    try:
+        lines = Path(where).read_text().splitlines() if where and PurePosixPath(Path(where).as_posix()).name else []
+    except (OSError, UnicodeDecodeError):
+        return {}
+    return dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))

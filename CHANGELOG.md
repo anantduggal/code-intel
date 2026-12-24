@@ -92,6 +92,10 @@
   build again.
 
 ### Added
+- **`code-intel review` holds a call against what it reaches now.** Change one import line, so that `price` comes from another
+  module, or take a method from a class whose base has one of that name, and each call that no longer fits its arguments is
+  reported, also in files the change does not touch. Until now only calls on changed lines, and those of a definition that itself
+  changed, were checked. The message says which definition the calls reached before.
 - **Python links from a type checker, to try out.** With `CODE_INTEL_CHECKER=1`, and `pyrefly==1.5.3` installed beside code-intel, a
   build asks [pyrefly](https://pyrefly.org) which definition each name leads to, and goes on by its own rules where pyrefly says
   nothing. No code and no settings of the project are used. Off by default: an update takes about a second longer with it.
@@ -240,6 +244,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel review` checks a call when any of its lines changes.** Take one argument out of a call that is written over several
+  lines, and nothing was said, since only the line on which the call begins was looked at. Now the whole text of the call counts. What
+  changes on the inner lines of an argument that is itself written over several is that argument's own.
 - **`code-intel review --reach --peers` prints the review again.** Asked for both, it ended with `KeyError: 'peers'` in place of the review
   as soon as the change called a function of the project, after the model had answered. Only `--format json` worked. The facts about the called
   functions stand once, at the start of the code around the change.
@@ -614,6 +621,27 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Go: calls, types and dead code follow the language's own rules.** Names are resolved scope by scope and types are
+  read in full, generics included, so a call links by the type of what it is called on. The types of other modules are read
+  too, from `vendor` or Go's download folder, in the versions `go.mod` names; nothing is downloaded.
+  - `impact` and `callers` of a type now name the functions, types and files that use it. Before, a type had no users.
+  - A call through an interface of the project is a possible call of each method that fits it, wherever the graph links
+    the two: in `impact`, `diff-impact`, `callers`, `callees`, `context`, `tests-for`, `trace` and the caller counts, in one
+    step and with the interface's method named. Such a caller is listed under "will break" only where one type fits and the
+    build knows that no other can, which it does not say of Go code yet.
+  - Which declaration a name means is worked out for each build: per platform, processor feature, tag or Go release, and
+    for each program where a folder has several. A type counts for an interface only if some build has both.
+  - A function used as a value, and the methods of a type handed over as an interface, count as used. Functions, methods
+    and types get a dead-code verdict. Generated files are read and marked, and get none.
+  - Not linked yet: a call through an interface of Go's own library, unless a type of the project is known to fit it.
+    That is so far one that embeds it. The Go page, `docs/go.md`, lists the other limits.
+  - A build does more for this: on cli/cli about 2.4 times the work, 14 seconds instead of 6. Generated files were skipped
+    before, so a repository full of them takes far longer: envoy's go-control-plane about 50 seconds instead of 2. Any edit of
+    a Go file still builds everything again.
+- **A review with Codex starts at once, also in a large project.** The whole project was written into a temporary folder before
+  the model was asked, and removed afterwards, though a review opens a few dozen places. The tools that Codex reads with now
+  take each file, each search and the list of files from git itself. They also see files that `export-ignore` keeps out of a
+  `git archive`, such as tests: those were missing.
 - **Updates are faster.** An update opens only the files that changed. It opened every file of the project to count its lines, and
   searched the disk for `AGENTS.md` twice.
 - **A review of a TypeScript or JavaScript change builds the project's graph once, not twice.** The graph of the changed side is
