@@ -225,7 +225,7 @@ def test_an_update_gives_the_links_a_full_build_does(tmp_path):
     assert [_calls(step.full) for step in done] == [line, ONE, line, ONE, ONE]
     near, far = "tests/unit/conftest.py:cart", "tests/conftest.py:cart"
     assert [_runs(step.full) for step in done[:4]] == [{("test_it", each)} for each in (far, near, far, near)]
-    assert _runs(done[4].full) == {("test_it", near), ("test_it", "tests/unit/conftest.py:lamp")}
+    assert _runs(done[4].full) == {("test_it", near), ("conftest.py", "tests/unit/conftest.py:lamp")}
     assert [step.name for step in done if step.db_diff or not step.incremental_path_taken] == []
 
 
@@ -260,13 +260,13 @@ USERS = {
         {("TestShop.test_it", f"{HERE}cart")},
     ),
     "a mock": (CART + "\n\n@patch('shop.make')\ndef test_it(cart): ...\n", set()),
-    "one for each test": (
-        CART.replace("fixture", "fixture(autouse=True)") + "\n\ndef test_it(): ...\n\n\ndef helper(): ...\n",
-        {("test_it", f"{HERE}cart")},
+    "one for each test, which says nothing of a single one": (
+        CART.replace("fixture", "fixture(autouse=True)") + "\n\ndef test_it(): ...\n\n\ndef test_other(cart): ...\n",
+        {("test_shop.py", f"{HERE}cart"), ("test_other", f"{HERE}cart")},
     ),
     "one for each test of a class": (
         "class TestShop:\n    @pytest.fixture(autouse=True)\n    def cart(self): ...\n\n    def test_in(self): ...\n\n\ndef test_it(): ...\n",
-        {("TestShop.test_in", f"{HERE}TestShop.cart")},
+        {("TestShop", f"{HERE}TestShop.cart")},
     ),
     "one that is not for each test": (CART.replace("fixture", "fixture(autouse=False)") + "\n\ndef test_it(): ...\n", set()),
     "a value of parametrize": (CART + TEST.replace("def test_it", '@pytest.mark.parametrize("cart", [1])\ndef test_it'), set()),
@@ -324,13 +324,14 @@ class TestAll:
 
 @pytest.mark.parametrize("autouse", ["", "(autouse=True)"])
 def test_a_value_from_parametrize_stands_in_place_of_the_fixture(tmp_path, autouse):
-    """However the test asks for it, and also where pytest runs the fixture for each test: held against pytest itself."""
+    """However the test asks for it: held against pytest itself. One that runs for each test has a link from the file for all of these."""
     graph = build_python_graph(tmp_path, {"test_shop.py": GIVEN.format(autouse=autouse)}, dead_code=False)
     command = [sys.executable, "-P", "-m", "pytest", "-q", "-s", "-p", "no:cacheprovider", "test_shop.py"]
     said = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True).stdout
     ran = {name for line in said.splitlines() if "RAN" in line for name in [line.split("RAN ")[1].split()[0].rstrip(".")]}
     assert "test_by_name" in ran and "passed" in said
-    assert {user.rpartition(".")[2] for user, _ in _runs(graph)} == ran
+    linked = {user.removesuffix(".py").rpartition(".")[2] for user, _ in _runs(graph)}
+    assert linked == (ran if not autouse else ran - {"test_without"} | {"test_shop"})
 
 
 LAMP = "\n\n@pytest.fixture\ndef lamp(): ...\n"

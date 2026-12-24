@@ -257,7 +257,7 @@ def trace_calls(
         if fields is not None:
             fields.done(path)
         classes.imports.own = _NONE_OF_ITS_OWN
-        for edge in classes.fixtures_of(asking.get(path, ())):
+        for edge in classes.fixtures_of(path, asking.get(path, ())):
             graph.add_edge(edge)
         # Even a file that lost its last call must forget its old dependencies.
         graph.set_type_sources(path, reads)
@@ -1100,6 +1100,10 @@ def _links(answers: Sequence[Edge | None], unsure: bool) -> list[Edge]:
             found[edge.target_id] = edge
     unsure = unsure or len(found) > 1 or None in answers
     return [replace(edge, confidence=min(edge.confidence, MAY_RUN)) if unsure else edge for edge in found.values()]
+
+
+def _fixture_call(at: Node) -> dict[str, Any]:
+    return {"call_line": at.start_line, "resolution_tier": FIXTURE, "call_type": "fixture"}
 
 
 def class_resolver(graph: KnowledgeGraph, repo_path: Path | None) -> _ClassResolver:
@@ -3879,15 +3883,17 @@ class _ClassResolver:
         given = _element_type(ret) if ret and _yields(self._defs(fixture.file_path).get(fixture.start_line or 0)) else None
         return self.class_ref(given, fixture.file_path) if given else self._returns(fixture, owner)
 
-    def fixtures_of(self, asking: Iterable[Node]) -> Iterator[Edge]:
-        """A link from each test and fixture to the fixtures that pytest runs for it."""
+    def fixtures_of(self, path: str, asking: Iterable[Node]) -> Iterator[Edge]:
+        """A link from each test and fixture of the file to the fixtures that pytest runs for it, and to each that runs for all tests of a
+        class, a file or a folder (``autouse=True``) one from the class, or the test file or ``conftest.py``, that holds it."""
+        for holder, fixture in self.fixtures.always.get(path, ()):
+            yield Edge(holder, fixture.id, EdgeType.CALLS, 1.0, _fixture_call(fixture))
         for node in asking:
             for name, always in self.fixtures.used_by(node, self._lineage, self._note):
                 found, unsure = self.ways.answers(lambda node=node, name=name: self.fixtures.found(node, name, *self._how_to_look))
                 for fixture in found:
                     if fixture is not None:
-                        meta = {"call_line": node.start_line, "resolution_tier": FIXTURE, "call_type": "fixture"}
-                        yield Edge(node.id, fixture.id, EdgeType.CALLS, 1.0 if always and not unsure else MAY_RUN, meta)
+                        yield Edge(node.id, fixture.id, EdgeType.CALLS, 1.0 if always and not unsure else MAY_RUN, _fixture_call(node))
 
     def _fixture(self, hint: tuple[str, str]) -> Node | None:
         name, _, asking = hint[1].partition("|")

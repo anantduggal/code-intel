@@ -40,7 +40,7 @@ class Fixtures:
         self._source = source
         self._held: dict[tuple[str, str], str] = {}
         self._names: dict[str, str] = {}
-        self._always: dict[str, list[str]] = {}  # where a fixture with ``autouse=True`` stands -> its name
+        self.always: dict[str, list[tuple[str, Node]]] = {}  # file -> its fixtures with ``autouse=True``, each with what holds it
         self._asked: dict[str, frozenset[str]] = {}
         self._variables = functools.cache(self._read_variables)
         self._marks = functools.cache(self._read_marks)
@@ -49,7 +49,11 @@ class Fixtures:
                 self._held[_holder(node), name] = node.id
                 self._names[node.id] = name
                 if any(k.arg == "autouse" and _is_true(k.value) for call in _written_on(node) for k in call.keywords):
-                    self._always.setdefault(_holder(node), []).append(name)
+                    around = _holder(node)
+                    holder = (
+                        around if around != node.file_path else f"{node.file_path}:{PurePosixPath(node.file_path).name}:{NodeKind.FILE}"
+                    )
+                    self.always.setdefault(node.file_path, []).append((holder, node))
 
     def is_one(self, node: Node) -> bool:
         return node.id in self._names
@@ -64,16 +68,15 @@ class Fixtures:
     def used_by(self, node: Node, above: Callable[[str], list[str]], read: Callable[[str], None]) -> list[tuple[str, bool]]:
         """The names of the fixtures that pytest runs for a test or a fixture, each with whether it always does: by its parameters and by
         ``request.getfixturevalue("db")``; for a test also by ``pytest.mark.usefixtures("db")`` on it, on a class around it or for the whole
-        file, and each one with ``autouse=True`` that it could ask for; but none that ``parametrize`` gives a value. ``read``: see ``given``."""
+        file; but none that ``parametrize`` gives a value, and none that runs for each test there is (``always``): that says nothing of
+        this one. ``read``: see ``given``."""
         names = set(self._parameters(node, above))
         chosen = self._asked_in_the_body(node) if "request" in names else set[tuple[str, bool]]()
         if self._is_test(node):
-            places, files = self._places(node, above)
-            for path in files:
+            for path in self._places(node, above)[1]:
                 read(path)
             used = [call for call in self._marks_of(node) if _dotted(call.func).endswith(".usefixtures")]
             names.update(name for call in used for part in call.args for name in _names_in(part))
-            names.update(name for place in (*places, *files) for name in self._always.get(place, ()))
         by_name = dict((*sorted(chosen), *((name, True) for name in names)))  # the last word on a name holds
         given = set().union(
             *map(_parametrized, self._marks_of(node))
