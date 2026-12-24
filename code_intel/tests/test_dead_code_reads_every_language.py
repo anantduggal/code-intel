@@ -15,7 +15,7 @@ from code_intel.constants import NodeKind
 from code_intel.review.snapshot import build_graph
 from code_intel.tests.differential import Repo, load
 from pipeline.references import names_read
-from pipeline.ts_parser import TSX_LANGUAGE
+from pipeline.ts_parser import TSX_LANGUAGE, found_in
 
 USED = {
     "javascript": {
@@ -293,7 +293,7 @@ def _seconds(text: str, own: dict[str, bool]) -> tuple[dict[str, list[int]], flo
     source = text.encode()
     tree = Parser(TSX_LANGUAGE).parse(source)
     start = time.process_time()
-    return names_read(tree, TSX_LANGUAGE, source, own), time.process_time() - start
+    return names_read(tree, source, own, found_in(tree)), time.process_time() - start
 
 
 def test_a_large_file_is_read_in_time() -> None:

@@ -736,7 +736,8 @@ _READERS: dict[str, Reader] = {
 # -- TypeScript and JavaScript --------------------------------------------------------------------------------------------
 
 #: Where a file names a member of any object, or what another module defines. A key, a field and a tag's attribute only declare a name.
-_NAMED = (
+#: ts_parser.py looks for these together with what else it wants from a file: a walk through the tree costs more than what is found.
+NAMED = (
     "(member_expression property: (_) @name)",
     "(nested_identifier property: (_) @name)",
     "(nested_type_identifier name: (_) @name)",
@@ -762,13 +763,12 @@ _DECLARES = {
 }  # fmt: skip
 
 
-def names_read(tree: Tree, grammar: Language, source: bytes, own: Mapping[str, bool]) -> dict[str, list[int]]:
+def names_read(tree: Tree, source: bytes, own: Mapping[str, bool], named: Mapping[str, list[Any]]) -> dict[str, list[int]]:
     """The names that a TypeScript or JavaScript file reads, as :func:`collect_name_reads` stores them for Python: the members of any
     object, what it imports, and what it defines itself. *own*: the names of its definitions, each with whether one of them stands inside
-    a function. Which definition a name means is not asked: that keeps more alive, never less."""
+    a function. *named*: what :data:`NAMED` finds in it. Which definition a name means is not asked: that keeps more alive, never less."""
     root = tree.root_node
     lines: dict[str, set[int]] = {}
-    named = QueryCursor(_names_query(grammar)).captures(root)
     for node in named.get("name", ()):
         lines.setdefault((node.text or b"").decode("utf-8", errors="replace"), set()).add(node.start_point[0] + 1)
     for node in chain(named.get("text", ()), named.get("start", ())):
@@ -782,7 +782,7 @@ def names_read(tree: Tree, grammar: Language, source: bytes, own: Mapping[str, b
     # what a script defines a module can name, too: dead code looks for that (``_named_by_modules``), it is rare
     module = not is_script(root)
     bound: dict[int, set[str]] = {}
-    for name, found in _bare_names(root, grammar, source, own, module).items():
+    for name, found in _bare_names(root, tree.language, source, own, module).items():
         declared = {node.start_byte for node in found if declares(node)}
         hidden = len(declared) > 1 and own.get(name) is False  # a variable of a function may have the name, too
         for node in found:
@@ -868,11 +868,6 @@ def declares(node: Any) -> bool:
     """Whether a name stands there as the name of a definition or a variable."""
     field = _DECLARES.get(node.parent.type)
     return field == "" or (field is not None and node.parent.child_by_field_name(field) == node)
-
-
-@functools.cache
-def _names_query(grammar: Language) -> Any:
-    return Query(grammar, " ".join(_NAMED))
 
 
 @functools.cache
