@@ -420,6 +420,7 @@ def _build_into(
     except ConfigError as exc:
         _fail(str(exc))
     noted().scanner = scan.scanner
+    noted().root = repo_path if len(scan.config.repos) <= 1 else None
     if for_a_question or incremental:
         cannot_be_read = read_as_before(Path(db).parent, scan.scanner, mounts(scan, repo_path))
         for why in cannot_be_read.values() if not for_a_question else ():

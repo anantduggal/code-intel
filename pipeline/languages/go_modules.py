@@ -123,6 +123,9 @@ class OtherModules:
             else:
                 yield f"{file.name}\n".encode() + file.read_bytes()
 
+    def text(self, package: str) -> bytes:
+        return b"\n".join(file.read_bytes() for file in self.files(package))
+
     def _look_for(self, package: str) -> list[Path]:
         if not _is_path(package):
             return []

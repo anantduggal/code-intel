@@ -1356,9 +1356,17 @@ class GoPlugin(BaseLanguagePlugin):
     def _kept(self, ctx) -> Tables | None:
         """The tables of the last build, if this is an update that can go by them."""
         said = self._said_before(ctx)
-        if said is None or any(self._found(path) != was for path, was in said["others"].items()):
-            return None
-        return Tables.of_data(said)
+        return Tables.of_data(said) if said is not None else None
+
+    def _moved_outside(self, kept: Tables) -> set[str]:
+        """The packages of other modules that are not what they were, and those that import one, through however many steps."""
+        moved = todo = {path for path, was in kept.others.items() if self._found(path) != was}
+        texts = {path: self._others.text(path) for path in kept.others} if moved and self._others is not None else {}
+        while todo:
+            named = [f'"{path}"'.encode() for path in todo]
+            todo = {path for path, text_of in texts.items() if path not in moved and any(name in text_of for name in named)}
+            moved = moved | todo
+        return moved
 
     def _to_follow(self, ctx, kept: Tables) -> set[str]:
         def source(gf: GoFile) -> str:
@@ -1366,7 +1374,7 @@ class GoPlugin(BaseLanguagePlugin):
 
         assert self._tables is not None
         changed = (*ctx.changed.added, *ctx.changed.modified, *ctx.changed.removed)
-        return to_follow(self._tables, kept, changed, self._files, source, lambda ask: bool(self._brought_by(ask)))
+        return to_follow(self._tables, kept, changed, self._moved_outside(kept), self._files, source, lambda ask: bool(self._brought_by(ask)))
 
     def _keep(self, graph, ctx, kept: Tables | None) -> None:
         """For the next update, as plain data."""

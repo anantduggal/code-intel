@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
 from code_intel.db import GraphStore, UnreadableDatabase
-from code_intel.freshness.current import compare, waited_for, without_what_is_left
+from code_intel.freshness.current import compare, is_waited, of_no_language, waited_for, without_what_is_left
 from code_intel.freshness.delta import RowChanges, stale_records
 from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts
 from code_intel.graph import KnowledgeGraph
@@ -228,7 +228,7 @@ def refresh(
     output_dir = db_path.parent
     stage("read_cache")
     scan = scan or ScanContext()
-    noted().scanner = scan.scanner
+    noted().scanner, noted().root = scan.scanner, repo_path
     manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan, disabled, history)
     if isinstance(manifest, Fallback):
         return manifest
@@ -410,13 +410,14 @@ def _find_changes(
     if manifest.read_files is None:
         return Fallback("The stored build did not record what it read of each file")
     waits, left = waited_for(manifest) if for_a_question else None, dict[str, str]()
-    if waits is None and (folder := manifest.looked_for.changed_folder()):
+    folders = manifest.looked_for.changed_folders(repo_path)
+    if waits is None and (folder := of_no_language(folders)) is not None:
         return Fallback(f"{folder} came, went or changed, and types are read there")
     if now is None:
         now = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
     noted().at_start = now
     if waits is not None:
-        now = without_what_is_left(manifest, now, waits, left)
+        now = without_what_is_left(manifest, now, waits, left, folders)
     now = as_read_here(now)
     left |= dict.fromkeys(noted().as_before, "")
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
@@ -430,7 +431,8 @@ def _find_changes(
         return Fallback(f"{moved} came or went, and the settings for pytest take other files for tests now")
     programs = {path: state.language for path, state in {**manifest.read_files, **now}.items() if state.language}
     be, fe = by_language(changed, programs)
-    whole = done_whole(repo_path, scan, disabled, _tracked_files(work.graph)[0], looked_for, changed, beside, programs)
+    looked_in = {language for language, _folder in folders if is_waited(language, waits)}
+    whole = done_whole(repo_path, scan, disabled, _tracked_files(work.graph)[0], looked_for, changed, beside, programs, looked_in)
     be_head = history.head if history else _git_rev_parse(repo_path)
     fe_head = _git_rev_parse(frontend_root) if frontend_root and frontend_root.exists() and manifest.fe_commit_sha else ""
     changes = _Changes(
@@ -493,10 +495,11 @@ def done_whole(
     changed: ChangedFileSet,
     beside: ChangedFileSet,
     programs: Mapping[str, str],
+    looked_in: AbstractSet[str],
 ) -> DoneWhole:
     """The languages that a change makes an update do whole: a source file of theirs changed, or one that their phases asked for
-    (it may be in ``beside``). With each goes the language whose code it shares, for its names lead there. ``files``: those of
-    the stored graph; ``programs``: as :func:`by_language`."""
+    (it may be in ``beside``), or a folder that they ``looked_in``. With each goes the language whose code it shares, for its names lead
+    there. ``files``: those of the stored graph; ``programs``: as :func:`by_language`."""
 
     def is_of(plugin: LanguagePlugin, path: str) -> bool:
         return plugin.owns(path) or programs.get(path) == plugin.id
@@ -507,7 +510,11 @@ def done_whole(
         if p.id not in UPDATED_BY_FILE
     ]
     paths = {*changed.added, *changed.modified, *changed.removed}
-    told = {p.id for p in plugins if any(asked(each, notes.languages.get(p.id, LookedFor())) is not None for each in (changed, beside))}
+    told = {
+        p.id
+        for p in plugins
+        if p.id in looked_in or any(asked(each, notes.languages.get(p.id, LookedFor())) is not None for each in (changed, beside))
+    }
     hit = told | {p.id for p in plugins if any(is_of(p, path) for path in paths)}
     again = [p for p in plugins if p.id in hit or not hit.isdisjoint(p.shares_code_with)]
     unasked = told - {p.id for p in plugins if p.asks_settings_again}
