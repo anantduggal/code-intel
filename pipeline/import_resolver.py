@@ -128,7 +128,7 @@ def resolve_imports(
         if changed_files is not None and node.file_path not in changed_files:
             continue
         if node.metadata:
-            for key in ("unbound_imports", "import_choices"):  # this resolution finds them again
+            for key in ("unbound_imports", "import_choices", "imported_twice"):  # this resolution finds them again
                 node.metadata.pop(key, None)
         sources[node.file_path] = set()
         if node.metadata and "py_imports" in node.metadata:
@@ -151,6 +151,7 @@ def resolve_imports(
     module_scope_pairs: set[tuple[str, str, str | None]] = set()
     choices = _ImportChoices(graph)
     bound: dict[str, list[str]] = {path: [] for path in sources}  # file -> all that a reader of its imports can see
+    ways: dict[tuple[str, str], list[dict[str, object]]] = {}  # (file, target) -> how the file imports it
     in_order = _with_star_names(sorted(all_imports, key=lambda i: i.deferred), modules, repo_path, sources)
     for imp in (single for each in in_order for single in modules.name_by_name(each)):
         if imp.is_star:
@@ -187,8 +188,16 @@ def resolve_imports(
                 module_scope_pairs.add(pair)
             graph.add_edge(edge)
             bound[imp.source_file].append(repr((edge.target_id, edge.confidence, sorted(edge.metadata.items()))))
+            way = {key: value for key, value in edge.metadata.items() if key != "name_without_node"}
+            if "name_without_node" not in edge.metadata and way not in (known := ways.setdefault(pair[:2], [])):
+                known.append(way)
     for path, names in choices.record().items():
         bound[path].append(repr(sorted(names.items())))
+    for (file_id, target), known in ways.items():
+        file_node = graph.get_node(file_id)
+        if len(known) > 1 and file_node is not None:  # storage keeps one edge per (file, target)
+            file_node.metadata = file_node.metadata or {}
+            file_node.metadata.setdefault("imported_twice", []).extend([target, way] for way in known)
     _keep_import_sources(graph, sources)
     for path, seen in bound.items():
         graph.set_import_digest(path, hashlib.sha256("\n".join(sorted(seen)).encode()).hexdigest()[:16])
