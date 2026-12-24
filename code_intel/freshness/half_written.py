@@ -1,6 +1,7 @@
 """What a half-written line takes from the rest of its file: an open brace, and the functions below it stand inside another one, or in no tree
 at all, though each of them is there in the text. The rule names no language. It compares two syntax trees of one grammar, that of the
-last text without this loss and that of the text now. An error alone is no loss: a grammar can lack a form of valid code."""
+last text without this loss and that of the text now. An error alone is no loss, and one that was there before is not half written: a
+grammar can lack a form of valid code."""
 
 from __future__ import annotations
 
@@ -14,11 +15,13 @@ _Statement = tuple[tuple[str, ...], str, bytes]
 
 
 def first_line_of_loss(before: tuple[Tree, bytes], now: tuple[Tree, bytes]) -> int | None:
-    """The line of the first error in the text ``now``, where that takes away a statement or a call which still stands in it."""
-    root = now[0].root_node
-    if not root.has_error or not (_misses_a_statement(before, now) or _misses_a_call(before, now)):
-        return None
-    return _first_error(root).start_point[0] + 1
+    """The line of the first new error in the text ``now``, where a statement or a call is missing which still stands in it."""
+    known = Counter(text for _, text in _errors(*before))
+    for line, text in _errors(*now):
+        if known[text] == 0:
+            return line if _misses_a_statement(before, now) or _misses_a_call(before, now) else None
+        known[text] -= 1
+    return None
 
 
 def _misses_a_statement(before: tuple[Tree, bytes], now: tuple[Tree, bytes]) -> bool:
@@ -62,7 +65,12 @@ def _calls(tree: Tree, source: bytes) -> Iterator[bytes]:
         left += node.named_children
 
 
-def _first_error(node: Node) -> Node:
-    while not (node.is_error or node.is_missing):
-        node = next((child for child in node.children if child.has_error or child.is_missing), node.children[0])
-    return node
+def _errors(tree: Tree, source: bytes) -> list[tuple[int, bytes]]:
+    """The line and its text of each error, from the first on."""
+    lines, found, left = source.splitlines(), set[int](), [tree.root_node]
+    while left:
+        node = left.pop()
+        if node.is_error or node.is_missing:
+            found.add(node.start_point[0])
+        left += [child for child in node.children if child.has_error or child.is_missing or child.is_error]
+    return [(at + 1, lines[at].strip() if at < len(lines) else b"") for at in sorted(found)]

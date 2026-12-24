@@ -143,7 +143,11 @@ ODD = "\nexport interface Box<out T> {\n  get(): T\n}\n"
 
 @pytest.fixture
 def web(repo: Repo) -> Repo:
-    for name, text in {"a": NEAR, "b": "export function far(a: number) {\n  return a\n}\n", "odd": NEAR.replace("near", "nearby") + ODD}.items():
+    for name, text in {
+        "a": NEAR,
+        "b": "export function far(a: number) {\n  return a\n}\n",
+        "odd": NEAR.replace("near", "nearby") + ODD,
+    }.items():
         repo.write(f"web/{name}.ts", text)
     repo.write("web/user.ts", "import { near } from './a'\n\nexport function user() {\n  return near(1)\n}\n")
     repo.commit("web")
@@ -176,6 +180,13 @@ def test_an_error_that_takes_nothing_away_holds_nothing_up(web: Repo) -> None:
     web.write("web/a.ts", NEAR + ODD + "\nexport function later() {\n  return far(2)\n}\n")
     found, said = _callers("web/b.ts:far:Function")
     assert found == {"near", "nearby", "later"} and "cannot be read" not in said
+
+
+def test_an_error_that_was_there_before_is_nothing_half_written(web: Repo) -> None:
+    """The whole edit of a file that the grammar never reads whole counts at once, also where the old line still stands in a remark."""
+    web.write("web/odd.ts", NEAR.replace("near", "nearby").replace("return far(a)", "// return far(a)\n  return a") + ODD)
+    found, said = _callers("web/b.ts:far:Function")
+    assert found == {"near"} and "cannot be read" not in said
 
 
 def test_a_build_by_hand_that_starts_from_a_graph_does_so_too(repo: Repo) -> None:
