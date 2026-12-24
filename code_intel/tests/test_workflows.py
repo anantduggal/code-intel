@@ -173,8 +173,8 @@ def test_the_tests_run_in_five_parts_and_the_check_that_a_merge_asks_for_waits_f
     assert scripts["divide"].endswith(f"test_parts.py divide {len(parts)}")
     assert f"test_parts.py gather {len(parts)} " in scripts["Every test file ran, once"]
     # one place says who runs what, and a part runs and reports exactly that
-    assert tests["env"] == {"FILES": "${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}"}
-    assert scripts["Run tests"].endswith(" $FILES") and scripts["What ran"].endswith(" $FILES")
+    assert tests["env"] == {"TEST_FILES": "${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}"}
+    assert scripts["Run tests"].endswith(" code_intel/tests") and scripts["What ran"].endswith(" $TEST_FILES")
     assert tests["needs"] == "divide" and tests["strategy"]["fail-fast"] is False
     # the check has the name that main's rules ask for; left out it would count as passed, so it always runs and asks for "success"
     assert gather["name"] == "pytest (${{ matrix.os }}, Python ${{ matrix.python }})"
