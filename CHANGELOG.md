@@ -323,6 +323,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A build with a Python file that no Python can read is as fast as before.** Such a file, a template or a linter's test data, was parsed about
+  125 times instead of once; a project with many of them took seven times as long to build.
 - For contributors: a test of clones made without their files or trees no longer fails now and then on a fast machine. Its second form could be
   answered from the graph of the first.
 - **The docs say for which languages a constant's page shows who sets it: Go.** They said it of Python, too, where the page of a constant
