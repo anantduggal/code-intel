@@ -335,6 +335,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel review --backend codex --graph-tools` could ask the model before the graph tools were up.** codex does not
+  wait for a tool server that starts slowly, as it does on a busy machine, nor for one that does not start. The review then
+  ran without the graph and did not say so. Now codex waits, and without the tools the review stops with the reason.
 - **A review of a TypeScript change no longer takes a name for a use of a function that happens to be called the same.** For a changed
   function in an object, as `cancel` in `{ cancel: () => ... }`, the lines that name it outside the change are put beside it for the
   model. A field `cancel` of a type and a key `cancel` of another object stood there as well, and took the room of real calls. Now
