@@ -1294,6 +1294,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Commands and reviews do not look through all installed packages again and again.** A small review asked 11 to 15 times which language
+  plug-ins are installed. The list is kept now until a package comes or goes; a server that is running still finds a plug-in that is
+  installed beside it.
 - **A review looks for the callers of a symbol once.** It goes back from each changed symbol to the tests that run it, and symbols that
   changed together have many callers in common: the links into each were read anew every time. The report is the same.
 - **Dead code in a Python project takes a little less time.** Whether something outside may call a method was worked out for every object that a
