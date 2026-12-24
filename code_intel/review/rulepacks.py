@@ -68,7 +68,7 @@ def enabled_packs(ctx: Context) -> list[RulePack]:
 
 def _changed_files(ctx: Context) -> Iterator[_File]:
     for path, added in sorted(ctx.added_by_file.items()):
-        if not path.endswith(".py") or is_test_path(path) or not added:
+        if not ctx.head.is_python(path) or is_test_path(path) or not added:
             continue
         lines = ctx.head.lines(path)
         try:

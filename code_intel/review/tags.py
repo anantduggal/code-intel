@@ -126,7 +126,7 @@ def _module_scopes(ctx) -> list[Tagged]:
         added = _outside(ctx.hix, path, ctx.added_by_file.get(path, set()))
         removed = _outside(ctx.bix, path, ctx.removed_by_file.get(path, set()))
         lines = frozenset(side for side, own in (("removed", removed), ("added", added)) if own)
-        if path.endswith(".py") and lines:
+        if (ctx.head.is_python(path) or ctx.base.is_python(path)) and lines:
             empty = frozenset()
             out.append(Tagged(path, path, path, empty, empty, lines, _shown(ctx.head, path, added), _shown(ctx.base, path, removed)))
     return out

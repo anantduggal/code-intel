@@ -14,7 +14,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import accumulate
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from tree_sitter import Node as SyntaxNode
 from tree_sitter import Tree
@@ -25,9 +25,10 @@ from code_intel.review.linemap import Diff
 from code_intel.review.snapshot import working_files
 from code_intel.review.sources import WORKTREE, WorkingFiles, read_blob, read_listed
 from code_intel.review.touched import touched_symbols
-from code_intel.review.word_search import lines_naming
+from code_intel.review.word_search import WITHOUT_AN_ENDING, lines_naming
 from pipeline.languages import code_that_can_use, runs_through_its_class
 from pipeline.languages.grammars import import_statements, names_a_member, syntax_tree
+from pipeline.languages.of_file import as_text_says, as_written, suffix
 
 
 @dataclass
@@ -44,14 +45,17 @@ def lines_that_name(repo: Path, diff: Diff, room: int) -> Outside:
     modified = [s.node for s in touched.symbols if s.change == "modified"]
     homes: defaultdict[str, set[str]] = defaultdict(set)  # name -> the endings of the files that can use what has it
     for n in [*modified, *touched.removed, *touched.unread]:
-        homes[_used_by_name(n)] |= code_that_can_use(n.file_path)
+        homes[_used_by_name(n)] |= code_that_can_use(as_written(n))
     out = Outside()
     if not homes:
         return out
     found = lines_naming(repo, diff.head, sorted(homes), *(f"*{ending}" for ending in sorted(set().union(*homes.values()))))
+    files = _Files(repo, diff.head)
+    for name, by_path in lines_naming(repo, diff.head, sorted(homes), WITHOUT_AN_ENDING).items():
+        found.setdefault(name, {}).update(by_path)
     shown = {(f.new_path, line) for f in diff.files for h in f.hunks for line in range(h.new_start, h.new_start + h.new_len)}
     places = {
-        name: {(path, line) for path, lines in found.get(name, {}).items() if PurePosixPath(path).suffix in endings for line in lines}
+        name: {(path, line) for path, lines in found.get(name, {}).items() if suffix(files.as_written(path)) in endings for line in lines}
         - shown
         for name, endings in homes.items()
     }
@@ -59,7 +63,6 @@ def lines_that_name(repo: Path, diff: Diff, room: int) -> Outside:
         if _used_by_name(n) == n.name:
             here = [line for line in found.get(n.name, {}).get(n.file_path, {}) if line >= (n.start_line or 0)]
             places[n.name].discard((n.file_path, min(here, default=0)))
-    files = _Files(repo, diff.head)
     by_name = [(_used_by_name(n), bool((n.metadata or {}).get("member"))) for n in [*modified, *touched.removed, *touched.unread]]
     for name in {name for name, member in by_name if member} - {name for name, member in by_name if not member}:
         places[name] = {at for at in places[name] if files.reads_member(*at, name)}  # a local variable of that name is no use of it
@@ -90,6 +93,7 @@ class _Files:
 
     def __init__(self, repo: Path, sha: str) -> None:
         self.repo, self.sha = repo, sha
+        self._written: dict[str, str] = {}
         self.read: dict[str, tuple[bytes, list[int], Tree] | None] = {}  # the source, where each line starts, the tree
 
     @cached_property
@@ -104,13 +108,22 @@ class _Files:
     def reads_member(self, path: str, line: int, name: str) -> bool:
         """Whether the line reads *name* off an object, or its file is one that no grammar reads as a whole."""
         found = self._named(path, line, name)
-        return not found or any(names_a_member(path, node) for node in found)
+        return not found or any(names_a_member(self.as_written(path), node) for node in found)
+
+    def _source(self, path: str) -> bytes | None:
+        return read_listed(self.repo, path, self._open_edits) if self.sha == WORKTREE else read_blob(self.repo, self.sha, path)
+
+    def as_written(self, path: str) -> str:
+        """The path with the ending of its language, for a program without one."""
+        if path not in self._written:
+            self._written[path] = path if suffix(path) else as_text_says(path, self._source(path) or b"")
+        return self._written[path]
 
     def _named(self, path: str, line: int, name: str) -> list[SyntaxNode]:
         """Each place of *name* in the line, as the grammar has it."""
         if path not in self.read:
-            source = read_listed(self.repo, path, self._open_edits) if self.sha == WORKTREE else read_blob(self.repo, self.sha, path)
-            tree = syntax_tree(path, source) if source is not None else None
+            source = self._source(path)
+            tree = syntax_tree(self.as_written(path), source) if source is not None else None
             starts = [0, *accumulate(len(text) + 1 for text in (source or b"").split(b"\n"))]
             self.read[path] = (source, starts, tree) if source is not None and tree is not None else None
         read = self.read[path]
@@ -122,7 +135,7 @@ class _Files:
         return [node for span in spans if (node := tree.root_node.descendant_for_byte_range(*span)) is not None]
 
     def _idle(self, path: str, at: SyntaxNode, removed: bool) -> bool:
-        node, imports = at, import_statements(path)
+        node, imports = at, import_statements(self.as_written(path))
         while node is not None:
             if "comment" in node.type:  # every grammar calls them so: comment, line_comment, block_comment
                 return True
@@ -136,6 +149,6 @@ class _Files:
 def _used_by_name(n: Node) -> str:
     """The name that code uses *n* by: of a method that the language calls by itself, as a constructor, the name of its class."""
     owner = class_id_of(n)
-    if owner is not None and runs_through_its_class(n.file_path, n.name):
+    if owner is not None and runs_through_its_class(as_written(n), n.name):
         return qual_of(owner).rpartition(".")[2]
     return n.name

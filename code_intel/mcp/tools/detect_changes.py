@@ -7,8 +7,9 @@ symbols are reported as unmapped changes.
 
 from __future__ import annotations
 
+import json
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from code_intel.db import GraphStore, among, by_place
@@ -18,6 +19,7 @@ from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import detect_changes_hints
 from code_intel.mcp.scope import _REPO_LABELS, _REPO_ORDER, ScopeType
 from pipeline.languages import all_extensions, load_plugins
+from pipeline.languages.of_file import LANGUAGE, suffix, with_ending
 
 # The installed language plug-ins.
 _PLUGINS = load_plugins()
@@ -38,12 +40,23 @@ def _is_graph_file(file_path: str) -> bool:
     return any(file_path.endswith(ext) for ext in _GRAPH_EXTENSIONS)
 
 
-def _in_scope(graph_files: list[str], scope: ScopeType) -> list[str]:
+def _programs(adapter: GraphStore, changed: list[str]) -> dict[str, str]:
+    """The language of each changed file without an ending that the graph has, as its first line named it."""
+    asked = [path for path in changed if not suffix(path)]
+    rows = (
+        adapter.query(f"SELECT file_path, metadata FROM CodeNode WHERE kind = 'File' AND file_path {among('files')}", {"files": asked})
+        if asked
+        else []
+    )
+    return {path: language for path, metadata in rows if (language := json.loads(metadata or "{}").get(LANGUAGE)) is not None}
+
+
+def _in_scope(graph_files: list[str], scope: ScopeType, programs: Mapping[str, str]) -> list[str]:
     """The changed graph files a scope keeps. "be" and "fe" keep their language's files. Without a scope, or with
     any other value, every file is kept."""
     if isinstance(scope, str) and scope in _SCOPE_LANGUAGE:
         extensions = _scope_extensions(scope)
-        return [f for f in graph_files if f.endswith(extensions)]
+        return [f for f in graph_files if with_ending(f, programs.get(f)).endswith(extensions)]
     return graph_files
 
 
@@ -95,10 +108,12 @@ def _map_changes(adapter: GraphStore, changed: list[str], scope: ScopeType) -> t
     Only files some language reads can map to symbols, and the scope narrows those. So a changed file no language
     reads is always unmapped, and a graph file outside the scope is not listed at all.
     """
-    graph_files = _in_scope([f for f in changed if _is_graph_file(f)], scope)
+    programs = _programs(adapter, changed)
+    read = [f for f in changed if f in programs or _is_graph_file(f)]
+    graph_files = _in_scope(read, scope, programs)
     nodes = _map_files_to_nodes(adapter, graph_files) if graph_files else []
     mapped_files = {n["file_path"] for n in nodes}
-    not_read = [f for f in changed if not _is_graph_file(f)]
+    not_read = [f for f in changed if f not in read]
     without_symbols = [f for f in graph_files if f not in mapped_files]
     return nodes, not_read + without_symbols
 

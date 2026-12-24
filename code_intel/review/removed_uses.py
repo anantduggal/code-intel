@@ -41,6 +41,7 @@ from code_intel.review.sources import WORKTREE, WorkingFiles, read_blob, read_li
 from code_intel.review.ts_names import TsFiles
 from code_intel.review.word_search import lines_naming
 from pipeline.languages import code_that_can_use
+from pipeline.languages.of_file import as_text_says, as_written, is_python, is_python_text, suffix
 
 #: Standard modules whose classes are asked what they define when a class of the repository extends one.
 _ASKED = {"builtins": builtins, "abc": abc, "enum": enum, "typing": typing, "collections.abc": collections.abc}
@@ -188,7 +189,7 @@ def uses_left(head: _Head, removed: list[Node]) -> dict[str, list[Use]]:
     if not wanted:
         return {}
     hits = head.side.lines_with(sorted({n.name for n in wanted}))
-    return {n.id: _uses_of(head, n, _related(hits.get(n.name, {}), n.file_path)) for n in wanted if class_id_of(n) not in head.gone}
+    return {n.id: _uses_of(head, n, _related(hits.get(n.name, {}), n, head.text)) for n in wanted if class_id_of(n) not in head.gone}
 
 
 def is_dunder(name: str) -> bool:
@@ -201,10 +202,10 @@ def named_in_code(adapter: Queryable, repo: Path, head: str, names: set[str]) ->
     return {name for name, by_path in lines_naming(repo, head, sorted(names)).items() if files & by_path.keys()}
 
 
-def _related(by_path: dict[str, dict[int, str]], home: str) -> dict[str, dict[int, str]]:
-    """The files in the languages that can use a definition of the file *home*."""
-    endings = code_that_can_use(home)
-    return {p: lines for p, lines in by_path.items() if PurePosixPath(p).suffix in endings}
+def _related(by_path: dict[str, dict[int, str]], gone: Node, text: Callable[[str], str]) -> dict[str, dict[int, str]]:
+    """The files in the languages that can use the definition *gone*. ``text``: of a file, for one without an ending."""
+    endings = code_that_can_use(as_written(gone))
+    return {p: lines for p, lines in by_path.items() if suffix(p if suffix(p) else as_text_says(p, text(p))) in endings}
 
 
 def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[Use]:
@@ -214,7 +215,7 @@ def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[U
     home = head.moved.get(gone.file_path, gone.file_path)
     if PurePosixPath(home).suffix in head.ts.extensions:
         return sorted((Use(p, ln, Verdict(v)) for p in hits for ln, v in head.ts.uses(p, gone, home)), key=lambda u: (u.path, u.line))
-    if not home.endswith(".py"):
+    if not is_python(gone):
         return [Use(p, ln, Verdict.UNCLEAR) for p in sorted(hits) for ln in code_uses(head.text(p).splitlines(), gone.name, python=False)]
     now = replace(gone, file_path=home, id=home + gone.id.removeprefix(gone.file_path))
     out: set[Use] = set()
@@ -889,7 +890,7 @@ class _Head:
         self._set.update({name: set() for name in new})  # what one is set on is looked up in names that may be read from here
         for name, hits in self.side.lines_with(new).items():
             told = re.compile(rf"""[.'"]{re.escape(name)}\b""")
-            there = [p for p, lines in hits.items() if p.endswith(".py") and any(map(told.search, lines.values()))]
+            there = [p for p, lines in hits.items() if any(map(told.search, lines.values())) and is_python_text(p, self.text(p))]
             for module in filter(None, map(self.module, there)):
                 things = [self.type_of(module, on, at) for on, at in module.set_from_outside(name)]
                 self._set[name] |= {t.id for t in things if t is not None and t.what == "module" and t.id != module.path}

@@ -136,6 +136,26 @@ def test_what_only_it_calls_is_not_dead(repo: Repo) -> None:
     assert after == before and "shop/run.py cannot be read now" in said
 
 
+def test_a_program_without_an_ending_is_held_like_any_other(repo: Repo) -> None:
+    """And no longer once its first line names another program: it is no Python then, and not one that is half written."""
+    program = "#!/usr/bin/env python3\nfrom shop.b import old\n\n\ndef ship():\n    return old()\n"
+    repo.write("bin/ship", program)
+    repo.commit("a program")
+    build(repo.path, _db(repo), incremental=False)
+    repo.write("bin/ship", program.replace("def ship():", "def ship(:"))
+    repo.write("bin/new", program.replace("def ship():", "def new(:"))
+    for _ in range(2):  # and after a build by hand that starts from a graph
+        found, said = _callers("old")
+        assert found == {"ship"} and "bin/ship cannot be read now, line 5 has a syntax error" in said
+        assert "bin/new cannot be read, line 5 has a syntax error: nothing of it is in the answer" in said
+        build(repo.path, _db(repo), incremental=True)
+    repo.write("bin/ship", "#!/bin/sh\nif true; then echo ship; fi\n")
+    repo.write("bin/new", "#!/bin/sh\nif true; then echo new; fi\n")
+    build(repo.path, _db(repo), incremental=True)
+    found, said = _callers("old")
+    assert found == set() and "cannot be read" not in said
+
+
 NEAR = "import { far } from './b'\n\nexport function near(a: number) {\n  return far(a)\n}\n"
 #: Valid, and the grammar of tree-sitter knows no ``out``.
 ODD = "\nexport interface Box<out T> {\n  get(): T\n}\n"

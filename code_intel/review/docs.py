@@ -134,7 +134,7 @@ def _docstrings(report: Report) -> Iterator[Ranked]:
         return
     by_file: dict[str, set[str]] = {}
     for c in report.changed:
-        if c.change != "added" and c.path.endswith(".py") and not c.name.startswith("_"):
+        if c.change != "added" and ctx.base.is_python(c.path) and not c.name.startswith("_"):
             by_file.setdefault(c.path, set()).add(c.name)
     for path, names in by_file.items():
         lines = ctx.base.lines(path)

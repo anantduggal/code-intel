@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from code_intel.constants import SCOPE_KINDS, NodeKind
@@ -27,6 +27,7 @@ from code_intel.review.snapshot import _plans, git, hidden_files, resolve_ref
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_blob, read_listed
 from pipeline.languages import all_extensions
 from pipeline.languages.base import LanguagePlugin
+from pipeline.languages.of_file import suffix
 from pipeline.parse_cache import with_parse_session
 from pipeline.scan import leads_out, read_file
 
@@ -164,7 +165,7 @@ class _File:
                 around = around.rpartition(".")[0]
         if path and self.symbols:
             source = (self.snap.root / path).read_bytes()
-            if path.endswith(".py"):
+            if self.snap.is_python(path):
                 self.definitions = python_code(source, {qual_of(n.id) for n in self.symbols}) or {}
             else:
                 self.quiet = quiet_lines(path, source)
@@ -174,7 +175,7 @@ class _File:
         source = self.source()
         if source is None or not self.changed:
             return set()
-        if self.path.endswith(".py"):
+        if self.snap.is_python(self.path):
             return self.changed & module_level_lines(source)
         own = {ln for n in self.symbols for a, b in self.spans(n) for ln in range(a, b + 1)}
         lines = source.decode("utf-8", "replace").splitlines()
@@ -183,7 +184,7 @@ class _File:
 
     def source(self) -> bytes | None:
         """None for no file, or one in no language that a plug-in reads."""
-        return read_file(self.snap.root, self.path) if PurePosixPath(self.path).suffix in all_extensions() else None
+        return read_file(self.snap.root, self.path) if suffix(self.path) in all_extensions() or self.snap.language(self.path) else None
 
     def defined(self, n: Node) -> list[Definition]:
         return self.definitions.get(qual_of(n.id), [])

@@ -39,6 +39,7 @@ from code_intel.review.signatures import (
     index_calls,
 )
 from code_intel.review.snapshot import Snapshot
+from pipeline.languages.of_file import as_written, is_python
 
 if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
@@ -334,7 +335,7 @@ def _ev_fact(e: Edge) -> str:
 
 
 def _signature_checkable(n: Node, ix: Index) -> bool:
-    if not n.file_path.endswith(".py") or n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+    if not is_python(n) or n.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
         return False
     for d in n.decorators or []:
         if decorator_base(d) not in SIGNATURE_KEEPING_DECORATORS:
@@ -360,7 +361,7 @@ _CTOR_SKIP_DECOS = ("dataclass", "dataclasses.dataclass", "attr.s", "attrs.defin
 
 def constructor_of(cls: Node, ix: Index) -> Node | None:
     """The ``__init__`` that a call of *cls* binds to, when the class's own source makes that certain."""
-    if not cls.file_path.endswith(".py") or cls.kind != NodeKind.CLASS:
+    if not is_python(cls) or cls.kind != NodeKind.CLASS:
         return None
     if any(decorator_base(d) in _CTOR_SKIP_DECOS for d in (cls.decorators or [])):
         return None
@@ -506,7 +507,7 @@ def _class_level_change(ctx: Context, cls: Node) -> bool:
             continue
         a, b = own_span(n, snap)
         members = [own_span(m, snap) for m in ix.by_file.get(n.file_path, []) if m is not n and a < span(m)[0] and span(m)[1] <= b]
-        comment = "#" if n.file_path.endswith(".py") else None  # in JS, "#count = 0" is a field
+        comment = "#" if is_python(n) else None  # in JS, "#count = 0" is a field
         for ln in lines_outside(by_file.get(n.file_path, set()), [(a, b)], members):
             text = snap.line(n.file_path, ln).strip()
             if text and not (comment and text.startswith(comment)):
@@ -784,7 +785,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
 
     findings: list[Finding] = []
     looked_up = (".py", *ctx.names.ts.extensions)
-    left = uses_left(ctx.names, [ctx.bix.symbols[sid] for sid in sorted(ctx.removed_ids) if ctx.bix.symbols[sid].file_path.endswith(looked_up)])
+    left = uses_left(ctx.names, [ctx.bix.symbols[sid] for sid in sorted(ctx.removed_ids) if as_written(ctx.bix.symbols[sid]).endswith(looked_up)])
     for sid in sorted(ctx.removed_ids):
         bn = ctx.bix.symbols[sid]
         if ctx.bix.is_test(bn) or (bn.name.startswith("__") and bn.name.endswith("__")):
@@ -800,7 +801,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         said: dict[tuple[str, int], set[Verdict]] = defaultdict(set)
         for u in left.get(sid, []):
             said[u.path, u.line].add(u.verdict)
-        broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts and at[0].endswith(".py")}
+        broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts and ctx.head.is_python(at[0])}
         found = {at for at, verdicts in said.items() if verdicts == {Verdict.FOUND}}  # not REBOUND: what takes the use over may not fit
         sites = [_broken_use(ctx, bn, path, line) for path, line in sorted(broken)]
         site_conf = [0.95] * len(sites)
@@ -845,7 +846,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                 lost_where.add(where)
             elif _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None, bn):
                 continue
-            if conf == 0.95 and not hpath.endswith((".py", ".go")) and _led_elsewhere(ctx, e, src_h_id, bline, hline, bn.name):
+            if conf == 0.95 and not (hpath.endswith(".go") or ctx.head.is_python(hpath)) and _led_elsewhere(ctx, e, src_h_id, bline, hline, bn.name):
                 continue  # Python and Go have been asked by their own rules: a use can lead to what moved and no longer compile
             tier = (e.metadata or {}).get("resolution_tier")
             if tier in _RECEIVER_TIERS:
@@ -926,7 +927,7 @@ def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list
         if not hpath:
             continue
         lines = ctx.head.lines(hpath)
-        for i in code_uses(lines, name, python=hpath.endswith(".py")):
+        for i in code_uses(lines, name, python=ctx.head.is_python(hpath)):
             if (hpath, i) in seen:
                 continue
             out.append(Evidence(hpath, i, f"still uses `{name}`", lines[i - 1].strip()[:160], "RIGHT",
@@ -1060,7 +1061,7 @@ def _handed_over(ctx: Context) -> Iterator[tuple[Edge, str]]:
     elsewhere, or a method went from a class whose base has one of that name."""
     for sid, edges in ctx.hix.outgoing.items():
         before = ctx.bix.outgoing.get(sid, [])
-        if not ctx.hix.file_of(sid).endswith(".py") or [e.target_id for e in before] == [e.target_id for e in edges]:
+        if not ctx.head.is_python(ctx.hix.file_of(sid)) or [e.target_id for e in before] == [e.target_id for e in edges]:
             continue
         was = _reached(before, partial(_line_now, ctx.diff, ctx.bix.file_of(sid)))
         now = _reached(edges, lambda line: line)
@@ -1109,7 +1110,7 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
     for sid in sig_changed:
         candidates[sid].extend(ix.callers(sid))
     for path in ctx.added_by_file:
-        if not path.endswith(".py") or not (touched := _touched_calls(ctx, path)):
+        if not ctx.head.is_python(path) or not (touched := _touched_calls(ctx, path)):
             continue
         for sid in (*(n.id for n in ix.by_file.get(path, [])), f"{path}:{PurePosixPath(path).name}:{NodeKind.FILE}"):
             for e in ix.outgoing.get(sid, []):
@@ -1134,7 +1135,7 @@ def check_call_bindings(ctx: Context) -> list[Finding]:
         for e in edges:
             said = e.metadata or {}
             line, path, at = said.get("call_line"), ix.file_of(e.source_id), _place(e)
-            if not line or not path.endswith(".py") or at is None:
+            if not line or not ix.snap.is_python(path) or at is None:
                 continue  # nothing is written there that calls it (a route that a test client asks for)
             if (path, at) in seen:
                 continue
@@ -1259,7 +1260,7 @@ def check_public_api(ctx: Context) -> list[Finding]:
         hn, bn = ctx.hix.symbols[sid], ctx.bix.symbols[sid]
         if not (ctx.bix.is_public(bn) or ctx.hix.is_public(hn)) or (hn.parameters or "") == (bn.parameters or ""):
             continue
-        if not hn.file_path.endswith(".py") or hn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+        if not is_python(hn) or hn.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
             continue
         old, new = Signature.parse(bn.parameters), Signature.parse(hn.parameters)
         if old is None or new is None:
@@ -1301,7 +1302,7 @@ def check_override_drift(ctx: Context) -> list[Finding]:
     out: list[Finding] = []
     for sid in sorted(ctx.modified_ids):
         hn, bn = ix.symbols[sid], bix.symbols[sid]
-        if hn.kind != NodeKind.METHOD or not hn.file_path.endswith(".py") or hn.name.startswith("__"):
+        if hn.kind != NodeKind.METHOD or not is_python(hn) or hn.name.startswith("__"):
             continue
         if (hn.parameters or "") == (bn.parameters or ""):
             continue

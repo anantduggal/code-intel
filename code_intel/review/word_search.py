@@ -25,6 +25,10 @@ _PATTERN_CHARS = 16_000
 _ASCII_WORDS = {"LC_ALL": "C"}
 
 
+#: The files whose name has no dot, as a pattern of git's (gitglossary, "pathspec"): it knows no "or" with an ending.
+WITHOUT_AN_ENDING = ":(exclude,glob)**/*.*"
+
+
 def lines_with(folder: Path, head: str | None, names: Iterable[str], *paths: str) -> list[tuple[str, int, str]]:
     """(path, line number, text) of each line that has one of *names* as a word, as ``git grep -w`` takes one: at the commit *head*, in
     the working tree (``WORKTREE``: with the new files that git does not ignore, and without what the user hides from git), or in a

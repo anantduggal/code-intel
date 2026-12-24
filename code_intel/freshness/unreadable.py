@@ -15,9 +15,10 @@ from pathlib import Path
 
 from code_intel.git_settings import without_filters
 from pipeline.file_state import FileState, as_known, as_read, file_state, is_source, is_unparsed, unparsed
-from pipeline.fingerprint import BuildManifest, changed_sources
+from pipeline.fingerprint import BuildManifest, _is_python_source, changed_sources
 from pipeline.languages import all_extensions, load_plugins
 from pipeline.languages.base import BaseLanguagePlugin
+from pipeline.languages.of_file import language_of, language_of_text
 from pipeline.repo_files import noted
 from pipeline.scan import Scanner
 from pipeline.source import read_instead, read_source
@@ -74,16 +75,18 @@ def without_what_cannot_be_read(
 
 def _unreadable_at(path: str, manifest: BuildManifest, graph: Path, mounted: Mapping[str, Path]) -> int | None:
     """The line at which the file on the disk cannot be read, by the rule of its language. A file that git holds as it is, is meant so."""
-    if path.endswith(".py"):
-        return syntax_error(place(path, mounted))
-    from code_intel.freshness.half_written import first_line_of_loss  # tree-sitter: only an edited file needs it before an answer
-
-    state, plugin = (manifest.read_files or {}).get(path), next((p for p in load_plugins() if p.owns(path)), None)
-    if state is None or not isinstance(plugin, BaseLanguagePlugin) or not plugin.available():
-        return None
     try:
         source = place(path, mounted).read_bytes()
     except OSError:
+        return None
+    language = language_of_text(path, source)
+    plugin = next((p for p in load_plugins() if p.owns(path) or p.id == language), None)
+    if plugin is not None and plugin.id == "python":
+        return syntax_error(place(path, mounted))
+    from code_intel.freshness.half_written import first_line_of_loss  # tree-sitter: only an edited file needs it before an answer
+
+    state = (manifest.read_files or {}).get(path)
+    if state is None or not isinstance(plugin, BaseLanguagePlugin) or not plugin.available():
         return None
     tree = plugin.tree(path, source)
     if tree is None or not tree.root_node.has_error or (text := _last_text(graph, place(path, mounted), manifest, state)) is None:
@@ -122,12 +125,15 @@ def read_as_before(graph: Path, scanner: Scanner, mounted: Mapping[str, Path]) -
     if manifest is None or manifest.read_files is None:
         return {}
     left, now = dict[str, str](), dict[str, FileState]()
-    for path in (mount + name for mount, root in mounted.items() for name in scanner.files(root)):
-        before = manifest.read_files.get(path)
-        if not (path.endswith(".py") if before is None else is_source(before)):
-            continue
-        if (state := file_state(place(path, mounted), as_read(before))) is not None:
-            now[path] = as_known(state, before)
+    for mount, root in mounted.items():
+        program = language_of(root, load_plugins())
+        for name in scanner.files(root):
+            path, language = mount + name, program(name) or ""
+            before = manifest.read_files.get(path)
+            if not (_is_python_source(path, language) if before is None else is_source(before) and before.language == language):
+                continue
+            if (state := file_state(root / name, as_read(before))) is not None:
+                now[path] = as_known(state._replace(language=language), before)
     without_what_cannot_be_read(manifest, graph, now, mounted, left)
     for path in left:
         state = manifest.read_files.get(path)
@@ -174,7 +180,7 @@ def keep_texts(graph: Path, states: Mapping[str, FileState], mounted: Mapping[st
     texts, current, endings = graph / TEXTS, {state.sha256 for state in states.values()}, tuple(all_extensions())
     for path in {*(_edited(mounted) if anew is None else anew), *noted().as_before}:
         state = states.get(path)
-        if state is None or not path.endswith(endings) or not is_source(state) or is_unparsed(state):
+        if state is None or not (state.language or path.endswith(endings)) or not is_source(state) or is_unparsed(state):
             continue
         with contextlib.suppress(OSError):
             text = read_source(place(path, mounted))

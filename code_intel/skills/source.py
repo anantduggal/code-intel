@@ -25,8 +25,10 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
+from code_intel.constants import PYTHON_EXTENSIONS
 from code_intel.mcp.code import _tree
 from code_intel.skills.grammar import Stands, stands_at
+from pipeline.languages.of_file import is_python_text, suffix
 from pipeline.scan import leads_out
 
 if TYPE_CHECKING:
@@ -287,9 +289,10 @@ class SourceView(Protocol):
 def view_of(root: Path, path: str, def_starts: Mapping[int, Collection[str]]) -> SourceView:
     """The exact view for a Python file that parses, the line-pattern view for anything else. ``def_starts``: the
     names of the graph's defs by first line, which tell a definition the line patterns cannot (a Java or JS method)."""
-    if path.endswith((".py", ".pyi")):
+    if suffix(path) in ("", *PYTHON_EXTENSIONS):
         try:
-            view = PythonView.parse((root / path).read_text(encoding="utf-8", errors="replace"))
+            text = (root / path).read_text(encoding="utf-8", errors="replace")
+            view = PythonView.parse(text) if path.endswith(".pyi") or is_python_text(path, text) else None
         except OSError:
             view = None
         if view is not None:

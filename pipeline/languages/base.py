@@ -63,6 +63,7 @@ class LanguagePlugin(Protocol):
     id: str
     display_name: str
     extensions: frozenset[str]
+    programs: frozenset[str]  # that run a file of this language without an ending, as its first line names them, without a version
     maturity: Maturity
     shares_code_with: frozenset[str]  # the ids of the languages that its code can use without a binding, and that can use it
     # A question waits for the edits of this language before it is answered. Yes only where the whole update after an edit was
@@ -109,6 +110,7 @@ class BaseLanguagePlugin:
     id = ""
     display_name = ""
     extensions: frozenset[str] = frozenset()
+    programs: frozenset[str] = frozenset()
     maturity: Maturity = "L0"
     shares_code_with: frozenset[str] = frozenset()
     quick_update = False

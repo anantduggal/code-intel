@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import json
 import os
 import re
 from collections import defaultdict
@@ -38,6 +39,7 @@ from code_intel.skills.source import Match, Shape, SourceView, Span, innermost, 
 from pipeline.dead_code import is_test_path
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import all_extensions
+from pipeline.languages.of_file import LANGUAGE, with_ending
 
 #: Edge types that make the source depend on the target, as ``callers`` reads them.
 DEPENDENT_EDGES = tuple(DEPENDENT_EDGE_WEIGHTS)
@@ -456,7 +458,7 @@ class _File:
         def_starts: dict[int, set[str]] = defaultdict(set)
         for s in spans:
             def_starts[s.start].add(short_name(s.name).rsplit(".", 1)[-1])
-        return cls(path, indexed, _is_code(path), is_test_path(path), view_of(root, path, def_starts), spans)
+        return cls(path, indexed, indexed or _is_code(path), is_test_path(path), view_of(root, path, def_starts), spans)
 
     def classify(self, matches: list[Match], edges: _Edges) -> tuple[list[Hit], set[str]]:
         """One hit per (line, class), and the graph defs (or ``file:<path>`` at module level) whose code uses can
@@ -549,8 +551,8 @@ def _is_code(path: str) -> bool:
 def _graph_files(adapter: GraphStore, mounts: Mounts) -> dict[str, str]:
     """Source files the graph parsed, path under the searched root -> path in the graph: a File node in a parsed
     language (a YAML or Markdown file can have a File node too, but no symbols or edges, so its hits are text)."""
-    rows = adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")
-    return {mounts.to_text(r[0]): r[0] for r in rows if r[0] and _is_code(r[0])}
+    rows = adapter.query("SELECT file_path, metadata FROM CodeNode WHERE kind = 'File'")
+    return {mounts.to_text(r[0]): r[0] for r in rows if r[0] and _is_code(with_ending(r[0], json.loads(r[1] or "{}").get(LANGUAGE)))}
 
 
 def _graph_spans(adapter: GraphStore, paths: Collection[str]) -> dict[str, list[Span]]:

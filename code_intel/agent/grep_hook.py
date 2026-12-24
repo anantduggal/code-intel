@@ -300,7 +300,8 @@ def files_of(root: str) -> list[str]:
 
 
 def with_endings(names: list[str], endings: list[str] | None) -> list[str]:
-    return names if endings is None else [name for name in names if os.path.splitext(name)[1] in endings]
+    """Those that a question waits for: also each without an ending, since only its first line says what it is."""
+    return names if endings is None else [name for name in names if os.path.splitext(name)[1] in {"", *endings}]
 
 
 def names_digest(names: list[str]) -> str:

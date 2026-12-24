@@ -24,6 +24,7 @@ from pathlib import Path
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
+from pipeline.languages.of_file import is_python, suffix
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +51,7 @@ class _CommitRecord:
     sha: str
     date: str
     author: str
-    files: list[str]  # Only .py files after filtering
+    files: list[str]  # only .py files and those without an ending
     total_file_count: int  # All files in the raw commit (for bulk filtering)
     parents: str = ""
     committed: float | None = None
@@ -117,7 +118,7 @@ def detect_coupling(
     current_files: set[str] = set()
     file_path_to_node_id: dict[str, str] = {}
     for node in graph.iter_nodes():
-        if node.kind == NodeKind.FILE:
+        if node.kind == NodeKind.FILE and is_python(node):
             current_files.add(node.file_path)
             file_path_to_node_id[node.file_path] = node.id
 
@@ -180,7 +181,7 @@ def _parse_git_log(repo_path: Path, max_commits: int, head: str | None = None) -
 
     Uses a single subprocess call with --name-only to get all file names per
     commit (no file type filter). Each commit's total_file_count reflects ALL
-    files while the files list contains only .py files.
+    files while the files list contains only .py files and those without an ending.
     """
     cmd = [
         "git",
@@ -211,7 +212,7 @@ def _parse_git_log(repo_path: Path, max_commits: int, head: str | None = None) -
 def parse_log(text: str) -> list[_CommitRecord]:
     """The commits in ``git log`` output written with ``LOG_FORMAT`` and ``--name-only``, in the order git printed them.
 
-    A record keeps its ``.py`` files and counts all of them. File lines are stripped and blank ones skipped. A commit
+    A record keeps its ``.py`` files and those without an ending, and counts all of them. File lines are stripped and blank ones skipped. A commit
     whose sha is empty is dropped with its files, and so are lines before the first COMMIT line; a field the line lacks
     is ``""``.
     """
@@ -219,7 +220,7 @@ def parse_log(text: str) -> list[_CommitRecord]:
     for fields, files in _commit_blocks(text):
         sha, date, author, parents, stamp = [*fields[1:6], "", "", "", "", ""][:5]
         if sha:
-            py_files = [f for f in files if f.endswith(".py")]
+            py_files = [f for f in files if suffix(f) in ("", ".py")]  # which of those without an ending are Python, the graph says
             committed = float(stamp) if stamp.isascii() and stamp.isdigit() else None
             commits.append(_CommitRecord(sha, date, author, py_files, len(files), parents, committed))
     return commits

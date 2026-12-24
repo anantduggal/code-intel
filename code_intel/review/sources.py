@@ -15,7 +15,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
 
+from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
+from pipeline.languages.of_file import LANGUAGE
 from pipeline.repo_files import LookedFor
 from pipeline.scan import read_file
 
@@ -96,6 +98,14 @@ class Snapshot:
         if rel_path not in self._lines:
             self._lines[rel_path] = self.source(rel_path).decode("utf-8", errors="replace").splitlines()
         return self._lines[rel_path]
+
+    def language(self, path: str | None) -> str | None:
+        """What a file of this side without an ending is written in, as the build read its first line."""
+        node = self.graph.get_node(f"{path}:{path.rpartition('/')[2]}:{NodeKind.FILE}") if path else None
+        return (node.metadata or {}).get(LANGUAGE) if node is not None else None
+
+    def is_python(self, path: str | None) -> bool:
+        return path is not None and (path.endswith(".py") or self.language(path) == "python")
 
     @property
     def home(self) -> Path:
