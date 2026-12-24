@@ -25,9 +25,12 @@ A symbol is confirmed dead only when every gate came back empty:
 - no call from live code;
 - no string in live code that is its path (`"shop.cart.total"`), Python;
 - no read of its name in live code outside its own definition, in Python, TypeScript and JavaScript: a function that
-  is passed on, put in an object, exported by name or written as a tag, and a member of that name of any object
-  (`module.total`). A default export is used when another file imports the module's default, under any name. A
-  function's own variable of the same name is another thing;
+  is passed on, put in an object or written as a tag, and a member of that name of any object (`module.total`). A
+  function's own variable of the same name is another thing. An export is used by the file that takes it:
+  - by its name; the line `export { total }` alone uses nothing;
+  - as the module's default, under any name;
+  - with the whole module, when code does more with it than name one export after the other:
+    `import * as schema from "./schema"` and `drizzle(db, { schema })`, `Object.values(await import("./x"))`;
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
   decorators, protocol and dunder methods, configured whitelists.
 
