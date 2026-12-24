@@ -443,7 +443,7 @@ class RustPlugin(BaseLanguagePlugin):
                     child = self._child_file(st, cur, name, path_attr, inline)
                     if child is None:
                         continue
-                    parent = self._inline_module(cur.module, inline)
+                    parent = self._inline_module(cur.module, tuple(inside for inside, _path in inline))
                     if child.module is not None:
                         # A test can include a library source again with #[path]. Bind it without parsing it twice.
                         parent.children.setdefault(name, child.module)
@@ -484,12 +484,13 @@ class RustPlugin(BaseLanguagePlugin):
             rf.mod_rs = rf.path.endswith(("/mod.rs", "/lib.rs", "/main.rs")) or rf.path in ("mod.rs", "lib.rs", "main.rs")
             st.modules[rf.path] = rf.module
 
-    def _mod_decls(self, root, source: bytes) -> list[tuple[str, str | None, tuple[str, ...], bool, tuple[str, ...], bool]]:
-        """``mod x;`` declarations of a file: (name, #[path] value, enclosing inline modules, under cfg(test), cfgs,
-        #[macro_use])."""
+    def _mod_decls(self, root, source: bytes) -> list[
+            tuple[str, str | None, tuple[tuple[str, str | None], ...], bool, tuple[str, ...], bool]]:
+        """``mod x;`` declarations of a file: (name, #[path] value, enclosing inline modules with theirs, under
+        cfg(test), cfgs, #[macro_use])."""
         out = []
 
-        def scan(container, inline: tuple[str, ...], cfg_test: bool, cfgs: tuple[str, ...] = ()) -> None:
+        def scan(container, inline: tuple[tuple[str, str | None], ...], cfg_test: bool, cfgs: tuple[str, ...] = ()) -> None:
             attrs: list[str] = []
             for child in container.named_children:
                 if child.type == "attribute_item":
@@ -508,7 +509,7 @@ class RustPlugin(BaseLanguagePlugin):
                             out.append((name, path_attr, inline, test, gates,
                                         _any(_MACRO_USE.match, _macro_attrs(a[2:-1].strip() for a in attrs))))
                         else:
-                            scan(body, (*inline, name), test, gates)
+                            scan(body, (*inline, (name, path_attr)), test, gates)
                 if child.type not in ("line_comment", "block_comment"):
                     attrs = []
 
@@ -550,15 +551,18 @@ class RustPlugin(BaseLanguagePlugin):
                 st.fn_macros.setdefault(text(name_node, src), []).append((crate_root, *found))
 
     def _child_file(self, st: _RepoState, cur: RustFile, name: str, path_attr: str | None,
-                    inline: tuple[str, ...]) -> RustFile | None:
-        here = PurePosixPath(cur.path).parent
+                    inline: tuple[tuple[str, str | None], ...]) -> RustFile | None:
+        """The file of ``mod name;`` (Rust Reference, the path attribute). An inline module around it is a folder: the one
+        its own #[path] names, else one of its name, in the folder of a file that is no mod.rs."""
+        base = PurePosixPath(cur.path).parent
+        own = "" if cur.mod_rs else PurePosixPath(cur.path).stem
+        for inside, folder in inline:
+            base = base / folder if folder is not None else base / own / inside
+            own = ""
         if path_attr is not None:
-            base = here if not inline else (here if cur.mod_rs else here / PurePosixPath(cur.path).stem).joinpath(*inline)
             cands = [str(base / path_attr)]
         else:
-            base = here if cur.mod_rs else here / PurePosixPath(cur.path).stem
-            base = base.joinpath(*inline) if inline else base
-            cands = [str(base / f"{name}.rs"), str(base / name / "mod.rs")]
+            cands = [str(base / own / f"{name}.rs"), str(base / own / name / "mod.rs")]
         for c in cands:
             c = _normpath(c)
             if c in st.files:
