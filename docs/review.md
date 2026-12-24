@@ -57,10 +57,10 @@ comment's report, read locally) run the checks by default; `--no-checks` turns t
 pull request, the review reads them by itself, from the event of the GitHub run or through `gh` where you are logged in, and says so. It
 does that where the pull request's last commit is part of what is reviewed, as it is with plain `code-intel review` on the branch: there is
 nothing to type. A review of your open edits alone (`code-intel review HEAD`) does not ask: they are not in the pull request yet.
-`--no-description` leaves the text alone. You can also give the text:
+`--no-description` leaves the text alone. You can also give the text, from a file or, with `-`, from standard input:
 
 ```bash
-code-intel review --description pr.md   # or - for stdin
+code-intel review --description pr.md
 ```
 
 The search never sees the text, so it finds the same with and without it (only a prompt of your own shows it, if it has `{description}` in
