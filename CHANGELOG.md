@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **Go: each link of a call knows its own call.** Beside the line of the whole call, a link says where the called name begins
+  (`call_at`: its line, and the characters before it there). So `goods.price(2) + shipping.price(2, 3)`, or the steps of a chain over several
+  lines, are told apart. A link whose name does not stand in the text has none.
 - **The explorer finds a field and shows who reads it and who sets it.** Search for `total` or `Till.total`: its page names each function
   that reads the field and each that sets it, with the lines and with what is written there. The page of a constant or of a Go package
   variable names who sets it, too. In Go and Python projects.
