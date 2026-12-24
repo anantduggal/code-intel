@@ -260,6 +260,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust counts `_` and `..` in a tuple pattern.** After `let (_, b) = pair;` a call on `b` was linked to a method of the
+  first element's type. Behind `..`, and in `for (_, x) in items.iter().enumerate()`, such a call had no link.
 - **`code-intel dead` no longer calls your migrations, entities and jobs confirmed dead:** what a package loads from a
   folder, a glob or a file that the project gives it is used, as `up` and `down` of a migration for Umzug, Kysely or
   Knex, the entities of TypeORM, the routes of `@fastify/autoload` or the file of a BullMQ worker. No package is known by
