@@ -1,0 +1,1 @@
+In Python, a variable of a module that is another name for something is a Constant, whatever its letters, and who uses it uses what is behind it, too.

@@ -1956,6 +1956,9 @@ def detect_dead_code(
     for edge in chain(graph.get_edges(edge_type=EdgeType.REFERENCES), graph.get_edges(edge_type=EdgeType.USES_TYPE)):
         if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
             continue
+        used = symbol_by_id.get(edge.target_id) if edge.type == EdgeType.REFERENCES else None
+        if used is not None and (used.metadata or {}).get("other_name"):
+            continue  # ``OLD = Order``: the name-read rule sees every read of it, a link only the places that hand it on
         callers_of[edge.target_id].add(edge.source_id)
         pair = (edge.source_id, edge.target_id)
         caller_confidence[pair] = max(caller_confidence.get(pair, 0.0), edge.confidence)

@@ -18,8 +18,9 @@ import functools
 import logging
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, NamedTuple, TypeVar
 
@@ -37,11 +38,11 @@ from pipeline.import_resolver import ModuleFiles
 from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
+from pipeline.py_declared_types import can_be, module_type_aliases, name_text, type_statements
 from pipeline.py_declared_types import holds_class as _is_type_of
-from pipeline.py_declared_types import module_type_aliases, name_text, type_statements
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
 from pipeline.py_fixtures import Fixtures, may_ask
-from pipeline.py_imports import ImportChoice, import_bindings
+from pipeline.py_imports import ImportChoice, bound_by_record, import_bindings, imported_as, imported_name, records, typing_name
 from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
 
@@ -49,7 +50,6 @@ logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 _Kept = tuple[list[Any], bool, frozenset[str]]  # what an answer may be, whether that is unsure, the files read
-_TYPING = frozenset({"typing", "typing_extensions", "collections.abc"})
 _Slot = tuple[str, int]  # the place of a base in the list of a class
 #: Whether a value is of just the class it has: None, it is declared to be of it; else yes, unless a class below one of these has a
 #: member of its own by the name (``_ClassResolver.exact``).
@@ -156,17 +156,23 @@ def trace_calls(
         open_calls: dict[tuple[str, str | None], list[list[Any]]] = {}  # by caller and its class
         made_unless: list[list[Any]] = []
         for call in _through_aliases(calls, classes):
+            for edge in _links(*classes.ways.answers(functools.partial(_use_before_the_dot, call, classes))):
+                graph.add_edge(edge)
             if call.as_read and call.call_name not in properties:
                 continue  # no property has that name: nothing a read of it could run
             counted = read_stats if call.as_read else value_stats if call.as_value else stats
 
             once = iter((counted,))  # a call counts once, however often it is worked out
 
-            def link(call: RawCall = call, once: Iterator[_ResolutionStats] = once) -> Edge | None:
+            def link(call: RawCall = call, once: Iterator[_ResolutionStats] = once, behind: bool = False) -> Edge | None:
                 edge = _resolve_call(
                     call, same_file_index, import_name_index, class_method_index,
                     name_to_nodes, graph, next(once, _ResolutionStats()), module_import_names, classes,
                 )
+                if edge is not None and behind:
+                    target = classes.behind(edge.target_id)
+                    sure = edge.confidence if target is None or not target.endswith(f":{NodeKind.METHOD}") else min(edge.confidence, 0.8)
+                    edge = replace(edge, target_id=target, confidence=sure) if target not in (None, edge.target_id, edge.source_id) else None
                 if edge is not None and call.one_of:
                     edge = replace(edge, confidence=min(edge.confidence, MAY_RUN))
                 if edge is not None and (call.as_value or call.as_read):
@@ -175,10 +181,17 @@ def trace_calls(
 
             found, unsure = classes.ways.answers(link) if not call.unread else ([], False)
             links = _links(found, unsure)
-            is_open = not links and _is_open_self_call(call)
+            constants = [edge for edge in links if edge.target_id.endswith(f":{NodeKind.CONSTANT}")]
+            if constants:  # another name: what it stands for runs, too
+                behind, may_be = classes.ways.answers(functools.partial(link, behind=True))
+                links = _links([*found, *behind], unsure or may_be)
+                links = [edge for edge in links if edge.target_id not in {c.target_id for c in constants}]
+            is_open = not links and not constants and _is_open_self_call(call)
             said = _said(call, answers, symbol, classes) if answers is not None and symbol is not None else None
             if said is not None and not is_open:
-                links = _checked(call, links, said, graph, classes, sure=not (unsure or call.one_of))
+                again = any(classes.is_bound_again(edge.target_id) for edge in constants)
+                links = _checked(call, links, said, graph, classes, sure=not (unsure or call.one_of or again))
+            links = constants + links
             for edge in links:
                 unless = (edge.metadata or {}).pop(_DISPATCH_IF, None)
                 if not call.postponed or call.as_value:
@@ -320,7 +333,7 @@ def _as_reference(edge: Edge, graph: KnowledgeGraph, read_only: bool = False, on
     is where it is used). A property read through an instance runs its getter: a ``CALLS`` edge of call type
     ``property`` that keeps ``dispatch_from``, so it reaches the getter's overrides as a method call reaches a
     method's; *on_class* (``Box.size``, ``cls.size``) gives the property object, which runs nothing. Any other
-    function or method used as a value is a ``REFERENCES`` edge; *read_only* (an attribute loaded where it is no
+    function or method used as a value is a ``REFERENCES`` edge, and so is another name for one; *read_only* (an attribute loaded where it is no
     value: ``box.size + 1``) keeps only the property's read. Never by a fuzzy match on the name alone
     (``global_fuzzy``), and never to the scope itself."""
     meta = edge.metadata or {}
@@ -328,7 +341,7 @@ def _as_reference(edge: Edge, graph: KnowledgeGraph, read_only: bool = False, on
         return None
     if meta.get("call_type") in ("path", "named"):
         return edge
-    if not edge.target_id.endswith((f":{NodeKind.FUNCTION}", f":{NodeKind.METHOD}")):
+    if not edge.target_id.endswith((f":{NodeKind.FUNCTION}", f":{NodeKind.METHOD}")) and not _is_other_name(graph.get_node(edge.target_id)):
         return None
     kept = {k: v for k, v in meta.items() if k != "arg_count"}
     if _is_property(graph.get_node(edge.target_id)):
@@ -343,6 +356,19 @@ def _as_reference(edge: Edge, graph: KnowledgeGraph, read_only: bool = False, on
         kept.pop(mark, None)
     return Edge(source_id=edge.source_id, target_id=edge.target_id, type=EdgeType.REFERENCES,
                 confidence=edge.confidence, metadata=kept)
+
+
+def _use_before_the_dot(call: RawCall, classes: _ClassResolver) -> Edge | None:
+    """``Old.made()`` uses the name ``Old`` itself, too."""
+    if (named := classes.name_before_the_dot(call)) is None:
+        return None
+    kept = {k: v for k, v in _build_edge_metadata(call, "import_resolved").items() if k != "arg_count"}
+    return Edge(source_id=call.caller_node_id, target_id=named, type=EdgeType.REFERENCES, confidence=1.0, metadata=kept)
+
+
+def _is_other_name(node: Node | None) -> bool:
+    """A variable of a module that is another name for something (``Old = Order``: ``pipeline.parser``)."""
+    return node is not None and bool((node.metadata or {}).get("other_name"))
 
 
 def _on_class_object(call: RawCall, classes: _ClassResolver) -> bool:
@@ -575,10 +601,14 @@ class _Ways:
 class _Imports(Mapping[tuple[str, str], str]):
     """(file, local name) -> the node its import binds it to; for a name that may be several, one of them (``_Ways``)."""
 
-    def __init__(self, bound: Mapping[tuple[str, str], str], several: Mapping[tuple[str, str], list[ImportChoice]], ways: _Ways) -> None:
+    def __init__(
+        self, bound: Mapping[tuple[str, str], str], several: Mapping[tuple[str, str], list[ImportChoice]], ways: _Ways,
+        again: Mapping[tuple[str, str], str],
+    ) -> None:
         self._bound = bound
         self._several = several
         self._ways = ways
+        self._again = again  # the names that their module binds to something else, too, and their constants (``pipeline.parser``)
 
     def is_choice(self, key: tuple[str, str]) -> bool:
         return key in self._several
@@ -588,10 +618,25 @@ class _Imports(Mapping[tuple[str, str], str]):
         found = self._several.get(key)
         return self._ways.choice(key, found) if found is not None else None
 
+    def names_of(self, targets: Container[str | None]) -> frozenset[str]:
+        """What the files call these nodes that they import, by any import of a name that several bind."""
+        of_several = ((key, choice["target"]) for key, choices in self._several.items() for choice in choices)
+        return frozenset(name for (_, name), target in chain(self._bound.items(), of_several) if target in targets)
+
     def get(self, key: tuple[str, str], default: Any = None) -> Any:
-        choice = self.choice(key)
-        target = self._bound.get(key) if choice is None else choice["target"]
+        target, constant = self.imported(key), self._again.get(key)
+        if constant is not None:  # a module is asked for its members, which no constant has
+            is_module = (target or "").endswith((f":{NodeKind.FILE}", f":{NodeKind.EXTERNAL_MODULE}"))
+            target = self._ways.take([target, constant], unsure=True) if is_module else constant
         return default if target is None else target
+
+    def imported(self, key: tuple[str, str]) -> str | None:
+        """What the import alone binds the name to."""
+        choice = self.choice(key)
+        return self._bound.get(key) if choice is None else choice["target"]
+
+    def is_bound_again(self, key: tuple[str, str]) -> bool:
+        return key in self._again
 
     def __getitem__(self, key: tuple[str, str]) -> str:
         target = self.get(key)
@@ -674,7 +719,7 @@ def _build_import_name_index(
     files = {n.file_path: n.id for n in file_nodes}
     lines = {(n.file_path, rec.get("dot_count") or 0, rec.get("module_path") or "", name): rec.get("line", 0)
              for n in file_nodes for rec in (n.metadata or {}).get("py_imports") or () if not rec.get("deferred")
-             for name in _bound_by_record(rec)}
+             for name in bound_by_record(rec)}
     for edge in import_edges(graph):
         # source_id format: "{file_path}:{filename}:File"
         source_parts = edge.source_id.rsplit(":", 2)
@@ -715,17 +760,9 @@ def import_bound_names(file_node: Node) -> frozenset[str]:
     matched by name elsewhere (tier 4), so a definition of that name added or removed in another file changes nothing
     here (pipeline/name_cascade.py)."""
     recs = (file_node.metadata or {}).get("py_imports") or ()
-    names = {n for rec in recs if not (rec.get("deferred") or rec.get("is_star")) for n in _bound_by_record(rec)}
+    names = {n for rec in recs if not (rec.get("deferred") or rec.get("is_star")) for n in bound_by_record(rec)}
     names.discard("")
     return frozenset(names)
-
-
-def _bound_by_record(rec: dict[str, Any]) -> list[str]:
-    """The names one import record binds: each alias or name, or ``a`` for ``import a.b.c``."""
-    pairs = rec.get("names") or []
-    if not pairs:  # ``import a.b.c`` binds ``a``
-        return [rec.get("module_path", "").split(".", 1)[0]]
-    return [pair[1] if len(pair) > 1 and pair[1] else pair[0] for pair in pairs]
 
 
 def names_imported_by_file(graph: KnowledgeGraph) -> dict[str, frozenset[str]]:
@@ -2247,11 +2284,6 @@ def _normalize_annotation(ann: str) -> str | None:
 _UNION_HEADS = frozenset({"Union", "Optional"})
 
 
-def _imported_name(imp: dict[str, Any], name: str) -> str | None:
-    """The name in the imported module that a ``py_imports`` entry binds to ``name`` here (``x as name``), or None."""
-    return next((n for n, alias in imp.get("names") or () if (alias or n) == name), None)
-
-
 def _union_members(ann: str, depth: int = 0) -> list[str]:
     """The member type texts of a union, ``None`` left out: ``Union[A, B]``, ``Optional[A]``, ``A | B``, nested or
     quoted. Any other type text is its own one member."""
@@ -2398,7 +2430,8 @@ class _ClassResolver:
         self.ways = _Ways()
         self.imports = _Imports(import_name_index, {
             (n.file_path, name): found for n in graph.iter_nodes() if n.kind == NodeKind.FILE
-            for name, found in ((n.metadata or {}).get("import_choices") or {}).items()}, self.ways)
+            for name, found in ((n.metadata or {}).get("import_choices") or {}).items()}, self.ways, {
+            (n.file_path, n.name): n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT and (n.metadata or {}).get("imported")})
         self.same_file = same_file_index
         self.methods = class_method_index
         self.repo_path = repo_path  # module type aliases are read from source: None, none are expanded
@@ -2414,6 +2447,8 @@ class _ClassResolver:
         self._order_cache: dict[str, _Kept] = {}
         self._type_cache: dict[tuple[str, str], _Kept] = {}
         self._alias_cache: dict[str, dict[str, str]] = {}
+        self._module_names: dict[str, dict[str, _Alias]] = {}
+        self._behind_cache: dict[str, _Kept] = {}
         self._alias_values: dict[str, dict[str, tuple[list[RawCall], list[str]]]] = {}
         self._alias_uses: dict[tuple[str, str], tuple[list[RawCall], frozenset[str]]] = {}
         self._hints_cache: dict[str, dict[str, tuple[str, str]]] = {}
@@ -2498,7 +2533,7 @@ class _ClassResolver:
         text = self._file_aliases(file_path).get(name)
         if text is not None:
             return text, file_path
-        origin = self._imported_from(file_path, name)
+        origin = self._name_origin(file_path, name)
         return self._type_alias(origin[1], origin[0], depth + 1) if origin is not None else None
 
     def alias_uses(self, file_path: str, name: str) -> list[RawCall]:
@@ -2523,30 +2558,12 @@ class _ClassResolver:
         return not any(self.typing_name(file_path, written) == special for special, written in no_type_if)
 
     def typing_name(self, file_path: str, written: str) -> str | None:
-        """The name in ``typing``, ``typing_extensions`` or ``collections.abc`` that ``written`` (``Literal``, ``t.Literal``) is by the
-        file's imports."""
-        return next((name for module, name in self.imported_as(file_path, written) if module in _TYPING and "." not in name), None)
+        """``typing_name`` by the file's imports."""
+        return typing_name(records(self.graph.get_node(_file_id(file_path))), written)
 
     def imported_as(self, file_path: str, written: str) -> Iterator[tuple[str, str]]:
-        """Which name of which module outside ``written`` is by the file's imports: (``functools``, ``wraps``) for ``ft.wraps``; more
-        than one where a star import may bind it, too."""
-        node = self.graph.get_node(_file_id(file_path))
-        root, _, rest = written.partition(".")
-        for imp in ((node.metadata or {}).get("py_imports") if node is not None else None) or ():
-            module = imp.get("module_path") or ""
-            if imp.get("dot_count"):
-                continue
-            if imp.get("is_star"):
-                yield module, written
-            elif imp.get("style") != "import":
-                if (original := _imported_name(imp, root)) is not None:
-                    yield module, f"{original}.{rest}" if rest else original
-            elif rest and root in _bound_by_record(imp):
-                plain = root == module.partition(".")[0]
-                if not plain:
-                    yield module, rest
-                elif written.startswith(f"{module}."):
-                    yield module, written.removeprefix(f"{module}.")
+        """``imported_as`` by the file's imports."""
+        return imported_as(records(self.graph.get_node(_file_id(file_path))), written)
 
     def _uses_of_alias(self, file_path: str, name: str) -> list[RawCall]:
         if self.repo_path is None or (self.imports.get((file_path, name)) or "").endswith(f":{NodeKind.CLASS}"):
@@ -2647,7 +2664,7 @@ class _ClassResolver:
         node = self.graph.get_node(f"{file_path}:{PurePosixPath(file_path).name}:File")
         imports = ((node.metadata or {}).get("py_imports") if node is not None else None) or ()
         chosen = self.imports.choice((file_path, name))
-        for imp, original in ((imp, _imported_name(imp, name)) for imp in imports):
+        for imp, original in ((imp, imported_name(imp, name)) for imp in imports):
             if chosen is not None and chosen["module"] != "." * (imp.get("dot_count") or 0) + (imp.get("module_path") or ""):
                 continue
             module = self._import_target(file_path, imp.get("module_path")) if original is not None else None
@@ -2684,12 +2701,14 @@ class _ClassResolver:
             head, _, tail = name.rpartition(".")
             if "." in head:
                 return None
-            member = self.module_member(self.imports.get((file_path, head)), tail)
-            return member if member is not None and member.endswith(f":{NodeKind.CLASS}") else None
-        target = self.imports.get((file_path, name)) or self.same_file.get((file_path, name)) or self.star_member(file_path, name)
-        if target is not None and target.endswith(f":{NodeKind.CLASS}"):
-            return target
-        return None
+            target = self.behind(self.module_member(self.module_bound(file_path, head), tail))
+        else:
+            target = self.behind(self._bound_in(file_path, name) or self.star_member(file_path, name))
+        return target if target is not None and target.endswith(f":{NodeKind.CLASS}") else None
+
+    def _bound_in(self, file_path: str, name: str) -> str | None:
+        """What an import, a def, a class or an assignment of the module binds as ``name``."""
+        return self.imports.get((file_path, name)) or self.same_file.get((file_path, name)) or self.constant(file_path, name)
 
     def from_hint(
         self,
@@ -2997,7 +3016,8 @@ class _ClassResolver:
             return None
         module_file = module_id.rsplit(":", 2)[0]
         self._note(module_file)
-        return _module_member(module_id, name, self.same_file, self.imports) or self.star_member(module_file, name)
+        found = _module_member(module_id, name, self.same_file, self.imports) or self.star_member(module_file, name)
+        return found or (self.constant(module_file, name) if module_id.endswith(f":{NodeKind.FILE}") else None)
 
     def at_path(self, path: str) -> str | None:
         """The definition at a path, found as ``pkgutil.resolve_name`` finds it: the modules as far as there are any, or exactly
@@ -3016,7 +3036,7 @@ class _ClassResolver:
         if module is None:
             return None
         file_path, n = module
-        target = self.module_member(_file_id(file_path), parts[n]) or _existing(self.graph, f"{file_path}:{parts[n]}:{NodeKind.CONSTANT}")
+        target = self.module_member(_file_id(file_path), parts[n])
         for name in parts[n + 1:]:
             if target is None or not target.endswith(f":{NodeKind.CLASS}"):
                 return None
@@ -3024,9 +3044,73 @@ class _ClassResolver:
         return target
 
     def star_member(self, file_path: str, name: str) -> str | None:
-        """The def or class a star import binds as ``name`` in ``file_path``."""
+        """The def, class or constant a star import binds as ``name`` in ``file_path``."""
         source = self._star_source(file_path, name)
-        return (self.same_file.get((source, name)) or self.imports.get((source, name))) if source is not None else None
+        if source is None:
+            return None
+        return self.same_file.get((source, name)) or self.imports.get((source, name)) or self.constant(source, name)
+
+    def constant(self, file_path: str, name: str) -> str | None:
+        """The constant ``name`` of a module."""
+        return _existing(self.graph, f"{file_path}:{name}:{NodeKind.CONSTANT}")
+
+    @functools.cached_property
+    def _others(self) -> frozenset[str]:
+        """What a name for something else (``_is_other_name``) is called, in its module and where it is imported."""
+        marked = {n.id: n.name for n in self.graph.iter_nodes() if n.kind == NodeKind.CONSTANT and _is_other_name(n)}
+        return self.imports.names_of(marked).union(marked.values())
+
+    def name_before_the_dot(self, call: RawCall) -> str | None:
+        """The other name that ``Old.made()`` or ``kinds.Old.limit`` uses, for the variable ``Old`` of a module."""
+        if call.call_type != "attribute" or not call.receiver or call.postponed or call.unread:
+            return None
+        parts = call.receiver.split(".")
+        if parts[0] in call.local_names or self._others.isdisjoint(parts):
+            return None
+        for n in range(len(parts)):
+            module = ".".join(parts[:n])
+            found = self.module_member(self.imports.get((call.caller_file, module)), parts[n]) if n else self._bound_in(call.caller_file, parts[0])
+            if found is not None and _is_other_name(self.graph.get_node(found)):
+                return found
+        return None
+
+    def is_bound_again(self, constant: str) -> bool:
+        """An import binds the name, too: which of the two runs no type can say."""
+        path, name, _ = constant.rsplit(":", 2)
+        return self.imports.is_bound_again((path, name))
+
+    def behind(self, target: str | None) -> str | None:
+        """What a constant is another name for (``Old = Order``, ``insert = models.add``), through further ones: a class, a function, a
+        method or a module; ``target`` itself when it is no constant. None: it holds something else."""
+        if target is None or not target.endswith(f":{NodeKind.CONSTANT}"):
+            return target
+        return self._memo(self._behind_cache, target, None, self._behind, target)
+
+    def _behind(self, constant: str) -> str | None:
+        path, name, _ = constant.rsplit(":", 2)
+        self._note(path)
+        alias = self._aliases_of(path).get(name)
+        values, sure = alias.held_later() if alias is not None else ([], True)
+        found = []
+        for value in values:
+            how = "constructor" if value.type == "identifier" else "call_attr"
+            cls, fn, _ = self._callee(how, name_text(value), path, None, self._module_hints(path), 0)  # ``save = store.save``, too
+            found.append(cls if cls is not None else fn.id if fn is not None else self.module_bound(path, name_text(value)))
+        if self.is_bound_again(constant):
+            sure = False
+            found.insert(0, self.behind(self.imports.imported((path, name))))
+        return self.ways.take(found, unsure=not sure) if found else None
+
+    def module_bound(self, file_path: str, name: str) -> str | None:
+        """The module that a name of the file is: one that it imports, or one behind another name (``impl = slow``)."""
+        found = self.behind(self.imports.get((file_path, name)) or self.constant(file_path, name))
+        return found if found is not None and found.endswith(f":{NodeKind.FILE}") else None
+
+    def _aliases_of(self, file_path: str) -> dict[str, _Alias]:
+        if file_path not in self._module_names:
+            tree = cached_parse(Parser(PY_LANGUAGE), self._source(file_path))
+            self._module_names[file_path] = {} if tree.root_node.has_error else _module_aliases(tree.root_node)
+        return self._module_names[file_path]
 
     def _star_source(self, file_path: str, name: str) -> str | None:
         """The module whose own statement binds the ``name`` that a star import brings into ``file_path``. The last
@@ -3195,7 +3279,7 @@ class _ClassResolver:
                 return cls_id, None, None
             if text == "cls" and ctx_class is not None:
                 return ctx_class, None, None
-            target = self.imports.get((file_path, text)) or self.same_file.get((file_path, text))
+            target = self.behind(self._bound_in(file_path, text))
             node = self.graph.get_node(target) if target else None
             return None, (node if node is not None and node.kind == NodeKind.FUNCTION else None), None
         cls_id = self.class_ref(text, file_path)  # module-qualified constructor ``mod.Cls(...)``
@@ -3217,7 +3301,7 @@ class _ClassResolver:
                 if raw is not None and raw[0] == "annotation" and _is_type_of(raw[1]):
                     return self.class_ref(raw[1], where), None, None
             return None, method, owner
-        member = self.module_member(self.imports.get((file_path, head)), attr) if "." not in head else None
+        member = self.behind(self.module_member(self.module_bound(file_path, head), attr)) if "." not in head else None
         node = self.graph.get_node(member) if member is not None and member.endswith(f":{NodeKind.FUNCTION}") else None
         return None, node, None
 
@@ -3393,7 +3477,8 @@ class _ClassResolver:
     def in_scope(self, user: Node, name: str, *, runs_in_order: bool) -> str | None:
         """The node a bare name means where ``user`` is defined (pipeline.class_scope)."""
         imported, binds = self.imports.get((user.file_path, name)), self.import_binds(user.file_path, name)
-        return class_in_scope(self.graph, user, name, imported, import_binds=binds, runs_in_order=runs_in_order)
+        found = class_in_scope(self.graph, user, name, imported, import_binds=binds, runs_in_order=runs_in_order)
+        return found if found is not None or binds else self.constant(user.file_path, name)
 
     def import_binds(self, file_path: str, name: str) -> bool:
         """Whether one of the file's imports binds ``name``, in the repository or outside it."""
@@ -3714,34 +3799,6 @@ def _given_to(node: Any, name: str) -> Any:
     return next((value for target, value in zip(targets, values, strict=True) if target.type == "identifier" and name_text(target) == name), None)
 
 
-def _can_be(expression: Any) -> tuple[list[Any], bool]:
-    """The plain names (``_len = cell_len``) and attributes of a name or of ``self.<attr>`` (``combine = Style.combine``) whose value an
-    *expression* can be, and whether it surely is the one: a call ``name(...)`` can be read as a call of them. None for a call, say."""
-    if expression is None:
-        return [], False
-    kind = expression.type
-    if kind == "identifier" or (kind == "attribute" and _is_alias_head(expression.child_by_field_name("object"))):
-        return [expression], True
-    if kind in ("named_expression", "assignment"):
-        return _can_be(expression.child_by_field_name("value" if kind == "named_expression" else "right"))
-    parts = [c for c in expression.named_children if c.type != "comment"]
-    if kind == "parenthesized_expression" and len(parts) == 1:
-        return _can_be(parts[0])
-    if kind == "conditional_expression" and len(parts) == 3:  # value if condition else value
-        parts = [parts[0], parts[2]]
-    elif kind != "boolean_operator":
-        parts = []
-    return [value for part in parts for value in _can_be(part)[0]], False
-
-
-def _is_alias_head(obj: Any) -> bool:
-    """``x`` or ``self.x``: the object of an attribute an alias may name (``x.m``, ``self.x.m``)."""
-    if obj is not None and obj.type == "identifier":
-        return True
-    inner = obj.child_by_field_name("object") if obj is not None and obj.type == "attribute" else None
-    return inner is not None and inner.type == "identifier" and inner.text == b"self"
-
-
 #: Every node type _collect_local_bindings, _collect_receiver_hints and _collect_local_aliases read, and the scopes they
 #: stay out of: one query of a def's body serves the three.
 _SCOPE_READS = tuple(dict.fromkeys(_LOCAL_BINDING_TYPES + _HINT_TYPES + tuple(sorted(_HINT_FENCES))))
@@ -3776,6 +3833,10 @@ class _Alias:
             values = {name_text(value): value for value in one.values}
             if self.name not in values:
                 return list(values.values()), one.sure or not values
+        return self.held_later()
+
+    def held_later(self) -> tuple[list[Any], bool]:
+        """The same for code that runs at a time of its own: every value."""
         values = {name_text(value): value for b in self.bindings for value in b.values}
         values.pop(self.name, None)  # it hands on what the name held before
         return list(values.values()), not self.shared and len(values) == 1 and all(b.sure for b in self.bindings)
@@ -3823,13 +3884,37 @@ def _collect_local_aliases(func_node: Any, found: list[Any]) -> dict[str, _Alias
     Nested functions and classes are their own scopes. An alias of a parameter or another local value becomes a bare call of that
     local, which resolution never matches by name.
     """
-    body = func_node.child_by_field_name("body")
     if not any(node.type in ("assignment", "named_expression") for node in found):
         return {}
-    bound: defaultdict[str, list[_Binding]] = defaultdict(list)
-    for name in _param_names(func_node.child_by_field_name("parameters")):
-        bound[name].append(_on_top_of(body))
     shared = {name for node in found if node.type == "nonlocal_statement" for name in _names_bound_by(node)}
+    return _aliases_in(func_node.child_by_field_name("body"), found, _param_names(func_node.child_by_field_name("parameters")), shared)
+
+
+def _module_aliases(root: Any) -> dict[str, _Alias]:
+    """The same for the variables of a module (``Old = Order``). A function that declares one ``global`` can bind it, too: what it gives
+    the name is one more value, if it is not one of its own variables."""
+    declared = _scope_nodes(root, ("global_statement",))
+    aliases = _aliases_in(root, None, (), {name for node in declared for name in _names_bound_by(node)})
+    for node in declared:
+        around = node.parent
+        while around is not None and around.type != "function_definition":
+            around = around.parent
+        body = around.child_by_field_name("body") if around is not None else None
+        if around is None or body is None:
+            continue
+        own = frozenset().union(*_collect_local_bindings(around))
+        for binds in _binding_nodes(body, None):
+            for name in _names_bound_by(binds) & _names_bound_by(node) if binds.type in ("assignment", "named_expression") else ():
+                places = [p._replace(values=tuple(v for v in p.values if name_text(v).split(".", 1)[0] not in own)) for p in _places(binds, body, name)]
+                alias = aliases.get(name, _Alias(name, (), shared=True))
+                aliases[name] = replace(alias, bindings=(*alias.bindings, *places))
+    return aliases
+
+
+def _aliases_in(body: Any, found: list[Any] | None, params: Iterable[str], shared: set[str]) -> dict[str, _Alias]:
+    bound: defaultdict[str, list[_Binding]] = defaultdict(list)
+    for name in params:
+        bound[name].append(_on_top_of(body))
     for node in _binding_nodes(body, found):
         if node.type == "global_statement":
             shared |= _names_bound_by(node)
@@ -3861,7 +3946,7 @@ def _places(node: Any, body: Any, name: str) -> list[_Binding]:
     kind = node.type
     if kind == "assignment" and node.child_by_field_name("right") is None:
         return []
-    values, sure = _can_be(_given_to(node, name))
+    values, sure = can_be(_given_to(node, name))
     here = _Binding(node.start_byte, _enclosing_block(node, body), tuple(values), sure, always=kind != "named_expression")
     head = node
     while kind == "as_pattern" and head.type not in ("with_statement", "except_clause"):
@@ -4444,7 +4529,8 @@ def _resolve_tier1(
         return None
     body, _, kind = call.caller_node_id.rpartition(":")
     held = f"{body}.{call.call_name}:{kind}" if kind == NodeKind.CLASS else None
-    target_id = _existing(graph, held) or same_file_index.get((call.caller_file, call.call_name))
+    constant = f"{call.caller_file}:{call.call_name}:{NodeKind.CONSTANT}"
+    target_id = _existing(graph, held) or same_file_index.get((call.caller_file, call.call_name)) or _existing(graph, constant)
     if target_id is None:
         return None
     # Don't create self-referential edges
@@ -4484,6 +4570,8 @@ def _resolve_tier2(
         target_id = import_name_index.get((call.caller_file, call.receiver))
         if target_id is None and classes is not None:
             target_id = classes.star_member(call.caller_file, call.receiver)
+        if classes is not None:
+            target_id = classes.behind(target_id or classes.constant(call.caller_file, call.receiver))
         if target_id is not None:
             # The import resolves to a class -- look up the method on it -- or to a
             # module: a name it defines at top level, else one it imports (re-export).

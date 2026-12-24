@@ -20,9 +20,11 @@ unknown means no edge).
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Set
 from typing import Any
 
+import tree_sitter_python
+from tree_sitter import Language, Query, QueryCursor
 from tree_sitter import Node as SyntaxNode
 
 _BARE_NAME = re.compile(r"(?<![\w.])[^\W\d]\w*")
@@ -56,9 +58,40 @@ def return_annotation(func_node: Any) -> str | None:
 
 def unparenthesized(node: Any | None) -> Any | None:
     """The expression inside any parentheses around ``node`` (``(a if c else b)``), else ``node``."""
-    while node is not None and node.type == "parenthesized_expression" and node.named_children:
-        node = node.named_children[0]
+    while node is not None and node.type == "parenthesized_expression":
+        inside = next((child for child in node.named_children if child.type != "comment"), None)
+        if inside is None:
+            break
+        node = inside
     return node
+
+
+def can_be(expression: Any) -> tuple[list[Any], bool]:
+    """The plain names (``_len = cell_len``) and attributes of a name or of ``self.<attr>`` (``combine = Style.combine``) whose value an
+    *expression* can be, and whether it surely is the one: a call ``name(...)`` can be read as a call of them. None for a call, say."""
+    if expression is None:
+        return [], False
+    kind = expression.type
+    if kind == "identifier" or (kind == "attribute" and _is_alias_head(expression.child_by_field_name("object"))):
+        return [expression], True
+    if kind in ("named_expression", "assignment"):
+        return can_be(expression.child_by_field_name("value" if kind == "named_expression" else "right"))
+    parts = [c for c in expression.named_children if c.type != "comment"]
+    if kind == "parenthesized_expression" and len(parts) == 1:
+        return can_be(parts[0])
+    if kind == "conditional_expression" and len(parts) == 3:  # value if condition else value
+        parts = [parts[0], parts[2]]
+    elif kind != "boolean_operator":
+        parts = []
+    return [value for part in parts for value in can_be(part)[0]], False
+
+
+def _is_alias_head(obj: Any) -> bool:
+    """``x`` or ``self.x``: the object of an attribute an alias may name (``x.m``, ``self.x.m``)."""
+    if obj is not None and obj.type == "identifier":
+        return True
+    inner = obj.child_by_field_name("object") if obj is not None and obj.type == "attribute" else None
+    return inner is not None and inner.type == "identifier" and inner.text == b"self"
 
 
 def call_hint(value: Any | None) -> list[str] | None:
@@ -285,6 +318,118 @@ def type_statements(root: SyntaxNode) -> list[tuple[str, SyntaxNode]]:
     return [(name, value) for name, value in filter(None, found) if value.type in written]
 
 
+#: What makes a type when it is called with the type's name (the reference of ``typing``).
+MAKES_A_TYPE = frozenset({"NamedTuple", "NewType", "ParamSpec", "TypeAliasType", "TypeVar", "TypeVarTuple", "TypedDict"})
+
+
+def other_names(root: SyntaxNode, typing_name: Callable[[str], str | None]) -> tuple[frozenset[str], dict[str, SyntaxNode]]:
+    """The variables of a module that are another name for something: a value of theirs is written with names (``Old = Order``, ``insert =
+    models.add``, ``Reply = Order | Item``, ``Rows = list[Order]``, ``both = (Order, Item)``), or it is a type (``X: TypeAlias = "Order"``,
+    ``type X = ...``, ``Id = NewType("Id", int)``; ``typing_name``: what a name is in ``typing``). A name that an import binds is one of
+    them as soon as the module binds it to something else that can run, too (``except ImportError: load = slow``): these stand in the
+    second part, with the import. An import outside any branch settles the name again. Not a name that the module defines: it is taken for what it is there."""
+    found: set[str] = set()
+    taken: set[str] = set()
+    imported: dict[str, SyntaxNode] = {}
+    again: set[str] = set()  # set to something else that can run, and no import has settled it since
+    for statement, top in scope_statements(root):
+        node = statement.child_by_field_name("definition") if statement.type == "decorated_definition" else statement
+        if node is None:
+            continue
+        if node.type in _SCOPES:
+            taken.add(name_text(node.child_by_field_name("name")))
+        elif node.type in ("import_statement", "import_from_statement"):
+            for named in node.children_by_field_name("name"):
+                name = name_text(named.child_by_field_name("alias") or named).split(".", 1)[0]
+                imported[name] = node
+                if top:
+                    again.discard(name)
+        for name, stored in names_set_by(node):
+            value, is_name = _value_of(stored), _is_other_name(stored, typing_name)
+            if value is None:
+                continue
+            if is_name:
+                found.add(name)
+            if (is_name or value.type in _MAY_RUN) and not _is_made_of(value, name):
+                again.add(name)
+    again |= _bound_elsewhere(root, imported.keys() - again)
+    bound = imported.keys()
+    imported = {name: node for name, node in imported.items() if name in again - taken}
+    return frozenset(found - bound - taken | imported.keys()), imported
+
+
+#: What binds a name but an import, a def, a class and ``name = ...``.
+_BINDS = Query(
+    Language(tree_sitter_python.language()),
+    """
+    (global_statement (identifier) @by_a_function)
+    (for_statement left: (_) @here)
+    (named_expression name: (_) @here)
+    (as_pattern_target (_) @here)
+    (assignment left: [(pattern_list) (tuple_pattern) (list_pattern)] @here)
+    """,
+)
+
+
+def _bound_elsewhere(root: SyntaxNode, names: Set[str]) -> set[str]:
+    """Those of the module's *names* that a ``for``, a ``with``, a ``:=`` or an assignment to several binds, too, or a function that
+    declares them ``global``."""
+    found: set[str] = set()
+    for how, targets in QueryCursor(_BINDS).captures(root).items() if names else ():
+        for target in targets:
+            hit = names & set(_BARE_NAME.findall(name_text(target)))
+            if hit - found and (how == "by_a_function" or _at_module_scope(target)):
+                found |= hit
+    return found
+
+
+def _at_module_scope(node: SyntaxNode) -> bool:
+    parent = node.parent
+    while parent is not None and parent.type not in _SCOPES:
+        parent = parent.parent
+    return parent is None
+
+
+def _is_made_of(value: SyntaxNode, name: str) -> bool:
+    """``load = cache(load)``: a call of it still runs what the name was before."""
+    return name in _BARE_NAME.findall(name_text(value))
+
+
+#: Values that can be called and are written with no name that says what they are; not ``None``, a number or a text.
+_MAY_RUN = frozenset({"call", "lambda", "conditional_expression", "boolean_operator"})
+
+
+def names_set_by(statement: SyntaxNode) -> Iterator[tuple[str, SyntaxNode]]:
+    """(name, the node that sets it) for ``x = ...``, ``x: T = ...``, each of ``x = y = ...``, and ``type x = ...``."""
+    node = statement.named_children[0] if statement.type == "expression_statement" and statement.named_children else statement
+    while node is not None and node.type in ("assignment", "type_alias_statement"):
+        left = _unwrap_type(node.child_by_field_name("left"))
+        if left is not None and left.type == "identifier":
+            yield name_text(left), node
+        node = node.child_by_field_name("right")
+
+
+def _value_of(node: SyntaxNode) -> SyntaxNode | None:
+    """The value of an assignment, of ``a = b = value`` for both, without parentheses around it."""
+    value = node.child_by_field_name("right")
+    while value is not None and value.type == "assignment":
+        value = value.child_by_field_name("right")
+    return unparenthesized(value)
+
+
+def _is_other_name(node: SyntaxNode, typing_name: Callable[[str], str | None]) -> bool:
+    value = _value_of(node)
+    if value is None:
+        return False
+    says_so = node.type == "type_alias_statement" or (node.child_by_field_name("type") is not None and _named_type(node) is not None)
+    if value.type == "call":
+        return typing_name(name_text(value.child_by_field_name("function"))) in MAKES_A_TYPE
+    if value.type == "tuple":
+        parts = [part for part in value.named_children if part.type != "comment"]
+        return bool(parts) and all(part.type in ("identifier", "attribute") for part in parts)
+    return says_so or bool(can_be(value)[0]) or value.type in ("attribute", "subscript") or _is_union(value)
+
+
 def _type_alias(node: SyntaxNode) -> tuple[str, str] | None:
     """(name, type text) when an assignment or ``type`` statement makes a union type alias, else None."""
     found = _named_type(node)
@@ -292,8 +437,9 @@ def _type_alias(node: SyntaxNode) -> tuple[str, str] | None:
 
 
 def _named_type(node: SyntaxNode) -> tuple[str, SyntaxNode] | None:
-    """(name, value) of ``X = ...``, ``X: TypeAlias = ...`` or ``type X = ...``; None for any other target or annotation."""
-    left, right, ann = (_unwrap_type(node.child_by_field_name(f)) for f in ("left", "right", "type"))
+    """(name, value) of ``X = ...``, ``X: TypeAlias = ...`` or ``type X = ...``, the value without the parentheses that a long one stands in;
+    None for any other target or annotation."""
+    left, right, ann = (unparenthesized(_unwrap_type(node.child_by_field_name(f))) for f in ("left", "right", "type"))
     if left is None or left.type != "identifier" or right is None or (ann is not None and not name_text(ann).endswith("TypeAlias")):
         return None
     return name_text(left), right
