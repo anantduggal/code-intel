@@ -192,7 +192,7 @@ def other(git_repo):
     return repo.path
 
 
-def _said(folder: Path, *words: str) -> str:
+def _output_of(folder: Path, *words: str) -> str:
     """All that the command says, its notes, too."""
     code = "from code_intel.commands import cli; cli()"
     done = subprocess.run([sys.executable, "-c", code, *words], cwd=folder, capture_output=True, text=True)
@@ -258,7 +258,7 @@ def test_a_typed_graph_says_which_repository_is_meant(shop, other, tmp_path) -> 
     far = str(other / ".code-intel" / "graph.db")
     below = shop / "shop"
     assert _type(below, "prepush", "--base", "only-there", "--db", far) == _type(other, "prepush", "--base", "only-there")
-    assert "HEAD" not in _said(below, "callers", "total", "--db", far)  # not behind: it is held against the HEAD of its own repository
+    assert "HEAD" not in _output_of(below, "callers", "total", "--db", far)  # not behind: it is held against the HEAD of its own repository
     apart = tmp_path / "graphs" / "one.db"  # it lies in no repository, and says whose it is
     _type(shop, "build", "--repo", str(other), "--db", str(apart))
     assert _reaches_from(below, "callers", "total", "--db", str(apart))["repo"] == str(other)
