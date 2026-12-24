@@ -1,4 +1,4 @@
-"""The code of a symbol, with its line numbers, as its file has it now."""
+"""The code of a symbol, and the lines of files, as they are now, with their numbers."""
 
 from __future__ import annotations
 
@@ -12,10 +12,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pipeline.fingerprint import BuildManifest
-from search.text_repr import resolve_source_path
+from search.text_repr import resolve_source_path, resolve_source_paths
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Collection, Iterator
 
     from tree_sitter import Node, Tree
 
@@ -80,7 +80,7 @@ class Source:
         there = path is not None and path.is_file()
         if row[_LINE] is None:
             return row
-        if self._manifest is None or self._manifest.changed_since_build(file_path) is not False:
+        if self._manifest is None or self._manifest.changed_since_build(file_path, path) is not False:
             prefix = max((p for p in self.roots if file_path.startswith(p)), key=len)
             node = _parsed_again(row[_ID].removeprefix(prefix), self.roots[prefix], file_path.removeprefix(prefix)) if there else None
             if node is None or node.start_line is None:
@@ -115,6 +115,18 @@ class Source:
         source = path.read_bytes()
         first = _with_head(source, path.suffix, first, last)
         return Code(row[_PATH], first, _lines(source)[first - 1 : last])
+
+    def lines_of(self, file_paths: Collection[str]) -> dict[str, list[str]]:
+        """The lines of each of these files that is there to be read."""
+        found = resolve_source_paths(file_paths, self.roots)
+        return {path: _lines(place.read_bytes()) for path, place in found.items() if place.is_file()}
+
+    def edited(self, file_paths: Collection[str]) -> set[str]:
+        """Those of the files that are known to have changed since the build read them."""
+        if self._manifest is None:
+            return set()
+        found = resolve_source_paths(file_paths, self.roots)
+        return {path for path, place in found.items() if self._manifest.changed_since_build(path, place) is True}
 
 
 def _parsed_again(node_id: str, root: Path, name: str) -> Symbol | None:

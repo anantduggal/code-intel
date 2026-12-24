@@ -56,7 +56,7 @@ def _listed(q: str, ids: list[str], symbols: SymbolIndex | None) -> Resolution:
 def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resolution:
     """Resolve ``arg`` to a node id.
 
-    A full id is used as is. A name resolves when one definition is the clear best: the only case-exact, non-test
+    A full id is used as is, and ``path:name`` is the name in that file. A name resolves when one definition is the clear best: the only case-exact, non-test
     definition of the highest kind (classes and functions before methods before constants). Otherwise the
     candidates are listed so the caller can pick one.
 
@@ -70,7 +70,7 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
     if adapter.find_node(q) is not None:
         return Resolution(q)
     groups = _groups(q, symbols)
-    ids = _named(q, adapter, symbols)
+    ids = _named(q, adapter, symbols) or _in_file(q, adapter, symbols)
     if not ids:
         return _group_or_nothing(q, groups, symbols)
     also = _also_groups(q, groups, symbols)
@@ -90,6 +90,12 @@ def _named(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
         return adapter.named(q)
     rows = adapter.query("SELECT id FROM CodeNode WHERE name = :q AND kind <> 'File' ORDER BY id", {"q": q})
     return [r[0] for r in rows]
+
+
+def _in_file(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
+    """The definitions that ``path:name`` means: those of the name in that file. The end of its path is enough."""
+    path, _, name = q.partition(":")
+    return [i for i in _named(name, adapter, symbols) if f"/{i.split(':')[0]}".endswith(f"/{path}")] if path and name else []
 
 
 def _group_or_nothing(q: str, groups: list[str], symbols: SymbolIndex | None) -> Resolution:

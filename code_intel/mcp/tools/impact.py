@@ -15,7 +15,8 @@ import itertools
 import json
 import logging
 import time
-from collections.abc import Collection, Iterable, Mapping
+from collections import defaultdict
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
@@ -690,6 +691,103 @@ def _batch_query_processes(adapter: GraphStore | ServingGraph, symbol_ids: list[
 # ---------------------------------------------------------------------------
 
 
+#: Of a walk, who depends -> on what -> the link. Of several links between two the surest.
+Steps = dict[str, dict[str, Dependent]]
+
+
+def who_runs_it(
+    adapter: GraphStore | ServingGraph, symbol_id: str, max_depth: int | None = None
+) -> tuple[dict[str, list[dict[str, Any]]], Steps, set[str], dict[str, list[Dependent]]]:
+    """:func:`_batch_bfs` along the links that can run something; the links of that walk; what it began with, the symbol and its
+    members; and who needs only the shape of one of these (:func:`only_shape`), with its links to them."""
+    own, steps, known = {symbol_id, *_seed_members(adapter, symbol_id)}, Steps(), Dependents()
+
+    def callers_for(ids: list[str]) -> Iterator[Dependent]:
+        known.read(ids, fits_of(adapter), partial(_links_into, adapter))
+        return known.into(ids, once=True)
+
+    declared = {s for s in own if _interface_of(s) in own}
+    tiers = _traverse(own, max_depth, callers_for, declared, steps)
+    if not (shape := only_shape(adapter, steps)):
+        return tiers, steps, own, {}
+    needs = {a: found for a, on in steps.items() if (found := [row for b, row in on.items() if b in own and (a, b) in shape])}
+    running = Steps()
+    return _traverse(
+        own, max_depth, lambda ids: (c for c in callers_for(ids) if (c["id"], c["target_id"]) not in shape), declared, running
+    ), running, own, needs
+
+
+def only_shape(adapter: GraphStore | ServingGraph, steps: Steps) -> set[tuple[str, str]]:
+    """The steps, as who and on what, where nothing is run: a value is taken as an interface there, or a type implements one. The
+    place breaks when the signature changes, and only then."""
+    linked = {(a, linked_to(row)[0], row["via"]): (a, b) for a, on in steps.items() for b, row in on.items()}
+    shape = {pair for (_, _, via), pair in linked.items() if via == "IMPLEMENTS"}
+    targets = {b for _, b, via in linked if via in ("REFERENCES", "USES_TYPE")}
+    if not targets:
+        return shape
+    if isinstance(adapter, ServingGraph):
+        found = {(a, b, via) for a, b, via, _, metadata in adapter.links_into(targets) if '"via_interface"' in (metadata or "")}
+    else:
+        rows = adapter.query(
+            f"SELECT a.id, b.id, r.type FROM {LINKS} WHERE b.id {among('ids')} AND instr(r.metadata, '\"via_interface\"') > 0",
+            {"ids": sorted(targets)},
+        )
+        found = {(a, b, via) for a, b, via in rows}
+    return shape | {linked[link] for link in found if link in linked}
+
+
+_WITH_WAYS = 600  # rows of an answer for which the ones on the way are looked up: more have no room
+
+
+def who_reaches(node_id: str, adapter: Any, max_depth: int | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Who reaches the symbol by steps that can run it, the surest first, each with whom it uses on the way (``next``) and whether
+    it is only ``possible``; and who needs only its shape, directly. What stands behind those does not depend on it. The one rule for the
+    tool and the command."""
+    tiers, steps, own, needs = who_runs_it(adapter, node_id, max_depth)
+    name_places(adapter, tiers)
+    rows = {s["id"]: dict(s, tier=t) for t in _TIER_ORDER for s in tiers[t]}
+    links = {(a, b): row for a, on in steps.items() for b, row in on.items()}
+    hops, sure = _hops(links, own, max_depth), _hops([pair for pair, row in links.items() if not only_possible(row)], own, max_depth)
+    for a, row in rows.items():
+        row["possible"] = a not in sure
+    ways = {
+        a: [(b, link) for b, link in sorted(steps[a].items()) if hops.get(b) == hops[a] - 1]
+        for a in sorted(rows, key=lambda a: _surest_and_nearest(rows[a]))[:_WITH_WAYS]
+        if rows[a]["depth"] > 1
+    }
+    at = places_between(adapter, {linked_to(link)[0] for on in ways.values() for _, link in on})
+    for a, on in ways.items():
+        rows[a]["next"] = [(rows.get(b, {"id": b}), joined_places(at.get((a, linked_to(link)[0], link["via"]), ()))) for b, link in on]
+    more_than_imports = {a for a, _, via in places_between(adapter, own) if via in DEPENDENT_EDGE_WEIGHTS and via != "IMPORTS"}
+    at = places_between(adapter, {linked_to(row)[0] for found in needs.values() for row in found})
+    shape = [
+        {**found[0], "called_at": joined_places(p for row in found for p in at.get((a, linked_to(row)[0], row["via"]), ()))}
+        for a, found in needs.items()
+    ]
+    return _each_place_once(list(rows.values()), more_than_imports), sorted(shape, key=stable_key)
+
+
+def _surest_and_nearest(row: dict[str, Any]) -> tuple[Any, ...]:
+    return _TIER_ORDER.index(row["tier"]), row["possible"], surest_first(row)
+
+
+def _each_place_once(rows: list[dict[str, Any]], more_than_imports: set[str]) -> list[dict[str, Any]]:
+    """Without the files that only import the symbol where something in them uses it: they would count twice."""
+    using = {s["file_path"] for s in rows if s["depth"] == 1 and s["kind"] != "File"}
+    return [s for s in rows if not (s["kind"] == "File" and s["via"] == "IMPORTS" and s["file_path"] in using and s["id"] not in more_than_imports)]
+
+
+def _hops(links: Iterable[tuple[str, str]], own: set[str], max_depth: int | None) -> dict[str, int]:
+    """How many steps each one stands from what the walk began with, by these links alone: who -> on what."""
+    users: dict[str, list[str]] = defaultdict(list)
+    for a, b in links:
+        users[b].append(a)
+    hops, level = dict.fromkeys(own, 0), set(own)
+    while level and (max_depth is None or max(hops[i] for i in level) < max_depth):
+        level = {a for b in level for a in users[b] if a not in hops and (hops.setdefault(a, hops[b] + 1))}
+    return {i: n for i, n in hops.items() if i not in own}
+
+
 def _batch_bfs(
     adapter: GraphStore | ServingGraph, symbol_id: str, max_depth: int | None = None
 ) -> dict[str, list[dict[str, Any]]]:
@@ -750,13 +848,13 @@ def _steps(max_depth: int | None) -> Iterable[int]:
     return itertools.count(1) if max_depth is None else range(1, max_depth + 1)
 
 
-def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[str] = ()):
+def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[str] = (), steps: Steps | None = None):
     """Share path confidence, depth and tier rules between hot and cold searches. Each step goes on from the symbols that the
     last one found, or found a surer path to, so a row has its fewest hops and the confidence of its best path. Without
     ``max_depth`` it ends when a step finds neither. ``declared``: the seeds that an interface only declares. Who calls one
     never names the interface, and breaks only when that method changes: a direct use, not one that will break.
     ``callers_for``: the links into some symbols, the surest first; one that leads to several of them through an interface is
-    needed for the first only (``Dependents.into``)."""
+    needed for the first only (``Dependents.into``). ``steps`` gets every link of the walk: who depends -> on what, by the surest."""
     uses: dict[str, Dependent] = {}  # id -> its surest direct use of a seed: the edge, with its confidence
     linked: dict[str, dict[str, float]] = {}  # id -> what all its direct uses go to, see `add_uses`
     built: set[str] = set()  # the classes that run a seed as their constructor: who calls one uses the seed directly
@@ -769,6 +867,8 @@ def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[st
         surest: dict[str, tuple[float, Dependent]] = {}  # caller -> its surest path of this step, and the last edge of it
         for caller in sorted((c for ids in asked if ids for c in callers_for(ids)), key=_edge_order):
             sure = confidence[caller["target_id"]] * caller["confidence"]
+            if steps is not None:
+                steps.setdefault(caller["id"], {}).setdefault(caller["target_id"], caller)
             direct = caller["target_id"] not in declared if depth == 1 else depth == 2 and caller["target_id"] in built
             if direct and (depth == 1 or caller["via"] == "CALLS"):
                 add_uses(linked.setdefault(caller["id"], {}), dict([linked_to(caller)]))

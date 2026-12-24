@@ -89,6 +89,17 @@ def test_rules_name_only_served_tools_and_stay_short():
         assert block.count("\n") <= st.MAX_BLOCK_LINES and "MUST" in block
 
 
+def test_who_uses_it_has_one_rule_that_asks_one_tool_once():
+    """Three rules fitted the question, so an agent asked three tools and then searched the text all the same."""
+    core = st.rules_block(["search", "callers", "impact", "context", "sql"], "g.db")
+    [rule] = [line for line in core.splitlines() if "MUST" in line]
+    assert (
+        "`callers` on X (`path:X` where you know its file), once" in rule
+        and "every other line in the files that names X" in rule
+        and "no second tool" in rule
+    )
+
+
 def test_the_review_rule_starts_from_code_intels_review_context_and_asks_for_citations_when_impact_is_served():
     review = st.rules_block(["search", "callers", "impact", "context", "sql"], "g.db")
     assert "**Reviewing a change" in review and "`impact` on each changed symbol" in review and "UNVERIFIED" in review
