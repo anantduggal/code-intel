@@ -172,6 +172,29 @@ def agreed(a: GoType | None, b: GoType | None) -> GoType | None:
     return None
 
 
+def in_each_build(t: GoType | None, made_of: Callable[[GoType | None], GoType | None]) -> list[GoType | None]:
+    """What a type is in one build or another: what ``made_of`` makes of it and, where that differs between builds, of each of those.
+
+    Two names may stand for each other, each on another system. So a name is not asked again on the way from itself, whatever its type
+    arguments are by then: they can grow with every turn."""
+    out: list[GoType | None] = []
+    asked: set[TypeRef] = set()
+    todo: list[tuple[GoType | None, frozenset[tuple[str, str]]]] = [(t, frozenset())]
+    while todo:
+        t, way = todo.pop()
+        if isinstance(t, TypeRef):
+            if t in asked or (t.pkg, t.name) in way:
+                continue
+            asked.add(t)
+            way |= {(t.pkg, t.name)}
+        found = made_of(t)
+        if isinstance(found, EitherOf):
+            todo += [(each, way) for each in reversed(found.types)]
+        else:
+            out.append(found)
+    return out
+
+
 def names_around(node, source: bytes) -> dict[str, Node]:
     """The type names declared around a node inside its top-level declaration, each with the node that declares it, the
     innermost first: type parameters, and the types declared before it in the blocks that hold it."""

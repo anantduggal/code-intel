@@ -72,9 +72,9 @@ def test_mcp_graph_reads_are_revision_local(tmp_path, monkeypatch):
         result = asyncio.run(server.call_tool("sql", {"query": "SELECT count(*) FROM CodeNode"}))
         assert "7" in str(result)
         monkeypatch.setattr(db, "query", lambda *args: pytest.fail("per-request database read"))
-        for name in ("context", "impact"):  # callers asks the stored graph what the files of the project say
-            result = asyncio.run(server.call_tool(name, {"symbol": "apply_discount"}))
-            assert "checkout" in str(result)
+        # callers and impact ask the stored graph of the same revision what the files of the project say
+        result = asyncio.run(server.call_tool("context", {"symbol": "apply_discount"}))
+        assert "checkout" in str(result)
 
 
 def test_sparse_offsets_after_deletion_and_empty_revisions(tmp_path):

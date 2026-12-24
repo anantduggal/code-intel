@@ -37,6 +37,10 @@ all of them when there are several, and `metadata.built` those that build a valu
   A private import is visible to the module and its descendants. A restricted import such as `pub(super) use`
   widens that scope to the named ancestor and its descendants. Lookup follows a shared route once and
   remembers the answer for this build, including when the name is absent.
+- **A `use` inside a function** holds in the block it is written in. A name there means what the innermost block's
+  `use` brings in, the named ones before the globs, and only then what the module says. This goes for types too:
+  `use model::*; let p: Pt = load(); p.show()` calls `model::Pt::show`, also where the module has a `Pt` of its own.
+  A glob does not bring in a type or module that is private to where it comes from.
 
 ## How method calls are resolved
 
@@ -104,6 +108,7 @@ A Rust function is alive when an alive function calls it, or when it is a root
 | `#[no_mangle]`, `#[export_name]`, a declaration in an `extern` block | `alive_exported` |
 | A function that an attribute macro hands out of the crate, on the function, its `impl` or a `mod` around it: `#[pyfunction]`, `#[pymethods]`, `#[napi]`, `#[wasm_bindgen]`, `#[tauri::command]`, `#[uniffi::export]`, `#[cxx::bridge]`, `#[program]`, `#[Object]`, `#[interface]`, `#[OpenApi]`, `#[ctor]` and more | `alive_exported` |
 | A function an attribute names (`#[arg(value_parser = parse_millis)]`, `#[serde(default = "port")]`) | `alive_reference` |
+| `serialize` and `deserialize` of the module or type that `#[serde(with = "path")]` names on a field or a variant, each where the type derives its trait | `alive_reference` |
 
 Some uses are not calls: a function passed as a value (`.map(Error::regex)`) and a call written in a
 `macro_rules!` body. These keep a function alive only while the function using it is alive. They are in
@@ -114,6 +119,11 @@ dependency), and what it hands out by its own source: `#[napi] impl` only the me
 Macros such as `#[tracing::instrument]` leave the function to the crate, so it is judged as without them. What any other macro does with its
 function is not known: where nothing uses the function, it is `suspected` with `dead_detail: given_to_macro`, not dead, and what it calls is
 kept. The tables are in `pipeline/languages/rust_macros.py`.
+
+**Calls without a link.** `unsafe { node.as_ref().unlink() }` has no link where the type of `node` is not known. A method that such a call may mean
+is `suspected` with `dead_detail: unplaced_call`, not dead, and the reason names the place of the call. A call may mean a method with its name and with
+as many arguments. Where the type is known and has no such method, only a trait's method is meant: `vec.len()` says nothing about the `len` of a
+struct of the project. The rules are in `pipeline/languages/rust_unplaced.py`.
 
 ## What to expect
 

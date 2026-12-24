@@ -7,8 +7,9 @@ git. An exact cache hit reuses that tree. For a missing base, review looks for t
 For a missing head, it applies the diff to a private copy of the base, even with `--no-cache`.
 
 Run `code-intel review main...HEAD --no-model --verbose` to see which trees were reused or refreshed
-and why a full build was needed. Review can refresh Python edits. A missing compatible ancestor,
-another language changing, a configuration change or a large edit can still require a full build.
+and why a full build was needed. Review can refresh edits in every language: Python and TypeScript by file, any other by
+reading all files of that language again. A missing compatible ancestor, a configuration change or a large edit can still
+require a full build.
 `CODE_INTEL_REVIEW_AT_ONCE=1` opts into independent workers for distinct commits. This can use the
 memory of two builds at once. See [the snapshot decision](decisions/0087-refresh-review-snapshots.md).
 

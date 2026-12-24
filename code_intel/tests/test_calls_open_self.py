@@ -487,9 +487,12 @@ FORM_TEST = "from shop.forms import Form\n\n\nclass TestForm:\n    form_class = 
         {"shop/forms.py": FORMS, "tests/test_forms.py": FORM_TEST},
         {"shop/forms.py": FORMS, "shop/views.py": "from shop.forms import Form\n\n\nclass View:\n    form_class = Form\n\n    def get(self):\n        return self.form_class()\n\n\nView().get()\n",
           "tests/test_forms.py": "from shop.forms import Form\n\n\ndef test_form():\n    assert Form()\n"},
+        {"shop/forms.py": FORMS, "shop/views.py": "from shop.forms import LoginForm\n\nprint(LoginForm())\n",
+          "tests/test_forms.py": "from shop.forms import Form\n\n\ndef test_form():\n    assert Form()\n"},
         {"shop/forms.py": FORMS, "shop/registry.py": "from shop.forms import Form\n\nFORMS = [Form]\n", "shop/test_support/base.py": FORM_TEST.replace("TestForm", "FormCase").replace("test_empty", "build") + "\n\nFormCase().build()\n"},
     ],
-    ids=["a test holds it, production extends it", "production holds it, a test builds it", "a helper in a test folder holds it"],
+    ids=["a test holds it, production extends it", "production holds it, a test builds it", "a test builds it, production extends it",
+         "a helper in a test folder holds it"],
 )  # fmt: skip
 def test_dead_code_reads_a_class_an_attribute_holds(tmp_path, files):
     """A test that holds the class must not turn it into "only reachable through test files"; production that does, uses it."""

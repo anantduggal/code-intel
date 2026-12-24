@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import textwrap
 from pathlib import Path
 
 import pytest
 
 from code_intel.advanced.trace import trace
 from code_intel.cli_graph.queries import callers_data, impact_data
+from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import GraphStore
+from code_intel.graph import KnowledgeGraph
+from code_intel.models import Node
 from code_intel.tests.go_fixture import link_module
+from pipeline.languages.base import RepoCtx
+from pipeline.languages.go import GoPlugin
+from pipeline.symbol_table import SymbolTable
 
 pytest.importorskip("tree_sitter_go")
 
@@ -52,6 +59,21 @@ def test_each_caller_through_an_interface_is_named(tmp_path: Path) -> None:
             assert impact_data(db, node)["counts"]["likely_affected"] >= len(expected)
             for caller in expected:
                 assert [h.node.id for h in trace(db, caller, node).paths[0].hops] == [caller, node]
+
+
+def test_all_links_to_interfaces_are_added_in_the_phase_that_go_names(tmp_path: Path) -> None:
+    """A review puts what an update made in the order of a build from nothing, and goes by that phase (`heritage_phase`)."""
+    more = "\nfunc shut(x any) { x.(interface{ Load() int }).Load() }\n"
+    (tmp_path / "go.mod").write_text("module shop\n")
+    (tmp_path / "app.go").write_text(textwrap.dedent(SOURCE).lstrip() + more)
+    graph, plugin, ctx = KnowledgeGraph(), GoPlugin(), RepoCtx("shop", tmp_path)
+    graph.add_node(Node("app.go:app.go:File", "app.go", NodeKind.FILE, "app.go"))
+    added, had = {}, 0
+    for phase in ("parse", "resolve_imports", "trace_calls"):
+        getattr(plugin, phase)(graph, SymbolTable(), ctx)
+        links = graph.get_edges(edge_type=EdgeType.IMPLEMENTS)
+        added[phase], had = len(links) - had, len(links)
+    assert [phase for phase, count in added.items() if count] == [plugin.heritage_phase] and had >= 3
 
 
 HANDED = """

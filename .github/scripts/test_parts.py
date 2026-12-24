@@ -85,7 +85,7 @@ def read_report(xml: Path) -> tuple[dict[str, float], dict[str, float]]:
 
 def problems(files: Iterable[str], reports: Mapping[str, Mapping[str, Any]], parts: int) -> list[str]:
     """What keeps *reports*, one for each part that got to its end, from being one whole run of *files*. A file counts where it was given:
-    pytest runs every file that it is given or is red, and the job that calls this is red with any part."""
+    a part is red when pytest did not come to one of its files (tests/conftest.py), and the job that calls this is red with any part."""
     numbers = [str(n) for n in range(1, parts + 1)]
     said = [f"part {n} left no report: it was cancelled, or ended before its tests did" for n in numbers if n not in reports]
     given = Counter(f for report in reports.values() for f in report["given"])

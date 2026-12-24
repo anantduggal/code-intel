@@ -37,6 +37,7 @@ from code_intel.review.checks import REF_EDGES, Context, Index, is_test_path, qu
 from code_intel.review.model import ISSUES_SCHEMA, Report
 from code_intel.review.model import SCHEMA as REVIEW_SCHEMA
 from code_intel.review.reach import CALLEE_HOPS, CALLER_HOPS, changed_symbols, walk
+from code_intel.review.replies import plain_escapes
 
 SCHEMA = "code-intel.verify/1"
 NEAR_LINES = 3  # a model often cites the line before or after the one it means
@@ -74,7 +75,7 @@ class Claim:
 
 def load_findings(text: str) -> list[dict[str, Any]]:
     """Read the review's issues when present. Other reviewers retain their usual list precedence."""
-    data = json.loads(text)
+    data = json.loads(plain_escapes(text))
     if isinstance(data, dict):
         issues = data.get("issues")
         if data.get("schema") in (ISSUES_SCHEMA, REVIEW_SCHEMA) and isinstance(issues, list) and issues:

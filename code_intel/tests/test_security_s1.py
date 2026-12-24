@@ -206,15 +206,16 @@ def test_token_is_required_when_set(db):
 
 
 def test_serve_binds_localhost_by_default_and_warns_when_widened(db, monkeypatch):
-    import code_intel.cli as cli_mod
+    import code_intel.explorer.command as command
+    from code_intel.commands import cli
 
     calls: list[dict] = []
-    monkeypatch.setattr(cli_mod.uvicorn, "run", lambda app, **kw: calls.append(kw))
-    res = CliRunner().invoke(cli_mod.cli, ["serve", "--db", str(db)])
+    monkeypatch.setattr(command.uvicorn, "run", lambda app, **kw: calls.append(kw))
+    res = CliRunner().invoke(cli, ["serve", "--db", str(db)])
     assert res.exit_code == 0, res.output
     assert calls[-1]["host"] == "127.0.0.1"
     assert "WARNING" not in res.output
-    res = CliRunner().invoke(cli_mod.cli, ["serve", "--db", str(db), "--host", "0.0.0.0"])
+    res = CliRunner().invoke(cli, ["serve", "--db", str(db), "--host", "0.0.0.0"])
     assert res.exit_code == 0, res.output
     assert calls[-1]["host"] == "0.0.0.0"
     assert "WARNING" in res.output and "--token" in res.output

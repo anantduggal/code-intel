@@ -3,8 +3,8 @@
 ## The graph
 
 `code-intel build` turns a repository into a directed graph: **nodes** for code entities and **edges** for the
-relationships between them. The graph is stored in a SQLite file next to a pickle of the
-in-memory graph, a BM25 index and a symbol index, all under `.code-intel/`.
+relationships between them. The graph is stored in a SQLite file next to a
+BM25 index and a symbol index, all under `.code-intel/`.
 
 Every node has an id of the form `path:qualified.name:Kind`, for example `src/click/core.py:Context.invoke:Method`.
 
@@ -28,7 +28,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 | `CALLS` | caller → callee, with a resolution tier and the call line |
 | `EXTENDS`, `IMPLEMENTS` | subclass → base; class → protocol or interface |
 | `USES_TYPE` | symbol → type used in its annotations |
-| `READS`, `WRITES` | who takes the value of a field, and who sets a field or a package variable of Go, with every line and the value as written. `callers`, `impact` and `context` of a field and the [explorer](explorer.md) show them; search and dead code leave them and `Field` out |
+| `READS`, `WRITES` | who takes the value of a field, and who sets a field, a constant of Python or a package variable of Go, with every line and the value as written. `callers`, `impact` and `context` of a field and the [explorer](explorer.md) show them; search and dead code leave them and `Field` out |
 | `ROUTES_TO` | endpoint → handler |
 | `MEMBER_OF`, `STEP_IN_PROCESS` | symbol → community; symbol → process |
 | `COUPLED_WITH` | files that change together in git history |

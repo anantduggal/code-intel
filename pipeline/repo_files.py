@@ -22,11 +22,11 @@ import os
 import subprocess
 import time
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import ParamSpec, TypeVar
+from typing import Literal, ParamSpec, TypeVar
 
 from pipeline.file_state import MIXED, UNREAD, FileState, file_state
 from pipeline.scan import Scanner, files_named, leads_out, tracked_files
@@ -77,11 +77,21 @@ class LookedFor:
 @dataclass
 class RepoReads:
     """One build's notes. ``links``: asked by a stage that an update runs for the changed files only, so a change needs
-    a full build. ``whole_graph``: asked only by stages that every update runs over the whole graph. ``python_tests``: what pytest takes
-    for a test, by project (``pipeline.package_names``)."""
+    a full build. ``whole_graph``: asked by stages that an update can run over the whole graph again. ``ts_imports``: asked
+    to find where a TypeScript import leads (``package.json``, ``tsconfig.json``): an update looks all of them up again.
+    ``python``: asked to find how Python projects are installed (``pyproject.toml``), of which the graph depends on three
+    answers alone: ``python_names``, the import names that they declare, and by project ``python_folders``, what it installs from, and
+    ``python_tests``, what pytest takes for a test (``pipeline.package_names``).
+    ``languages``: by the id of a language that an update does whole, what its own stages asked for (``go.mod``, a C header): a
+    change needs that language again, and nothing else."""
 
     links: LookedFor = field(default_factory=LookedFor)
     whole_graph: LookedFor = field(default_factory=LookedFor)
+    ts_imports: LookedFor = field(default_factory=LookedFor)
+    python: LookedFor = field(default_factory=LookedFor)
+    python_names: frozenset[str] | None = None
+    python_folders: dict[str, frozenset[str]] = field(default_factory=dict)
+    languages: dict[str, LookedFor] = field(default_factory=dict)
     states: dict[Path, FileState | None] = field(default_factory=dict)  # taken before the file was read
     scanner: Scanner | None = None  # the build's scan, which knows where the links among its files lead
     since: int = field(default_factory=time.time_ns)  # when the build began
@@ -95,24 +105,53 @@ class RepoReads:
     python_tests: dict[str, frozenset[str]] = field(default_factory=dict)
 
     def includes(self, path: str, in_git: bool = True) -> bool:
-        return any(notes.asks_whether_exists(path, in_git) for notes in (self.links, self.whole_graph))
+        return any(notes.asks_whether_exists(path, in_git) for notes in self._all())
 
     def reads(self, path: str, in_git: bool = True) -> bool:
-        return any(notes.reads(path, in_git) for notes in (self.links, self.whole_graph))
+        return any(notes.reads(path, in_git) for notes in self._all())
+
+    def _all(self) -> list[LookedFor]:
+        return [*self._by_kind().values(), *self.languages.values()]
+
+    def _by_kind(self) -> dict[Kind, LookedFor]:
+        return {"links": self.links, "whole_graph": self.whole_graph, "ts_imports": self.ts_imports, "python": self.python}
 
     def to_json(self) -> dict[str, dict[str, list[str]]]:
+        """The names by kind, a language's under ``languages/`` and its id, and under ``folders`` those by their state. The answers for
+        Python projects have a key each: a project's own is ``python_folders/`` and its path."""
+        answers = {f"{_FOLDERS}{project}": {"in": sorted(folders)} for project, folders in self.python_folders.items()}
+        if self.python_names is not None:
+            answers[_NAMES] = {"in": sorted(self.python_names)}
+        languages = {f"{_LANGUAGES}{language}": notes.to_json() for language, notes in self.languages.items()}
         folders: dict[str, list[str]] = {}
         for folder, state in sorted(self.folders.items()):
             folders.setdefault(state, []).append(folder)
         tests = {project: sorted(told) for project, told in sorted(self.python_tests.items())}
-        return {"links": self.links.to_json(), "whole_graph": self.whole_graph.to_json(), "folders": folders, "python_tests": tests}
+        return (
+            {kind: notes.to_json() for kind, notes in self._by_kind().items()}
+            | languages
+            | {"folders": folders, "python_tests": tests}
+            | answers
+        )
 
     @classmethod
     def from_json(cls, stored: Mapping[str, Mapping[str, Iterable[str]]]) -> RepoReads:
+        links, whole_graph, ts_imports, python = (
+            LookedFor.from_json(stored.get(kind, {})) for kind in ("links", "whole_graph", "ts_imports", "python")
+        )
+        names = frozenset(stored[_NAMES]["in"]) if _NAMES in stored else None
+        projects = {key.removeprefix(_FOLDERS): frozenset(answer["in"]) for key, answer in stored.items() if key.startswith(_FOLDERS)}
+        languages = {
+            key.removeprefix(_LANGUAGES): LookedFor.from_json(notes) for key, notes in stored.items() if key.startswith(_LANGUAGES)
+        }
         folders = {folder: state for state, those in stored.get("folders", {}).items() for folder in those}
         tests = {project: frozenset(told) for project, told in stored.get("python_tests", {}).items()}
-        links, whole_graph = (LookedFor.from_json(stored.get(kind, {})) for kind in ("links", "whole_graph"))
-        return cls(links, whole_graph, folders=folders, python_tests=tests)
+        return cls(links, whole_graph, ts_imports, python, names, projects, languages, folders=folders, python_tests=tests)
+
+    def notes(self) -> RepoReads:
+        """What was looked for, without what the running build knows of the files: to keep beside a graph in memory."""
+        kept = RepoReads(self.links, self.whole_graph, self.ts_imports, self.python, self.python_names, self.python_folders, self.languages)
+        return replace(kept, folders=self.folders, python_tests=self.python_tests)
 
     def changed_folder(self) -> str | None:
         """A folder of ``folders`` that is not in the state noted."""
@@ -121,14 +160,29 @@ class RepoReads:
 
     def merge(self, other: RepoReads) -> RepoReads:
         """These notes, and what ``other`` looked for."""
-        links, whole_graph = self.links.merge(other.links), self.whole_graph.merge(other.whole_graph)
-        states, folders = {**other.states, **self.states}, {**other.folders, **self.folders}
-        tests = {**other.python_tests, **self.python_tests}
-        return replace(self, links=links, whole_graph=whole_graph, states=states, folders=folders, python_tests=tests)
+        return replace(
+            self,
+            links=self.links.merge(other.links),
+            whole_graph=self.whole_graph.merge(other.whole_graph),
+            ts_imports=self.ts_imports.merge(other.ts_imports),
+            python=self.python.merge(other.python),
+            python_names=self.python_names if self.python_names is not None else other.python_names,
+            python_folders={**other.python_folders, **self.python_folders},
+            languages={
+                language: self.languages.get(language, LookedFor()).merge(other.languages.get(language, LookedFor()))
+                for language in self.languages.keys() | other.languages.keys()
+            },
+            states={**other.states, **self.states},
+            folders={**other.folders, **self.folders},
+            python_tests={**other.python_tests, **self.python_tests},
+        )
 
 
 _build: ContextVar[RepoReads | None] = ContextVar("repo_reads", default=None)
-_in_whole_graph_stage: ContextVar[bool] = ContextVar("in_whole_graph_stage", default=False)
+_NAMES, _FOLDERS, _LANGUAGES = "python_names", "python_folders/", "languages/"
+Kind = Literal["links", "whole_graph", "ts_imports", "python"]
+_kind: ContextVar[Kind] = ContextVar("kind_of_stage", default="links")
+_language: ContextVar[str | None] = ContextVar("language_done_whole", default=None)
 
 
 def noting_reads(build: Callable[P, R]) -> Callable[P, R]:
@@ -145,18 +199,41 @@ def noting_reads(build: Callable[P, R]) -> Callable[P, R]:
     return wrapper
 
 
-def whole_graph_stage(stage: Callable[P, R]) -> Callable[P, R]:
-    """Decorator for a stage that an update runs again over the whole graph."""
+def _noting_in(kind: Kind) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Decorator: what the function looks for is noted under ``kind``, unless who calls it notes under one already."""
 
-    @functools.wraps(stage)
-    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-        token = _in_whole_graph_stage.set(True)
-        try:
-            return stage(*args, **kwargs)
-        finally:
-            _in_whole_graph_stage.reset(token)
+    def decorator(function: Callable[P, R]) -> Callable[P, R]:
+        @functools.wraps(function)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            if _kind.get() != "links":
+                return function(*args, **kwargs)
+            token = _kind.set(kind)
+            try:
+                return function(*args, **kwargs)
+            finally:
+                _kind.reset(token)
 
-    return wrapper
+        return wrapper
+
+    return decorator
+
+
+#: For a stage that an update runs again over the whole graph.
+whole_graph_stage = _noting_in("whole_graph")
+#: For a question about TypeScript imports, which an update asks again when a file read for it changes.
+ts_import_lookup = _noting_in("ts_imports")
+#: For a question about how a Python project is installed, of which the notes keep the answer too.
+python_settings = _noting_in("python")
+
+
+@contextlib.contextmanager
+def noting_for(language: str) -> Iterator[None]:
+    """What is looked for inside is noted for this language alone, which an update does whole."""
+    token = _language.set(language)
+    try:
+        yield
+    finally:
+        _language.reset(token)
 
 
 def noted() -> RepoReads:
@@ -165,8 +242,8 @@ def noted() -> RepoReads:
 
 
 def _notes() -> LookedFor:
-    reads = noted()
-    return reads.whole_graph if _in_whole_graph_stage.get() else reads.links
+    reads, language = noted(), _language.get()
+    return reads._by_kind()[_kind.get()] if language is None else reads.languages.setdefault(language, LookedFor())
 
 
 def look_for(*names: str, endings: Iterable[str] = ()) -> None:
@@ -201,6 +278,21 @@ def ending_with(root: Path, *endings: str) -> list[Path]:
     except (subprocess.CalledProcessError, OSError):
         return []
     return [root / path for path in listed if path.endswith(endings)]
+
+
+def texts_ending_with(root: Path, *endings: str, most: int) -> Iterator[tuple[str, str]]:
+    """(path under *root*, text) of each of those files that has at most *most* bytes. The list holds no file that a link
+    takes out of the repository, but one may have become such a link since."""
+    for path in ending_with(root, *endings):
+        name = path.relative_to(root).as_posix()
+        try:
+            if _leads_out(root, name):
+                is_file(root, path)  # notes it as refused
+            elif path.stat().st_size <= most:
+                _take_state(path)
+                yield name, read_as_noted(path).decode("utf-8", errors="replace")
+        except OSError:  # gone since, not to be read, or a folder: another repository that git holds by its name
+            is_file(root, path)
 
 
 def look_for_listed(root: Path, *names: str) -> None:

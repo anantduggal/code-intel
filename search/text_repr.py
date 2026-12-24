@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -11,6 +12,8 @@ from pipeline.scan import leads_out
 from pipeline.source import read_source_text
 
 logger = logging.getLogger(__name__)
+
+MANIFEST_FILE = "search_manifest.json"  # of a search index, among others with the folders its files come from
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +248,25 @@ BODY_MAX_CHARS = 4000
 
 _HEADER_MIN_CONFIDENCE = 0.8
 _HEADER_NEIGHBOURS = 3
+
+
+def load_source_roots(index_dir: str | Path, repo_root: str | Path | None = None) -> dict[str, Path]:
+    """Source roots recorded at build time, keeping only those that still exist; ``repo_root`` fills a missing ``""``.
+
+    The literal retriever reads source from these roots, so an index whose repo has moved still works when the
+    server is told where the repo is now.
+    """
+    roots: dict[str, Path] = {}
+    path = Path(index_dir) / MANIFEST_FILE
+    if path.exists():
+        try:
+            recorded = json.loads(path.read_text()).get("source_roots", {})
+            roots = {prefix: Path(root) for prefix, root in recorded.items() if Path(root).is_dir()}
+        except (OSError, ValueError):
+            logger.warning("Unreadable search manifest at %s", path, exc_info=True)
+    if "" not in roots and repo_root is not None and Path(repo_root).is_dir():
+        roots[""] = Path(repo_root)
+    return roots
 
 
 def resolve_source_path(file_path: str, source_roots: dict[str, Path]) -> Path | None:

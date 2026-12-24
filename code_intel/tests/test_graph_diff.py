@@ -11,7 +11,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import diff_graphs, format_text, load_graph, main
 from code_intel.models import Edge, Node
-from pipeline.symbol_table import SymbolTable
+from code_intel.tests.graph_fixture import store
 
 
 def _fn(name: str, path: str = "shop/orders.py", line: int = 1) -> Node:
@@ -87,28 +87,22 @@ def test_ignore_kinds_and_types(base: KnowledgeGraph) -> None:
 
 def test_cli_exit_codes_and_json(base: KnowledgeGraph, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     (tmp_path / "a").mkdir()
-    KnowledgeGraph.serialize(base, SymbolTable(), tmp_path / "a" / "graph.pickle")
+    store(base, tmp_path / "a" / "graph.db")
     smaller = _graph([_fn("place_order"), _fn("checkout"), _fn("total", "shop/cart.py")], [])
-    KnowledgeGraph.serialize(smaller, SymbolTable(), tmp_path / "b.pickle")
+    store(smaller, tmp_path / "b.db")
 
-    assert load_graph(tmp_path / "a").node_count == 3  # a directory holding graph.pickle
+    assert load_graph(tmp_path / "a").node_count == 3  # a directory holding graph.db
     assert main([str(tmp_path / "a"), str(tmp_path / "a")]) == 0
     capsys.readouterr()
-    assert main([str(tmp_path / "a"), str(tmp_path / "b.pickle"), "--json"]) == 1
+    assert main([str(tmp_path / "a"), str(tmp_path / "b.db"), "--json"]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["edges"]["only_a"]["count"] == 2 and report["ratio"] == pytest.approx(2 / 5)
-    assert main([str(tmp_path / "a"), str(tmp_path / "b.pickle"), "--max-ratio", "0.5"]) == 0
+    assert main([str(tmp_path / "a"), str(tmp_path / "b.db"), "--max-ratio", "0.5"]) == 0
 
 
-def test_a_graph_with_a_kind_this_version_does_not_have_says_to_build_again(
-    base: KnowledgeGraph, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    saved = tmp_path / "graph.pickle"
-    KnowledgeGraph.serialize(base, SymbolTable(), saved)
-    saved.write_bytes(saved.read_bytes().replace(b"Function", b"GoneKind"))  # as long as before, so still a pickle
+def test_a_file_that_is_no_graph_of_this_version_says_to_build_again(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    saved = tmp_path / "graph.db"
+    saved.write_bytes(b"what an earlier version wrote")
     with pytest.raises(SystemExit) as stopped:
         main([str(saved), str(saved)])
-    assert stopped.value.code == 2
-    assert capsys.readouterr().err == (
-        "a stored graph cannot be read: 'GoneKind' is not a valid NodeKind. Build it again: code-intel build\n"
-    )
+    assert stopped.value.code == 2 and "Run `code-intel build` to build it again" in capsys.readouterr().err

@@ -205,12 +205,12 @@ class AttributeMacros:
             if node is not None and any(_PROC_MACRO.match(a) for a in node.decorators or ()):  # a function of a crate of the workspace
                 return _Macro(_package(found[1].module.crate.package), found[1].name)
         if len(path) == 1:
-            for package in self._in_reach(module):
+            for package in self.in_reach(module):
                 if path[0] in _HANDS_OUT.get(package, {}) or path[0] in _LEAVES.get(package, ()):
                     return _Macro(package, path[0])
         return _Macro(None, "::".join(path))
 
-    def _in_reach(self, module: Module) -> tuple[str, ...]:
+    def in_reach(self, module: Module) -> tuple[str, ...]:
         """The packages whose names a glob import or ``#[macro_use] extern crate`` brings into a module."""
         if id(module) not in self._globs:
             res = self.st.resolver

@@ -87,7 +87,7 @@ def score(truth: list[dict[str, str]], hits: list[dict[str, str]], lenient: bool
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--graph", required=True, type=Path, help="graph.pickle or the directory holding it")
+    ap.add_argument("--graph", required=True, type=Path, help="graph.db or the directory holding it")
     ap.add_argument("--repo", required=True, type=Path, help="the --repo path the graph was built from")
     ap.add_argument("--frontend", type=Path, help="the --frontend path the graph was built with (TS/JS apps)")
     ap.add_argument("--truth", required=True, type=Path, action="append", help="label TSV (repeatable)")

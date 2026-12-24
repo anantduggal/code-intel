@@ -13,12 +13,12 @@ from code_intel.cli import cli
 from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore
 from code_intel.freshness.refresh import cascade_files
-from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.resolve import _named
 from code_intel.mcp.serving import serving_graph
 from code_intel.mcp.tools.context import _query_outgoing_edges
 from code_intel.models import Edge, Node
+from code_intel.tests.differential import load
 from code_intel.tests.test_skills_sites_languages import committed_repo
 from pipeline.build import POST_CALLS
 from pipeline.community import leiden_network
@@ -83,7 +83,7 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
 
 
 def _graph(db: Path) -> KnowledgeGraph:
-    return KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")[0]
+    return load(db)
 
 
 @pytest.mark.parametrize("question", QUESTIONS, ids=" ".join)

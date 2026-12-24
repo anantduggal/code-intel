@@ -1,4 +1,4 @@
-"""Compare two built graphs: the node and edge sets of two ``graph.pickle`` files.
+"""Compare two built graphs: the node and edge sets of two ``graph.db`` files.
 
 Refactors gate on this ("graph-diff 0"): build a repo before and after a change, then::
 
@@ -8,13 +8,14 @@ Refactors gate on this ("graph-diff 0"): build a repo before and after a change,
     python -P -m code_intel.graph_diff BEFORE AFTER --all-columns  # every stored node column (incremental == full)
     python -P -m code_intel.graph_diff BEFORE AFTER --max-ratio 0.005   # pass if at most 0.5 % of items differ
 
-BEFORE / AFTER are ``graph.pickle`` files or directories that hold one (the ``--db`` parent, e.g. ``.code-intel``).
+BEFORE / AFTER are ``graph.db`` files or directories that hold one (the ``--db`` parent, e.g. ``.code-intel``).
 Nodes are keyed by id; edges by ``(source_id, target_id, type)`` as a multiset.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import sys
 from collections import Counter
@@ -22,7 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from code_intel.graph import KnowledgeGraph, UnreadableGraph
+from code_intel.db import GraphStore, UnreadableDatabase
+from code_intel.graph import KnowledgeGraph
 
 # Node fields compared with --attrs (id is the key; everything else that describes the symbol).
 _NODE_FIELDS = ("name", "kind", "file_path", "start_line", "end_line", "qualified_name", "decorators", "metadata")
@@ -159,18 +161,17 @@ def diff_graphs(
 
 
 def load_graph(path: str | Path) -> KnowledgeGraph:
-    """Load a graph from a ``graph.pickle`` file, a directory holding one, or a state directory.
+    """Load a graph from its database file, the directory that holds one, or a state directory.
 
-    A state directory with published revisions (``CURRENT``) reads the current revision.
+    A state directory with published revisions (``CURRENT``) reads the current revision. FileNotFoundError when there is none,
+    UnreadableDatabase when it is not one of this version's.
     """
-    from code_intel.freshness.revisions import RevisionStore
-
-    p = Path(path)
-    if p.is_dir():
-        cur = RevisionStore(p).current()
-        p = (cur.path if cur else p) / "graph.pickle"
-    graph, _symbols = KnowledgeGraph.deserialize(p)
-    return graph
+    path = Path(path)
+    with GraphStore(path / "graph.db" if path.is_dir() else path) as store:
+        if not store.path.exists():
+            raise FileNotFoundError(errno.ENOENT, "no graph", str(store.path))
+        store.init_db(read_only=True)
+        return store.read()
 
 
 def format_text(d: GraphDiff, samples: int = 10) -> str:
@@ -192,8 +193,8 @@ def format_text(d: GraphDiff, samples: int = 10) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -P -m code_intel.graph_diff", description=(__doc__ or "").split("\n\n")[0])
-    ap.add_argument("before", help="graph.pickle, or a directory containing one")
-    ap.add_argument("after", help="graph.pickle, or a directory containing one")
+    ap.add_argument("before", help="graph.db, or a directory containing one")
+    ap.add_argument("after", help="graph.db, or a directory containing one")
     ap.add_argument("--attrs", action="store_true", help="also compare node fields and edge confidence/metadata")
     ap.add_argument("--all-columns", action="store_true",
                     help="compare every stored node column (size, line count, source, ...); implies --attrs")
@@ -206,8 +207,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         before, after = load_graph(args.before), load_graph(args.after)
-    except UnreadableGraph as exc:
-        ap.exit(2, f"a stored graph cannot be read: {exc}. Build it again: code-intel build\n")
+    except UnreadableDatabase as exc:
+        ap.exit(2, f"{exc}\n")
     d = diff_graphs(
         before,
         after,

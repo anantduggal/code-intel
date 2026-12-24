@@ -17,8 +17,7 @@ def test_many_consumers_do_not_force_a_rebuild_or_a_second_parse(tmp_path: Path,
         old, new = ("return True", "return 123") if edit == "body" else ("BaseModel", "Renamed")
         repo.write(path, INITIAL_FILES[path].replace(old, new))
 
-    # Several unchanged modules inherit BaseModel. One changed source fits the parse budget.
-    monkeypatch.setattr("code_intel.freshness.refresh.MAX_CASCADE_FILES", 1)
+    # Several unchanged modules inherit BaseModel, and none of them is parsed again.
     with patch("code_intel.freshness.refresh.parse_repo", wraps=parse_repo) as parse:
         (step,) = run_replay(tmp_path, [("edit_base", change_base)])
     assert step.incremental_path_taken

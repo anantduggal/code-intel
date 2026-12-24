@@ -95,3 +95,10 @@ def test_rust_places_reach_into_macro_arguments() -> None:
         ("v", "macro! in a macro", False),
         ("", "computed()", True),
     }
+
+
+def test_a_rust_call_that_says_its_type_is_a_place_in_a_macro_too() -> None:
+    source = b"fn f() { eq!(r.json::<Vec<Vec<u8>>>(), get::<i32, _>(5), A::<T>::new(1), x < y, z::<u8>); }"
+    root = Parser(Language(tree_sitter_rust.language())).parse(source).root_node
+    inside = {(name.text.decode() if name and name.text else "", shape) for name, _, shape, sure in places(root) if not sure}
+    assert inside == {("json", "x.m() in a macro"), ("get", "f() in a macro"), ("new", "f() in a macro")}

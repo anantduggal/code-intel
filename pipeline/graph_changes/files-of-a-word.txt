@@ -1,0 +1,2 @@
+The graph's database also says which file holds which word (the table FileWords). A database without it cannot be read or updated, so
+it is built new once.
