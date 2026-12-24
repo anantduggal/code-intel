@@ -72,17 +72,22 @@ _ENVIRONMENT = {"start": _environment_state(), "reported": False}
 
 #: The files that this machine runs, in this order, when the tests are divided (.github/workflows/test.yml): all others are left out. Given as
 #: arguments, pytest would go through the whole folder once for each of them.
-_PART = {(Path(__file__).parents[2] / file).resolve(): n for n, file in enumerate(os.environ.get("TEST_FILES", "").split())}
+_PART = {Path(__file__).parents[2] / file: n for n, file in enumerate(os.environ.get("TEST_FILES", "").split())}
+_REACHED: set[Path] = set()
 
 
 def pytest_ignore_collect(collection_path: Path) -> bool | None:
     return True if _PART and collection_path.is_file() and collection_path not in _PART else None
 
 
+def pytest_collect_file(file_path: Path) -> None:
+    _REACHED.add(file_path)
+
+
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     if _PART:
-        if gone := [str(file) for file in _PART if not file.is_file()]:
-            raise pytest.UsageError(f"no such test file: {', '.join(gone)}")
+        if left := sorted(map(str, _PART.keys() - _REACHED)):  # gone, or where pytest does not look
+            raise pytest.UsageError(f"pytest did not come to these files of TEST_FILES: {', '.join(left)}")
         items.sort(key=lambda item: _PART[item.path])
 
 

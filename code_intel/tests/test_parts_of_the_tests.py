@@ -125,15 +125,17 @@ def test_the_files_are_those_that_pytest_finds(repo: Path) -> None:
 
 def test_a_part_runs_its_own_files_alone_in_the_order_given() -> None:
     def collected(*names: str) -> subprocess.CompletedProcess[str]:
-        env = {**os.environ, "TEST_FILES": " ".join(f"code_intel/tests/{name}" for name in names)}
+        env = {**os.environ, "TEST_FILES": " ".join(names)}
         command = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-n0", "-p", "no:cacheprovider", "code_intel/tests"]
         return subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
 
-    names = ["test_reexport_map.py", "test_dogfood.py"]  # not as the folder has them
+    names = ["code_intel/tests/test_reexport_map.py", "code_intel/tests/test_dogfood.py"]  # not as the folder has them
     lines = [line.partition("::")[0] for line in collected(*names).stdout.splitlines() if "::" in line]
-    assert list(dict.fromkeys(lines)) == [f"code_intel/tests/{name}" for name in names]
-    gone = collected("test_dogfood.py", "test_gone.py")
-    assert gone.returncode != 0 and "no such test file" in gone.stdout + gone.stderr
+    assert list(dict.fromkeys(lines)) == names
+    left = collected(names[1], "code_intel/tests/test_gone.py", "eval/dogfood.py")  # one is not there, pytest never comes to the other
+    assert left.returncode != 0 and all(
+        f"{ROOT / name}" in left.stdout + left.stderr for name in ("code_intel/tests/test_gone.py", "eval/dogfood.py")
+    )
 
 
 def test_the_seconds_come_from_the_newest_commit_of_main_that_left_some() -> None:
