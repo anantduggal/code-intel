@@ -327,6 +327,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The test of an upgrade in the middle of a question no longer fails on a busy machine.** Its old server ends when it is told to, not after
+  a second. Nothing changes in how code-intel behaves.
 - **A function that a TypeScript or JavaScript file hands out in `export default { rawQuery, parse }` has its callers.** After `import db from "./db"`, `db.rawQuery(...)` and
   `const { rawQuery } = db; rawQuery(...)` are linked to it, also through another file that passes `db` on. Before, "who calls `rawQuery`?" named none of them, where the same
   object behind `export const db = { ... }` had its callers. Existing graphs are rebuilt once.
