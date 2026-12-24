@@ -10,7 +10,7 @@ from click.testing import CliRunner
 
 from code_intel import cli
 from code_intel.constants import EdgeType
-from code_intel.freshness import refresh
+from code_intel.freshness import current, refresh
 from code_intel.freshness.revisions import RevisionStore
 from code_intel.tests.conftest import GitRepo
 from code_intel.tests.differential import build, load, load_search, stored_db_diff
@@ -106,7 +106,7 @@ def test_a_new_head_with_the_same_files_can_change_coupling(tmp_path: Path, monk
     repo.git("update-ref", "HEAD", before, after)
 
     # Advance HEAD exactly once, just after comparing a saved candidate or reading the staged history.
-    module, name = (refresh, "source_states") if during == "selection" else (coupling, "_parse_git_log")
+    module, name = (current, "source_states") if during == "selection" else (coupling, "_parse_git_log")
     read = getattr(module, name)
 
     def advance(*args, **kwargs):
@@ -183,9 +183,9 @@ def test_a_failed_status_prevents_reuse_but_does_not_diagnose_a_broken_branch(tm
 
     monkeypatch.setattr(subprocess, "run", refuse_status)
     assert "Nothing changed" not in build(repo.path, db, incremental=True)
-    current = store.current()
-    assert current and current != previous
-    manifest = BuildManifest.load(current.path)
+    published = store.current()
+    assert published and published != previous
+    manifest = BuildManifest.load(published.path)
     assert manifest and manifest.be_commit_sha == repo.head() and manifest.inputs_digest is None
 
 

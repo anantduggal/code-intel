@@ -76,11 +76,18 @@ A Rust function is alive when an alive function calls it, or when it is a root
 | A trait's declaration of a method that an impl implements | `alive_protocol` |
 | A library crate's public API: `pub` and reachable from the crate root through `pub mod` or `pub use`, or a `pub` type that an exposed signature or field names | `alive_public_api` |
 | `#[no_mangle]`, `#[export_name]`, a declaration in an `extern` block | `alive_exported` |
+| A function that an attribute macro hands out of the crate, on the function, its `impl` or a `mod` around it: `#[pyfunction]`, `#[pymethods]`, `#[napi]`, `#[wasm_bindgen]`, `#[tauri::command]`, `#[uniffi::export]`, `#[cxx::bridge]`, `#[program]`, `#[Object]`, `#[interface]`, `#[OpenApi]`, `#[ctor]` and more | `alive_exported` |
 | A function an attribute names (`#[arg(value_parser = parse_millis)]`, `#[serde(default = "port")]`) | `alive_reference` |
 
 Some uses are not calls: a function passed as a value (`.map(Error::regex)`) and a call written in a
 `macro_rules!` body. These keep a function alive only while the function using it is alive. They are in
 `metadata.dead_code_refs` of the user, and are not CALLS edges.
+
+**Attribute macros.** A macro is known by the crate it comes from (the `use` lines, a glob import, `#[macro_use] extern crate`, a renamed
+dependency), and what it hands out by its own source: `#[napi] impl` only the methods marked `#[napi]`, `#[wasm_bindgen] impl` only the `pub` ones.
+Macros such as `#[tracing::instrument]` leave the function to the crate, so it is judged as without them. What any other macro does with its
+function is not known: where nothing uses the function, it is `suspected` with `dead_detail: given_to_macro`, not dead, and what it calls is
+kept. The tables are in `pipeline/languages/rust_macros.py`.
 
 ## What to expect
 

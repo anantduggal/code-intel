@@ -62,7 +62,7 @@ def shop(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def _cli(shop: Path, *args: str) -> str:
     result = CliRunner().invoke(cli, ["plan", "--repo", str(shop), *args], catch_exceptions=False)
     assert result.exit_code == 0, result.output
-    return result.output
+    return result.stdout
 
 
 def test_plan_cites_actual_function_call_site_test_and_fix(shop: Path):

@@ -42,7 +42,7 @@ def run(shop, *args: str):
 def run_json(shop, *args: str):
     res = run(shop, *args, "--json")
     assert res.exit_code == 0, res.output
-    return json.loads(res.output)
+    return json.loads(res.stdout)
 
 
 # -- diff parsing ------------------------------------------------------------------------------------------

@@ -353,13 +353,13 @@ def test_is_test_path():
 
 def test_cli_docs_json_and_missing_graph(shop, tmp_path):
     root, graph = shop
-    db = root / ".code-intel" / "graph.db"
+    db = tmp_path / "by-hand" / "graph.db"  # in the project's own folder it would be built again, from the files
     db.parent.mkdir(parents=True)
     KnowledgeGraph.serialize(graph, SymbolTable(), db.parent / "graph.pickle")
     out = tmp_path / "cli-docs"
-    res = CliRunner().invoke(cli, ["docs", "--repo", str(root), "--out", str(out), "--json"])
+    res = CliRunner().invoke(cli, ["docs", "--repo", str(root), "--db", str(db), "--out", str(out), "--json"])
     assert res.exit_code == 0, res.output
-    data = json.loads(res.output)
+    data = json.loads(res.stdout)
     assert [p["page"] for p in data["pages"]][:1] == ["index.md"]
     assert (out / "modules" / "shop.md").is_file()
 
