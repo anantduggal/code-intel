@@ -2010,6 +2010,7 @@ def detect_dead_code(
     for user, used, confidence in _implied_uses(graph):
         callers_of[used].add(user)
         caller_confidence.setdefault((user, used), confidence)
+    file_ids = {node.file_path: node.id for node in files}
     # A symbol passed on, a constant read, or a class named as a type, is used by whoever does so.
     for edge in chain(graph.get_edges(edge_type=EdgeType.REFERENCES), graph.get_edges(edge_type=EdgeType.USES_TYPE)):
         if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
@@ -2017,8 +2018,11 @@ def detect_dead_code(
         used = symbol_by_id.get(edge.target_id) if edge.type == EdgeType.REFERENCES else None
         if used is not None and used.kind == NodeKind.CONSTANT and is_python(used):
             continue  # the name-read rule judges it, by every read of its name, also where no link can say whose it is
-        callers_of[edge.target_id].add(edge.source_id)
-        pair = (edge.source_id, edge.target_id)
+        user, source = symbol_by_id.get(edge.source_id) if edge.type == EdgeType.REFERENCES else None, edge.source_id
+        if user is not None and user.kind == NodeKind.CONSTANT and is_python(user):
+            source = file_ids[user.file_path]  # ``TABLE = {"a": table}``: the file runs that line, whoever asks for TABLE, a framework too
+        callers_of[edge.target_id].add(source)
+        pair = (source, edge.target_id)
         caller_confidence[pair] = max(caller_confidence.get(pair, 0.0), edge.confidence)
     # 2a. Uses a language plug-in sees that are not calls (a Rust function passed as a value, a call written in a
     # macro body): metadata["dead_code_refs"] lists the symbols a node keeps alive while it is alive itself
