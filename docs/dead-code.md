@@ -75,7 +75,8 @@ have a single low-confidence caller, that are deprecated, that only a load by an
 (`perhaps_loaded`), that a Rust macro gets of which code-intel does not know what it does with them, or that may have a
 use which the repository does not show
 ([ADR 0166](decisions/0166-dead-is-said-only-where-no-use-can-be-hidden.md)). The reason says which: "not seen in use, but handed to
-@nox.session, whose code is not in this repository". `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
+@nox.session, whose code is not in this repository", "handed to @task (shop/jobs.py:12), which may do more than
+wrap it". `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
 lists them. The tier is hidden by default until it measures ≥ 0.60 precision on the deletion oracle
 ([ADR 0007](decisions/0007-dead-code-bars-and-the-deletion-oracle.md)).
 

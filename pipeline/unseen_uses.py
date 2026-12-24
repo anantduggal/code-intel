@@ -2,8 +2,9 @@
 
 For Python, where a def can get into other hands than those of the code that is seen:
 
-- A decorated def is handed to its decorator. When the decorator is not a function of the repository, what it does with the def cannot be
-  read here: a nox session, a command of an object that a library made. Python's own decorators can be read: most only wrap.
+- A decorated def is handed to its decorator: a nox session, a command of an object that a library made, ``@task`` of the project. Only one
+  that is known to do no more than wrap hides no use: those of Python that say so, and one of the repository of the plain form. A class that
+  is handed over takes its methods along.
 - A method of an object that gets into Python's own hands (``socket.SocketIO(tunnel)``, a base class of ``logging``) is called there by its
   name, when the modules that its file imports read an attribute of that name.
 - A file apart from the code, and that is no program, is loaded by its path or not at all: Sphinx's ``docs/conf.py``, an example that
@@ -33,7 +34,22 @@ from pipeline.launchers import launched_modules
 from pipeline.py_imports import records
 from pipeline.source import read_source_text
 
-Keeps = Callable[[ast.AST], bool]
+_Def = ast.FunctionDef | ast.AsyncFunctionDef
+# Python's own decorators that give back the def, or something around it that is called in its place, by the Library Reference. What any other
+# does with it is not guessed from its source: ``operator.call`` calls it, ``functools.partial`` gives it to another, ``enum.member`` makes it
+# one of the members that a loop finds.
+_WRAPS_BARE = re.compile(
+    r"property|staticmethod|classmethod|functools\.(?:cache|lru_cache|cached_property|total_ordering|singledispatch|singledispatchmethod)"
+    r"|contextlib\.(?:contextmanager|asynccontextmanager)|dataclasses\.dataclass|types\.(?:coroutine|DynamicClassAttribute)|enum\.unique"
+    r"|abc\.abstract(?:method|property|classmethod|staticmethod)|unittest\.expectedFailure"
+    r"|(?:typing|typing_extensions)\.(?:final|override|no_type_check|no_type_check_decorator|runtime_checkable|type_check_only)"
+)
+_WRAPS_CALLED = re.compile(
+    r"functools\.wraps|dataclasses\.dataclass|enum\.verify|reprlib\.recursive_repr|unittest\.(?:skip|skipIf|skipUnless)"
+    r"|unittest\.mock\.patch(?:\.(?:object|dict|multiple))?|(?:warnings|typing_extensions)\.deprecated"
+    r"|(?:typing|typing_extensions)\.dataclass_transform"
+)
+_CAST = frozenset({"typing.cast", "typing_extensions.cast"})
 
 _ROOT = PurePosixPath(".")
 _NAME = re.compile(r"@?\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)")
@@ -50,6 +66,7 @@ class _Files:
         self._texts: dict[str, str] = {}
         self._definitions: dict[str, dict[tuple[str, int | None], ast.ClassDef]] = {}
         self._trees: dict[str, ast.Module] = {}
+        self._bindings: dict[str, dict[str, list[str | ast.AST]]] = {}
 
     @functools.cached_property
     def classes(self) -> _ClassResolver:
@@ -84,15 +101,31 @@ class _Files:
                 found.setdefault(edge.target_id, []).append(edge.source_id)
         return found
 
-    def family(self, cls_id: str) -> set[str]:
-        """A class with all above it and all below it: whose methods an object may have that is known as one of it."""
-        found, todo = set(self.classes._lineage(cls_id)), [cls_id]
+    def below(self, cls_id: str) -> set[str]:
+        """A class with all that are built on it, however far."""
+        found, todo = {cls_id}, [cls_id]
         while todo:
             for below in self._below.get(todo.pop(), ()):
                 if below not in found:
                     found.add(below)
                     todo.append(below)
         return found
+
+    def family(self, cls_id: str) -> set[str]:
+        """A class with all above it and all below it: whose methods an object may have that is known as one of it."""
+        return self.below(cls_id) | set(self.classes._lineage(cls_id))
+
+    @functools.cached_property
+    def _by_name(self) -> dict[str, list[str]]:
+        found: dict[str, list[str]] = {}
+        for node in self._graph.iter_nodes():
+            if node.kind == NodeKind.FILE:
+                found.setdefault(node.name, []).append(node.file_path)
+        return found
+
+    def ending_with(self, *paths: str) -> list[str]:
+        """The files of the repository that a path may mean of which the start is not known."""
+        return [f for path in paths for f in self._by_name.get(PurePosixPath(path).name, ()) if f"/{f}".endswith(f"/{path}")]
 
     def packages(self, file_path: str, written: str | None = None) -> set[str]:
         """The packages that a file imports; those that ``written`` can come from: the one that it is imported from, or any when nothing
@@ -102,12 +135,42 @@ class _Files:
         node = self._graph.get_node(f"{file_path}:{PurePosixPath(file_path).name}:{NodeKind.FILE}")
         return {record.get("module_path", "").partition(".")[0] for record in records(node) if not record.get("dot_count")}
 
+    def node(self, nid: str) -> Node | None:
+        return self._graph.get_node(nid)
+
     def definitions(self, file_path: str) -> dict[tuple[str, int | None], ast.ClassDef]:
         """The classes of a file by name and line."""
         if file_path not in self._definitions:
             there = (n for n in ast.walk(self.tree(file_path)) if isinstance(n, ast.ClassDef))
             self._definitions[file_path] = {(n.name, n.lineno): n for n in there}
         return self._definitions[file_path]
+
+    def bindings(self, file_path: str) -> dict[str, list[str | ast.AST]]:
+        """Name -> all that binds it anywhere in a file, in a function or class too: for an import what it says, ``functools.wraps`` or, from
+        a place beside the file, ``.deco.timed``. ``*`` for a star import."""
+        if file_path not in self._bindings:
+            found: dict[str, list[str | ast.AST]] = {}
+            for node in ast.walk(self.tree(file_path)):
+                for name, by in _bound_by(node):
+                    found.setdefault(name, []).append(by)
+            self._bindings[file_path] = found
+        return self._bindings[file_path]
+
+    def only_function(self, nid: str) -> _Def | None:
+        """The function of a symbol, when nothing else in its file has the name."""
+        file_path, name, _ = nid.rsplit(":", 2)
+        there = self.bindings(file_path).get(name, [])
+        only = there[0] if len(there) == 1 and "*" not in self.bindings(file_path) else None
+        return only if isinstance(only, (ast.FunctionDef, ast.AsyncFunctionDef)) else None
+
+    def said(self, written: str, file_path: str) -> str | None:
+        """What a name of a file is by the file alone: ``functools.wraps`` for ``ft.wraps``, a builtin as it is written; None when it is
+        bound here, in several ways, or perhaps by a star import."""
+        root, dot, rest = written.partition(".")
+        bindings = self.bindings(file_path)
+        ways = {by if isinstance(by, str) else None for by in bindings.get(root, [root if root in vars(builtins) else None])}
+        way = ways.pop() if len(ways) == 1 and "*" not in bindings else None
+        return f"{way}{dot}{rest}" if way is not None else None
 
     def text(self, file_path: str) -> str:
         if file_path not in self._texts:
@@ -127,12 +190,11 @@ class _Files:
         return self._trees[file_path]
 
 
-def unseen_uses(graph: KnowledgeGraph, symbols: Mapping[str, Node], repo_path: Path, keeps: Keeps) -> dict[str, str]:
-    """Symbol id -> how it may be used although nothing shows it, for those of ``symbols`` that may. ``keeps``: whether a def stores what
-    it is given."""
+def unseen_uses(graph: KnowledgeGraph, symbols: Mapping[str, Node], repo_path: Path) -> dict[str, str]:
+    """Symbol id -> how it may be used although nothing shows it, for those of ``symbols`` that may."""
     files = _Files(graph, repo_path)
     python = {nid: node for nid, node in symbols.items() if node.file_path.endswith(".py")}
-    found = _handed_to_a_decorator({nid: node for nid, node in python.items() if node.decorators}, files, keeps)
+    found = _handed_to_a_decorator(graph, python, files)
     found.update(
         _called_by_python(graph, {nid: node for nid, node in python.items() if nid not in found and node.kind == NodeKind.METHOD}, files)
     )
@@ -144,49 +206,147 @@ def _is_public(nid: str) -> bool:
     return not any(part.startswith("_") for part in nid.rsplit(":", 2)[1].split("."))
 
 
-def _handed_to_a_decorator(decorated: Mapping[str, Node], files: _Files, keeps: Keeps) -> dict[str, str]:
-    def is_seen(written: str, file_path: str) -> bool:
-        """Whether the decorator can be read, so that it is known not to keep the def (one of the repository that does is a root)."""
-        root, _, rest = written.partition(".")
-        bound = files.classes.imports.get((file_path, root)) or files.classes.same_file.get((file_path, root))
-        if bound is None or bound.endswith(f":{NodeKind.EXTERNAL_MODULE}"):
-            outside = list(files.classes.imported_as(file_path, written))
-            if outside:
-                return any(_only_wraps(module, name, keeps) for module, name in outside)
-            return not rest and root in vars(builtins)
-        return not rest or (bound.endswith(f":{NodeKind.FILE}") and files.classes.module_member(bound, rest) is not None)
+def _handed_to_a_decorator(graph: KnowledgeGraph, symbols: Mapping[str, Node], files: _Files) -> dict[str, str]:
+    """Who has a class has its members, those that it inherits, too; and who has a member may have come by its class."""
 
-    found: dict[str, str] = {}
-    for nid, node in decorated.items():
-        for text in node.decorators or ():
-            name = _NAME.match(text)
-            if name is not None and not is_seen(name[1], node.file_path):
-                found[nid] = f"handed to @{name[1]}, whose code is not in this repository"
-                break
+    @functools.cache
+    def kept(nid: str) -> str | None:
+        node = graph.get_node(nid)
+        ways = (_may_keep(text, node.file_path, files) for text in node.decorators or ()) if node is not None else ()
+        return next((why for why in ways if why is not None), None)
+
+    def classes_around(nid: str) -> list[str]:
+        file_path, qualified, _ = nid.rsplit(":", 2)
+        parts = qualified.split(".")
+        every = (f"{file_path}:{'.'.join(parts[:n])}:{NodeKind.CLASS}" for n in range(len(parts) - 1, 0, -1))
+        return [cls for cls in every if graph.get_node(cls) is not None]
+
+    def name(nid: str) -> str:
+        return nid.rsplit(":", 2)[1].rpartition(".")[2]
+
+    found = {nid: why for nid in symbols if (why := kept(nid)) is not None}
+    for nid in symbols.keys() - found.keys():
+        holder = next((one for cls in classes_around(nid) for one in sorted(files.below(cls)) if kept(one) is not None), None)
+        if holder is not None:
+            found[nid] = f"a member of {name(holder)}, which is {kept(holder)}"
+    if {nid for nid, node in symbols.items() if node.kind == NodeKind.CLASS} - found.keys():
+        for node in graph.iter_nodes():
+            if node.decorators and node.kind in (NodeKind.METHOD, NodeKind.CLASS) and node.file_path.endswith(".py"):
+                for cls in classes_around(node.id):
+                    if cls in symbols and cls not in found and kept(node.id) is not None:
+                        found[cls] = f"the class of {name(node.id)}, which is {kept(node.id)}"
     return found
 
 
-@functools.cache
-def _only_wraps(module: str, name: str, keeps: Keeps) -> bool:
-    """Whether ``module.name`` is a decorator of Python itself that does not keep what it is given. ``typing`` only describes. One that
-    is written in C cannot be read, and may."""
-    if module in ("typing", "typing_extensions"):
-        return True
-    module, _, name = f"{module}.{name}".rpartition(".")  # ``unittest`` and ``mock.patch``
-    for _ in range(3):  # ``unittest.skip`` is ``unittest.case.skip``
-        path = next(iter(_python_files(module)), None)
-        if path is None:
-            return False
-        tree = _parsed(path)
-        there = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name == name]
-        if there:
-            return not any(map(keeps, there))
-        taken = next(((s, a) for s in tree.body if isinstance(s, ast.ImportFrom) for a in s.names if (a.asname or a.name) == name), None)
-        if taken is None:
-            return False
-        statement, alias = taken
-        module, name = f"{module}.{statement.module}" if statement.level else statement.module or "", alias.name
-    return False
+def _may_keep(decorator: str, file_path: str, files: _Files) -> str | None:
+    """How a decorator gets the def into other hands, unless it is known only to wrap it: one of Python's own that says so, or a function of
+    the repository of the plain form (`_is_plain_wrapper`) that the file names where it stands. A name that another file passes on is not
+    followed there: it may be another one by then."""
+    try:
+        expr = ast.parse(decorator.strip().removeprefix("@").strip(), mode="eval").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        expr = None
+    called = isinstance(expr, ast.Call)
+    written = _dotted(expr.func if isinstance(expr, ast.Call) else expr) if expr is not None else None
+    if written is None:
+        name = _NAME.match(decorator)
+        return f"handed to what @{name[1] if name is not None else '(..)'} makes, which cannot be read"
+    root, _, rest = written.partition(".")
+    classes, here = files.classes, files.bindings(file_path).get(root, [])
+    said = files.said(written, file_path)
+    bound = classes.imports.get((file_path, root)) or classes.same_file.get((file_path, root))
+    if bound is None or bound.endswith(f":{NodeKind.EXTERNAL_MODULE}"):
+        if said is not None and (_WRAPS_CALLED if called else _WRAPS_BARE).fullmatch(said):
+            return None
+        if said == "functools.lru_cache" and isinstance(expr, ast.Call) and all(isinstance(a, ast.Constant) for a in expr.args):
+            return None  # given a function, it wraps that one
+        return f"handed to @{written}, " + (
+            "which cannot be followed" if bound is None and here else "whose code is not in this repository"
+        )
+    own = bound if not rest else classes.module_member(bound, rest) if bound.endswith(f":{NodeKind.FILE}") else None
+    node = files.node(own) if own is not None else None
+    if own is None or node is None:
+        return f"handed to @{written}, which may do more than wrap it"
+    where, function = node.file_path, files.only_function(own)
+    is_direct = _stands_in(said, where, file_path, files) if said is not None else where == file_path and len(here) == 1 and not rest
+    if is_direct and function is not None:
+        if (_makes_plain_wrappers if called else _is_plain_wrapper)(function, lambda e: files.said(_dotted(e) or "", where)):
+            return None
+    return f"handed to @{written} ({where}:{node.start_line}), which may do more than wrap it"
+
+
+def _stands_in(said: str, where: str, near: str, files: _Files) -> bool:
+    """Whether ``shop.deco.timed``, or ``..deco.timed`` from the file *near*, is a name of the file *where* itself. A relative path means one
+    place. Of an absolute one the start is not known, so there may be one such file only; and its package binds no other thing to its name."""
+    path = said.lstrip(".")
+    module, level = path.rpartition(".")[0].replace(".", "/"), len(said) - len(path)
+    folder = PurePosixPath(near).parents[level - 1] if 0 < level < len(PurePosixPath(near).parents) + 1 else None
+    ways = [f"{module}.py", f"{module}/__init__.py"] if module else ["__init__.py"]
+    if level:
+        is_there = folder is not None and where in {str(folder / way) for way in ways}
+    else:
+        is_there = files.ending_with(*ways) == [where]
+    own = PurePosixPath(where)
+    package, name = (own.parent.parent, own.parent.name) if own.name == "__init__.py" else (own.parent, own.stem)
+    return is_there and name not in files.bindings(str(package / "__init__.py"))
+
+
+def _is_plain_wrapper(function: _Def, name_of: Callable[[ast.expr], str | None]) -> bool:
+    """``def x(f): def w(*args): ..; return w``: nothing runs but an inner def, with ``@functools.wraps(f)`` or bare, and a ``return`` of it
+    or of ``f``. Whatever else it did would have to be followed; what stands in the inner def runs only when somebody calls it."""
+    names = [a.arg for a in (*function.args.posonlyargs, *function.args.args)]
+    inner = _inner_defs(function)
+    if not names or inner is None or names[0] in inner:
+        return False
+
+    def names_it(decorator: ast.expr) -> bool:
+        return (
+            isinstance(decorator, ast.Call)
+            and name_of(decorator.func) == "functools.wraps"
+            and not decorator.keywords
+            and [_dotted(a) for a in decorator.args] == names[:1]
+        )
+
+    return _returned(function, name_of) in (names[0], *inner) and all(names_it(d) for one in inner.values() for d in one.decorator_list)
+
+
+def _makes_plain_wrappers(function: _Def, name_of: Callable[[ast.expr], str | None]) -> bool:
+    """``def x(size): def around(f): ..; return around``, for ``@x(3)``."""
+    inner = _inner_defs(function)
+    made = inner.get(_returned(function, name_of) or "") if inner is not None else None
+    return made is not None and all(not one.decorator_list for one in (inner or {}).values()) and _is_plain_wrapper(made, name_of)
+
+
+def _inner_defs(function: _Def) -> dict[str, _Def] | None:
+    """The inner defs by name, when the body is nothing but a text, defs whose line computes nothing, and one ``return`` at its end."""
+    body = function.body[1:] if ast.get_docstring(function, clean=False) is not None else function.body
+    defs = [s for s in body[:-1] if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    if isinstance(function, ast.AsyncFunctionDef) or function.decorator_list or len(defs) != len(body) - 1:
+        return None
+    given = {a.arg for a in ast.walk(function.args) if isinstance(a, ast.arg)}
+    for one in defs:
+        defaults = [d for d in (*one.args.defaults, *one.args.kw_defaults) if d is not None]
+        types = [a.annotation for a in ast.walk(one.args) if isinstance(a, ast.arg) and a.annotation is not None]
+        if not all(isinstance(d, ast.Constant) for d in defaults) or not all(_only_names(e, given) for e in (*types, one.returns) if e):
+            return None
+    found = {one.name: one for one in defs}
+    return found if len(found) == len(defs) else None
+
+
+def _only_names(annotation: ast.expr, but: set[str]) -> bool:
+    """Whether an annotation is made of names, without these, as a type is: ``dict[str, T] | None``."""
+    plain = (ast.Name, ast.Attribute, ast.Subscript, ast.Constant, ast.Tuple, ast.List, ast.BinOp, ast.BitOr, ast.Starred, ast.expr_context)
+    return all(isinstance(n, plain) and not (isinstance(n, ast.Name) and n.id in but) for n in ast.walk(annotation))
+
+
+def _returned(function: _Def, name_of: Callable[[ast.expr], str | None]) -> str | None:
+    """The name that the last line gives back, ``return cast(F, w)`` too."""
+    last = function.body[-1]
+    value = last.value if isinstance(last, ast.Return) else None
+    if isinstance(value, ast.Call) and name_of(value.func) in _CAST and len(value.args) == 2:
+        given = {a.arg for a in ast.walk(function.args) if isinstance(a, ast.arg)}
+        value = value.args[1] if _only_names(value.args[0], given) else None
+    return _dotted(value) if value is not None else None
 
 
 @functools.cache
@@ -197,11 +357,6 @@ def _python_files(module: str) -> list[Path]:
     place = Path(sysconfig.get_path("stdlib"), *module.split("."))
     own = [path for path in (place.with_suffix(".py"), place / "__init__.py") if path.is_file()]
     return [*own, *sorted(path for path in place.rglob("*.py") if path not in own)] if own else []
-
-
-@functools.cache
-def _parsed(path: Path) -> ast.Module:
-    return ast.parse(_text(path))
 
 
 @functools.cache
@@ -402,6 +557,27 @@ def _parts(value: ast.expr) -> Iterator[tuple[ast.Name | ast.Call, tuple[str, ..
             todo += [(part.body, fields), (part.orelse, fields)]
         elif isinstance(part, (ast.Starred, ast.Await, ast.NamedExpr)):
             todo.append((part.value, fields))
+
+
+def _bound_by(node: ast.AST) -> Iterator[tuple[str, str | ast.AST]]:
+    """The names that a node binds, each with what `_Files.bindings` says of it."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        yield node.name, node
+    elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+        yield node.id, node
+    elif isinstance(node, ast.arg):
+        yield node.arg, node
+    elif isinstance(node, ast.Import):  # ``import a.b`` binds a, ``import a.b as c`` binds c to a.b
+        for one in node.names:
+            top = one.name.partition(".")[0]
+            yield (one.asname, one.name) if one.asname else (top, top)
+    elif isinstance(node, ast.ImportFrom):
+        module = f"{node.module}." if node.module else ""
+        yield from ((one.asname or one.name, f"{'.' * node.level}{module}{one.name}") for one in node.names)
+    elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name is not None:
+        yield node.name, node
+    elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+        yield node.rest, node
 
 
 def _dotted(node: ast.expr) -> str | None:

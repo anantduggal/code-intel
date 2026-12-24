@@ -2145,7 +2145,7 @@ def detect_dead_code(
     # it: at most suspected
     perhaps_loaded = {nid: reason for nid, reason in perhaps_loaded.items() if nid in found.candidates}
     others = {nid: symbol_by_id[nid] for nid in found.candidates - perhaps_loaded.keys()}
-    unseen = unseen_uses(graph, others, repo_path, _stores_a_parameter)
+    unseen = unseen_uses(graph, others, repo_path)
     if in_doubt := perhaps_loaded | unseen:
         before, found = found.candidates, dead_without(alive_reasons | unsure | in_doubt)
         for nid in sorted(before - found.candidates - in_doubt.keys()):
