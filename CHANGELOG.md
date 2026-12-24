@@ -274,6 +274,13 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A question leaves the project alone.** Each one had git write `.git/index` again, so a `git add` or `git commit` at the same moment
+  could fail with "Unable to create index.lock: File exists". And git started what the project's settings name: the program of
+  `core.fsmonitor`, a filter such as Git LFS, a hook on index changes. A question does none of that now, nor does a build or the hook
+  of a Grep.
+  - What compares the open files (`detect_changes`, `diff-impact`, the explorer's changes, a report on a pull request, a review of
+    uncommitted changes) leaves the index and starts no hook either. A filter runs there still, for only it can say whether a file that
+    was touched is another one.
 - **`code-intel status` showed the age of a commit as the speed of an update.** After an edit in a checkout whose last commit
   is two years old it said "commit → queryable p50 63411956.0 s". Now an edit counts with its build time only, and for a new
   commit the time runs from the moment it reached your checkout, by a commit, pull, switch or clone, until the graph has it.
