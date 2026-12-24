@@ -2191,7 +2191,9 @@ def detect_dead_code(
     # it: at most suspected
     perhaps_loaded = {nid: reason for nid, reason in perhaps_loaded.items() if nid in found.candidates}
     others = {nid: symbol_by_id[nid] for nid in found.candidates - perhaps_loaded.keys()}
-    unseen = unseen_uses(graph, others, repo_path)
+    # a Rust call on a value of unknown type (rust_unplaced.py)
+    unplaced = {nid: reason for nid, node in others.items() if isinstance(reason := (node.metadata or {}).get("dead_code_unplaced"), str)}
+    unseen = unseen_uses(graph, others, repo_path) | unplaced
     if in_doubt := perhaps_loaded | unseen:
         before, found = found.candidates, dead_without(alive_reasons | unsure | in_doubt)
         for nid in sorted(before - found.candidates - in_doubt.keys()):
@@ -2246,7 +2248,7 @@ def detect_dead_code(
             node.metadata["dead_status"] = "suspected"
             node.metadata["dead_confidence"] = 0.7
             node.metadata["dead_reason"] = f"not seen in use, but {unseen[nid]}"
-            node.metadata["dead_detail"] = "unseen_use"
+            node.metadata["dead_detail"] = "unplaced_call" if nid in unplaced else "unseen_use"
         elif nid in name_read_gaps:
             node.metadata["dead_status"] = "alive"
             node.metadata["alive_reason"] = f"kept alive: {name_read_gaps[nid]}"

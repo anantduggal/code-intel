@@ -119,6 +119,11 @@ Macros such as `#[tracing::instrument]` leave the function to the crate, so it i
 function is not known: where nothing uses the function, it is `suspected` with `dead_detail: given_to_macro`, not dead, and what it calls is
 kept. The tables are in `pipeline/languages/rust_macros.py`.
 
+**Calls without a link.** `unsafe { node.as_ref().unlink() }` has no link where the type of `node` is not known. A method that such a call may mean
+is `suspected` with `dead_detail: unplaced_call`, not dead, and the reason names the place of the call. A call may mean a method with its name and with
+as many arguments. Where the type is known and has no such method, only a trait's method is meant: `vec.len()` says nothing about the `len` of a
+struct of the project. The rules are in `pipeline/languages/rust_unplaced.py`.
+
 ## What to expect
 
 Measured against rust-analyzer's SCIP index, built with full cargo metadata. Run
