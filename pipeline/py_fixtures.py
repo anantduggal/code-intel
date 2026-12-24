@@ -45,7 +45,9 @@ class Fixtures:
         self._variables = functools.cache(self._read_variables)
         self._marks = functools.cache(self._read_marks)
         for node in graph.iter_nodes():
-            if node.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and node.decorators and (name := self._name(node)) is not None:
+            if node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or not node.file_path.endswith(".py"):
+                continue  # functions of other languages have decorators, too: ``#[inline]`` in Rust
+            if node.decorators and (name := self._name(node)) is not None:
                 self._held[_holder(node), name] = node.id
                 self._names[node.id] = name
                 if any(k.arg == "autouse" and _is_true(k.value) for call in _written_on(node) for k in call.keywords):

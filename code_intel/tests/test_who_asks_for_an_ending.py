@@ -93,6 +93,7 @@ WHY = {
     "code_intel/synthesis/module_docs.py:SOURCE_EXTENSIONS": IS_ASKED,
     "pipeline/call_tracer.py:_submodule": BY_NAME,
     "pipeline/call_tracer.py:trace_calls": COLLECTED,
+    "pipeline/py_fixtures.py:__init__": COLLECTED,
     "pipeline/dead_code.py:_verify_router_mounts": MODULE,
     "pipeline/file_walker.py:DEFAULT_EXTENSIONS": IS_ASKED,
     "pipeline/fingerprint.py:reads_it": IS_ASKED,
