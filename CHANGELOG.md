@@ -342,6 +342,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript or JavaScript file that begins with a blank line no longer ends the build.** With one letter that is not ASCII behind it,
+  `const é = 1`, a call in such a file stopped the build of the whole project with "list index out of range", or was shown at a wrong column.
+  Without such a letter, the text of a method in an interface, and of a field that holds a function, was cut too late by as many letters, and an
+  `import()` of a path that is put together did not count as one that takes every export.
+  Existing graphs are rebuilt once.
 - **`diff-impact` and `code-intel review` take an import of a library for a use of your own file with the same name.** Your own `StrEnum` in `app/utils/enum.py`
   goes, and `from enum import StrEnum` elsewhere was called broken; so was `from redis import Redis` in `app/cache.py`, beside an `app/redis.py`. Both ask now
   where Python looks: its own library, the folders that the settings install, and the folder of the program that is started.
