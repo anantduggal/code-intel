@@ -10,7 +10,6 @@ from __future__ import annotations
 import ast
 import functools
 import re
-import warnings
 from collections.abc import Callable, Iterator
 from pathlib import PurePosixPath
 
@@ -18,6 +17,7 @@ from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.py_imports import bound_by, bound_names, records
+from pipeline.source import python_tree
 
 _DECORATOR = re.compile(r"@?\s*([\w.]+)\s*(\(.*\))?\s*$", re.DOTALL)
 #: What gives a test a mock as its next parameter -> the place of the argument ``new``, with which it gives none.
@@ -216,8 +216,6 @@ def _arguments(written: str) -> ast.arguments:
 def _module(source: bytes) -> ast.Module:
     """Empty where Python cannot read it."""
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", SyntaxWarning)  # an invalid escape is for the project to hear, not for who builds
-            return ast.parse(source)
+        return python_tree(source)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return ast.Module([], [])

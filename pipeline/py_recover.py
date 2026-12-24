@@ -22,12 +22,13 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 
 import tree_sitter_python
 from tree_sitter import Language, Node, Parser
+
+from pipeline.source import python_tree
 
 #: Statements whose header can become ``if 0:`` while the body stays where it is.
 _HEADERS = (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)
@@ -56,9 +57,7 @@ class Recovery:
 def syntax_error(source: bytes) -> str | None:
     """CPython's verdict on *source*: None when it parses, else its error and line, worded as the cause."""
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # invalid escape sequences and the like are warnings, not errors
-            ast.parse(source)
+        python_tree(source)
     except SyntaxError as exc:
         return f"CPython rejects it too: {type(exc).__name__}: {exc.msg} (line {exc.lineno})"
     except (ValueError, RecursionError, MemoryError) as exc:
