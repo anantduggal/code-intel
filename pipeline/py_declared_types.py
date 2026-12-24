@@ -366,10 +366,36 @@ def module_type_aliases(root: Any) -> dict[str, str]:
 def type_statements(root: SyntaxNode) -> list[tuple[str, SyntaxNode]]:
     """(name, value) of each module-level statement whose value can be a type written with brackets, ``|`` or another
     alias's name: ``X = Annotated[T, f(y)]``, ``X = A | None``, ``X = Y``, ``X: TypeAlias = ...``, ``type X = ...``."""
-    written = ("subscript", "generic_type", "union_type", "binary_operator", "identifier", "attribute")
     statements = (s.named_children[0] if s.type == "expression_statement" and s.named_children else s for s in root.named_children)
     found = (_named_type(node) for node in statements if node.type in ("assignment", "type_alias_statement"))
-    return [(name, value) for name, value in filter(None, found) if value.type in written]
+    return [(name, value) for name, value in filter(None, found) if value.type in _WRITTEN_TYPES]
+
+
+_WRITTEN_TYPES = frozenset({"subscript", "generic_type", "union_type", "binary_operator", "identifier", "attribute"})
+
+
+def types_of_variables(root: SyntaxNode, typing_name: Callable[[str], str | None]) -> dict[str, tuple[list[SyntaxNode], bool]]:
+    """Each name that a statement of a module sets, in a branch, too -> the types that its values are written with, which an annotation with the
+    name means: ``Reply = Order | Item``, ``type New = Order``, ``OrderId = NewType("OrderId", Order)``, ``T = TypeVar("T", bound=Order)``; and
+    whether one statement sets it: after ``if TYPE_CHECKING: ... else: ...`` it may be each. None in the list: no value is a type that is
+    written there (``Base = make()``). ``typing_name``: what a name is in ``typing``."""
+    found: dict[str, tuple[list[SyntaxNode], bool]] = {}
+    for statement, _ in scope_statements(root):
+        for name, value in filter(None, (_named_type(node) for _, node in names_set_by(statement))):
+            parts = [value] if value.type in _WRITTEN_TYPES or value.type == "string" else []
+            if value.type == "call" and typing_name(name_text(value.child_by_field_name("function"))) in ("NewType", "TypeVar"):
+                given = value.child_by_field_name("arguments")
+                behind = given.named_children[1:] if given is not None else []  # the first is its own name
+                parts = [
+                    part.child_by_field_name("value") if part.type == "keyword_argument" else part for part in behind if _is_bound(part)
+                ]
+            before, _ = found.get(name, ([], True))
+            found[name] = before + [part for part in parts if part is not None], name not in found
+    return found
+
+
+def _is_bound(argument: SyntaxNode) -> bool:
+    return argument.type != "keyword_argument" or name_text(argument.child_by_field_name("name")) == "bound"
 
 
 #: What makes a type when it is called with the type's name (the reference of ``typing``).
