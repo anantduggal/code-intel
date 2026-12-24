@@ -255,6 +255,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: who uses a class as the type of a field or a variable.** `customer: Customer` in a dataclass had no link to `Customer`, so a change
+  of `Customer` did not reach `Order`. So had no annotated variable, and no function inside another. Existing graphs are rebuilt once.
 - **Python: a file with very many imports in functions no longer takes long.** 1,000 functions that each import one name took 14 s to
   build and take 0.3 s now; the time grew with the third power of their number.
 - **Python: `import shop` and then `shop.auth.Token` finds the class, also where the package never names `auth`.** Python puts a module there
