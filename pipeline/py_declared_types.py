@@ -29,7 +29,12 @@ _BARE_NAME = re.compile(r"(?<![\w.])[^\W\d]\w*")
 _SCOPES = frozenset({"function_definition", "class_definition", "lambda"})
 
 
-def _text(node: Any) -> str:
+def name_text(node: Any) -> str:
+    """The text of an expression; of ``a.b`` its names and the dot, without what may stand between them: a line break, a comment."""
+    if node.type == "attribute":
+        parts = node.child_by_field_name("object"), node.child_by_field_name("attribute")
+        if None not in parts:
+            return ".".join(map(name_text, parts))
     return node.text.decode("utf-8", errors="replace")
 
 
@@ -46,7 +51,7 @@ def with_names(text: str, full: Callable[[str], str]) -> str:
 def return_annotation(func_node: Any) -> str | None:
     """The ``-> T`` text of a function_definition, if any."""
     ret = func_node.child_by_field_name("return_type")
-    return _text(ret) if ret is not None else None
+    return name_text(ret) if ret is not None else None
 
 
 def unparenthesized(node: Any | None) -> Any | None:
@@ -64,11 +69,11 @@ def call_hint(value: Any | None) -> list[str] | None:
     if fn is None:
         return None
     if fn.type == "identifier":
-        return ["constructor", _text(fn)]
+        return ["constructor", name_text(fn)]
     if fn.type == "attribute":
         obj = fn.child_by_field_name("object")
         if obj is not None and obj.type == "identifier":
-            return ["call_attr", _text(fn)]
+            return ["call_attr", name_text(fn)]
     return None
 
 
@@ -80,15 +85,15 @@ def _param_annotations(func_node: Any) -> tuple[str | None, dict[str, str]]:
     for p in params.named_children if params is not None else ():
         name = None
         if p.type == "identifier":
-            name = _text(p)
+            name = name_text(p)
         elif p.type in ("typed_parameter", "typed_default_parameter", "default_parameter"):
             n = p.child_by_field_name("name")
             if n is None:
                 n = next((c for c in p.named_children if c.type == "identifier"), None)
-            name = _text(n) if n is not None and n.type == "identifier" else None
+            name = name_text(n) if n is not None and n.type == "identifier" else None
             ann = p.child_by_field_name("type")
             if name and ann is not None:
-                annotated[name] = _text(ann)
+                annotated[name] = name_text(ann)
         if first is None and name is not None:
             first = name
     return first, annotated
@@ -108,8 +113,8 @@ def _value_hints(value: Any | None, params: dict[str, str], self_name: str | Non
         for side in sides:
             out.extend(_value_hints(side, params, self_name))
         return out
-    if value.type == "identifier" and _text(value) in params:
-        return [["annotation", params[_text(value)]]]
+    if value.type == "identifier" and name_text(value) in params:
+        return [["annotation", params[name_text(value)]]]
     hint = call_hint(value)
     if hint is not None and hint[0] == "call_attr" and self_name and hint[1].startswith(self_name + "."):
         hint = ["call_attr", "self." + hint[1][len(self_name) + 1 :]]
@@ -123,10 +128,46 @@ def _nested_classes(body: Any | None) -> dict[str, int]:
     while stack:
         for child in stack.pop().named_children:
             if child.type == "class_definition":
-                found[_text(child.child_by_field_name("name"))] = child.start_point[0]
+                found[name_text(child.child_by_field_name("name"))] = child.start_point[0]
             elif child.type not in _SCOPES:
                 stack.append(child)
     return found
+
+
+# Compound statements whose blocks define names of the scope they stand in, a module or the body of a class (``if sys.platform ...:
+# def getchar()``, ``try: ... except ImportError: def fallback()``). Their defs are ordinary functions, methods and classes. Without
+# them they had no node, and their calls were credited to the file (click: getchar) or the class (urllib3: HTTPConnection._tunnel).
+_BRANCHES = frozenset(
+    {
+        "if_statement",
+        "elif_clause",
+        "else_clause",
+        "try_statement",
+        "except_clause",
+        "except_group_clause",
+        "finally_clause",
+        "with_statement",
+        "for_statement",
+        "while_statement",
+        "match_statement",
+        "case_clause",
+        "block",
+    }
+)
+
+
+def scope_statements(scope: Any) -> list[tuple[Any, bool]]:
+    """(statement, whether it stands directly there) for the statements of a module or of a class body, including those inside
+    its if/try/with blocks, never those inside a def or class of it. Constants are only taken directly at module level."""
+    out: list[tuple[Any, bool]] = []
+    stack = [(c, True) for c in reversed(scope.children)]
+    while stack:
+        node, top = stack.pop()
+        if node.type in _BRANCHES:
+            stack.extend((c, False) for c in reversed(node.children))
+        else:
+            out.append((node, top))
+    return out
 
 
 def class_attr_types(cls_node: Any, qualified: str) -> dict[str, list[str]]:
@@ -152,7 +193,7 @@ def class_attr_types(cls_node: Any, qualified: str) -> dict[str, list[str]]:
         names = {name for name, line in nested.items() if before is None or line < before}
         return [[how, with_names(text, lambda n: f"{qualified}.{n}" if n in names else n)] for how, text in hints]
 
-    for stmt in body.named_children if body is not None else ():
+    for stmt, _ in scope_statements(body) if body is not None else ():
         inner = stmt.child_by_field_name("definition") if stmt.type == "decorated_definition" else stmt
         if inner is None:
             continue
@@ -163,19 +204,21 @@ def class_attr_types(cls_node: Any, qualified: str) -> dict[str, list[str]]:
                 if left is not None and left.type == "identifier":
                     right, line = assign.child_by_field_name("right"), assign.start_point[0]
                     if right is not None:
-                        set_at[_text(left)] = line
+                        set_at[name_text(left)] = line
                     if ann is not None:  # ``x: type[C]`` alone declares what an earlier ``x = C`` holds
-                        holds = holds_class(_text(ann))
+                        holds = holds_class(name_text(ann))
                         add(
-                            _text(left), seen([["annotation", _text(ann)]], set_at.get(_text(left), line) if holds else None), declared=True
+                            name_text(left),
+                            seen([["annotation", name_text(ann)]], set_at.get(name_text(left), line) if holds else None),
+                            declared=True,
                         )
                     else:
                         if right is not None and right.type in ("identifier", "attribute"):
-                            add(_text(left), seen([["annotation", f"type[{_text(right)}]"]], line))  # ``x = Cls``: holds the class
+                            add(name_text(left), seen([["annotation", f"type[{name_text(right)}]"]], line))  # ``x = Cls``: holds the class
                         else:
-                            add(_text(left), seen(_value_hints(right, {}, None), line))
+                            add(name_text(left), seen(_value_hints(right, {}, None), line))
         elif inner.type == "function_definition":
-            decorators = [_text(c) for c in stmt.children if c.type == "decorator"] if stmt.type == "decorated_definition" else []
+            decorators = [name_text(c) for c in stmt.children if c.type == "decorator"] if stmt.type == "decorated_definition" else []
             if any(d.startswith(("@staticmethod", "@classmethod")) for d in decorators):
                 continue
             self_name, params = _param_annotations(inner)
@@ -194,14 +237,14 @@ def class_attr_types(cls_node: Any, qualified: str) -> dict[str, list[str]]:
                         and left.type == "attribute"
                         and (obj := left.child_by_field_name("object")) is not None
                         and obj.type == "identifier"
-                        and _text(obj) == self_name
+                        and name_text(obj) == self_name
                         and (attr := left.child_by_field_name("attribute")) is not None
                     ):
                         ann = node.child_by_field_name("type")
                         if ann is not None:
-                            add(_text(attr), [["annotation", _text(ann)]], declared=True)
+                            add(name_text(attr), [["annotation", name_text(ann)]], declared=True)
                         else:
-                            add(_text(attr), _value_hints(node.child_by_field_name("right"), params, self_name))
+                            add(name_text(attr), _value_hints(node.child_by_field_name("right"), params, self_name))
                 for child in node.children:
                     if child.type not in _SCOPES:
                         stack.append(child)
@@ -245,15 +288,15 @@ def type_statements(root: SyntaxNode) -> list[tuple[str, SyntaxNode]]:
 def _type_alias(node: SyntaxNode) -> tuple[str, str] | None:
     """(name, type text) when an assignment or ``type`` statement makes a union type alias, else None."""
     found = _named_type(node)
-    return (found[0], _text(found[1])) if found is not None and _is_union(found[1]) else None
+    return (found[0], name_text(found[1])) if found is not None and _is_union(found[1]) else None
 
 
 def _named_type(node: SyntaxNode) -> tuple[str, SyntaxNode] | None:
     """(name, value) of ``X = ...``, ``X: TypeAlias = ...`` or ``type X = ...``; None for any other target or annotation."""
     left, right, ann = (_unwrap_type(node.child_by_field_name(f)) for f in ("left", "right", "type"))
-    if left is None or left.type != "identifier" or right is None or (ann is not None and not _text(ann).endswith("TypeAlias")):
+    if left is None or left.type != "identifier" or right is None or (ann is not None and not name_text(ann).endswith("TypeAlias")):
         return None
-    return _text(left), right
+    return name_text(left), right
 
 
 def _unwrap_type(node: SyntaxNode | None) -> SyntaxNode | None:
@@ -264,7 +307,7 @@ def _unwrap_type(node: SyntaxNode | None) -> SyntaxNode | None:
 def _is_union(node: Any) -> bool:
     if node.type == "subscript":
         value = node.child_by_field_name("value")
-        return value is not None and _text(value).rsplit(".", 1)[-1] in _UNION_HEADS
+        return value is not None and name_text(value).rsplit(".", 1)[-1] in _UNION_HEADS
     operator = node.child_by_field_name("operator") if node.type == "binary_operator" else None
     if operator is None or operator.text != b"|":
         return False

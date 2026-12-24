@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.dispatch import DISPATCHES
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
@@ -23,7 +24,7 @@ from pipeline.symbol_table import SymbolTable
 FRONTEND = "frontend"  # where the TS stages build TS/JS
 SHARED = "shared"  # metadata.repo of a node that several repositories have
 ID_LISTS = ("dead_code_refs",)  # metadata keys that name other nodes by id (decision 0060): they move with those nodes
-ID_KEYS = ("nested_in",)  # the same, for one node
+ID_KEYS = ("nested_in", DISPATCHES)  # the same, for one node
 
 
 @dataclass
@@ -174,7 +175,7 @@ class _Move:
         metadata = node.metadata
         if not self.fold_frontend or not metadata or "repo" not in metadata:
             return metadata
-        return {key: value for key, value in metadata.items() if key != "repo"}
+        return {key: value for key, value in metadata.items() if key != "repo"} or None  # none, as dead code leaves it
 
     def edge(self, edge: Edge) -> tuple[str, str] | None:
         """The moved (source, target), or None when an end has no node or the move folded two nodes into one.

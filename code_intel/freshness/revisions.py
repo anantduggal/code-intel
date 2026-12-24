@@ -37,7 +37,9 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
+import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -69,7 +71,15 @@ def clone_or_copy(src: Path, dst: Path) -> str:
     indexes, embedding arrays and caches). APFS ``clonefile`` and Linux ``FICLONE`` (btrfs, XFS, bcachefs) share the blocks
     until they change: on APFS a clone took 0.1-0.3 ms for 1-80 MB, where ``shutil.copy2`` took 150 ms for 80 MB.
     Elsewhere it is a plain copy. A symlink is followed, as by ``shutil.copy2``. Returns "clone" or "copy".
+
+    The owner may write to the copy, also where nobody may write to ``src``: the build goes on in it.
     """
+    how = _clone_or_copy(src, dst)
+    dst.chmod(dst.stat().st_mode | stat.S_IWUSR)
+    return how
+
+
+def _clone_or_copy(src: Path, dst: Path) -> str:
     if sys.platform == "darwin":
         try:
             import ctypes
@@ -101,14 +111,10 @@ def _seed(source: Path, staging: Path) -> None:
         if item.name in _NOT_SEEDED or item.name.startswith(STAGING_PREFIX) or _is_named(item):
             continue
         if item.is_dir():  # search segments (*.parts)
-            shutil.copytree(item, staging / item.name, copy_function=_clone_or_copy_names)
+            (staging / item.name).mkdir()
+            _seed(item, staging / item.name)
         else:
             clone_or_copy(item, staging / item.name)
-
-
-def _clone_or_copy_names(src: str, dst: str) -> None:
-    """clone_or_copy for ``shutil.copytree``, which passes paths as strings."""
-    clone_or_copy(Path(src), Path(dst))
 
 
 def _is_named(file: Path) -> bool:
@@ -253,6 +259,9 @@ class RevisionStore:
     def stage(self, seed_from: Path | None = None) -> Path:
         """Create a staging directory, seeded with the previous state's files."""
         self.graphs.mkdir(parents=True, exist_ok=True)
+        ours = self.state_dir if self.state_dir.name.endswith(STATE_DIR) else self.graphs  # --db can name a folder of the user's
+        if not (ours / ".gitignore").exists():
+            (ours / ".gitignore").write_text("*\n")  # a build reads what git does not ignore, and this is no source
         staging = self.graphs / f"{STAGING_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
         staging.mkdir()
         if seed_from is not None and seed_from.is_dir():
@@ -320,15 +329,31 @@ class RevisionStore:
                 continue
         return removed
 
+    def wait(self) -> bool:
+        """Wait until no build runs here. Whether one did."""
+        try:
+            f = open(self.state_dir / LOCK_FILE, "a+")
+        except FileNotFoundError:
+            return False
+        with f:
+            try:
+                _try_lock(f)
+                waited = False
+            except OSError:
+                _wait_for_lock(f)
+                waited = True
+            _unlock(f)
+        return waited
+
     @contextlib.contextmanager
-    def lock(self) -> Iterator[None]:
-        """Hold the build lock (non-blocking); raise BuildLocked if another build has it, LinkedState
+    def lock(self, wait: bool = False) -> Iterator[None]:
+        """Hold the build lock; where another build has it, ``wait`` for its end or raise BuildLocked. LinkedState
         (:func:`refuse_links`) before anything is written."""
         refuse_links(self.state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         f = open(self.state_dir / LOCK_FILE, "a+")
         try:
-            _try_lock(f)
+            (_wait_for_lock if wait else _try_lock)(f)
         except OSError as exc:
             f.close()
             raise BuildLocked(f"another build is running in {self.state_dir}") from exc
@@ -353,6 +378,17 @@ def _try_lock(f) -> None:
         import fcntl
 
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _wait_for_lock(f) -> None:
+    if os.name == "nt":
+        while True:  # msvcrt itself gives up after ten seconds
+            with contextlib.suppress(OSError):
+                return _try_lock(f)
+            time.sleep(0.05)
+    import fcntl
+
+    fcntl.flock(f.fileno(), fcntl.LOCK_EX)
 
 
 def _unlock(f) -> None:

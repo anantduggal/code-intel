@@ -1,6 +1,9 @@
 """The built-in types the TypeScript tracer knows are the ones TypeScript's own library declares."""
 
+import json
 import os
+import shutil
+import subprocess
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -83,6 +86,59 @@ def test_the_sets_are_what_the_library_declares() -> None:
     assert methods("Map", lambda m: _first_of_callback(m) == "V") == known.MAP_CALLBACKS
     assert methods("Map", lambda m: _returns(m) in {"V", "V | undefined"}) == known.MAP_VALUE
     assert methods("Map", lambda m: _returns(m) == "this") == known.MAP_SAME
+
+
+_CALL_EACH = """
+const written = []
+for (const name of JSON.parse(process.argv[1])) {
+  const f = name.split(".").reduce((home, key) => home[key], globalThis)
+  const given = { key: "1", more: { key: "1" } }
+  const before = JSON.stringify(given)
+  const more = [[given], [given, { key: "2" }], [given, "key", "2"], ["http://localhost/", given]]
+  const calls = more.flatMap((a) => [() => f(...a), () => new f(...a)])
+  const ran = calls.filter((call) => { try { call(); return true } catch { return false } })
+  if (!ran.length || JSON.stringify(given) !== before) written.push(name)
+}
+console.log(JSON.stringify(written))
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_these_functions_write_nothing_on_what_they_are_given() -> None:
+    def written(names: set[str] | frozenset[str]) -> list[str]:
+        run = ["node", "-e", _CALL_EACH, json.dumps(sorted(names))]
+        return json.loads(subprocess.run(run, capture_output=True, text=True, timeout=60, check=True).stdout.splitlines()[-1])
+
+    assert written({"Object.assign", "Reflect.set"}) == ["Object.assign", "Reflect.set"]
+    assert (
+        written(
+            known.ONLY_READ | known.GIVE_WHAT_IT_HOLDS | {f"console.{f}" for f in ("debug", "dir", "error", "info", "log", "table", "warn")}
+        )
+        == []
+    )
+
+
+@pytest.mark.skipif(not TYPESCRIPT, reason="needs TS_ORACLE_TYPESCRIPT")
+def test_the_functions_that_write_into_their_first_argument_are_the_librarys() -> None:
+    """Of ``Object``: those that take an object and something to put there, and give the object back. Of ``Reflect``: those that take a
+    target and more and say whether it worked; two of these put nothing there."""
+    found: set[str] = set()
+    for path in sorted((Path(TYPESCRIPT or "") / "lib").glob("lib.es*.d.ts")):
+        todo = [(Parser(TS_LANGUAGE).parse(path.read_bytes()).root_node, "")]
+        while todo:
+            node, within = todo.pop()
+            if node.type in ("interface_declaration", "internal_module"):
+                within = {"ObjectConstructor": "Object", "Reflect": "Reflect"}.get(_text(node.child_by_field_name("name")), "")
+            todo += [(c, within) for c in node.named_children]
+            if not within or node.type not in ("method_signature", "function_signature"):
+                continue
+            parameters = node.child_by_field_name("parameters")
+            takes = [_type(p) for p in parameters.named_children] if parameters is not None else []
+            gives = _returns(node)
+            back = gives == "boolean" if within == "Reflect" else gives == "any" or gives.startswith("T")
+            if len(takes) > 1 and takes[0] in ("T", "any", "object") and back:
+                found.add(f"{within}.{_text(node.child_by_field_name('name'))}")
+    assert found - {"Reflect.has", "Reflect.deleteProperty"} == known.WRITES_FIRST_ARGUMENT
 
 
 def test_a_name_the_file_declares_or_imports_is_not_the_built_in(tmp_path: Path) -> None:

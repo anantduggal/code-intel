@@ -3,6 +3,19 @@
 ## Unreleased
 
 ### Security
+- **`code-intel review` sends no change that you hide from git in the folders that you name either, or behind a link.** It still read the
+  file from the disk where it lies in packages of your project (`--site-packages`, `CODE_INTEL_SITE_PACKAGES`, a `.venv` that is
+  tracked), where a link leads to it, one in a `--docs-root` folder or in the project, a new one too, and on a Mac where you type its
+  folder in other letters. Now it reads what git holds there as well.
+- **`code-intel review` sends no change that you hide from git.** You can edit a file and tell git not to see the edit
+  (`git update-index --skip-worktree` or `--assume-unchanged`), as people do with a password in a settings file. A
+  `code-intel review` of uncommitted changes still read the file from the disk: a line of it that uses what you changed, or a
+  function or test that calls it, was sent to Codex or Claude and could stand in the report. That was so since a review
+  can ask a model (16 December 2026). Now a review reads what git holds of such a file. `--docs-root` with a folder of your
+  project also read files that git ignores; now it leaves them out. If a password stood in such a file and you have reviewed
+  uncommitted changes with a model, or used `--docs-root`, change the password. This is about `review`; `docs`,
+  `pr`, `synthesize`, `serve --host` and uploads with a Pinecone or Google key still take such a file from your disk; that is
+  being changed.
 - **`code-intel review --backend codex` has no shell any more.** It ran commands to read the change, and such a command could
   read your other files and see your tokens. Now it reads the change with three tools of code-intel's own, which look
   nowhere else. It needs codex 0.147 or newer.
@@ -79,6 +92,13 @@
   build again.
 
 ### Added
+- **Python: a call on what a pytest fixture gives has a link.** In `def test_total(cart): cart.total()` the call now leads to `Cart.total`
+  when the fixture `cart` returns or yields a `Cart`. The fixture is the one that pytest finds: in the class, in the file, in the nearest
+  `conftest.py`. So `impact` and `callers` name tests that they missed. Existing graphs are rebuilt once.
+- **`code-intel review` holds a call against what it reaches now.** Change one import line, so that `price` comes from another
+  module, or take a method from a class whose base has one of that name, and each call that no longer fits its arguments is
+  reported, also in files the change does not touch. Until now only calls on changed lines, and those of a definition that itself
+  changed, were checked. The message says which definition the calls reached before.
 - **Python links from a type checker, to try out.** With `CODE_INTEL_CHECKER=1`, and `pyrefly==1.5.3` installed beside code-intel, a
   build asks [pyrefly](https://pyrefly.org) which definition each name leads to, and goes on by its own rules where pyrefly says
   nothing. No code and no settings of the project are used. Off by default: an update takes about a second longer with it.
@@ -227,6 +247,99 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer calls the `proxy.ts` of a Next.js 16 app dead.** Next.js runs it for the requests that its `config`
+  selects, as it ran `middleware.ts` before the file was renamed. A file that a Dockerfile copies to a place where Next.js looks
+  (`COPY docker/proxy.ts ./src`) counts as standing there, and so do pages, layouts and routes that are copied in.
+- **A request whose options may change after they were written is no longer linked as certain:** with `const init = { headers }` and
+  `init.method = "POST"` below it, `fetch("/items", init)` was linked to the route for GET. Now both routes are possible. The same goes for
+  options, base addresses and paths in an object that is handed to another function.
+- **`code-intel dead` no longer calls TypeScript and JavaScript code dead that is used without a call:** a function
+  that is passed on, put in an object, exported by name or written as a tag, a member that is read
+  (`module.operations` after an `import()` of a computed path), a getter, an override that its base calls, a default
+  export that another file imports under a name of its own. "Confirmed" promised that no other code names the symbol,
+  and for these languages nobody had looked. Existing graphs are built once more, by the next build or update.
+- **A TypeScript or JavaScript function that calls itself is no longer linked to another one of the same name.** In `const use = function f(n) { return f(n - 1) }` the
+  call led to a different `f` of the file, as certain. The same held for a class written as a value, and for what a `namespace` exports: inside it, its own
+  `f` is meant and not the one around it. Existing graphs are rebuilt once.
+- **A TypeScript or JavaScript field that a class sets more than once stands for each value.** With `this.store = new Shop()` in the
+  constructor and `this.store = new Order()` in a method, `this.store.save()` was linked to `Shop.save`, for certain; both are
+  possible links now. A field that only another method sets had no link and has one, and in `this.store = store` the parameter
+  counts, not a `store` of the file. Existing graphs are rebuilt once.
+- **Rust callers now name the file that invokes a macro in a module, trait or impl.**
+  The file appears once per macro, however many times it invokes that macro. An export
+  from another crate needs an import before an unqualified call can reach it.
+- **The explorer's dead-code list names everything that it counts.** Over the whole graph it listed only communities of three and more,
+  so in a small project it said "2 confirmed dead" above an empty list, and it stopped at 200 communities. What is in no such community
+  is listed by name now, with its file, line and reason, and a click selects it.
+- **`code-intel explore` shows all of the graph on its first view.** A small project opened on an empty sky and "No communities in this
+  graph yet. Run `code-intel build` first", though it had just been built: only communities of three and more were drawn. What is in
+  none of them is drawn now, too, by name with its file and calls, or as the files or folders that hold it when there are more than 80.
+  A graph without a function or class says what the build looked at and why nothing came of it.
+- **Communities and TypeScript nodes no longer depend on one project's folder names.** A community of files below a folder
+  named `example/services` was named without it, and so missed the description in that folder's AGENTS.md. TypeScript
+  nodes below `packages/app/src` carried a `layer` (L0 to L8), of which only the search text of components and hooks
+  took a word such as `L5`; it is gone. Existing graphs are rebuilt once, by the next build or update.
+- **Python with the type checker: one that was killed takes no link away for good.** A checker that the system ended while it worked, or a full
+  disk, left links out without a word or stopped the build, and they stayed away until somebody edited a Python file. Now the next command asks
+  it again, also when nothing was edited.
+- **A call through a variable leads to what the variable holds at that place.** After `run = first`, `run()`, `run = second`, `run()` both
+  calls were linked to `second`, with certainty, and `first` had no caller. Each call has its own link now. Where a branch, a loop or a
+  parameter leaves several choices, there is a link to each function that is named there, marked as possible. And a name that a `match`, a
+  `with` or a `del` binds in a function is the function's own: a call of it is no longer linked to a function of that name elsewhere in the
+  file.
+- **A chain of Python calls has the same links however its lines are broken.** With `q` on one line and `.keep(1)` and `.keep(2)` on
+  the next ones, or a comment between them, the second call was in no answer: not in `callers`, not in `impact`, not in the review.
+- **`code-intel review` checks a call when any of its lines changes.** Take one argument out of a call that is written over several
+  lines, and nothing was said, since only the line on which the call begins was looked at. Now the whole text of the call counts. What
+  changes on the inner lines of an argument that is itself written over several is that argument's own.
+- **`code-intel review --reach --peers` prints the review again.** Asked for both, it ended with `KeyError: 'peers'` in place of the review
+  as soon as the change called a function of the project, after the model had answered. Only `--format json` worked. The facts about the called
+  functions stand once, at the start of the code around the change.
+- **`eval/retrieval/run.py` works after a normal build again.** It looked for the search indexes in `.code-intel` itself, but a
+  build publishes them in `.code-intel/graphs/<revision>/`, so the command behind the published search numbers ended with
+  `FileNotFoundError`. `eval/retrieval/fetch_repos.sh` kept an index that an old version had left there; now it builds its three
+  projects at every call, so the numbers belong to the version that is measured.
+- **A TypeScript function written in an object that a variable holds is a symbol, and its calls are linked.** After
+  `export const book = { seal() {...} }`, `book.seal()` in any file, `const { seal } = book`, `const f = book.seal` and `this.seal()`
+  in another method of the same object lead to `book.seal`. `this.go()` in a plain function inside a class leads to
+  the class's `go` only where the code gives it that `this`, as with `.bind(this)`. Existing graphs are rebuilt once.
+- **Adding lines above repeated definitions no longer makes review report a rename.** Rust, Java, Kotlin, C and
+  C++ now number those definitions in file order. Removing one still shows up in review.
+- **`code-intel review` no longer calls a right Python call broken because another call of that name is on its line.** In
+  `goods.price(2) + shipping.price(2, 3)` a change to one `price` was held against both calls. Each link of a call in Python code now
+  has the place of its own call, and the review looks up that one. The first build after the update reads the repository anew.
+- **`CODE_INTEL_EMBED_MODEL=off` turns the local model off for searches, too.** It kept a build from embedding, but a graph
+  that had been built with the model was still searched with it: the server took the model's name from the graph and never
+  asked the setting. Without `off` the same graph is searched by meaning again. With `off`, a graph that also holds a Gemini
+  index is searched with Gemini, where the `embeddings` extra is installed and its credentials are set.
+- **Python: a method whose name is given to its own object has a user.** `self.call_method("_render", ...)` in Jinja had no link to `_render`,
+  nor `self.helper("_saferepr", ...)` in pytest one to the function beside the class. Both were called dead. `callers` and `impact` show such
+  a call now as a possible use (0.6).
+- **Python: who uses a class as a type, however the type is written.** `"Order"` in quotes, `t.Optional[Order]` after `import typing as t`,
+  `shop.Box[Order]` and the arguments of a `Callable` had no link to the class. A private class that is a type only in quotes was dead.
+- **A review tells every problem that the model finds.** The question asked for ten at most, so a change with more real
+  problems lost the others, and nothing said so. There is no such number any more; `--max-issues N` still sets one.
+  With an API key, an answer may now be as long as the model can write; 8,000 tokens ended the review of a change with
+  many problems.
+- **A review of a change with many functions starts sooner, and a large project no longer ends it.** `code-intel review` searched the
+  whole project once for each changed Python function, to show the model who calls them. The searches for what still uses a removed
+  name, for the uses of a changed field and for the documents that name a function tried each name on every line: with Apple's git, 80
+  names in a project of 6,000 Python files took over two minutes, and then the review ended with an error. Now one search finds all
+  names: there in 1.3 seconds with Apple's git and 0.22 with Homebrew's. With git's setting `submodule.recurse` on, a
+  review of open edits showed the model no callers at all; now that setting changes no search.
+- **A link that leads out of the project no longer ends a review.** Where git holds a symbolic link to an absolute path, or
+  past the top of the project, `code-intel review main...HEAD` with Codex (the default) or `--backend claude-agent` ended with
+  "the model review failed" before any model was asked. The model now gets the project without such links. Files in Git LFS
+  are given as git stores them, their pointers: they were fetched before, and the review failed where that was not possible.
+- **Python: a method that stands in an `if`, `try` or `with` of a class body is a method.** It had no symbol, so nothing could be asked
+  about it and its calls were the class's. The same for a nested class and an attribute's type, for example under `if TYPE_CHECKING:`.
+- **A TypeScript import of the project's own build leads to the source.** Tests that run against the build
+  (`import { run } from "../dist/index.js"`) had no link to the code they test, because nobody commits `dist`. The output folder
+  is read from the package's `tsconfig.json` or `package.json`. Existing graphs are rebuilt once.
+- **A TypeScript or JavaScript variable that is set again stands for what it holds where it is read.** After `let x = new Shop();
+  x = new Order()`, `x.save()` was linked to `Shop.save`, for certain; now it leads to `Order.save`. Where only some runs set it
+  again, in a branch, a loop or a function that something else calls, both are possible links. A variable that is declared first
+  and set later, `let app; app = new App()`, had no link and has one. Existing graphs are rebuilt once.
 - **Python: a call on a value declared as a base class reaches the methods of its subclasses, wherever the type stands.** For
   `load() -> Store`, `load().save()` led to `Store.save` only, so nobody seemed to call `Disk.save`. The same held for a field, a
   property, an item of a list, a loop and a chain; only a parameter had both links.
@@ -553,6 +666,104 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel review --description FILE` leaves out what the author names and accepts.** Once the review has found its issues, the model
+  is asked for each whether the pull request's text names this very consequence and accepts it. Such an issue stands under "Left out", with
+  its grade and the author's words, and the first line counts it. The search itself never reads the text, so it finds the same with and
+  without it, unless a prompt of your own has `{description}` in it. A review by Codex alone stays one with `--description`, and so it no
+  longer checks the text against the graph; with `--reach` it does. Where the text and the change do not agree, the text and markdown output
+  say so now, as the JSON did.
+- **An agent's answer is for the code as it is now.** Every tool call of the MCP server and every request of the explorer compares the
+  graph with the files first, committed or not, and has it updated when they differ. They answered from the last build before,
+  and did not say so. An answer waits for edits in Python, TypeScript and JavaScript. After an edit in another language, where an
+  update takes long, it comes from the last build as before, and ends with a line that names the changed file.
+  - A server starts in a project without a graph, as in a new worktree; the first question builds it.
+  - The resource `repo://staleness` is gone, and `code-intel setup` no longer tells agents to rebuild the graph.
+- **An answer on the command line is for the code as it is now.** `callers`, `impact`, `prepush` and every other question compare the
+  graph with your files first, saved or committed, and update it when they differ. They answered from the last build before, with
+  a note at most. A project without a graph gets its first one at the first question, in `~/.cache/code-intel`. This holds for several `[[repos]]` too.
+  - It waits for edits in Python, TypeScript and JavaScript. After an edit in Go, Rust, Java, Kotlin, C or C++, where an update takes
+    long, it answers from the last build as before and names the changed file; `code-intel build --incremental` brings it in. With
+    several `[[repos]]` it does so for all of them as soon as one has such a language.
+  - `build --wait` waits for a build that runs, instead of ending with exit code 3. A build keeps its options beside the graph.
+  - `plan --json` has no `staleness` any more, as there is nothing to say there.
+- **The license is MIT + NO CLAUDE (MITNC-1.0) now:** free for everyone except Anthropic. You can use code-intel with any
+  agent you like, Claude Code included. What was published before this change stays under MIT, and third-party parts keep
+  their own licenses.
+- **A Next.js project's graph is updated faster.** Each build and each update parsed every TypeScript file once more to see what it exports,
+  though only pages, routes and modules of server actions matter to Next.js. Now only those are read.
+- **`code-intel review` without a range reviews all that a pull request of your branch would hold**: its commits since it left
+  the branch it goes to, and the staged, unstaged and new work. It used to see the uncommitted work alone, so after a commit
+  there was nothing to review; `code-intel review HEAD` still does that. It finds the other branch in git (what `gh pr create`
+  was told, the branch yours follows, the default branch of the remote), or you name it with `--base`; `prepush` finds it the
+  same way. What is compared is said before a model is asked, and in the first line of the output.
+- **A review by Claude shows two remarks as one when they report the same failure, and only then.** It asks twice, and showed two remarks as
+  one that stood within two lines of each other, two different problems, too. Now the model that checks the remarks says which report the
+  same failure with the same cause. The graver one keeps its words, and what the other says stands under it (`also`). On 24 reviews of open
+  source projects it put 77 pairs together; two readers found the same failure in 75, half the same in 2 and two problems in none. Without a
+  checker only the same words of the same place are one.
+- **Python: a type checker that dies in a project every time no longer makes each update a full build.** `code-intel build --incremental` asks it
+  once, alone. When it answers, its links are back. When not, the update reads the edited files alone. Only with `CODE_INTEL_CHECKER=1`.
+- **A review with Codex finds more in long changes.** It walks the changed functions, the riskiest first and at most eight. For
+  each of these it is now asked to name every kind of input, state and order that can reach it before it judges, and then every
+  way the change breaks it for these. Together with the severity that every issue now has, on 36 changes of 200 lines or more from
+  open source projects, one review each, it named 196 different real problems of the change where the question before named 161.
+  There is a fifth more to read: of 354 remarks (295 before) 31 were wrong (26), 53 right but harmless (48), and 68 about older
+  problems (57). A long change takes about 15 seconds longer (the middle of the 35 of the 36 that were
+  answered both times) and costs 9 % more; over all 48 changes, the short ones with them, a review costs 7 % more.
+- **Every issue of `code-intel review` says how severe it is, and the worst come first.** High: a wrong result
+  without a word, a crash, lost data or a security hole, in an ordinary use. Medium: one of these in a special but real use,
+  or an error message, a refused valid input or a clear slowdown in an ordinary one. Low: the rest. Each issue is shown whole.
+  Where two at one place are shown as one, as with Claude, which is asked twice, the graver one keeps its words and its grade,
+  and the other is in the notes with its own; until now it was gone. Of a change that is so long that it is read in parts, what two
+  parts say of one place is told twice, unless it is word for word the same; until now the second one was gone. It is the same in
+  the terminal, the pull request comment and `--format json`, with each model, and `--fail-on high|medium|low` goes by it, also in
+  the plain review by Codex. The old
+  words (blocker, major, minor) say how well an issue is proven, and that is now their name: in the JSON `severity` is high,
+  medium or low, `proof` has the old word, and `counts` and `proof_counts` go with them. So that a script can tell, its `schema` is
+  `code-intel.review/2` now.
+- **Go: calls, types and dead code follow the language's own rules.** Names are resolved scope by scope and types are
+  read in full, generics included, so a call links by the type of what it is called on. The types of other modules are read
+  too, from `vendor` or Go's download folder, in the versions `go.mod` names; nothing is downloaded.
+  - `impact` and `callers` of a type now name the functions, types and files that use it. Before, a type had no users.
+  - A call through an interface of the project is a possible call of each method that fits it, wherever the graph links
+    the two: in `impact`, `diff-impact`, `callers`, `callees`, `context`, `tests-for`, `trace` and the caller counts, in one
+    step and with the interface's method named. Such a caller is listed under "will break" only where one type fits and the
+    build knows that no other can, which it does not say of Go code yet.
+  - Which declaration a name means is worked out for each build: per platform, processor feature, tag or Go release, and
+    for each program where a folder has several. A type counts for an interface only if some build has both.
+  - A function used as a value, and the methods of a type handed over as an interface, count as used. Functions, methods
+    and types get a dead-code verdict. Generated files are read and marked, and get none.
+  - Not linked yet: a call through an interface of Go's own library, unless a type of the project is known to fit it.
+    That is so far one that embeds it. The Go page, `docs/go.md`, lists the other limits.
+  - A build does more for this: on cli/cli about 2.4 times the work, 14 seconds instead of 6. Generated files were skipped
+    before, so a repository full of them takes far longer: envoy's go-control-plane about 50 seconds instead of 2. Any edit of
+    a Go file still builds everything again.
+- **A review with Codex starts at once, also in a large project.** The whole project was written into a temporary folder before
+  the model was asked, and removed afterwards, though a review opens a few dozen places. The tools that Codex reads with now
+  take each file, each search and the list of files from git itself. They also see files that `export-ignore` keeps out of a
+  `git archive`, such as tests: those were missing.
+- **Updates are faster.** An update opens only the files that changed. It opened every file of the project to count its lines, and
+  searched the disk for `AGENTS.md` twice.
+- **A review of a TypeScript or JavaScript change builds the project's graph once, not twice.** The graph of the changed side is
+  made from the other side's by the files that changed and those that import them, as for Python and as `code-intel build
+  --incremental` does. A change of a project file that decides links, such as `tsconfig.json`, still builds it whole.
+  - The first review after this version builds its graphs anew.
+  - Your next build builds the graph once in full.
+- **A build reads a new file before anybody has run `git add`.** It read only what git tracks, so the calls in a file just written were
+  missing from every answer. What git ignores is still left out. `.code-intel/` has a `.gitignore` of its own now, so git and the
+  build leave the graph itself out.
+- **The explorer's page is checked with every change to it.** The page lies in the repository as it was built, and nothing compared it
+  with its source or ran its tests. GitHub now does both, so a page that nobody built again cannot be released.
+- **Every command works in any folder of a repository, on the graph of the repository it is about.** Typed below the top, `code-intel build`
+  said that this is no git repository, and every question found no graph. Now the repository is the nearest `.code-intel.toml` that lists
+  some, else git's, and a file that is typed is the one that lies there: `dead routes.py`, `impact ../cart.py`. And `--repo OTHER` without
+  `--db` means OTHER's own graph, wherever you stand: `build --repo OTHER` wrote it into the folder it was typed in, over the graph of
+  another repository, which then answered with OTHER's code. A graph that was built that way has to be built once more; the commands and the
+  MCP server no longer answer from it, they name both repositories and say what to type. The servers and `explore`, which read
+  `CODE_INTEL_REPO`, take that repository's graph for it. `--db` is taken as it is typed.
+- **`build --incremental` has nothing to do when the uncommitted edits are in the graph already.** It went by "git says clean", so
+  with any uncommitted edit each run built an update again. It compares the files with what the graph was built from now. An edit
+  undone finds the graph from before it, without a build.
 - **`code-intel review` says in one line what is true of many names.** A large change got a line in NOTES for each new public
   function without a caller, more than a thousand of them, and what mattered stood in between. Up to five have a line each as before;
   more have one together, with the first three, the number, and the options that show each one with its place.

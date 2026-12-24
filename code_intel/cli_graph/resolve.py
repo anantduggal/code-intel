@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.constants import DEFINITION_KINDS, RUNS, SCOPE_KINDS
+from code_intel.dispatch import StoredFits, groups_through
 from code_intel.models import is_nested_def
 
 _KIND_RANK = {"Method": 1, "Constant": 2, "File": 3}  # any other definition: 0
@@ -71,16 +72,38 @@ def _innermost_at(adapter: Any, file_path: str, line: int) -> dict[str, Any] | N
     return min(syms, key=lambda s: ((s["end_line"] or s["start_line"]) - s["start_line"], -s["start_line"], s["id"]))
 
 
-def caller_counts(adapter: Any, ids: list[str]) -> dict[str, int]:
-    """Inbound count per id of what runs it (``RUNS``)."""
+def caller_counts(adapter: Any, ids: list[str], types: tuple[str, ...] = RUNS) -> dict[str, int]:
+    """How many run each of ``ids``, by a link of ``types``: a caller of an interface's method may run each method that
+    fits it, and counts once."""
     if not ids:
         return {}
     rows = adapter.query(
         "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type IN $types "
         "RETURN t.id, count(c)",
-        {"ids": ids, "types": list(RUNS)},
+        {"ids": ids, "types": list(types)},
     )
-    return {r[0]: r[1] for r in rows}
+    counts = {r[0]: r[1] for r in rows}
+    group, run, _asks, _sure = groups_through(ids, StoredFits(adapter))
+    if run:
+        of: dict[str, list[str]] = {}  # method -> each G through which it may run
+        for g, methods in run.items():
+            for x in methods:
+                of.setdefault(x, []).append(g)
+        own: dict[str, set[str]] = {x: set() for x in of}
+        through: dict[str, set[str]] = {g: set() for g in run}
+        for target, caller in adapter.query(
+            "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type IN $types RETURN t.id, c.id",
+            {"ids": sorted({*group, *of}), "types": list(types)},
+        ):
+            if target in group:
+                through[group[target]].add(caller)
+            if target in own:
+                own[target].add(caller)
+        for x, (first, *others) in of.items():
+            more = {c for callers in (own[x], *(through[g] for g in others)) for c in callers if c not in through[first]}
+            if n := len(through[first]) + len(more):
+                counts[x] = n
+    return counts
 
 
 def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:

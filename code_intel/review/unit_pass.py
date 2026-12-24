@@ -39,7 +39,7 @@ UNIT_WORKERS = 6
 
 #: The question set when no prompt module is installed (:mod:`code_intel.review.unit_prompts` replaces it): generic,
 #: the same for every unit, keyed to no particular bug.
-UNIT_PROMPT = """You are reviewing ONE changed unit of a code change before it merges: {unit}.{description}
+UNIT_PROMPT = """You are reviewing ONE changed unit of a code change before it merges: {unit}.
 
 THE UNIT'S DIFF:
 {diff}
@@ -137,21 +137,19 @@ def build_units(report: Report, *, graph: bool, repo: Path, packages: Any = None
     return list(units), list(skipped)
 
 
-def render_unit(unit: Any, *, graph: bool, description: str = "") -> str:
+def render_unit(unit: Any, *, graph: bool) -> str:
     """The unit's prompt: the prompt module's ``unit_prompt`` when installed (without the graph, its four graph parts
     are None, so the arms differ in the context block alone; with it, an empty part is code-intel finding none), else
     this module's template."""
     mod = _prompt_module()
     if mod is None or not callable(getattr(mod, "unit_prompt", None)):
-        return unit_prompt(unit, UNIT_PROMPT, description)
+        return unit_prompt(unit, UNIT_PROMPT)
     f = unit.fields()
     parts = {k: (str(f.get(k, "")) if graph else None) for k in ("callers", "callees", "tests", "linked")}
     if f.get("contracts") is not None and "contracts" in inspect.signature(mod.unit_prompt).parameters:
         parts["contracts"] = f["contracts"]  # a prompt module without the slot is still served
     parts |= _peer_parts(f, mod) if graph else {}
-    return mod.unit_prompt(
-        unit=str(f.get("unit", "")), diff=str(f.get("diff", "")), body=str(f.get("body", "")), description=description, **parts
-    )
+    return mod.unit_prompt(unit=str(f.get("unit", "")), diff=str(f.get("diff", "")), body=str(f.get("body", "")), **parts)
 
 
 def _parts_not_shown(report: Report, log: Callable[[str], None], graph: bool, peers: bool) -> None:
@@ -210,10 +208,9 @@ def evidence(report: Report, unit: Any, issue: Issue, *, graph: bool) -> str | N
     return "\n".join(rows)
 
 
-def unit_prompt(unit: Any, template: str, description: str = "") -> str:
+def unit_prompt(unit: Any, template: str) -> str:
     """The unit's prompt from *template*, filled from its fields; a ``{context}`` slot gets its graph sections."""
     fields = _Blank(unit.fields())
-    fields["description"] = f"\n\nTHE CHANGE'S DESCRIPTION:\n{description}" if description else ""
     blocks = [f"\n{title}:\n{fields[key]}" for key, title in _CONTEXT if fields.get(key)]
     if fields.get("contracts"):
         blocks.append(f"\nTHE CONTRACTS OF THE INSTALLED PACKAGE FUNCTIONS IT CALLS:\n{fields['contracts']}")
@@ -313,15 +310,14 @@ def run(
     repo: Path,
     graph: bool = True,
     draws: int = 1,
-    description: str = "",
     max_units: int = MAX_UNITS,
     log: Callable[[str], None] = lambda _m: None,
     workers: int = UNIT_WORKERS,
     packages: Any = None,
     peers: bool = False,
 ) -> UnitRun:
-    """Review each unit alone: one call per unit and draw, up to *workers* units at once. A place any draw raised is
-    kept once (the first wording), also within one reply; replies are read in unit order, so the result is the same at
+    """Review each unit alone: one call per unit and draw, up to *workers* units at once. All that any
+    draw raised is kept; replies are read in unit order, so the result is the same at
     any *workers*. A reply with no answer (cut off, not JSON, or an object with neither a verdict nor issues) is asked
     once more, and a call that raises is made once more (:func:`_ask_unit`); a unit with no answer after that is left
     out and listed in :attr:`UnitRun.failed` with why, never read as "no issues", and the other units go on. Only when
@@ -338,7 +334,7 @@ def run(
         units = [u for u in units if id(u) in kept]
     out = UnitRun(units=units, skipped=skipped, workers=workers)
     log(f"unit review: {len(units)} unit(s), {draws} draw(s) each, {workers} at a time")
-    prompts = [render_unit(unit, graph=graph, description=description) for unit in units]
+    prompts = [render_unit(unit, graph=graph) for unit in units]
     asked = in_order([partial(_ask_unit, p, u.id, complete, model, draws) for u, p in zip(units, prompts, strict=True)], workers)
     for unit, got in zip(units, asked, strict=True):
         _fold(out, unit, got)
@@ -361,8 +357,9 @@ def _answers(reply: dict[str, Any]) -> dict[str, str]:
 
 
 def _fold(out: UnitRun, unit: Any, got: _Asked) -> None:
-    """One unit's replies into the run: its claims (a place once, the first wording), its record and its calls."""
-    from code_intel.review.llm import _answer_object, _near, parse_issues
+    """One unit's replies into the run: its claims, its record and its calls. Two that report one failure are shown as one by the
+    checker (:func:`code_intel.review.crosscheck.crosscheck`)."""
+    from code_intel.review.llm import _answer_object, parse_issues
 
     raised: list[dict[str, Any]] = []
     verdicts: list[str] = []
@@ -371,13 +368,11 @@ def _fold(out: UnitRun, unit: Any, got: _Asked) -> None:
         reply = _answer_object(text)
         verdicts.append(str(reply.get("verdict", "")).strip().lower())
         answers.append(_answers(reply))
-        for claim in parse_issues(text):
-            if not any(_near(claim, r) for r in raised):
-                raised.append(_claim(claim, unit))
+        raised += [_claim(claim, unit) for claim in parse_issues(text)]
     out.calls, out.retries, out.call_errors = out.calls + got.calls, out.retries + got.retries, out.call_errors + got.errors
     if got.failed and not got.replies:  # no draw answered: the unit is left out, and said so; the others go on
         out.failed.append({"unit": unit.id, "path": getattr(unit, "path", ""), "reason": got.failed[0]})
-    out.issues += [c for c in raised if not any(_near(c, d) for d in out.issues)]
+    out.issues += raised
     out.records.append(
         {
             "id": unit.id,
@@ -582,8 +577,8 @@ def _judge(issue: Issue, answer: dict[str, Any], shown: str, model: str) -> dict
     else:
         outcome = {"no": "confirmed", "yes": "unquoted-yes"}.get(said, "unsure")
         issue.why += f"; verify ({model}): {outcome}" + (f": {proof}" if proof else "")
-        if at_base == "yes" and issue.severity != "blocker":
-            issue.severity, issue.why = "pre-existing", issue.why + "; verify: the base already had it"
+        if at_base == "yes" and issue.proof != "blocker":
+            issue.proof, issue.why = "pre-existing", issue.why + "; verify: the base already had it"
     return {
         "outcome": outcome,
         "kept": outcome != "dropped",

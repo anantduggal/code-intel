@@ -257,7 +257,7 @@ def test_prepush_checks_the_commit_messages_and_pr_checks_the_event(cart_pr, tmp
 
     root, db = cart_pr  # the commit message is "feature: totals per currency"; cart_total got a required parameter
     data = json.loads(CliRunner().invoke(cli, ["prepush", "--db", str(db), "--repo", str(root), "--committed",
-                                               "--json"], catch_exceptions=False).output)
+                                               "--json"], catch_exceptions=False).stdout)
     assert data["description"]["source"] == "commit messages"
     desc = tmp_path / "pr.md"
     desc.write_text("Refactor: no behaviour change.")

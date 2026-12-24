@@ -57,6 +57,13 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.
 
+For a macro invoked in a module, trait or impl, `callers` names the file once per macro,
+however many times the file invokes it. A generated function with its own node owns its
+invocation instead. Only the macro itself is called at an item site. Its arguments may be
+declarations or data.
+An unqualified macro from a dependency needs an import, including a matching `#[macro_use]`.
+Rust keeps imports and exports inside `cfg_attr` across build configurations.
+
 ## How dead code decides
 
 A Rust function is alive when an alive function calls it, or when it is a root
@@ -95,7 +102,7 @@ rust-analyzer index of the default features does not see. The calls phase takes 
 ## Limits
 
 - **Items behind every `cfg` gate are kept, with the gate in `metadata.cfg`.** The index does not depend on the
-  platform. Two items with one name under different gates are both kept; the second gets a `#line` id suffix.
+  platform. Items with one name under different gates keep separate IDs, numbered `#2`, `#3` and so on in file order.
 - **Only test-generating macros are expanded.** Items made by other `macro_rules!`, by proc macros or by
   `include!` of build output are not in the graph.
 - **Visibility is not checked.** Code that compiles only names items it can see.

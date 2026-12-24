@@ -155,7 +155,7 @@ class _CFamilyPlugin(BaseLanguagePlugin):
         for f in files:
             emitter = Emitter(graph, symtab, f, classes, self._grammar.parse)
             emitter.walk(f.tree.root_node, Scope())
-            count += len(emitter.seen)
+            count += len(emitter.ids)
         classes.link_pending(graph)
         ctx.log(f"Parsed {len(files)} {self.display_name} files: {count} definitions")
         self._files[f"{ctx.name}\0{ctx.root}"] = files

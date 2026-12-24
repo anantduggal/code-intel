@@ -6,14 +6,16 @@ import logging
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from code_intel.db import KuzuAdapter
-from code_intel.mcp.formatting import format_symbol_ref, format_total_header, qualified_name_of
+from code_intel.dispatch import called_through
+from code_intel.mcp.formatting import format_symbol_ref, format_total_header, qualified_name_of, stable_key
 from code_intel.mcp.hints import context_hints
-from code_intel.mcp.scope import ScopeType, build_scope_clause
+from code_intel.mcp.scope import ScopeType, build_scope_clause, filter_results_by_scope
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.skills import scoped_guidance
+from code_intel.mcp.tools.impact import _batch_query_callers, callee_entry, callee_rows, fits_of, how_through
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +95,9 @@ def format_context(
     else:
         callers, callees = _query_callers_callees(adapter, symbol_id, _TOP_N, scope=scope)
         n_callers, n_callees = _count_callers_callees(adapter, symbol_id, scope=scope)
+    may_call, may_run = _through_interfaces(adapter, symbol_id, scope)
+    callers, n_callers = [*callers, *({**c} for c in may_call)][:_TOP_N], n_callers + len(may_call)
+    callees, n_callees = [*callees, *({**c} for c in may_run)][:_TOP_N], n_callees + len(may_run)
     parts += _calls_section("Callers", callers, n_callers, "callers" in expanded, ": the callers tool lists them all.")
     parts += _calls_section("Callees", callees, n_callees, "callees" in expanded, ".")
 
@@ -351,11 +356,45 @@ def _count_callers_callees(adapter: KuzuAdapter, symbol_id: str, scope: ScopeTyp
     return int(n_callers), int(n_callees)
 
 
+class _Possible(TypedDict):
+    """One that a call to the interface's method ``through`` may run, or that makes such a call."""
+
+    id: str
+    name: str
+    file_path: str
+    start_line: int | None
+    confidence: float
+    through: str
+
+
+def _through_interfaces(
+    adapter: KuzuAdapter | ServingGraph, symbol_id: str, scope: ScopeType
+) -> tuple[list[_Possible], list[_Possible]]:
+    """Who may run the symbol by a call to an interface's method, and what its own such calls may run, each with that method as
+    ``through``. Those that a call names are no part of it."""
+    rows = _batch_query_callers(adapter, [symbol_id]) if called_through([symbol_id], fits_of(adapter)) else []
+    callers = [r for r in rows if r["via"] == "CALLS"]
+    callees = [{**callee_entry(c)} for c in callee_rows(adapter, [symbol_id])]
+    out = []
+    for found in (callers, callees):
+        named = {r["id"] for r in found if "through" not in r}
+        possible: dict[str, _Possible] = {}
+        for r in sorted(found, key=stable_key):
+            if r["id"] not in named:
+                possible.setdefault(r["id"], _Possible(
+                    id=r["id"], name=r["name"], file_path=r["file_path"], start_line=r["start_line"], confidence=r["confidence"],
+                    through=r["through"],
+                ))
+        out.append(filter_results_by_scope(list(possible.values()), scope, node_id_attr="id"))
+    return out[0], out[1]
+
+
 def _format_edge_list(edges: list[dict[str, Any]]) -> str:
     """One bullet per edge: the name tools accept back (``Cart.add_item``) and file:line; doubtful edges marked."""
     lines: list[str] = []
     for e in edges:
         ref = format_symbol_ref(qualified_name_of(e["id"], e["name"]), e["file_path"], e["start_line"])
         conf = e.get("confidence")
-        lines.append(f"- {ref}" + (" (uncertain)" if conf is not None and conf < 0.8 else ""))
+        doubt = " (uncertain)" if conf is not None and conf < 0.8 else ""
+        lines.append(f"- {ref}" + (f" ({how_through(e)})" if "through" in e else doubt))
     return "\n".join(lines)

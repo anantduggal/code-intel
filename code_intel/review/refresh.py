@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from copy import copy
 from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.freshness.refresh import MAX_CASCADE_FILES, Fallback, SourceState, refresh_sources
+from code_intel.freshness.refresh import MAX_CASCADE_FILES, Fallback, SourceState, by_language, decides_links, refresh_sources
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.review.snapshot import WORKTREE, _plans, git
@@ -21,13 +21,14 @@ from pipeline.languages import load_plugins
 from pipeline.module_roots import ANY_NAME, repo_tops
 from pipeline.parse_cache import with_parse_session
 from pipeline.references import _python_sources, _registered_names, collect_name_reads
-from pipeline.repo_files import noting_reads
+from pipeline.repo_files import LookedFor, noting_reads
 from pipeline.scan import disabled_languages
 from pipeline.symbol_table import SymbolTable
+from pipeline.ts_file_walker import is_ts_path
 from pipeline.ts_real_paths import TsSource
 
 _DECLARATIONS = {NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.CONSTANT}
-_CONFIG = {".code-intel.toml", ".gitattributes", "pyproject.toml", "setup.cfg", "setup.py", "tsconfig.json", "package.json"}
+_RULES = {".code-intel.toml", ".gitattributes"}  # what is read, and what git archive leaves out
 
 
 def _changed(repo: Path, before: str, after: str) -> set[str]:
@@ -37,25 +38,38 @@ def _changed(repo: Path, before: str, after: str) -> set[str]:
     return set(str(names).split("\0")) - {""}
 
 
-def _inputs(graph: KnowledgeGraph, paths: set[str], files: list[str], ts: TsSource, disabled: set[str]) -> ChangedFileSet | Fallback:
-    if any(Path(p).name in _CONFIG for p in paths):
+def _inputs(
+    graph: KnowledgeGraph, asked: LookedFor, paths: set[str], files: list[str], ts: TsSource, disabled: set[str]
+) -> tuple[ChangedFileSet, ChangedFileSet] | Fallback:
+    """The changed Python files and the changed TypeScript and JavaScript."""
+    if any(Path(p).name in _RULES for p in paths):
         return Fallback("build configuration or export rules changed")
     if POST_CALLS.get() or not graph.sources_kept:
         return Fallback("overlay or missing type dependencies")
-    others = [p for p in load_plugins() if p.id != "python" and p.id not in disabled]
-    unsupported = ts.scan.source_predicate("be", lambda path: any(p.owns(path) for p in others))
-    if any(map(unsupported, paths)):
+    there, now = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE}, set(files)
+    changed = ChangedFileSet(added=sorted(now & paths - there), removed=sorted(paths - now), modified=sorted(now & paths & there))
+    if (decides := decides_links(changed, asked)) is not None:
+        return Fallback(f"{decides} changed, which decides links in files that did not")
+    read = ts.scan.source_predicate("be", lambda _path: True)
+    *_, other = by_language(ChangedFileSet(*(list(filter(read, some)) for some in (changed.added, changed.modified, changed.removed))))
+    if any(plugin.owns(path) for plugin in load_plugins() if plugin.id not in disabled for path in other):
         return Fallback("changed language has no review refresh")
     if "python" in disabled:
         return Fallback("Python analysis disabled")
-    # Compare membership as well as the diff. A worktree can add untracked files.
-    python = ts.scan.source_predicate("be", lambda p: p.endswith(".py"))
-    old = {n.file_path for n in graph.iter_nodes() if n.kind == NodeKind.FILE and python(n.file_path)}
-    new = set(filter(python, files))
-    delta = ChangedFileSet(added=sorted(new - old), removed=sorted(old - new), modified=sorted(old & new & paths))
-    if delta.total_count > MAX_CASCADE_FILES:
-        return Fallback(f"{delta.total_count} Python files exceed the parse budget of {MAX_CASCADE_FILES}")
-    return delta
+
+    # Compare membership as well as the diff. A worktree holds untracked files, and those that an archive leaves out.
+    def of(owns: Callable[[str], bool], read_now: Iterable[str]) -> ChangedFileSet:
+        keep = ts.scan.source_predicate("be", owns)
+        old, new = set(filter(keep, there)), set(filter(keep, read_now))
+        return ChangedFileSet(added=sorted(new - old), removed=sorted(old - now), modified=sorted(old & now & paths))
+
+    python = of(lambda path: path.endswith(".py"), now)
+    typescript = of(is_ts_path, ts.sources.kept) if "typescript" not in disabled else ChangedFileSet()
+    if not typescript.is_empty and not (ts.real_paths and any(map(is_ts_path, there))):
+        return Fallback("the first or the last TypeScript of the project")
+    if (count := python.total_count + typescript.total_count) > MAX_CASCADE_FILES:
+        return Fallback(f"{count} changed files exceed the parse budget of {MAX_CASCADE_FILES}")
+    return python, typescript
 
 
 def _private(node: Node) -> Node:
@@ -75,6 +89,7 @@ def _state(base: KnowledgeGraph) -> SourceState:
         _type_sources=base._type_sources.copy(),
         _import_digests=base._import_digests.copy(),
         _checked=base._checked.copy(),
+        _unanswered=base._unanswered,
     )
     symbols = SymbolTable()
     for node in base.iter_nodes():
@@ -88,34 +103,44 @@ def _state(base: KnowledgeGraph) -> SourceState:
     return SourceState(graph, symbols, replay_routes=True)
 
 
-def _phase(edge: Edge) -> int:
+def _place(edge: Edge, path: str) -> tuple[int, int, str]:
+    """Where a full build adds *edge*, whose source is in the file *path*: a repository's TypeScript is built alone and joined to
+    the rest, and only then come the passes over both. Each pass goes from file to file."""
     if edge.type == EdgeType.CALLS:
-        return _CALL_PHASE.get(edge.metadata.get("resolution_tier", ""), 4)
-    if edge.type == EdgeType.IMPORTS:
-        return 3 if edge.metadata.get("deferred") else 2
-    return _PHASE.get(edge.type, 13)
+        phase = _CALL_PHASE.get(edge.metadata.get("resolution_tier", ""), 4)
+        if phase == 5 and "dispatch_of" not in edge.metadata:
+            phase = 6  # what a ``self.x()`` that resolves to nothing may run comes after the overrides of what was resolved
+        if "wrapper" in edge.metadata:
+            phase = _PHASE[EdgeType.DEFINES]  # ``memo(Row)``: the parser adds it with the component
+    elif edge.type == EdgeType.IMPORTS:
+        phase = 3 if edge.metadata.get("deferred") else 2
+    else:
+        phase = _PHASE.get(edge.type, 15)
+    if _PHASE[EdgeType.ROUTES_TO] <= phase < _PHASE[EdgeType.EXTENDS]:  # routes, and what is linked to them
+        return 2, phase, path
+    return 1 if is_ts_path(path) else 0 if phase < _PHASE[EdgeType.ROUTES_TO] else 2, phase, path
 
 
-_CALL_PHASE = {"override_dispatch": 5, "test_client": 7, "unwrap": 8, "request": 10}
+_CALL_PHASE = {"override_dispatch": 5, "constructor_init": 7, "test_client": 9, "unwrap": 10, "request": 12}
 _PHASE = {
     EdgeType.CONTAINS: 0,
     EdgeType.DEFINES: 1,
-    EdgeType.ROUTES_TO: 6,
-    EdgeType.CALLS_ENDPOINT: 9,
-    EdgeType.EXTENDS: 11,
-    EdgeType.IMPLEMENTS: 11,
-    EdgeType.USES_TYPE: 12,
+    EdgeType.ROUTES_TO: 8,
+    EdgeType.CALLS_ENDPOINT: 11,
+    EdgeType.EXTENDS: 13,
+    EdgeType.IMPLEMENTS: 13,
+    EdgeType.USES_TYPE: 14,
 }
 
 
 def _finish(graph: KnowledgeGraph) -> None:
     """Capped evidence reads callers in pass and file order. Keep repeated sites in source order."""
     pending = {n.id for n in graph.iter_nodes() if n.kind == NodeKind.EXTERNAL_MODULE}
-    groups: dict[tuple[int, str], list[Edge]] = defaultdict(list)
+    groups: dict[tuple[int, int, str], list[Edge]] = defaultdict(list)
     for edge in graph.iter_edges():
         pending.discard(edge.target_id)
         source = graph.get_node(edge.source_id)
-        groups[_phase(edge), source.file_path if source else ""].append(edge)
+        groups[_place(edge, source.file_path if source else "")].append(edge)
     graph._edges = [edge for group in sorted(groups) for edge in groups[group]]
     for key in pending:
         del graph._nodes[key]
@@ -142,7 +167,7 @@ def _naming(graph: KnowledgeGraph, root: Path, names: frozenset[str]) -> set[str
 @noting_reads
 @with_parse_session
 def update(
-    repo: Path, before: str, after: str, base: KnowledgeGraph, root: Path, files: list[str], log: Callable[[str], None]
+    repo: Path, before: str, after: str, base: KnowledgeGraph, asked: LookedFor, root: Path, files: list[str], log: Callable[[str], None]
 ) -> KnowledgeGraph | Fallback:
     """Use the CLI's source invalidation, never its storage normalization or search stages."""
     paths = _changed(repo, before, after)
@@ -150,11 +175,11 @@ def update(
         paths.update(str(git(repo, "ls-files", "--others", "--exclude-standard", "-z")).split("\0"))
     ts, _ = _plans(root, files, log)
     disabled = disabled_languages(ts.scan, {p.id for p in load_plugins()})
-    delta = _inputs(base, paths, files, ts, disabled)
+    delta = _inputs(base, asked, paths, files, ts, disabled)
     if isinstance(delta, Fallback):
         return delta
     work = _state(base)
-    refused = refresh_sources(work, delta, root, ts, log, disabled)
+    refused = refresh_sources(work, *delta, root, ts, log, disabled)
     if refused:
         return refused
     graph = work.graph

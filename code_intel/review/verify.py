@@ -34,8 +34,8 @@ from pathlib import Path
 from typing import Any
 
 from code_intel.review.checks import REF_EDGES, Context, Index, is_test_path, qual_of, span
+from code_intel.review.model import ISSUES_SCHEMA, Report
 from code_intel.review.model import SCHEMA as REVIEW_SCHEMA
-from code_intel.review.model import Report
 from code_intel.review.reach import CALLEE_HOPS, CALLER_HOPS, changed_symbols, walk
 
 SCHEMA = "code-intel.verify/1"
@@ -77,7 +77,7 @@ def load_findings(text: str) -> list[dict[str, Any]]:
     data = json.loads(text)
     if isinstance(data, dict):
         issues = data.get("issues")
-        if data.get("schema") == REVIEW_SCHEMA and isinstance(issues, list) and issues:
+        if data.get("schema") in (ISSUES_SCHEMA, REVIEW_SCHEMA) and isinstance(issues, list) and issues:
             data = issues
         else:
             data = next((data[k] for k in _LISTS if isinstance(data.get(k), list)), [])

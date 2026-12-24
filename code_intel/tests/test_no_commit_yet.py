@@ -82,12 +82,17 @@ def test_a_wrong_name_is_still_a_wrong_name_once_there_is_a_commit(new):
     assert res.exit_code == 2 and "unknown git ref: 'no-such-branch'" in res.output and NO_COMMIT not in res.output
 
 
-def test_a_project_with_nothing_added_is_told_to_add_its_files(new):
-    """It got an empty graph: only files that git tracks are read."""
+def test_a_project_with_nothing_added_is_built(new):
+    assert _run("build").exit_code == 0 and _callers_of_key() == ["use"]
+
+
+def test_a_project_without_a_file_is_told_so(new):
+    """It got an empty graph."""
+    new.write(".gitignore", "*\n")
     res = _run("build")
-    assert res.exit_code == 1 and "tracks no file" in res.output and "git add -A" in res.output
+    assert res.exit_code == 1 and "there is no file" in res.output and ".gitignore" in res.output
     assert "unknown language(s) cobol" in _run("build", "--no-language", "cobol").output
-    assert not (new.path / ".code-intel").exists()  # `git add -A` would take it in
+    assert not (new.path / ".code-intel").exists()
 
 
 @pytest.mark.parametrize("committed", [False, True])
@@ -132,19 +137,16 @@ def test_a_new_branch_without_a_commit_is_updated(new):
     new.git("checkout", "-q", "--orphan", "fresh")
     with (new.path / "a.py").open("a") as code:
         code.write("\n\ndef more():\n    return key(2)\n")
-    note = _run("callers", "key").output
-    assert "Note: the graph is built at" in note and "HEAD names no commit" in note
-    assert _run("build", "--incremental").exit_code == 0 and _callers_of_key() == ["use", "more"]
+    assert _callers_of_key() == ["use", "more"]
+    assert "nothing to build" in _run("build", "--incremental").output
 
 
-def test_answers_say_that_the_graph_is_from_before_the_first_commit(new):
+def test_a_question_after_the_first_commit_is_answered_for_it(new):
     new.git("add", "-A")
     assert _run("build").exit_code == 0
-    assert "Note:" not in _run("callers", "key").output
     new.commit("first")
-    assert "built before the first commit" in _run("callers", "key").output
-    assert _run("build", "--incremental").exit_code == 0
-    assert "Note:" not in _run("callers", "key").output
+    assert _callers_of_key() == ["use"]
+    assert "up to date" in _run("status").output
 
 
 def test_the_tool_for_agents_does_not_answer_that_nothing_changed(new):
@@ -154,8 +156,8 @@ def test_the_tool_for_agents_does_not_answer_that_nothing_changed(new):
         _get_changed_files(str(new.path), None)
 
 
-def test_a_report_on_a_branch_says_that_the_graph_is_from_before_the_first_commit(new):
-    """An empty id was read as "not known", so the report came from the older graph without a word."""
+def test_a_report_on_a_branch_whose_graph_is_from_before_the_first_commit(new):
+    """It came from the older graph."""
     new.git("add", "-A")
     assert _run("build").exit_code == 0
     new.commit("first")
@@ -163,13 +165,10 @@ def test_a_report_on_a_branch_says_that_the_graph_is_from_before_the_first_commi
     new.write("a.py", "def key(x):\n    return x + 1\n\n\ndef use():\n    return key(1)\n")
     new.commit("second")
     report = _run("pr")
-    assert report.exit_code == 0 and "Warning: the graph was built before the first commit" in report.output
-    assert "graph from before the first commit" in report.output  # the footer, which is all that a comment shows
+    assert report.exit_code == 0 and "first commit" not in report.output
     for command in (["plan", "key returns the wrong value"], ["pack", "key"], ["prepush"]):
-        assert "built before the first commit" in _run(*command).output, command
-    assert "Graph revision differs from HEAD" in _run("plan", "key returns the wrong value").output
-    assert _run("build", "--incremental").exit_code == 0
-    assert "first commit" not in _run("pr").output
+        said = _run(*command).output
+        assert "first commit" not in said and "Graph revision differs from HEAD" not in said, command
 
 
 @pytest.mark.parametrize("damage", ["", "garbage\n"], ids=["empty", "garbage"])
@@ -229,26 +228,25 @@ def test_a_damaged_branch_in_a_worktree_is_found(new):
         _git_rev_parse(path)
 
 
-def test_a_frontend_with_nothing_added_is_named(new):
+def test_a_frontend_without_a_file_is_named(new):
     """The build went on without it, and nothing said that its files are missing."""
     new.commit("first")
-    GitRepo(new.path.parent / "web").write("src/x.ts", "export function far() { return 1 }\n")
+    GitRepo(new.path.parent / "web")
     res = _run("build", "--frontend", "../web")
-    assert res.exit_code == 1 and "tracks no file" in res.output and "web" in res.output
+    assert res.exit_code == 1 and "there is no file" in res.output and "web" in res.output
     assert not (new.path / ".code-intel/CURRENT").exists()
 
 
 @pytest.mark.parametrize("bare", ["one", "two"])
-def test_a_listed_repository_with_nothing_added_is_named(tmp_path, monkeypatch, bare):
+def test_a_listed_repository_without_a_file_is_named(tmp_path, monkeypatch, bare):
     for name in ("one", "two"):
         repo = GitRepo(tmp_path / name)
-        repo.write(f"{name}.py", f"def {name}():\n    return 1\n")
         if name != bare:
-            repo.git("add", "-A")
+            repo.write(f"{name}.py", f"def {name}():\n    return 1\n")
     (tmp_path / ".code-intel.toml").write_text('[[repos]]\nname = "one"\npath = "one"\n\n[[repos]]\nname = "two"\npath = "two"\n')
     monkeypatch.chdir(tmp_path)
     res = _run("build")
-    assert res.exit_code == 1 and "tracks no file" in res.output and str(tmp_path / bare) in res.output
+    assert res.exit_code == 1 and "there is no file" in res.output and str(tmp_path / bare) in res.output
 
 
 def test_a_wrong_name_is_not_blamed_on_the_missing_commit(new):

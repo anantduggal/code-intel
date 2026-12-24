@@ -29,7 +29,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from code_intel.constants import EdgeType, NodeKind
@@ -39,6 +39,7 @@ from pipeline.languages.engine import Grammar, LanguageSpec, text
 from pipeline.languages.java import GENERATED, TEST_ANNOTATIONS, annotation_name, doc_comment, is_test_path
 from pipeline.languages.java_calls import erase
 from pipeline.source import read_source
+from pipeline.symbol_names import DefinitionIds
 
 SPEC = LanguageSpec(id="kotlin", extensions=frozenset({".kt"}), grammar_module="tree_sitter_kotlin", queries=())
 
@@ -393,9 +394,9 @@ class _Ids:
     path: str
     facts: Facts
     source: bytes
-    seen: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
+        self.ids = DefinitionIds(self.path)
         self.package = self.facts.package
         self.test = is_test_path(self.path)
         self.overloads = Counter(self._scope(d) for d in self.facts.defs if d.kind in (NodeKind.FUNCTION, NodeKind.METHOD))
@@ -412,14 +413,9 @@ class _Ids:
         return f"{self.path}:{'.'.join(self._owner_path(owners))}:{kind}"
 
     def of(self, d: _Def) -> tuple[str, str]:
-        """(node id, local name) of a definition; an id seen before in this file gets its line appended."""
+        """The node ID and local name, including the overload key and any repeat number."""
         member = f"{d.receiver}.{d.name}" if d.receiver else d.name
         if d.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and self.overloads[self._scope(d)] > 1:
             member += f"({','.join(_param_types(_parameters(d.decl), self.source))})"
         local = ".".join([*self._owner_path(d.owners), member])
-        node_id = f"{self.path}:{local}:{d.kind}"
-        if node_id in self.seen:  # a repeated declaration the compiler would reject (or an erasure clash): keep both
-            line = d.decl.start_point[0] + 1
-            node_id, local = f"{self.path}:{local}#{line}:{d.kind}", f"{local}#{line}"
-        self.seen.add(node_id)
-        return node_id, local
+        return self.ids.add(local, d.kind)

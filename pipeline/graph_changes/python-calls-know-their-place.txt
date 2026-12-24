@@ -1,0 +1,2 @@
+A link of a Python call has the place where the called name begins (`call_at`: line, and column in characters), beside the line on
+which the whole call begins. Two calls of one name on one line had the same place, and an override that both may run had one link.

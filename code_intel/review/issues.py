@@ -1,10 +1,12 @@
 """The review's answer, ISSUES first: each with a severity, a place, one sentence, code-intel's evidence and a fix.
 
+Two things are said of each issue. Its *severity* is how bad it is for those who use the code
+(:mod:`code_intel.review.severity`), and the worst stand first. Its *proof* is how well it is shown:
+
 A model reviews the change over code-intel's facts; the graph checks are evidence, not the review. Each model claim
 is grounded first: one whose place, symbol or caller the graph contradicts moves to NOTES as "not grounded (<reason>)"
 and is counted; nothing is dropped unseen, and a name the graph cannot know (outside the repository, or in cut-off
-text) is unknown, not wrong. Then the EVIDENCE decides the severity, never the model's own score (a competitor found a
-model-scored severity "nearly random", and one false blocker costs more trust than ten misses):
+text) is unknown, not wrong. Then the EVIDENCE decides the proof, never the model's own score:
 
 - blocker: code-intel PROVED it. The claim cites a proved fact (:mod:`code_intel.review.facts`: a test that passes
   at the base and fails at the head, a call that no longer binds), or a graph rule in ``PROVEN_RULES`` fired (a rule
@@ -31,17 +33,19 @@ from typing import TYPE_CHECKING, Any
 
 from code_intel.review.checks import qual_of
 from code_intel.review.reach import changed_symbols, walk
+from code_intel.review.severity import SEVERITIES, UNGRADED, of_rule, said, worst_first
 from code_intel.review.verify import Verifier, claim_of
 
 if TYPE_CHECKING:
+    from code_intel.review.accepted import Accepted
     from code_intel.review.checks import Context
     from code_intel.review.crosscheck import Checked
     from code_intel.review.design import DesignNote
     from code_intel.review.linemap import Diff
     from code_intel.review.model import Finding, Report
 
-SEVERITIES = ("blocker", "major", "minor", "pre-existing")
-#: The severity of an issue that nobody graded: the graph decides one, and this review did not ask it (:func:`as_said`).
+PROOFS = ("blocker", "major", "minor", "pre-existing")
+#: The proof of an issue that nobody looked at: the graph decides one, and this review did not ask it (:func:`as_said`).
 UNRANKED = "unranked"
 OLDER = "It was so before this change."
 
@@ -77,7 +81,7 @@ class Cite:
 
 @dataclass
 class Issue:
-    severity: str
+    proof: str
     path: str
     line: int | None
     what: str  # ONE sentence: what goes wrong, for which input or caller
@@ -85,12 +89,20 @@ class Issue:
     fix: str = ""
     symbol: str = ""
     source: str = "model"  # model | graph | model+graph
-    why: str = ""  # why this severity
-    confidence: int | None = None  # the model's own 0-10 (None: a graph finding); it orders issues, never sets severity
+    why: str = ""  # why this proof
+    confidence: int | None = None  # the model's own 0-10 (None: a graph finding); it orders issues, never sets the proof
     side: str = ""  # "LEFT": the line is the base's (code the change deleted); "" the head's
     fix_at: list[str] = field(default_factory=list)  # "path:line" where the fix goes, when a detector proves it
+    severity: str = UNGRADED
+    severity_why: str = ""  # half a sentence: what a person sees, and who brings it about
+    also: list[str] = field(default_factory=list)  # what another answer says of the same failure, with its place and its grade
 
     input_claim: object = field(default=None, repr=False, compare=False)
+
+    @property
+    def older(self) -> bool:
+        """Whether the base already had it, as code-intel, the checker or the reviewer says."""
+        return self.proof == "pre-existing" or self.why == OLDER
 
     def to_dict(self) -> dict[str, Any]:
         row = asdict(self)
@@ -101,8 +113,9 @@ class Issue:
         for cite in row["evidence"]:
             if not cite["side"]:
                 cite.pop("side")
-        if not self.fix_at:
-            row.pop("fix_at")
+        for name in ("fix_at", "also"):
+            if not row[name]:
+                row.pop(name)
         return row
 
 
@@ -120,38 +133,44 @@ class Answer:
     rejected: int = 0  # candidates the other family said no to: kept, marked DISPUTED, ranked after the others
     unverified: int = 0  # candidates kept without a verdict
     unchecked: str = ""  # why stage 4 did not run, when a model review ran without it
-    repeats: int = 0  # claims that repeated another issue (folded into it; each is a note)
+    repeats: int = 0  # claims that report the failure of another one, as the checker says: shown as one, with the words of both
     pre_existing: list[Issue] = field(default_factory=list)  # BUGS ALREADY THERE: real, not from this change
     unreachable: int = 0  # issues no listed call site can reach (kept, minor, last)
     design: list[DesignNote] = field(default_factory=list)  # with --docs-context: the decisions the change makes
     graph_flags: list[Issue] = field(default_factory=list)  # with flags_last: code-intel's findings past the first, unranked
+    accepted: list[Accepted] = field(default_factory=list)  # left out: the author names and accepts it (code_intel.review.accepted)
     read: str = "whole"  # how much of the change was read: "part" when the report has a problem, "none" when no model was asked
 
     def counts(self) -> dict[str, int]:
         c = Counter(i.severity for i in self.issues)
-        return {s: c[s] for s in (*SEVERITIES[:3], *([UNRANKED] if c[UNRANKED] else []))}
+        return {s: c[s] for s in SEVERITIES if s != UNGRADED or c[s]}
+
+    def proof_counts(self) -> dict[str, int]:
+        c = Counter(i.proof for i in self.issues)
+        return {s: c[s] for s in (*PROOFS[:3], *([UNRANKED] if c[UNRANKED] else []))}
 
     def headline(self) -> str:
         """The line a reader sees first: how many issues of each severity, or plainly that there are none. What nobody read is
         never called free of issues."""
-        c = self.counts()
-        found = sum(c.values())
-        short = "; the review is incomplete" if self.read == "part" else ""
+        found = len(self.issues)
+        short = f"; {len(self.accepted)} left out, which the author names and accepts" if self.accepted else ""
+        short += "; the review is incomplete" if self.read == "part" else ""
         if not found and self.read == "none":
             return "Nothing was reviewed"
         if not found:
-            return "No issues found" + (f" in what was read{short}" if short else "")
-        if c.get(UNRANKED):
-            return f"{found} issue{'s' * (found != 1)}, in the order the model gave them{short}"
-        return f"{found} issue{'s' * (found != 1)}: {c['blocker']} blocker, {c['major']} major, {c['minor']} minor{short}"
+            return f"No issues {'left' if self.accepted else 'found'}{' in what was read' if self.read == 'part' else ''}{short}"
+        return f"{found} issue{'s' * (found != 1)}: " + ", ".join(f"{n} {severity}" for severity, n in self.counts().items()) + short
 
     def verdict(self) -> str:
         c = self.counts()
         if self.read == "part":
             return "incomplete"  # as Report.verdict: before any count
-        if self.read == "none" and not sum(c.values()):
+        if self.read == "none" and not self.issues:
             return "not-reviewed"
-        return "changes-requested" if c["blocker"] or c["major"] else "needs-attention" if c["minor"] or c.get(UNRANKED) else "no-issues"
+        return "changes-requested" if c["high"] or c["medium"] else "needs-attention" if self.issues else "no-issues"
+
+    def worst_first(self) -> None:
+        self.issues, self.pre_existing = worst_first(self.issues), worst_first(self.pre_existing)
 
     def checked(self, done: Checked) -> None:
         """Stage 4's outcome: every issue kept, the disputed and the unreachable after the others, and the ones the
@@ -159,6 +178,7 @@ class Answer:
         unverified, with a note that says so first."""
         self.issues, self.checked_by, self.unchecked = done.kept, done.by, done.error
         self.rejected, self.unverified, self.notes = done.rejected, done.unverified, self.notes + done.notes
+        self.repeats += done.repeats
         self.pre_existing, self.unreachable = self.pre_existing + done.pre_existing, done.unreachable
         error = done.error
         if error:
@@ -181,6 +201,7 @@ class Answer:
             "issues": [i.to_dict() for i in self.issues],
             "notes": self.notes,
             "counts": self.counts(),
+            "proof_counts": self.proof_counts(),
             "model": self.model,
             "claims": self.claims,
             "dropped": dict(self.dropped),
@@ -193,6 +214,7 @@ class Answer:
             "unreachable": self.unreachable,
             "design": [d.to_dict() for d in self.design],
             "graph_flags": [i.to_dict() for i in self.graph_flags],
+            "accepted": [a.to_dict() for a in self.accepted],
         }
 
 
@@ -216,8 +238,8 @@ def answer(
         trail: list[dict[str, Any]] = []
         found, unfound, out.dropped = ground(claims, report, trail)
         report.stats["pre_gate_issues"] = [_pre_gate(raw, verdict) for raw, verdict in zip(claims, trail, strict=True)]
-        out.claims, out.notes = len(claims), out.notes + unfound
-        issues = _joined(issues, _distinct(found, out))
+        out.claims, out.notes = len(claims), out.notes + list(dict.fromkeys(unfound))  # two answers can say it in the same words
+        issues += _once(found, out)
     issues += fix_here(issues, report)
     if design is not None and report.context is not None:
         from code_intel.review.design import ground_design
@@ -229,11 +251,11 @@ def answer(
 
 
 def as_said(report: Report, claims: list[dict[str, object]], model: str) -> Answer:
-    """Every claim of a model that read the repository itself, in its own order: none graded, moved or left out. One the
-    model calls older than the change says so."""
+    """Every claim of a model that read the repository itself: none is proven, moved or left out. One the model calls older than
+    the change says so."""
     issues = [_plain(raw) for raw in claims]
     for issue, raw in zip(issues, claims, strict=True):
-        issue.severity, issue.why = UNRANKED, OLDER if raw.get("new") is False else ""
+        issue.proof, issue.why = UNRANKED, OLDER if raw.get("new") is False else ""
     return Answer(issues=issues, notes=list(report.notes), model=model, claims=len(claims), read=_read(report))
 
 
@@ -245,38 +267,49 @@ def _plain_answer(report: Report, claims: list[dict[str, Any]], model: str, diff
     """The plain control's answer: the diff-only part of grounding (on a changed line, or near one) and nothing of the
     graph, so the two arms differ by code-intel alone. A claim away from the diff is a note, as in the review."""
     out = Answer(notes=list(report.notes), model=model, claims=len(claims), read=_read(report))
-    for issue in map(_plain, claims):
+    for raw in claims:
+        issue = _plain(raw)
+        if raw.get("new") is False:
+            issue.proof, issue.why = "pre-existing", OLDER
         if diff is None or _on_diff(diff, issue.path, issue.line):
             out.issues.append(issue)
         else:
             out.dropped["not on or near a changed line"] += 1
             out.notes.append(f"not on the change (diff only): {issue.what} ({_place(issue)})")
-    out.issues = _distinct(out.issues, out)  # as in the review: the arms differ by code-intel alone
+    kept = _once(out.issues, out)
+    out.issues, out.pre_existing = [i for i in kept if not i.older], [i for i in kept if i.older]
     return out
 
 
-def _distinct(issues: list[Issue], out: Answer) -> list[Issue]:
-    """*issues* with each repeat folded into the first, the most severe one first. Two draws often word one problem
-    twice, anchored a few lines apart; a repeat becomes a note and is counted, so nothing is dropped unseen."""
-    kept: list[Issue] = []
-    for issue in sorted(issues, key=lambda i: SEVERITIES.index(i.severity)):
-        first = next((k for k in kept if _same_issue(k, issue)), None)
-        if first is None:
-            kept.append(issue)
-            continue
-        out.repeats += 1
-        out.notes.append(f"repeats the issue at {_place(first)}: {issue.what} ({_place(issue)})")
-    return kept
+def _once(issues: list[Issue], out: Answer) -> list[Issue]:
+    """What two answers say in the same words of the same place, once: that much needs no checker."""
+    said: dict[tuple[str, int | None, str, bool, str], Issue] = {}
+    for issue in issues:
+        key = (issue.path, issue.line, issue.side, issue.older, issue.what)
+        out.repeats += key in said
+        said[key] = as_one(said[key], issue) if key in said else issue
+    return list(said.values())
 
 
-def _same_issue(a: Issue, b: Issue) -> bool:
-    """One problem: the same file and symbol, and mostly the same evidence (two places or more, and three quarters
-    of the shorter list)."""
-    if a.path != b.path or _short(a.symbol) != _short(b.symbol):
-        return False
-    pa, pb = ({(c.path, c.line) for c in i.evidence if c.path} for i in (a, b))
-    shared = len(pa & pb)
-    return shared >= 2 and 4 * shared >= 3 * min(len(pa), len(pb))
+def as_one(first: Issue, other: Issue) -> Issue:
+    """Two that report one failure, as the checker says, shown as one: in the words, with the grade and at the place of the graver, of two
+    alike of the better proven, then of the *first*. What the other one says stands in it as well, since either can name a case that the
+    other does not; so does its evidence. The better proof stays."""
+    shown, aside = (other, first) if _worst(other) < _worst(first) else (first, other)
+    fix = f"; fix: {aside.fix}" if aside.fix and shown.fix and aside.fix != shown.fix else ""
+    if fix or (aside.what, _place(aside)) != (shown.what, _place(shown)):
+        shown.also.append(f"{aside.what} ({_place(aside)}, {aside.severity}{fix})")
+    shown.also += aside.also
+    shown.evidence += [c for c in aside.evidence if c not in shown.evidence]
+    if PROOFS.index(aside.proof) < PROOFS.index(shown.proof):
+        shown.proof, shown.why = aside.proof, aside.why
+    shown.fix = shown.fix or aside.fix
+    shown.source = shown.source if shown.source == aside.source else "model+graph"
+    return shown
+
+
+def _worst(i: Issue) -> tuple[int, int]:
+    return SEVERITIES.index(i.severity), PROOFS.index(i.proof)
 
 
 def _on_diff(diff: Diff, path: str, line: int | None) -> bool:
@@ -292,15 +325,15 @@ def _on_diff(diff: Diff, path: str, line: int | None) -> bool:
 
 def _ranked(issues: list[Issue]) -> tuple[list[Issue], list[Issue]]:
     """The change's issues, most severe first, and the pre-existing ones apart (the bugs already there)."""
-    mine = [i for i in issues if i.severity != "pre-existing"]
-    early = [i for i in issues if i.severity == "pre-existing"]
+    mine = [i for i in issues if i.proof != "pre-existing"]
+    early = [i for i in issues if i.proof == "pre-existing"]
     return sorted(mine, key=_rank), early
 
 
 def _rank(i: Issue) -> tuple[int, int, str, int]:
-    """Most severe first (severity from evidence); within a severity, the model's most certain first; a graph finding
+    """Best proven first; within that, the model's most certain first; a graph finding
     (no confidence) counts as certain."""
-    return SEVERITIES.index(i.severity), -(10 if i.confidence is None else i.confidence), i.path, i.line or 0
+    return PROOFS.index(i.proof), -(10 if i.confidence is None else i.confidence), i.path, i.line or 0
 
 
 def _place(i: Issue) -> str:
@@ -352,7 +385,7 @@ def is_flag(i: Issue) -> bool:
     worded: :func:`_graph_issue` makes a finding of a :data:`PROVEN_RULES` rule a blocker and any other a major, and a
     fix site keeps its finding's severity. One predicate, for :meth:`Answer.flags_last` and for any re-ranking that
     measures it."""
-    return i.source == "graph" and i.severity != "blocker"
+    return i.source == "graph" and i.proof != "blocker"
 
 
 def check_issues(report: Report) -> list[Issue]:
@@ -371,6 +404,7 @@ def _graph_issue(f: Finding) -> Issue:
     issue = Issue(
         "blocker" if proof else "major", f.path, f.line, f.title, cites, f.suggestion, qual_of(f.symbol) if f.symbol else "", "graph", why
     )
+    issue.severity, issue.severity_why = of_rule(f.rule)
     issue.fix_at = [f"{e.path}:{e.line}" for e in f.evidence if e.line and not e.in_diff and e.note.startswith("ImportError")]
     issue.side = "LEFT" if f.side == "LEFT" else ""  # a finding on removed code keeps its base line as a base line
     return issue
@@ -395,7 +429,7 @@ def fix_here(issues: list[Issue], report: Report) -> list[Issue]:
             where = Cite("fix", f"where the fix goes for: {issue.what[:160]}", issue.path, issue.line, issue.symbol)
             out.append(
                 Issue(
-                    issue.severity,
+                    issue.proof,
                     path,
                     line,
                     f"Fix here: {issue.what[:200]}",
@@ -405,6 +439,8 @@ def fix_here(issues: list[Issue], report: Report) -> list[Issue]:
                     issue.source,
                     "where the fix goes, proved by code-intel",
                     issue.confidence,
+                    severity=issue.severity,
+                    severity_why=issue.severity_why,
                 )
             )
     return out
@@ -447,13 +483,14 @@ def ground(
             confidence=confidence_of(raw),
             input_claim=raw.get("input_claim"),
             side=verdict.get("side", ""),
+            severity=said(raw.get("severity")),
         )
         issue = facts.grade(issue, verdict["reason"])
         issue.fix_at = facts.fix_sites(issue)
         if facts.unverified(issue):
             issue.why += "; UNVERIFIED: a claim outside the change that cites no code-intel result"
-        if raw.get("new") is False and issue.severity != "blocker":  # the reviewer says the base already had it
-            issue.severity, issue.why = "pre-existing", issue.why + "; the reviewer: the base already had it"
+        if raw.get("new") is False and issue.proof != "blocker":  # the reviewer says the base already had it
+            issue.proof, issue.why = "pre-existing", issue.why + "; the reviewer: the base already had it"
         kept.append(issue)
     return kept, notes, demoted
 
@@ -549,14 +586,14 @@ class Facts:
         return ""
 
     def grade(self, issue: Issue, place: str) -> Issue:
-        """The severity the evidence supports (a model claim is never a blocker on its own word)."""
+        """The proof the evidence gives (a model claim is never a blocker on its own word)."""
         if not self._about_change(issue, place):
-            issue.severity, issue.why = "pre-existing", "away from the change, and names no changed symbol"
+            issue.proof, issue.why = "pre-existing", "away from the change, and names no changed symbol"
         elif proved := list(dict.fromkeys(c.fact for c in issue.evidence if c.proof)):
-            issue.severity, issue.why = "blocker", "proved by code-intel: " + "; ".join(proved[:2])
+            issue.proof, issue.why = "blocker", "proved by code-intel: " + "; ".join(proved[:2])
         elif cited := list(dict.fromkeys(c.fact for c in issue.evidence if c.fact and not c.fact.startswith("[doc:"))):
-            # each fact once; a passage of the project's docs shows intent, not a defect, so it never raises severity
-            issue.severity, issue.why = "major", "cites code-intel: " + "; ".join(cited[:3])
+            # each fact once; a passage of the project's docs shows intent, not a defect, so it is no proof
+            issue.proof, issue.why = "major", "cites code-intel: " + "; ".join(cited[:3])
         elif docs := list(dict.fromkeys(c.fact for c in issue.evidence if c.fact.startswith("[doc:"))):
             issue.why = "cites the project's docs only (intent, not a defect): " + "; ".join(docs[:2])
         else:
@@ -603,6 +640,7 @@ def _plain(raw: dict[str, Any]) -> Issue:
         str(raw.get("fix", "")),
         str(raw.get("symbol", "")),
         why="plain-model control: no code-intel",
+        severity=said(raw.get("severity")),
         confidence=confidence_of(raw),
     )
 
@@ -614,21 +652,6 @@ def confidence_of(raw: dict[str, Any]) -> int | None:
         return max(0, min(10, round(float(v)))) if v is not None and not isinstance(v, bool) else None
     except (TypeError, ValueError):
         return None
-
-
-def _joined(graph: list[Issue], model: list[Issue]) -> list[Issue]:
-    """The graph's issues, each taking the model's clearer sentence, fix and evidence when the model found the same
-    place (same path, same side, within ``_SAME_PLACE`` lines: a base line and a head line of one number are different
-    code), then the model's other issues. The graph's severity stands: it rests on proof or on a rule."""
-    out, rest = list(graph), []
-    for m in model:
-        g = next((g for g in graph if g.path == m.path and g.side == m.side and abs((g.line or 0) - (m.line or 0)) <= _SAME_PLACE), None)
-        if g is None:
-            rest.append(m)
-            continue
-        g.what, g.fix = m.what or g.what, m.fix or g.fix
-        g.evidence, g.source = m.evidence + g.evidence, "model+graph"
-    return out + rest
 
 
 def _reason(reason: str) -> str:
