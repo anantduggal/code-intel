@@ -76,6 +76,8 @@ def _is_layout_around(node: Any, inner: list[Any]) -> bool:
     parent = node.parent
     around = parent.type if parent is not None else ""
     if node.type.startswith("parenthesized_"):
+        if around == "arrow_function" and inner[1].type == "object":  # ``() => ({ a: 1 })`` gives an object, ``() => { a: 1 }`` nothing
+            return False
         return around != "channel_type" and not (around in _GOES_ON and b"?." in node.text)
     if node.type == "tuple_type":  # Rust: ``(u8)`` is no tuple, ``(u8,)`` is one, and so is TypeScript's ``[string]``
         return inner[0].type == "(" and all(c.type != "," for c in inner)

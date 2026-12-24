@@ -506,6 +506,7 @@ SAME = {
         ("sort: { 'a': string };", ["sort: { a: string };"]),
         ("'sort': string;", ["sort: string;"]),
         ("ways = [(n) => n];", ["ways = [n => n]"]),
+        ("ways = [(n) => (n + 1)];", ["ways = [(n) => n + 1];"]),
         ("line = `a ${go('b')}`;", ['line = `a ${go("b")}`']),
         ("runs = [() => { go(); }];", ["runs = [() => { ;go() }]"]),
         (
@@ -538,6 +539,7 @@ OTHER = {
         ("sum = (a + b) * c;", ["sum = a + b * c;"]),
         ("line = `a ${b}`;", ["line = `a  ${b}`;", "line = `a ${c}`;"]),
         ("end = (a?.b).c;", ["end = a?.b.c;"]),
+        ("ways = [() => ({ a: 1 })];", ["ways = [() => { a: 1 }];"]),
         ("end = (a?.b)!.c;", ["end = a?.b!.c;"]),
         ("path = String.raw`\\'a`;", ["path = String.raw`'a`;"]),
         ("text = <p>a{'\\n'}b</p>;", ["text = <p>a\\nb</p>;"]),
