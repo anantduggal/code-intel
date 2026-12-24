@@ -940,6 +940,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- A build of a Python project with tests parses fewer files a second time: whether `@property` or another decorator is a fixture by another name
+  is seen from the text of the file. The graph is the same.
 - **An update after a Python edit reads fewer files again.** The possible links from a call on a base class to the methods of its subclasses are
   derived anew by every update, so an edit of a subclass's file no longer has the calls of all those callers read again.
 - **Your agent asks once who uses a function, and has it all.** The tool `callers` gives every direct user with its lines of code; the limit of 50 is
