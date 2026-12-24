@@ -27,6 +27,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
+from pipeline.agent_guides import folder_purposes
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +95,7 @@ def detect_communities(
     matched_existing: set[str] = set()
 
     # Load AGENTS.md intents
-    intents = _load_agents_intents(repo_path)
+    intents = folder_purposes(repo_path)
 
     # Process Leiden partitions — match against existing or create new. In a content order (by smallest member), not
     # Leiden's output order: labels are disambiguated first come, first served, so a new community must not reorder
@@ -363,46 +364,6 @@ def _label_community(members: list[Node]) -> str:
 
     _used_labels.add(label)
     return label
-
-
-def _load_agents_intents(repo_path: Path) -> dict[str, str]:
-    """Parse first-paragraph intents from AGENTS.md files in the repository.
-
-    Returns:
-        Mapping of directory (relative to repo_path) to intent paragraph text.
-    """
-    intents: dict[str, str] = {}
-    guides = repo_files.named(repo_path, "AGENTS.md")
-    repo_files.look_for_listed(repo_path, "AGENTS.md")
-    for agents_file in guides:
-        try:
-            text = repo_files.read_text(repo_path, agents_file)
-        except OSError:
-            continue
-
-        directory = str(agents_file.parent.relative_to(repo_path))
-        lines = text.splitlines()
-
-        # Skip title line (starts with #) and any blank lines after it
-        para_lines: list[str] = []
-        past_title = False
-        for line in lines:
-            if not past_title:
-                if line.startswith("#"):
-                    past_title = True
-                continue
-            # Skip blank lines between title and first paragraph
-            if not para_lines and not line.strip():
-                continue
-            # Stop at next blank line or heading after collecting paragraph
-            if para_lines and (not line.strip() or line.startswith("##")):
-                break
-            para_lines.append(line.strip())
-
-        if para_lines:
-            intents[directory] = " ".join(para_lines)
-
-    return intents
 
 
 def _build_community_metadata(

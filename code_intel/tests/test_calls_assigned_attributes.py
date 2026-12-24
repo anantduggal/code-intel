@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from code_intel.constants import MAY_RUN
 from code_intel.tests.differential import Repo, run_replay
-from code_intel.tests.graph_fixture import build_python_graph, call_pairs
+from code_intel.tests.graph_fixture import build_python_graph, call_pairs, called_by
 
 LIB = """import typing
 
@@ -65,14 +66,18 @@ UNKNOWN = {
     "a name made of itself": ("one = raw\n        one = one.next()\n        self.x = one", GO, "pass"),
     "an untyped parameter": ("self.x = raw", GO, "pass"),
     "a name that hides the module's": ("ITEM = raw\n        self.x = ITEM", GO, "pass"),
-    "a parameter that hides the module's": ("self.x = box.first()", GO, "self.x = raw.first()"),
-    "unknown in another method": ("self.x = items[0]", GO, "self.x = raw"),
-    "unpacked": ("self.x = items[0]", GO, "self.x, y = raw"),
-    "a loop variable": ("self.x = items[0]", GO, "\n        for self.x in raw: pass"),
-    "a with target": ("self.x = items[0]", GO, "\n        with raw as self.x: pass"),
     "by another name only": ("page = self\n        page.x = box.first()", GO, "pass"),
-    "unknown by another name": ("self.x = items[0]", GO, "\n        page = self\n        again = page\n        again.x = raw"),
-    "set in a function inside": ("self.x = items[0]", GO, "\n        def later(): self.x = raw\n        later()"),
+}
+POSSIBLE = {
+    "a parameter that hides the module's": ("self.x = box.first()", "self.x = raw.first()", ["Item.go"]),
+    "unknown in another method": ("self.x = items[0]", "self.x = raw", ["Item.go"]),
+    "a new one, and unknown in another method": ("self.x = Item()", "self.x = raw", ["Item.go"]),
+    "unpacked": ("self.x = items[0]", "self.x, y = raw", ["Item.go"]),
+    "a loop variable": ("self.x = items[0]", "\n        for self.x in raw: pass", ["Item.go"]),
+    "a with target": ("self.x = items[0]", "\n        with raw as self.x: pass", ["Item.go"]),
+    "unknown by another name": ("self.x = items[0]", "\n        page = self\n        again = page\n        again.x = raw", ["Item.go"]),
+    "set in a function inside": ("self.x = items[0]", "\n        def later(): self.x = raw\n        later()", ["Item.go"]),
+    "one of two classes": ("self.x = box.first()", "self.x = Other()", ["Item.go", "Other.go"]),
 }
 
 
@@ -88,16 +93,16 @@ def test_an_attribute_has_the_type_of_what_is_assigned(tmp_path, body, use):
 
 
 @pytest.mark.parametrize(("body", "use", "other"), UNKNOWN.values(), ids=UNKNOWN)
-def test_an_attribute_that_may_hold_something_else_has_none(tmp_path, body, use, other):
+def test_an_attribute_that_holds_only_what_nobody_can_type_has_none(tmp_path, body, use, other):
     assert _called(tmp_path, body, use, other) == set()
 
 
-def test_an_attribute_that_holds_one_of_two_classes_may_call_either(tmp_path):
-    app = CLASS.format(body="self.x = box.first()", use=GO, other="self.x = Other()")
+@pytest.mark.parametrize(("body", "other", "called"), POSSIBLE.values(), ids=POSSIBLE)
+def test_an_attribute_that_may_hold_something_else_may_call_each_that_is_known(tmp_path, body, other, called):
+    app = CLASS.format(body=body, use=GO, other=other)
     graph = build_python_graph(tmp_path / "repo", {"lib.py": LIB, "app.py": app}, dead_code=False)
-    found = {e.target_id.split(":")[1]: e.confidence for e in graph.iter_edges() if e.type.value == "CALLS" and "Page.use" in e.source_id}
-    assert set(found) == {"Item.go", "Other.go"}
-    assert max(found.values()) < 0.7
+    found = called_by(graph, "app.py:Page.use:Method")
+    assert found == {f"lib.py:{name}:Method": [MAY_RUN] for name in called}
 
 
 @pytest.mark.parametrize(

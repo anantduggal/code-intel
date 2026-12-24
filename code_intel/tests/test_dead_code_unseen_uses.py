@@ -25,6 +25,48 @@ BY_SOCKET = ("shop/cli.py:Tunnel._decref_socketios:Method", "socket.py")
 OWN_BASE = "import threading\n\nfrom shop.base import Base\n\n\nclass Quiet(Base):\n    def run(self):\n        return threading.active_count()\n\n\nQuiet()\n"
 STORE = "from shop.table import TABLE\n\n\nclass Store:\n    def run(self):\n        return self.{how}\n\n    def _load(self):\n        return 1\n\n    def by_name(self, name):\n        return TABLE[name](self)\n\n\ndef _line():\n    return 1\n\n\ndef main():\n    return Store().run()\n"
 
+IN_CORE = "import functools\nfrom typing import cast\n\nfrom tool import keep, on\n\nREG = []\n\n\n"
+_INNER = "def inner(*args):\n        return fn(*args)\n\n    return inner\n"
+# A decorator of the project that may give the def into other hands: (its code, how it is written above the def)
+KEEPING = {
+    "gives it to a helper": ("def add(fn):\n    REG.insert(0, fn)\n\n\ndef x(fn):\n    add(fn)\n    return fn\n", "@x"),
+    "marks it": ("def x(fn):\n    fn.is_task = True\n    return fn\n", "@x"),
+    "gives it to a library": ("def x(fn):\n    return on('paid')(fn)\n", "@x"),
+    "makes an object of it": (
+        "class Task:\n    def __init__(self, fn):\n        self.fn = fn\n\n\ndef x(fn):\n    return Task(fn)\n",
+        "@x",
+    ),
+    "is a class": ("class x:\n    def __init__(self, fn):\n        self.fn = fn\n        REG.insert(0, self)\n", "@x"),
+    "is a variable": ("def add(kind, fn):\n    keep(fn)\n    return fn\n\n\nx = functools.partial(add, 'a')\n", "@x"),
+    "a factory that calls what it is given": (
+        "def x(on=REG.append):\n    def around(fn):\n        return on(fn) or fn\n\n    return around\n",
+        "@x()",
+    ),
+    "a default of the inner def": (f"def x(fn):\n    {_INNER.replace('*args)', '*args, _k=keep(fn))', 1)}", "@x"),
+    "a type of the inner def": (f"def x(fn):\n    {_INNER.replace('*args)', '*args: keep(fn))', 1)}", "@x"),
+    "a second decorator on the inner def": (f"def x(fn):\n    @keep\n    @functools.wraps(fn)\n    {_INNER}", "@x"),
+    "a wraps of the project": (f"def wraps(fn):\n    keep(fn)\n    return lambda w: w\n\n\ndef x(fn):\n    @wraps(fn)\n    {_INNER}", "@x"),
+    "a name that is bound twice": ("def x(fn):\n    return fn\n\n\nx = keep\n", "@x"),
+    "an own one where the library is missing": (
+        "try:\n    from tool import x\nexcept ImportError:\n\n    def x(fn):\n        return fn\n",
+        "@x",
+    ),
+    "something of what it makes": ("def x(size):\n    def around(fn):\n        return fn\n\n    return around\n", "@x(1).y"),
+}
+WRAPPING = {
+    "bare": (f"def x(fn):\n    {_INNER}", "@x"),
+    "with wraps": (f"def x(fn):\n    @functools.wraps(fn)\n    {_INNER}", "@x"),
+    "async, typed, with a text": (
+        "def x(fn: 'F') -> 'F':\n    'Times it.'\n\n    @functools.wraps(fn)\n    async def inner(*args: int, **more: dict[str, int]) -> int:\n"
+        "        return await fn(*args, **more)\n\n    return cast('F', inner)\n",
+        "@x",
+    ),
+    "a factory": (
+        "def x(size=1):\n    def around(fn):\n        @functools.wraps(fn)\n        def inner(*args):\n            return fn(*args, size)\n\n"
+        "        return inner\n\n    return around\n",
+        "@x(size=3)",
+    ),
+}
 SUSPECTED = {
     "a decorator of a library": (
         {"noxfile.py": "import nox\n\n\n@nox.session\ndef lint(session):\n    return 1\n"},
@@ -40,6 +82,60 @@ SUSPECTED = {
         {"shop/end.py": "import atexit\n\n\n@atexit.register\ndef _bye():\n    return 1\n"},
         "shop/end.py:_bye:Function",
         "@atexit.register",
+    ),
+    "partial, which gives it to another": (
+        {
+            "shop/a.py": "import functools\n\n\ndef on(kind, fn):\n    return kind, fn\n\n\n@functools.partial(on, 'paid')\ndef _send():\n    return 1\n"
+        },
+        "shop/a.py:_send:Function",
+        "@functools.partial",
+    ),
+    "a member of an enum": (
+        {
+            "shop/a.py": "import enum\n\n\nclass Step(enum.Enum):\n    @enum.member\n    def _pay():\n        return 1\n\n\nprint([s.value() for s in Step])\n"
+        },
+        "shop/a.py:Step._pay:Method",
+        "@enum.member",
+    ),
+    "a method of a class that a library has": (
+        {"shop/a.py": "import tool\n\n\n@tool.plugin\nclass Audit:\n    def run(self):\n        return 1\n"},
+        "shop/a.py:Audit.run:Method",
+        "a member of Audit, which is handed to @tool.plugin",
+    ),
+    "a method of a class that a decorator of the project has": (
+        {
+            "shop/a.py": "ALL = {}\n\n\ndef add(cls):\n    ALL.update({cls.__name__: cls})\n    return cls\n\n\n@add\nclass Audit:\n    def run(self):\n        return 1\n"
+        },
+        "shop/a.py:Audit.run:Method",
+        "a member of Audit, which is handed to @add (shop/a.py:4)",
+    ),
+    "a method that such a class inherits": (
+        {
+            "shop/base.py": "class Base:\n    def run(self):\n        return 1\n",
+            "shop/a.py": "import tool\nfrom shop.base import Base\n\n\n@tool.plugin\nclass Audit(Base):\n    pass\n",
+        },
+        "shop/base.py:Base.run:Method",
+        "a member of Audit, which is handed to @tool.plugin",
+    ),
+    "a method of a class in such a class": (
+        {"shop/a.py": "import tool\n\n\n@tool.plugin\nclass Audit:\n    class Admin:\n        def run(self):\n            return 1\n"},
+        "shop/a.py:Audit.Admin.run:Method",
+        "a member of Audit, which is handed to @tool.plugin",
+    ),
+    "the class of a method that a library has": (
+        {"shop/a.py": "import tool\n\n\nclass Audit:\n    @staticmethod\n    @tool.task\n    def run():\n        return 1\n"},
+        "shop/a.py:Audit:Class",
+        "the class of run, which is handed to @tool.task",
+    ),
+    "one of Python's own that calls it": (
+        {"shop/a.py": "import operator\n\n\n@operator.call\ndef _start():\n    return 1\n"},
+        "shop/a.py:_start:Function",
+        "@operator.call",
+    ),
+    "one that getattr finds": (
+        {"shop/a.py": "import tool\n\n\n@getattr(tool, 'task')\ndef _start():\n    return 1\n"},
+        "shop/a.py:_start:Function",
+        "@getattr",
     ),
     "used only by such a one": (
         {
@@ -202,6 +298,74 @@ def test_what_may_be_used_without_showing_it_is_suspected(tmp_path: Path, files:
     assert why in meta["dead_reason"]
 
 
+def _decorated(code: str, line: str) -> dict[str, str]:
+    return APP | {"shop/core.py": IN_CORE + code, "shop/a.py": f"from shop.core import x\n\n\n{line}\ndef _paid():\n    return 1\n"}
+
+
+@pytest.mark.parametrize(("code", "line"), KEEPING.values(), ids=KEEPING)
+def test_a_decorator_of_the_project_that_may_do_more_than_wrap_is_a_use(tmp_path: Path, code: str, line: str) -> None:
+    assert _status(build_python_graph(tmp_path, _decorated(code, line)), "shop/a.py:_paid:Function") != "dead"
+
+
+PURE, FAST = "def timed(fn):\n    return fn\n", "from tool import keep\n\n\ndef timed(fn):\n    return keep(fn)\n"
+#: Which of two a name is, another file or a missing library decides: (the file of the def, what stands in shop/__init__.py)
+PASSED_ON = {
+    "by a package": (
+        "from shop import timed\n@timed\n",
+        "try:\n    from .fast import timed\nexcept ImportError:\n    from .pure import timed\n",
+    ),
+    "by a package that wraps it": (
+        "from shop import timed\n@timed\n",
+        "from .pure import timed\nfrom tool import keep\n\ntimed = keep(timed)\n",
+    ),
+    "by the file itself, as a module": (
+        "try:\n    from shop import fast as deco\nexcept ImportError:\n    from shop import pure as deco\n@deco.timed\n",
+        "",
+    ),
+    "by another file of the same name": ("from .jobs.pure import timed\n@timed\n", ""),
+    "by the package, which names another file so": ("from shop import pure\n@pure.timed\n", "from . import fast as pure\n"),
+    "a stand-in for a library": ("try:\n    import tool\nexcept ImportError:\n    from shop import pure as tool\n@tool.timed\n", ""),
+    "one beside it, or Python's": (
+        "try:\n    from .fast import timed as cache\nexcept ImportError:\n    from functools import cache\n@cache\n",
+        "",
+    ),
+    "a star import over a builtin": ("from .fast import *\n@staticmethod\n", ""),
+}
+
+
+@pytest.mark.parametrize(("above", "package"), PASSED_ON.values(), ids=PASSED_ON)
+def test_a_decorator_that_may_be_another_one_is_a_use(tmp_path: Path, above: str, package: str) -> None:
+    jobs = "try:\n    from ..fast import timed\nexcept ImportError:\n    from ..pure import timed\n"
+    files = {
+        "shop/__init__.py": package,
+        "shop/jobs/__init__.py": "",
+        "shop/jobs/pure.py": jobs,
+        "shop/pure.py": PURE,
+        "shop/fast.py": FAST,
+        "shop/a.py": f"{above}def _paid():\n    return 1\n",
+    }
+    assert _status(build_python_graph(tmp_path, APP | files), "shop/a.py:_paid:Function") != "dead"
+
+
+@pytest.mark.parametrize(
+    "line", ["from shop.pure import timed", "from .pure import timed", "from shop import pure", "from . import pure as p"]
+)
+def test_a_plain_decorator_that_is_named_where_it_stands_keeps_nothing(tmp_path: Path, line: str) -> None:
+    written = f"{line.split()[-1]}.timed" if not line.endswith("timed") else "timed"
+    files = {"shop/pure.py": PURE, "shop/a.py": f"{line}\n\n\n@{written}\ndef _paid():\n    return 1\n"}
+    assert _status(build_python_graph(tmp_path, APP | files), "shop/a.py:_paid:Function") == "dead"
+
+
+@pytest.mark.parametrize(("code", "line"), WRAPPING.values(), ids=WRAPPING)
+def test_a_decorator_of_the_project_that_only_wraps_is_none(tmp_path: Path, code: str, line: str) -> None:
+    assert _status(build_python_graph(tmp_path, _decorated(code, line)), "shop/a.py:_paid:Function") == "dead"
+
+
+def test_the_reason_says_where_the_decorator_stands(tmp_path: Path) -> None:
+    meta = _meta(build_python_graph(tmp_path, _decorated(*KEEPING["marks it"])), "shop/a.py:_paid:Function")
+    assert "handed to @x (shop/core.py:9), which may do more than wrap it" in meta["dead_reason"]
+
+
 @pytest.mark.parametrize(("files", "symbol"), DEAD.values(), ids=DEAD)
 def test_what_cannot_be_used_is_dead(tmp_path: Path, files: dict[str, str], symbol: str) -> None:
     assert _status(build_python_graph(tmp_path, APP | files), symbol) == "dead"
@@ -286,7 +450,7 @@ def test_a_name_that_leads_back_to_itself_ends_no_build(tmp_path: Path, body: st
     tracemalloc.start()
     began = time.process_time()
     methods = {node.id: node for node in graph.iter_nodes() if node.id in asked}
-    found = unseen_uses(graph, methods, tmp_path, lambda _: False)
+    found = unseen_uses(graph, methods, tmp_path)
     seconds, (_, most) = time.process_time() - began, tracemalloc.get_traced_memory()
     tracemalloc.stop()
     assert found.keys() == {"shop/cli.py:Node._decref_socketios:Method"}

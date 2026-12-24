@@ -12,6 +12,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 |---|---|
 | `File`, `Folder` | the repository tree (tracked files only) |
 | `Function`, `Method`, `Class`, `Constant` | definitions, in every language a plug-in covers |
+| `Field` | what a class keeps under a name: declared in its body, or first set by `self.x = ...` in a method. Python, where a type checker is asked (`CODE_INTEL_CHECKER`, [configuration](configuration.md)) |
 | `Interface`, `TypeAlias`, `Enum` | type definitions |
 | `Component`, `Hook` | React components and hooks (TS/TSX) |
 | `ExternalModule` | a package imported from outside the repository |
@@ -27,6 +28,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 | `CALLS` | caller → callee, with a resolution tier and the call line |
 | `EXTENDS`, `IMPLEMENTS` | subclass → base; class → protocol or interface |
 | `USES_TYPE` | symbol → type used in its annotations |
+| `READS`, `WRITES` | who takes the value of a field, and who sets a field or a constant, with every line and the value as written. Search, callers, impact and dead code leave them and `Field` out |
 | `ROUTES_TO` | endpoint → handler |
 | `MEMBER_OF`, `STEP_IN_PROCESS` | symbol → community; symbol → process |
 | `COUPLED_WITH` | files that change together in git history |

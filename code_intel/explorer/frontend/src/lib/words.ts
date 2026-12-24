@@ -27,11 +27,13 @@ export function hangsOn(d: Drawing): string {
     const none = d.one.tests ? `Only tests are known to use it, ${n(d.one.tests)} of them.` : led ? "" : "No user of it was found.";
     return [users.length ? `${users.join(", ")}.` : none, led, d.one.uses && `It uses ${n(d.one.uses)}.`].filter(Boolean).join(" ");
   }
-  if (d.base) return `${n(d.base.by)} of them use ${d.base.file.startsWith(d.top) ? d.base.file.slice(d.top.length) : d.base.file}.`;
+  if (d.base) return `${n(d.base.by)} of them use ${d.base.name.startsWith(d.top) ? d.base.name.slice(d.top.length) : d.base.name}.`;
   if (d.links.length === 0) return d.rows.length > 1 ? "No link between them was found." : "";
-  if (d.links.length === 1) return `${d.rows[d.links[0][0]].label} uses ${d.rows[d.links[0][1]].label}.`;
+  const links = d.links.filter(([a, b]) => !d.rows[a].rest && !d.rows[b].rest); // "275 more" is nobody's name
+  if (links.length === 0) return "";
+  if (links.length === 1) return `${d.rows[links[0][0]].label} uses ${d.rows[links[0][1]].label}.`;
   const most = (end: 0 | 1) => {
-    const k = d.rows.map((_, i) => d.links.filter((l) => l[end] === i).length);
+    const k = d.rows.map((_, i) => links.filter((l) => l[end] === i).length);
     const row = k.indexOf(Math.max(...k));
     return { row: d.rows[row].label, k: k[row] };
   };

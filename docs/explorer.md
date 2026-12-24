@@ -27,11 +27,12 @@ page says "may", counts it apart and leaves it black: "12 can break; 3 more may"
 tool (confidence 0.7). Where no user was found, the page says that and, as `impact` does, which calls no graph sees.
 
 The rows are functions and classes with their code while there are a few, functions and classes by name up to 17, else files, else
-folders: the largest are opened as long as 17 rows are enough, and folders with less than 1 % of the code share a row. An opened
-part has at most 300 rows; the others stand together in one, "250 more", which opens to them. A file without a function is a row,
-too, if something hangs on it: a script, or a list of constants. Tests are
-not drawn among the code; the line below the drawing opens them. A graph without a function or class says what the build looked
-at and why nothing came of it.
+folders: the largest are opened as long as 17 rows are enough, and folders with less than 1 % of the code share a row. If files
+leave rows free, their functions take them: from the largest file first, the most used ones and those that use the most. The row of
+the file, "275 more in agent.py", opens to the others. An opened part has at most 300 rows; the others stand together in one, "250
+more", which opens to them. A file without a function is a row, too, if something hangs on it: a script, or a list of constants.
+Tests are not drawn among the code; the line below the drawing opens them. A graph without a function or class says what the
+build looked at and why nothing came of it.
 
 ## What you can do
 

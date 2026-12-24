@@ -11,8 +11,8 @@ import functools
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, NamedTuple
 
 from tree_sitter import Language, Parser, Query, QueryCursor, Tree
 from tree_sitter import Node as SyntaxNode
@@ -25,7 +25,8 @@ from pipeline.references import NAMED, declares, is_script, names_read, places_o
 from pipeline.source import read_source
 from pipeline.symbol_names import DefinitionIds, by_turn
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_file_walker import _TS_EXTENSIONS
+from pipeline.ts_components import Code, code_of
+from pipeline.ts_file_walker import _TS_EXTENSIONS, TS_ONLY_EXTENSIONS
 from pipeline.ts_files import frontend_files
 from pipeline.ts_recover import parse_ts
 from pipeline.ts_scopes import FUNCTIONS, in_one_case_only, is_rebound, parameters
@@ -37,9 +38,33 @@ _TS_GRAMMAR_EXTENSIONS = frozenset({".ts", ".mts", ".cts"})
 TSX_LANGUAGE = Language(language_tsx())
 TS_LANGUAGE = Language(language_typescript())
 
-# The last parse of each file in this process (graph path -> (source bytes, tree)): the call tracer reuses a tree
-# whose source is unchanged instead of parsing the file again.
-PARSED: dict[str, tuple[bytes, Any]] = {}
+
+class Parsed(NamedTuple):
+    source: bytes  # what the tree is of: the file, or the code of a component file
+    tree: Tree
+    typed: bool  # TypeScript, not JavaScript
+    code: Code | None  # of a component file
+
+
+# The last parse of each file in this process, by graph path: the call tracer reuses a tree whose source is unchanged
+# instead of parsing the file again.
+PARSED: dict[str, Parsed] = {}
+
+
+@functools.cache
+def _parser(language: Language) -> Parser:
+    return Parser(language)
+
+
+def parse_file(path: str, source: bytes) -> Parsed:
+    """A TypeScript or JavaScript file, or the code of a component file, by the grammar that it is written in."""
+    code = code_of(path, source)
+    suffix = Path(path).suffix
+    plain = suffix in _TS_GRAMMAR_EXTENSIONS if code is None else code.language == "ts"
+    typed = suffix in TS_ONLY_EXTENSIONS if code is None else code.language != "js"
+    text = source if code is None else code.source
+    return Parsed(text, parse_ts(_parser(TS_LANGUAGE if plain else TSX_LANGUAGE), text), typed, code)
+
 
 # ALL_CAPS constant name regex (same as Python parser)
 _CONSTANT_RE = re.compile(r"^[A-Z][A-Z0-9_]+$")
@@ -207,7 +232,7 @@ def parse_ts_repo(
     walk_ts_repo), parses each .ts/.tsx file via tree-sitter-typescript,
     extracts symbols, adds nodes + DEFINES edges, and builds a SymbolTable.
 
-    Uses two grammars: TSX for .tsx files, TypeScript for .ts files.
+    Uses two grammars: TSX for .tsx files, TypeScript for .ts files; a component file has that of its script.
 
     Args:
         graph: KnowledgeGraph pre-populated with frontend/ File/Folder nodes.
@@ -219,8 +244,6 @@ def parse_ts_repo(
         Tuple of (enriched KnowledgeGraph, SymbolTable).
     """
     symbol_table = SymbolTable()
-    tsx_parser = Parser(TSX_LANGUAGE)
-    ts_parser_obj = Parser(TS_LANGUAGE)
 
     for node in frontend_files(graph, changed_files):
         file_path = node.file_path
@@ -234,9 +257,8 @@ def parse_ts_repo(
         except OSError:
             continue
 
-        parser = ts_parser_obj if real_path.suffix in _TS_GRAMMAR_EXTENSIONS else tsx_parser
-        tree = parse_ts(parser, source)
-        PARSED[file_path] = (source, tree)
+        PARSED[file_path] = parsed = parse_file(file_path, source)
+        source, tree = parsed.source, parsed.tree
 
         found = found_in(tree)
         _update_file_metadata(node, tree, source, found)
@@ -244,9 +266,13 @@ def parse_ts_repo(
         own: dict[str, bool] = {}
         for sym_node in symbol_nodes:
             own[sym_node.name] = own.get(sym_node.name, False) or sym_node.id != f"{file_path}:{sym_node.name}:{sym_node.kind}"
-        facts = {"name_reads": names_read(tree, source, own, found), "shared_lines": shared_lines(tree.root_node), "script": is_script(tree.root_node)}
+        facts = {"name_reads": names_read(tree, source, own, found), "shared_lines": shared_lines(tree.root_node), "script": parsed.code is None and is_script(tree.root_node)}
         kept = {key: held for key, held in (node.metadata or {}).items() if key not in facts}
         node.metadata = {**kept, **{key: held for key, held in facts.items() if held or key == "name_reads"}}
+        if parsed.code is not None:
+            component = _component(file_path, parsed.code)
+            symbol_nodes.append(component)
+            defines_edges.append(Edge(source_id=node.id, target_id=component.id, type=EdgeType.DEFINES))
 
         for sym_node in symbol_nodes:
             if node.is_test:  # a test file's definitions are tests: dead code keeps them, impact lists them apart
@@ -270,6 +296,16 @@ def found_in(tree: Tree) -> _Found:
 @functools.cache
 def _file_query(language: Language) -> Query:
     return Query(language, " ".join((_NESTED, _LOADS, *NAMED)))
+
+
+def _component(file_path: str, code: Code) -> Node:
+    """The component that a Vue or Svelte file is, by the name of the file. All of the file is its code."""
+    name = PurePosixPath(file_path).stem
+    return Node(
+        id=f"{file_path}:{name}:{NodeKind.COMPONENT}", kind=NodeKind.COMPONENT, name=name, file_path=file_path,
+        start_line=1, end_line=max(1, len(code.file.splitlines())),
+        metadata={"exported": True, "default_export": True, "repo": "fe", "whole_file": True},
+    )  # fmt: skip
 
 
 def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found) -> None:

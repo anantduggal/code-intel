@@ -43,7 +43,10 @@ def syntax_error(path: Path) -> int | None:
 
 
 def place(path: str, mounted: Mapping[str, Path]) -> Path:
-    """Where the file of a graph path lies. ``mounted``: each repository by the beginning that its files have in the graph."""
+    """Where the file of a graph path lies. ``mounted``: each repository by the beginning that its files have in the graph. A folder outside
+    of all of them, as of a Go module that was downloaded, has a whole path."""
+    if os.path.isabs(path):
+        return Path(path)
     mount = max((mount for mount in mounted if path.startswith(mount)), key=len)
     return mounted[mount] / path.removeprefix(mount)
 

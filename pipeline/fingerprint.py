@@ -16,6 +16,7 @@ Phase 44 (v1.3 Self-Healing Graph): Foundation for incremental builds.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import os
 import subprocess
@@ -30,7 +31,7 @@ from pipeline.file_walker import DEFAULT_EXTENSIONS, is_walked, suffix
 from pipeline.git_head import damaged_branch
 from pipeline.languages import all_extensions, load_plugins
 from pipeline.repo_files import RepoReads, folded
-from pipeline.scan import ScanContext, leads_out
+from pipeline.scan import ScanContext, Scanner, leads_out
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import is_ts_path
 
@@ -66,6 +67,8 @@ class BuildManifest:
     silent: list[str] = field(default_factory=list)
     # The Python files that had a syntax error, by graph path: read as an earlier build read them, or not at all.
     as_before: list[str] = field(default_factory=list)
+    # Digest of the names that git gave to the build (:func:`listed`). None where the build did not keep it.
+    listed: str | None = None
     # Files left out per pattern, by repo side ("be"/"fe").
     excluded: dict[str, dict[str, int]] = field(default_factory=dict)
     # Digest of the build's non-git inputs (tool version, config file, patterns, frontend, disabled
@@ -220,6 +223,12 @@ def _is_ts_source(path: str) -> bool:
 # ---------------------------------------------------------------------------
 # High-level API
 # ---------------------------------------------------------------------------
+
+
+def listed(scanner: Scanner, roots: Iterable[Path]) -> str:
+    """A digest of the names that git gave for these repositories, and of those that it ignores."""
+    names = {str(root.resolve()): (sorted(scanner.files(root)), sorted(scanner.ignored(root))) for root in roots if root.is_dir()}
+    return hashlib.sha256(json.dumps(names, sort_keys=True).encode()).hexdigest()
 
 
 def source_states(

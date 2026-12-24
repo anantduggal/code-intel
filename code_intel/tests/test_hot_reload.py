@@ -12,7 +12,9 @@ from click.testing import CliRunner
 
 from code_intel.freshness.revisions import RevisionStore, resolve_graph
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState
+from code_intel.tests.conftest import watchers_end
 from code_intel.tests.differential import INITIAL_FILES, Repo
+from code_intel.tests.mcp_fixture import build_mcp_db
 
 
 def _follower(mcp: object) -> GraphFollower:
@@ -131,6 +133,17 @@ def test_a_published_revision_is_loaded_before_any_request_asks_for_it(tmp_path:
     stop.set()
     assert follower.get().rev == rev and len(loads.seen) == 2  # the first request finds it loaded
     assert loads.seen[1][0] == rev and loads.seen[1][2].startswith("graph-watch")
+
+
+def test_no_watcher_outlives_the_test_that_made_its_server(tmp_path: Path) -> None:
+    from code_intel.explorer.app import create_mcp_server
+
+    before = set(threading.enumerate())
+    with watchers_end():  # as around each test and each module
+        server = create_mcp_server(build_mcp_db(tmp_path))
+        (watcher,) = set(threading.enumerate()) - before
+        assert watcher.name.startswith("graph-watch")
+    assert not watcher.is_alive() and _follower(server).reloads == 0  # the server is still held, so nothing else ended it
 
 
 def test_a_stopped_watcher_leaves_reloading_to_requests(tmp_path: Path) -> None:

@@ -26,9 +26,14 @@ does not show. When there can be one, it is **suspected**, and `dead_reason` say
    names of a Go package and what an entry of an npm package exports are to follow.
 3. **For Python the uses are read** from the code that would hide them (`pipeline/unseen_uses.py`): the decorator, the
    call that an object of the class is handed to, the place of the file. The argument is followed to the class that it
-   holds, and a call that leads into the repository hides nothing. Python's own modules are read for it, so there is no
-   list of their names: whether `functools.wraps` keeps a function, and whether `socket` calls `_decref_socketios`,
-   stands in their source.
+   holds, and a call that leads into the repository hides nothing. Whether `socket` calls `_decref_socketios` stands in
+   Python's own source, which is read for it.
+   - A decorator hides no use only when it is known to do no more than wrap. Of Python's own those are listed by the Library
+     Reference: the source of `operator.call` or `functools.partial` does not say by its form that they hand a def on.
+   - One of the repository does so in one plain form: its body is a `return` of the def, or of an inner def that is bare or
+     has `@functools.wraps(f)`, or it is a factory of such a one. It counts only where the file names it from the module that defines it.
+     What another one does with the def, or a name that a third file passes on, is not followed: there are too many ways.
+   - Who has a class has its members, inherited ones too, and who has a member may have come by its class.
 4. **What only such a symbol uses** is suspected as well, and its reason names that symbol.
 5. An import that nothing reads, marked `# noqa: F401`, is a use: others take the name from there. One without the mark
    is none, but the evidence names it, since the file no longer loads without the symbol.
@@ -54,6 +59,9 @@ does not show. When there can be one, it is **suspected**, and `dead_reason` say
 - Dead code looks into the source of files that hold a candidate: a build of pytest takes 6.6 s of CPU instead of 6.0,
   one of rich as long as before (lab).
 - A decorator, or a class, of a library that is not Python's own cannot be read yet. What it takes is suspected.
+- So is an unused def under any other wrapper of the repository: one with a line of its own beside the inner def (a memo's
+  `cache = {}`, a name for the log), a class, a context manager, one that works with and without arguments, or one that is
+  imported through a package's `__init__`.
 
 ## Evidence
 

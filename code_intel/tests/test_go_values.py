@@ -16,7 +16,7 @@ def _references(graph) -> list[tuple[str, str, int, float]]:
     return [
         (e.source_id.rsplit(":", 1)[0], e.target_id.rsplit(":", 1)[0], e.metadata["call_line"], e.confidence)
         for e in graph.added
-        if e.type == EdgeType.REFERENCES
+        if e.type == EdgeType.REFERENCES and not e.target_id.endswith(":Constant")  # who reads a variable: test_go_fields.py
     ]
 
 
