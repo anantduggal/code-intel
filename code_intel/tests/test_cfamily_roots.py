@@ -13,6 +13,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.tests.graph_fixture import write_repo
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
 FILES = {
     "Makefile": "all:\n\tcc -o server app/*.c\n",
@@ -130,7 +131,7 @@ FILES = {
 
 def _commit(repo) -> None:
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
-    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=repo, check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull})
+    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=repo, check=True, env={**os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS})
 
 
 @pytest.fixture(scope="module")

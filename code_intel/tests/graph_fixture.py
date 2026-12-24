@@ -17,8 +17,9 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.pr.change_impact import Change
 from code_intel.pr.diff import symbols_in_files
 from code_intel.pr.removed import RemovedImpact
+from code_intel.tests.hermetic_git import GIT_SETTINGS
 
-_GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+_GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": GIT_SETTINGS, "GIT_CONFIG_NOSYSTEM": "1"}
 
 
 def whole_files(adapter: GraphStore, paths: list[str]) -> Change:
@@ -58,7 +59,7 @@ def build_graph(root: Path, files: dict[str, str]) -> KnowledgeGraph:
     repo = write_repo(root / "repo", files)
     commit = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "init"]
     subprocess.run(commit, cwd=repo, check=True, env=_GIT_ENV)
-    result = CliRunner(env={"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}).invoke(
+    result = CliRunner(env={"GIT_CONFIG_GLOBAL": GIT_SETTINGS, "GIT_CONFIG_NOSYSTEM": "1"}).invoke(
         cli, ["build", "--repo", str(repo), "--db", str(root / "out" / "graph.db")]
     )
     assert result.exit_code == 0, result.output
@@ -80,7 +81,7 @@ def build_python_graph(root: Path, files: dict[str, str], *, dead_code: bool = T
 
     write_repo(root, files)
     old = {k: os.environ.get(k) for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")}
-    os.environ["GIT_CONFIG_GLOBAL"], os.environ["GIT_CONFIG_NOSYSTEM"] = os.devnull, "1"
+    os.environ["GIT_CONFIG_GLOBAL"], os.environ["GIT_CONFIG_NOSYSTEM"] = GIT_SETTINGS, "1"
     try:
         graph = walk_repo(root)
         graph, symbol_table = parse_repo(graph, root)

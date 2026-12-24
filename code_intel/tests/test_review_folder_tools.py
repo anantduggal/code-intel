@@ -14,6 +14,7 @@ from code_intel.review import backend
 from code_intel.review import folder_tools as ft
 from code_intel.review.linemap import git_diff
 from code_intel.review.snapshot import WORKTREE
+from code_intel.tests.hermetic_git import own_settings
 
 SHOP = {
     "shop/cart.py": "def total(items):\n    return sum(items)\n",
@@ -263,7 +264,7 @@ def test_a_repository_of_another_user_that_git_is_told_to_trust_is_read(tmp_path
     repo = git_repo("theirs")
     repo.write("a.py", "a = 1\n")
     sha = repo.commit("start")
-    (tmp_path / "gitconfig").write_text(f"[safe]\n\tdirectory = {repo.path}\n")
+    (tmp_path / "gitconfig").write_text(own_settings(f"[safe]\n\tdirectory = {repo.path}\n"))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
     head = backend.head_of(repo.path, sha, tmp_path / "new")

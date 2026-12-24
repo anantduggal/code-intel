@@ -30,6 +30,7 @@ from code_intel.freshness.revisions import graph_dir, resolve_graph
 from code_intel.git_settings import for_reading
 from code_intel.skills import sites
 from code_intel.tests.differential import Repo, build
+from code_intel.tests.hermetic_git import own_settings
 from pipeline import file_state
 from pipeline.git_head import worktree_status
 
@@ -40,7 +41,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Repo:
         (tmp_path / folder / "git").mkdir(parents=True)
         monkeypatch.setenv(name, str(tmp_path / folder))
     monkeypatch.delenv("GIT_CONFIG_GLOBAL")  # the user's own settings count here
-    (tmp_path / "home/.gitconfig").write_text("[user]\n\tname = t\n\temail = t@example.com\n[include]\n\tpath = more\n")
+    (tmp_path / "home/.gitconfig").write_text(own_settings("[user]\n\tname = t\n\temail = t@example.com\n[include]\n\tpath = more\n"))
     (tmp_path / "home/dotfiles").write_text("nothing\n")
     repo = Repo(tmp_path / "repo")
     repo.write(".gitignore", ".code-intel/\nout/\n*.log\n")
