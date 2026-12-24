@@ -1748,7 +1748,7 @@ class CallTracer:
             self._bind_wrapped(kids, ty.arg(1) if name == "Err" else ty.arg(0), src, frame, depth, saved)
             return
         fields, owner = self.pattern_fields(head, ty, src, frame)
-        for i, c in enumerate(kids):
+        for i, c in _by_place([c for c in pat.children if c != head], len(fields) if fields else None):
             text = fields.get(str(i)) if fields else None
             self.bind(c, self.member_ty(text, owner), src, frame, depth + 1, saved)
 
@@ -1758,9 +1758,9 @@ class CallTracer:
             self.bind(c, inner if len(kids) == 1 else None, src, frame, depth + 1, saved)
 
     def _bind_tuple(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
-        kids = pat.named_children
-        for i, c in enumerate(kids):
-            self.bind(c, ty.arg(i) if ty is not None and ty.kind == "tuple" else None, src, frame, depth + 1, saved)
+        whole = ty if ty is not None and ty.kind == "tuple" else None
+        for i, c in _by_place(pat.children, len(whole.args) if whole is not None else None):
+            self.bind(c, whole.arg(i) if whole is not None and i is not None else None, src, frame, depth + 1, saved)
 
     def _bind_captured(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
         """`x @ pattern`: x is the whole value; the pattern's names are untyped."""
@@ -2073,6 +2073,15 @@ def _first_arg_name(ast) -> str | None:
 def _param_name(ast) -> str | None:
     """The name a one-segment path type gives (``U`` in ``Foo<U>``), or None."""
     return ast[1][0] if _is_path(ast) and len(ast[1]) == 1 else None
+
+
+def _by_place(parts, size: int | None) -> list[tuple[int | None, object]]:
+    """The patterns between a tuple pattern's brackets, each with the place it stands for: `_` takes one, `..` all that are
+    left (Rust Reference, tuple patterns). ``size``: how many the value has; None when that is not known."""
+    kids = [c for c in parts if c.type == "_" or (c.is_named and c.type not in ("line_comment", "block_comment"))]
+    rest = next((i for i, c in enumerate(kids) if c.type == "remaining_field_pattern"), len(kids))
+    behind = [(size - (len(kids) - i) if size is not None else None, c) for i, c in enumerate(kids) if i > rest]
+    return [(i, c) for i, c in [*enumerate(kids[:rest]), *behind] if c.type != "_"]
 
 
 def _first_arg(args):

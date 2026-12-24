@@ -306,7 +306,7 @@ def register_tools(
         An exact symbol name ranks that symbol first; a pasted string (error message, log line) finds the code
         that contains it.
 
-        Output: Numbered results with symbol ID, kind, file:line, score. Process-grouped when available.
+        Output: Numbered results with symbol ID, kind, file:line, score. Grouped by process where include asks for it.
 
         Related: context (details for a result) | impact (blast radius) | dead_code (unreachable symbols)
         """
@@ -325,9 +325,8 @@ def register_tools(
         except ValueError as exc:
             return staleness_header + str(exc)
 
-        # Optional process grouping for expanded query results
-        needs_groups = include_hints or bool({"all", "process_groups"}.intersection(include or ()))
-        process_groups = _build_process_groups(results, graph) if needs_groups else None
+        asks_for_groups = bool({"all", "process_groups"}.intersection(include or ()))
+        process_groups = _build_process_groups(results, graph) if asks_for_groups else None
 
         # Build warning prefix if fallback
         warning = _hybrid_fallback_warning() if fallback else ""
@@ -630,10 +629,10 @@ def _build_process_groups(
 ) -> dict[str, list[SearchResult]] | None:
     """Group results by process using STEP_IN_PROCESS edges in the graph.
 
-    Returns None if no results have process associations.
+    Empty when no result is in a process, None when the graph cannot say.
     """
     if not results:
-        return None
+        return {}
 
     node_ids = [r.node_id for r in results]
     result_map = {r.node_id: r for r in results}
@@ -655,7 +654,7 @@ def _build_process_groups(
             return None
 
     if not rows:
-        return None
+        return {}
 
     # Build groups
     symbol_processes: dict[str, list[str]] = {}
@@ -677,7 +676,7 @@ def _build_process_groups(
     if ungrouped:
         groups["_ungrouped"] = ungrouped
 
-    return groups if groups else None
+    return groups
 
 
 #: Most dependents one /api/mcp `impact` answer carries (the counts always cover all of them).

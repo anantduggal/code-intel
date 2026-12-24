@@ -1845,11 +1845,11 @@ class _CallWalker:
             self._refer(user, target)
             self._edge(user, target, tier, conf, n.start_point[0] + 1, kind=EdgeType.REFERENCES, **extra)
 
-    def method_reference(self, user: str, method: str, conf: float, n, **extra: str | bool) -> None:
+    def method_reference(self, user: str, method: str, conf: float, n, *, kind: EdgeType, **extra: str | bool) -> None:
         """To a method as `meant` tells it."""
         if method != user:
             self._refer(user, method)
-            self._link(user, method, "receiver_method", conf, n.start_point[0] + 1, kind=EdgeType.REFERENCES, **extra)
+            self._link(user, method, "receiver_method", conf, n.start_point[0] + 1, kind=kind, **extra)
 
     def _refer(self, user: str, target: str) -> None:
         """Dead code: ``user`` keeps ``target`` alive while it is alive itself."""
@@ -2367,7 +2367,7 @@ class _CallWalker:
             if kind == EdgeType.CALLS:
                 self._link(user, method, "receiver_method", conf, n.start_point[0] + 1, kind=kind, **twin)
             else:
-                self.method_reference(user, method, conf, n, **twin)
+                self.method_reference(user, method, conf, n, kind=kind, **twin)
 
     def meant(self, recv: GoType | None, name: str, *, outside: bool = False) -> list[tuple[str, bool, dict[str, bool]]]:
         """The methods that ``recv.name`` may be in the builds of this file, each with whether it is certain; those of an

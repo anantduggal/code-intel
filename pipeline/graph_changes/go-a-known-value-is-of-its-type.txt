@@ -1,0 +1,2 @@
+In Go a place that hands a value over as an interface has a USES_TYPE link to the interface's own method, whose shape it needs; it was REFERENCES,
+as if the method itself were given as a value, and so led to every type that fits.
