@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -9,10 +10,15 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
+from mcp.types import CallToolResult
 
+from code_intel.commands import cli
+from code_intel.explorer.app import create_mcp_server
 from code_intel.freshness import current, seen
 from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.revisions import graph_dir
+from code_intel.skills import sites
 from code_intel.tests.differential import Repo, build
 from pipeline import file_state
 from pipeline.git_head import worktree_status
@@ -236,3 +242,137 @@ def test_a_file_that_comes_or_is_away_only_during_the_comparison(
     whole = current.matching_revision(repo.path, [graph_dir(db)], "", (), None, None, (), worktree_status(repo.path), left=left)
     assert whole is None or left
     assert seen.what_is_left(graph_dir(db)) is None
+
+
+def _other_branch(repo: Repo) -> None:
+    repo.git("switch", "-q", "-c", "side")
+    repo.git("rm", "-q", "docs/ask.md")
+    repo.write("docs/side.md", "`rate` on the side\n")
+    repo.git("add", "docs/side.md")
+    repo.git("commit", "-q", "-m", "side")
+
+
+def _here_is_a_repository(repo: Repo) -> None:
+    repo.git("init", "-q", "apart")
+
+
+#: What can change which files of the project say `rate`, or what they say; by what lies there before.
+SAYS: dict[str, tuple[Callable[[Repo], object], Callable[[Repo], object]]] = {
+    "nothing": (lambda repo: None, lambda repo: None),
+    "a text": (lambda repo: None, lambda repo: repo.write("docs/quiet.md", "now of `rate`\n")),
+    "a file of code": (lambda repo: None, lambda repo: repo.write("shop/pay.py", "from shop.tax import rate\n\nrate()\n")),
+    "a new text": (lambda repo: None, lambda repo: repo.write("docs/new.md", "`rate`\n")),
+    "a new text in a new folder": (lambda repo: None, lambda repo: repo.write("more/docs/new.md", "`rate`\n")),
+    "a text goes": (lambda repo: None, lambda repo: (repo.path / "docs/ask.md").unlink()),
+    "the project ignores": (lambda repo: None, lambda repo: repo.write("docs/.gitignore", "loose.md\n")),
+    "the repository ignores": (lambda repo: None, lambda repo: repo.write(".git/info/exclude", "loose.md\n")),
+    "the user ignores": (
+        lambda repo: repo.git("config", "--global", "core.excludesFile", "~/list"),
+        lambda repo: _in("HOME", "list").write_text("loose.md\n"),
+    ),
+    "another branch": (lambda repo: None, _other_branch),
+    "a commit": (lambda repo: None, lambda repo: (repo.git("add", "docs/loose.md"), repo.git("commit", "-q", "-m", "more"))),
+    "a repository in a folder": (lambda repo: repo.write("apart/a.md", "`rate`\n"), _here_is_a_repository),
+    "a repository in a folder is none any more": (
+        lambda repo: (repo.write("apart/a.md", "`rate`\n"), _here_is_a_repository(repo)),
+        lambda repo: (repo.path / "apart/.git").rename(repo.path.parent / "away"),
+    ),
+    "a new text in a submodule": (
+        lambda repo: repo.git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(repo.path.parent / "sub"), "sub"),
+        lambda repo: repo.write("sub/new.md", "`rate`\n"),
+    ),
+}
+
+
+def _say_it(repo: Repo) -> set[str]:
+    """The files that hold the word, by git's list as it is now, and a search that knows nothing of ours."""
+    found = set[str]()
+    for top in (repo.path, *(path.parent for path in repo.path.glob("*/.git") if path.is_file())):
+        listed = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard"], cwd=top, check=True, capture_output=True, text=True)
+        files = [top / name for name in listed.stdout.split("\0") if name]
+        found |= {str(file.relative_to(repo.path)) for file in files if file.is_file() and "rate" in file.read_text()}
+    return found
+
+
+def _asks(repo: Repo, by: str) -> Callable[[], set[str]]:
+    """Asks who uses `rate`, and gives the files that the answer names."""
+    db = repo.path / ".code-intel/graph.db"
+    server = create_mcp_server(db, repo_path=repo.path) if by == "the server" else None
+
+    def ask() -> set[str]:
+        if server is None:
+            done = CliRunner().invoke(cli, ["callers", "rate", "--db", str(db), "--repo", str(repo.path)], env={"COLUMNS": "300"})
+            assert done.exit_code == 0, done.output
+            said = done.stdout
+        else:
+            answer = asyncio.run(server.call_tool("callers", {"symbol": "rate"}))
+            blocks = answer.content if isinstance(answer, CallToolResult) else answer[0] if isinstance(answer, tuple) else answer
+            said = "".join(getattr(block, "text", "") for block in blocks)
+        files = (str(file.relative_to(repo.path)) for file in repo.path.rglob("*.*") if file.is_file())
+        return {file for file in [*files, "docs/ask.md"] if not file.startswith((".git/", ".code-intel/")) and file in said}
+
+    return ask
+
+
+@pytest.fixture
+def told(repo: Repo) -> Repo:
+    sub = Repo(repo.path.parent / "sub")
+    sub.write("a.md", "of a `rate`\n")
+    sub.commit("sub")
+    repo.write("shop/cart.py", "from shop.tax import rate\n\n\ndef total():\n    return rate()\n")
+    repo.write("docs/ask.md", "Ask for the `rate`.\n")
+    repo.write("docs/quiet.md", "nothing\n")
+    repo.commit("docs")
+    repo.write("docs/loose.md", "`rate`, not committed\n")
+    return repo
+
+
+@pytest.mark.parametrize("by", ["the server", "the command"])
+@pytest.mark.parametrize("change", SAYS)
+def test_a_question_for_a_word_starts_no_git_and_sees_each_change(
+    told: Repo, monkeypatch: pytest.MonkeyPatch, change: str, by: str
+) -> None:
+    before, comes = SAYS[change]
+    before(told)
+    build(told.path, told.path / ".code-intel/graph.db", incremental=False)
+    ask = _asks(told, by)
+    assert ask() == _say_it(told)
+    if "submodule" not in change and "any more" not in change:  # no look goes into another repository: there git is asked each time
+        with monkeypatch.context() as patch:
+            _no_more_than_stamps(patch)
+            again = ask()
+        assert again == _say_it(told)
+    comes(told)
+    assert ask() == _say_it(told)
+    assert ask() == _say_it(told)
+
+
+@pytest.mark.parametrize("by", ["the server", "the command"])
+def test_a_text_that_comes_while_a_question_runs_is_in_the_next_answer(told: Repo, monkeypatch: pytest.MonkeyPatch, by: str) -> None:
+    build(told.path, told.path / ".code-intel/graph.db", incremental=False)
+    ask, search, late = _asks(told, by), sites.search, told.path / "docs/late.md"
+    ask()
+
+    def meanwhile(*args, **kwargs):
+        late.write_text("`rate`\n")
+        return search(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sites, "search", meanwhile)
+        ask()
+    assert "docs/late.md" in ask()
+
+
+def test_a_new_text_is_seen_where_a_folder_keeps_its_stamp(told: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    """exFAT, and some disks of a network: there the note has the names in place of the stamp."""
+    real = seen._stamp
+    monkeypatch.setattr(seen, "_stamp", lambda path: [*s[:2], 0, 1, 1] if (s := real(path)) is not None and os.path.isdir(path) else s)
+    build(told.path, told.path / ".code-intel/graph.db", incremental=False)
+    ask = _asks(told, "the command")
+    ask()
+    with monkeypatch.context() as patch:
+        _no_more_than_stamps(patch)
+        again = ask()
+    assert again == _say_it(told)
+    told.write("docs/new.md", "`rate`\n")
+    assert ask() == _say_it(told)

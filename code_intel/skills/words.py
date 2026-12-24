@@ -6,7 +6,6 @@ every word. So a file can be named for nothing, and none that has the word is le
 from __future__ import annotations
 
 import functools
-import json
 import re
 import time
 import unicodedata
@@ -18,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.db import GraphStore
+from code_intel.freshness.seen import named_as_before
 from code_intel.skills import source
 from pipeline import file_state
 
@@ -49,8 +49,9 @@ def _has(words: bytes, number: bytes) -> bool:
     return at != -1
 
 
-def _stamp(path: Path) -> str:
-    return json.dumps(file_state.stamp(path))
+def _written(stamp: tuple[int, ...] | None) -> str:
+    """How a stamp stands in a row."""
+    return str([*(stamp or ())])
 
 
 def renew(store: GraphStore, places: Iterable[tuple[Path, Mounts]]) -> None:
@@ -63,12 +64,28 @@ def renew(store: GraphStore, places: Iterable[tuple[Path, Mounts]]) -> None:
             path, now = root / name, time.time_ns()  # before the stamp: a change after this moment must not look old
             there.add(stored := mounts.to_graph(name))
             stamp = file_state.stamp(path)
-            if known.get(stored) == (json.dumps(stamp), CUT):
+            if known.get(stored) == (_written(stamp), CUT):
                 continue
             data = source._read(f"{root}/{name}")
             too_fresh = stamp is None or max(stamp[2:]) > now - file_state.CLOCK_TICK_NS  # the next change can leave the same one
-            rows.append((stored, CUT, None if too_fresh else json.dumps(stamp), None if data is None else words_of(data, name)))
+            rows.append((stored, CUT, None if too_fresh else _written(stamp), None if data is None else words_of(data, name)))
     store.renew_words(rows, known.keys() - there)
+
+
+def has_all(store: GraphStore, places: Iterable[tuple[Path, Mounts]]) -> bool:
+    """Whether there is a row for each file that git lists now in these folders, and none besides."""
+    listed = {mounts.to_graph(name) for root, mounts in places for name in source.source_files(root)}
+    return listed == {path for (path,) in store.query("SELECT path FROM FileWords")}
+
+
+def _files(store: GraphStore, root: Path, mounts: Mounts) -> Iterable[str]:
+    """The files under ``root``, as `source.source_files` lists them: git is asked only where something moved since it said so."""
+    prefixes = named_as_before(store.path.parent, root)
+    if prefixes is None:
+        return source.source_files(root)
+    others = tuple({prefix for prefix in prefixes if prefix} - {prefix for prefix, _ in mounts.to_folder})
+    paths = (path for (path,) in store.query("SELECT path FROM FileWords ORDER BY path") if not (others and path.startswith(others)))
+    return [name for path in paths if not (name := mounts.to_text(path)).startswith("/")]
 
 
 def _rows_of(store: GraphStore) -> _Rows:
@@ -89,9 +106,9 @@ def files_that_can_hold(store: GraphStore, root: Path, mounts: Mounts, names: Co
     """By name, the files under ``root`` that had it when they were last read; and those of which that is not known, or not any more."""
     parts, rows = _parts(names), _rows_of(store)
     holding, unknown = {name: set[str]() for name in names}, set[str]()
-    for name in source.source_files(root):
+    for name in _files(store, root, mounts):
         stamp, words = rows.get(mounts.to_graph(name), (None, b""))
-        if stamp is None or stamp != _stamp(root / name):
+        if stamp is None or stamp != _written(file_state.stamp(f"{root}/{name}")):
             unknown.add(name)
             continue
         for asked, numbers in parts[source.also_in_a_name(name)].items():
@@ -123,6 +140,6 @@ class Directory:
 
     def _can_say(self, path: str, asked: Iterable[list[bytes]], root: Path | None) -> bool:
         stamp, words = self._rows.get(path, (None, None))
-        if words is None or (root is not None and (stamp is None or stamp != _stamp(root / path))):
+        if words is None or (root is not None and (stamp is None or stamp != _written(file_state.stamp(f"{root}/{path}")))):
             return True
         return any(all(_has(words, number) for number in numbers) for numbers in asked)
