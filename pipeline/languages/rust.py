@@ -149,6 +149,7 @@ class Item:
     self_text: str | None = None  # impl members: the impl's self type text (``Foo<U>``)
     variants: dict[str, dict[str, str]] = field(default_factory=dict)  # enums: variant -> field (or index) -> type
     assoc: dict[str, tuple[Module, str]] = field(default_factory=dict)  # impl `type X = T;` -> (impl module, text)
+    await_output: tuple[Module, str] | None = None
     assoc_bounds: dict[str, list[str]] = field(default_factory=dict)  # traits: `type X: B + C;` -> bound texts
     ext_key: str | None = None  # methods of impls on types outside the workspace: their key in st.ext_impls
     around: tuple[tuple[str, tuple[str, ...]], ...] = ()  # functions and methods: (kind, attributes) of each impl and mod around
@@ -278,7 +279,7 @@ class _RepoState:
     derefs: list[tuple[Module, tuple[str, ...] | None, str, str]] = field(default_factory=list)
     locals_of: dict[str, dict[str, Item]] = field(default_factory=dict)
     resolver: Resolver | None = None
-    assoc_links: list[tuple[Module, tuple[str, ...] | None, str, str, str]] = field(default_factory=list)
+    assoc_links: list[tuple[Module, tuple[str, ...] | None, str, tuple[str, ...] | None, str, str]] = field(default_factory=list)
     # workspace methods on types outside it (`impl SinkError for io::Error`): self type's last segment -> name -> items
     ext_impls: dict[str, dict[str, list[Item]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(list)))
     fn_uses: dict[str, list[Use]] = field(default_factory=lambda: defaultdict(list))  # fn node id -> its body's uses
@@ -612,10 +613,17 @@ class RustPlugin(BaseLanguagePlugin):
             elif item is not None and item.kind == "method" and name not in item.generics and re.match(r"\w+$", name):
                 st.ext_impls[name][item.name].append(item)  # a workspace trait (or inherent method) on a std type
                 item.ext_key = name
-        for module, self_path, self_name, name, target in st.assoc_links:
+        for module, self_path, self_name, trait_path, name, target in st.assoc_links:
             owner = type_item(module, self_path, self_name.split("<", 1)[0].rsplit(".", 1)[-1])
             if owner is not None:
                 owner.assoc.setdefault(name, (module, target))
+                # Rust Reference, await expressions. Future has a blanket IntoFuture impl with the same Output.
+                if name == "Output" and trait_path:
+                    trait = res.resolve(module, trait_path, ns="type")
+                    if trait and trait[0] == "external":
+                        path = trait[1]
+                        if path[0] in ("std", "core") and path[1:] in (("future", "Future"), ("future", "IntoFuture")):
+                            owner.await_output = module, target
         for module, self_path, self_name, target in st.derefs:
             owner = type_item(module, self_path, self_name)
             if owner is not None and owner.deref is None:
@@ -1520,7 +1528,7 @@ class _Emitter:
             elif m.type == "type_item" and not trait_body and trait is not None:
                 ty = m.child_by_field_name("type")
                 if ty is not None:
-                    self.st.assoc_links.append((module, paths[0], owner, name, self.t(ty)))
+                    self.st.assoc_links.append((module, paths[0], owner, paths[1], name, self.t(ty)))
             elif m.type == "const_item" and not trait_body:
                 item = Item(name, "assoc_const", "", module, owner=owner)
                 node = self._add(kind=NodeKind.CONSTANT, symbol=f"{sym_owner}.{name}", name=name,
