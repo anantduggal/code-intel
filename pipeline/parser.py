@@ -21,7 +21,7 @@ from pipeline.languages.of_file import LANGUAGE, is_python
 from pipeline.package_names import ProjectFolders, TestNames
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import (
-    class_attr_types,
+    class_attributes,
     name_text,
     names_set_by,
     other_names,
@@ -29,7 +29,7 @@ from pipeline.py_declared_types import (
     scope_statements,
     typing_only_lines,
 )
-from pipeline.py_imports import typing_name
+from pipeline.py_imports import bound_by_record, typing_name
 from pipeline.py_recover import Gap, recovered
 from pipeline.repo_files import noted
 from pipeline.source import Places, read_source
@@ -445,9 +445,11 @@ def _build_class_node(
 
     # Build metadata (always includes base_classes, enriched for Pydantic/dataclass)
     metadata = _extract_class_metadata(cls_node, decorators, bases)
-    attr_types = class_attr_types(cls_node, full_cls_name)  # declared receiver types for the call tracer
+    attr_types, attr_names = class_attributes(cls_node, full_cls_name)  # declared receiver types for the call tracer
     if attr_types:
         metadata["attr_types"] = attr_types
+    if attr_names:
+        metadata["attr_names"] = attr_names
 
     cls_node_obj = Node(
         id=f"{file_path}:{full_cls_name}:{NodeKind.CLASS}",
@@ -725,7 +727,14 @@ def _collect_import_metadata(node: Any, places: Places, out: list[dict[str, Any]
         elif child.type in ("function_definition", "class_definition"):
             body = child.child_by_field_name("body")
             if body is not None:
-                _collect_import_metadata(body, places, out, deferred=True)
+                own: list[dict[str, Any]] = []
+                _collect_import_metadata(body, places, own, deferred=True)
+                shared = _declared_global(body) if own else frozenset()
+                for rec in own:
+                    if not shared.isdisjoint(bound_by_record(rec)):  # it binds the name for the whole file, once it runs
+                        del rec["deferred"]
+                        rec["branch"] = True
+                out += own
             continue
         elif child.type in _IMPORT_CONTAINERS:
             _collect_import_metadata(child, places, out, deferred, branch=True)
@@ -738,6 +747,17 @@ def _collect_import_metadata(node: Any, places: Places, out: list[dict[str, Any]
             elif branch:
                 rec["branch"] = True
             out.append(rec)
+
+
+def _declared_global(block: Any) -> frozenset[str]:
+    """The names that a function body declares ``global``, not those of a function inside."""
+    found: set[str] = set()
+    for child in block.children:
+        if child.type == "global_statement":
+            found.update(name_text(name) for name in child.named_children)
+        elif child.type in _IMPORT_CONTAINERS and child.type != "decorated_definition":
+            found |= _declared_global(child)
+    return frozenset(found)
 
 
 def _parse_import_stmt_meta(node: Any, places: Places) -> list[dict[str, Any]]:

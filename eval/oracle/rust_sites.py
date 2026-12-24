@@ -53,6 +53,16 @@ def _callee(fn: Node | None) -> tuple[Node | None, str]:
     return None, "computed()"
 
 
+def _behind_types(tokens: list[Node], i: int) -> Node | None:
+    """What follows the ``<..>`` that begins at ``i``: a macro's arguments are tokens, so ``f::<T>(..)`` is no call in the tree."""
+    depth = 0
+    for at, token in enumerate(tokens[i:], i):
+        depth += {"<": 1, ">": -1, ">>": -2}.get(token.type, 0)
+        if depth <= 0:
+            return tokens[at + 1] if at > i and at + 1 < len(tokens) else None
+    return None
+
+
 def places(root: Node) -> Iterator[tuple[Node | None, Node, str, bool]]:
     """(name node, call node, shape, sure): not ``sure`` inside a macro's arguments, where ``name(..)`` may be a pattern."""
     stack = [root]
@@ -71,9 +81,11 @@ def places(root: Node) -> Iterator[tuple[Node | None, Node, str, bool]]:
                 True,
             )
         elif node.type == "token_tree":
-            for before, name, after in zip([None, *node.children], node.children, node.children[1:]):
+            for i, (before, name, after) in enumerate(zip([None, *node.children], node.children, node.children[1:]), 1):
                 if name.type != "identifier":
                     continue
+                if after.type == "::":
+                    after = _behind_types(node.children, i + 1) or after
                 if after.type == "token_tree" and _text(after).startswith("("):
                     yield name, name, "x.m() in a macro" if _text(before) == "." else "f() in a macro", False
                 elif after.type == "!":

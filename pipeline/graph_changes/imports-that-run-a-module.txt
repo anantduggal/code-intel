@@ -1,0 +1,2 @@
+An import of a module of the repository which does something as it runs, or one that a comment for the whole file keeps, is no longer in
+dead_imports; the evidence of an unread name from such a module says so, and that of an unread `import a.b` names a.b.

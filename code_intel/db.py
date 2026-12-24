@@ -11,6 +11,7 @@ Only what comes with Python is used, and no feature newer than SQLite 3.9 (2015)
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import os
@@ -21,19 +22,19 @@ import tempfile
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import click
 
 from code_intel import question
+from code_intel.constants import EdgeType, NodeKind
+from code_intel.freshness.delta import RowChanges
 from code_intel.freshness.revisions import resolve_graph
 from code_intel.graph import KnowledgeGraph, one_for_each_pair
 from code_intel.models import Edge, Node
 
 if TYPE_CHECKING:
     import pyarrow
-
-    from code_intel.freshness.delta import StorageDelta
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,11 @@ _TABLES = (
     "type TEXT NOT NULL, confidence REAL, metadata TEXT, PRIMARY KEY (source, target, type)) WITHOUT ROWID",
     "CREATE VIEW CodeRelation AS SELECT s.id AS source_id, t.id AS target_id, l.type AS type, l.confidence AS confidence, "
     "l.metadata AS metadata FROM Link l JOIN CodeNode s ON s.num = l.source JOIN CodeNode t ON t.num = l.target",
+    # Which files hold a word (:mod:`code_intel.skills.words`): no symbol and no link hangs on it.
+    "CREATE TABLE FileWords (path TEXT PRIMARY KEY, cut TEXT NOT NULL, stamp TEXT, words BLOB) WITHOUT ROWID",
+    "CREATE TABLE Kept (name TEXT PRIMARY KEY, value TEXT NOT NULL)",  # what the next update needs beside the graph
+    # the same, but far too much to read it all
+    "CREATE TABLE Facts (key BLOB PRIMARY KEY, value BLOB NOT NULL, CHECK (typeof(key) = 'blob' AND typeof(value) = 'blob')) WITHOUT ROWID",
 )
 #: Made after the rows are in, which is faster than keeping them up to date row by row.
 _INDEXES = (
@@ -80,6 +86,11 @@ _INSERT_NODE = f"INSERT INTO CodeNode VALUES ({', '.join('?' * (len(_COLUMNS) + 
 _UPDATE_NODE = f"UPDATE CodeNode SET {', '.join(f'{name} = ?' for name in _COLUMNS)} WHERE num = ?"
 _INSERT_LINK = "INSERT INTO Link VALUES (?, ?, ?, ?, ?)"
 _DELETE_LINK = "DELETE FROM Link WHERE source = ? AND target = ? AND type = ?"
+_KEEP = "INSERT OR REPLACE INTO Kept VALUES (?, ?)"
+_BLOCK = 256
+
+_KINDS = {kind.value: kind for kind in NodeKind}
+_TYPES = {kind.value: kind for kind in EdgeType}
 
 #: A question that somebody else wrote may never end, or want more memory and disk than there is.
 LONGEST_QUESTION_S = 10.0
@@ -159,12 +170,20 @@ def _derive_repo(node_id: str, kind_value: str, metadata_json: str | None) -> st
     return "be"
 
 
-def kept_edges(edges: Iterable[Edge], node_ids: set[str]) -> list[Edge]:
-    """The edges that are stored: both ends are there, and there is one for each source, target and type (``one_for_each_pair``)."""
+def kept_edges(edges: Iterable[Edge], node_ids: set[str]) -> dict[tuple[str, str, EdgeType], Edge]:
+    """The edges that are stored, by source, target and type: both ends are there, and one for each (``one_for_each_pair``)."""
     best, dangling, _ = one_for_each_pair(edges, node_ids)
     if dangling:
         logger.warning("Filtered %d dangling edges (unresolved/external targets)", dangling)
-    return list(best.values())
+    return best
+
+
+def _plain(node: Node) -> tuple[Any, ...]:
+    """The columns of a symbol that hold no JSON, in the order of the table."""
+    return (
+        node.id, node.name, node.kind.value, node.file_path, node.start_line, node.end_line, node.docstring, node.size_bytes,
+        node.line_count, node.qualified_name, node.parameters, node.is_async, node.is_test, node.source,
+    )  # fmt: skip
 
 
 def _node_row(node: Node) -> tuple[Any, ...]:
@@ -183,6 +202,46 @@ def _link_rows(edges: Iterable[Edge], number: Mapping[str, int]) -> list[tuple[A
     return sorted(rows, key=lambda row: row[:3])
 
 
+def _kept(graph: KnowledgeGraph) -> dict[str, str]:
+    return {name: json.dumps(value) for name, value in graph.kept_for_updates().items()}
+
+
+def _values(texts: Iterable[str | None]) -> list[Any]:
+    """The values of many JSON texts, read in one go."""
+    return json.loads(f"[{','.join(text or 'null' for text in texts)}]")
+
+
+def _changed(values: list[Any], texts: list[str | None]) -> list[int]:
+    """The places where a value is no longer what the text beside it says. Nearly all are, so whole blocks are compared
+    first: the JSON of a list is that of its values, put together."""
+    changed = []
+    for start in range(0, len(values), _BLOCK):
+        block, old = values[start : start + _BLOCK], [text or "null" for text in texts[start : start + _BLOCK]]
+        if json.dumps(block) != f"[{', '.join(old)}]":
+            changed += [start + at for at, (value, text) in enumerate(zip(block, old, strict=True)) if json.dumps(value) != text]
+    return changed
+
+
+@contextmanager
+def _without_the_collector() -> Iterator[None]:
+    """Python's collector walks all new objects again and again while a graph is made, and none of them can go yet."""
+    was_on = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_on:
+            gc.enable()
+
+
+class _Held(NamedTuple):
+    """The rows of the file as :meth:`GraphStore.read` found them."""
+
+    nodes: dict[str, tuple[Any, ...]]  # by id: the number, then the columns
+    links: dict[tuple[str, str, EdgeType], tuple[Any, ...]]  # by the ids of the ends and the type
+    kept: dict[str, str]
+
+
 class GraphStore:
     """The graph in one database file, open for reading or for writing."""
 
@@ -192,11 +251,12 @@ class GraphStore:
         self._path = resolve_graph(db_path)
         self.read_only = False
         self._conn: sqlite3.Connection | None = None
+        self._held: _Held | None = None  # for :meth:`update`
 
     @property
     def path(self) -> Path:
         """The database file this store opens: a published revision's ``graph.db``, resolved once, here. The
-        build's other files for that revision (``graph.pickle``, the manifest) sit beside it."""
+        build's other files for that revision (the manifest, the search indexes) sit beside it."""
         return self._path
 
     def init_db(self, read_only: bool = False) -> None:
@@ -346,38 +406,111 @@ class GraphStore:
             raise
 
     def bulk_load(self, graph: KnowledgeGraph) -> None:
-        """Store the whole graph in place of what is there. An edge without both its symbols is left out."""
+        """Store the whole graph in place of what is there, facts included (:meth:`keep_facts`). An edge without both its
+        symbols is left out."""
         with self._transaction(check_links=False) as conn:
-            for kind, name in (("VIEW", "CodeRelation"), ("TABLE", "Link"), ("TABLE", "CodeNode")):
+            for kind, name in (
+                ("VIEW", "CodeRelation"),
+                ("TABLE", "Link"),
+                ("TABLE", "CodeNode"),
+                ("TABLE", "FileWords"),
+                ("TABLE", "Kept"),
+                ("TABLE", "Facts"),
+            ):
                 conn.execute(f"DROP {kind} IF EXISTS {name}")
             for table in _TABLES:
                 conn.execute(table)
             number = {node.id: num for num, node in enumerate(graph.iter_nodes(), 1)}
             conn.executemany(_INSERT_NODE, ((number[node.id], *_node_row(node)) for node in graph.iter_nodes()))
-            conn.executemany(_INSERT_LINK, _link_rows(kept_edges(graph.iter_edges(), graph.node_ids()), number))
+            conn.executemany(_INSERT_LINK, _link_rows(kept_edges(graph.iter_edges(), graph.node_ids()).values(), number))
+            conn.executemany(_KEEP, _kept(graph).items())
             for index in _INDEXES:
                 conn.execute(index)
 
-    def apply_delta(self, graph: KnowledgeGraph, delta: StorageDelta | None) -> bool:
-        """Store ``graph`` by changing only the rows that ``delta`` names. Without one, or when it says that nearly all of
-        it changed, everything is written. Whether only rows were changed."""
-        if delta is None or delta.full:
-            self.bulk_load(graph)
-            return False
-        named = {n.id for n in delta.nodes_upsert}.union(delta.nodes_delete)
-        for source, target, _ in delta.edges_delete:
-            named.update((source, target))
-        for edge in delta.edges_upsert:
-            named.update((edge.source_id, edge.target_id))
+    def renew_words(self, rows: Iterable[tuple[str, str, str | None, bytes | None]], gone: Iterable[str]) -> None:
+        """Store these rows of ``FileWords`` in place of those of the same files, and none of the files that are ``gone``."""
+        with self._transaction(check_links=False) as conn:
+            conn.executemany("DELETE FROM FileWords WHERE path = ?", ((path,) for path in gone))
+            conn.executemany("REPLACE INTO FileWords VALUES (?, ?, ?, ?)", rows)
+
+    def keep_facts(self, changed: Mapping[bytes, bytes], gone: Iterable[bytes] = (), *, anew: bool = False) -> None:
+        """Store what a stage of the build worked out beside the graph and wants back piece by piece at the next update:
+        the *changed* values by their keys, without those *gone*, or in place of all that was there (``anew``). They stay
+        when rows of the graph change, so the stage has to bring them up to date after every update."""
+        with self._transaction(check_links=False) as conn:
+            if anew:
+                conn.execute("DELETE FROM Facts")
+            conn.executemany("DELETE FROM Facts WHERE key = ?", ((key,) for key in gone))
+            conn.executemany("INSERT OR REPLACE INTO Facts VALUES (?, ?)", sorted(changed.items()))  # each page is filled once
+
+    def facts(self, keys: Iterable[bytes]) -> dict[bytes, bytes]:
+        """The values that :meth:`keep_facts` stored under *keys*. A key that has none is left out."""
+        conn = self._connection()
+        with self._unless_damaged():
+            found = {key: conn.execute("SELECT value FROM Facts WHERE key = ?", (key,)).fetchone() for key in keys}
+        return {key: row[0] for key, row in found.items() if row is not None}
+
+    def read(self) -> KnowledgeGraph:
+        """The graph as a build left it: every symbol and link with all its values, the symbols by id and the links by the ids
+        of their ends and their type. After it, :meth:`update` changes only the rows that differ."""
+        conn = self._connection()
+        with self._unless_damaged(), _without_the_collector():
+            rows = conn.execute(f"SELECT num, {SYMBOL_COLUMNS} FROM CodeNode ORDER BY id").fetchall()
+            decorators, metadata = _values(row[11] for row in rows), _values(row[17] for row in rows)
+            nodes = {
+                row[1]: Node(row[1], row[2], _KINDS[row[3]], *(*row[4:11], listed, *row[12:16], values))
+                for row, listed, values in zip(rows, decorators, metadata, strict=True)
+            }
+            place = {row[0]: at for at, row in enumerate(rows)}
+            links = conn.execute("SELECT source, target, type, confidence, metadata FROM Link").fetchall()
+            links.sort(key=lambda link: (place[link[0]], place[link[1]], link[2]))
+            ids = {row[0]: row[1] for row in rows}
+            by_key = {(ids[link[0]], ids[link[1]], _TYPES[link[2]]): link for link in links}
+            edges = [
+                Edge(*key, link[3], values) for (key, link), values in zip(by_key.items(), _values(link[4] for link in links), strict=True)
+            ]
+            kept = dict(conn.execute("SELECT name, value FROM Kept"))
+            self._held = _Held({row[1]: row for row in rows}, by_key, kept)
+            return KnowledgeGraph.as_stored(nodes, edges, {name: json.loads(value) for name, value in kept.items()})
+
+    def update(self, graph: KnowledgeGraph) -> RowChanges:
+        """Store what became of the graph that :meth:`read` gave, by changing only the rows that differ. An edge without both
+        its symbols is left out. Returns what differed."""
+        held, self._held = self._held, None
+        if held is None:
+            raise RuntimeError("Nothing was read that could be updated. Call read() first, or bulk_load().")
+        with _without_the_collector():
+            changed, alike = [], []
+            for node in graph.iter_nodes():
+                row = held.nodes.get(node.id)
+                if row is None or (*row[1:11], *row[12:16]) != _plain(node):
+                    changed.append(node)
+                else:
+                    alike.append((node, row))
+            changed += [alike[at][0] for at in _changed([n.metadata for n, _ in alike], [row[17] for _, row in alike])]
+            changed += [alike[at][0] for at in _changed([n.decorators for n, _ in alike], [row[11] for _, row in alike])]
+            number = {i: row[0] for i, row in held.nodes.items() if graph.get_node(i) is not None}
+            gone = [row[0] for i, row in held.nodes.items() if i not in number]
+            now = kept_edges(graph.iter_edges(), graph.node_ids())
+            same = [key for key, edge in now.items() if (row := held.links.get(key)) is not None and row[3] == edge.confidence]
+            other = _changed([now[key].metadata for key in same], [held.links[key][4] for key in same])
+            untouched = {*same} - {same[at] for at in other}
+            new = [edge for key, edge in now.items() if key not in untouched]
+            old = [row[:3] for key, row in held.links.items() if key not in untouched]
         with self._transaction(check_links=True) as conn:
-            number = dict(self.query(f"SELECT id, num FROM CodeNode WHERE id {among('ids')}", {"ids": sorted(named)}))
-            gone = [*delta.edges_delete, *((e.source_id, e.target_id, e.type.value) for e in delta.edges_upsert)]
-            conn.executemany(_DELETE_LINK, ((number[s], number[t], kind) for s, t, kind in gone if s in number and t in number))
-            conn.executemany("DELETE FROM CodeNode WHERE num = ?", ((number.pop(i),) for i in delta.nodes_delete))
-            for node in delta.nodes_upsert:
+            conn.executemany(_DELETE_LINK, old)
+            conn.executemany("DELETE FROM CodeNode WHERE num = ?", ((num,) for num in gone))
+            for node in {node.id: node for node in changed}.values():
                 if node.id in number:  # it keeps its number, and with it the links that did not change
                     conn.execute(_UPDATE_NODE, (*_node_row(node), number[node.id]))
                 else:
                     number[node.id] = conn.execute(_INSERT_NODE, (None, *_node_row(node))).lastrowid or 0
-            conn.executemany(_INSERT_LINK, _link_rows(delta.edges_upsert, number))
-        return True
+            conn.executemany(_INSERT_LINK, _link_rows(new, number))
+            conn.executemany(_KEEP, ((name, value) for name, value in _kept(graph).items() if held.kept.get(name) != value))
+        return RowChanges(
+            nodes=tuple(changed),
+            renamed=frozenset(node.id for node in changed if node.id in held.nodes and held.nodes[node.id][2] != node.name),
+            nodes_gone=tuple(sorted(i for i in held.nodes if graph.get_node(i) is None)),
+            links=tuple(new),
+            links_gone=tuple(sorted(key for key in held.links if key not in now)),
+        )

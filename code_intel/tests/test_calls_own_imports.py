@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.constants import EdgeType
+from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_graph
 
@@ -253,3 +253,109 @@ def test_an_update_gives_the_links_a_full_build_does(tmp_path: Path) -> None:
     assert [_totals(step.full) for step in done] == [{A, B}, {B}, {A, B}, {A}]
     for step in done:
         assert step.incremental_path_taken and not step.db_diff, step.name
+
+
+API = "from shop.tax import rate\n\n\ndef price():\n    return rate()\n"
+MOVED = "def price():\n    from shop.tax import rate\n    return rate()\n"
+GLOBAL = "def price():\n    global rate\n    from shop.tax import rate\n    return rate()\n"
+
+
+def test_what_one_function_imports_no_other_file_finds_in_the_module(tmp_path: Path) -> None:
+    """``hasattr(api, "rate")`` is False after the move, unless the function declares the name ``global``."""
+    files = {"shop/__init__.py": "", "shop/tax.py": "def rate(): ...\n", "shop/api.py": API}
+    steps = run_replay(
+        tmp_path,
+        [("moved", lambda repo: repo.write("shop/api.py", MOVED)), ("global", lambda repo: repo.write("shop/api.py", GLOBAL))],
+        initial_files=files | {"desk.py": "from shop import api\n\n\ndef use():\n    return api.rate()\n"},
+    )
+    rate = {("shop/tax.py:rate", 1.0)}
+    assert [_uses(step.full, "desk.py:use:Function") for step in steps] == [set(), rate]
+    assert all(_uses(step.full, "shop/api.py:price:Function") == rate for step in steps)
+    assert [step.name for step in steps if step.db_diff] == []
+
+
+LAZY = "def __getattr__(name):\n    if name == 'rate':\n        from shop.tax import rate\n        return rate\n    raise AttributeError(name)\n"
+BY_A_HELPER = "def _load(name):\n    from shop.tax import rate\n    return rate\n\n\ndef __getattr__(name):\n    return _load(name)\n"
+
+
+@pytest.mark.parametrize("lazy", [LAZY, BY_A_HELPER], ids=["itself", "by a helper"])
+@pytest.mark.parametrize("module", ["shop/__init__.py", "shop/api.py"])
+@pytest.mark.parametrize(
+    "use", ["import {m}\n\n\ndef use():\n    return {m}.rate()\n", "import {m} as m\n\n\ndef use():\n    return m.rate(), m.other()\n"]
+)
+def test_a_module_gives_what_its_own_getattr_imports(tmp_path: Path, lazy: str, module: str, use: str) -> None:
+    """PEP 562: Python asks it for each name that the module lacks. Which it gives for a name only running it shows."""
+    files = {"shop/__init__.py": "", "shop/tax.py": "def rate(): ...\n\n\ndef other(): ...\n", module: lazy}
+    desk = use.replace("{m}", module.removesuffix(".py").removesuffix("/__init__").replace("/", "."))
+    graph = build_graph(tmp_path, files | {"desk.py": desk})
+    assert _uses(graph, "desk.py:use:Function") == {("shop/tax.py:rate", MAY_RUN)}
+
+
+VALUE = "class Cart:\n    def total(self): ...\n\n\ncart: Cart = Cart()\nother = Cart()\n"
+TOTAL = ("shop/lib.py:Cart.total", 0.8)
+
+
+@pytest.mark.parametrize(
+    ("app", "desk", "found"),
+    [
+        ("def use():\n    from shop.lib import cart\n    return cart.total()\n", "", {TOTAL}),
+        ("def use():\n    from shop.lib import other as cart\n    return cart.total()\n", "", {TOTAL}),
+        ("def one():\n    from shop.lib import cart\n\n\ndef use():\n    return cart.total()\n", "", set()),
+        ("def one():\n    from shop.lib import other as cart\n\n\ndef use():\n    return cart.total()\n", "", set()),
+        ("def one():\n    from shop.lib import cart\n", "import app\n\n\ndef use():\n    return app.cart.total()\n", set()),
+        ("def one():\n    global cart\n    from shop.lib import cart\n\n\ndef use():\n    return cart.total()\n", "", {TOTAL}),
+    ],
+    ids=["its own", "its own, renamed", "another's", "another's, renamed", "asked of the module", "global"],
+)
+def test_a_value_that_a_function_imports_has_its_type_there_alone(
+    tmp_path: Path, app: str, desk: str, found: set[tuple[str, float]]
+) -> None:
+    graph = build_graph(tmp_path, {"shop/__init__.py": "", "shop/lib.py": VALUE, "app.py": app, "desk.py": desk})
+    assert _uses(graph, "desk.py:use:Function" if desk else "app.py:use:Function") == found
+
+
+@pytest.mark.parametrize("lazy", [LAZY, BY_A_HELPER], ids=["itself", "by a helper"])
+@pytest.mark.parametrize(
+    ("desk", "sure"),
+    [
+        ("from shop import rate\n\n\ndef use():\n    return rate.total()\n", MAY_RUN),
+        ("import shop\n\n\ndef use():\n    return shop.rate.total()\n", MAY_RUN),
+        ("def use():\n    from shop import rate as r\n    return r.total()\n", MAY_RUN),
+    ],
+    ids=["by name", "by attribute", "by name, in the function"],
+)
+def test_a_module_gives_a_value_that_its_own_getattr_imports(tmp_path: Path, lazy: str, desk: str, sure: float) -> None:
+    """Its class is known there. In the module itself the name is nobody's: Python asks ``__getattr__`` for an attribute alone."""
+    files = {"shop/tax.py": "class Rate:\n    def total(self): ...\n\n\nrate = Rate()\n", "desk.py": desk}
+    graph = build_graph(tmp_path, files | {"shop/__init__.py": lazy + "\n\ndef inside():\n    return rate.total()\n"})
+    assert _uses(graph, "desk.py:use:Function") == {("shop/tax.py:Rate.total", sure)}
+    assert _uses(graph, "shop/__init__.py:inside:Function") == set()
+
+
+@pytest.mark.parametrize("module", ["shop.a", "math"])
+def test_a_name_that_another_function_imports_is_not_matched_by_its_spelling(tmp_path: Path, module: str) -> None:
+    """Python knows no such name in ``use``, though the repository has one function that is called so."""
+    code = f"def other():\n    from {module} import only\n    only()\n\n\ndef use():\n    only()\n"
+    files = {"shop/__init__.py": "", "shop/a.py": "def only(): ...\n"}
+    assert _uses(build_graph(tmp_path, files | {"app.py": code}), "app.py:use:Function") == set()
+
+
+def test_the_import_of_a_library_is_the_files_although_a_function_imports_one_of_ours(tmp_path: Path) -> None:
+    """``Node`` is tree_sitter's in the file, and ours in ``other`` alone."""
+    code = "from math import price\nfrom queue import Cart\n\n\ndef other():\n    from shop.a import Cart, price\n    return price(), Cart()\n\n\ndef use(c: Cart):\n    return price()\n"
+    graph = build_graph(tmp_path, SHOP | {"app.py": code})
+    assert _uses(graph, "app.py:use:Function") == set()
+    assert not [e for e in graph.get_edges(edge_type=EdgeType.USES_TYPE) if e.source_id == "app.py:use:Function" and "shop" in e.target_id]
+
+
+def test_a_class_in_a_function_has_the_base_that_the_function_imports(tmp_path: Path) -> None:
+    code = "def use():\n    from shop.a import Cart\n\n    class Mine(Cart): ...\n\n    return Mine().total()\n"
+    assert (f"{A}Cart.total", 0.8) in _uses(build_graph(tmp_path, SHOP | {"app.py": code}), "app.py:use:Function")
+
+
+def test_a_type_that_a_body_writes_is_the_one_that_it_imports(tmp_path: Path) -> None:
+    code = "class Box:\n    def __init__(self, c):\n        from shop.a import Cart\n        self.c: Cart = c\n\n\ndef use(c: 'Cart'):\n    from shop.a import Cart\n"
+    graph = build_graph(tmp_path, SHOP | {"app.py": code})
+    types = {(e.source_id, e.target_id) for e in graph.get_edges(edge_type=EdgeType.USES_TYPE) if e.source_id.startswith("app.py:")}
+    assert ("app.py:Box.__init__:Method", f"{A}Cart:Class") in types
+    assert ("app.py:use:Function", f"{A}Cart:Class") not in types

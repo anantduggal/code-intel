@@ -18,7 +18,7 @@ from typing import Self
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from pipeline.languages.of_file import LANGUAGE
-from pipeline.repo_files import LookedFor
+from pipeline.repo_files import RepoReads
 from pipeline.scan import read_file
 
 WORKTREE = "WORKTREE"
@@ -91,7 +91,7 @@ class Snapshot:
     repo: Path | None = None  # the git repository, to read a file back once the scratch copy is gone
     copied: Path | None = None  # for WORKTREE: the repository, where the root is a copy, since the user hides changes from git
     hidden: frozenset[str] = frozenset()  # ... in these files
-    asked: LookedFor = field(default_factory=LookedFor, repr=False)  # the files besides its source that decided links
+    asked: RepoReads = field(default_factory=RepoReads, repr=False)  # the files besides its source that decided links
     languages: frozenset[str] | None = None  # the language plug-ins that read it, where the build has noted them
     _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
     _known: frozenset[str] | None = field(default=None, repr=False, compare=False)  # self.files, to test membership

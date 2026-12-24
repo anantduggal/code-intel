@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import time
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +105,7 @@ def endpoint_node(hit: EndpointHit) -> Node:
     )
 
 
+@repo_files.whole_graph_stage
 def detect_framework_endpoints(
     graph: KnowledgeGraph,
     roots: Sequence[tuple[str, Path]],
@@ -143,6 +144,13 @@ def detect_framework_endpoints(
     logger.info("Framework endpoints: %d routes from %d plug-ins, %d test-client and unwrap links, in %.3fs", len(hits),
                 len(plugins), linked, _LAST_TIMINGS["endpoints"])
     return len(hits)
+
+
+@repo_files.whole_graph_stage
+def finds_routes_in(languages: Set[str], repo_path: Path) -> bool:
+    """Whether a plug-in looks for routes in files of one of these languages."""
+    plugins = load_frameworks(repo_sections(repo_path))
+    return any(not languages.isdisjoint(getattr(plugin, "route_languages", plugin.languages)) for plugin in plugins)
 
 
 def _place_routes(graph: KnowledgeGraph, hits: Sequence[EndpointHit]) -> None:

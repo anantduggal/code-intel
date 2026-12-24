@@ -70,7 +70,14 @@ the uses ([ADR 0060](decisions/0060-plugin-dead-code-roots.md)).
   of the file, or `import shop.cart` followed by `cart.Money`.
 
 Not listed:
-- imports marked `# noqa` or `# noqa: F401`;
+- imports that a comment for a linter keeps, on the line (`# noqa`, `# noqa: F401`, `# pylint: disable=unused-import`) or
+  for the whole file or a part of it (`# ruff: noqa`, `# ruff: disable[F401]`, `# flake8: noqa`, `# pylint: skip-file`);
+- an import of a module of the repository which does something as it runs: `from . import tasks`, whose functions stand
+  under `@app.task`, or `import shop.models`, whose classes a base registers. Only defs, classes on bases that take no
+  note of them, and plain values count as nothing done. It is listed where an import further up in the file, one that is
+  read and always runs, has run the module already. One further down does not count: `import shop.env` may be there for
+  what stands between them. An import of a name, `from shop.models import Order`, is listed when nobody reads the name,
+  and its evidence says what else the import runs, with the line: `import shop.models` keeps that alone;
 - `try` / `except ImportError` availability probes;
 - `x as x` re-exports;
 - `find as __getattr__` and `find as __dir__` at the top of a module: Python itself asks a module for these two names;

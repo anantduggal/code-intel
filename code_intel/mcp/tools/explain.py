@@ -5,7 +5,7 @@ it asked for one function after the other, or read the files. An answer that onl
 has to know the exact rules. So this one has
 
 - the functions where the program comes into the topic, those nearest to it, and what they call, with all their lines, from where the way
-  begins down the calls;
+  begins down the calls, and on from a method of an interface or a base class to those that implement or override it;
 - the constants that they read;
 - the sections of the project's README and docs that speak of the topic;
 - by one line each what else this code uses and the topic runs through, and at the end what is not in the answer.
@@ -25,15 +25,17 @@ import math
 import os
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.constants import DEFINITION_KINDS, RUNS, EdgeType, NodeKind
+from code_intel.dispatch import may_run
 from code_intel.mcp.code import cut
 from code_intel.mcp.surface import in_json
-from code_intel.mcp.tools.impact import places_between
+from code_intel.mcp.tools.context import _query_outgoing_edges
+from code_intel.mcp.tools.impact import fits_of, places_between
 from code_intel.review.snapshot import git, hidden_files
 from code_intel.review.word_search import grep_rows
 from pipeline.file_walker import suffix
@@ -89,6 +91,7 @@ _PLACES = 8  # shown of a word that no function has
 _RUNS = frozenset(edge.value for edge in RUNS)
 _STARTS = frozenset({EdgeType.REFERENCES.value, EdgeType.ROUTES_TO.value})
 _BY_ITSELF = ("alive_dunder", "alive_framework", "alive_signal", "alive_fastapi_depends")  # the reasons of ``pipeline.dead_code``
+_ELSEWHERE = ("alive_declared",)  # the same: a method without code of its own
 _METADATA = 16  # its column in a row of ``GraphStore.find_node``
 _CALLED = frozenset({NodeKind.FUNCTION.value, NodeKind.METHOD.value, NodeKind.COMPONENT.value, NodeKind.HOOK.value})
 _DOC_GLOBS = ("*.md", "*.mdx", "*.rst", "*.adoc")
@@ -133,6 +136,7 @@ class _Files:
     docs: Mapping[str, Path]
     hidden: frozenset[str]
     untold: frozenset[str]  # the folders, by the prefix of their paths, of which git does not say it
+    read: dict[str, Code | None] = field(default_factory=dict)  # symbol -> its code: one that had no room is asked for again
 
     @classmethod
     def of(cls, source: Source, symbols: SymbolIndex) -> _Files:
@@ -173,30 +177,49 @@ class _Files:
 
     def code_of(self, row: Row | None) -> Code | None:
         """The code of a symbol as its file is now; None of one that may not be shown."""
-        now = self.source.now(row) if row is not None and self.may_show(row[3]) else None
-        return self.source.code_of(now) if now is not None else None
+        if row is None:
+            return None
+        if row[0] not in self.read:
+            now = self.source.now(row) if self.may_show(row[3]) else None
+            self.read[row[0]] = self.source.code_of(now) if now is not None else None
+        return self.read[row[0]]
 
 
 class _Links:
-    """What the functions run and hand on, as far as it was asked for."""
+    """What the functions run and hand on, as far as it was asked for. What may run in the place of a method is held once for the method, and
+    never beside each of its callers: there can be thousands of both."""
 
-    def __init__(self, graph: ServingGraph | GraphStore, symbols: SymbolIndex) -> None:
-        self._graph, self._symbols = graph, symbols
+    def __init__(
+        self, graph: ServingGraph | GraphStore, symbols: SymbolIndex, neighbours: Callable[[str], Iterable[str]] | None = None
+    ) -> None:
+        self._graph, self._symbols, self._neighbours = graph, symbols, neighbours
         self._known: set[str] = set()
-        self.runs: dict[str, dict[str, tuple[int, int]]] = defaultdict(dict)  # function -> what it runs, by the place of the call
+        self.runs: dict[str, dict[str, tuple[float, ...]]] = defaultdict(dict)  # function -> what it runs, by the place of the call
         self.uses: dict[str, set[str]] = defaultdict(set)  # and what it hands on to be called, as a command to a parser
+        self.instead: dict[str, list[str]] = {}  # method -> those that implement or override it, and what a field among them holds
         self.run_by_others: set[str] = set()
         self.started: set[str] = set()  # by the program: a command, a route, what a file calls when it is loaded
 
     def is_started(self, node_id: str) -> bool:
         """Whether the program or its language runs it, and no function of the program."""
-        row = self._graph.find_node(node_id) if node_id not in self.started else None
-        return row is None or str(json.loads(row[_METADATA] or "{}").get("alive_reason", "")).startswith(_BY_ITSELF)
+        return node_id in self.started or self._is_alive(node_id, _BY_ITSELF)
+
+    def _is_alive(self, node_id: str, why: tuple[str, ...]) -> bool:
+        row = self._graph.find_node(node_id)
+        return row is not None and str(json.loads(row[_METADATA] or "{}").get("alive_reason", "")).startswith(why)
+
+    def around(self, node_id: str) -> list[str]:
+        """The functions that it calls or that call it."""
+        return [each for each in self._neighbours(node_id) if _counts(each, self._symbols)] if self._neighbours is not None else []
 
     def learn(self, ids: Iterable[str]) -> None:
         """Who runs and uses these functions."""
         new = {node_id for node_id in ids if node_id not in self._known and _counts(node_id, self._symbols)}
         self._known |= new
+        for method, those in may_run(new, fits_of(self._graph))[0].items():
+            self.instead[method] = list(
+                dict.fromkeys(each for one in those if _counts(one, self._symbols) for each in (one, *self._holds(one)))
+            )
         for (user, target, via), places in places_between(self._graph, new).items():
             entry = self._symbols.get(user)
             if user == target or (entry is not None and entry.is_test):
@@ -206,11 +229,45 @@ class _Links:
             if not _counts(user, self._symbols):
                 continue
             if via in _RUNS:
-                self.run_by_others.add(target)
-                if places:
-                    self.runs[user][target] = min((line, column or 0) for line, column, *_ in places)
+                if target not in self.run_by_others:
+                    self.run_by_others.update((target, *self.instead.get(target, ())))
+                if places:  # at one place the surest first: the method that is named before one that may run there
+                    self.runs[user][target] = min((line, column or 0, 0 if column is None else -sure) for line, column, sure in places)
             if via in _RUNS or via == EdgeType.REFERENCES.value:
                 self.uses[user].add(target)
+
+    def _holds(self, method: str) -> list[str]:
+        """The function that a field holds: ``match: Match = matchAll`` is a method whose code is written elsewhere."""
+        if not self._is_alive(method, _ELSEWHERE):
+            return []
+        held = _query_outgoing_edges(self._graph, method).get(EdgeType.REFERENCES.value, [])
+        return [each["id"] for each in held if _counts(each["id"], self._symbols)]
+
+    def beside(self, user: str) -> Callable[[str], list[str]]:
+        """Method -> what a call of it by this function may run in its place: those that implement or override it, and what the graph links at
+        the very place of the call, as it does for Python."""
+        at: dict[tuple[int, int], set[str]] = defaultdict(set)
+        for (_, target, via), places in places_between(self._graph, set(self.around(user)), user).items():
+            for line, column, _ in places if via in _RUNS else ():
+                if column is not None:
+                    at[line, column].add(target)
+        return lambda method: [
+            *self.instead.get(method, ()),
+            *(each for _, those in sorted(at.items()) if method in those for each in sorted(those) if each != method),
+        ]
+
+    def among(self, chosen: Collection[str]) -> dict[str, dict[str, tuple[float, ...]]]:
+        """What of these each of them runs, by the place of the call. Behind a method, and below it, stand those that may run in its place."""
+        inside = set(chosen)
+        instead = {method: [each for each in those if each in inside] for method, those in self.instead.items()}
+        found: dict[str, dict[str, tuple[float, ...]]] = {}
+        for user in chosen:
+            below = found[user] = {each: (math.inf, number) for number, each in enumerate(instead.get(user, ()))}
+            for method, at in self.runs.get(user, {}).items():
+                for number, each in enumerate((method, *instead.get(method, ()))):
+                    if each in inside and each != user:
+                        below[each] = min((*at, number), below.get(each, (*at, number)))
+        return found
 
 
 def explain_topic(
@@ -222,12 +279,12 @@ def explain_topic(
     asked = _read(topic, engine.body, engine.symbols, source)
     if not asked.scores:
         return None
-    symbols, files, links = engine.symbols, _Files.of(source, engine.symbols), _Links(graph, engine.symbols)
+    symbols, files, links = engine.symbols, _Files.of(source, engine.symbols), _Links(graph, engine.symbols, engine.neighbours)
     near = _ranked(asked.scores, symbols, engine.neighbours)
     core, missed = _core(list(near), links, graph, files, sizes)
-    used = _fill(core, near, links, engine.neighbours, graph, files, sizes)
-    order = _in_order(_entries_first(list(core), near, links), links.runs)
-    begins = [i for i in order if not any(i in links.runs.get(user, ()) for user in core if user != i)]
+    used = _fill(core, near, links, graph, files, sizes)
+    runs = links.among(core)
+    order, begins = _in_order(_entries_first(list(core), near, links, runs), runs)
     out, shown = [f"# {cut(' '.join(topic.split()))}", ""], list(core.values())
     if asked.elsewhere:
         out += [*_places(asked.elsewhere, files, symbols, sizes), ""]
@@ -426,11 +483,17 @@ def _core(
     around = ranked[: _NEAREST + _FARTHER]
     links.learn(around)
     place = {node_id: number for number, node_id in enumerate(around)}
-    middle = dict.fromkeys(
-        each
-        for node_id in around[:_NEAREST]
-        for each in (node_id, *sorted((t for t in links.runs.get(node_id, ()) if t in place), key=place.__getitem__))
-    )
+
+    def called(user: str) -> Iterator[str]:
+        """Of what the function runs that which is near, too. What may run in the place of a method that others implement or override
+        stands beside it, near or not, and first beside the function itself: it seldom says the words of the topic, and it is what decides."""
+        yield from sorted(links.instead.get(user, ()), key=lambda each: place.get(each, len(place)))
+        beside = links.beside(user)
+        for method in sorted((each for each in links.runs.get(user, ()) if each in place), key=place.__getitem__):
+            yield method
+            yield from sorted(beside(method), key=lambda each: place.get(each, len(place)))
+
+    middle = dict.fromkeys(each for node_id in around[:_NEAREST] for each in (node_id, *called(node_id)))
     begins = [i for i in around if i not in middle and i not in links.run_by_others and not middle.keys().isdisjoint(links.runs.get(i, ()))]
     core: dict[str, Code] = {}
     left = sizes.code
@@ -459,7 +522,6 @@ def _fill(
     core: dict[str, Code],
     near: Mapping[str, float],
     links: _Links,
-    neighbours: Callable[[str], Iterable[str]] | None,
     graph: ServingGraph | GraphStore,
     files: _Files,
     sizes: Sizes,
@@ -470,8 +532,11 @@ def _fill(
     found: dict[str, None] = {}
     at = list(core)
     for _ in range(_STEPS):
-        links.learn(each for user in at for each in (neighbours(user) if neighbours is not None else ()))
+        links.learn(each for user in at for each in links.around(user))
         users = {target: user for user in reversed(at) for target in links.uses.get(user, ())}
+        for method in sorted((users.keys() | set(at)) & links.instead.keys()):
+            for each in links.instead[method]:
+                users.setdefault(each, users.get(method, method))
         at = sorted((i for i in users if i not in core and i not in found), key=lambda i: (-near.get(i, 0.0), i))
         found |= dict.fromkeys(at)
         for node_id in at:
@@ -517,38 +582,65 @@ def _heads(nearest: list[str], symbols: SymbolIndex, graph: ServingGraph | Graph
     return heads
 
 
-def _entries_first(chosen: list[str], near: Mapping[str, float], links: _Links) -> list[str]:
+def _entries_first(
+    chosen: list[str], near: Mapping[str, float], links: _Links, runs: Mapping[str, Mapping[str, tuple[float, ...]]]
+) -> list[str]:
     """First those that the program starts from: a command, a route. Then those that nobody runs as far as the graph knows, then those whose
     callers are not shown. Of each the one first that leads to the most of the topic."""
 
     def below(start: str) -> float:
         seen, todo = {start}, [start]
         while todo:
-            new = [each for each in links.runs.get(todo.pop(), ()) if each in inside and each not in seen]
+            new = [each for each in runs[todo.pop()] if each not in seen]
             seen |= set(new)
             todo += new
         return sum(near.get(each, 0.0) for each in seen)
 
-    inside = set(chosen)
-    called = {target for user in chosen for target in links.runs.get(user, ())}
+    called = {target for user in chosen for target in runs[user]}
     weight = {node_id: below(node_id) for node_id in chosen if node_id not in called}
     rank = {i: 2 if i in links.run_by_others else 0 if links.is_started(i) else 1 for i in weight}
     return sorted(chosen, key=lambda node_id: (rank.get(node_id, 3), -weight.get(node_id, 0.0)))
 
 
-def _in_order(chosen: list[str], calls: Mapping[str, Mapping[str, tuple[int, int]]]) -> list[str]:
-    """From where the way begins down the calls, in the order of their lines; each function once."""
-    inside = set(chosen)
-    called = {target for user in chosen for target in calls.get(user, ()) if target in inside}
+def _in_order(chosen: list[str], runs: Mapping[str, Mapping[str, tuple[float, ...]]]) -> tuple[list[str], list[str]]:
+    """From where the way begins down the calls, in the order of their lines; each function once. And where it begins."""
+    users: dict[str, list[str]] = defaultdict(list)
+    for user in chosen:
+        for target in runs[user]:
+            users[target].append(user)
     order: dict[str, None] = {}
-    for start in [*(i for i in chosen if i not in called), *chosen]:  # those of a circle, which nobody begins, last
+    begins: list[str] = []
+    for one in [*(i for i in chosen if i not in users), *chosen]:
+        if one in order:
+            continue
+        start = _first_of_circle(one, chosen, runs, users) if one in users else one  # nobody begins those of a circle: they come last
+        begins.append(start)
         todo = [start]
         while todo:
             if (node_id := todo.pop()) not in order:
                 order[node_id] = None
-                below = calls.get(node_id, {})
-                todo += [t for t in sorted(below, key=lambda t: (below[t], t), reverse=True) if t in inside and t not in order]
-    return list(order)
+                below = runs[node_id]
+                todo += [t for t in sorted(below, key=lambda t: (below[t], t), reverse=True) if t not in order]
+    return list(order), begins
+
+
+def _first_of_circle(node_id: str, chosen: list[str], runs: Mapping[str, Iterable[str]], users: Mapping[str, Iterable[str]]) -> str:
+    """The first of *chosen* in the circle that leads to a function which is called, but by nobody from whom the way begins."""
+
+    def reached(links: Mapping[str, Iterable[str]]) -> dict[str, None]:
+        found, todo = {node_id: None}, [node_id]
+        while todo:
+            new = [each for each in links.get(todo.pop(), ()) if each not in found]
+            found.update(dict.fromkeys(new))
+            todo += new
+        return found
+
+    while True:
+        above, below = reached(users), reached(runs)
+        higher = [each for each in above if each not in below]
+        if not higher:
+            return next(each for each in chosen if each in above)
+        node_id = higher[-1]
 
 
 # -- what stands around them -------------------------------------------------------------------------------------------

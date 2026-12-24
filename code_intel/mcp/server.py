@@ -25,7 +25,8 @@ def main() -> None:
         cli()
     from code_intel.mcp.renewing import Connection
 
-    flags = ["-P"] if sys.flags.safe_path else []
+    kept = {"-P": sys.flags.safe_path, "-E": sys.flags.ignore_environment, "-s": sys.flags.no_user_site}  # -I is all three
+    flags = [flag for flag, is_set in kept.items() if is_set]
     code = Connection([sys.executable, *flags, "-m", "code_intel.mcp.stdio_server", *sys.argv[1:]]).run()
     os._exit(code)  # a thread may read the client's pipe still, and Python's own way out would wait for it
 

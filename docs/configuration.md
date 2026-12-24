@@ -41,8 +41,11 @@ out by `[languages]` or `--no-language` is not built.
 
 - `--frontend PATH` is deprecated. It still builds PATH's TypeScript/JavaScript under `frontend/` beside `--repo`,
   as before, and prints a warning. For a frontend in another repository, list both as `[[repos]]` (below).
-- `--incremental` stays incremental for changed Python and TypeScript/JavaScript files. A changed file of another language
-  rebuilds in full, and so does a changed `tsconfig.json` or `package.json`.
+- `--incremental` reads changed Python and TypeScript/JavaScript files again, and those that depend on them. After a change
+  of a Go, Rust, Java, Kotlin, C or C++ file, or of one that these languages read (`go.mod`, `Cargo.toml`, a header), it does
+  all files of that language again (Java together with Kotlin, C with C++) and leaves every other language as it is. After a change of `tsconfig.json`, `package.json` or `pnpm-workspace.yaml` it reads the files again of
+  which an import leads elsewhere now. After a change of `pyproject.toml`, `setup.py` or `setup.cfg` it rebuilds in full only
+  when the project is installed in another way: other import names, or other folders for its packages.
 - `--incremental` with other languages than the last build, by `[languages]` or `--no-language`, builds everything again.
 - A repository that tracks any TS/JS gets it built, so a Python project's bundled or static `.js` files join its
   graph too. Leave them out with an `exclude` pattern.

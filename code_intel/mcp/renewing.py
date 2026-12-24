@@ -5,8 +5,8 @@ upgrade the new one writes graphs that the old one cannot read, or answers less 
 starts keeps only the pipes, and the server runs behind it as its child. Before a question is handed on, the installed program is compared
 with the one that the child was started with. If it is another one, a new child is started beside the old one and gets the client's own
 handshake again. When it has answered that, it gets the questions from then on. The old one ends once the new one has answered a call of a
-tool and it has none left itself; until then it can take over again. If the new one does not start, the old one goes on. If the old one dies
-meanwhile, the new one gets what it had to answer. The instructions of a server are part of the handshake: an open window keeps the first ones.
+tool and it has none left itself; until then it can take over again. If the new one does not start, the old one goes on. A server that dies
+leaves what it had to answer to the program that is installed by then, if that is another one. The instructions of a server are part of the handshake: an open window keeps the first ones.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from importlib.metadata import PackageNotFoundError, distribution
+from importlib.metadata import Distribution, PackageNotFoundError, distributions
 from pathlib import Path
 from typing import IO, Any, NamedTuple
 
@@ -31,6 +31,8 @@ import code_intel
 HANDSHAKE_S = 20.0
 #: Seconds that a server which is not needed any more has to end by itself once its pipe is closed.
 END_S = 5.0
+#: Seconds between two looks at an installation that is not at its end, while no server is there.
+LOOK_S = 0.05
 
 Message = dict[str, Any]
 
@@ -45,7 +47,7 @@ class Installed(NamedTuple):
 
 def installed() -> Installed:
     try:
-        package = distribution("code-intel")
+        package = _package()
         record, source = (_digest(package.read_text(name)) for name in ("RECORD", "direct_url.json"))
     except (PackageNotFoundError, OSError):
         record = source = None
@@ -56,6 +58,14 @@ def installed() -> Installed:
     return Installed(record, source, graphs)
 
 
+def _package() -> Distribution:
+    """Also in an environment that was made anew with another Python, as by ``uv tool upgrade --python``: its folder is another one then."""
+    folders = [*sys.path, *map(str, Path(sys.prefix).glob("lib/python*/site-packages"))]
+    if (found := next(iter(distributions(name="code-intel", path=folders)), None)) is None:
+        raise PackageNotFoundError("code-intel")
+    return found
+
+
 def _digest(text: str | None) -> str | None:
     return hashlib.sha256(text.encode()).hexdigest() if text is not None else None
 
@@ -63,7 +73,7 @@ def _digest(text: str | None) -> str | None:
 def _packages() -> int:
     """Changes when a package comes or goes beside ours, as one that the new program needs and that is installed after it."""
     with contextlib.suppress(PackageNotFoundError, OSError):
-        return os.stat(Path(str(distribution("code-intel").locate_file("")))).st_mtime_ns
+        return os.stat(Path(str(_package().locate_file("")))).st_mtime_ns
     return 0
 
 
@@ -146,6 +156,7 @@ class Connection:
         self._listing: set[str] = set()  # the ids of the client's questions for the tools
         self._tools: Any = None  # the tools that the client knows
         self._closed = False  # the client asks nothing any more
+        self._half_since = 0.0  # when an installation was first seen that is not at its end, with no server there
         self._stopping = False
 
     def run(self) -> int:
@@ -192,9 +203,26 @@ class Connection:
         self._said.put((who, None))
 
     def _serve(self) -> int:
-        while self._server in self._running or self._new is not None or (self._closed and self._old):
+        while True:
             left = self._new.until - time.monotonic() if self._new is not None else None
-            if left is not None and left <= 0:
+            if left is None and self._server not in self._running and not (self._closed and self._old):  # nobody is there to answer
+                if self._closed or not self._told or self._ready is None:
+                    return self._server.end()
+                now = installed()  # one look for both questions: it can come to its end between two
+                if self._is_another(now):
+                    self._renew(now)
+                    continue
+                if not self._is_half(now):
+                    return self._server.end()
+                self._half_since = self._half_since or time.monotonic()
+                if time.monotonic() > self._half_since + HANDSHAKE_S:
+                    print(
+                        f"code-intel: its server ended during an installation, which has not come to its end in {HANDSHAKE_S:.0f} s",
+                        file=sys.stderr,
+                    )
+                    return self._server.end()
+                left = LOOK_S
+            if left is not None and left <= 0:  # only a new one has an end to its time here
                 self._does_not_start()
                 continue
             try:
@@ -209,7 +237,6 @@ class Connection:
                 self._close()
             else:
                 self._ended(who)
-        return self._server.end()
 
     def _close(self) -> None:
         """The client asks nothing any more. What it asked is answered, however long that takes, as by a server without us."""
@@ -237,9 +264,10 @@ class Connection:
         else:
             if method == "tools/list":
                 self._listing.add(asked)
-            if self._new is None and self._told and self._ready is not None and self._is_another():
-                self._renew()
-            if self._new is not None:
+            is_there = self._server in self._running  # else the loop looks for another one
+            if is_there and self._new is None and self._told and self._ready is not None and self._is_another(now := installed()):
+                self._renew(now)
+            if self._new is not None or not is_there:
                 self._held.append((asked, line))
             else:
                 self._hand_on(asked, line)
@@ -261,17 +289,20 @@ class Connection:
             server.open.pop(asked, None)
         self._let_go()
 
-    def _is_another(self) -> bool:
-        now, then = installed(), self._server.program
-        if now == then or (now.record is None and then.record is not None):  # the second: in the middle of an installation
+    def _is_another(self, now: Installed) -> bool:
+        if now == self._server.program or self._is_half(now):
             return False
         return self._failed is None or self._failed != (now, _packages())
 
+    def _is_half(self, now: Installed) -> bool:
+        """In the middle of an installation."""
+        return now.record is None and self._server.program.record is not None
+
     # -- a new server --------------------------------------------------------------------------------------------------
 
-    def _renew(self) -> None:
+    def _renew(self, program: Installed) -> None:
         """Start one, and give it the client's own handshake, with the version of the protocol that the client was told."""
-        program, packages = installed(), _packages()
+        packages, self._half_since = _packages(), 0.0
         try:
             self._new = new = self._start(program, packages)
         except OSError:
@@ -307,6 +338,8 @@ class Connection:
 
     def _goes_on_with(self, server: _Server) -> None:
         self._server = server
+        if server not in self._running:
+            return  # what is held waits for the one that the loop looks for
         held, self._held = self._held, []
         for asked, line in held:
             self._hand_on(asked, line)
@@ -351,8 +384,8 @@ class Connection:
         return line
 
     def _ended(self, server: _Server) -> None:
-        """A server has ended. What it had to answer goes to another one: to its successor, also to one that has its handshake yet to do, or
-        from one that has not answered a call yet back to the one before it. Without another the connection ends, and the client sees that."""
+        """A server has ended. What it had to answer goes to another one: to its successor, also to one that is yet to start, or from one that
+        has not answered a call yet back to the one before it. Without another the connection ends (:meth:`_serve`), and the client sees that."""
         self._running.remove(server)
         self._stop(server)  # its pipe, and what the system keeps of it
         if server is self._new:
@@ -362,10 +395,9 @@ class Connection:
         elif server is self._server and self._old and not server.has_answered:
             self._failed = server.program, server.packages
             self._goes_on_with(self._old.pop())
-        elif server is self._server and self._new is not None:
-            self._held = [*server.open.items(), *self._held]
-            return None
         else:
+            if server is self._server:
+                self._held = [*server.open.items(), *self._held]
             return None
         for asked, line in server.open.items():
             self._hand_on(asked, line)

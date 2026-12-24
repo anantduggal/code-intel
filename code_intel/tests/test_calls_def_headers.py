@@ -60,7 +60,7 @@ def test_what_runs_the_def_calls_what_its_header_calls(tmp_path):
         "annotated": {"built by Depends", "built by Query", "uses get_db"},
         "returned": {"built by Query"},
         "plain": {"uses get_db"},
-        "Model": {"built by mixin", "calls Query"},
+        "Model": {"built by mixin", "calls Query", "uses Base"},
         "Model.method": {"built by Query"},
         "hides": {"built by Query"},
         "around": {"calls Query", "uses around.inner"},
@@ -82,6 +82,7 @@ def test_nothing_calls_what_an_unevaluated_annotation_holds(tmp_path):
 def test_a_method_of_a_class_in_a_function(tmp_path):
     app = "from lib import Query\n\n\ndef make():\n    class Local:\n        def run(self, q=Query(1)): ...\n\n    return Local\n"
     assert _uses(tmp_path / "repo", {"lib.py": LIB, "app.py": app}) == {
+        "make": {"uses make.Local"},
         "make.Local": {"calls Query"},
         "make.Local.run": {"built by Query"},
     }

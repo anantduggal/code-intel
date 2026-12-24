@@ -3,8 +3,8 @@
 ## The graph
 
 `code-intel build` turns a repository into a directed graph: **nodes** for code entities and **edges** for the
-relationships between them. The graph is stored in a SQLite file next to a pickle of the
-in-memory graph, a BM25 index and a symbol index, all under `.code-intel/`.
+relationships between them. The graph is stored in a SQLite file next to a
+BM25 index and a symbol index, all under `.code-intel/`.
 
 Every node has an id of the form `path:qualified.name:Kind`, for example `src/click/core.py:Context.invoke:Method`.
 
@@ -12,7 +12,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 |---|---|
 | `File`, `Folder` | the repository tree (tracked files only) |
 | `Function`, `Method`, `Class`, `Constant` | definitions, in every language a plug-in covers |
-| `Field` | what a class keeps under a name: declared in its body, or first set by `self.x = ...` in a method. Python: whose field `order.total` is, the types in the code say, or a type checker where one is asked (`CODE_INTEL_CHECKER`, [configuration](configuration.md)) |
+| `Field` | what a class keeps under a name: declared in its body, or first set by `self.x = ...` in a method. In TypeScript and JavaScript also a member of an interface, of an object type, of an enum or of a validator's object (`z.object({...})`), with its written `type` and `default`. Python: whose field `order.total` is, the types in the code say, or a type checker where one is asked (`CODE_INTEL_CHECKER`, [configuration](configuration.md)) |
 | `Interface`, `TypeAlias`, `Enum` | type definitions |
 | `Component`, `Hook` | React components and hooks (TS/TSX) |
 | `ExternalModule` | a package imported from outside the repository |
@@ -28,7 +28,7 @@ Every node has an id of the form `path:qualified.name:Kind`, for example `src/cl
 | `CALLS` | caller → callee, with a resolution tier and the call line |
 | `EXTENDS`, `IMPLEMENTS` | subclass → base; class → protocol or interface |
 | `USES_TYPE` | symbol → type used in its annotations |
-| `READS`, `WRITES` | who takes the value of a field, and who sets a field or a package variable of Go, with every line and the value as written. `callers`, `impact` and `context` of a field and the [explorer](explorer.md) show them; search and dead code leave them and `Field` out |
+| `READS`, `WRITES` | who takes the value of a field, and who sets a field, a constant of Python or a package variable of Go, with every line and the value as written. `callers`, `impact` and `context` of a field and the [explorer](explorer.md) show them; search and dead code leave them and `Field` out |
 | `ROUTES_TO` | endpoint → handler |
 | `MEMBER_OF`, `STEP_IN_PROCESS` | symbol → community; symbol → process |
 | `COUPLED_WITH` | files that change together in git history |
@@ -60,6 +60,7 @@ Each `CALLS` edge records how it was resolved (`resolution_tier`) and a confiden
 | `receiver_method` | 0.8 | a method call on `self`/`cls`, or on a receiver whose type the code declares: an annotation, `x = T(...)`, a return annotation (`make().m()`), a typed attribute (`self.console.print()`), a test's parameter by the pytest fixture of its name |
 | `override_dispatch` | 0.6 | the same call also reaching each in-repo override of the method in a subclass of the declared type; and `self.m()` where no base has `m`, reaching each subclass's `m`, or the class that the attribute `m` holds (`storage_class = FileStorage`) |
 | `fixture` | 1.0; 0.6 for one of several that `request.getfixturevalue(name)` can name | a test, or a pytest fixture, to each fixture that pytest runs for it: a parameter of its name, `@pytest.mark.usefixtures`, `request.getfixturevalue`, or `autouse=True` |
+| `used_on_value` | 0.6 | a call on a value that nothing gives a type (`def pay(cart): cart.total()`), to each class that has everything the code uses on it, unless a type of Python fits as well ([decision 0168](decisions/0168-a-value-without-a-type-is-each-class-that-has-what-is-used.md)) |
 | `global_fuzzy` | 0.5 | a last-resort match on the name alone |
 
 A call the resolver cannot place is left out rather than guessed. `eval/jedi_calls.py` grades every edge

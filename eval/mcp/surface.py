@@ -20,8 +20,11 @@ def measure(db: Path) -> dict:
 
     mcp = create_mcp_server(db)
     tools = asyncio.run(mcp.list_tools())
-    listing = json.dumps({"tools": [t.model_dump(by_alias=True, exclude_none=True) for t in tools]})
-    per_tool = {t.name: len(json.dumps(t.model_dump(by_alias=True, exclude_none=True))) for t in tools}
+    listed = [
+        t.model_dump(by_alias=True, exclude_none=True, exclude={"meta"}) for t in tools
+    ]  # ``_meta`` is for the client, no model reads it
+    listing = json.dumps({"tools": listed})
+    per_tool = {each["name"]: len(json.dumps(each)) for each in listed}
     instructions = mcp.instructions or ""
     total = len(listing.encode()) + len(instructions.encode())
     return {

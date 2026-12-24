@@ -16,11 +16,13 @@ beside each method that fits: in generated code thousands of callers meet thousa
 
 from __future__ import annotations
 
+import functools
 import json
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from os.path import splitext
 from typing import Any, NamedTuple, NotRequired, Protocol, TypedDict
 
-from code_intel.constants import MAY_RUN, EdgeType
+from code_intel.constants import MAY_RUN, PYTHON_EXTENSIONS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.graph import KnowledgeGraph
 
@@ -28,6 +30,10 @@ DISPATCHES = "dispatches"
 OTHERS_FIT = "dispatches_open"
 #: The links into M that lead to what it may run: a call, and M given as a value (``s.Load`` without a call).
 _PASSED_ON = (EdgeType.CALLS, EdgeType.REFERENCES)
+_METHOD, _PROTOCOL = f":{NodeKind.METHOD}", "Protocol"
+_PYTHON = frozenset({*PYTHON_EXTENSIONS, ""})  # a file without an ending that has symbols is a program
+#: The languages where a type fits another by its shape (:class:`ByShape`). Go's does, too, and its build knows every type that fits.
+_FITS_BY_SHAPE = (_PYTHON, frozenset({".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte"}))
 
 
 class Fit(NamedTuple):
@@ -230,6 +236,53 @@ def _marked(found: Iterable[tuple[str, _Mark | None]]) -> tuple[dict[str, str], 
 def _only(sure: float | None, others: bool) -> float:
     """How sure it is that no other method fits: what the link says, unless others can fit that the build does not know."""
     return min(sure, MAY_RUN) if sure is not None and others else sure if sure is not None else MAY_RUN
+
+
+class _Type(NamedTuple):
+    """Of a type: whether a class, its methods, and what it inherits from, by their last names."""
+
+    is_class: bool
+    methods: frozenset[str]
+    bases: frozenset[str]
+
+
+class ByShape:
+    """Which methods a call through another type may run though no link says so: in TypeScript, and for a ``Protocol`` of Python, a type
+    fits where it has the methods that are asked for, and nobody writes that down."""
+
+    def __init__(self, store: GraphStore) -> None:
+        self._query = store.query
+        self._type = functools.lru_cache(maxsize=None)(self._read)
+
+    def may_run(self, called: str, method: str) -> bool:
+        """Whether a call of the method ``called`` may run ``method``, another one of the same name."""
+        if not (called.endswith(_METHOD) and method.endswith(_METHOD)):
+            return False
+        types = _owner(called), _owner(method)
+        written_in = {splitext(one.partition(":")[0])[1] for one in types}
+        if types[0] == types[1] or not any(written_in <= language for language in _FITS_BY_SHAPE):
+            return False
+        asked, has = map(self._type, types)
+        if not has.is_class or _PROTOCOL in has.bases or (written_in <= _PYTHON and _PROTOCOL not in asked.bases):
+            return False  # an interface has nothing to run
+        # Which of an interface's methods may be missing is not known, nor what a base brings.
+        return not asked.is_class or bool(has.bases) or asked.methods <= has.methods
+
+    def _read(self, owner: str) -> _Type:
+        ids = [f"{owner}:{kind}" for kind in (NodeKind.CLASS, NodeKind.INTERFACE)]
+        is_class = any(
+            i.endswith(f":{NodeKind.CLASS}") for (i,) in self._query(f"SELECT id FROM CodeNode WHERE id {among('ids')}", {"ids": ids})
+        )
+        methods = self._query(
+            f"SELECT b.name FROM {LINKS} WHERE a.id {among('ids')} AND r.type = 'DEFINES' AND b.kind = 'Method'", {"ids": ids}
+        )
+        bases = self._query(f"SELECT b.name FROM {LINKS} WHERE a.id {among('ids')} AND r.type IN ('EXTENDS', 'IMPLEMENTS')", {"ids": ids})
+        return _Type(is_class, frozenset(name for (name,) in methods), frozenset(name for (name,) in bases))
+
+
+def _owner(method: str) -> str:
+    """The id of what a method belongs to, without its kind."""
+    return method.removesuffix(_METHOD).rpartition(".")[0]
 
 
 class HeldFits:

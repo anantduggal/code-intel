@@ -14,6 +14,25 @@ from code_intel.review import snapshot
 from code_intel.review.engine import review
 from code_intel.review.snapshot import SnapshotBuilder, _load, laid_out, parsed_languages
 
+#: a type that has a method of its own and the same one through a type of another module: only who reads that module knows that it stays
+ORDER = """package shop
+
+import "example.net/rates"
+
+type Order struct{ rates.Rate }
+
+func (o Order) Cents() int { return 1 }
+
+func (o Order) Weight() int { return 2 }
+
+func Price(n int) int { return n }
+"""
+SHORTER = 'package shop\n\nimport "example.net/rates"\n\ntype Order struct{ rates.Rate }\n'
+VENDORED = {
+    "vendor/modules.txt": "# example.net/rates v1.0.0\n## explicit\nexample.net/rates\n",
+    "vendor/example.net/rates/rates.go": "package rates\n\ntype Rate struct{}\n\nfunc (r Rate) Cents() int { return 3 }\n",
+}
+
 #: {path: text} before, and what the change makes of it: every check that reads a line of the base has something to read
 PROJECTS = {
     "python": (
@@ -41,6 +60,19 @@ PROJECTS = {
         },
         {"shop.go": "package shop\n\nfunc Total(n int, m int) int { return n * m }\n"},
     ),
+    "go with a vendor folder": (
+        {"go.mod": "module example.com/shop\n\ngo 1.24\n\nrequire example.net/rates v1.0.0\n", "order.go": ORDER, **VENDORED},
+        {"order.go": SHORTER},
+    ),
+    "go with a workspace's vendor folder": (
+        {
+            "go.work": "go 1.24\n\nuse ./shop\n",
+            "shop/go.mod": "module example.com/shop\n\ngo 1.24\n\nrequire example.net/rates v1.0.0\n",
+            "shop/order.go": ORDER,
+            **VENDORED,
+        },
+        {"shop/order.go": SHORTER},
+    ),
 }
 
 
@@ -59,6 +91,8 @@ def _project(git_repo, language: str, more: dict[str, str] | None = None):
     for path, text in {**before, **(more or {})}.items():
         repo.write(path, text)
     base = repo.commit("before")
+    for release in ("v1.0.0", "shop/v1.0.0"):  # of a module at the top, and of one in a folder: others may use what it exports
+        repo.git("tag", release)
     for path, text in after.items():
         repo.write(path, text)
     return repo, base, repo.commit("after")
@@ -79,6 +113,28 @@ def test_what_is_in_the_cache_is_not_written_out_and_the_review_is_the_same(git_
     again = _said(repo, base, head, tmp_path / "cache")
     assert again == first
     assert written == []
+
+
+@pytest.mark.parametrize("language", [name for name in PROJECTS if "vendor" in name])
+def test_a_method_that_a_vendored_type_still_gives_is_not_told(git_repo, tmp_path, language):
+    repo, base, head = _project(git_repo, language)
+    for _turn in ("built", "from the cache"):
+        said = " ".join(f.title for f in review(repo.path, f"{base}...{head}", cache_dir=tmp_path / "cache").findings)
+        assert "Weight" in said and "Price" in said and "Cents" not in said
+
+
+def test_open_edits_read_a_vendor_folder_that_git_ignores(git_repo, tmp_path):
+    before, after = PROJECTS["go with a vendor folder"]
+    repo = git_repo("shop")
+    for path, text in {**before, ".gitignore": "/vendor/\n"}.items():
+        repo.write(path, text)
+    repo.commit("before")
+    repo.git("tag", "v1.0.0")
+    for path, text in after.items():
+        repo.write(path, text)
+    for _turn in ("built", "from the cache"):
+        said = " ".join(f.title for f in review(repo.path, cache_dir=tmp_path / "cache").findings)
+        assert "Weight" in said and "Price" in said and "Cents" not in said
 
 
 def test_only_the_new_side_is_written_where_the_base_is_in_the_cache(git_repo, tmp_path, written):
@@ -118,7 +174,18 @@ def test_files_that_git_writes_otherwise_are_read_from_the_folder(git_repo, tmp_
 
 
 @pytest.mark.parametrize(
-    "other", [{"asked": 5}, {"asked": {"names": 5}}, {"files": 5}, {"files": [[]]}, {"languages": None}, {"languages": [[]]}], ids=str
+    "other",
+    [
+        {"asked": 5},
+        {"asked": {"names": 5}},
+        {"asked": {"names": ["tsconfig.json"]}},
+        {"asked": {"links": 5}},
+        {"files": 5},
+        {"files": [[]]},
+        {"languages": None},
+        {"languages": [[]]},
+    ],
+    ids=str,
 )
 def test_a_cache_of_another_form_is_built_anew(git_repo, tmp_path, other):
     """It lies in the repository, which may bring one of its own."""

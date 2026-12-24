@@ -1,0 +1,2 @@
+A TypeScript or JavaScript file keeps where each of its imports led. An update compares that with where they lead now, so
+that a change of ``package.json`` or ``tsconfig.json`` needs no build of the whole graph; an older graph does not say it.

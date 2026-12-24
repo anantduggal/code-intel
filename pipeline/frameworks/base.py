@@ -72,6 +72,8 @@ class FrameworkPlugin(Protocol):
     id: str
     display_name: str
     languages: frozenset[str]  # language plug-in ids ("python", "typescript", "go", "java", "rust", ...)
+    # Optional ``route_languages``: those of them in whose files ``endpoints`` looks, where it is not all. An edit in another
+    # language leaves the routes as they are.
 
     def applies(self, ctx: FrameworkCtx) -> bool:
         """Cheap gate: does the build use this framework at all? (base classes and alive rules run only if so)"""

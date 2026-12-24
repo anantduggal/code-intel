@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 from code_intel.constants import NodeKind
 
 if TYPE_CHECKING:
+    from tree_sitter import Node as SyntaxNode
     from tree_sitter import Tree
 
     from code_intel.graph import KnowledgeGraph
@@ -30,6 +31,10 @@ Maturity = Literal["L0", "L1", "L2", "L3", "L4"]
 """L0 files only · L1 symbols · L2 + imports · L3 + calls · L4 + types/heritage/dead code tuned."""
 
 PHASES: tuple[str, ...] = ("parse", "resolve_imports", "trace_calls")
+
+#: The languages of which an update does the changed files again and those that depend on them. It runs the phases of any
+#: other as a build does, over all of that language's files.
+UPDATED_BY_FILE = frozenset({"python", "typescript"})
 
 
 @dataclass
@@ -69,6 +74,7 @@ class LanguagePlugin(Protocol):
     # A question waits for the edits of this language before it is answered. Yes only where the whole update after an edit was
     # measured under 2 s on a large project, not merely where there is an update file by file.
     quick_update: bool
+    heritage_phase: str  # the phase that adds its EXTENDS and IMPLEMENTS
 
     def available(self) -> bool:
         """True when the grammar and anything else the plug-in needs can be imported."""
@@ -114,13 +120,25 @@ class BaseLanguagePlugin:
     maturity: Maturity = "L0"
     shares_code_with: frozenset[str] = frozenset()
     quick_update = False
+    heritage_phase: str = "parse"
     grammar_module: str | None = None
     import_statements: frozenset[str] = frozenset()  # what the grammar calls the statements that bring names into a file
-    member_names: frozenset[str] = frozenset()  # what it calls a name that is read off an object, where a plain name is called otherwise
 
     def grammar_function(self, ending: str) -> str:
         """The function of ``grammar_module`` that gives the grammar for files with this *ending*."""
         return "language"
+
+    def reads_a_key(self, name: SyntaxNode) -> bool:
+        """Whether the word at this place of a syntax tree can be a function in an object literal that is read off that object."""
+        return True
+
+    def says_a_key(self, name: SyntaxNode, readers: Collection[str]) -> bool:
+        """Whether the word at this place of a syntax tree is a text that is handed to one of the functions *readers*."""
+        return False
+
+    def read_by_a_key(self, root: SyntaxNode, line: int, name: str) -> frozenset[str]:
+        """The functions that read an object literal with the key *name* on this *line* by a key that is handed to them."""
+        return frozenset()
 
     def runs_through_its_class(self, method: str) -> bool:
         """Whether the language itself calls a *method* of this name, so that code which uses it names the class."""

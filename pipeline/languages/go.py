@@ -392,6 +392,7 @@ class GoPlugin(BaseLanguagePlugin):
     grammar_module = SPEC.grammar_module
     import_statements = frozenset({"import_declaration"})
 
+    heritage_phase = "trace_calls"  # which types fit an interface from outside is known when the calls have been followed
     dispatch = "wrappers"  # interface calls: "wrappers" (see dispatch_targets) or "off"
 
     def __init__(self) -> None:
@@ -429,6 +430,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._selected: dict[tuple[str, str, str, str | None, int], tuple[Selected, ...]] = {}  # see select
         self._made_of: dict[tuple[str, str, str | None, int], GoType | None] = {}  # see underlying
         self._from_outside: dict[str, GoPackage | None] = {}  # see package
+        self._declared: dict[str, list[tuple[TypeRef, str]]] = {}  # the same, test files included
 
     # -- ownership ---------------------------------------------------------------------------------------------
     def owns(self, rel_path: str) -> bool:
@@ -924,7 +926,7 @@ class GoPlugin(BaseLanguagePlugin):
                     (outer, method) for receiver, method in found for outer, tests in embedders.get(receiver, ())
                     if (methods is declared or not tests) and method in self.methods(outer, name)
                 ]
-        self._link_implementers(graph, declared)
+        self._declared = declared
 
     def _embedders(self) -> dict[TypeRef, list[tuple[TypeRef, bool]]]:
         """For each type, those that embed it, at any depth, and whether they are of a test file: they have its methods."""
@@ -1109,8 +1111,7 @@ class GoPlugin(BaseLanguagePlugin):
                     ext_id = f"<external>:{ipath}:ExternalModule"
                     if ipath not in externals:
                         externals.add(ipath)
-                        graph.add_node(Node(id=ext_id, name=ipath, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>",
-                                            metadata={"language": "go"}))
+                        graph.add_node(Node(id=ext_id, name=ipath, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>"))
                     graph.add_edge(Edge(source_id=fid, target_id=ext_id, type=EdgeType.IMPORTS, metadata=meta))
                     count += 1
         ctx.log(f"Go imports: {count} edges, {len(externals)} external packages")
@@ -1118,6 +1119,7 @@ class GoPlugin(BaseLanguagePlugin):
 
     # -- calls -------------------------------------------------------------------------------------------------
     def trace_calls(self, graph, symtab, ctx):
+        self._link_implementers(graph, self._declared)
         stats: dict[str, int] = defaultdict(int)
         for gf in self._files.values():
             try:

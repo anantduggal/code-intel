@@ -139,7 +139,7 @@ jobs:
               '["3.13"]' || '["3.11", "3.12", "3.13"]') }}
         part: ["1", "2", "3", "4", "5"]
     env:
-      FILES: ${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}
+      TEST_FILES: ${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}
     steps:
       - uses: actions/checkout@v4
 
@@ -152,7 +152,7 @@ jobs:
 
       - name: Run tests
         # -n auto: one worker per core; each test module stays on one worker (--dist loadfile in pyproject.toml), the longest first
-        # (--no-loadscope-reorder: in the order of FILES, not by the number of tests).
+        # (--no-loadscope-reorder: in the order of TEST_FILES, not by the number of tests). tests/conftest.py leaves out all others.
         # UV_NO_SYNC: no `uv run`, here or inside a test, re-syncs the environment installed above. A test that ran
         # `uv sync --python 3.12` in the repository rebuilt .venv under the 3.11 and 3.13 jobs mid-run; conftest's
         # guard fails any test that changes the environment, by name.
@@ -160,11 +160,11 @@ jobs:
           UV_NO_SYNC: "1"
         run: >-
           uv run --python ${{ matrix.python }} python -m pytest -q -n auto --no-loadscope-reorder
-          --junitxml=${{ runner.temp }}/tests.xml -o junit_family=xunit1 -o junit_duration_report=total $FILES
+          --junitxml=${{ runner.temp }}/tests.xml -o junit_family=xunit1 -o junit_duration_report=total code_intel/tests
 
       - name: What ran
         if: ${{ !cancelled() }}
-        run: python3 .github/scripts/test_parts.py report ${{ runner.temp }}/tests.xml ${{ runner.temp }}/part-${{ matrix.python }}-${{ matrix.part }}-${{ github.run_attempt }}.json $FILES
+        run: python3 .github/scripts/test_parts.py report ${{ runner.temp }}/tests.xml ${{ runner.temp }}/part-${{ matrix.python }}-${{ matrix.part }}-${{ github.run_attempt }}.json $TEST_FILES
 
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

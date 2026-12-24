@@ -151,7 +151,7 @@ def test_codex_gets_one_server_with_the_allow_list_and_a_draw_tag(change, tmp_pa
     tools.folder = tmp_path  # the paths only: no server needed
     overrides = dict(o.split("=", 1) for o in tools.overrides(3))
     key = f"mcp_servers.{gt.SERVER}"
-    keys = ("command", "args", "env", "enabled_tools", "default_tools_approval_mode", "startup_timeout_sec", "tool_timeout_sec")
+    keys = ("command", "args", "env", "enabled_tools", "default_tools_approval_mode", "required", "startup_timeout_sec", "tool_timeout_sec")
     assert set(overrides) == {f"{key}.{k}" for k in keys}
     assert json.loads(overrides[f"{key}.enabled_tools"]) == list(gt.TOOLS)
     assert json.loads(overrides[f"{key}.default_tools_approval_mode"]) == "approve"  # codex exec cannot ask: never rejected

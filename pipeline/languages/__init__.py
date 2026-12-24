@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import cast
 
-from pipeline.languages.base import PHASES, BaseLanguagePlugin, LanguagePlugin, RepoCtx
+from pipeline.languages.base import PHASES, UPDATED_BY_FILE, BaseLanguagePlugin, LanguagePlugin, RepoCtx
 from pipeline.plug_ins import declared
 
 logger = logging.getLogger(__name__)
@@ -27,6 +27,7 @@ ENTRY_POINT_GROUP = "code_intel.languages"
 __all__ = [
     "ENTRY_POINT_GROUP",
     "PHASES",
+    "UPDATED_BY_FILE",
     "BaseLanguagePlugin",
     "LanguagePlugin",
     "PluginInfo",

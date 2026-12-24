@@ -16,6 +16,7 @@ from code_intel.cli_graph.render import Out, render_report
 from code_intel.pr.markdown import render_markdown
 from code_intel.pr.removed import removed_impact
 from code_intel.review import removed_uses as removed_uses_module
+from code_intel.review.engine import review
 from code_intel.review.findings import _mark_covered
 from code_intel.review.linemap import Diff
 from code_intel.review.removed_uses import Verdict, lines_naming, named_in_code, removed_uses
@@ -406,6 +407,9 @@ SETTLED = {
         "an except clause for the project's own error": (
             {"lib/errors.py": "class ImportError(Exception):\n    pass\n"},
             "from lib.errors import ImportError\n\n\ndef bill():\n    try:\n        from lib.core import fetch_rate\n    except ImportError:\n        return 0\n    return fetch_rate(1)\n"),
+        "a with statement that waits for another error": ({}, "import unittest\n\nfrom lib import core\n\n\ndef bill():\n    with unittest.TestCase().assertRaises(ValueError):\n        core.fetch_rate(1)\n"),
+        "a with statement that is handed something else": ({}, "import contextlib\n\nfrom lib import core\n\n\n@contextlib.contextmanager\ndef timed(say):\n    yield\n\n\ndef bill():\n    with timed(print):\n        core.fetch_rate(1)\n"),
+        "an annotation that is run": ({}, "from lib import core\n\n\nclass Bill:\n    rate: core.fetch_rate = 1\n\n\nbill = Bill\n"),
         "a default value of the same name": ({}, "from lib.core import fetch_rate\n\n\ndef bill(x=1, fetch_rate=fetch_rate):\n    return fetch_rate(x)\n"),
         "a class with a constant of that name": ({}, "from lib.core import fetch_rate\n\n\nclass Bill:\n    fetch_rate = 5\n\n    def total(self):\n        return fetch_rate(1)\n\n\nbill = Bill().total\n"),
         "a namespace package": ({"nsp/core.py": GONE}, "import nsp.core\n\n\ndef bill():\n    return nsp.core.fetch_rate(1)\n"),
@@ -423,6 +427,9 @@ SETTLED = {
         "a module that writes its globals": ({"lib/core.py": GONE + "\n\nglobals()['fetch' + '_rate'] = keep\n"}, "from lib.core import fetch_rate" + USE),
         "an except clause for ImportError": ({}, "try:\n    from lib.core import fetch_rate\nexcept ImportError:\n    fetch_rate = int" + USE),
         "suppressed": ({}, "import contextlib\n\nfrom lib import core\n\n\ndef bill():\n    with contextlib.suppress(AttributeError):\n        return core.fetch_rate(1)\n"),
+        "a test that waits for the error": ({}, "import unittest\n\nfrom lib import core\n\n\ndef bill():\n    with unittest.TestCase().assertRaises(AttributeError):\n        core.fetch_rate(1)\n"),
+        "an annotation that is never run": ({}, "from __future__ import annotations\n\nfrom lib import core\n\n\ndef pay(x: core.fetch_rate = None):\n    return 1\n\n\ndef bill():\n    return pay()\n"),
+        "an annotation of a function's own variable": ({}, "from lib import core\n\n\ndef bill():\n    x: core.fetch_rate = 1\n    return x\n"),
         "asked for first": ({}, "from lib import core\n\n\ndef bill():\n    return core.fetch_rate(1) if hasattr(core, 'fetch_rate') else 0\n"),
         "an import for a type checker": ({}, "from __future__ import annotations\n\nimport typing\n\nif typing.TYPE_CHECKING:\n    from lib.core import fetch_rate\n\n\ndef bill():\n    return 1\n"),
         "a string of that shape": ({}, "SEEN = []\n\n\ndef bill():\n    SEEN.append('core.fetch_rate')\n"),
@@ -473,6 +480,66 @@ def test_each_use_gets_the_answer_that_running_the_code_gives(tmp_path, answer, 
     ).returncode
     if answer != "unclear":
         assert bool(code) is (answer == "broken")
+
+
+RATE, TOTAL = "def rate(x):\n    return x\n\n\n", "def total(x):\n    return x\n"
+
+
+@pytest.mark.parametrize(
+    ("before", "now", "broken"),
+    [
+        ("lib/tax.py", {"lib/tax/__init__.py": "from .parts import rate\n\n\n" + TOTAL, "lib/tax/parts.py": RATE}, {}),
+        ("lib/tax.py", {"lib/tax/__init__.py": "from .parts import total\n", "lib/tax/parts.py": TOTAL}, {"bill": ["rate"]}),
+        ("lib/tax/__init__.py", {"lib/tax.py": TOTAL}, {"bill": ["rate"]}),
+    ],
+    ids=["a package that passes it on", "a package that does not", "a package made a module"],
+)
+def test_a_module_that_is_in_another_file_now_has_the_names_that_it_gives(tmp_path, before, now, broken):
+    """Another ``rate``, of a file that is gone as well, is not told with it."""
+    user = "from lib import tax\n\n\ndef bill():\n    return tax.rate(1)\n"
+    base = {"app/bill.py": user, before: RATE + TOTAL, "lib/old.py": RATE}
+    assert _broken(_impact(tmp_path, base, {before: None, "lib/old.py": None, **now})) == broken
+
+
+PAYS, ADDS = "    def pay(self):\n        return 1\n\n", "    def add(self):\n        return 2\n"
+TILL = "from lib.shop import Cart\n\n\nclass Till(Cart):\n    def pay(self):\n        return 3\n"
+OF_TWO = "try:\n    from .fast import Cart\nexcept ImportError:\n    from .cart import Cart\n"
+#: What stands before the method in lib/shop.py and, without the method, in lib/shop/cart.py; the other new files; whether it surely breaks.
+SPLITS = {
+    "plain": ("class Cart:\n", {}, True),
+    "a class below has one of its own": ("class Cart:\n", {"app/till.py": TILL}, False),
+    "a class of a library above": ("from threading import Thread\n\n\nclass Cart(Thread):\n", {}, False),
+    "one of two classes": ("class Cart:\n", {"lib/shop/__init__.py": OF_TWO, "lib/shop/fast.py": f"class Cart:\n{ADDS}"}, False),
+}
+
+
+@pytest.mark.parametrize(("head", "others", "sure"), SPLITS.values(), ids=SPLITS)
+def test_a_method_that_a_class_lost_on_its_way_to_another_file_breaks_its_users(tmp_path, head, others, sure):
+    user = "from lib import shop\n\n\ndef bill():\n    return shop.Cart().pay()\n\n\ndef more():\n    return shop.Cart().add()\n"
+    parts = {"lib/shop/__init__.py": "from .cart import Cart\n", "lib/shop/cart.py": f'"""The cart."""\n\n\n{head}{ADDS}', **others}
+    _check_split(tmp_path, {"app/bill.py": user, "lib/shop.py": head + PAYS + ADDS}, parts, sure=sure)
+
+
+def test_a_method_that_a_class_above_lost_on_its_way_to_another_file_breaks_its_users(tmp_path):
+    """The package does not give that class itself."""
+    user = "from lib import shop\n\n\ndef bill():\n    return shop.Cart().pay()\n"
+    cart = f"class Cart(_Base):\n{ADDS}"
+    parts = {
+        "lib/shop/__init__.py": "from .cart import Cart\n",
+        "lib/shop/base.py": "class _Base:\n    size = 1\n",
+        "lib/shop/cart.py": f"from .base import _Base\n\n\n{cart}",
+    }
+    _check_split(tmp_path, {"app/bill.py": user, "lib/shop.py": f"class _Base:\n    size = 1\n\n{PAYS}\n{cart}"}, parts, sure=True)
+
+
+def _check_split(tmp_path, base: dict[str, str], parts: dict[str, str], *, sure: bool) -> None:
+    """Both commands name the call of ``pay`` on line 5, and nothing else."""
+    report = _impact(tmp_path, base, {"lib/shop.py": None, **parts})
+    broken = [(x["name"], ref["file_path"], line) for x in report["removed"] for ref in x["referenced_by"] for line in ref["lines"]]
+    call = [("pay", "app/bill.py", 5)]
+    assert (broken, _unclear(report)) == ((call, []) if sure else ([], call))
+    findings = [f for f in review(tmp_path / "repo", "HEAD~1..HEAD").findings if f.rule == "removed-still-referenced"]
+    assert [(e.path, e.line) for f in findings for e in f.evidence] == [("app/bill.py", 5)]
 
 
 def test_a_function_removed_from_a_file_that_is_renamed_breaks_its_neighbour(tmp_path):
