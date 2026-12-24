@@ -12,11 +12,12 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import click
+from click.utils import PacifyFlushWrapper
 
 from code_intel.qa.rules import check_rule_requirements
 from code_intel.review.engine import _merge
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     from code_intel.intent.pull_requests import PullRequest
     from code_intel.review.context_sections import Section
     from code_intel.review.issues import Answer, Issue
+    from code_intel.review.llm import Form, Lines
     from code_intel.review.price import Use
     from code_intel.review.pull_request import PushedChange
     from code_intel.review.router import Plan
@@ -40,8 +42,15 @@ tree against A), or nothing: all that a pull request of this branch would hold, 
 #: What may be said beside ``--backend codex`` and still asks for the model's review alone.
 _ASKS_NOTHING_MORE = {
     "range_spec", "target", "number", "repo", "fmt", "out_path", "verbose", "cache", "backend", "review_model", "max_issues", "draws", "checker",
-    "description", "no_description",
+    "description", "no_description", "quick",
 }
+
+
+#: How Codex is asked when nothing needs the graph. This line decides what a user gets who asks for nothing more.
+ALONE: tuple[Form, int, Lines] = ("places", 1, "all")
+#: With ``--quick``. One such answer alone named slightly fewer serious problems than the longer one, two together about as many. That was
+#: measured with this list of lines outside the diff beside the question; another list is another question, to be measured first.
+QUICK: tuple[Form, int, Lines] = ("brief", 2, "python")
 
 
 def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -> tuple[str, ...]:
@@ -177,6 +186,8 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--rules-off", "rules_off", multiple=True, metavar="RULE",
               help="Drop the findings of this graph rule before anything reads them (repeatable): the review, or a "
                    "comparison, without one rule")
+@click.option("--quick", is_flag=True, default=False,
+              help="A review by Codex in about half the time: it writes only the problems, and how each comes about and its fix come after them")
 @click.option("--units", "units", is_flag=True, default=False,
               help="Unit review: the model reviews each changed function, method, class or module block alone, with "
                    "one generic question set; one verify call per finding (the other model family) drops what is wrong "
@@ -218,7 +229,8 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
                    out_path: Path | None, verbose: bool, prompt_file: Path | None = None, graph_tools: bool = False,
                    units: bool = False, no_graph_context: bool = False, dump_units: bool = False,
                    package_contracts: bool = False, site_packages: tuple[Path, ...] = (), peers: bool = False,
-                   units_only: bool = False, flags_last: bool = False, number: int | None = None) -> None:
+                   units_only: bool = False, flags_last: bool = False, number: int | None = None,
+                   quick: bool = False) -> None:
     """Review a change: a model reads it over code-intel's facts (callers and callees to depth 2, the tests that reach
     it, the graph checks), and every issue it raises is checked against the graph. ISSUES come first, the most
     severe on top, each with its severity, its place, one sentence, code-intel's evidence, how well it is proven, and a fix.
@@ -287,6 +299,10 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     # codex opens the files of the head itself and finds as much without code-intel's facts in its question, for less. Asked
     # with nothing else, it gets the question alone, and all it says is shown. Every other option works on the graph as before.
     alone = backend == "codex" and nothing_more
+    if quick and not alone:
+        raise click.BadParameter("is a review by Codex alone: no other model, and no option that needs the graph or a second answer",
+                                 param_hint="--quick")
+    asking = (QUICK if quick else ALONE) if alone else None
     graphs = not plain and not no_graph_context and not alone
     if run_tests_here:
         # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
@@ -385,7 +401,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
                          max_issues=max_issues, draws=routed.draws if routed and time_budget is not None else draws, plain=plain, design=docs_context or bool(docs_roots), log=log,
                          checks=routed.checks if routed else "",
                          template=prompt_file.read_text() if prompt_file else None, graph_tools=graph_tools,
-                         description=said, extra=units_ran, alone=alone)
+                         description=said, extra=units_ran, alone=asking)
     except (Exception, SystemExit):
         if units_ran is not None:  # the unit calls end with the review, never after it
             with contextlib.suppress(Exception, SystemExit):
@@ -395,6 +411,10 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         _record_units(report, units_ran())
     if not no_model:
         _leave_out(repo_path, report, answer, given, asked, backend, review_model)
+    if asking:
+        from code_intel.review.after import one_list
+
+        one_list(answer)  # after the author's text was read: what it accepts takes no other problem out with it
     if not alone and (routed is None or _admit(report, answer, routed, started)):
         checking = time.perf_counter()
         _check(repo_path, report, answer, None if no_model else checker, reviewer="codex" if backend == "codex" else "claude",
@@ -405,11 +425,49 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     answer.worst_first()
     if flags_last:
         answer.flags_last()
-    _took(report, started)
-    report = _filtered(report, answer, min_severity, max_findings)
-    _emit(report, answer, fmt, out_path, {"context": _context(report) if with_context else None,
-                                          "reach": reach if with_reach else None} | _peers_key(block, with_reach))
+    sections = {"context": _context(report) if with_context else None, "reach": reach if with_reach else None} | _peers_key(block, with_reach)
+    if asking and asking[0] == "brief" and answer.issues:  # its question asks for no fix
+        report = _emit_with_fixes(repo_path, report, answer, review_model, functools.partial(_filtered, min_severity=min_severity, max_findings=max_findings),
+                                  fmt, out_path, sections, started)
+    else:
+        _took(report, started)
+        report = _filtered(report, answer, min_severity, max_findings)
+        _emit(report, answer, fmt, out_path, sections)
     _exit_on(fail_on, report, answer)
+
+
+def _emit_with_fixes(repo: Path, report: Report, answer: Answer, model: str, filtered: Callable[[Report, Answer], Report], fmt: str,
+                     out_path: Path | None, sections: dict[str, str | None], started: float) -> Report:
+    """Print the problems now, and below them how each comes about and its fix when that is there (:mod:`code_intel.review.after`). What is
+    read as a whole, the JSON and the markdown, waits for it. The report as it was shown."""
+    from code_intel.review.after import explain
+    from code_intel.review.backend import codex_complete
+    from code_intel.review.price import counted, price_line
+    from code_intel.review.render import render_fixes
+
+    fixes, waited = explain(answer.issues, repo, report, counted(codex_complete, _calls(report)), model), time.perf_counter()
+    report = filtered(report, answer)
+    if fmt == "text":
+        report.stats["total_s"] = round(time.perf_counter() - started, 1)  # what the user waited for the problems; the price comes at the end
+        if out_path is not None:  # for who stops it from here on, or reads only the first lines
+            now = replace(report, stats=dict(report.stats))
+            _took(now, started)
+            _write(out_path, _json(now, answer), sections, "the review ended before it was said how each comes about and its fix")
+        _emit(report, answer, fmt, None, sections)
+    after = fixes()
+    report.stats.setdefault("timings", {})["fixes_s"] = time.perf_counter() - waited
+    if after.missing:
+        answer.notes.append(f"no fixes are suggested: {after.missing}")
+    _took(report, started)
+    if fmt == "text":
+        cost = report.stats.get("api_price")
+        _print(render_fixes(answer.issues, after) + (f"\n{price_line(cost)}" if cost else ""))
+    after.join(answer)
+    if fmt != "text":
+        _emit(report, answer, fmt, out_path, sections)
+    elif out_path is not None:
+        _write(out_path, _json(report, answer), sections)
+    return report
 
 
 def _top(folder: str) -> Path:
@@ -542,19 +600,21 @@ def _describe(repo: Path, report: Report, said: str, source: str | None) -> None
 
 def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reach: str, max_issues: int | None, draws: int,
             plain: bool, design: bool, log: Callable[[str], None], checks: str = "", template: str | None = None,
-            description: str = "", graph_tools: bool = False, extra: Callable[[], Any] | None = None, alone: bool = False) -> Answer:
+            description: str = "", graph_tools: bool = False, extra: Callable[[], Any] | None = None, alone: tuple[Form, int, Lines] | None = None) -> Answer:
     """The review's answer; *backend* None: code-intel's checks alone. *extra*: waits for the unit review, which runs
     meanwhile; its claims are added to the drafts after the whole-change ones. A model that cannot answer is an error with its
     reason, never a quiet fall back to the checks alone. ``design``: the model also names the change's design
     decisions (the Design notes). ``graph_tools``: the codex model can call code-intel's graph while it reviews
     (:mod:`code_intel.review.graph_tools`); what each draw called goes into the report's stats. ``alone``: the question
-    without code-intel's facts, and every claim as the model made it (:func:`code_intel.review.issues.as_said`)."""
-    from code_intel.review.backend import NoBackend, export_tree, pick, pick_agent, pick_codex
+    without code-intel's facts, in this form and asked so often at the same time, and every claim as the model made it
+    (:func:`code_intel.review.issues.as_said`), with the number of the answer that made it."""
+    from code_intel.review.backend import NoBackend, export_tree, head_of, pick, pick_agent, pick_codex
     from code_intel.review.graph_tools import GraphTools
     from code_intel.review.issues import answer, as_said
     from code_intel.review.linemap import git_diff
     from code_intel.review.llm import issues_pass
     from code_intel.review.price import counted
+    from code_intel.review.sources import WORKTREE
 
     if backend is None:
         return answer(report)
@@ -563,15 +623,18 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
             tools = None
             if graph_tools and report.context is not None:
                 tools = stack.enter_context(GraphTools(report, repo))
+            if alone and report.head_sha == WORKTREE:  # who edits meanwhile is told of the code that was read
+                kept = click.get_current_context().with_resource(tempfile.TemporaryDirectory(prefix="code-intel-review-tree-"))
+                report.tree = head_of(repo, report.head_sha, Path(kept))
             if backend == "claude-agent":
                 name, complete = pick_agent(export_tree(repo, report.head_sha, Path(head)))
             elif backend == "codex":
                 name, complete = pick_codex(repo, report.head_sha, Path(head), note=template is None,
-                                            graph_tools=tools)
+                                            graph_tools=tools, head=report.tree)
             else:
                 name, complete = pick(backend)
-            drafts = issues_pass(repo, report, counted(complete, _calls(report)), model=model, reach=reach, max_issues=max_issues, draws=draws,
-                                 facts=not (plain or alone), short=alone, design=design, checks=checks, template=template, description=description,
+            drafts = issues_pass(repo, report, counted(complete, _calls(report)), model=model, reach=reach, max_issues=max_issues, draws=alone[1] if alone else draws,
+                                 facts=not (plain or alone), form=alone[0] if alone else "copies", lines=alone[2] if alone else "all", design=design, checks=checks, template=template, description=description,
                                  log=log, graph_tools=tools is not None, opens_files=backend in ("codex", "claude-agent"),
                                  say=lambda m: click.echo(f"Note: {m}", err=True))
             if tools is not None:
@@ -586,6 +649,8 @@ def _answer(repo: Path, report: Report, backend: str | None, *, model: str, reac
     if alone:
         said = as_said(report, drafts.issues, f"{model} via {name}")
         said.read = said.read if drafts.asked else "none"
+        for issue, n in zip(said.issues, (n for n, count in enumerate(drafts.askings) for _ in range(count)), strict=True):
+            issue.asking = n
         return said
     diff = git_diff(repo, report.base_sha, report.head_sha) if plain else None  # the control's diff-only grounding
     if extra is not None:
@@ -948,15 +1013,31 @@ def _emit(report: Report, answer: Answer, fmt: str, out_path: Path | None, secti
     from code_intel.review.render import render_answer, render_answer_markdown
 
     asked = {k: v for k, v in sections.items() if v is not None}
-    data = _json(report, answer) | asked
+    data = _json(report, answer)
     if out_path is not None:
-        out_path.write_text(json.dumps(data, indent=2) + "\n")
+        _write(out_path, data, sections)
     if fmt == "json":
-        click.echo(json.dumps(data, indent=2))
+        _print(json.dumps(data | asked, indent=2))
         return
     markdown = fmt == "markdown"
     tail = "".join(heading[0 if markdown else 1] + f"{asked[k]}\n" for k, heading in _SECTIONS.items() if asked.get(k))
-    click.echo((render_answer_markdown if markdown else render_answer)(report, answer) + tail, nl=markdown)
+    _print((render_answer_markdown if markdown else render_answer)(report, answer) + tail, nl=markdown)
+
+
+def _print(text: str, nl: bool = True) -> None:
+    """Print a part of the review. A reader who has left (``| head``) ends neither the review nor its file, and the exit status stays the
+    one of the gate."""
+    try:
+        click.echo(text, nl=nl)
+    except BrokenPipeError:
+        sys.stdout = PacifyFlushWrapper(sys.stdout)  # so that nothing is said, when the program ends, of what was not read
+
+
+def _write(path: Path, data: dict[str, Any], sections: dict[str, str | None], note: str = "") -> None:
+    """The review's JSON with the sections asked for, as a file; *note*: one more, for this file alone."""
+    if note:
+        data = data | {"notes": [*data["notes"], note]}
+    path.write_text(json.dumps(data | {k: v for k, v in sections.items() if v is not None}, indent=2) + "\n")
 
 
 def _filtered(report: Report, answer: Answer, min_severity: str, max_findings: int | None) -> Report:

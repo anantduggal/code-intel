@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from code_intel.review.folder_tools import Head
 
 SCHEMA = "code-intel.review/1"
 #: Of the JSON that ``code-intel review`` prints: this report, with the issues before it. In ``/1`` an issue's ``severity`` was its ``proof``.
@@ -138,6 +141,8 @@ class Report:
     facts: list[Any] = field(default_factory=list)  # review.facts.Fact: what a model review can cite, by id
     findings_cut: int = 0  # ranked findings past --max-findings, left out (engine.filter_report)
     context: Any = field(default=None, repr=False, compare=False)  # the checks' Context (graph lookups); not serialized
+    tree: Head | None = field(default=None, repr=False, compare=False)  # of changes that are not committed: the files as the model reads them
+    change: str = field(default="", repr=False, compare=False)  # the diff that the model was asked about
 
     def ranked(self) -> list[Finding]:
         order = list(RULES)

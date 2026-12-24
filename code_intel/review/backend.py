@@ -861,12 +861,15 @@ def _no_answer(proc: subprocess.CompletedProcess[str]) -> RuntimeError:
     return NoBackend(f"codex gave no answer, and there is no login in its auth.json: {LOG_IN}")
 
 
-def pick_codex(repo: Path, sha: str, into: Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> tuple[str, Complete]:
-    """``(backend name, complete)`` for ``codex``, reading *repo* at *sha* (:func:`head_of`). *into*: a folder for what that needs."""
+def pick_codex(
+    repo: Path, sha: str, into: Path, *, note: bool = True, graph_tools: GraphTools | None = None, head: folder_tools.Head | None = None
+) -> tuple[str, Complete]:
+    """``(backend name, complete)`` for ``codex``, reading *repo* at *sha* (:func:`head_of`). *into*: a folder for what that needs.
+    *head*: what :func:`head_of` gave, when the caller reads it, too."""
     if shutil.which("codex") is None:
         raise NoBackend("the codex backend needs the codex CLI on PATH")
     folder = export_tree(repo, sha, into) if exec_bin() else None  # code runs in files
-    return "codex", codex_review_complete(folder or head_of(repo, sha, into), note=note, graph_tools=graph_tools)
+    return "codex", codex_review_complete(folder or head or head_of(repo, sha, into), note=note, graph_tools=graph_tools)
 
 
 def codex_review_complete(files: folder_tools.Head | Path, *, note: bool = True, graph_tools: GraphTools | None = None) -> Complete:
