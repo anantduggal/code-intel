@@ -255,6 +255,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a name under a decorator is what the decorator makes of it.** After `@command() def cli(): ...` in click's own code and tests,
+  `cli.make_context()`, `@cli.command()` and `cli.add_command()` had no link, so "who calls `Command.make_context`?" left them out. Now the
+  type that the decorator is declared to give back is read as it is written: `Command | Callable[[F], Command | CmdType]`, the class handed
+  over in `@command(cls=Group)`, and through decorators that give back what they get (`@option(...)` above `@command()`). It helps every
+  project that writes such a decorator. Existing graphs are rebuilt once.
 - **A review of a TypeScript, Go or Rust change also shows the model who uses what changed.** `code-intel review` puts lines from
   outside the change beside it, so that the model can check the callers. It did so for Python alone, and there it showed the first
   forty lines by the alphabet: often imports, or those of a name that stands everywhere. Now every language that code-intel reads has
