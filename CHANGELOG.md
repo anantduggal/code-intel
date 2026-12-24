@@ -247,6 +247,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer calls the `proxy.ts` of a Next.js 16 app dead.** Next.js runs it for the requests that its `config`
+  selects, as it ran `middleware.ts` before the file was renamed. A file that a Dockerfile copies to a place where Next.js looks
+  (`COPY docker/proxy.ts ./src`) counts as standing there, and so do pages, layouts and routes that are copied in.
 - **A request whose options may change after they were written is no longer linked as certain:** with `const init = { headers }` and
   `init.method = "POST"` below it, `fetch("/items", init)` was linked to the route for GET. Now both routes are possible. The same goes for
   options, base addresses and paths in an object that is handed to another function.
