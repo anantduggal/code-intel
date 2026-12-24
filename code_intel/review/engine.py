@@ -297,7 +297,7 @@ def _stats(bsnap: Snapshot, hsnap: Snapshot, ctx: Context, report: Report, timin
 
 
 def _has_non_python_code(report: Report) -> bool:
-    return any(f["path"].endswith((".ts", ".tsx", ".js", ".jsx", ".go")) for f in report.files)
+    return any(f["path"].endswith((".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte", ".go")) for f in report.files)
 
 
 UNIT_MAX_LINES = 300

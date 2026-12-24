@@ -25,8 +25,9 @@ from code_intel.review.severity import SEVERITIES as HOW_BAD
 from code_intel.review.severity import UNGRADED
 
 if TYPE_CHECKING:
+    from code_intel.intent.pull_requests import PullRequest
     from code_intel.review.context_sections import Section
-    from code_intel.review.issues import Answer
+    from code_intel.review.issues import Answer, Issue
     from code_intel.review.price import Use
     from code_intel.review.router import Plan
 
@@ -38,7 +39,7 @@ tree against A), or nothing: all that a pull request of this branch would hold, 
 #: What may be said beside ``--backend codex`` and still asks for the model's review alone.
 _ASKS_NOTHING_MORE = {
     "range_spec", "target", "repo", "fmt", "out_path", "verbose", "cache", "backend", "review_model", "max_issues", "draws", "checker",
-    "description",
+    "description", "no_description",
 }
 
 
@@ -132,7 +133,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
                    "the other code that reads or writes the attributes, keys and fields it reads or writes. A block "
                    "ahead of the reach context's code (also the JSON's peers key, with --reach), and each unit's own "
                    "with --units. Off until an A/B measures it")
-@click.option("--verify", "verify_path", default=None, metavar="FILE",
+@click.option("--verify", "verify_path", default=None, metavar="FILE", type=click.Path(exists=True, dir_okay=False, allow_dash=True),
               help="Instead of reviewing, check another reviewer's findings (JSON; '-' reads stdin) against the graph: "
                    "keep the ones it supports, drop the rest, each with a reason")
 @click.option("--run-tests", is_flag=True,
@@ -145,9 +146,11 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 @click.option("--test-python", default=None, metavar="PYTHON",
               help="Interpreter for --run-tests-here (default: the one running code-intel)")
 @click.option("--test-env", multiple=True, metavar="NAME", help="Also pass this variable to --run-tests-here. Repeat for more.")
-@click.option("--description", default=None, metavar="FILE",
+@click.option("--description", default=None, metavar="FILE", type=click.Path(exists=True, dir_okay=False, allow_dash=True),
               help="The pull request's title and text ('-' reads stdin): an issue that it names and accepts is left out, and "
-                   "listed as such. A review with the graph also checks the text against the change")
+                   "listed as such. A review with the graph also checks the text against the change. Without it a review by a model "
+                   "that takes in the commits of your open pull request reads its text: from the GitHub run, or through gh")
+@click.option("--no-description", is_flag=True, default=False, help="Do not look for a pull request to read its text")
 @click.option("--rules", "with_rules", is_flag=True, default=False,
               help="Also note what the repository's own contributor rules (AGENTS.md, CONTRIBUTING, the PR template...; "
                    "read from the base side) ask for and the change does not do: tests, a changelog entry, "
@@ -206,7 +209,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
                    with_context: bool, with_reach: bool, reach_tokens: int, reach_order: str,
                    reach_sections: tuple[str, ...], verify_path: str | None,
                    run_tests: bool, run_tests_here: bool, test_python: str | None, test_image: str | None,
-                   test_env: tuple[str, ...], description: str | None, with_rules: bool,
+                   test_env: tuple[str, ...], description: str | None, no_description: bool, with_rules: bool,
                    docs_context: bool, docs_roots: tuple[Path, ...], with_skills: bool, time_budget: float | None, rules_off: tuple[str, ...],
                    out_path: Path | None, verbose: bool, prompt_file: Path | None = None, graph_tools: bool = False,
                    units: bool = False, no_graph_context: bool = False, dump_units: bool = False,
@@ -322,7 +325,14 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         checkers = None if no_model or checker == "none" else _checkers(checker, review_model, backend)
         _emit_verify(report, click.open_file(verify_path).read(), fmt, out_path, repo_path, checkers)
         return
-    said = click.open_file(description).read() if description else ""  # for the end: neither the search nor the check sees it
+    # for the end: neither the search nor the check sees it
+    said = click.open_file(description).read() if description else ""
+    asked = None
+    if not (no_model or description or no_description) and _begins_before(repo_path, report):
+        from code_intel.intent.pull_requests import OpenPullRequest
+
+        asked = OpenPullRequest(repo_path)  # it is asked beside the search
+        click.get_current_context().call_on_close(asked.end)  # also where the review ends early
     if with_rules and report.context is not None:
 
         report.findings = _merge(report.findings + check_rule_requirements(report.context))
@@ -341,7 +351,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
         routed = _plan(repo_path, report, draws, checker, time_budget, started)
     if units_alone and not no_model:
         answer = _unit_answer(repo_path, report, backend, model=review_model, draws=draws, checker=checker, log=log,
-                              graph=not no_graph_context, packages=packages if package_contracts else None, peers=peers, said=said)
+                              graph=not no_graph_context, packages=packages if package_contracts else None, peers=peers, said=said, asked=asked)
         _describe(repo_path, report, said, description)
         answer.worst_first()
         if flags_last:
@@ -372,7 +382,7 @@ def review_command(range_spec: str | None, target: str | None, repo: str, fmt: s
     if units_ran is not None:
         _record_units(report, units_ran())
     if not no_model:
-        _leave_out(report, answer, said, backend, review_model)
+        _leave_out(repo_path, report, answer, said, asked, backend, review_model)
     if not alone and (routed is None or _admit(report, answer, routed, started)):
         checking = time.perf_counter()
         _check(repo_path, report, answer, None if no_model else checker, reviewer="codex" if backend == "codex" else "claude",
@@ -469,13 +479,26 @@ def _admit(report: Report, answer: Answer, routed: Plan, started: float) -> bool
     return run
 
 
-def _leave_out(report: Report, answer: Answer, said: str, backend: str, model: str) -> None:
+def _begins_before(repo: Path, report: Report) -> bool:
+    """Whether what is reviewed begins before the last commit of what is checked out. Open edits alone do not: whatever pull request the
+    branch has, its commits are what they stand on, and its text is about those."""
+    from code_intel.review.snapshot import WORKTREE, resolve_ref
+
+    return report.head_sha != WORKTREE or report.base_sha != resolve_ref(repo, "HEAD")
+
+
+def _leave_out(repo: Path, report: Report, answer: Answer, said: str, asked: Callable[[], PullRequest | None] | None, backend: str,
+               model: str) -> None:
     """What the author names and accepts leaves the issues, before they are checked: the model that reviewed is asked
-    (:mod:`code_intel.review.accepted`)."""
-    from code_intel.review.accepted import leave_out
+    (:mod:`code_intel.review.accepted`). Their words are *said*, or in the pull request that *asked* finds, if it is the one under review."""
+    from code_intel.review.accepted import is_under_review, leave_out
     from code_intel.review.backend import codex_complete, pick
     from code_intel.review.price import counted
 
+    if asked is not None and answer.issues and (found := asked()) and is_under_review(repo, report.base_sha, report.head_sha, found.head):
+        said, answer.pull_request = found.text, found.number
+        click.echo(f"Note: {model} reads the text of #{found.number}, too, and an issue that its author names and accepts is left out; "
+                   "--no-description leaves the text alone", err=True)
     if not said:
         return
     started = time.perf_counter()
@@ -643,7 +666,8 @@ def _record_units(report: Report, ran: Any) -> None:
 
 
 def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws: int, checker: str, graph: bool,
-                 log: Callable[[str], None], packages: Any = None, peers: bool = False, said: str = "") -> Answer:
+                 log: Callable[[str], None], packages: Any = None, peers: bool = False, said: str = "",
+                 asked: Callable[[], PullRequest | None] | None = None) -> Answer:
     """``--units``: one model call per unit (:mod:`code_intel.review.unit_pass`), the claims grounded as any model's
     (without the graph: on the diff alone, as the plain control), then one verify call per finding by the other
     family. A model that cannot answer is an error, as in a whole-change review."""
@@ -657,7 +681,7 @@ def _unit_answer(repo: Path, report: Report, backend: str, *, model: str, draws:
     diff = None if graph else git_diff(repo, report.base_sha, report.head_sha)
     result = answer(report, ran.issues, model=f"{model} via {name} (units" + ("" if graph else ", no graph context") + ")",
                     plain=not graph, diff=diff)
-    _leave_out(report, result, said, backend, model)
+    _leave_out(repo, report, result, said, asked, backend, model)
     check = None
     if checker != "none":
         try:
@@ -753,11 +777,23 @@ def _exit_on(fail_on: str, report: Report, answer: Answer) -> None:
     from code_intel.review.issues import PROOFS
 
     _exit_if_incomplete(report)
-    mine = [i for i in answer.issues if not i.older]
-    if fail_on in HOW_BAD:
-        hit = any(i.severity == UNGRADED or HOW_BAD.index(i.severity) <= HOW_BAD.index(fail_on) for i in mine)
-    elif fail_on in PROOFS:
-        hit = any(PROOFS.index(i.proof) <= PROOFS.index(fail_on) for i in mine)
+    if fail_on in HOW_BAD or fail_on in PROOFS:
+
+        def counts(i: Issue) -> bool:
+            if i.older:
+                return False
+            if fail_on in PROOFS:
+                return PROOFS.index(i.proof) <= PROOFS.index(fail_on)
+            return i.severity == UNGRADED or HOW_BAD.index(i.severity) <= HOW_BAD.index(fail_on)
+
+        hit = any(map(counts, answer.issues))
+        # a gate is not opened by the text of whoever stands before it, unless the one who set it asks for that text
+        shut = [a.issue for a in answer.accepted if answer.pull_request and counts(a.issue)]
+        if shut and not hit:
+            places = ", ".join(f"{i.path}:{i.line}" for i in shut)
+            click.echo(f"--fail-on {fail_on}: {places} is left out, since #{answer.pull_request} accepts it, and still counts here. Give the "
+                       "text with --description FILE, and it does not", err=True)
+        hit = hit or bool(shut)
     else:
         hit = fail_on != "never" and any(SEVERITIES.index(f.severity) <= SEVERITIES.index(fail_on) for f in report.findings)
     if hit:

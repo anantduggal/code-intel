@@ -15,6 +15,12 @@
 
 Qualified names are Rust paths with the crate name: `mini_redis::db::Db::get`, `<Frame as fmt::Display>::fmt`.
 
+**Uses of a type.** A function that builds a struct or an enum of the project (`Twig { .. }`, `Leaf(1)`, `.map(Leaf)`, a unit struct,
+a variant), or takes one apart in a pattern, has a `USES_TYPE` link to it. `metadata.source_line` is the first line, `metadata.places` holds
+all of them when there are several, and `metadata.built` those that build a value. A type that is only named, as in `fn f(t: &Twig)` or
+`schema_for!(Twig)`, has no link. Nor has a place in a macro that stands outside a function (`thread_local! { .. }`) or in the body of a
+`macro_rules!`.
+
 ## How the crate and module structure is found
 
 - **Crates come from `Cargo.toml`.** That covers workspace members, the lib, bins (`src/main.rs`, `src/bin/*`,
@@ -50,12 +56,23 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
 - **Awaiting a value** uses the output of its resolved standard `IntoFuture` or `Future` implementation.
   Awaiting an async function once yields its declared return type, even when that type can itself be awaited.
   For an async block the tail expression supplies the output. Pinning or boxing a future preserves it.
+- **Collection element types** flow from the iterator into placeholders in `collect::<Vec<_>>()` and
+  `collect::<Result<Vec<_>, _>>()`. The latter collects the success values. A type on the
+  receiving `let` works too, including `anyhow::Result<Vec<_>>` and `indexmap::IndexSet<_>`.
 - **A block's value is its last expression, read with the block's own `let`s:** so a closure such as
   `|| { let mut c = dir.command(); c.set(); c }`, or `let made = { let c = make(); c };`, gives `c`'s type to what
   calls it or reads it.
+- **Type names** resolve through the module and its imports before the prelude. A local type
+  or alias called `String` keeps its own methods. The full path `std::string::String` still names the standard type.
 - **Generic and trait-object receivers** (`T: Trait`, `impl Trait`, `dyn Trait`) link to the trait's declaration of
-  the method, with `metadata.dispatch = "trait"`, as rust-analyzer does. Ask `impact` on the trait method to reach
-  those callers.
+  the method, with `metadata.dispatch = "trait"`, as rust-analyzer does. Such a call may run each impl, so `callers`,
+  `impact` and `trace` of an impl's method show it as possible, in one step, also when only one impl is known: a macro,
+  an impl for a type parameter or another crate can add one. `metadata.dispatches` and `dispatches_open` mark the
+  trait's method.
+- **Function items** can receive methods from blanket implementations constrained by a callable
+  trait and from traits that extend those implementations. The receiver must resolve to a function
+  and the argument count must match. A unique visible candidate stays possible (0.5) because
+  other bounds and the return type may still rule it out.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.

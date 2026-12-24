@@ -32,7 +32,7 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
         "Always 1.0",
     ),
     "IMPORTS": (
-        "Module/symbol import statement",
+        "Module/symbol import statement; metadata call_at (or places) is where the name or module is written",
         "Created by import_resolver with 4-tier resolution",
         "1.0 direct resolved | 0.8 re-export/alias | 0.5 fuzzy match",
     ),
@@ -62,7 +62,7 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
         "Always 1.0",
     ),
     "USES_TYPE": (
-        "Type annotation reference in function/method signatures",
+        "Type annotation reference in function/method signatures; metadata call_at (or places) is where",
         "Created by type_analyzer from parameter and return annotations",
         "Always 1.0",
     ),
@@ -100,6 +100,18 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
         "A request that TypeScript code sends reaches an endpoint",
         "Created by api_client_mapper from the requests the call tracer finds, matched with the Endpoint nodes",
         "0.95 address written out, 0.85 with a computed parameter, 0.6 where something could not be read",
+    ),
+    "READS": (
+        "Function/method takes the value of a Field (order.total); metadata lines holds every line. A read of a module-level "
+        "constant is REFERENCES",
+        "Created by each language from the written type of the object, or by following which objects can be there",
+        "1.0 one class can be meant | 0.6 several can",
+    ),
+    "WRITES": (
+        "Function/method sets a Field, a Constant or a variable of a module (order.total = 4, Order(total=4)); metadata lines "
+        "holds every line, values the written expression at each",
+        "Created by each language from the written type of the object, or by following which objects can be there",
+        "1.0 one class can be meant | 0.6 several can",
     ),
 }
 

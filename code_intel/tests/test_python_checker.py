@@ -4,7 +4,11 @@ project is run."""
 from __future__ import annotations
 
 import json
+import os
+import re
+import signal
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -257,7 +261,8 @@ def test_a_project_that_is_opened_through_a_link(tmp_path):
     root = write_repo(tmp_path / "real", {"a.py": "def f(): ...\n\n\nf()\n"})
     (tmp_path / "link").symlink_to(root)
     answers, through = ask(root, ["a.py"]), ask(tmp_path / "link", ["a.py"])
-    assert answers is not None and answers.places and through == answers
+    assert answers is not None and through == answers  # the digests too: asked twice, a file that is as it was says the same
+    assert answers.at("a.py", 4, 0) == answers.called("a.py", (4, 0, 4, 3)) == [Declaration("a.py", 1, 4, "f")]
 
 
 def test_the_command_line_does_not_grow_with_the_project(tmp_path, monkeypatch):
@@ -314,7 +319,10 @@ def reported(tmp_path_factory) -> tuple[Path, dict[str, bytes]]:
             return made
         modules = json.loads((there / "pyrefly.pysa.json").read_bytes())["modules"].values()
         names = [module["info_filename"] for module in modules if "FileSystem" in module["source_path"]]
-        for file in ("pyrefly.pysa.json", *(f"{folder}/{name}" for folder in ("definitions", "call_graphs") for name in names)):
+        for file in (
+            "pyrefly.pysa.json",
+            *(f"{folder}/{name}" for folder in ("definitions", "call_graphs", "type_of_expressions") for name in names),
+        ):
             kept[f"{flag}/{file}"] = (there / file).read_bytes()
         return made
 
@@ -350,7 +358,7 @@ def test_an_index_that_ends_anywhere_is_no_index(monkeypatch, reported, caplog):
 
 
 @needs_pyrefly
-@pytest.mark.parametrize("which", ["/pyrefly.pysa.json", "/call_graphs/app", "/definitions/lib"])
+@pytest.mark.parametrize("which", ["/pyrefly.pysa.json", "/call_graphs/app", "/definitions/lib", "/type_of_expressions/app"])
 def test_a_part_of_the_calls_is_no_report(monkeypatch, reported, caplog, which):
     root, reports = reported
     assert [name for name in reports if which in name]
@@ -376,14 +384,19 @@ def test_an_index_of_another_form_is_told(tmp_path):
         _read(b"\x0d1234", tmp_path, _Modules([""], set()), {})
 
 
-@needs_pyrefly
 @pytest.mark.parametrize("answered", [0, 1], ids=["at once", "at the second question"])
 def test_an_update_without_an_answer_keeps_none_and_the_next_one_asks_for_all(tmp_path, monkeypatch, answered):
     root = tmp_path / "repo"
     graph = build_python_graph(root, {"lib.py": LIB, "app.py": APP, "other.py": "import lib\n"}, dead_code=False)
+
+    def says(root: Path, files: set[str], project: object = ()) -> PythonAnswers:
+        """What a file declares is its text, and where its names lead is the text of lib.py."""
+        return PythonAnswers(digests={path: ((root / path).read_text(), (root / "lib.py").read_text()) for path in files})
+
+    monkeypatch.setattr("pipeline.languages.python_checker.ask", says)
     assert ask_project(graph, root) is not None
     (root / "lib.py").write_text(LIB.replace("Cart", "Crate"))  # the others can see that: they are asked, too
-    left = iter([ask] * answered)
+    left = iter([says] * answered)
     with monkeypatch.context() as patch:
         patch.setattr("pipeline.languages.python_checker.ask", lambda *args: next(left, lambda *args: None)(*args))
         assert ask_again(graph, root, {"lib.py"}) == (None, {"app.py", "other.py"})
@@ -403,53 +416,39 @@ SHOP = {
 }
 
 
-def _write(files: dict[str, str]) -> Callable[[Repo], None]:
-    def edit(repo: Repo) -> None:
-        for path, text in files.items():
-            repo.write(path, text)
-
-    return edit
-
-
 MADE_A_BOX = SHOP["shop/make.py"].replace("Cart()", "Box()")
 BASE = "class Base:\n    def total(self): ...\n\n\n"
-#: Edits one after the other, each with what ``use`` in shop/far.py calls then: it reads shop/lib.py through two other files.
-EDITS: dict[str, list[tuple[str, Callable[[Repo], None], set[str]]]] = {
+#: Histories of that shop, side by side, so that two updates show them all. Each edit: its files, None for one that goes, and what ``use`` in shop/far.py calls then: it reads
+#: shop/lib.py through two other files.
+EDITS: dict[str, list[tuple[str, dict[str, str | None], set[str]]]] = {
+    "only a body": [
+        ("a body", {"shop/make.py": SHOP["shop/make.py"].replace("    return", "    x = 1\n    return")}, {"again", "Cart.total"}),
+    ],
     "what a function gives": [
-        ("a body", _write({"shop/make.py": SHOP["shop/make.py"].replace("    return", "    x = 1\n    return")}), {"again", "Cart.total"}),
-        ("another result, seen two files on", _write({"shop/make.py": MADE_A_BOX}), {"again", "Box.total"}),
-        ("lines above a definition", _write({"shop/lib.py": "import os\n\n\n" + LIB}), {"again", "Box.total"}),
+        ("another result, seen two files on", {"shop/make.py": MADE_A_BOX}, {"again", "Box.total"}),
+        ("lines above a definition", {"shop/lib.py": "import os\n\n\n" + LIB}, {"again", "Box.total"}),
     ],
     "what a class stands on": [
         (
             "a method goes to a base",
-            _write({"shop/lib.py": BASE + "class Cart(Base): ...\n\n\nclass Box(Base): ...\n"}),
+            {"shop/lib.py": BASE + "class Cart(Base): ...\n\n\nclass Box(Base): ...\n"},
             {"again", "Base.total"},
         ),
         (
             "another base",
-            _write({"shop/lib.py": BASE + BASE.replace("Base", "Two") + "class Cart(Two): ...\n\n\nclass Box(Base): ...\n"}),
+            {"shop/lib.py": BASE + BASE.replace("Base", "Two") + "class Cart(Two): ...\n\n\nclass Box(Base): ...\n"},
             {"again", "Two.total"},
         ),
     ],
     "where a name comes from": [
-        ("through another module", _write({"shop/again.py": "from shop.other import other as again\n"}), {"other"}),
-        ("and back", _write({"shop/again.py": SHOP["shop/again.py"]}), {"again", "Cart.total"}),
-        ("a file goes", lambda repo: (repo.path / "shop/make.py").unlink(), {"again"}),
-        ("and comes back", _write({"shop/make.py": SHOP["shop/make.py"]}), {"again", "Cart.total"}),
+        ("through another module", {"shop/again.py": "from shop.other import other as again\n"}, {"other"}),
+        ("and back", {"shop/again.py": SHOP["shop/again.py"]}, {"again", "Cart.total"}),
+    ],
+    "a file": [
+        ("a file goes", {"shop/make.py": None}, {"again"}),
+        ("and comes back", {"shop/make.py": SHOP["shop/make.py"]}, {"again", "Cart.total"}),
     ],
 }
-
-
-@needs_pyrefly
-@pytest.mark.parametrize("edits", EDITS.values(), ids=EDITS)
-def test_an_update_gives_the_links_a_full_build_does(tmp_path, monkeypatch, edits):
-    monkeypatch.setenv("CODE_INTEL_CHECKER", "1")
-    steps = run_replay(tmp_path, [(name, edit) for name, edit, _ in edits], initial_files=SHOP)
-    for step, (name, _, used) in zip(steps, edits, strict=True):
-        assert step.incremental_path_taken, name
-        assert _sure_pairs(step.incremental) == _sure_pairs(step.full), name
-        assert {target.split(":")[1] for source, target, _ in _sure_pairs(step.full) if source == "shop/far.py:use:Function"} == used, name
 
 
 def _sure_pairs(graph: KnowledgeGraph) -> set[tuple[str, str, float]]:
@@ -458,7 +457,7 @@ def _sure_pairs(graph: KnowledgeGraph) -> set[tuple[str, str, float]]:
 
 STAR = "from ._core import *\n"
 AGAIN = {
-    "something else": (STAR + "\nfetch = len\n", set()),
+    "something else": (STAR + "\nfetch = len\n", {"pkg/__init__.py:fetch:Constant"}),
     "made with the old one": (STAR + "from functools import cache\n\nfetch = cache(fetch)\n", {"pkg/_core.py:fetch:Function"}),
     "where the star is not there": (
         "try:\n    from ._core import *\nexcept ImportError:\n    fetch = None\n",
@@ -469,34 +468,82 @@ AGAIN = {
 }
 
 
+@pytest.fixture(scope="module")
+def bound_again(tmp_path_factory) -> KnowledgeGraph:
+    """One build for all of `AGAIN`, each in a package of its own that is used in both ways."""
+    files = {}
+    for n, (init, _) in enumerate(AGAIN.values()):
+        files |= {f"pkg{n}/__init__.py": init, f"pkg{n}/_core.py": "def fetch():\n    return 1\n"}
+        files[f"dotted{n}.py"] = f"import pkg{n}\n\n\ndef use():\n    pkg{n}.fetch()\n"
+        files[f"named{n}.py"] = f"from pkg{n} import fetch\n\n\ndef use():\n    fetch()\n"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("CODE_INTEL_CHECKER", "1")
+        return build_python_graph(tmp_path_factory.mktemp("again") / "repo", files)
+
+
 @needs_pyrefly
-@pytest.mark.parametrize("use", ["import pkg\n\n\ndef use():\n    pkg.fetch()\n", "from pkg import fetch\n\n\ndef use():\n    fetch()\n"])
-@pytest.mark.parametrize(("init", "called"), AGAIN.values(), ids=AGAIN)
-def test_a_name_that_is_bound_again_after_a_star_import(tmp_path, monkeypatch, init, called, use):
+@pytest.mark.parametrize("name", AGAIN)
+def test_a_name_that_is_bound_again_after_a_star_import(bound_again, name):
     """pyrefly names the star's definition in each of them; Python calls what the last statement binds."""
-    monkeypatch.setenv("CODE_INTEL_CHECKER", "1")
-    files = {"pkg/__init__.py": init, "pkg/_core.py": "def fetch():\n    return 1\n", "app.py": use}
-    graph = build_python_graph(tmp_path, files)
-    assert {e.target_id for e in graph.get_edges(EdgeType.CALLS, source_id="app.py:use:Function")} == called
+    n, called = list(AGAIN).index(name), {target.replace("pkg", f"pkg{list(AGAIN).index(name)}") for target in AGAIN[name][1]}
+    for file in (f"dotted{n}.py", f"named{n}.py"):
+        assert {e.target_id for e in bound_again.get_edges(EdgeType.CALLS, source_id=f"{file}:use:Function")} == called, file
 
 
 HELD = "class Box: ...\n\n\nclass Maker:\n    box_class = Box\n\n    def make(self):\n        return self.box_class()\n"
 
 
+STAR_SHOP = {
+    "pkg/__init__.py": STAR,
+    "pkg/_core.py": "def fetch(): ...\n",
+    "app_pkg.py": "from pkg import fetch\n\n\ndef use():\n    fetch()\n",
+}
+#: What pyrefly says of the call is the same all along; the module between says which statement counts.
+STAR_EDITS = [
+    ("something else", "before the star"),
+    ("made with the old one", "something else"),
+    ("something else", "made with the old one"),
+]
+
+
+def _own(n: int, text: str) -> str:
+    """A history's text with names that no other one has: an update reads every file again that uses a name which changed, in
+    whatever package, so a name in common would hide that the checker's answer was not followed."""
+    return re.sub(r"\b(shop|make|again|other|total|Cart|Box|Base|Two|pkg|app_pkg|_core|fetch)\b", rf"\g<0>{n}", text)
+
+
 @needs_pyrefly
-def test_an_update_when_a_star_s_name_is_bound_again(tmp_path, monkeypatch):
-    """What pyrefly says of the call is the same all along; the module between says which statement counts."""
+def test_an_update_gives_the_links_a_full_build_does(tmp_path, monkeypatch):
+    """All histories in one repository, each in packages of its own that no other one imports, with names of its own."""
     monkeypatch.setenv("CODE_INTEL_CHECKER", "1")
-    first = {
-        "pkg/__init__.py": STAR,
-        "pkg/_core.py": "def fetch(): ...\n",
-        "app.py": "from pkg import fetch\n\n\ndef use():\n    fetch()\n",
-    }
-    inits = [AGAIN[name] for name in ("something else", "made with the old one", "something else", "before the star")]
-    steps = run_replay(tmp_path, [(init, _write({"pkg/__init__.py": init})) for init, _ in inits], initial_files=first)
-    for step, (init, called) in zip(steps, inits, strict=True):
-        for graph in (step.full, step.incremental):
-            assert {e.target_id for e in graph.get_edges(EdgeType.CALLS, source_id="app.py:use:Function")} == called, init
+    files, steps = dict[str, str](), [dict[str, str | None](), dict[str, str | None]()]
+    expected: list[dict[str, set[str]]] = [{}, {}]
+    for n, history in enumerate(EDITS.values()):
+        files |= {_own(n, path): _own(n, text) for path, text in SHOP.items()}
+        for step, calls, (_, changes, called) in zip(steps, expected, history, strict=False):
+            step |= {_own(n, path): text and _own(n, text) for path, text in changes.items()}
+            calls[_own(n, "shop/far.py")] = {_own(n, name) for name in called}
+    for n, history in enumerate(STAR_EDITS):
+        files |= {_own(n, path): _own(n, text) for path, text in STAR_SHOP.items()}
+        for step, calls, name in zip(steps, expected, history, strict=True):
+            init, called = AGAIN[name]
+            step[_own(n, "pkg/__init__.py")] = _own(n, init)
+            calls[_own(n, "app_pkg.py")] = {_own(n, target.split(":")[1]) for target in called}
+
+    def edit(changes: dict[str, str | None]) -> Callable[[Repo], None]:
+        def apply(repo: Repo) -> None:
+            for path, text in changes.items():
+                repo.write(path, text) if text is not None else (repo.path / path).unlink()
+
+        return apply
+
+    done = run_replay(tmp_path, [("first", edit(steps[0])), ("second", edit(steps[1]))], initial_files=files)
+    for step, calls in zip(done, expected, strict=True):
+        assert step.incremental_path_taken, step.name
+        assert _sure_pairs(step.incremental) == _sure_pairs(step.full), step.name
+        for file, called in calls.items():
+            links = step.full.get_edges(EdgeType.CALLS, source_id=f"{file}:use:Function")
+            assert {e.target_id.split(":")[1] for e in links} == called, (step.name, file)
 
 
 @needs_pyrefly
@@ -518,9 +565,73 @@ def test_through_a_variable_it_is_asked_about_the_value_and_the_link_has_the_pla
     assert (link.metadata["via_alias"], link.metadata["call_at"]) == ("run", [6, 16])
 
 
+KILLED = """
+import os, signal, subprocess, sys
+from pathlib import Path
+from pipeline.languages import python_checker
+start = subprocess.Popen
+def stopped(*args, **kwargs):
+    child = start([sys.executable, "-c", "import time; time.sleep(60)"], **{**kwargs, "env": None})
+    Path(sys.argv[2], "child").write_text(str(child.pid))
+    os.kill(os.getpid(), getattr(signal, sys.argv[1]))
+    return child
+python_checker.subprocess.Popen = stopped
+python_checker.ask(Path(sys.argv[2]), ["app.py"])
+"""
+
+
+@needs_pyrefly
+def test_a_build_that_is_stopped_leaves_nothing_of_the_checker(tmp_path):
+    """The stop comes when a run of it has started and is not noted yet. After a kill at once the next run clears the folder."""
+    (tmp_path / "app.py").write_text("x = 1\n")
+    (temp := tmp_path / "temp").mkdir()
+    env = {**os.environ, "TMPDIR": str(temp), "PYTHONPATH": os.pathsep.join(sys.path)}
+
+    def stop(how: str) -> tuple[int, int]:
+        done = subprocess.run([sys.executable, "-c", KILLED, how, str(tmp_path)], env=env, check=False, capture_output=True, timeout=60)
+        return done.returncode, int((tmp_path / "child").read_text())
+
+    def left() -> list[Path]:
+        return list(temp.iterdir())
+
+    code, child = stop("SIGTERM")
+    assert (code, left()) == (128 + signal.SIGTERM, [])
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
+    _, child = stop("SIGKILL")
+    os.kill(child, signal.SIGKILL)  # nobody can end it for a process that is killed; the checker's own run ends by itself
+    (folder,) = left()
+    os.utime(folder, (0, 0))  # an hour later
+    stop("SIGTERM")
+    assert left() == []
+
+
 def test_what_it_says_of_one_value_does_not_decide_for_a_variable_that_can_hold_another(tmp_path):
     app = "from lib import Cart\n\n\ndef use(x, y, some):\n    run = x.total\n    if some:\n        run = y.total\n    return run()\n"
     said = Answers({("app.py", 5, 12): [TOTAL], ("app.py", 7, 16): [BOX_TOTAL]})
     assert _calls(tmp_path / "repo", said, app) == {"Cart.total": MAY_RUN, "Box.total": MAY_RUN}
     known = "from lib import Cart\n\n\ndef use(x, run=None):\n    if run is None:\n        run = x.total\n    return run()\n"
     assert _calls(tmp_path / "given", Answers({("app.py", 6, 16): [TOTAL]}), known) == {"Cart.total": MAY_RUN}  # or what is handed in
+
+
+BOTH = "x: Cart | Box, a, s: str"
+
+
+@pytest.mark.parametrize(
+    ("body", "links"),
+    [
+        ("match x:\n        case Box(): return\n    x.total()", {"Cart.total": 1.0}),
+        ("if not isinstance(x, Cart): x = Cart()\n    x.total()", {"Cart.total": 1.0}),
+        ("assert isinstance(x, Box); x = Cart()\n    x.total()", {"Cart.total": 1.0}),
+        ("isinstance(x, Box) or x.total()", {"Cart.total": 1.0}),
+        ("((not a) or x).total()", {"Cart.total": 1.0}),
+        ("(a or Cart()).total()", {"Cart.total": MAY_RUN}),  # nobody knows a, the checker neither
+        ("y = a if s else Cart()\n    y.total()", {"Cart.total": MAY_RUN}),
+    ],
+)
+def test_of_several_types_that_are_known_it_decides(tmp_path, body, links):
+    app = f"from lib import Box, Cart\n\n\ndef use({BOTH}):\n    {body}\n"
+    line = next(n for n, text in enumerate(app.splitlines(), 1) if ".total()" in text)
+    said = Answers({("app.py", line, app.splitlines()[line - 1].index("total")): [TOTAL]})
+    found = _calls(tmp_path / "repo", said, app)
+    assert {name: confidence for name, confidence in found.items() if name.endswith(".total")} == links

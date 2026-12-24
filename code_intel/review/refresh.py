@@ -11,7 +11,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.freshness.refresh import MAX_CASCADE_FILES, Fallback, SourceState, by_language, decides_links, refresh_sources
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from code_intel.review.snapshot import WORKTREE, _plans, git
+from code_intel.review.snapshot import WORKTREE, _plans, diff_of_open_files, git
 from pipeline.build import POST_CALLS
 from pipeline.build_memory import build_collection_interval
 from pipeline.dead_code import detect_dead_code
@@ -33,9 +33,9 @@ _RULES = {".code-intel.toml", ".gitattributes"}  # what is read, and what git ar
 
 def _changed(repo: Path, before: str, after: str) -> set[str]:
     # Both sides of a rename matter. Never run Git under the exported scratch tree.
-    refs = [before] if after == WORKTREE else [before, after]
-    names = git(repo, "diff", "--name-only", "--no-renames", "-z", *refs, "--")
-    return set(str(names).split("\0")) - {""}
+    args = ("--name-only", "--no-renames", "-z", before)
+    names = diff_of_open_files(repo, *args, "--") if after == WORKTREE else str(git(repo, "diff", *args, after, "--"))
+    return set(names.split("\0")) - {""}
 
 
 def _inputs(

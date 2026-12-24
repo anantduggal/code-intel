@@ -1,0 +1,1 @@
+In Python, each field of a class is in the graph, with a link from who reads it and who sets it. The same source has more symbols and links.

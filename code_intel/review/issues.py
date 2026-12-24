@@ -139,6 +139,7 @@ class Answer:
     design: list[DesignNote] = field(default_factory=list)  # with --docs-context: the decisions the change makes
     graph_flags: list[Issue] = field(default_factory=list)  # with flags_last: code-intel's findings past the first, unranked
     accepted: list[Accepted] = field(default_factory=list)  # left out: the author names and accepts it (code_intel.review.accepted)
+    pull_request: int = 0  # whose text said so, when it was read by itself: then what is left out still counts for --fail-on
     read: str = "whole"  # how much of the change was read: "part" when the report has a problem, "none" when no model was asked
 
     def counts(self) -> dict[str, int]:
@@ -215,6 +216,7 @@ class Answer:
             "design": [d.to_dict() for d in self.design],
             "graph_flags": [i.to_dict() for i in self.graph_flags],
             "accepted": [a.to_dict() for a in self.accepted],
+            "pull_request": self.pull_request or None,
         }
 
 

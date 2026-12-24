@@ -1,0 +1,2 @@
+In Python, a call on a value that may be of several classes has a possible link to the method of each class that is known. An
+attribute that also gets a value of no known type has possible links, no certain one. The same source has more call links.

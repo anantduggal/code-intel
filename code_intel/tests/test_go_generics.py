@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.tests.go_fixture import go_of_the_facts, link_module
-from pipeline.languages.go_std import read_release, std_declarations, std_name
+from pipeline.languages.go_std import read_release, std_declarations, std_fields, std_name
 
 pytest.importorskip("tree_sitter_go")
 
@@ -139,6 +139,7 @@ def test_the_standard_library_facts_are_those_of_their_release() -> None:
         path: names[path] for path in std_declarations() if path in names
     }
     listed = list(names)
+    assert release["fields"] == std_fields(), "write go_std.json again (see go_std.py)"
     importable = {path for path in listed if not {"internal", "vendor"} & set(path.split("/"))}
     assert set(release["packages"]) >= importable, "a package of the standard library is not listed"
 

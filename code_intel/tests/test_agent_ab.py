@@ -16,6 +16,8 @@ import yaml
 
 from code_intel.review.price import load_prices
 
+pytestmark = pytest.mark.measuring
+
 ROOT = Path(__file__).resolve().parents[2]
 AB = ROOT / "eval" / "agent_ab"
 sys.path.insert(0, str(AB))
@@ -1377,7 +1379,7 @@ def test_codex_arms_d_and_ds_end_to_end(tmp_path):
     assert all(x["metric"] == "func@10" and x["f1"] == 1.0 and x["cost_usd"] is None for x in rows.values())
     runs = [json.loads(x) for x in argv_log.read_text().splitlines()]
     servers = [[a for a in x["argv"] if a.startswith("mcp_servers.")] for x in runs]
-    assert sorted(map(len, servers)) == [0, 3]  # DS: setup's command and args, its tools approved; D: no server
+    assert sorted(map(len, servers)) == [0, 5]  # DS: setup's command, args, env and limits of answers, its tools approved; D: no server
     assert json.loads((out / "batch.json").read_text())["agent"] == "codex"
 
 

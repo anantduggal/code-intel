@@ -6,6 +6,7 @@ with Function/Class/Method/Constant nodes and DEFINES edges.
 
 from __future__ import annotations
 
+import functools
 import re
 from pathlib import Path
 from typing import Any
@@ -16,11 +17,13 @@ from tree_sitter import Language, Parser, Tree
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.package_names import ProjectFolders, TestNames
 from pipeline.parse_cache import cached_parse
-from pipeline.py_declared_types import class_attr_types, name_text, return_annotation, scope_statements
+from pipeline.py_declared_types import class_attr_types, name_text, names_set_by, other_names, return_annotation, scope_statements
+from pipeline.py_imports import typing_name
 from pipeline.py_recover import Gap, recovered
 from pipeline.repo_files import noted
-from pipeline.source import read_source
+from pipeline.source import Places, read_source
 from pipeline.symbol_table import SymbolTable
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
@@ -59,6 +62,7 @@ def parse_repo(
     symbol_table = SymbolTable()
     parser = Parser(PY_LANGUAGE)
 
+    projects = ProjectFolders(repo_path)
     for node in list(graph.iter_nodes()):  # snapshot: loop adds nodes
         if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
             continue
@@ -66,7 +70,7 @@ def parse_repo(
             continue
 
         file_path = node.file_path
-        extracted = extract_file_symbols(repo_path, file_path, parser)
+        extracted = extract_file_symbols(repo_path, file_path, parser, projects)
         if extracted is None:
             if _is_unparsable(repo_path, file_path):
                 noted().unparsed.add(repo_path / file_path)
@@ -79,7 +83,7 @@ def parse_repo(
         for edge in defines_edges:
             graph.add_edge(edge)
 
-        _note_file(node, _extract_import_metadata(tree, file_path), gaps)
+        _note_file(node, _extract_import_metadata(tree, Places(read_source(repo_path / file_path))), gaps)
 
     return graph, symbol_table
 
@@ -126,11 +130,12 @@ def parse_tree(source: bytes) -> Tree:
 
 
 def extract_file_symbols(
-    repo_path: Path, file_path: str, parser: Parser | None = None, *, broken: bool = False,
+    repo_path: Path, file_path: str, parser: Parser | None = None, projects: ProjectFolders | None = None, *, broken: bool = False,
 ) -> tuple[list[Node], list[Edge], Tree, tuple[Gap, ...]] | None:
     """The symbol nodes and DEFINES edges a build extracts from one Python file, with its tree and the statements
     read edited because tree-sitter-python cannot parse them as written (:mod:`pipeline.py_recover`). None for a file
     the build skips (:func:`skip_reason`: generated code, or a syntax error CPython reports too) or cannot read.
+    ``projects``: whose settings say what is a test; without them only the names of the files do.
     ``broken``: of a file with a syntax error what its tree still has, too."""
     if skip_reason(file_path) is not None:
         return None
@@ -141,7 +146,9 @@ def extract_file_symbols(
     tree = cached_parse(parser or Parser(PY_LANGUAGE), source)
     if not broken and skip_reason(file_path, tree) is not None:
         return None
-    nodes, edges = _extract_symbols(tree, source, file_path, _file_to_module(file_path), _is_test_file(file_path))
+    is_test = _is_test_file(file_path)
+    tests = projects.tests_of(file_path) if projects is not None and not is_test else None
+    nodes, edges = _extract_symbols(tree, source, file_path, _file_to_module(file_path), is_test, tests)
     recovery = recovered(source)
     return nodes, edges, tree, recovery.gaps if recovery is not None else ()
 
@@ -183,17 +190,35 @@ def _qualified_name(module_path: str, *parts: str) -> str:
     return f"{module_path}:{'.'.join(parts)}"
 
 
+def _is_collected(statement: Any, tests: TestNames) -> bool:
+    """Whether pytest takes a function or class of a module for a test."""
+    node = statement.child_by_field_name("definition") if statement.type == "decorated_definition" else statement
+    if node is None or node.type not in ("function_definition", "class_definition"):
+        return False
+    name = name_text(node.child_by_field_name("name"))
+    if node.type == "function_definition":
+        return tests.function(name)
+    bases = node.child_by_field_name("superclasses")
+    return tests.class_(name, map(name_text, bases.named_children) if bases is not None else ())
+
+
 def _extract_symbols(
     tree: Tree,
     source: bytes,
     file_path: str,
     module_path: str,
     is_test: bool,
+    tests: TestNames | None = None,
 ) -> tuple[list[Node], list[Edge]]:
-    """Extract all symbol nodes and DEFINES edges from a parsed tree."""
+    """Extract all symbol nodes and DEFINES edges from a parsed tree. ``tests``: what is a test in a file whose name does not say so."""
+    if tests is not None and tests.whole_file:
+        is_test, tests = any(_is_collected(statement, tests) for statement, _ in scope_statements(tree.root_node)), None
     nodes: list[Node] = []
     edges: list[Edge] = []
     file_node_id = f"{file_path}:{Path(file_path).name}:File"
+    constants: dict[str, Node] = {}
+    imports = functools.cache(lambda: _extract_import_metadata(tree, Places(source)))
+    others, imported = other_names(tree.root_node, lambda written: typing_name(imports(), written))
 
     for child, top_level in scope_statements(tree.root_node):
         actual = child
@@ -207,23 +232,33 @@ def _extract_symbols(
             actual = actual_node
 
         if actual.type == "function_definition":
-            func_node = _build_function_node(actual, source, file_path, module_path, decorators, is_test)
+            test = is_test or (tests is not None and _is_collected(actual, tests))
+            func_node = _build_function_node(actual, source, file_path, module_path, decorators, test)
             nodes.append(func_node)
             edges.append(Edge(source_id=file_node_id, target_id=func_node.id, type=EdgeType.DEFINES))
-            _add_nested_symbols(actual, func_node, source, file_path, module_path, is_test, nodes, edges)
+            _add_nested_symbols(actual, func_node, source, file_path, module_path, test, nodes, edges)
 
         elif actual.type == "class_definition":
-            cls_node, methods, method_edges = _build_class_node(actual, source, file_path, module_path, decorators, is_test)
+            test = is_test or (tests is not None and _is_collected(actual, tests))
+            cls_node, methods, method_edges = _build_class_node(actual, source, file_path, module_path, decorators, test)
             nodes.append(cls_node)
             edges.append(Edge(source_id=file_node_id, target_id=cls_node.id, type=EdgeType.DEFINES))
             nodes.extend(methods)
             edges.extend(method_edges)
 
-        elif actual.type == "expression_statement" and top_level:
-            const = _try_extract_constant(actual, source, file_path, module_path, is_test)
-            if const is not None:
-                nodes.append(const)
-                edges.append(Edge(source_id=file_node_id, target_id=const.id, type=EdgeType.DEFINES))
+        elif actual.type in ("expression_statement", "type_alias_statement"):
+            for name, stored in names_set_by(actual):
+                capitals = top_level and _CONSTANT_RE.match(name) is not None
+                if capitals or (name in others and (top_level or name not in constants)):
+                    marks = _marks(name in others, name in imported, capitals)
+                    constants[name] = _constant(name, actual, stored, marks, source, file_path, module_path, is_test)
+
+    for name, statement in imported.items():
+        if name not in constants:  # a ``for`` binds it again, or a function: no statement that sets it to a value
+            marks = _marks(True, True, capitals=False)
+            constants[name] = _constant(name, statement, statement, marks, source, file_path, module_path, is_test)
+    nodes.extend(constants.values())
+    edges.extend(Edge(source_id=file_node_id, target_id=const.id, type=EdgeType.DEFINES) for const in constants.values())
 
     # The same def in two branches (``if WIN: def getchar() ... else: def getchar()``) is one symbol: keep the
     # last definition, as the graph's node store would, and one DEFINES edge per (owner, symbol).
@@ -500,51 +535,32 @@ def _build_method_node(
     )
 
 
-def _try_extract_constant(
-    expr_stmt_node: Any,
-    source: bytes,
-    file_path: str,
-    module_path: str,
-    is_test: bool,
-) -> Node | None:
-    """Try to extract a constant from a module-level expression_statement.
+def _marks(other_name: bool, imported: bool, capitals: bool) -> dict[str, Any]:
+    """What a constant's metadata says of it: that it is another name for something (:func:`other_names`), that an import binds it, too.
+    For one that is not a name in capitals of the module's own statements dead code has no verdict: a server may load ``application =
+    app`` by its name, and nothing here says so."""
+    said = {"other_name": other_name, "imported": imported}
+    return {mark: True for mark, holds in said.items() if holds} | ({} if capitals else {"dead_code_roots": False})
 
-    Only extracts ALL_CAPS assignments (e.g., MAX_RETRIES = 3, API_URL: str = "...").
-    """
-    if not expr_stmt_node.named_children:
-        return None
-    assignment = expr_stmt_node.named_children[0]
-    if assignment.type != "assignment":
-        return None
-    left = assignment.child_by_field_name("left")
-    if not left or left.type != "identifier":
-        return None
-    name = left.text.decode("utf-8", errors="replace")
-    if not _CONSTANT_RE.match(name):
-        return None
 
-    qname = _qualified_name(module_path, name)
-    start_line = expr_stmt_node.start_point[0] + 1
-    end_line = expr_stmt_node.end_point[0] + 1
-    const_source = source[expr_stmt_node.start_byte : expr_stmt_node.end_byte].decode("utf-8", errors="replace")
-
-    # Check for type annotation
-    metadata: dict[str, Any] | None = None
-    type_node = assignment.child_by_field_name("type")
-    if type_node:
-        metadata = {"type_annotation": type_node.text.decode("utf-8", errors="replace")}
-
+def _constant(
+    name: str, statement: Any, stored: Any, marks: dict[str, Any], source: bytes, file_path: str, module_path: str, is_test: bool
+) -> Node:
+    """A constant of a module (``MAX_RETRIES = 3``, ``API_URL: str = "..."``, ``Old = Order``), as the *statement* writes it. ``stored``:
+    the part of it that sets this name."""
+    type_node = stored.child_by_field_name("type") if stored.type == "assignment" else None
+    written = {} if type_node is None else {"type_annotation": (type_node.text or b"").decode("utf-8", errors="replace")}
     return Node(
         id=f"{file_path}:{name}:{NodeKind.CONSTANT}",
         name=name,
         kind=NodeKind.CONSTANT,
         file_path=file_path,
-        start_line=start_line,
-        end_line=end_line,
-        qualified_name=qname,
+        start_line=statement.start_point[0] + 1,
+        end_line=statement.end_point[0] + 1,
+        qualified_name=_qualified_name(module_path, name),
         is_test=is_test,
-        source=const_source,
-        metadata=metadata,
+        source=source[statement.start_byte : statement.end_byte].decode("utf-8", errors="replace"),
+        metadata=(written | marks) or None,
     )
 
 
@@ -649,7 +665,7 @@ def _extract_class_metadata(
 # ---------------------------------------------------------------------------
 
 
-def _extract_import_metadata(tree: Tree, file_path: str) -> list[dict[str, Any]]:
+def _extract_import_metadata(tree: Tree, places: Places) -> list[dict[str, Any]]:
     """Extract import statements from a parsed tree as serializable dicts.
 
     Called during parse_repo() to store import data on File node metadata,
@@ -663,7 +679,7 @@ def _extract_import_metadata(tree: Tree, file_path: str) -> list[dict[str, Any]]
     the latter are marked ``"deferred": True`` (bound only when the body runs).
     """
     imports: list[dict[str, Any]] = []
-    _collect_import_metadata(tree.root_node, file_path, imports, deferred=False)
+    _collect_import_metadata(tree.root_node, places, imports, deferred=False)
     return imports
 
 
@@ -675,20 +691,20 @@ _IMPORT_CONTAINERS = frozenset({
 })
 
 
-def _collect_import_metadata(node: Any, file_path: str, out: list[dict[str, Any]], deferred: bool, branch: bool = False) -> None:
+def _collect_import_metadata(node: Any, places: Places, out: list[dict[str, Any]], deferred: bool, branch: bool = False) -> None:
     for child in node.children:
         if child.type == "import_statement":
-            recs = _parse_import_stmt_meta(child, file_path)
+            recs = _parse_import_stmt_meta(child, places)
         elif child.type == "import_from_statement":
-            rec = _parse_from_import_stmt_meta(child, file_path)
+            rec = _parse_from_import_stmt_meta(child, places)
             recs = [rec] if rec is not None else []
         elif child.type in ("function_definition", "class_definition"):
             body = child.child_by_field_name("body")
             if body is not None:
-                _collect_import_metadata(body, file_path, out, deferred=True)
+                _collect_import_metadata(body, places, out, deferred=True)
             continue
         elif child.type in _IMPORT_CONTAINERS:
-            _collect_import_metadata(child, file_path, out, deferred, branch=True)
+            _collect_import_metadata(child, places, out, deferred, branch=True)
             continue
         else:
             continue
@@ -700,7 +716,7 @@ def _collect_import_metadata(node: Any, file_path: str, out: list[dict[str, Any]
             out.append(rec)
 
 
-def _parse_import_stmt_meta(node: Any, file_path: str) -> list[dict[str, Any]]:
+def _parse_import_stmt_meta(node: Any, places: Places) -> list[dict[str, Any]]:
     """Parse ``import X``, ``import X.Y.Z``, ``import X as Y`` into metadata dicts."""
     results: list[dict[str, Any]] = []
     line = node.start_point[0] + 1
@@ -715,6 +731,7 @@ def _parse_import_stmt_meta(node: Any, file_path: str) -> list[dict[str, Any]]:
                 "dot_count": 0,
                 "is_star": False,
                 "line": line,
+                "at": [places.of(child)],
             })
         elif child.type == "aliased_import":
             dotted = None
@@ -733,21 +750,24 @@ def _parse_import_stmt_meta(node: Any, file_path: str) -> list[dict[str, Any]]:
                     "dot_count": 0,
                     "is_star": False,
                     "line": line,
+                    "at": [places.of(child)] * 2,
                 })
     return results
 
 
-def _parse_from_import_stmt_meta(node: Any, file_path: str) -> dict[str, Any] | None:
+def _parse_from_import_stmt_meta(node: Any, places: Places) -> dict[str, Any] | None:
     """Parse ``from X import Y, Z`` into a metadata dict."""
     line = node.start_point[0] + 1
     module_path = ""
     is_relative = False
     dot_count = 0
     names: list[list[str | None]] = []
+    at: list[list[int]] = []  # the module, then the names
     module_found = False
 
     for child in node.named_children:
         if child.type == "relative_import":
+            at.append(places.of(child))
             is_relative = True
             for sub in child.children:
                 if sub.type == "import_prefix":
@@ -756,11 +776,13 @@ def _parse_from_import_stmt_meta(node: Any, file_path: str) -> dict[str, Any] | 
                     module_path = sub.text.decode("utf-8", errors="replace")
             module_found = True
         elif child.type == "dotted_name" and not module_found:
+            at.append(places.of(child))
             module_path = child.text.decode("utf-8", errors="replace")
             module_found = True
         elif child.type == "dotted_name" and module_found:
             name = child.text.decode("utf-8", errors="replace")
             names.append([name, None])
+            at.append(places.of(child))
         elif child.type == "aliased_import":
             original = None
             alias = None
@@ -771,6 +793,7 @@ def _parse_from_import_stmt_meta(node: Any, file_path: str) -> dict[str, Any] | 
                     alias = sub.text.decode("utf-8", errors="replace")
             if original:
                 names.append([original, alias])
+                at.append(places.of(child))
         elif child.type == "wildcard_import":
             return {
                 "module_path": module_path,
@@ -780,6 +803,7 @@ def _parse_from_import_stmt_meta(node: Any, file_path: str) -> dict[str, Any] | 
                 "dot_count": dot_count,
                 "is_star": True,
                 "line": line,
+                "at": at,
             }
 
     if not module_found and not is_relative:
@@ -793,4 +817,5 @@ def _parse_from_import_stmt_meta(node: Any, file_path: str) -> dict[str, Any] | 
         "dot_count": dot_count,
         "is_star": False,
         "line": line,
+        "at": at,
     }

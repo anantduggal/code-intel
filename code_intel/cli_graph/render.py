@@ -7,6 +7,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from code_intel.constants import NodeKind
 from code_intel.mcp.formatting import field_places, format_places
 from code_intel.mcp.tools.impact import how_through, through_text, tier_limits
 
@@ -89,12 +90,14 @@ def render_candidates(out: Out, message: str, cands: list[dict[str, Any]], limit
     out.line(message, style="yellow")
     rows = [[i, c.get("kind", ""), c.get("name", ""), loc(c), c.get("callers", ""), c.get("id") or ""]
             for i, c in enumerate(cands[:limit], 1)]
-    out.table("", ["#", "kind", "name", "where", "callers", "id"], rows, more=max(0, len(cands) - limit))
+    users = "users" if cands and cands[0].get("kind") == NodeKind.FIELD else "callers"
+    out.table("", ["#", "kind", "name", "where", users, "id"], rows, more=max(0, len(cands) - limit))
 
 
-def _via(row: Mapping[str, str]) -> str:
+def _via(row: Mapping[str, Any]) -> str:
     """The link of a row, with the interface's method when it is only what a call to that one may run."""
-    return f"{row['via']}, {through_text(row['through'])}" if "through" in row else row["via"]
+    via = f"{row['via']}, {through_text(row['through'])}" if "through" in row else row["via"]
+    return f"{via}, possible" if row.get("possible") else via
 
 
 def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
@@ -120,6 +123,11 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
             [[label(r), r["kind"], loc(r), format_places(r.get("called_at", [])), r["depth"], _via(r), f"{r['confidence']:.2f}"] for r in shown],
             styles=[TIER_STYLE[key]] * len(shown), more=len(rows) - len(shown),
         )
+    if d["needs_only_its_shape"]:
+        shown = d["needs_only_its_shape"][:limit]
+        out.table(f"Needs only its shape, runs nothing ({len(d['needs_only_its_shape'])})", ["symbol", "kind", "where", "at", "via"],
+                  [[label(r), r["kind"], loc(r), format_places(r["called_at"]), _via(r)] for r in shown],
+                  more=len(d["needs_only_its_shape"]) - len(shown))
     if d["callees"]:
         shown = d["callees"][:limit]
         out.table(f"Calls into ({len(d['callees'])})", ["symbol", "kind", "where", "conf"],
@@ -137,10 +145,13 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
 
 def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
     s = d["symbol"]
-    out.styled((f"Callers of {s.get('kind', '')} {s.get('qualified_name') or s.get('name')}", "bold"), "  ", (loc(s), "dim"))
+    is_field = s.get("kind") == NodeKind.FIELD
+    title = f"{'Users' if is_field else 'Callers'} of {s.get('kind', '')} {s.get('qualified_name') or s.get('name')}"
+    out.styled((title, "bold"), "  ", (loc(s), "dim"))
     if not d["callers"]:
-        out.line("No callers in the graph (dynamic dispatch and callers outside this repo are not tracked).", style="dim")
-    _dependents(out, s, f"{d['count']} callers", ("caller", "calls"), d["callers"], limit)
+        none = "Nobody in the graph sets or reads it" if is_field else "No callers in the graph"
+        out.line(f"{none} (dynamic dispatch and callers outside this repo are not tracked).", style="dim")
+    _dependents(out, s, f"{d['count']} {'set or read it' if is_field else 'callers'}", ("user" if is_field else "caller", "calls"), d["callers"], limit)
     referring = len({r["id"] for r in d["references"]})
     _dependents(out, s, f"{referring} refer to it in other ways", ("symbol", "refers to"), d["references"], limit)
 
@@ -148,11 +159,12 @@ def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
 def _dependents(out: Out, s: dict[str, Any], title: str, ends: tuple[str, str], rows: list[dict[str, Any]], limit: int) -> None:
     """*ends*: the headers of who depends and, for a class, of what in it that one depends on."""
     shown = rows[:limit]
-    show_target = any(r["target"] != s.get("name") for r in shown)
-    headers = [ends[0], "kind", "where", "at", "via", "conf"] + ([ends[1]] if show_target else [])
+    show_target, show_values = any(r["target"] != s.get("name") for r in shown), any(r.get("values") for r in shown)
+    headers = [ends[0], "kind", "where", "at", "via", "conf"] + ([ends[1]] if show_target else []) + (["sets it to"] if show_values else [])
     out.table(
         title, headers,
-        [[label(r), r["kind"], loc(r), format_places(r.get("called_at", [])), _via(r), f"{r['confidence']:.2f}"] + ([r["target"]] if show_target else [])
+        [[label(r), r["kind"], loc(r), format_places(at := r.get("called_at", []), len(at)), _via(r), f"{r['confidence']:.2f}"] + ([r["target"]] if show_target else [])
+         + ([", ".join(value for _, value in r.get("values", ()))] if show_values else [])
          for r in shown],
         styles=["dim" if r.get("is_test") else None for r in shown], more=len(rows) - len(shown),
     )

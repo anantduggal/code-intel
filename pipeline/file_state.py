@@ -11,7 +11,7 @@ from typing import NamedTuple, overload
 
 # A file written again within its clock's tick keeps its stamp. Two seconds covers the coarsest clock in use (FAT, some
 # network shares), so a stamp this fresh is not kept, and the next build compares the digest instead.
-_CLOCK_TICK_NS = 2_000_000_000
+CLOCK_TICK_NS = 2_000_000_000
 
 
 class FileState(NamedTuple):
@@ -96,6 +96,6 @@ def file_state(path: Path, stored: FileState | None = None) -> FileState | None:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
         digest = "unreadable"  # there, as the file walk sees it, but never equal to a state that was read
-    if digest == "unreadable" or max(found[2:]) > now - _CLOCK_TICK_NS:
+    if digest == "unreadable" or max(found[2:]) > now - CLOCK_TICK_NS:
         found = (0, 0, 0, 0)
     return FileState(*found, digest)

@@ -2,8 +2,8 @@
 
 The guard narrows the receiver in the branch it protects, as a type checker does: an ``if``/``elif`` body, the true
 side of ``a if isinstance(x, C) else b``, the right side of ``isinstance(x, C) and ...``, and the statements after an
-``assert isinstance(x, C)`` in its block. The receiver may be a name or an attribute (``self.title``). A tuple of
-classes, a branch that rebinds the receiver (or the name an attribute receiver starts from), and code outside the
+``assert isinstance(x, C)`` in its block. The receiver may be a name or an attribute (``self.title``). Of a tuple of
+classes each is possible. A branch that rebinds the receiver (or the name an attribute receiver starts from), and code outside the
 guarded branch are not narrowed.
 """
 
@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.constants import EdgeType
-from code_intel.tests.graph_fixture import build_python_graph
+from code_intel.constants import MAY_RUN, EdgeType
+from code_intel.tests.graph_fixture import build_python_graph, called_by
 
 SHOP = {
     "shop/__init__.py": "",
@@ -60,7 +60,6 @@ def test_an_attribute_receiver_is_narrowed_too(tmp_path: Path) -> None:
     [
         "    if isinstance(value, Text):\n        pass\n    return value.copy()\n",  # after the guarded branch
         "    if isinstance(value, Text):\n        pass\n    else:\n        return value.copy()\n",  # the else branch
-        "    if isinstance(value, (Text, Label)):\n        return value.copy()\n",  # a tuple of classes
         "    if isinstance(value, Text):\n        value = other\n        return value.copy()\n",  # rebound in the branch
         "    if isinstance(other, Text):\n        return value.copy()\n",  # another name is guarded
         "    return value.copy() if not isinstance(value, Text) else value\n",  # a negated guard
@@ -72,3 +71,23 @@ def test_an_attribute_receiver_is_narrowed_too(tmp_path: Path) -> None:
 )
 def test_outside_the_guarded_branch_nothing_is_narrowed(tmp_path: Path, body: str) -> None:
     assert COPY not in _callees(tmp_path, body)
+
+
+def test_each_of_several_tested_classes_is_possible(tmp_path: Path) -> None:
+    app = "from shop.text import Label, Text\n\n\ndef show(value):\n    if isinstance(value, (Text, Label)):\n        return value.copy()\n"
+    graph = build_python_graph(tmp_path, {**SHOP, "app.py": app}, dead_code=False)
+    assert called_by(graph, "app.py:show:Function") == {COPY: [MAY_RUN], "shop/text.py:Label.copy:Method": [MAY_RUN]}
+
+
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "assert isinstance(value, (Text, Label))\n    if isinstance(value, Text):\n        return None",
+        "if not isinstance(value, (Text, Label)):\n        return None\n    if isinstance(value, Text):\n        return None",
+    ],
+    ids=["an assert", "an early return"],
+)
+def test_what_a_later_guard_rules_out_counts_beside_an_earlier_one(tmp_path: Path, guard: str) -> None:
+    app = f"from shop.text import Label, Text\n\n\ndef show(value):\n    {guard}\n    return value.copy()\n"
+    graph = build_python_graph(tmp_path, {**SHOP, "app.py": app}, dead_code=False)
+    assert called_by(graph, "app.py:show:Function") == {"shop/text.py:Label.copy:Method": [0.8]}

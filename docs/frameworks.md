@@ -96,8 +96,11 @@ truth files in `eval/labels/routes/` (each file's header names the app, its tag 
 ```bash
 code-intel build --repo <clone> --db <out>/graph.db
 python eval/score_routes.py --graph <out> --repo <clone> --truth eval/labels/routes/<app>.tsv [--under backend/]
+```
 
-# a TypeScript / JavaScript app
+A TypeScript or JavaScript app:
+
+```bash
 code-intel build --repo <clone> --frontend <clone> --db <out>/graph.db
 python eval/score_routes.py --graph <out> --repo <clone> --frontend <clone> --truth eval/labels/routes/<app>.tsv \
     --under frontend/
@@ -146,5 +149,5 @@ constant of a file, not in a variable inside the function. Routers (`push("/logi
 
 **Not found yet:** a request sent through a function of the project that is given the address (`get("/users")`, where
 `get` calls `fetch`), as in generated clients; an address that a `let`, `new URL(…)` or `new Request(…)` holds; the
-rewrites of a dev proxy; clients without an address in the code (tRPC, GraphQL); `.vue` and `.svelte` files. An endpoint
+rewrites of a dev proxy; clients without an address in the code (tRPC, GraphQL). An endpoint
 whose parameter takes several segments (`{path:path}`, `[...slug]`) is found with one segment only.

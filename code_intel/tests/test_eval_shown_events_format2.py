@@ -8,7 +8,11 @@ Synthetic events; the file under review is shop/cart.py.
 
 from __future__ import annotations
 
+import pytest
+
 from eval.review import shown_events as se
+
+pytestmark = pytest.mark.measuring
 
 MARKER = "\n[... the runner dropped the middle of this output ...]\n"
 

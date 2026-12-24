@@ -90,7 +90,12 @@ request lists exactly the pages its merge will change:
 
 ```bash
 code-intel docs --repo . --out docs/code-intel --dry-run
-code-intel docs --repo . --out docs/code-intel --check    # exit 1 if the committed pages are stale
+```
+
+With `--check` in place of `--dry-run` it exits with 1 if the committed pages are stale:
+
+```bash
+code-intel docs --repo . --out docs/code-intel --check
 ```
 
 The output is deterministic for a given commit:

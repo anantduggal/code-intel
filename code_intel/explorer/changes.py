@@ -30,7 +30,9 @@ ROOTS_PER_SYMBOL = 3
 PLACES_PER_FIELD = 5
 
 
-def changes_payload(adapter: GraphStore, repo_path: str, ref: str | None, max_depth: int = 3) -> dict[str, Any]:
+def changes_payload(
+    adapter: GraphStore, repo_path: str, ref: str | None, max_depth: int = 3, most: int | None = CHANGES_MAX_SYMBOLS
+) -> dict[str, Any]:
     """The blast radius of a diff (``ref`` as in ``diff_impact``; empty = the working tree against HEAD).
 
     ``counts`` equal the tool's merged tier counts, so a changed symbol that another changed symbol reaches is
@@ -53,13 +55,13 @@ def changes_payload(adapter: GraphStore, repo_path: str, ref: str | None, max_de
         "max_depth": depth,
         "files": graph_files,
         "other_files": other_files,
-        "changed": changed[:CHANGES_MAX_SYMBOLS],
+        "changed": changed[:most],
         "changed_total": len(changed),
         "analysed": len(changed),
         "counts": {t: len(merged[t]) for t in _TIER_ORDER},
         "total": len(affected),
-        "truncated": len(affected) > CHANGES_MAX_SYMBOLS,
-        "affected": affected[:CHANGES_MAX_SYMBOLS],
+        "truncated": most is not None and len(affected) > most,
+        "affected": affected[:most],
         "removed": [x for x in change.removed.listed if x["referenced_by"] or x["rebound"] or x["unclear"]],
         "fields": change.fields,
         "notes": [*change.notes, *(format_changed_field(f, PLACES_PER_FIELD) for f in change.fields)],

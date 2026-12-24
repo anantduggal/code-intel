@@ -56,6 +56,8 @@ def places_of(metadata: Mapping[str, Any] | None) -> list[Place]:
     found = metadata or {}
     if "places" in found:
         return found["places"]
+    if "lines" in found:
+        return [[line] for line in found["lines"]]
     line = found.get("call_line") or found.get("source_line") or found.get("line")
     return [found["call_at"]] if found.get("call_at") else [[line]] if line else []
 
@@ -82,19 +84,48 @@ def joined_places(places: Iterable[SurePlace], below: float = CONFIDENT) -> list
     return [[*at, surest[at]] if surest[at] < below else [at[0]] if at[1] is None else [*at] for at in in_text]
 
 
+def add_places(kept: Edge, other: Edge) -> None:
+    """*kept* stands for *other*, too, a link between the same two that is not written: each place as sure as its own link."""
+    where = [at for edge in (kept, other) for at in sure_places(edge.confidence, places_of(edge.metadata))]
+    kept.metadata["places"] = joined_places(where, below=max(kept.confidence, other.confidence))
+
+
 def places_at(confidence: float | None, metadata: str | Mapping[str, Any] | None) -> list[Place]:
     """The places of one stored link for an answer."""
     return joined_places(sure_places(confidence, places_of(json.loads(metadata) if isinstance(metadata, str) else metadata)))
 
 
-def _dispatched(metadata: dict[str, Any]) -> list[Place]:
+def _dispatched(metadata: Mapping[str, Any]) -> list[Place]:
     return metadata.get("dispatch_places") or (places_of(metadata) if "dispatch_from" in metadata else [])
+
+
+def dispatched_calls(metadata: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The calls of a link, new or stored, that can run an override: one for each class (``dispatch_from``) on whose values the method is
+    called, with the places of the others."""
+    return metadata.get("dispatched") or ([metadata] if "dispatch_from" in metadata else [])
+
+
+def _marks(kept: Edge, joined: list[Edge]) -> dict[str, Any]:
+    """The marked calls that one link stands for, if it is not itself the first of them and on the same class as all: a call that is
+    surer and cannot run an override (``super().invoke()``) stands for them, or there are several classes."""
+    of_class: dict[str, list[Mapping[str, Any]]] = {}
+    for call in (call for edge in joined for call in dispatched_calls(edge.metadata)):
+        of_class.setdefault(call["dispatch_from"], []).append(call)
+    first = next(iter(of_class.values()), None)
+    if first is None or (len(of_class) == 1 and first[0] is kept.metadata):
+        return {}
+    held: list[dict[str, Any]] = []
+    for calls in of_class.values():
+        places = in_order(at for call in calls for at in _dispatched(call))
+        held.append({**calls[0], **({"places": places} if len(places) > 1 else {})})
+    return {"dispatched": held}
 
 
 def one_for_each_pair(edges: Iterable[Edge], node_ids: Container[str]) -> tuple[dict[tuple[str, str, EdgeType], Edge], int, int]:
     """The links that are stored, by source, target and type, and how many had an end that is no symbol or stood beside
     another one. Of several the one that :func:`outranks` stays, with the places of all of them as ``places``. A refresh
-    derives the links to overrides from the stored ones, so ``dispatch_places`` says which of them have the mark, if not all."""
+    derives the links to overrides from the stored ones (:func:`dispatched_calls`): ``dispatch_places`` says which of them have the
+    mark, if not all, and ``dispatched`` holds the marked calls where the link that stays does not speak for all of them."""
     best: dict[tuple[str, str, EdgeType], Edge] = {}
     several: dict[tuple[str, str, EdgeType], list[Edge]] = {}
     dangling = duplicates = 0
@@ -116,7 +147,7 @@ def one_for_each_pair(edges: Iterable[Edge], node_ids: Container[str]) -> tuple[
         if each != places_of(kept.metadata):  # it does not say all of them
             marked = [e for e in joined if _dispatched(e.metadata)]
             some = joined_places((at for e in marked for at in sure_places(e.confidence, _dispatched(e.metadata))), below=kept.confidence)
-            more = {"places": each} | ({"dispatch_places": some} if some and some != each else {})
+            more = {"places": each} | ({"dispatch_places": some} if some and some != each else {}) | _marks(kept, joined)
             best[key] = replace(kept, metadata={**kept.metadata, **more})
     return best, dangling, duplicates
 

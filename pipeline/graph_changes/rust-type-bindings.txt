@@ -1,0 +1,1 @@
+Rust looks up module types and imports before prelude names.

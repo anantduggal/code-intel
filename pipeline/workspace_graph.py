@@ -163,7 +163,8 @@ class _Move:
         (the TS root folder) goes."""
         metadata = node.metadata or {}
         lists = {key: refs for key in ID_LISTS if (refs := metadata.get(key))}
-        single = {key: self._end(ref) for key in ID_KEYS if (ref := metadata.get(key))}
+        keys = (*ID_KEYS, "owner") if node.kind == NodeKind.FIELD else ID_KEYS  # in Rust's functions ``owner`` is a name
+        single = {key: self._end(ref) for key in keys if (ref := metadata.get(key))}
         if not lists and not single:
             return node
         moved = {key: [end for ref in refs if (end := self._end(ref)) is not None] for key, refs in lists.items()}

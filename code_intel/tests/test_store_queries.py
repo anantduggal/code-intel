@@ -19,7 +19,7 @@ from code_intel.cli_graph.queries import where_data
 from code_intel.cli_graph.resolve import caller_counts, find_by_name
 from code_intel.constants import CONSTRUCTOR_INIT, EdgeType, NodeKind
 from code_intel.db import GraphStore, by_place, surest_first
-from code_intel.explorer import page
+from code_intel.explorer.project import Project
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.api_surface import _endpoints_matching
@@ -147,9 +147,9 @@ def test_impact_and_the_page_name_the_links_that_are_stored(tmp_path: Path) -> N
         store.init_db()
         store.bulk_load(graph)
         callers = _batch_query_callers(store, ["1", last])
-        links = page.links_of(store, ["1", last], 10)
+        links = Project(store, tmp_path, tmp_path).links
     assert sorted((r["id"], r["via"], r["target_id"]) for r in callers) == [("3", "CALLS", "1"), ("4", "IMPORTS", last)]
-    assert links == [{"source": "3", "target": "1", "type": "CALLS"}, {"source": "4", "target": last, "type": "IMPORTS"}]
+    assert [link[:3] for link in links] == [("3", "1", "CALLS"), ("4", last, "IMPORTS")]
 
 
 def test_yes_and_no_are_no_numbers(store: GraphStore) -> None:

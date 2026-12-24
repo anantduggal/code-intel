@@ -26,6 +26,7 @@ from code_intel.agent.grep_hook import MISSING, SCHEMA, files_of, hold, names_di
 from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.current import waited_for, waits_for
 from code_intel.freshness.revisions import DATABASE, LinkedState, graph_dir, refuse_links, state_of
+from code_intel.git_settings import for_reading
 from code_intel.graph import places_at
 from code_intel.mcp.formatting import doubtful_lines
 from pipeline.file_state import FileState, as_read, file_state
@@ -198,7 +199,8 @@ def main(argv: list[str] | None = None) -> int:
     if os.name == "nt" and hold(str(lock)) is None:  # elsewhere the hook gives it to this process, which has it to its end
         return 0
     try:
-        folder = up_to_date(Path(a.db)).parent
+        with for_reading():
+            folder = up_to_date(Path(a.db)).parent
         manifest = BuildManifest.load(folder)
         if (manifest is None or manifest.read_files is None) and lock.with_suffix(Path(a.out or INDEX_NAME).suffix).exists():
             ap.error(f"the graph in {folder} does not say which files it was built from, and nothing here can build it again")

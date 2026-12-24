@@ -31,12 +31,13 @@ if TYPE_CHECKING:
     from code_intel.graph import KnowledgeGraph
     from code_intel.models import Node
     from pipeline.languages.ts_calls import Module, TsCallTracer, _Walker
+    from pipeline.languages.ts_requests import Beyond
 
 _GLOBS = frozenset({"glob", "globEager", "context", "webpackContext"})
-_HERE = "\1"  # before a path that begins at the root of the repository
-_PATHS = frozenset({"path", "node:path", "path/posix", "node:path/posix"})
+HERE = "\1"  # before a path that begins at the root of the repository
+PATHS = frozenset({"path", "node:path", "path/posix", "node:path/posix"})
 _URLS = frozenset({"url", "node:url"})
-_SCHEME = re.compile(r"[a-zA-Z][\w+.-]*:")  # ``virtual:pwa``, ``npm:koa``, ``https://``: no alias of a folder
+SCHEME = re.compile(r"[a-zA-Z][\w+.-]*:")  # ``virtual:pwa``, ``npm:koa``, ``https://``: no alias of a folder
 _ENDINGS = ("ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs")
 #: The compiled name may be written for the source: ``import("./one.js")`` loads one.ts.
 _WRITTEN = {"js": ("js", "ts", "tsx", "jsx"), "jsx": ("jsx", "tsx"), "mjs": ("mjs", "mts", "ts", "js"), "cjs": ("cjs", "cts", "ts", "js")}
@@ -75,7 +76,7 @@ class Loads:
         file = _inside(path)
         for item in imports:
             source = str(item["source"])
-            if source.startswith(".") or item.get("type_only") or _SCHEME.match(source):
+            if source.startswith(".") or item.get("type_only") or SCHEME.match(source):
                 continue
             if (
                 self.tr.resolver.is_dependency(source, file)
@@ -120,7 +121,7 @@ class Loads:
             return
         root = walker.m.tree.root_node
         takes = WHOLE if loads_a_whole(call, is_require, root, root.text or b"") else DEFAULT
-        named = [] if is_require else [taken["name"] for taken in taken_from(call, is_require)]
+        named = [] if is_require else [_text(taken) for taken in taken_from(call, is_require)]
         if takes == DEFAULT and named and DEFAULT not in named:
             return  # ``const { setup } = await import(path)``: the names that a file reads speak for these
         texts = {self._read(walker, one, m).removeprefix("file://") for m, one in self._ways(walker.m, path)}
@@ -128,7 +129,7 @@ class Loads:
             # Of a file that only may be meant, no more than its default: the names that a file reads speak for the other exports, and
             # one ``require(path)`` would else put a whole project in doubt.
             of_it = takes if sure else DEFAULT
-            self._add(walker.m.path, {"globs": _with_endings(place), "sure": sure, "takes": of_it, "line": call.start_point[0] + 1})
+            self._add(walker.m.path, {"globs": with_endings(place), "sure": sure, "takes": of_it, "line": call.start_point[0] + 1})
 
     def _ways(self, m: Module, path: SyntaxNode) -> list[tuple[Module, SyntaxNode]]:
         """(module, expression) for each value that a path may have: ``dev ? "./a.js" : "./b.js"``, and ``for (const path of paths)`` or
@@ -168,9 +169,9 @@ class Loads:
         for text in texts:
             pattern = text.removeprefix("!")
             if pattern.startswith("/"):  # from the root of the project
-                pattern = f"{_HERE}{posixpath.join(app, pattern.lstrip('/'))}"
+                pattern = f"{HERE}{posixpath.join(app, pattern.lstrip('/'))}"
             elif pattern.startswith("**"):
-                pattern = f"{_HERE}{posixpath.join(posixpath.dirname(_inside(walker.m.path)), pattern)}"
+                pattern = f"{HERE}{posixpath.join(posixpath.dirname(_inside(walker.m.path)), pattern)}"
             found = self._places(walker.m.path, pattern, is_glob=True)
             if text.startswith("!"):
                 without += [place for place, _ in found]
@@ -208,13 +209,13 @@ class Loads:
         the first computed part has to say it: a start that the file itself has, too, as in ``./${name}`` beside it, says nothing."""
         file = _inside(path)
         write = str if is_glob else literal
-        if text.startswith(_HERE):
+        if text.startswith(HERE):
             whole = [text[1:]]
         elif text in (".", "..") or text.startswith(("./", "../")):
             whole = [posixpath.join(posixpath.dirname(file), text)]
         elif text.startswith((ANY, "/")):
             return [(_glob_of(text if text.startswith(ANY) else f"{ANY}{text}", write), False)]
-        elif _SCHEME.match(text) or self.tr.resolver.is_dependency(text, file):
+        elif SCHEME.match(text) or self.tr.resolver.is_dependency(text, file):
             return []
         elif not (whole := self.tr.resolver.places(text, file)):
             rest = text.partition("/")[2]  # what an alias stands for is not known; behind it the path is the file's
@@ -227,45 +228,47 @@ class Loads:
         return out
 
     def _read(self, walker: _Walker, node: SyntaxNode, m: Module | None = None) -> str:
-        return self.tr.requests.text(m or walker.m, node, beyond=partial(self._path, walker))
+        return self.tr.requests.text(m or walker.m, node, beyond=partial(self.path, walker))
 
-    def _path(self, walker: _Walker, m: Module, node: SyntaxNode, steps: int) -> str:
+    def path(self, walker: _Walker, m: Module, node: SyntaxNode, steps: int, beyond: Beyond | None = None) -> str:
         """The path that an expression gives: ``path.join(__dirname, "plugins", name)``, ``new URL("./x.ts", import.meta.url).href``."""
-        read = partial(self.tr.requests.text, m, steps=steps + 1, beyond=partial(self._path, walker))
+        read = partial(self.tr.requests.text, m, steps=steps + 1, beyond=beyond or partial(self.path, walker))
         file = _inside(m.path)
         if node.type == "identifier" and self.tr.is_builtin(m, node):
-            return {"__dirname": f"{_HERE}{posixpath.dirname(file)}", "__filename": f"{_HERE}{file}"}.get(_text(node), ANY)
+            return {"__dirname": f"{HERE}{posixpath.dirname(file)}", "__filename": f"{HERE}{file}"}.get(_text(node), ANY)
         if node.type == "member_expression":
             of, name = node.child_by_field_name("object"), _text(node.child_by_field_name("property"))
             if of is not None and of.type == "meta_property":
-                return {"dirname": f"{_HERE}{posixpath.dirname(file)}", "filename": f"{_HERE}{file}", "url": f"{_HERE}{file}"}.get(
-                    name, ANY
-                )
+                return {"dirname": f"{HERE}{posixpath.dirname(file)}", "filename": f"{HERE}{file}", "url": f"{HERE}{file}"}.get(name, ANY)
             return read(of) if name in ("href", "pathname") else ANY
         if node.type not in ("call_expression", "new_expression"):
             return ANY
         given = node.child_by_field_name("arguments")
         arguments = [a for a in given.named_children if a.type != "comment"] if given is not None else []
-        origin = (walker if walker.m is m else type(walker)(self.tr, m)).origin(node)
+        here = walker if walker.m is m else type(walker)(self.tr, m)
+        fn = node.child_by_field_name("function")
+        of = fn.child_by_field_name("object") if fn is not None and fn.type == "member_expression" else None
+        last = _text(fn).rpartition(".")[2]
+        if last == "resolve" and of is not None and arguments and (of.type == "meta_property" or self._is_require(here, of)):
+            text = read(arguments[0])  # ``require.resolve("./x")``, ``import.meta.resolve("./x")``: the file that a load would take
+            return _joined([f"{HERE}{posixpath.dirname(file)}", text]) if text.startswith(".") else ANY
+        origin = here.origin(node)
         package, way = origin if origin is not None else ("", "")
         name = way.rpartition(".")[2]
         if node.type == "new_expression":
             if (package, way) != ("", "URL") or not arguments:
                 return ANY
             text, base = read(arguments[0]), read(arguments[1]) if len(arguments) > 1 else ""
-            return _joined([_HERE + posixpath.dirname(base[1:]), text]) if base.startswith(_HERE) and text.startswith((".", ANY)) else text
+            return _joined([HERE + posixpath.dirname(base[1:]), text]) if base.startswith(HERE) and text.startswith((".", ANY)) else text
         if package in _URLS and name in ("pathToFileURL", "fileURLToPath") and arguments:
             return read(arguments[0])
-        if package in _PATHS and name == "dirname" and arguments:
+        if package in PATHS and name == "dirname" and arguments:
             inner = read(arguments[0])
-            return f"{_HERE}{posixpath.dirname(inner[1:].rstrip('/'))}" if inner.startswith(_HERE) and ANY not in inner else ANY
-        if package in _PATHS and name in ("join", "resolve"):
+            return f"{HERE}{posixpath.dirname(inner[1:].rstrip('/'))}" if inner.startswith(HERE) and ANY not in inner else ANY
+        if package in PATHS and name in ("join", "resolve"):
             text = _joined([read(a) for a in arguments])
-            return text if name == "join" or text.startswith((_HERE, ANY)) else f"{ANY}/{text}"  # from where the program is started
-        fn = node.child_by_field_name("function")
-        if fn is not None and fn.type == "member_expression" and _text(fn.child_by_field_name("property")) == "toString":
-            return read(fn.child_by_field_name("object"))
-        return ANY
+            return text if name == "join" or text.startswith((HERE, ANY)) else f"{ANY}/{text}"  # from where the program is started
+        return read(of) if of is not None and last == "toString" else ANY
 
 
 def _text(node: SyntaxNode | None) -> str:
@@ -284,7 +287,7 @@ def _joined(parts: list[str]) -> str:
     text = "/".join([parts[0], *(part.lstrip("/") for part in parts[1:])]) if parts else ANY
     if f"{ANY}/.." in text:
         return ANY
-    mark, rest = (_HERE, text[1:].lstrip("/")) if text.startswith(_HERE) else ("", text)  # a file at the root has no folder
+    mark, rest = (HERE, text[1:].lstrip("/")) if text.startswith(HERE) else ("", text)  # a file at the root has no folder
     keep = "./" if not mark and rest.startswith("./") else ""
     end = "/" if rest.endswith("/") else ""  # an address is resolved against the folder before its last slash
     return f"{mark}{keep}{posixpath.normpath(rest).rstrip('/')}{end}"
@@ -314,7 +317,7 @@ def _glob_of(path: str, write: Callable[[str], str]) -> str:
     return "**".join(map(write, path.split(ANY)))
 
 
-def _with_endings(glob: str) -> list[str]:
+def with_endings(glob: str) -> list[str]:
     """The globs of the source files that a path to load means, which may leave its ending out or name the compiled file."""
     start, _, ending = glob.rpartition(".")
     if glob.endswith("**"):

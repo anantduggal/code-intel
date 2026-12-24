@@ -179,6 +179,7 @@ SHOP_PAGE = ROOT / "docs" / "terminal.md"  # the files of its worked example are
 #: One call per core tool on that repository. The MCP page shows each call and the reply a server gives to it.
 TOOL_EXAMPLES: dict[str, dict[str, object]] = {
     "search": {"query": "format a price", "kinds": ["Function", "Method"]},
+    "explain": {"topic": "how do discounts work"},
     "callers": {"symbol": "Cart.add_item"},
     "impact": {"symbol": "Cart.add_item"},
     "context": {"symbol": "Cart"},

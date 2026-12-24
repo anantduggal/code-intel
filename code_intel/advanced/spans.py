@@ -55,8 +55,8 @@ _FORMS: list[tuple[str, str, frozenset[str] | None, tuple[str, ...]]] = [
 _COMPILED = [(label, re.compile(rx), exts, need) for label, rx, exts, need in _FORMS]
 #: A file is only scanned when it contains one of these (cheap pre-filter).
 _HINTS = ("span", "Span", "tracer", "Tracer", ".Start(", "logfire", "Effect.fn")
-_SOURCE_EXTS = frozenset({".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".go", ".java",
-                          ".kt", ".rb", ".rs", ".scala", ".cs", ".php", ".swift"})
+_SOURCE_EXTS = frozenset({".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".go",
+                          ".java", ".kt", ".rb", ".rs", ".scala", ".cs", ".php", ".swift"})
 _MAX_FILE_BYTES = 2_000_000
 _ATTRIBUTE_KINDS = ("Function", "Method", "Class", "Interface", "Component", "Hook", "Constant", "Endpoint",
                     "Workflow", "Activity")

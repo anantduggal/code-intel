@@ -1,7 +1,8 @@
 """Where Go code hands a value over as an interface: `return &NotFound{}` as an `error`, `serve(store)` for a `Store`.
 
 The place stops compiling when the type no longer has the methods the interface asks for, so it depends on each of them:
-a REFERENCES link to the method, and to the interface's own, with the interface in ``via_interface``, for each place. The places are
+a REFERENCES link to the method, and a USES_TYPE link to the interface's own, whose shape it needs and which it does not run, for each
+place, with the interface in ``via_interface``. The places are
 those where the language assigns a value to a type (Go spec, "Assignability"), asserts one or satisfies a constraint. An
 interface of another module is left out, unless it is the standard library's: its methods cannot be seen.
 """
@@ -11,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, ClassVar
 
+from code_intel.constants import EdgeType
 from pipeline.languages.engine import text
 from pipeline.languages.go_parse import instantiated
 from pipeline.languages.go_types import ERROR, TYPE_PARAMETER, EitherOf, FuncOf, GoType, InterfaceOf, ListOf, ParamOf, StructOf, TypeRef
@@ -40,15 +42,16 @@ class Handover:
     def leave(self) -> None:
         self._results.pop()
 
-    def give(self, given: GoType | None, wanted: GoType | None, user: str, n, *, twin: bool = False) -> None:
-        """A value of type ``given``, in one build (``twin``) or in all, stands where one of type ``wanted`` is expected."""
+    def give(self, given: GoType | None, wanted: GoType | None, user: str, n, *, twin: bool = False, possible: bool = False) -> None:
+        """A value of type ``given``, in one build (``twin``) or in all, stands where one of type ``wanted`` is expected. ``possible``: nobody
+        can tell whether the place asks for anything."""
         if isinstance(wanted, TypeRef) and wanted.pkg == TYPE_PARAMETER:  # it takes its own values only: `T(x)` asks for no method
             return
         given, wanted = self.p.unaliased(given), self.p.unaliased(wanted)
         if isinstance(given, EitherOf) or isinstance(wanted, EitherOf):
             for each in given.types if isinstance(given, EitherOf) else (given,):
                 for asks in wanted.types if isinstance(wanted, EitherOf) else (wanted,):
-                    self.give(each, asks, user, n, twin=True)
+                    self.give(each, asks, user, n, twin=True, possible=possible)
             return
         named, wanted = wanted, self.p.underlying(wanted) if self._asks(wanted) else None
         if not isinstance(given, TypeRef) or given == wanted or not isinstance(wanted, (TypeRef, InterfaceOf)):
@@ -56,12 +59,15 @@ class Handover:
         via = named.written.lstrip(".") if isinstance(named, TypeRef) else "interface"
         for name in self.p.method_set(wanted):
             offered, asked = self.w.meant(given, name), self.w.meant(wanted, name)
+            own = {method for method, _sure, _twin in offered}
             for method, sure, _twin in [*offered, *asked] if offered != asked else ():
                 if (user, method, n.start_byte) not in self._done:
                     self._done.add((user, method, n.start_byte))
-                    certain = 0.8 if sure and (not twin or any(method == m for m, _sure, _twin in asked)) else 0.5
-                    twin_of = {"build_twin": True} if certain < 0.8 else {}
-                    self.w.method_reference(user, method, certain, n, via_interface=via, **twin_of)
+                    same = sure and (not twin or any(method == m for m, _sure, _twin in asked))
+                    # which method of the value it is, is worked out; that the place needs the interface as it is, stands there
+                    kind, most = (EdgeType.REFERENCES, 0.8) if method in own else (EdgeType.USES_TYPE, 1.0)
+                    certain, twin_of = most if same and not possible else 0.5, {} if same else {"build_twin": True}
+                    self.w.method_reference(user, method, certain, n, kind=kind, via_interface=via, **twin_of)
 
     def _compared(self, a: GoType | None, b: GoType | None, user: str, n) -> None:
         """One of two compared values must be assignable to the type of the other (Go spec, "Comparison operators")."""
@@ -140,7 +146,35 @@ class Handover:
             self._values([n.child_by_field_name("value")], [channel.elem], user)
 
     def _assertion(self, n, user: str) -> None:
-        self.give(self.w.type_of(n.child_by_field_name("type")), self.w.infer(n.child_by_field_name("operand")), user, n)
+        self.asserted(self.w.type_of(n.child_by_field_name("type")), self.w.infer(n.child_by_field_name("operand")), user, n)
+
+    def asserted(self, to: GoType | None, operand: GoType | None, user: str, n) -> None:
+        """``x.(T)``, or a case of a type switch. A type has to have the methods of x's interface; an interface or a type parameter asks for
+        nothing, as something in x may have the methods of both (Go spec, "Type assertions")."""
+        to = self.p.unaliased(to)
+        if isinstance(to, EitherOf):
+            for each in to.types:
+                self.asserted(each, operand, user, n)
+        elif to == ERROR or self.p.is_interface(to):
+            self._shared(to, operand, user, n)
+        elif isinstance(to, TypeRef) and to.pkg != TYPE_PARAMETER:
+            unknown = self.p.may_be_an_interface(to)
+            if unknown or self.p.is_type(to):  # `case nil` names no type
+                self.give(to, operand, user, n, possible=unknown)
+
+    def _shared(self, a: GoType | None, b: GoType | None, user: str, n) -> None:
+        """Two interfaces that one value is to fit: the methods that both ask for need one shape, or no type can have both (``go vet``)."""
+        a, b = (self.p.underlying(self.p.unaliased(t)) if t != ERROR else t for t in (a, b))
+        if not isinstance(a, (TypeRef, InterfaceOf)) or not isinstance(b, (TypeRef, InterfaceOf)) or a == b or not self._asks(b):
+            return
+        both = self.p.method_set(a).keys() & self.p.method_set(b).keys()
+        for name in sorted(both):
+            for asked in (a, b):
+                via = asked.written.lstrip(".") if isinstance(asked, TypeRef) else "interface"
+                for method, _sure, _twin in self.w.meant(asked, name):
+                    if (user, method, n.start_byte) not in self._done:
+                        self._done.add((user, method, n.start_byte))
+                        self.w.method_reference(user, method, 0.5, n, kind=EdgeType.USES_TYPE, via_interface=via)
 
     def _literal(self, n, user: str) -> None:
         self._elements(self.w.type_of(n.child_by_field_name("type")), n.child_by_field_name("body"), user)

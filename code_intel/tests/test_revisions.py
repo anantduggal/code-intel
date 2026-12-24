@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -25,6 +27,7 @@ from code_intel.freshness.revisions import (
     state_dir_of,
     state_of,
 )
+from code_intel.freshness.seen import NOTE
 from code_intel.graph_diff import diff_graphs, load_graph
 from code_intel.review.snapshot import commit_side
 from code_intel.tests.differential import INITIAL_FILES, Repo, as_it_was
@@ -67,6 +70,16 @@ def test_stage_seeds_everything_but_the_database(tmp_path: Path) -> None:
     assert seeded == {"graph.pickle", "manifest.json", "text_representations.json", "embedding_index"}
     assert (staging / "embedding_index" / "vectors.json").read_text() == "[]"
     assert len(store.revisions()) == 1  # staging is never a revision
+
+
+def test_a_build_copies_nothing_that_a_question_beside_it_takes_away_again(tmp_path: Path) -> None:
+    """Two questions at once after an edit: one builds from the graph's folder while the other writes its note there."""
+    graph = tmp_path / "before"
+    (graph / f"{NOTE}k3x9").mkdir(parents=True)
+    for name in ("graph.pickle", NOTE, f"{NOTE}m75m84", f"{NOTE}k3x9/name"):
+        (graph / name).write_text("{}")
+    staging = RevisionStore(tmp_path / ".code-intel").stage(seed_from=graph)
+    assert [p.name for p in staging.iterdir()] == ["graph.pickle"]
 
 
 def test_staging_clones_every_seeded_file_including_those_in_segment_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -218,6 +231,42 @@ def test_a_folder_that_the_user_names_may_be_a_link_and_hold_links(tmp_path: Pat
             refuse_links(db.parent)
         (folder / link).unlink()
     refuse_links(db.parent)
+
+
+def test_what_another_build_takes_away_ends_no_question(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It publishes its folder, or clears an old graph, between the listing of the folder above and the look into this one."""
+    store, look = RevisionStore(tmp_path / ".code-intel"), os.scandir
+    first, second = _publish(store, "a" * 40, "first"), _publish(store, "b" * 40, "second")
+    staging = store.stage()
+    (staging / "bm25_body.parts").mkdir()
+    going = [staging / "bm25_body.parts"]
+
+    def just_gone(folder: Path) -> Iterator[os.DirEntry[str]]:
+        if folder in going:
+            going.remove(folder)
+            shutil.move(folder, tmp_path / f"gone-{len(going)}")
+        return look(folder)
+
+    monkeypatch.setattr(os, "scandir", just_gone)
+    refuse_links(store.state_dir)
+    assert not going
+    going.append(staging)
+    for revision in (first, second):  # the one that is looked at last, whichever it is, holds a link
+        (revision / "graph.db").symlink_to(tmp_path)
+        with pytest.raises(LinkedState, match=r"graph\.db"):
+            refuse_links(store.state_dir)
+        (revision / "graph.db").unlink()
+
+    listed = Path.iterdir
+
+    def just_cleared(folder: Path) -> Iterator[Path]:
+        if folder == first and first.exists():
+            shutil.rmtree(first)
+        return listed(folder)
+
+    monkeypatch.setattr(os, "scandir", look)
+    monkeypatch.setattr(Path, "iterdir", just_cleared)
+    assert store.reuse_order() == [second] and store.revisions() == [second.name]
 
 
 @pytest.mark.parametrize("place", ["../../outside", "../../outside/charts", "/", "..", ".", "", "charts"])

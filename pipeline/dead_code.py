@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import logging
 import re
+import textwrap
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping
@@ -32,12 +33,16 @@ from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, EdgeType, NodeKin
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
+from pipeline.agent_guides import folder_purposes
+from pipeline.handed_over import handed_over
+from pipeline.languages.ts_given import given_paths
 from pipeline.languages.ts_loads import loaded_exports
 from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
-from pipeline.source import read_source_text
+from pipeline.source import read_source, read_source_text
+from pipeline.test_paths import is_test_path
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.unseen_uses import unseen_uses
 from pipeline.unused_imports import NOQA, mark_dead_imports, unread_imports_of
@@ -115,22 +120,6 @@ def _classify_exported(node: Node, graph: KnowledgeGraph) -> str | None:
     if node.file_path.endswith("__init__.py"):
         return "alive_exported: __init__.py re-export"
     return None
-
-
-# Test files by layout, in every language: Python (tests/, test_*.py, *_test.py), Go (*_test.go), JS / TS (*.test.ts,
-# *.spec.tsx, __tests__/, test/). Why: the rule knew only Python's layout, so a TS function called only by its
-# spec file looked alive instead of "only reachable through test files".
-_TEST_PATH_RE = re.compile(
-    r"(^|/)(tests?|__tests__|spec|specs)/"
-    r"|(^|/)test_[^/]*\.py$"
-    r"|_test\.(py|go)$"
-    r"|\.(test|spec)\.[cm]?[jt]sx?$"
-)
-
-
-def is_test_path(file_path: str) -> bool:
-    """True when *file_path* is test code by its location or name (see ``_TEST_PATH_RE``)."""
-    return bool(_TEST_PATH_RE.search(file_path))
 
 
 def _in_test_code(node: Node) -> bool:
@@ -968,49 +957,6 @@ def _detect_suspected(
 # ---------------------------------------------------------------------------
 
 
-def _load_agents_intents(repo_path: Path) -> dict[str, str]:
-    """Parse first-paragraph intents from AGENTS.md files in the repository.
-
-    Duplicated from pipeline/community.py for module independence
-    (consistent with project pattern of duplicating small helpers).
-
-    Returns:
-        Mapping of directory (relative to repo_path) to intent paragraph text.
-    """
-    intents: dict[str, str] = {}
-    guides = repo_files.named(repo_path, "AGENTS.md")
-    repo_files.look_for_listed(repo_path, "AGENTS.md")
-    for agents_file in guides:
-        try:
-            text = repo_files.read_text(repo_path, agents_file)
-        except OSError:
-            continue
-
-        directory = str(agents_file.parent.relative_to(repo_path))
-        lines = text.splitlines()
-
-        # Skip title line (starts with #) and any blank lines after it
-        para_lines: list[str] = []
-        past_title = False
-        for line in lines:
-            if not past_title:
-                if line.startswith("#"):
-                    past_title = True
-                continue
-            # Skip blank lines between title and first paragraph
-            if not para_lines and not line.strip():
-                continue
-            # Stop at next blank line or heading after collecting paragraph
-            if para_lines and (not line.strip() or line.startswith("##")):
-                break
-            para_lines.append(line.strip())
-
-        if para_lines:
-            intents[directory] = " ".join(para_lines)
-
-    return intents
-
-
 # Patterns that indicate a directory IS deprecated/legacy (strict matching)
 _DEPRECATED_DIR_RE: re.Pattern[str] = re.compile(r"\b(legacy|deprecated)\b", re.IGNORECASE)
 
@@ -1036,7 +982,7 @@ def _detect_deprecated(
             deprecated[nid] = "deprecated_warning: DeprecationWarning in source"
 
     # AGENTS.md directory-level deprecated detection
-    intents = _load_agents_intents(repo_path)
+    intents = folder_purposes(repo_path)
     deprecated_dirs: dict[str, str] = {}
     for directory, intent_text in intents.items():
         if _DEPRECATED_DIR_RE.search(intent_text):
@@ -1481,6 +1427,30 @@ def _stores_a_parameter(fn: ast.AST) -> bool:
     return False
 
 
+#: What :func:`_stores_a_parameter` looks for has one of these in its text.
+_STORING = ("[", "setattr", *sorted(_REGISTER_CALLS))
+
+
+def _function_of(own_text: str, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """The function whose lines these are; None where they do not stand alone (a string in it begins further left)."""
+    try:
+        body = ast.parse(textwrap.dedent(own_text)).body
+    except (SyntaxError, ValueError):
+        return None
+    alone = body[0] if len(body) == 1 else None
+    return alone if isinstance(alone, (ast.FunctionDef, ast.AsyncFunctionDef)) and alone.name == name else None
+
+
+def _function_at(text: str, name: str, first: int) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """The function in a file's text that starts at the line *first*, or whose first decorator does."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    found = [d for d in ast.walk(tree) if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef)) and d.name == name]
+    return min((d for d in found if first <= d.lineno < first + 20), key=lambda d: d.lineno, default=None)
+
+
 def _registry_decorator_roots(symbol_by_id: dict[str, Node], repo_path: Path) -> dict[str, str]:
     """Symbols decorated by an in-repo decorator (or decorator factory) that stores what it decorates in a registry.
 
@@ -1505,18 +1475,16 @@ def _registry_decorator_roots(symbol_by_id: dict[str, Node], repo_path: Path) ->
     registrars: dict[str, str] = {}
     for file_path, nodes in candidates.items():
         try:
-            tree = ast.parse(read_source_text(repo_path / file_path, encoding="utf-8", errors="replace"))
-        except (OSError, SyntaxError, ValueError):
+            text = read_source_text(repo_path / file_path, encoding="utf-8", errors="replace")
+        except OSError:
             continue
-        defs = {
-            (d.name, d.lineno): d
-            for d in ast.walk(tree)
-            if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
+        lines = text.split("\n")
         for node in nodes:
             bare, first = node.name.rsplit(".", 1)[-1], node.start_line or 0
-            # the node's start line may be its first decorator's line; the def is within a few lines of it
-            fn = next((defs[(bare, ln)] for ln in range(first, first + 20) if (bare, ln) in defs), None)
+            own = "\n".join(lines[first - 1 : node.end_line])
+            if not any(word in own for word in _STORING):  # nearly all
+                continue
+            fn = _function_of(own, bare) or _function_at(text, bare, first)
             if fn is not None and _stores_a_parameter(fn):
                 registrars.setdefault(bare, f"{file_path}:{node.start_line}")
     roots: dict[str, str] = {}
@@ -1542,13 +1510,13 @@ def _marker_decorator_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]
         if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
             continue
         try:
-            text = read_source_text(repo_path / node.file_path, encoding="utf-8", errors="replace")
+            source = read_source(repo_path / node.file_path)
         except OSError:
             continue
-        if "Marker(" not in text:
+        if b"Marker(" not in source:
             continue
         try:
-            tree = ast.parse(text)
+            tree = ast.parse(source.decode("utf-8", "replace"))
         except (SyntaxError, ValueError):
             continue
         for stmt in tree.body:
@@ -1707,10 +1675,12 @@ def _public_api_roots(
         str(Path(n.file_path).parent) for n in graph.iter_nodes()
         if n.kind == NodeKind.FILE and n.file_path.endswith("__init__.py")
     }
-    launched = launched_modules(repo_path, {node.file_path for node in symbol_by_id.values()})
+    files = {node.file_path for node in symbol_by_id.values()}
+    launched = launched_modules(repo_path, files)
+    modules = {f: _api_module(f, library_dirs, package_dirs) for f in files - launched}
     roots: dict[str, str] = {}
     for nid, node in symbol_by_id.items():
-        module = _api_module(node, library_dirs, package_dirs, launched)
+        module = modules.get(node.file_path) if not node.is_test else None
         qual = nid.rsplit(":", 2)[1]  # "Cls.method" for methods; Node.name is the bare name
         if module is not None and not any(p.startswith("_") for p in qual.split(".")):
             roots[nid] = f"alive_public_api: public API of a library, in {module}"
@@ -1756,11 +1726,11 @@ def _reexport_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], public
     return roots
 
 
-def _api_module(node: Node, library_dirs: list[str], package_dirs: set[str], launched: set[str]) -> str | None:
-    """The dotted public module *node* is defined in, or None: a test, outside every library's packages, in a
-    private module or package, or in a module a launcher runs."""
-    path = Path(node.file_path)
-    if node.is_test or path.suffix != ".py" or node.file_path in launched or not any(str(p) in package_dirs for p in path.parents):
+def _api_module(file_path: str, library_dirs: list[str], package_dirs: set[str]) -> str | None:
+    """The dotted public module that a file is, or None: outside every library's packages, or a private module or in a
+    private package."""
+    path = Path(file_path)
+    if path.suffix != ".py" or not any(str(p) in package_dirs for p in path.parents):
         return None  # a folder in a package needs no __init__.py of its own to be imported
     parts = _project_parts(path.parts, library_dirs, package_dirs)
     if not parts or parts[0] in _NON_PACKAGE_DIRS or _is_private_module(parts[:-1], path.stem):
@@ -1997,6 +1967,9 @@ def detect_dead_code(
     for edge in chain(graph.get_edges(edge_type=EdgeType.REFERENCES), graph.get_edges(edge_type=EdgeType.USES_TYPE)):
         if edge.metadata.get("call_type") == "path":  # a path in a string: the name-read rule judges it, and says where it stands
             continue
+        used = symbol_by_id.get(edge.target_id) if edge.type == EdgeType.REFERENCES else None
+        if used is not None and (used.metadata or {}).get("other_name"):
+            continue  # ``OLD = Order``: the name-read rule sees every read of it, a link only the places that hand it on
         callers_of[edge.target_id].add(edge.source_id)
         pair = (edge.source_id, edge.target_id)
         caller_confidence[pair] = max(caller_confidence.get(pair, 0.0), edge.confidence)
@@ -2008,6 +1981,8 @@ def detect_dead_code(
             callers_of[target].add(node.id)
             caller_confidence[(node.id, target)] = 1.0  # also where a possible call names the same two
     loaded, perhaps_loaded = loaded_exports(graph)
+    given, perhaps_given = handed_over(graph, given_paths(graph))
+    perhaps_loaded = perhaps_given | perhaps_loaded
     for loader, targets in loaded.items():
         for target in targets:
             callers_of[target].add(loader)
@@ -2089,8 +2064,10 @@ def detect_dead_code(
     # 3a'''. Framework plug-ins: handlers, hooks and conventions a framework calls (pipeline/frameworks). Computed
     # first: a class a plug-in claims is left to it by the override rule, but overrides keep their place as reasons.
     framework_roots, claimed = _framework_roots(graph, repo_path, symbol_by_id)
-    for nid, reason in override_roots(graph, symbol_by_id, repo_path, claimed).items():
-        alive_reasons.setdefault(nid, reason)
+    overrides = override_roots(graph, symbol_by_id, repo_path, claimed)
+    for nid, reason in overrides.items():
+        if symbol_by_id[nid].file_path.endswith((".py", ".pyi")):
+            alive_reasons.setdefault(nid, reason)
     for nid, reason in framework_roots.items():
         alive_reasons.setdefault(nid, reason)
 
@@ -2107,6 +2084,9 @@ def detect_dead_code(
         reason = (node.metadata or {}).get("dead_code_root")
         if isinstance(reason, str) and reason.startswith("alive_"):
             alive_reasons.setdefault(nid, reason)
+    # Of a base in TypeScript nothing says which methods it calls: any reason that knows more comes first
+    for nid, reason in overrides.items():
+        alive_reasons.setdefault(nid, reason)
 
     # 3a'''''. What a language plug-in cannot judge: something it cannot read may use the symbol (a Rust attribute macro). Such a
     # symbol keeps what it uses, and where nothing else uses it, it is suspected with that reason (rust_macros.py)
@@ -2117,6 +2097,10 @@ def detect_dead_code(
     }
 
     logger.info("Alive classifications: %d", len(alive_reasons))
+
+    for nid, reason in given.items():  # a package has them, and calls what it wants
+        if nid in symbol_by_id:
+            alive_reasons.setdefault(nid, f"alive_reference: {reason}")
 
     # 3b. Forward BFS from entry points (FWD-01 through FWD-05)
     forward_alive = _forward_bfs(graph, symbol_ids, alive_reasons)
@@ -2145,7 +2129,7 @@ def detect_dead_code(
     # it: at most suspected
     perhaps_loaded = {nid: reason for nid, reason in perhaps_loaded.items() if nid in found.candidates}
     others = {nid: symbol_by_id[nid] for nid in found.candidates - perhaps_loaded.keys()}
-    unseen = unseen_uses(graph, others, repo_path, _stores_a_parameter)
+    unseen = unseen_uses(graph, others, repo_path)
     if in_doubt := perhaps_loaded | unseen:
         before, found = found.candidates, dead_without(alive_reasons | unsure | in_doubt)
         for nid in sorted(before - found.candidates - in_doubt.keys()):

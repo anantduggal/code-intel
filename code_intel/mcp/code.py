@@ -1,4 +1,4 @@
-"""The code of a symbol, with its line numbers, as its file has it now."""
+"""The code of a symbol, and the lines of files, as they are now, with their numbers."""
 
 from __future__ import annotations
 
@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from pipeline.fingerprint import BuildManifest
-from search.text_repr import resolve_source_path
+from pipeline.source import python_tree
+from search.text_repr import resolve_source_path, resolve_source_paths
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Collection, Iterator
 
     from tree_sitter import Node, Tree
 
@@ -24,7 +25,20 @@ if TYPE_CHECKING:
 #: What belongs to a definition and begins above it, by the names of the grammars: what stands around it, and what stands before it.
 _AROUND = frozenset({"decorated_definition", "export_statement", "template_declaration"})
 _BEFORE = frozenset({"decorator", "attribute_item", "annotated_expression"})
-
+_OVERLOADS = frozenset({"function_signature", "method_signature"})
+#: What stands in a Go file outside of all else (https://go.dev/ref/spec#Source_file_organization): the grammar takes statements there, too.
+_OF_A_GO_FILE = frozenset(
+    {
+        "comment",
+        "const_declaration",
+        "function_declaration",
+        "import_declaration",
+        "method_declaration",
+        "package_clause",
+        "type_declaration",
+        "var_declaration",
+    }
+)
 
 _LONGEST = 400  # characters shown of one line
 
@@ -40,14 +54,14 @@ class Code(NamedTuple):
     first: int  # the number of the first line
     lines: list[str]
 
-    def shown(self, room: int, whole: str = "") -> str:
+    def shown(self, room: int, whole: str = "", weigh: Callable[[str], int] = len) -> str:
         """The lines with their numbers under a heading. Of more than ``room`` characters the first lines, where the others are, and
         what gives the ``whole``."""
         last = self.first + len(self.lines) - 1
         out = [f"## Code {self.path}:{self.first}-{last}"]
         for number, line in enumerate(self.lines, self.first):
             shown = f"{number} | {cut(line)}".rstrip()
-            room -= len(shown) + 1
+            room -= weigh(f"{shown}\n")
             if room < 0 and len(out) > 1:
                 out.append(f"… {last - number + 1} more lines: {self.path}:{number}-{last}{whole}")
                 break
@@ -80,7 +94,7 @@ class Source:
         there = path is not None and path.is_file()
         if row[_LINE] is None:
             return row
-        if self._manifest is None or self._manifest.changed_since_build(file_path) is not False:
+        if self._manifest is None or self._manifest.changed_since_build(file_path, path) is not False:
             prefix = max((p for p in self.roots if file_path.startswith(p)), key=len)
             node = _parsed_again(row[_ID].removeprefix(prefix), self.roots[prefix], file_path.removeprefix(prefix)) if there else None
             if node is None or node.start_line is None:
@@ -115,6 +129,18 @@ class Source:
         source = path.read_bytes()
         first = _with_head(source, path.suffix, first, last)
         return Code(row[_PATH], first, _lines(source)[first - 1 : last])
+
+    def lines_of(self, file_paths: Collection[str]) -> dict[str, list[str]]:
+        """The lines of each of these files that is there to be read."""
+        found = resolve_source_paths(file_paths, self.roots)
+        return {path: _lines(place.read_bytes()) for path, place in found.items() if place.is_file()}
+
+    def edited(self, file_paths: Collection[str]) -> set[str]:
+        """Those of the files that are known to have changed since the build read them."""
+        if self._manifest is None:
+            return set()
+        found = resolve_source_paths(file_paths, self.roots)
+        return {path for path, place in found.items() if self._manifest.changed_since_build(path, place) is True}
 
 
 def _parsed_again(node_id: str, root: Path, name: str) -> Symbol | None:
@@ -201,11 +227,25 @@ def _ends_there(definition: Node) -> bool:
             begins.add(_first_leaf(node).type)
     if _is_edge(below, definition):
         return True
-    if below.is_error:
-        return _first_leaf(below).type in begins
     if below.start_point.column > node.start_point.column:
         return False
-    return below.start_point.row - _last_row(node) > 1 or below.type == node.type
+    if below.is_error:
+        return _first_leaf(below).type in begins
+    return below.type == node.type or (below.start_point.row - _last_row(node) > 1 and not _goes_on_after(below, node))
+
+
+def _goes_on_after(below: Node, node: Node) -> bool:
+    """Whether lines that stand further in follow before the next definition: ``print(x)`` at the margin, left in the middle of a function."""
+    while below.next_sibling is not None and below.child_by_field_name("body") is None and below.type not in _AROUND:
+        above, below = below, below.next_sibling
+        if (
+            below.is_named
+            and "comment" not in below.type
+            and _last_row(above) < below.start_point.row
+            and below.start_point.column > node.start_point.column
+        ):
+            return True
+    return False
 
 
 def _is_edge(token: Node, definition: Node) -> bool:
@@ -224,20 +264,35 @@ def _first_leaf(node: Node) -> Node:
 
 @functools.lru_cache(maxsize=4)
 def _fault(source: bytes, extension: str) -> int | None:
-    """The line of the first syntax error. In Python also of a line that is one column out, which the grammar takes. Python's own reader
-    of words says so; its parser would refuse what a later Python has."""
+    """The line of the first syntax error, also of one that the grammar takes: a line of Python that stands out of its block, a ``{`` of
+    Go on a line of its own below its function."""
     tree = _tree(source, extension)
-    if tree is not None and tree.has_error:
-        return min((node.start_point.row + 1 for node in _nodes(tree) if node.is_error or node.is_missing), default=1)
-    if extension != ".py":
-        return None
+    line = _out_of_line(source) if extension == ".py" else None
+    if line is None and tree is not None and tree.has_error:
+        try:
+            python_tree(source) if extension == ".py" else None
+        except SyntaxError as error:  # it knows the line, where the grammar only knows what it could not read
+            line = error.lineno
+        return line or min((node.start_point.row + 1 for node in _nodes(tree) if node.is_error or node.is_missing), default=1)
+    if extension == ".go" and tree is not None:
+        return next((node.start_point.row + 1 for node in tree.named_children if node.type not in _OF_A_GO_FILE), None)
+    return line
+
+
+def _out_of_line(source: bytes) -> int | None:
+    """The first line of Python that no block can have where it stands: further in than the one before it, which does not end in ``:``, or
+    as no line around it. Python's own reader of words says where; its parser would refuse what a later Python has."""
+    before = ""
     try:
-        for _ in tokenize.tokenize(io.BytesIO(source).readline):
-            pass
+        for token in tokenize.tokenize(io.BytesIO(source).readline):
+            if token.type == tokenize.INDENT and before != ":":
+                return token.start[0]
+            if token.type not in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT):
+                before = token.string
     except IndentationError as error:
         return error.lineno or 1
     except (SyntaxError, tokenize.TokenError):
-        return None
+        pass
     return None
 
 
@@ -296,7 +351,11 @@ def _head(tree: Node, source: bytes, first: int, last: int) -> Node | None:
         if around.start_point.row < node.start_point.row and around.type not in _AROUND:
             break
         node = around
-    while (before := _before(node)) is not None and node.start_point.row - _last_row(before) <= 1 and _is_head(before):
+    name = next((_name(one) for one in _nodes(node) if _name(one) is not None), None)
+    while (before := _before(node)) is not None and node.start_point.row - _last_row(before) <= 1:
+        before = before.prev_sibling if before.type == ";" else before
+        if before is None or not (_is_head(before) or _is_overload(before, name)):
+            break
         node = before
     return node
 
@@ -313,6 +372,12 @@ def _is_head(node: Node) -> bool:
     if "comment" not in node.type:
         return node.type in _BEFORE
     return (before := _before(node)) is None or _last_row(before) < node.start_point.row
+
+
+def _is_overload(node: Node, name: Node | None) -> bool:
+    """Whether it is one more signature of the function with this name: ``open(a: string): string;`` above the ``open`` with the code."""
+    node = node.child_by_field_name("declaration") or node
+    return node.type in _OVERLOADS and name is not None and _text(node.child_by_field_name("name")) == name.text
 
 
 def _last_row(node: Node) -> int:

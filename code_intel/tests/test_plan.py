@@ -198,28 +198,6 @@ def test_published_revision_keeps_graph_search_and_history_together(shop: Path, 
         assert text == expected.strip()
 
 
-def test_score_counts_boundary_overlap_once_and_keeps_added_tests_in_denominator():
-    from eval.contextpack.plans import score
-
-    task = {"task": "boundary", "base_commit": "same"}
-    target = {"file": "prices.py", "name": "price", "start": 3, "end": 5}
-    plan = {"targets": [target, dict(target, start=5, end=6, name="sale")], "tests": [{"file": "test_old.py"}]}
-    gold = dict(
-        task,
-        hunks=[{"path": "prices.py", "start": 5, "end": 5}, {"path": "other.py", "start": 3, "end": 5}],
-        funcs=["prices.py:price", "other.py:total"],
-        files=["prices.py", "other.py"],
-        test_files=["test_old.py", "test_added.py"],
-    )
-    metrics = score(dict(task, plan=plan), gold)["metrics"]
-    assert metrics["precision@5"] == 2 / 5 and metrics["recall@5"] == 1 / 2
-    assert metrics["test_recall"] == 1 / 2 and metrics["func@5"] == 0
-    assert score(dict(task, error="TimeoutExpired"), gold)["metrics"]["recall@5"] == 0
-    assert score(task, dict(gold, test_files=[]))["metrics"]["test_recall"] is None
-    with pytest.raises(ValueError, match="Mismatched"):
-        score(task, dict(gold, base_commit="different"))
-
-
 def test_recent_unrelated_fix_does_not_hide_similar_older_change(tmp_path: Path):
     from code_intel.tests.graph_fixture import write_repo
 
@@ -241,25 +219,6 @@ def test_unknown_index_is_reported_as_mcp_error(shop: Path, tmp_path: Path):
         error = asyncio.run(mcp.call_tool("plan", {"issue": "discount_rate"}))
         assert getattr(error, "isError", False)
         assert getattr(error, "structuredContent", {})["status"] == "index_missing"
-
-
-def test_scoring_removes_only_the_declared_mount_and_preserves_constructors():
-    from eval.contextpack.plans import score
-
-    keys = {"task": "nested", "base_commit": "a"}
-    gold = dict(
-        keys,
-        files=["frontend/a.ts"],
-        funcs=["frontend/a.ts:Box.__init__"],
-        test_files=["frontend/a.test.ts"],
-        hunks=[{"path": "frontend/a.ts", "start": 5, "end": 5}],
-    )
-    target = {"file": "frontend/frontend/a.ts", "name": "Box", "start": 4, "end": 6}
-    plan = {"targets": [target], "tests": [{"file": "frontend/frontend/a.test.ts"}]}
-    assert score(dict(keys, plan=plan), gold)["metrics"]["file@5"] == 0
-    metrics = score(dict(keys, plan=plan, mount="frontend/"), gold)["metrics"]
-    assert metrics["func@5"] == 0
-    assert metrics["file@5"] == metrics["test_recall"] == metrics["point@1"] == 1
 
 
 def test_adjacent_js_suite_is_only_suggested_if_present(tmp_path: Path):

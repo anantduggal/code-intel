@@ -97,7 +97,7 @@ def test_the_explorer_page_is_tested_and_compared_with_what_its_source_builds() 
 @pytest.mark.parametrize(
     ("event", "changed", "built"),
     [
-        ("pull_request", ["code_intel/db.py", "code_intel/explorer/page.py"], False),
+        ("pull_request", ["code_intel/db.py", "code_intel/explorer/drawing.py"], False),
         ("pull_request", ["code_intel/explorer/frontend/src/App.tsx"], True),
         ("pull_request", ["code_intel/explorer/frontend/package-lock.json"], True),
         ("pull_request", ["code_intel/explorer/static/index.html"], True),

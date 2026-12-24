@@ -1,0 +1,2 @@
+In Go each field of a struct with a name is a symbol (Field), and so are constants and package variables (Constant); who reads a field has a READS link, who
+sets one a WRITES link, and who reads a constant or a variable a REFERENCES link.

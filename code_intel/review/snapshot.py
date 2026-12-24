@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Self
 
 from code_intel.freshness.revisions import LinkedState, make_state_dir
+from code_intel.git_settings import without_writing
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
 from code_intel.review.scratch import ScratchDir, stop_waits
@@ -85,6 +86,12 @@ def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin:
         err = res.stderr if isinstance(res.stderr, str) else res.stderr.decode(errors="replace")
         raise RuntimeError(f"git {' '.join(args[:3])} failed: {err.strip()[:300]}")
     return res.stdout
+
+
+def diff_of_open_files(repo: Path, *args: str) -> str:
+    """``git diff`` of the open folder with a commit, by :func:`git`, which leaves the index of the repository as it is."""
+    with without_writing(repo) as env:
+        return str(git(repo, "diff", *args, env=env))
 
 
 def resolve_ref(repo: Path, ref: str) -> str:

@@ -35,6 +35,15 @@ A symbol is confirmed dead only when every gate came back empty:
     each file that fits is used. Where the path says too little, as in `import(file)` or ``import(`./${name}`)``, or
     where an import leads to no file (`~/plugins/one`, an alias that only the bundler knows), a default export that
     nothing else uses is "possibly dead", and the reason names the load;
+  - by a package that gets its path: `new Umzug({ migrations: { glob: "migrations/*.ts" } })`,
+    `new Worker(name, path.join(__dirname, "send.js"))`, also through a function of the project or in the settings that a
+    file exports. What the package takes only the package knows, so all exports of one file are used, and all of a
+    folder or a glob from which nothing else imports. In settings they are "possibly dead", as a tool may load the files
+    (`schema: "./src/db.ts"`) or only read them (`files: ["src/legacy/*.ts"]`). Where something else does import from the
+    folder, an export that nobody uses is "possibly dead" if the project shows that the package asks for it: by a part of
+    the file's name (`**/*.entity.ts`), by an import of that package in the file, or by a name that the files have in
+    common and the project itself takes from fewer than half of them (`default` in a folder of routes). All sources, which
+    a tool only reads, as Tailwind does, change no verdict, and neither does an alias (`"@": "./src"`);
 - no use of it in live code, in Go, Rust, C and C++: there each use is resolved to the definition that it means, so a
   name is not only compared;
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
@@ -71,11 +80,12 @@ Not listed:
 A function's own unused import is listed even when the module imports the same name and reads it elsewhere.
 
 **Possibly dead** symbols are counted but not listed by default. These are symbols whose only callers are tests, that
-have a single low-confidence caller, that are deprecated, that only a load by an unknown path may mean
-(`perhaps_loaded`), that a Rust macro gets of which code-intel does not know what it does with them, or that may have a
+have a single low-confidence caller, that are deprecated, that only a load by an unknown path or a
+package may mean (`perhaps_loaded`), that a Rust macro gets of which code-intel does not know what it does with them, or that may have a
 use which the repository does not show
 ([ADR 0166](decisions/0166-dead-is-said-only-where-no-use-can-be-hidden.md)). The reason says which: "not seen in use, but handed to
-@nox.session, whose code is not in this repository". `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
+@nox.session, whose code is not in this repository", "handed to @task (shop/jobs.py:12), which may do more than
+wrap it". `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
 lists them. The tier is hidden by default until it measures ≥ 0.60 precision on the deletion oracle
 ([ADR 0007](decisions/0007-dead-code-bars-and-the-deletion-oracle.md)).
 
@@ -115,6 +125,10 @@ Some live code is reached by no call and no plain read of its name. code-intel k
   (`forward` of a torch `nn.Module` subclass, `handle_error` of an `HTTPServer` subclass). A stdlib or builtin base
   is read from the interpreter, so only real overrides count. A third-party base cannot be listed where the graph is
   built, so every method of a class built on one stays alive, with the base named in the reason.
+  In TypeScript and JavaScript every such base is one that cannot be listed: a class of a package (`componentDidCatch` of
+  a `React.Component`), of Node (`_transform` of a `Transform`) or of the browser (`connectedCallback` of an `HTMLElement`),
+  a type of a package that the class `implements`, and what cannot be followed (`extends mixin(Base)`). Private methods, which
+  no base can call, are judged like any other.
 
 Anything else (plug-ins loaded by path, third-party hook decorators, names used from templates) can be declared in
 `.code-intel.toml`:

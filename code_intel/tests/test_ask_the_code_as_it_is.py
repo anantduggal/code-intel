@@ -21,6 +21,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import CallToolResult, TextContent
 
+import code_intel
 from code_intel.cli import cli
 from code_intel.db import UnreadableDatabase
 from code_intel.explorer import app
@@ -225,6 +226,29 @@ def test_no_question_waits_for_a_language_whose_update_takes_long(
     assert _stderr("shop/cart.py:total") == ""
 
 
+@pytest.mark.parametrize("why", ["a setting", "another version"])
+@pytest.mark.parametrize("edit", ["in Go", "what a tsconfig extends"])
+def test_a_question_that_builds_the_whole_graph_leaves_no_edit_out(
+    repo: Repo, monkeypatch: pytest.MonkeyPatch, edit: str, why: str
+) -> None:
+    repo.write("web/tsconfig.json", '{"extends": "../out/base.json"}\n')
+    repo.write("web/more.ts", "import { total } from '@/cart'\n\nexport function more() {\n  return total()\n}\n")
+    repo.write(".gitignore", ".code-intel/\nout/\n")
+    _with_go_and_rust(repo)
+    if edit == "in Go":
+        repo.write("more.go", "package shop\n\nfunc More() int { return Total() }\n")
+    else:
+        repo.write("out/base.json", '{"compilerOptions": {"baseUrl": "../web", "paths": {"@/*": ["./*"]}}}\n')
+    symbol, more = ("cart.go:Total", "More") if edit == "in Go" else ("web/cart.ts:total", "more")
+    assert more not in _callers(symbol) and "the answer has it as before" in _stderr(symbol)
+    if why == "a setting":
+        repo.write(".code-intel.toml", '[dead_code]\nroots = ["shop.cart.total"]\n')
+    else:
+        monkeypatch.setattr(code_intel, "__version__", "the next one")
+    assert more in _callers(symbol)
+    assert _stderr(symbol) == ""
+
+
 def test_no_question_waits_for_a_module_of_go_that_was_downloaded(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GOMODCACHE", str(tmp_path / "downloads"))
     repo.write("row.go", 'package shop\n\nimport "example.com/table"\n\nfunc row(t *table.Table) { t.Add() }\n')
@@ -271,15 +295,32 @@ def test_nothing_is_built_while_nothing_changes(repo: Repo, monkeypatch: pytest.
         assert _callers("shop/cart.py:total") == {"quote"}
 
 
+#: What ``run`` gives is what the lambda gives: a type variable is solved, which no rule of the call tracer does.
+ONLY_A_CHECKER = """from collections.abc import Callable
+from typing import TypeVar
+
+T = TypeVar("T")
+
+
+class Cart:
+    def pay(self): ...
+
+
+def run(make: Callable[[], T]) -> T: ...
+
+
+def pay_all(carts: list[Cart]):
+    run(lambda: carts[0]).pay()
+"""
+
+
 @pytest.mark.skipif(native_program("python") is None, reason="pyrefly is not installed")
 @pytest.mark.skipif(sys.platform == "win32", reason="the program that is killed here is a shell script")
 def test_a_type_checker_that_never_answers_holds_up_one_question(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     program = tmp_path / "killed"
     program.write_text("#!/bin/sh\nkill -9 $$\n")
     program.chmod(0o755)
-    repo.write(
-        "shop/typed.py", "class Cart:\n    def pay(self): ...\n\n\ndef pay_all(carts: list[list[Cart]]):\n    (carts[0][0] or None).pay()\n"
-    )
+    repo.write("shop/typed.py", ONLY_A_CHECKER)
     monkeypatch.setenv("CODE_INTEL_CHECKER", "1")
     with monkeypatch.context() as dying:
         dying.setattr("pipeline.languages.python_checker.native_program", lambda language: program)
@@ -593,7 +634,8 @@ def test_a_revision_named_by_its_path_stays(repo: Repo) -> None:
     server = create_mcp_server(revision, repo_path=repo.path)
     for _ in range(2):  # the first question does not lead the server to the graph that is kept up to date
         answer = _ask(server, "shop/cart.py:total")
-        assert "order" in answer and "quote" not in answer
+        assert "\n1 use of the last build at a line that does not name it now" in answer and " in quote | return total(3)\n" in answer
+        assert "The graph has no call" not in answer
 
 
 def test_a_graph_that_this_version_cannot_read_is_built_again(repo: Repo) -> None:
@@ -624,6 +666,7 @@ QUESTIONS = {
     "changes": [["shop/tax.py:rate"], ["shop/tax.py"], []],
     "dead": [["shop"]],
     "diff-impact": [["HEAD~1"]],
+    "explain": [["the", "rate", "of", "the", "tax"]],
     "impact": [["shop/tax.py:rate"]],
     "pack": [["shop/tax.py:rate"]],
     "plan": [["the rate of the tax is wrong"]],
@@ -789,8 +832,8 @@ def test_a_graph_of_an_older_version_that_nothing_can_build_again(
     found = asyncio.run(server.call_tool("search", {"query": "old_rate"}))  # its search index comes along
     assert "shop/tax.py" in str(found)
     with TestClient(create_serve_app(asked), base_url="http://localhost") as page:
-        said = page.post("/api/mcp", json={"method": "tools/call", "params": {"name": "page", "arguments": {"question": "totals"}}}).json()
-    assert json.loads(said["result"]["content"][0]["text"])["nodes"] > 10
+        said = page.post("/api/mcp", json={"method": "tools/call", "params": {"name": "drawing", "arguments": {}}}).json()
+    assert json.loads(said["result"]["content"][0]["text"])["kinds"]["function"] > 2
     assert {file: file.read_bytes() for file in kept.parent.rglob("*") if file.is_file()} == before
 
 
@@ -823,7 +866,7 @@ def test_graphs_that_replace_each_other_in_one_place(repo: Repo, tmp_path: Path,
             os.utime(file, (0, 0))
         server = server or create_mcp_server(served / "graph.db")
         assert _callers("shop/cart.py:total", "--db", str(served / "graph.db")) == {f"order{number}"}
-        assert re.findall(r"order\d", _ask(server, "shop/cart.py:total")) == [f"order{number}"]
+        assert re.findall(r"^\d+\. (order\d)", _ask(server, "shop/cart.py:total"), re.M) == [f"order{number}"]
         [folder] = graphs.iterdir()
         assert len(RevisionStore(folder).revisions()) <= DEFAULT_KEEP
     (exports[0] / "graph.pickle").write_bytes(b"damaged")

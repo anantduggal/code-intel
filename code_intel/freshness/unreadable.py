@@ -13,6 +13,7 @@ import subprocess
 from collections.abc import Iterable, Mapping, Set
 from pathlib import Path
 
+from code_intel.git_settings import without_filters
 from pipeline.file_state import FileState, as_known, as_read, file_state, is_source, is_unparsed, unparsed
 from pipeline.fingerprint import BuildManifest, changed_sources
 from pipeline.languages import all_extensions, load_plugins
@@ -43,7 +44,10 @@ def syntax_error(path: Path) -> int | None:
 
 
 def place(path: str, mounted: Mapping[str, Path]) -> Path:
-    """Where the file of a graph path lies. ``mounted``: each repository by the beginning that its files have in the graph."""
+    """Where the file of a graph path lies. ``mounted``: each repository by the beginning that its files have in the graph. A folder outside
+    of all of them, as of a Go module that was downloaded, has a whole path."""
+    if os.path.isabs(path):
+        return Path(path)
     mount = max((mount for mount in mounted if path.startswith(mount)), key=len)
     return mounted[mount] / path.removeprefix(mount)
 
@@ -193,7 +197,7 @@ def _edited(mounted: Mapping[str, Path], paths: Iterable[str] = ()) -> set[str]:
         here = [path for path in asked if Path(path).is_relative_to(root)]
         if asked and not here:
             continue
-        said = subprocess.run([*command, *here], cwd=root, capture_output=True, check=False).stdout
+        said = subprocess.run([*command, *here], cwd=root, env=without_filters(root), capture_output=True, check=False).stdout
         base = root.resolve()
         top = next((folder for folder in (base, *base.parents) if (folder / ".git").exists()), base)
         within = f"{base.relative_to(top).as_posix()}/" if base != top else ""  # git names them from the top

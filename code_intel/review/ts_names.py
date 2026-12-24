@@ -14,12 +14,10 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
-from tree_sitter import Parser
-
 from code_intel.constants import NodeKind
 from code_intel.models import Node
 from pipeline.ts_modules import relative_import
-from pipeline.ts_parser import _TS_EXTENSIONS, _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
+from pipeline.ts_parser import _TS_EXTENSIONS, parse_file
 
 Answer = Literal["broken", "unclear", "found"]
 _NAMES = frozenset({"identifier", "type_identifier", "shorthand_property_identifier"})
@@ -146,9 +144,8 @@ def _text(node: Any) -> str:
 
 
 def _read_file(path: str, source: bytes) -> _File:
-    grammar = TS_LANGUAGE if PurePosixPath(path).suffix in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE
     out = _File()
-    todo: list[tuple[Any, bool]] = [(Parser(grammar).parse(source).root_node, False)]
+    todo: list[tuple[Any, bool]] = [(parse_file(path, source).tree.root_node, False)]
     while todo:
         node, pattern = todo.pop()
         kind = node.type

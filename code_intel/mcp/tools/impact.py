@@ -15,11 +15,12 @@ import itertools
 import json
 import logging
 import time
-from collections.abc import Collection, Iterable, Mapping
+from collections import defaultdict
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
-from code_intel.constants import CONSTRUCTOR_INIT, RUNS, NodeKind
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT, RUNS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import Dependent, Dependents, Fits, StoredFits, may_run, only_possible
 from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_of, sure_places
@@ -75,7 +76,7 @@ def dependent_weight(edge_type: str) -> float:
     return DEPENDENT_EDGE_WEIGHTS.get(edge_type, _NESTED_DEF_WEIGHT)
 
 
-_EDGE_RANK = {edge_type: rank for rank, edge_type in enumerate([*DEPENDENT_EDGE_WEIGHTS, "DEFINES"])}
+_EDGE_RANK = {edge_type: rank for rank, edge_type in enumerate([*DEPENDENT_EDGE_WEIGHTS, "DEFINES", *ASIDE_EDGES])}
 
 
 def _edge_order(dependent: Dependent) -> tuple[int, str, str, str]:
@@ -336,15 +337,12 @@ def _batch_query_callers(adapter: GraphStore | ServingGraph, target_ids: list[st
 
 
 def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> list[Dependent]:
-    """The stored links of ``_batch_query_callers``."""
+    """The stored links of ``_batch_query_callers``; into a field, those of who reads it and who sets it."""
+    weights = {**DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT, **dict.fromkeys(ASIDE_EDGES, 1.0)}
     if isinstance(adapter, ServingGraph):
         # The in-memory snapshot gets the same rule as the query below: DEFINES rides in with the weights, and only a
         # def's DEFINES of a nested def is kept, so served and database answers stay identical.
-        return [
-            d for d in adapter.dependents(target_ids, {**DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT})
-            # str(): a served row mixes str, bool and float values; these two are always str (ids and kinds).
-            if d["via"] != "DEFINES" or is_dependent_edge("DEFINES", str(d["kind"]), str(d["target_id"]).rsplit(":", 1)[-1])
-        ]
+        return [d for d in adapter.dependents(target_ids, weights) if _is_dependent(d["via"], d["kind"], d["target_id"])]
     # DEFINES rides in the IN list and is narrowed here to a def's nested defs. Spelling that rule as an OR in the
     # WHERE made each caller query ~1.6x slower (p50 1.54 -> 2.66 ms over 300 code-intel targets); the IN list plus
     # this filter costs ~1.07x, because a target has one or two other DEFINES (its file's, its class's) to drop.
@@ -352,9 +350,9 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
         "SELECT a.id, a.name, a.kind, a.file_path, a.start_line, r.confidence, b.id, r.type, a.is_test, "
         f"a.kind = 'Class' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0 "
         f"FROM {LINKS} WHERE b.id {among('target_ids')} AND r.type {among('types')}",
-        {"target_ids": target_ids, "types": [*DEPENDENT_EDGE_WEIGHTS, "DEFINES"]},
+        {"target_ids": target_ids, "types": [*weights]},
     )
-    rows = [r for r in rows if r[7] != "DEFINES" or is_dependent_edge(r[7], r[2], r[6].rsplit(":", 1)[-1])]
+    rows = [r for r in rows if _is_dependent(r[7], r[2], r[6])]
     return [
         {
             "id": r[0],
@@ -362,7 +360,7 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
             "kind": r[2],
             "file_path": r[3],
             "start_line": r[4],
-            "confidence": (1.0 if r[5] is None else r[5]) * dependent_weight(r[7]),
+            "confidence": (1.0 if r[5] is None else r[5]) * weights[r[7]],
             "target_id": r[6],
             "via": r[7],
             "is_test": bool(r[8]),
@@ -370,6 +368,13 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
         }
         for r in rows
     ]
+
+
+def _is_dependent(edge_type: str, source_kind: str, target_id: str) -> bool:
+    if edge_type in DEPENDENT_EDGE_WEIGHTS:
+        return True
+    target_kind = target_id.rsplit(":", 1)[-1]
+    return target_kind in ASIDE_KINDS if edge_type in ASIDE_EDGES else is_dependent_edge(edge_type, source_kind, target_kind)
 
 
 def linked_to(row: Mapping[str, Any]) -> tuple[str, float]:
@@ -389,19 +394,31 @@ def places_between(
 ) -> dict[tuple[str, str, str], list[SurePlace]]:
     """Where and how surely a symbol calls or uses one of *targets*, by the symbol, the target and the type of the link: every
     symbol, or *user* alone."""
-    if not targets:
-        return {}
-    if isinstance(adapter, ServingGraph):
-        rows = adapter.links_into(targets, user)
-    else:
-        rows = adapter.query(
-            f"SELECT a.id, b.id, r.type, r.confidence, r.metadata FROM {LINKS} WHERE b.id {among('ids')}{' AND a.id = :user' if user else ''}",
-            {"ids": sorted(targets)} | ({"user": user} if user else {}),
-        )
     return {
         (source, target, via): sure_places(confidence, places_of(json.loads(metadata)))
-        for source, target, via, confidence, metadata in rows
+        for source, target, via, confidence, metadata in _stored_into(adapter, targets, user)
     }
+
+
+def values_set(adapter: GraphStore | ServingGraph, field: str) -> dict[str, list[tuple[int, str]]]:
+    """What each one sets the field to, with the line, by who does."""
+    return {
+        source: [(line, value) for line, value in json.loads(metadata).get("values", ())]
+        for source, _, via, _, metadata in _stored_into(adapter, [field])
+        if via == EdgeType.WRITES
+    }
+
+
+def _stored_into(adapter: GraphStore | ServingGraph, targets: Collection[str], user: str | None = None) -> list[Any]:
+    """The source, target, type, confidence and metadata of each link into *targets*, or of those that *user* has."""
+    if not targets:
+        return []
+    if isinstance(adapter, ServingGraph):
+        return adapter.links_into(targets, user)
+    return adapter.query(
+        f"SELECT a.id, b.id, r.type, r.confidence, r.metadata FROM {LINKS} WHERE b.id {among('ids')}{' AND a.id = :user' if user else ''}",
+        {"ids": sorted(targets)} | ({"user": user} if user else {}),
+    )
 
 
 def no_surer(places: Iterable[SurePlace], most: float) -> list[SurePlace]:
@@ -690,6 +707,103 @@ def _batch_query_processes(adapter: GraphStore | ServingGraph, symbol_ids: list[
 # ---------------------------------------------------------------------------
 
 
+#: Of a walk, who depends -> on what -> the link. Of several links between two the surest.
+Steps = dict[str, dict[str, Dependent]]
+
+
+def who_runs_it(
+    adapter: GraphStore | ServingGraph, symbol_id: str, max_depth: int | None = None
+) -> tuple[dict[str, list[dict[str, Any]]], Steps, set[str], dict[str, list[Dependent]]]:
+    """:func:`_batch_bfs` along the links that can run something; the links of that walk; what it began with, the symbol and its
+    members; and who needs only the shape of one of these (:func:`only_shape`), with its links to them."""
+    own, steps, known = {symbol_id, *_seed_members(adapter, symbol_id)}, Steps(), Dependents()
+
+    def callers_for(ids: list[str]) -> Iterator[Dependent]:
+        known.read(ids, fits_of(adapter), partial(_links_into, adapter))
+        return known.into(ids, once=True)
+
+    declared = {s for s in own if _interface_of(s) in own}
+    tiers = _traverse(own, max_depth, callers_for, declared, steps)
+    if not (shape := only_shape(adapter, steps)):
+        return tiers, steps, own, {}
+    needs = {a: found for a, on in steps.items() if (found := [row for b, row in on.items() if b in own and (a, b) in shape])}
+    running = Steps()
+    return _traverse(
+        own, max_depth, lambda ids: (c for c in callers_for(ids) if (c["id"], c["target_id"]) not in shape), declared, running
+    ), running, own, needs
+
+
+def only_shape(adapter: GraphStore | ServingGraph, steps: Steps) -> set[tuple[str, str]]:
+    """The steps, as who and on what, where nothing is run: a value is taken as an interface there, or a type implements one. The
+    place breaks when the signature changes, and only then."""
+    linked = {(a, linked_to(row)[0], row["via"]): (a, b) for a, on in steps.items() for b, row in on.items()}
+    shape = {pair for (_, _, via), pair in linked.items() if via == "IMPLEMENTS"}
+    targets = {b for _, b, via in linked if via in ("REFERENCES", "USES_TYPE")}
+    if not targets:
+        return shape
+    if isinstance(adapter, ServingGraph):
+        found = {(a, b, via) for a, b, via, _, metadata in adapter.links_into(targets) if '"via_interface"' in (metadata or "")}
+    else:
+        rows = adapter.query(
+            f"SELECT a.id, b.id, r.type FROM {LINKS} WHERE b.id {among('ids')} AND instr(r.metadata, '\"via_interface\"') > 0",
+            {"ids": sorted(targets)},
+        )
+        found = {(a, b, via) for a, b, via in rows}
+    return shape | {linked[link] for link in found if link in linked}
+
+
+_WITH_WAYS = 600  # rows of an answer for which the ones on the way are looked up: more have no room
+
+
+def who_reaches(node_id: str, adapter: Any, max_depth: int | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Who reaches the symbol by steps that can run it, the surest first, each with whom it uses on the way (``next``) and whether
+    it is only ``possible``; and who needs only its shape, directly. What stands behind those does not depend on it. The one rule for the
+    tool and the command."""
+    tiers, steps, own, needs = who_runs_it(adapter, node_id, max_depth)
+    name_places(adapter, tiers)
+    rows = {s["id"]: dict(s, tier=t) for t in _TIER_ORDER for s in tiers[t]}
+    links = {(a, b): row for a, on in steps.items() for b, row in on.items()}
+    hops, sure = _hops(links, own, max_depth), _hops([pair for pair, row in links.items() if not only_possible(row)], own, max_depth)
+    for a, row in rows.items():
+        row["possible"] = a not in sure
+    ways = {
+        a: [(b, link) for b, link in sorted(steps[a].items()) if hops.get(b) == hops[a] - 1]
+        for a in sorted(rows, key=lambda a: _surest_and_nearest(rows[a]))[:_WITH_WAYS]
+        if rows[a]["depth"] > 1
+    }
+    at = places_between(adapter, {linked_to(link)[0] for on in ways.values() for _, link in on})
+    for a, on in ways.items():
+        rows[a]["next"] = [(rows.get(b, {"id": b}), joined_places(at.get((a, linked_to(link)[0], link["via"]), ()))) for b, link in on]
+    more_than_imports = {a for a, _, via in places_between(adapter, own) if via in DEPENDENT_EDGE_WEIGHTS and via != "IMPORTS"}
+    at = places_between(adapter, {linked_to(row)[0] for found in needs.values() for row in found})
+    shape = [
+        {**found[0], "called_at": joined_places(p for row in found for p in at.get((a, linked_to(row)[0], row["via"]), ()))}
+        for a, found in needs.items()
+    ]
+    return _each_place_once(list(rows.values()), more_than_imports), sorted(shape, key=stable_key)
+
+
+def _surest_and_nearest(row: dict[str, Any]) -> tuple[Any, ...]:
+    return _TIER_ORDER.index(row["tier"]), row["possible"], surest_first(row)
+
+
+def _each_place_once(rows: list[dict[str, Any]], more_than_imports: set[str]) -> list[dict[str, Any]]:
+    """Without the files that only import the symbol where something in them uses it: they would count twice."""
+    using = {s["file_path"] for s in rows if s["depth"] == 1 and s["kind"] != "File"}
+    return [s for s in rows if not (s["kind"] == "File" and s["via"] == "IMPORTS" and s["file_path"] in using and s["id"] not in more_than_imports)]
+
+
+def _hops(links: Iterable[tuple[str, str]], own: set[str], max_depth: int | None) -> dict[str, int]:
+    """How many steps each one stands from what the walk began with, by these links alone: who -> on what."""
+    users: dict[str, list[str]] = defaultdict(list)
+    for a, b in links:
+        users[b].append(a)
+    hops, level = dict.fromkeys(own, 0), set(own)
+    while level and (max_depth is None or max(hops[i] for i in level) < max_depth):
+        level = {a for b in level for a in users[b] if a not in hops and (hops.setdefault(a, hops[b] + 1))}
+    return {i: n for i, n in hops.items() if i not in own}
+
+
 def _batch_bfs(
     adapter: GraphStore | ServingGraph, symbol_id: str, max_depth: int | None = None
 ) -> dict[str, list[dict[str, Any]]]:
@@ -751,13 +865,13 @@ def _steps(max_depth: int | None) -> Iterable[int]:
     return itertools.count(1) if max_depth is None else range(1, max_depth + 1)
 
 
-def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[str] = ()):
+def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[str] = (), steps: Steps | None = None):
     """Share path confidence, depth and tier rules between hot and cold searches. Each step goes on from the symbols that the
     last one found, or found a surer path to, so a row has its fewest hops and the confidence of its best path. Without
     ``max_depth`` it ends when a step finds neither. ``declared``: the seeds that an interface only declares. Who calls one
     never names the interface, and breaks only when that method changes: a direct use, not one that will break.
     ``callers_for``: the links into some symbols, the surest first; one that leads to several of them through an interface is
-    needed for the first only (``Dependents.into``)."""
+    needed for the first only (``Dependents.into``). ``steps`` gets every link of the walk: who depends -> on what, by the surest."""
     uses: dict[str, Dependent] = {}  # id -> its surest direct use of a seed: the edge, with its confidence
     linked: dict[str, dict[str, float]] = {}  # id -> what all its direct uses go to, see `add_uses`
     built: set[str] = set()  # the classes that run a seed as their constructor: who calls one uses the seed directly
@@ -770,6 +884,8 @@ def _traverse(seeds, max_depth: int | None, callers_for, declared: Collection[st
         surest: dict[str, tuple[float, Dependent]] = {}  # caller -> its surest path of this step, and the last edge of it
         for caller in sorted((c for ids in asked if ids for c in callers_for(ids)), key=_edge_order):
             sure = confidence[caller["target_id"]] * caller["confidence"]
+            if steps is not None:
+                steps.setdefault(caller["id"], {}).setdefault(caller["target_id"], caller)
             direct = caller["target_id"] not in declared if depth == 1 else depth == 2 and caller["target_id"] in built
             if direct and (depth == 1 or caller["via"] == "CALLS"):
                 add_uses(linked.setdefault(caller["id"], {}), dict([linked_to(caller)]))

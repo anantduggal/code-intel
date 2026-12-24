@@ -5,6 +5,7 @@ fits. The two together answer "who may run this" (``code_intel/dispatch.py``).""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -136,13 +137,16 @@ def test_a_caller_may_run_each_method_that_fits(store):
 
 def test_the_answers_name_the_interface(store):
     assert "through Store.Load" in format_impact(TAPE, store, 3, "", include=["all"])
-    assert "through Store.Load" in format_impact_answer(TAPE, store)
+    told = format_impact_answer(TAPE, store)
+    assert "affects 5 symbols in 2 files, 5 of them only possible, and" in told and "through Store.Load, possible)" in told
+    assert re.search(r"- `main`:\d+ -- likely affected \(2 hops via `Named` \[a.go:\d+\], possible\)", told)
+    assert "`Direct`" in (told := format_impact_answer(DISK, store)) and "direct caller, possible" not in told.partition("`Direct`")[2][:60]
     assert "Callers of" in (text := format_callers(TAPE, store)) and "possible, through Store.Load" in text
     assert ": 3\n" in text
 
 
 def test_an_answer_cut_at_the_limit_says_that_callers_are_beyond(store):
-    assert "Lower bound" in format_impact_answer(TAPE, store, 1)
+    assert "Users farther away than 1 step are left out, as asked." in format_impact_answer(TAPE, store, 1)
 
 
 def test_the_command_line_names_and_counts_them(db):
@@ -352,11 +356,15 @@ def test_a_repository_of_a_workspace_keeps_its_interfaces():
 # two fit, of which each link says that it is the only one (``Pair``).
 KEEP, SHIP, SEND = "s.go:Vault.keep:Method", "s.go:Port.Ship:Method", "s.go:Pair.send:Method"
 BOX, BOAT, FAX, WIRE = "s.go:Box.keep:Method", "s.go:Boat.Ship:Method", "s.go:Fax.send:Method", "s.go:Wire.send:Method"
+# A Rust trait: the link of its one known impl is sure, for a changed trait breaks it, and yet others can fit.
+FLAG, THREADS = "s.rs:Flag.name:Method", "s.rs:Threads.name:Method"
 SURE_LINKS = [
     (BOX, KEEP, EdgeType.IMPLEMENTS, 1.0),
     (BOAT, SHIP, EdgeType.IMPLEMENTS, 0.6),
     (FAX, SEND, EdgeType.IMPLEMENTS, 1.0),
     (WIRE, SEND, EdgeType.IMPLEMENTS, 1.0),
+    (THREADS, FLAG, EdgeType.IMPLEMENTS, 1.0),
+    ("s.rs:list:Function", FLAG, EdgeType.CALLS, 1.0),
     ("s.go:Close:Function", KEEP, EdgeType.CALLS, 1.0),
     ("s.go:Guess:Function", KEEP, EdgeType.CALLS, 0.5),
     ("s.go:Sail:Function", SHIP, EdgeType.CALLS, 1.0),
@@ -369,7 +377,13 @@ def _sure_graph() -> KnowledgeGraph:
     graph = KnowledgeGraph()
     for line, node_id in enumerate(dict.fromkeys(i for link in SURE_LINKS for i in link[:2]), 1):
         path, name, kind = node_id.split(":")
-        mark = {"dispatches": node_id} if node_id in (KEEP, SHIP, SEND) else None
+        mark = (
+            {"dispatches": node_id}
+            if node_id in (KEEP, SHIP, SEND)
+            else {"dispatches": node_id, "dispatches_open": True}
+            if node_id == FLAG
+            else None
+        )
         graph.add_node(Node(node_id, name.rsplit(".", 1)[-1], NodeKind(kind), path, start_line=line, metadata=mark))
     for link in SURE_LINKS:
         graph.add_edge(Edge(*link))
@@ -416,10 +430,26 @@ def test_the_only_one_that_can_fit_is_run_for_sure(sure):
     assert [line for line in format_callers(BOX, sure).splitlines() if "Close" in line and "possible" in line] == []
 
 
-@pytest.mark.parametrize(("method", "caller"), [(BOAT, "s.go:Sail:Function"), (FAX, "s.go:Call:Function"), (WIRE, "s.go:Call:Function")])
+@pytest.mark.parametrize(
+    ("method", "caller"),
+    [(BOAT, "s.go:Sail:Function"), (FAX, "s.go:Call:Function"), (WIRE, "s.go:Call:Function"), (THREADS, "s.rs:list:Function")],
+)
 def test_one_that_need_not_be_the_only_one_is_possible(sure, method, caller):
     assert [found[0] for (who, _), found in _callers(sure, method).items() if who == caller] == [MAY_RUN]
     assert "(possible, through " in format_callers(method, sure)
+
+
+def test_a_changed_trait_breaks_its_one_impl_for_sure(sure):
+    assert _callers(sure, FLAG)[THREADS, FLAG] == (1.0, None)
+
+
+def test_each_store_of_one_graph_is_as_sure(sure_db):
+    marked = [FLAG, KEEP, SHIP, SEND]
+    stores = {"database": StoredFits(sure_db), "server": ServingGraph(sure_db).fits, "memory": HeldFits.of(_sure_graph())}
+    for name, fits in stores.items():
+        run, sure = may_run(marked, fits)
+        assert run == {FLAG: [THREADS], KEEP: [BOX], SHIP: [BOAT], SEND: [FAX, WIRE]}, name
+        assert sure == {FLAG: MAY_RUN, KEEP: 1.0, SHIP: MAY_RUN, SEND: MAY_RUN}, name
 
 
 def test_what_a_call_runs_for_sure_is_a_callee(sure):

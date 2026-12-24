@@ -14,17 +14,15 @@ from code_intel.constants import DEFINITION_KINDS, RUNS
 from code_intel.db import LINKS, among
 from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
-    _batch_bfs,
     _batch_callees,
-    _batch_query_callers,
     _is_test_path,
     _seed_members,
     _test_files,
     add_uses,
-    name_places,
-    places_of_users,
     rank_impact_files,
+    who_reaches,
 )
+from code_intel.mcp.tools.users import users_of
 
 TIER_KEYS = {"WILL BREAK": "will_break", "LIKELY AFFECTED": "likely_affected", "MAY NEED TESTING": "may_need_testing"}
 
@@ -50,7 +48,7 @@ def node_info(adapter: Any, node_id: str) -> dict[str, Any]:
 
 def _slim(sym: dict[str, Any]) -> dict[str, Any]:
     out = {k: sym.get(k) for k in ("id", "name", "kind", "file_path", "start_line")}
-    for k in ("depth", "via", "through", "called_at"):
+    for k in ("depth", "via", "through", "called_at", "possible"):
         if k in sym:
             out[k] = sym[k]
     # A test file's File node carries is_test=False; the path convention catches it.
@@ -72,8 +70,8 @@ def impact_data(adapter: Any, node_id: str, depth: int | None = None) -> dict[st
     """Blast radius of one symbol: dependents by tier, what it calls, the tests and files most likely involved. ``depth``: the
     hops to follow, all of them without it."""
     seed = node_info(adapter, node_id)
-    tiers = _batch_bfs(adapter, node_id, depth)
-    name_places(adapter, tiers)
+    reached, shape = who_reaches(node_id, adapter, depth)
+    tiers = {t: [row for row in reached if row["tier"] == t] for t in _TIER_ORDER}
     callees = _batch_callees(adapter, node_id)
     seed_is_test = bool(seed.get("is_test"))
     top_files = rank_impact_files(
@@ -85,6 +83,7 @@ def impact_data(adapter: Any, node_id: str, depth: int | None = None) -> dict[st
         "depth": depth,
         "tiers": {TIER_KEYS[t]: sort_affected([_slim(s) for s in tiers[t]]) for t in _TIER_ORDER},
         "counts": {TIER_KEYS[t]: len(tiers[t]) for t in _TIER_ORDER},
+        "needs_only_its_shape": [{**_slim(s), "called_at": s["called_at"]} for s in shape],
         "callees": [_slim(c) for c in callees],
         "tests": _test_files(tiers),
         "top_files": top_files,
@@ -92,29 +91,27 @@ def impact_data(adapter: Any, node_id: str, depth: int | None = None) -> dict[st
 
 
 def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
-    """Its direct dependents (for a class, also those of its methods): ``callers``, what runs it, and ``references``, what
-    refers to it (passes it on, extends, imports or type-references it): of what runs it, too, only where that has a place of its own."""
+    """Its direct dependents (for a class, also those of its methods): ``callers``, what runs it, or sets or reads a field, and
+    ``references``, what refers to it (passes it on, extends, imports or type-references it): of what runs it, too, only where that has a place of its own."""
     seed = node_info(adapter, node_id)
-    targets = [node_id, *_seed_members(adapter, node_id)]
-    rows = _batch_query_callers(adapter, targets)
-    best: dict[tuple[str, str], dict[str, Any]] = {}
-    places = places_of_users(adapter, rows)
+    members = _seed_members(adapter, node_id)
+    running, others = users_of(adapter, node_id, members)
     target_names = {node_id: seed.get("name", "")}
-    if len(targets) > 1:
-        for r in adapter.query(f"SELECT id, name FROM CodeNode WHERE id {among('ids')}", {"ids": targets}):
+    if members:
+        for r in adapter.query(f"SELECT id, name FROM CodeNode WHERE id {among('ids')}", {"ids": members}):
             target_names[r[0]] = r[1]
-    for r in rows:
-        if r["id"] in targets:
-            continue
-        key = (r["id"], r["via"])
-        cur = best.get(key)
-        if cur is None or r["confidence"] > cur["confidence"]:
-            best[key] = {**_slim(r), "called_at": places.get(key, []), "target": target_names.get(r["target_id"], r["target_id"])}
-    rows = sorted(best.values(), key=lambda c: (c["is_test"], c["via"] != "CALLS", c["file_path"] or "", c["start_line"] or 0))
-    callers = [r for r in rows if r["via"] in RUNS]
-    calling = {c["id"] for c in callers}
-    references = [r for r in rows if r["via"] not in RUNS and (r["called_at"] or r["id"] not in calling)]
-    return {"symbol": seed, "callers": callers, "count": len(calling), "references": references}
+    callers, references = (
+        sorted(
+            (
+                {**_slim(r), "called_at": r["places"], "target": target_names.get(r["target_id"], r["target_id"])}
+                | ({"values": r["values"]} if "values" in r else {})
+                for r in rows
+            ),
+            key=lambda c: (c["is_test"], c["via"] != "CALLS", c["via"] == "READS", c["file_path"] or "", c["start_line"] or 0),
+        )
+        for rows in (running, others)
+    )
+    return {"symbol": seed, "callers": callers, "count": len({r["id"] for r in running}), "references": references}
 
 
 def where_data(adapter: Any, name: str, limit: int = 25) -> dict[str, Any]:

@@ -67,6 +67,7 @@ from pipeline.fingerprint import (
     BuildManifest,
     _git_rev_parse,
     create_manifest,
+    listed,
     source_states,
 )
 from pipeline.git_head import WorktreeStatus, damaged_branch, no_commit_yet, worktree_status
@@ -327,11 +328,12 @@ def _publish_build(
               if incremental else None)
     if served is not None:
         return served
-    bootstrap = store.input_dir() is None  # nothing was queryable before this build
     try:
         with store.lock(wait):
+            before = store.input_dir()  # None: nothing was queryable before this build
+            queryable = BuildManifest.load(before) if before else None
             # An incremental build patches a private copy of the current database (StorageDelta + apply_delta).
-            staging = store.stage(seed_from=store.input_dir(), seed_db=incremental)
+            staging = store.stage(seed_from=before, seed_db=incremental)
             try:
                 went_incremental, history = _build_into(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
@@ -344,7 +346,8 @@ def _publish_build(
                 store.discard(staging)
                 raise
             record_update(store.state_dir, repo_path, revision.rev, revision.sha, time.perf_counter() - started,
-                          incremental=went_incremental, update=not bootstrap, committed=history.committed if history else None)
+                          incremental=went_incremental, update=before is not None, committed=history.committed if history else None,
+                          new_commit=queryable is None or queryable.be_commit_sha != revision.sha)
             store.gc()
     except BuildLocked as exc:
         _fail(f"{exc}.", "try again when it finishes", code=3)
@@ -455,7 +458,7 @@ def _build_into(
         require_files(frontend_root)
 
     def _say_what_was_left_out() -> None:  # at the end: only the stages know which project files they asked for
-        if not_read := left_out([repo_path, frontend_root], verbose, refused()):
+        if not_read := left_out([repo_path, frontend_root], scan.scanner, verbose, refused()):
             click.echo(f"  {not_read}")
 
     # ── Incremental build (Phase 46) ──
@@ -738,6 +741,7 @@ def _build_into(
     keep_texts(output_dir, manifest_out.read_files, {"": repo_path})
     manifest_out.ts_at_real_paths = ts.real_paths
     manifest_out.excluded = scan.excluded()
+    manifest_out.listed = listed(scan.scanner, [repo_path, *([frontend_root] if frontend_root else [])])
     manifest_out.save(output_dir)
     _log(f"Manifest saved: {output_dir / 'manifest.json'}")
     _say_what_was_left_out()
@@ -1014,7 +1018,8 @@ def _report_check(
 @click.command()
 @click.option("--repo", default=".", show_default=True, help="Repository root the graph was built from")
 @click.option("--db", default=None, help="Graph to document (default: <repo>/.code-intel/graph.db)")
-@click.option("--out", default="docs/code-intel", show_default=True, help="Output folder, relative to --repo unless absolute")
+@click.option("--out", default="docs/code-intel", show_default=True,
+              help="Output folder, unless absolute from the top of --repo or, when that is not typed, of the repository one stands in")
 @click.option("--module", "modules", multiple=True, metavar="PATH", type=CODE_OR_FOLDER, help="Only this folder and its subfolders (repeatable)")
 @click.option("--include-tests", is_flag=True, default=False, help="Also write pages for test folders")
 @click.option("--no-git", is_flag=True, default=False, help="Leave out owners and recent changes (no git log)")
@@ -1039,9 +1044,13 @@ def docs(
     from code_intel.synthesis.module_docs import DocsOptions, LinkedFolder, generate_docs, load_graph
 
     repo_path = Path(repo).resolve()
-    out_dir = (Path(out) if Path(out).is_absolute() else repo_path / out).resolve()
-    if leads_out(repo_path, out):
-        _fail(f"{out} is a link that leads out of the repository, to {out_dir}.", f"code-intel docs --repo {repo} --out {out_dir}, if you want the pages there")
+    # the graph that is typed can be of another repository: it is read there, and what is written goes where one stands
+    typed = click.get_current_context().get_parameter_source("repo") is not ParameterSource.DEFAULT
+    home = repo_path if typed else repository_of(Path.cwd())
+    again = f"code-intel docs --repo {repo}" if home == repo_path else f"code-intel docs --db {db}"
+    out_dir = (home / out).resolve()  # an absolute one is itself
+    if leads_out(home, out):
+        _fail(f"{out} is a link that leads out of the repository, to {out_dir}.", f"{again} --out {out_dir}, if you want the pages there")
     asked = Path(db) if db else repo_path / DEFAULT_DB_PATH
     db_path = up_to_date(asked)
     if not (graph_dir(db_path) / "graph.pickle").exists():
@@ -1084,7 +1093,7 @@ def docs(
             for rel in rels:
                 click.echo(f"    {label:8s}{rel}")
     if check and result.stale:
-        _fail(f"the docs in {out_dir} are out of date.", f"code-intel docs --repo {repo} --out {out}")
+        _fail(f"the docs in {out_dir} are out of date.", f"{again} --out {out}")
 
 
 @click.command()

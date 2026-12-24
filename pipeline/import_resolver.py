@@ -19,7 +19,7 @@ import tree_sitter_python
 from tree_sitter import Language, Parser
 
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, add_places
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.module_scope import ModuleScope, read_module_scope
@@ -27,7 +27,7 @@ from pipeline.package_names import ProjectFolders
 from pipeline.parse_cache import cached_parse
 from pipeline.py_imports import OWN_IMPORTS, ImportChoice, import_bindings
 from pipeline.scan import leads_out
-from pipeline.source import read_source
+from pipeline.source import read_source, written_at
 from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
@@ -74,6 +74,12 @@ class RawImport:
     line: int  # Source line number
     deferred: bool = False  # True if inside a function/class body (bound only when it runs)
     branch: bool = False  # True at module scope inside an ``if``, ``try``, ... (see _ImportChoices)
+    at: list[int] | None = None  # where the module is written: [line, column]
+    names_at: dict[tuple[str, str | None], list[list[int]]] = field(default_factory=dict)  # and each place of ``imported_names``
+
+    def places(self, name: str = "", alias: str | None = None) -> list[list[int]]:
+        """Where the import names *name*, or the module."""
+        return self.names_at.get((name, alias)) or [self.at or [self.line]]
 
 
 # ---------------------------------------------------------------------------
@@ -148,7 +154,7 @@ def resolve_imports(
     # ``from m import Cart as _C`` next to a module-level ``from m import Cart`` binds
     # ``_C``: its edge stays (storage keeps one edge per pair; the tracer reads both).
     external_modules: dict[str, Node] = {}
-    module_scope_pairs: set[tuple[str, str, str | None]] = set()
+    module_scope_pairs: dict[tuple[str, str, str | None], Edge] = {}
     choices = _ImportChoices(graph)
     bound: dict[str, list[str]] = {path: [] for path in sources}  # file -> all that a reader of its imports can see
     ways: dict[tuple[str, str], list[dict[str, object]]] = {}  # (file, target) -> how the file imports it
@@ -175,20 +181,23 @@ def resolve_imports(
         if imp.is_star:  # the names it binds are looked up when one is used (``_ClassResolver.star_member``)
             continue
         for edge in edges:
+            edge.metadata.setdefault("call_at", imp.places()[0])
             if edge.metadata.pop("unbound", False):
                 _record_unbound(graph, edge, imp)
             if imp.dot_count > 1:
                 edge.metadata["dots"] = imp.dot_count  # ``from ..m import x`` is another module than ``from .m import x``
             pair = (edge.source_id, edge.target_id, edge.metadata.get("alias"))
             if imp.deferred:
-                if pair in module_scope_pairs:
+                if (kept := module_scope_pairs.get(pair)) is not None:  # no link of its own, but a place of that one
+                    add_places(kept, edge)
                     continue
                 edge.metadata["deferred"] = True
             else:
-                module_scope_pairs.add(pair)
+                module_scope_pairs.setdefault(pair, edge)
             graph.add_edge(edge)
-            bound[imp.source_file].append(repr((edge.target_id, edge.confidence, sorted(edge.metadata.items()))))
-            way = {key: value for key, value in edge.metadata.items() if key != "name_without_node"}
+            leads = {key: value for key, value in edge.metadata.items() if key not in ("call_at", "places")}  # where it leads, not where it stands
+            bound[imp.source_file].append(repr((edge.target_id, edge.confidence, sorted(leads.items()))))
+            way = {key: value for key, value in leads.items() if key != "name_without_node"}
             if "name_without_node" not in edge.metadata and way not in (known := ways.setdefault(pair[:2], [])):
                 known.append(way)
     for path, names in choices.record().items():
@@ -539,6 +548,16 @@ class ModuleFiles:
         self._projects = ProjectFolders(repo_path)
         self._folders = _python_folders(self.files)
         self._holders = _package_holders(self.files)
+        self._repo_path = repo_path
+        files = (n for n in graph.iter_nodes() if n.kind == NodeKind.FILE)
+        self.with_stars = {n.file_path for n in files if any(rec.get("is_star") for rec in (n.metadata or {}).get("py_imports") or ())}
+
+    def may_be_taken_over(self, node: Node) -> bool:
+        """Whether a star import stands after a constant of its module: it may bind the name to something else."""
+        if node.kind != NodeKind.CONSTANT or node.file_path not in self.with_stars:
+            return False
+        scope = read_module_scope(self._repo_path / node.file_path)
+        return scope is not None and node.name in scope.after
 
     def options(self, importing_file: str, dots: int, module: str, name: str = "") -> tuple[list[str], bool]:
         """Each module it may be, as the file index names it, and whether it is certain that it is this one. When it may
@@ -665,7 +684,7 @@ def _build_reexport_map(modules: ModuleFiles, symbol_table: SymbolTable, repo_pa
     for _ in range(len(packages) + 1):  # a pass that changes the map resolves at least one more hop
         changed = False
         for module_path in packages:
-            exports = _init_exports(statements[module_path], symbol_table, reexport_map)
+            exports = _init_exports(statements[module_path], modules, symbol_table, reexport_map)
             if exports and exports != reexport_map.get(module_path):
                 reexport_map[module_path] = exports
                 changed = True
@@ -675,20 +694,23 @@ def _build_reexport_map(modules: ModuleFiles, symbol_table: SymbolTable, repo_pa
 
 
 def _init_exports(
-    statements: list[tuple[str, RawImport]], symbol_table: SymbolTable, existing_map: ReExportMap
+    statements: list[tuple[str, RawImport]], modules: ModuleFiles, symbol_table: SymbolTable, existing_map: ReExportMap
 ) -> dict[str, str]:
     """The names an __init__.py's ``from X import name [as alias]`` statements bind, each under the name the package
     binds (the alias, if any), resolved via:
     1. Direct symbol_table lookup (module:name)
     2. Existing reexport_map lookup (for multi-hop chains)
 
-    A later statement binding the same name wins, as it does when the package runs.
+    A later statement binding the same name wins, as it does when the package runs. A constant that a star import may take over is left
+    to ``_module_binding``.
     """
     exports: dict[str, str] = {}
     for resolved, raw in statements:
         for name, alias in raw.imported_names:
             target = symbol_table.get(f"{resolved}:{name}")
-            if target and target.qualified_name:
+            if target and modules.may_be_taken_over(target):
+                exports.pop(alias or name, None)
+            elif target and target.qualified_name:
                 exports[alias or name] = target.qualified_name
             elif resolved in existing_map and name in existing_map[resolved]:
                 exports[alias or name] = existing_map[resolved][name]
@@ -808,11 +830,13 @@ def _build_raw_imports_from_metadata(file_path: str, py_imports: list[dict]) -> 
     """
     results: list[RawImport] = []
     for rec in py_imports:
+        names: list[tuple[str, str | None]] = [(n[0], n[1] if len(n) > 1 else None) for n in rec.get("names", [])]
+        at: list[list[int]] = rec.get("at") or []  # the module, then the names
         results.append(
             RawImport(
                 source_file=file_path,
                 module_path=rec["module_path"],
-                imported_names=[(n[0], n[1] if len(n) > 1 else None) for n in rec.get("names", [])],
+                imported_names=names,
                 import_style=rec.get("style", "import"),
                 is_relative=rec.get("is_relative", False),
                 dot_count=rec.get("dot_count", 0),
@@ -820,6 +844,8 @@ def _build_raw_imports_from_metadata(file_path: str, py_imports: list[dict]) -> 
                 line=rec.get("line", 0),
                 deferred=bool(rec.get("deferred", False)),
                 branch=bool(rec.get("branch", False)),
+                at=at[0] if at else None,
+                names_at={name: [where for each, where in zip(names, at[1:]) if each == name] for name in names},
             )
         )
     return results
@@ -1132,7 +1158,7 @@ def _resolve_import(
         return edges
 
     # from_import or relative: resolve module, then look up each imported name
-    for name, alias in imp.imported_names:
+    for name, alias in dict.fromkeys(imp.imported_names):
         edge = _resolve_imported_name(
             name,
             alias,
@@ -1146,6 +1172,7 @@ def _resolve_import(
             reexports,
         )
         if edge:
+            edge.metadata.update(written_at(imp.places(name, alias)))
             edges.append(edge)
 
     return edges
@@ -1167,7 +1194,10 @@ def _resolve_imported_name(
     # Tier 1: exact match in symbol table
     candidate = f"{resolved_module}:{name}"
     target = symbol_table.get(candidate)
-    if target:
+    if target and not (
+        modules.may_be_taken_over(target)
+        and isinstance(_module_binding(name, target.file_path, modules, symbol_table, repo_path, reexports), Node)
+    ):
         return Edge(
             source_id=source_node_id,
             target_id=target.id,
@@ -1316,10 +1346,9 @@ def _binding(
     if name in scope.imports:
         dots, module, original = scope.imports[name]
         return (yield from _imported_binding(module_file, dots, module, original, modules, symbol_table, reexports))
-    if name in scope.names or name in _MODULE_ATTRIBUTES or _maybe_submodule(name, module_file, repo_path):
-        return True
-    maybe = scope.dynamic
-    for dots, module in reversed(scope.stars):  # the last star import that binds the name wins
+    own = name in scope.names or name in _MODULE_ATTRIBUTES or _maybe_submodule(name, module_file, repo_path)
+    maybe = own or scope.dynamic
+    for dots, module in reversed(scope.after.get(name, ()) if own else scope.stars):  # the last star import that binds the name wins
         source = modules.find(module_file, dots, module)
         there = read_module_scope(repo_path / source) if source is not None else None
         if source is not None and there is not None and not there.gives(name):
@@ -1364,6 +1393,9 @@ def _imported_binding(
     if source_file is None:
         return True  # outside the index: bound to something not followed here
     node = symbol_table.get(f"{source}:{name}")
+    if node is not None and modules.may_be_taken_over(node):
+        other = yield source_file, name
+        return other if isinstance(other, Node) else node
     if node is not None:
         return node
     if f"{source}.{name}" in modules.files:

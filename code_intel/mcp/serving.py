@@ -13,7 +13,7 @@ import math
 from collections.abc import Callable, Container, Iterable, Iterator
 from typing import Any, NamedTuple, TypeVar
 
-from code_intel.constants import CONSTRUCTOR_INIT
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT
 from code_intel.db import GraphStore
 from code_intel.dispatch import Dependent, HeldFits, StoredFits, called_through
 from code_intel.graph import places_at
@@ -27,6 +27,7 @@ Row = list[Any]
 _T = TypeVar("_T")
 _ID, _NAME, _KIND, _PATH, _LINE = range(5)
 _TEST, _REPO, METADATA = 13, 15, 16
+QUALIFIED_NAME = 9
 DECORATORS = 10
 
 
@@ -122,7 +123,8 @@ class ServingGraph:
         fits = (kinds == self.types.index("IMPLEMENTS")).nonzero()[0] if "IMPLEMENTS" in self.types else ()
         links = [(self.ids[starts[i]], self.ids[ends[i]], None if math.isnan(confidence[i]) else float(confidence[i])) for i in fits]
         methods = sorted({i for link in links for i in link[:2]})
-        self.fits = HeldFits(StoredFits(db).marks(methods) if methods else {}, links)
+        marks, others = StoredFits(db).marked(methods) if methods else ({}, frozenset())
+        self.fits = HeldFits(marks, links, others)
 
     def _row(self, index: int) -> Row:
         # The starting symbol of a query may have been reached as a neighbour
@@ -187,13 +189,20 @@ class ServingGraph:
         return self._row(index) if index is not None else None
 
     def named(self, name: str):
-        """The ids of the nodes named exactly ``name``, Files left out, sorted. Name resolution uses this
+        """The ids of the nodes named exactly ``name``, Files and `ASIDE_KINDS` left out, sorted. Name resolution uses this
         only when it has no symbol index: no search index was loaded, or neither symbols.json nor graph.pickle could be
         read."""
+        return [node_id for node_id, kind in self._called(name) if kind not in {"File", *ASIDE_KINDS}]
+
+    def fields(self, name: str) -> list[str]:
+        """The same for the nodes of `ASIDE_KINDS`, which no symbol index has."""
+        return [node_id for node_id, kind in self._called(name) if kind in ASIDE_KINDS]
+
+    def _called(self, name: str) -> list[tuple[str, str]]:
         import pyarrow.compute as pc
 
         matches = pc.indices_nonzero(pc.equal(self.columns[_NAME], name)).to_pylist()
-        return sorted(self.ids[i] for i in matches if self._row(i)[_KIND] != "File")
+        return sorted((self.ids[i], self._row(i)[_KIND]) for i in matches)
 
     def processes(self, ids):
         """For each of ``ids`` that is a step of a process, the names of its processes: from the stored process-name map
@@ -238,12 +247,12 @@ class ServingGraph:
         return callers, callees, n_callers, n_callees
 
     def relations(self, sid, scope):
-        """The node's outgoing edges other than CALLS, grouped by edge type, the types in alphabetical order; scope as
+        """The node's outgoing edges other than CALLS and `ASIDE_EDGES`, grouped by edge type, the types in alphabetical order; scope as
         in :meth:`calls`. Each target is ``{id, name, kind, file_path, rel_type, metadata}``, with the target node's
         metadata; within a type, by path, known lines before unknown, line, then id."""
         result: dict[str, list] = {}
         for n, kind, *_ in sorted(self._edges(sid, self.outgoing, project=self._row), key=lambda x: (x[1], *_location(x[0]))):
-            if kind != "CALLS" and (scope not in SCOPE_VALUES or n[_REPO] == scope):
+            if kind != "CALLS" and kind not in ASIDE_EDGES and (scope not in SCOPE_VALUES or n[_REPO] == scope):
                 result.setdefault(kind, []).append(
                     {"id": n[0], "name": n[1], "kind": n[2], "file_path": n[3], "rel_type": kind, "metadata": n[METADATA]}
                 )
