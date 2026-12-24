@@ -17,9 +17,9 @@ from typing import TYPE_CHECKING
 from pipeline.languages.engine import Grammar, text
 from pipeline.languages.go_build import build_condition, build_rank, head_of
 from pipeline.languages.go_modules import OtherModules, module_path, oldest_go, read_mod_file
-from pipeline.languages.go_parse import in_scope, parse_go, part
+from pipeline.languages.go_parse import in_scope, parse_go, part, type_param_nodes
 from pipeline.languages.go_std import std_declarations, std_fields, std_name
-from pipeline.languages.go_types import ERROR_METHODS, GO_BASIC_TYPES, TYPE_ALIASES, type_param_nodes
+from pipeline.languages.go_types import ERROR_METHODS, GO_BASIC_TYPES, TYPE_ALIASES
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -253,7 +253,7 @@ class _File:
 
     def _function(self, function: Node) -> Meaning:
         """What a function takes and gives, without the names it has for them: two that differ in these alone are used alike."""
-        own = {text(name, self.source): f"${i}" for i, (name, _constraint) in enumerate(type_param_nodes(function))}
+        own = {text(name, self.source): f"${i}" for i, (name, _constraint) in enumerate(type_param_nodes(function, self.source))}
         declared = function.child_by_field_name("type_parameters")
         bounds = [
             part(d, "type") for d in (declared.named_children if declared is not None else ()) for _name in d.children_by_field_name("name")
