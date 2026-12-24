@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import NotRequired, TypedDict
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, add_places
 from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_files import frontend_files
@@ -67,6 +67,7 @@ def resolve_ts_imports(
 
 class _Specifier(TypedDict):
     name: str
+    at: NotRequired[list[int]]  # where it is written: [line, column]
     type_only: NotRequired[bool]
     default: NotRequired[bool]  # ``import Home from './x'``: the name is this file's own
 
@@ -74,6 +75,7 @@ class _Specifier(TypedDict):
 class _Import(TypedDict):
     source: str
     whole: NotRequired[bool]  # used other than by the names of its exports
+    at: NotRequired[list[int]]  # where the module is written
     type_only: NotRequired[bool]
     specifiers: NotRequired[list[_Specifier]]
     reexport: NotRequired[bool]
@@ -135,11 +137,13 @@ def _link_imports(
         if resolved.guess:
             marks["guess"] = True
         metadata = {"resolution_method": resolved.how, "source_specifier": specifier, **marks}
+        destination = f"{target}:{Path(target).name}:File"
+        edge = Edge(source, destination, EdgeType.IMPORTS, confidence, metadata | ({"call_at": item["at"]} if "at" in item else {}))
         if target not in seen:
-            destination = f"{target}:{Path(target).name}:File"
-            seen[target] = Edge(source, destination, EdgeType.IMPORTS, confidence, dict(metadata))
-            graph.add_edge(seen[target])
+            seen[target] = edge
+            graph.add_edge(edge)
         else:
+            add_places(seen[target], edge)
             seen[target].confidence = max(seen[target].confidence, confidence)  # one sure way to a file is enough
             # What another import of the same file uses can still have come by a guess.
             seen[target].metadata.update({mark: True for mark in ("reexport", "guess") if mark in marks})
@@ -153,7 +157,8 @@ def _link_imports(
                 continue
             is_type = spec.get("type_only", False) or item.get("type_only", False)
             kind = EdgeType.USES_TYPE if is_type else EdgeType.IMPORTS
-            graph.add_edge(Edge(source, symbol, kind, confidence, {"import_style": "named", **metadata}))
+            place = {"call_at": spec["at"]} if "at" in spec else {}
+            graph.add_edge(Edge(source, symbol, kind, confidence, {"import_style": "named", **metadata, **place}))
             if not is_type:
                 used.add(symbol)
     kept = {key: held for key, held in (node.metadata or {}).items() if key != "dead_code_refs"}

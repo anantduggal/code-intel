@@ -82,6 +82,12 @@ def joined_places(places: Iterable[SurePlace], below: float = CONFIDENT) -> list
     return [[*at, surest[at]] if surest[at] < below else [at[0]] if at[1] is None else [*at] for at in in_text]
 
 
+def add_places(kept: Edge, other: Edge) -> None:
+    """*kept* stands for *other*, too, a link between the same two that is not written: each place as sure as its own link."""
+    where = [at for edge in (kept, other) for at in sure_places(edge.confidence, places_of(edge.metadata))]
+    kept.metadata["places"] = joined_places(where, below=max(kept.confidence, other.confidence))
+
+
 def places_at(confidence: float | None, metadata: str | Mapping[str, Any] | None) -> list[Place]:
     """The places of one stored link for an answer."""
     return joined_places(sure_places(confidence, places_of(json.loads(metadata) if isinstance(metadata, str) else metadata)))

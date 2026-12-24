@@ -72,7 +72,7 @@ from pipeline.py_imports import (
     records,
     typing_name,
 )
-from pipeline.source import read_source
+from pipeline.source import Places, read_source
 from pipeline.symbol_table import SymbolTable
 
 logger = logging.getLogger(__name__)
@@ -1283,11 +1283,11 @@ def _extract_calls_from_file(
             if raw.call_type == "attribute" and raw.receiver_hint is None:
                 raw.receiver_hint = module_hints.get(raw.receiver or "")
 
-    lines = None if source.isascii() else source.split(b"\n")
+    places = Places(source)
     for raw in calls:
         if (place := raw.written or raw.at) is not None:
-            line, column = place
-            raw.call_at = (line, column if lines is None else len(lines[line - 1][:column].decode("utf-8", errors="replace")))
+            line, column = places.at(place[0] - 1, place[1])
+            raw.call_at = (line, column)
     return calls
 
 

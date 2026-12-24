@@ -95,16 +95,15 @@ def test_a_class_with_what_calls_its_methods_and_who_names_it(shop: Path) -> Non
 5. ship [use.py:4] (Function), calls `send`
    5 | return m.send()
 
-2 refer to it in other ways: 2 import it
+3 refer to it in other ways: 2 import it, 1 uses it as a type
 - about.py [about.py] (File), imports it
    1 | from lib import Mail
 - use.py [use.py] (File), imports it
    1 | from lib import Mail, price
+- ship [use.py:4] (Function), uses it as a type
+   4 | def ship(m: Mail):
 
 For the lines that name one of its methods ask with that method.
-
-1 more line of code names `Mail`, and no link says what is meant there:
-- use.py:4 in ship | def ship(m: Mail):
 
 Every line in the project's files that names `Mail`, as they are now, is above or counted here: a text search finds no more. \
 A use under another name is not in the text."""

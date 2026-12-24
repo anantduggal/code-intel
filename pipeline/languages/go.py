@@ -94,7 +94,7 @@ from pipeline.languages.go_types import (
     type_key,
     type_param_nodes,
 )
-from pipeline.source import read_source
+from pipeline.source import Places, read_source, written_at
 from pipeline.symbol_table import SymbolTable
 
 if TYPE_CHECKING:
@@ -267,6 +267,7 @@ class GoFile:
     imports: dict[str, str] = field(default_factory=dict)  # alias -> import path
     either: dict[str, list[str]] = field(default_factory=dict)  # a name that one of several imports may have -> their paths
     dot_imports: list[str] = field(default_factory=list)
+    imports_at: dict[tuple[str, str], list[list[int]]] = field(default_factory=dict)  # (key in imports or ".", path) -> each place of the path
     dots: dict[str, str] = field(default_factory=dict)  # name that one of them brings -> its import path
     unlisted: str = ""  # those whose names are not all known
     declares: Set[str] = frozenset()  # the names of its own package; read only beside a dot import
@@ -535,6 +536,7 @@ class GoPlugin(BaseLanguagePlugin):
                     condition=condition, release=release)
         self._files[path] = gf
         gf.mark(fnode)
+        places = Places(source)
         seen_ids: Counter[str] = Counter()
 
         def add(node: Node, parent_id: str) -> str:
@@ -556,7 +558,7 @@ class GoPlugin(BaseLanguagePlugin):
 
         for _pattern, caps in self._grammar.matches(root):
             if "import" in caps:
-                self._add_import(gf, caps, source)
+                self._add_import(gf, caps, source, places)
             elif "definition.function" in caps:
                 decl, name = caps["definition.function"][0], text(caps["name"][0], source)
                 node = Node(id=f"{path}:{name}:{NodeKind.FUNCTION}", name=name, kind=NodeKind.FUNCTION, file_path=path,
@@ -665,18 +667,19 @@ class GoPlugin(BaseLanguagePlugin):
             elif child.type in ("var_declaration", "const_declaration"):
                 self._add_vars(child, source, gf, partial(add_member, file_id=fnode.id))
 
-    def _add_import(self, gf: GoFile, caps, source: bytes) -> None:
+    def _add_import(self, gf: GoFile, caps, source: bytes, places: Places) -> None:
         path = text(caps["import.path"][0], source).strip('"`')
         alias_nodes = caps.get("import.alias")
         alias = text(alias_nodes[0], source) if alias_nodes else None
+        key = f"_:{path}" if alias == "_" else alias or self._name_of(path) or f":{path}"
+        gf.imports_at.setdefault((key, path), []).append(places.of(caps["import.path"][0]))
         if alias == "_":
-            gf.imports.setdefault(f"_:{path}", path)
+            gf.imports.setdefault(key, path)
         elif alias == ".":
             self._add_dot_import(gf, path, source)
         else:
-            name = alias or self._name_of(path)
-            gf.imports[name or f":{path}"] = path
-            for may_be in self._may_be.get(path, ()) if name is None else ():
+            gf.imports[key] = path
+            for may_be in self._may_be.get(path, ()) if key.startswith(":") else ():
                 gf.either.setdefault(may_be, []).append(path)
                 gf.imports[may_be] = "|".join(sorted(gf.either[may_be]))
 
@@ -1061,7 +1064,7 @@ class GoPlugin(BaseLanguagePlugin):
                 if alias in gf.either:  # the link stands under the path alone
                     continue
                 target = self._packages.get(ipath)
-                meta = {"import_path": ipath, "alias": alias.split(":", 1)[0], "language": "go"}
+                meta = {"import_path": ipath, "alias": alias.split(":", 1)[0], "language": "go", **written_at(gf.imports_at[alias, ipath])}
                 if target is not None:
                     for tf in target.files:
                         if not tf.endswith("_test.go"):

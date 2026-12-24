@@ -23,7 +23,7 @@ from pipeline.py_declared_types import class_attr_types, name_text, names_set_by
 from pipeline.py_imports import typing_name
 from pipeline.py_recover import Gap, recovered
 from pipeline.repo_files import noted
-from pipeline.source import read_source
+from pipeline.source import Places, read_source
 from pipeline.symbol_table import SymbolTable
 
 PY_LANGUAGE = Language(tree_sitter_python.language())
@@ -83,7 +83,7 @@ def parse_repo(
         for edge in defines_edges:
             graph.add_edge(edge)
 
-        _note_file(node, _extract_import_metadata(tree, file_path), gaps)
+        _note_file(node, _extract_import_metadata(tree, Places(read_source(repo_path / file_path))), gaps)
 
     return graph, symbol_table
 
@@ -217,7 +217,7 @@ def _extract_symbols(
     edges: list[Edge] = []
     file_node_id = f"{file_path}:{Path(file_path).name}:File"
     constants: dict[str, Node] = {}
-    imports = functools.cache(lambda: _extract_import_metadata(tree, file_path))
+    imports = functools.cache(lambda: _extract_import_metadata(tree, Places(source)))
     others, imported = other_names(tree.root_node, lambda written: typing_name(imports(), written))
 
     for child, top_level in scope_statements(tree.root_node):
@@ -665,7 +665,7 @@ def _extract_class_metadata(
 # ---------------------------------------------------------------------------
 
 
-def _extract_import_metadata(tree: Tree, file_path: str) -> list[dict[str, Any]]:
+def _extract_import_metadata(tree: Tree, places: Places) -> list[dict[str, Any]]:
     """Extract import statements from a parsed tree as serializable dicts.
 
     Called during parse_repo() to store import data on File node metadata,
@@ -679,7 +679,7 @@ def _extract_import_metadata(tree: Tree, file_path: str) -> list[dict[str, Any]]
     the latter are marked ``"deferred": True`` (bound only when the body runs).
     """
     imports: list[dict[str, Any]] = []
-    _collect_import_metadata(tree.root_node, file_path, imports, deferred=False)
+    _collect_import_metadata(tree.root_node, places, imports, deferred=False)
     return imports
 
 
@@ -691,20 +691,20 @@ _IMPORT_CONTAINERS = frozenset({
 })
 
 
-def _collect_import_metadata(node: Any, file_path: str, out: list[dict[str, Any]], deferred: bool, branch: bool = False) -> None:
+def _collect_import_metadata(node: Any, places: Places, out: list[dict[str, Any]], deferred: bool, branch: bool = False) -> None:
     for child in node.children:
         if child.type == "import_statement":
-            recs = _parse_import_stmt_meta(child, file_path)
+            recs = _parse_import_stmt_meta(child, places)
         elif child.type == "import_from_statement":
-            rec = _parse_from_import_stmt_meta(child, file_path)
+            rec = _parse_from_import_stmt_meta(child, places)
             recs = [rec] if rec is not None else []
         elif child.type in ("function_definition", "class_definition"):
             body = child.child_by_field_name("body")
             if body is not None:
-                _collect_import_metadata(body, file_path, out, deferred=True)
+                _collect_import_metadata(body, places, out, deferred=True)
             continue
         elif child.type in _IMPORT_CONTAINERS:
-            _collect_import_metadata(child, file_path, out, deferred, branch=True)
+            _collect_import_metadata(child, places, out, deferred, branch=True)
             continue
         else:
             continue
@@ -716,7 +716,7 @@ def _collect_import_metadata(node: Any, file_path: str, out: list[dict[str, Any]
             out.append(rec)
 
 
-def _parse_import_stmt_meta(node: Any, file_path: str) -> list[dict[str, Any]]:
+def _parse_import_stmt_meta(node: Any, places: Places) -> list[dict[str, Any]]:
     """Parse ``import X``, ``import X.Y.Z``, ``import X as Y`` into metadata dicts."""
     results: list[dict[str, Any]] = []
     line = node.start_point[0] + 1
@@ -731,6 +731,7 @@ def _parse_import_stmt_meta(node: Any, file_path: str) -> list[dict[str, Any]]:
                 "dot_count": 0,
                 "is_star": False,
                 "line": line,
+                "at": [places.of(child)],
             })
         elif child.type == "aliased_import":
             dotted = None
@@ -749,21 +750,24 @@ def _parse_import_stmt_meta(node: Any, file_path: str) -> list[dict[str, Any]]:
                     "dot_count": 0,
                     "is_star": False,
                     "line": line,
+                    "at": [places.of(child)] * 2,
                 })
     return results
 
 
-def _parse_from_import_stmt_meta(node: Any, file_path: str) -> dict[str, Any] | None:
+def _parse_from_import_stmt_meta(node: Any, places: Places) -> dict[str, Any] | None:
     """Parse ``from X import Y, Z`` into a metadata dict."""
     line = node.start_point[0] + 1
     module_path = ""
     is_relative = False
     dot_count = 0
     names: list[list[str | None]] = []
+    at: list[list[int]] = []  # the module, then the names
     module_found = False
 
     for child in node.named_children:
         if child.type == "relative_import":
+            at.append(places.of(child))
             is_relative = True
             for sub in child.children:
                 if sub.type == "import_prefix":
@@ -772,11 +776,13 @@ def _parse_from_import_stmt_meta(node: Any, file_path: str) -> dict[str, Any] | 
                     module_path = sub.text.decode("utf-8", errors="replace")
             module_found = True
         elif child.type == "dotted_name" and not module_found:
+            at.append(places.of(child))
             module_path = child.text.decode("utf-8", errors="replace")
             module_found = True
         elif child.type == "dotted_name" and module_found:
             name = child.text.decode("utf-8", errors="replace")
             names.append([name, None])
+            at.append(places.of(child))
         elif child.type == "aliased_import":
             original = None
             alias = None
@@ -787,6 +793,7 @@ def _parse_from_import_stmt_meta(node: Any, file_path: str) -> dict[str, Any] | 
                     alias = sub.text.decode("utf-8", errors="replace")
             if original:
                 names.append([original, alias])
+                at.append(places.of(child))
         elif child.type == "wildcard_import":
             return {
                 "module_path": module_path,
@@ -796,6 +803,7 @@ def _parse_from_import_stmt_meta(node: Any, file_path: str) -> dict[str, Any] | 
                 "dot_count": dot_count,
                 "is_star": True,
                 "line": line,
+                "at": at,
             }
 
     if not module_found and not is_relative:
@@ -809,4 +817,5 @@ def _parse_from_import_stmt_meta(node: Any, file_path: str) -> dict[str, Any] | 
         "dot_count": dot_count,
         "is_star": False,
         "line": line,
+        "at": at,
     }
