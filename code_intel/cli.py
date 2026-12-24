@@ -40,11 +40,12 @@ from click.core import ParameterSource
 from code_intel.commands import cli
 from code_intel.extras import has_extra
 from code_intel.freshness.ask import up_to_date
-from code_intel.freshness.current import inputs_digest, matching_revision
+from code_intel.freshness.current import inputs_digest, matching_revision, mounts
 from code_intel.freshness.options import BuildOptions
 from code_intel.freshness.refresh import refresh
 from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, graph_dir, resolve_graph, state_of
 from code_intel.freshness.status import record_update
+from code_intel.freshness.unreadable import as_noted, keep_texts, read_as_before
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
 from code_intel.repo_config import find_config
@@ -363,7 +364,7 @@ def _stored_graph_serves(
     instead of a build.
     """
     started = time.perf_counter()
-    left: set[str] | None = set() if for_a_question else None
+    left: dict[str, str] | None = {} if for_a_question else None
     match = matching_revision(repo_path, store.reuse_order(), frontend, exclude, exclude_file, config, no_language, initial, left=left)
     if match is None:
         return None
@@ -424,6 +425,8 @@ def _build_into(
     except ConfigError as exc:
         _fail(str(exc))
     noted().scanner = scan.scanner
+    if for_a_question:
+        read_as_before(Path(db).parent, scan.scanner, mounts(scan, repo_path))
     plugins = load_plugins()
     disabled = _disabled_languages(plugins, no_language, scan)
     if len(scan.config.repos) > 1:  # [[repos]]: --repo names the folder that holds the config, not a repository
@@ -730,7 +733,8 @@ def _build_into(
     manifest_out.checkers, manifest_out.unanswered = checker.answered(graph), checker.unanswered(graph)
     manifest_out.inputs_digest = digest
     manifest_out.looked_for = noted()
-    manifest_out.read_files = source_states(scan, repo_path, frontend_root, ts.real_paths, noted())
+    manifest_out.read_files = as_noted(source_states(scan, repo_path, frontend_root, ts.real_paths, noted()), {"": repo_path})
+    keep_texts(output_dir, manifest_out.read_files, {"": repo_path})
     manifest_out.ts_at_real_paths = ts.real_paths
     manifest_out.excluded = scan.excluded()
     manifest_out.save(output_dir)
