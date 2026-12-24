@@ -527,8 +527,10 @@ def _load(path: Path, repo: Path) -> _Kept | None:
     try:
         with path.open("rb") as f:
             kept = _Kept(*GraphReader(f).load())
-        RepoReads.from_json(kept.asked), frozenset(kept.files or ()), frozenset(kept.languages)  # one of another form ends here
-        if isinstance(kept.graph, KnowledgeGraph):
+        # one of another form ends here; notes that do not come back as they are would say that nothing was asked for
+        as_we_write_them = RepoReads.from_json(kept.asked).to_json() == kept.asked
+        frozenset(kept.files or ()), frozenset(kept.languages)
+        if isinstance(kept.graph, KnowledgeGraph) and as_we_write_them:
             if _has_a_limit(repo, path.parent):
                 with contextlib.suppress(OSError):  # a folder that can only be read
                     os.utime(path)  # by which the graphs used last are known

@@ -118,7 +118,18 @@ def test_files_that_git_writes_otherwise_are_read_from_the_folder(git_repo, tmp_
 
 
 @pytest.mark.parametrize(
-    "other", [{"asked": 5}, {"asked": {"links": 5}}, {"files": 5}, {"files": [[]]}, {"languages": None}, {"languages": [[]]}], ids=str
+    "other",
+    [
+        {"asked": 5},
+        {"asked": {"names": 5}},
+        {"asked": {"names": ["tsconfig.json"]}},
+        {"asked": {"links": 5}},
+        {"files": 5},
+        {"files": [[]]},
+        {"languages": None},
+        {"languages": [[]]},
+    ],
+    ids=str,
 )
 def test_a_cache_of_another_form_is_built_anew(git_repo, tmp_path, other):
     """It lies in the repository, which may bring one of its own."""
