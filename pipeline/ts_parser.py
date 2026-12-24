@@ -26,6 +26,7 @@ from pipeline.source import Places, read_source
 from pipeline.symbol_names import DefinitionIds, by_turn
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_components import Code, code_of
+from pipeline.ts_fields import fields_of
 from pipeline.ts_file_walker import _TS_EXTENSIONS, TS_ONLY_EXTENSIONS
 from pipeline.ts_files import frontend_files
 from pipeline.ts_recover import parse_ts
@@ -269,6 +270,8 @@ def parse_ts_repo(
         facts = {"name_reads": names_read(tree, source, own, found), "shared_lines": shared_lines(tree.root_node), "script": parsed.code is None and is_script(tree.root_node)}
         kept = {key: held for key, held in (node.metadata or {}).items() if key not in facts}
         node.metadata = {**kept, **{key: held for key, held in facts.items() if held or key == "name_reads"}}
+        for field in fields_of(tree, file_path, symbol_nodes, typed=parsed.typed):
+            graph.add_node(field)
         if parsed.code is not None:
             component = _component(file_path, parsed.code)
             symbol_nodes.append(component)

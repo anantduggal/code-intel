@@ -137,8 +137,6 @@ def test_neither_does_the_hook_of_a_grep(project: tuple[Repo, Path], monkeypatch
 def test_a_question_goes_nowhere_in_a_clone_that_was_made_without_its_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, without: str
 ) -> None:
-    # The second form is given the folder of the first, and its commits have the same names when they fall into the same second
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     far, near, asked, pack = Repo(tmp_path / "far"), tmp_path / "near", tmp_path / "asked", tmp_path / "pack"
 
     def save(number: int) -> None:

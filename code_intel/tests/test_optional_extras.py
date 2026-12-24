@@ -261,7 +261,7 @@ def test_imports_and_help_without_vendor_sdks(tmp_path: Path) -> None:
     out = _run_blocked(
         """
         import json
-        import code_intel.cli, code_intel.explorer.app, code_intel.mcp.server
+        import code_intel.cli, code_intel.explorer.app, code_intel.mcp.stdio_server
         import code_intel.synthesis.synthesizer, code_intel.synthesis.store
         import code_intel.intent.store, code_intel.intent.notion_enricher, code_intel.intent.linear_enricher
         import search.embeddings, search.hybrid

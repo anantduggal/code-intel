@@ -162,7 +162,8 @@ def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
     if not d["callers"]:
         none = "Nobody in the graph sets or reads it" if is_field else "No callers in the graph"
         out.line(f"{none} (dynamic dispatch and callers outside this repo are not tracked).", style="dim")
-    _dependents(out, s, f"{d['count']} {'set or read it' if is_field else 'callers'}", ("user" if is_field else "caller", "calls"), d["callers"], limit)
+    title = f"{d['count']} {'set or read it' if is_field else 'callers'}" + (f", {d['may_call']} of them only may call it" if d["may_call"] else "")
+    _dependents(out, s, title, ("user" if is_field else "caller", "calls"), d["callers"], limit)
     referring = len({r["id"] for r in d["references"]})
     _dependents(out, s, f"{referring} refer to it in other ways", ("symbol", "refers to"), d["references"], limit)
 
@@ -179,6 +180,9 @@ def _dependents(out: Out, s: dict[str, Any], title: str, ends: tuple[str, str], 
          for r in shown],
         styles=["dim" if r.get("is_test") else None for r in shown], more=len(rows) - len(shown),
     )
+    for r in shown:
+        if r.get("why"):
+            out.line(f"{label(r)} may call {r['target']}: {r['why']}", style="dim")
 
 
 def render_where(out: Out, d: dict[str, Any]) -> None:

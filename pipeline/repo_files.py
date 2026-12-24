@@ -191,6 +191,18 @@ def named(root: Path, name: str) -> list[Path]:
     return files_named(name, root)
 
 
+def ending_with(root: Path, *endings: str) -> list[Path]:
+    """The files with one of these endings anywhere under *root*, without those that git ignores; none outside a repository.
+    Each is read with the functions below."""
+    look_for(endings=endings)
+    scanner = noted().scanner
+    try:
+        listed = scanner.files(root) if scanner is not None else tracked_files(root)
+    except (subprocess.CalledProcessError, OSError):
+        return []
+    return [root / path for path in listed if path.endswith(endings)]
+
+
 def look_for_listed(root: Path, *names: str) -> None:
     """As :func:`look_for`, by a stage that has just listed the folders on disk. A file that an earlier stage read, or that
     was there when the build began, may be gone by now: the list does not say so, and the stage works without it."""

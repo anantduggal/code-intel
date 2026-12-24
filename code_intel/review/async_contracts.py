@@ -60,9 +60,9 @@ def _imports(nodes: Iterable[ast.AST]) -> dict[str, str]:
                 top = item.name.partition(".")[0]
                 names[item.asname or top] = item.name if item.asname else top
         elif isinstance(node, ast.ImportFrom):
-            module = "." * node.level + (node.module or "")
+            module = "." * node.level + (f"{node.module}." if node.module else "")
             for item in node.names:
-                names[item.asname or item.name] = f"{module}.{item.name}"
+                names[item.asname or item.name] = f"{module}{item.name}"
     return names
 
 

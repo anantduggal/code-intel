@@ -9,10 +9,11 @@
 | Level | Graph content |
 |---|---|
 | L1 symbols | One File node per source file. Functions (declarations, function expressions, generators, arrows, including ones wrapped in `as` / `satisfies`), classes (abstract too) and their methods, components, hooks, interfaces, type aliases, enums, and exported constants. Also functions and classes inside a function (`outer.inner`), functions written in the object a function returns (`make.save`), class fields that hold a function, and the methods that an interface or an abstract class declares. Each has line spans and `is_test`. |
-| L2 imports | IMPORTS through relative paths, `paths` / `baseUrl` of the nearest `tsconfig.json` or `jsconfig.json` (JSONC, with relative `extends` and `references` followed), `imports` of `package.json`, and packages of the same repository (`pnpm-workspace.yaml`, `workspaces` in `package.json`, `file:` and `link:`). `export … from`, `import('./m')` and `require('./m')` link files too. |
+| L2 imports | IMPORTS through relative paths, `paths` / `baseUrl` of the nearest `tsconfig.json` or `jsconfig.json` (JSONC, with relative `extends` and `references` followed), `imports` of `package.json`, the names that SvelteKit and Nuxt give (`$lib`, `~`, `@`, `~~`, `#shared`, `#server`, and their `alias`), also before the framework has written its own tsconfig, and packages of the same repository (`pnpm-workspace.yaml`, `workspaces` in `package.json`, `file:` and `link:`). `export … from`, `import('./m')` and `require('./m')` link files too. |
 | L3 calls | CALLS from inside function, method and arrow bodies (and from top-level code, owned by the File). RENDERS for JSX tags, and USES_HOOK for `useX()` calls in a component or a hook. Each edge records `resolution_tier`, `call_line`, `call_at` (the line and column, in characters, of the name that is called) and `call_kind` (`call`, `new`, `super`, `jsx`, `possible`). |
 | L3 values | REFERENCES from what reads a module-level constant to the constant, and from the constant to the function that built its value (`const api = make()`, with `built_by`). They are no calls, but `impact` can follow them. |
 | L4 bases | EXTENDS and IMPLEMENTS from a class or interface to each class, interface or type of the project that its head names, also through imports, other names and `export *`. IMPLEMENTS from each method to every one whose place it takes, over several steps too, also when a class inherits the method that an interface asks for (`class Taken extends Plain implements Router`). A method that others take the place of has the mark `metadata.dispatches`: a call of it may run each of them, and `callers`, `impact` and `trace` name such a caller as possible, through that method. A base from an installed package, or one that a call makes (`extends mixed(Base)`), has none. |
+| L4 fields | A Field for each property of a class, an interface or an object type, each member of an enum and each key of a validator's object, with its written type and default. READS from whatever reads one, WRITES from whatever sets one, with every line and each value that is written. They are found by the type of the object, never by the name alone. |
 
 ## Vue and Svelte components
 
@@ -44,6 +45,8 @@ A call links only to the definition its name binds to. Nothing is matched by nam
   returns an object literal gives that object: after `const api = make()`, `api.save()` is a call of `make.save`. The
   same holds for an object in a variable: `book.seal()` calls the `seal` written in `const book = { seal() {…} }`. When
   the file writes to `book.seal` later, the link is only `possible`.
+- **`instanceof` says the class** where the code runs only if the check holds: the true side of `if`, `? :`, `&&` and a loop, the other
+  side of a negated check, and the rest of a block after a negated one that leaves it. A new value ends it.
 - **Tiers:** `same_file` (confidence 1.0), `import_resolved` (1.0), `receiver_method` (0.8). Where only the type
   checker could choose, for example between two overloads, each candidate gets a `possible` link (0.5) and none a
   certain one. There is no class-hierarchy fan-out: a call on a base type links to the base method, and `impact`

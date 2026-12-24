@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from code_intel.constants import USED_ON_VALUE
 from code_intel.tests.graph_fixture import build_python_graph, call_edge, call_pairs
 
 BOX = "class Box:\n    def get_row(self):\n        return 1\n\n\nDOUBLE: Box = Box()\nplain = Box()\n"
@@ -55,7 +56,9 @@ def test_a_value_reached_through_its_module_keeps_its_type(tmp_path: Path) -> No
 
 def test_a_parameter_named_like_an_import_hides_it(tmp_path: Path) -> None:
     files = {"shop/use.py": "from shop.box import DOUBLE\n\n\ndef draw(DOUBLE):\n    return DOUBLE.get_row()\n"}
-    assert GET_ROW not in _callees(tmp_path, files, "shop/use.py:draw:Function")
+    graph = build_python_graph(tmp_path, {"shop/__init__.py": "", "shop/box.py": BOX, **files}, dead_code=False)
+    edge = call_edge(graph, "shop/use.py:draw:Function", GET_ROW)
+    assert edge is not None and edge.metadata["resolution_tier"] == USED_ON_VALUE  # it may be anything with ``get_row``
 
 
 def test_an_incremental_build_follows_a_value_whose_class_moves_to_another_file(tmp_path: Path) -> None:

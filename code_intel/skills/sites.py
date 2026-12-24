@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, NodeKind
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import Place, places_at
@@ -440,8 +440,10 @@ class _Edges:
         rows = adapter.query(
             f"SELECT a.id, a.file_path, r.metadata, r.confidence, r.type, b.id, b.name, a.is_test FROM {LINKS} "
             # The symbols first: asked of the two ends of a link in one condition, SQLite walks through every link there is.
-            f"WHERE r.target IN (SELECT num FROM CodeNode WHERE name {among('names')}) AND r.type {among('types')} ORDER BY a.id, r.type",
-            {"names": list(by_name), "types": [*DEPENDENT_EDGES, *ASIDE_EDGES]},
+            f"WHERE r.target IN (SELECT num FROM CodeNode WHERE name {among('names')}) AND r.type {among('types')} "
+            # What a value can be by its use alone settles no line: the reader decides what it is.
+            "AND coalesce(json_extract(r.metadata, '$.resolution_tier'), '') <> :guess ORDER BY a.id, r.type",
+            {"names": list(by_name), "types": [*DEPENDENT_EDGES, *ASIDE_EDGES], "guess": USED_ON_VALUE},
         )
         for caller, graph_file, meta, confidence, edge_type, callee, name, is_test in rows:
             user = GraphOnly(caller, mounts.to_text(graph_file or ""), None, edge_type, bool(is_test))

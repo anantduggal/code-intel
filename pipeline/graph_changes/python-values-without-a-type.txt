@@ -1,0 +1,2 @@
+A call on a value that nothing gives a type leads to each class that has everything the code uses on it (CALLS, tier used_on_value, 0.6).
+A class keeps the names of its attributes without a known type (attr_names), a file its open values (open_values).

@@ -1,0 +1,1 @@
+Links from Go code to fields, constants, variables and types say the column of each place (`places`, `call_at`).

@@ -357,6 +357,10 @@ class _Head:
         return self.side.files()
 
     @cached_property
+    def _decorators(self) -> Decorators:
+        return Decorators(self)
+
+    @cached_property
     def _lazy(self) -> bool:
         """The project runs on Python 3.14 and later alone, which reads an annotation only when something asks for it."""
         try:
@@ -729,7 +733,7 @@ class _Head:
         if said is None:
             return True
         there, node = said
-        stands = Decorators(self).stands(there, node, there.place[id(node)])
+        stands = self._decorators.stands(there, node, there.place[id(node)])
         return None if stands is None else stands is Stands.CLASS
 
     def is_library(self, module: Module, node: ast.expr, at: Place) -> bool:
@@ -940,8 +944,13 @@ class _Head:
         written = module.origin(annotation, at) or ""
         if _builtin_class(written) or written == _OPTIONS:
             return _Thing("external", _OPTIONS) if written == _OPTIONS else _EXTERNAL
-        named = self.type_of(module, _read_later(annotation), at)
-        return _Thing("instance", named.id) if named is not None and named.what == "class" else None
+        named = self.class_named(module, annotation, at)
+        return _Thing("instance", named) if named is not None else None
+
+    def class_named(self, module: Module, name: ast.expr, at: Place) -> str | None:
+        """The id of the class of the project that a name in an annotation stands for."""
+        named = self.type_of(module, _read_later(name), at)
+        return named.id if named is not None and named.what == "class" else None
 
     # -- classes
 

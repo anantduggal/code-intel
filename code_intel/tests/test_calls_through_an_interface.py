@@ -142,7 +142,7 @@ def test_the_answers_name_the_interface(store):
     assert re.search(r"- `main`:\d+ -- likely affected \(2 hops via `Named` \[a.go:\d+\], possible\)", told)
     assert "`Direct`" in (told := format_impact_answer(DISK, store)) and "direct caller, possible" not in told.partition("`Direct`")[2][:60]
     assert "Callers of" in (text := format_callers(TAPE, store)) and "possible, through Store.Load" in text
-    assert ": 3\n" in text
+    assert ": 3, 3 of them only may call it\n" in text
 
 
 def test_an_answer_cut_at_the_limit_says_that_callers_are_beyond(store):

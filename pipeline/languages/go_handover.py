@@ -214,6 +214,8 @@ class Handover:
             return
         converted = self.w.conversion(fn)
         if converted is not None:
+            for value in args:
+                self.w.uses.converted(value, converted[0], user)
             return self._values(args, converted, user)
         if fn.type == "identifier" and self.w.is_builtin(fn):
             name = text(fn, self.w.src)
@@ -235,7 +237,9 @@ class Handover:
             types = _items(written.child_by_field_name("type_arguments"))
             self._arguments(self.p.underlying(self.w.infer(called)), [n.child_by_field_name("operand")], types, user)
         else:
-            self._values([n.child_by_field_name("operand")], [self.w.type_of(n.child_by_field_name("type"))], user)
+            value, to = n.child_by_field_name("operand"), self.w.type_of(n.child_by_field_name("type"))
+            self.w.uses.converted(value, to, user)
+            self._values([value], [to], user)
 
     def _arguments(self, called: GoType | None, args: list, written: list, user: str) -> None:
         if not isinstance(called, FuncOf):

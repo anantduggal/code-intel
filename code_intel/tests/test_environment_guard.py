@@ -73,3 +73,12 @@ def test_the_report_says_what_changed(venv: Path, monkeypatch: pytest.MonkeyPatc
     message = conftest._changed_environment("t::x") or ""
     assert "added at its top level ['.agent-ab-uv-lock.sha1']" in message
     assert "packages removed ['httpcore-1.0.9.dist-info']" in message
+
+
+_GIVEN: list[Path] = []
+
+
+@pytest.mark.parametrize("case", ["first", "second"])
+def test_a_test_is_not_given_the_folder_of_the_one_before(tmp_path: Path, case: str) -> None:
+    assert tmp_path not in _GIVEN and tmp_path.is_dir()
+    _GIVEN.append(tmp_path)
