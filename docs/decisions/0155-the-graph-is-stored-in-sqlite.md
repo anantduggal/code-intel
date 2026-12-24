@@ -19,6 +19,10 @@ and there Kuzu's faults reached whoever asked: a search for an empty text missed
 - Store the graph in one SQLite file, with the `sqlite3` module that comes with Python. `CodeNode` has a row for each symbol
   and a number of its own for it. `Link` has a row for each link and holds two such numbers. The view `CodeRelation`
   puts the ids back.
+- `FileWords` has a row for each file of the project, docs and settings included: the numbers of its words
+  (`code_intel/skills/words.py`). A question for a name opens the files that hold it and no other. What stands there is read
+  from the file as it is now, and a file that is new or was changed since is held to have every word: a file can be opened for
+  nothing, and none is left out. An update asks it, too, for the files that say a name which changed.
 - `GraphStore` in `code_intel/db.py`, with `code_intel/question.py` that opens the file, is the only code that knows which
   database it is: open, write a graph, apply an update, ask a query. Queries stand where they are used, in SQL.
 - The explorer page sends no query. It asks for a drawing or for a name, and the server asks the store

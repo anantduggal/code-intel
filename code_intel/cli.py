@@ -571,6 +571,8 @@ def _build_into(
 
     # ── Persist the graph ──
     from code_intel.db import GraphStore
+    from code_intel.skills.sites import Mounts
+    from code_intel.skills.words import renew
 
     _log("Saving the graph...")
     stage("database")
@@ -578,6 +580,7 @@ def _build_into(
     adapter = GraphStore(db_path)
     adapter.init_db()
     adapter.bulk_load(graph)
+    renew(adapter, Mounts.by_root(default_source_roots(repo_path, frontend_root)))
     if not enrich:  # only enrichment asks the database again
         adapter.close()
 

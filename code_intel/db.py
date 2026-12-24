@@ -65,6 +65,8 @@ _TABLES = (
     "type TEXT NOT NULL, confidence REAL, metadata TEXT, PRIMARY KEY (source, target, type)) WITHOUT ROWID",
     "CREATE VIEW CodeRelation AS SELECT s.id AS source_id, t.id AS target_id, l.type AS type, l.confidence AS confidence, "
     "l.metadata AS metadata FROM Link l JOIN CodeNode s ON s.num = l.source JOIN CodeNode t ON t.num = l.target",
+    # Which files hold a word (:mod:`code_intel.skills.words`): no symbol and no link hangs on it.
+    "CREATE TABLE FileWords (path TEXT PRIMARY KEY, cut TEXT NOT NULL, stamp TEXT, words BLOB) WITHOUT ROWID",
 )
 #: Made after the rows are in, which is faster than keeping them up to date row by row.
 _INDEXES = (
@@ -348,7 +350,7 @@ class GraphStore:
     def bulk_load(self, graph: KnowledgeGraph) -> None:
         """Store the whole graph in place of what is there. An edge without both its symbols is left out."""
         with self._transaction(check_links=False) as conn:
-            for kind, name in (("VIEW", "CodeRelation"), ("TABLE", "Link"), ("TABLE", "CodeNode")):
+            for kind, name in (("VIEW", "CodeRelation"), ("TABLE", "Link"), ("TABLE", "CodeNode"), ("TABLE", "FileWords")):
                 conn.execute(f"DROP {kind} IF EXISTS {name}")
             for table in _TABLES:
                 conn.execute(table)
@@ -357,6 +359,12 @@ class GraphStore:
             conn.executemany(_INSERT_LINK, _link_rows(kept_edges(graph.iter_edges(), graph.node_ids()), number))
             for index in _INDEXES:
                 conn.execute(index)
+
+    def renew_words(self, rows: Iterable[tuple[str, str, str | None, bytes | None]], gone: Iterable[str]) -> None:
+        """Store these rows of ``FileWords`` in place of those of the same files, and none of the files that are ``gone``."""
+        with self._transaction(check_links=False) as conn:
+            conn.executemany("DELETE FROM FileWords WHERE path = ?", ((path,) for path in gone))
+            conn.executemany("REPLACE INTO FileWords VALUES (?, ?, ?, ?)", rows)
 
     def apply_delta(self, graph: KnowledgeGraph, delta: StorageDelta | None) -> bool:
         """Store ``graph`` by changing only the rows that ``delta`` names. Without one, or when it says that nearly all of
