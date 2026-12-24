@@ -21,7 +21,7 @@ from typing import Any, NamedTuple
 import yaml
 
 from pipeline import repo_files
-from pipeline.ts_framework_paths import options_of
+from pipeline.ts_framework_paths import frameworks_of, options_of, project_of
 from pipeline.tsconfig import config_at, read_tsconfig, source_layout
 
 # What an import without an extension may mean, in TypeScript's order; a bundler also tries the last four.
@@ -81,7 +81,8 @@ class ModuleResolver:
         self._packages: dict[str, dict[str, Any] | None] = {}
         self._configs: dict[str, list[dict[str, Any]]] = {}
         self._governed: dict[str, list[dict[str, Any]]] = {}  # the same, with what a framework gives
-        self._generated: dict[str, dict[str, Any] | None] = {}  # folder of a package -> what its framework would write into a tsconfig
+        self._projects: dict[str, str | None] = {}  # folder -> the project of a framework that it is in
+        self._generated: dict[str, dict[str, Any] | None] = {}  # folder of a project -> what its framework would write into a tsconfig
         self._members: dict[str, dict[str, list[str]]] = {}
         self._workspaces: dict[str, list[str] | None] = {}
         self._found: dict[tuple[str, str, str | None], Resolved | None] = {}
@@ -209,11 +210,16 @@ class ModuleResolver:
         return self._governed[folder]
 
     def _by_framework(self, folder: str) -> dict[str, Any] | None:
-        """The options that a framework would write for the package of a folder."""
-        home, package = next(self._around(folder), ("", None))
-        if package is not None and home not in self._generated:
-            self._generated[home] = options_of(self.root, home, package, self.files)
-        return self._generated[home] if package is not None else None
+        """The options that a framework would write for the project that a folder is in."""
+        if folder not in self._projects:
+            home, package = next(self._around(folder), ("", None))
+            self._projects[folder] = project = (
+                project_of(self.root, home, folder) if package is not None and frameworks_of(package) else None
+            )
+            if package is not None and project is not None and project not in self._generated:
+                self._generated[project] = options_of(self.root, home, project, package, self.files)
+        project = self._projects[folder]
+        return self._generated[project] if project is not None else None
 
     def _written(self, folder: str) -> list[dict[str, Any]]:
         """The options that a file says."""

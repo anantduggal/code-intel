@@ -114,3 +114,102 @@ function buy() { p.cart.pay() }
     assert {n.id.split(":")[1] for n in graph.iter_nodes() if (n.metadata or {}).get("dead_status") in ("dead", "suspected")} == {
         "Cart.unused"
     }
+
+
+CART = "export class Cart { save() {} }\n"
+
+
+def _sure(tmp_path: Path, files: dict[str, str]) -> set[tuple[str, bool]]:
+    """Whose ``save`` is called, and whether that is certain."""
+    links = build_graph(tmp_path, {**files, "shop.ts": SHOP, "cart.ts": CART}).iter_edges()
+    return {(e.target_id.split(":")[1], e.confidence >= 0.7) for e in links if e.type == EdgeType.CALLS and ".save:" in e.target_id}
+
+
+@pytest.mark.parametrize(
+    "kept",
+    ["ref<Shop | Cart>(new Shop())", "ref<any>(new Shop())", "ref<Far>(new Shop())", "shallowRef<Shop | Cart>(new Shop())"],
+)
+def test_a_written_type_that_nobody_reads_is_not_that_of_the_first_value(tmp_path: Path, kept: str) -> None:
+    """Another file may put a Cart there, as the written type says."""
+    files = {
+        "kept.ts": f'import {{ ref, shallowRef }} from "vue"\nimport {{ Shop }} from "./shop"\nimport {{ Cart }} from "./cart"\n'
+        f"export const cur = {kept}\nexport function f() {{ cur.value.save() }}\n",
+        "other.ts": 'import { cur } from "./kept"\nimport { Cart } from "./cart"\nexport function put() { cur.value = new Cart() }\n',
+    }
+    assert ("Shop.save", True) not in _sure(tmp_path, files)
+
+
+@pytest.mark.parametrize("kept", ["$state<Shop | Cart>(new Shop())", "$state<any>(new Shop())", "$state.raw<any>(new Shop())"])
+def test_nor_is_it_in_svelte(tmp_path: Path, kept: str) -> None:
+    imports = "import { Shop } from './shop'\nimport { Cart } from './cart'\n"
+    app = f'<script lang="ts">\n{imports}let x = {kept}\nfunction f() {{ x.save() }}\n</script>\n'
+    assert ("Shop.save", True) not in _sure(tmp_path, {"App.svelte": app})
+
+
+STORE = "import { writable, readable } from 'svelte/store'\nimport { Shop } from './shop'\nimport { Cart } from './cart'\n"
+
+
+@pytest.mark.parametrize(
+    ("script", "called"),
+    [
+        ("const x = writable<Shop | Cart>(new Shop())", set()),
+        ("const x = writable<any>(new Shop())", set()),
+        ("const x = readable(new Shop())", {("Shop.save", True)}),
+        ("const x = writable(new Shop())", {("Shop.save", True)}),  # TypeScript lets only a Shop take its place
+        ("function make() { return { subscribe(run) {}, save() {} } }\nconst x = make()", set()),  # ``$x`` is what the store holds
+        ("const x = { subscribe(run) {}, save() {} }", set()),
+    ],
+)
+def test_the_value_of_a_store(tmp_path: Path, script: str, called: set[tuple[str, bool]]) -> None:
+    app = f'<script lang="ts">\n{STORE}{script}\nfunction f() {{ $x.save() }}\n</script>\n<b on:click={{() => $x.save()}} />\n'
+    assert _sure(tmp_path, {"App.svelte": app}) == called
+
+
+@pytest.mark.parametrize("put", ["$x = new Cart()", "x.set(new Cart())", "x.update(() => new Cart())"])
+def test_in_javascript_a_store_can_get_anything(tmp_path: Path, put: str) -> None:
+    app = f"<script>\n{STORE}const x = writable(new Shop())\nfunction g() {{ {put} }}\nfunction f() {{ $x.save() }}\n</script>\n"
+    assert ("Shop.save", True) not in _sure(tmp_path, {"App.svelte": app})
+    assert ("Shop.save", False) in _sure(tmp_path / "again", {"App.svelte": app})
+
+
+def test_a_variable_of_the_script_is_no_property_of_the_component(tmp_path: Path) -> None:
+    app = """<script setup lang="ts">
+import { Shop } from "./shop"
+import { toCart } from "./made"
+const props = defineProps<{ shop: Shop; other: Shop }>()
+const shop = toCart(props.shop)
+</script>
+<template><b @click="shop.save()" /></template>
+"""
+    made = {"made.ts": "export function toCart(x: any) { return JSON.parse(x) }\n"}
+    assert _sure(tmp_path, {**made, "App.vue": app}) == set()
+    assert _sure(tmp_path / "again", {**made, "App.vue": app.replace("shop.save()", "other.save()")}) == {("Shop.save", True)}
+
+
+@pytest.mark.parametrize(
+    ("kept", "inside", "stays"),
+    [
+        ("ref(new Shop())", "cur.value", False),
+        ("shallowRef(new Shop())", "cur.value", False),
+        ("reactive({ value: new Shop() })", "cur.value", False),
+        ("reactive(new Shop())", "cur", True),  # what it is stays, and only what it holds can be another
+    ],
+)
+@pytest.mark.parametrize("ending", ["js", "ts"])
+def test_in_javascript_what_is_kept_can_be_anything_later(tmp_path: Path, kept: str, inside: str, stays: bool, ending: str) -> None:
+    """TypeScript lets only a Shop take the place of a Shop."""
+    files = {
+        f"kept.{ending}": f'import {{ reactive, ref, shallowRef }} from "vue"\nimport {{ Shop }} from "./shop"\nexport const cur = {kept}\n'
+        f"export function f() {{ {inside}.save() }}\n",
+        f"other.{ending}": 'import { cur } from "./kept"\nimport { Cart } from "./cart"\nexport function put() { cur.value = new Cart() }\n',
+    }
+    assert _sure(tmp_path, files) == {("Shop.save", stays or ending == "ts")}
+
+
+def test_a_key_that_only_the_run_knows_gives_no_type(tmp_path: Path) -> None:
+    code = """import { toRef } from "vue"
+import { Shop } from "./shop"
+const form = new Shop()
+export function f(key: string) { toRef(form, key).value.save() }
+"""
+    assert _sure(tmp_path, {"a.ts": code}) == set()

@@ -36,14 +36,24 @@ def kept(walker: _Walker, call: Any, fn: Any, args: list[Any]) -> Any:
     made = walker.infer(fn)
     package = made[1] if made is not None and made[0] == "package" else ""
     if package == "svelte/store" and name in _STORES:
-        return _box(walker, call, "store", _given(walker, call, args))
+        given = _given(walker, call, args)
+        # in JavaScript whoever has the store can put anything there, with ``x.set(...)`` or ``$x = ...``
+        return _box(walker, call, "store", given if walker.m.typed or name == "readable" else walker.or_another(given))
     if package not in _VUE:
         return None
     if name == "computed":
         return _box(walker, call, "ref", _given_back(walker, args) or _written(walker, call))
     given = _given(walker, call, args)
-    if name == "toRef" and len(args) > 1 and args[1].type == "string":
-        given = walker.member_ty(given, member_key(args[1]))
+    if name == "toRef" and len(args) > 1:
+        given = walker.member_ty(given, member_key(args[1])) if args[1].type == "string" else None
+    if not walker.m.typed and name in _BOXES:  # in JavaScript another file can put anything there
+        given = walker.or_another(given)
+    elif not walker.m.typed and name in _SAME and given is not None and given[0] == "obj":
+        given = (
+            *given[:2],
+            {key: walker.or_another(held) if isinstance(held, tuple) else held for key, held in given[2].items()},
+            *given[3:],
+        )
     return _box(walker, call, "ref", given) if name in _BOXES else opened(given) if name in _OPENS else given if name in _SAME else None
 
 
@@ -69,6 +79,11 @@ def given_to(walker: _Walker) -> Any:
     return None
 
 
+def of_store(ty: Any) -> Any:
+    """What ``$x`` is for a store of this type. Of one that is made by hand, ``{ subscribe, total() {} }``, nobody knows it."""
+    return opened(ty, "store") if ty is not None and ty[0] == "obj" and ty[1][0] == "store" else None
+
+
 def opened(ty: Any, of: str = "ref") -> Any:
     """What is in a ``ref``: in the markup, and in what ``setup`` gives back, its name means that. Any other type as it is."""
     return ty[2].get("value") if ty is not None and ty[0] == "obj" and ty[1][0] == of else ty
@@ -83,7 +98,11 @@ def _box(walker: _Walker, call: Any, kind: str, ty: Any) -> Any:
 
 
 def _given(walker: _Walker, call: Any, args: list[Any]) -> Any:
-    return _written(walker, call) or (walker.infer(args[0]) if args else None)
+    """The type that is written, ``ref<Shop | Cart>(new Shop())``, also where nobody can read it: the first value is one of several then.
+    Only where none is written is it that of the value."""
+    if call.child_by_field_name("type_arguments") is not None:
+        return _written(walker, call)
+    return walker.infer(args[0]) if args else None
 
 
 def _written(walker: _Walker, call: Any) -> Any:
