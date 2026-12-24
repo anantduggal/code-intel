@@ -29,7 +29,9 @@ class _Row:
 
 _ROWS = (
     _Row(
-        "backfill-features", "code_intel.cli:backfill_features", "Rebuild Pinecone + JSON index + _index.md from existing markdown files."
+        "backfill-features",
+        "code_intel.synthesis.commands:backfill_features",
+        "Rebuild Pinecone + JSON index + _index.md from existing markdown files.",
     ),
     _Row(
         "build",
@@ -41,7 +43,7 @@ _ROWS = (
     _Row(
         "callers",
         "code_intel.cli_graph.commands:callers",
-        "Direct callers of SYMBOL, then who only refers to it (passes it on, extends, imports or type-references it).",
+        "Direct callers of SYMBOL, then who only refers to it (passes it on, extends, imports or type-references it), and every other line of the project's files that names it.",
     ),
     _Row(
         "changes",
@@ -78,7 +80,7 @@ _ROWS = (
     _Row(
         "impact",
         "code_intel.cli_graph.commands:impact",
-        "What breaks if SYMBOL changes: dependents by tier, what it calls, tests that reach it.",
+        "What breaks if SYMBOL changes: dependents by tier, lines that may use it and that no link explains, what it calls, tests that reach it.",
     ),
     _Row(
         "languages",
@@ -130,7 +132,7 @@ _ROWS = (
     ),
     _Row(
         "serve",
-        "code_intel.cli:serve",
+        "code_intel.explorer.command:serve",
         "Start the MCP server over HTTP (JSON-RPC transport), on localhost unless --host says otherwise.",
     ),
     _Row(
@@ -153,9 +155,13 @@ _ROWS = (
     _Row(
         "status",
         "code_intel.freshness.commands:status",
-        "Show how fresh the graph is: revision vs HEAD, lag, Layer-2 state, build activity, update times.",
+        "Show how fresh the graph is: revision vs HEAD, lag, build activity, update times.",
     ),
-    _Row("synthesize", "code_intel.cli:synthesize", "Generate feature documentation from a PR, commit range, or recent changes."),
+    _Row(
+        "synthesize",
+        "code_intel.synthesis.commands:synthesize",
+        "Generate feature documentation from a PR, commit range, or recent changes.",
+    ),
     _Row(
         "tests-for",
         "code_intel.advanced.cli:tests_for_cmd",

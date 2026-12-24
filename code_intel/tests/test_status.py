@@ -10,7 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.freshness import status as fs
-from code_intel.freshness.revisions import CURRENT_FILE, RevisionStore
+from code_intel.freshness.revisions import RevisionStore
 from code_intel.tests.differential import INITIAL_FILES, Repo
 
 
@@ -48,7 +48,7 @@ def test_status_tracks_revision_head_lag_and_updates(tmp_path: Path) -> None:
     cur = RevisionStore(state).current()
     assert cur is not None
     assert s["revision"] == cur.rev and s["graph_sha"] == s["head"] == cur.sha
-    assert s["commits_behind"] == 0 and s["lag_s"] == 0 and s["layer2"] == "complete" and s["building"] is False
+    assert s["commits_behind"] == 0 and s["lag_s"] == 0 and s["building"] is False
     # The first build is a bootstrap: its lag is the checkout's age, so it is logged but is not an update.
     assert s["updates"]["count"] == 0 and s["updates"]["last"] is None
     (boot,) = fs.read_updates(state)
@@ -72,15 +72,6 @@ def test_status_tracks_revision_head_lag_and_updates(tmp_path: Path) -> None:
     assert s["commits_behind"] == 0 and s["updates"]["count"] == 1 and last["incremental"] is True
     assert last["update"] is True and last["build_s"] > 0 and last["lag_s"] >= 0  # commit → queryable
     assert s["updates"]["lag_p50_s"] == last["lag_s"]  # the bootstrap's lag does not enter the percentiles
-
-
-def test_status_reports_pending_layer2_from_current(tmp_path: Path) -> None:
-    repo = _shop(tmp_path)
-    db = tmp_path / ".code-intel" / "graph.db"
-    assert _cli("build", "--repo", str(repo.path), "--db", str(db)).exit_code == 0
-    record = json.loads((db.parent / CURRENT_FILE).read_text())
-    (db.parent / CURRENT_FILE).write_text(json.dumps({**record, "layer2": "pending"}))
-    assert fs.freshness_status(repo.path, db.parent)["layer2"] == "pending"
 
 
 def test_status_command_text_json_and_slo_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

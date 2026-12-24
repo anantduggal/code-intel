@@ -27,11 +27,11 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict, overload
 
 from tree_sitter import Node
 
-from code_intel.constants import GIVEN, LOADS, EdgeType, NodeKind
+from code_intel.constants import ASKED_OF_SETTINGS, GIVEN, LOADS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
 from code_intel.models import Node as GraphNode
@@ -62,6 +62,7 @@ from pipeline.ts_scopes import names_bound_by
 from pipeline.ts_scopes import parameters as _parameters
 from pipeline.ts_scopes import pattern_names as _pattern_names
 from pipeline.ts_scopes import var_names as _var_names
+from pipeline.ts_shown import returned_by, shows_its_body
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ _TAKEN_NAMES = frozenset({"property_identifier", "shorthand_property_identifier_
 _NAMES_OF_CALLS = _TAKEN_NAMES | {"identifier", "shorthand_property_identifier", "super", "type_identifier"}
 _READS = frozenset({"identifier", "shorthand_property_identifier"})
 _CHECKED = _READS | {"member_expression"}  # what ``instanceof`` may have been asked of
+_NAMED_KINDS = (f":{NodeKind.CLASS}", f":{NodeKind.ENUM}")  # as an id ends
 # Where a name is bound or passed through, and in which field it is used nevertheless.
 _BINDS = {
     "pair_pattern": "",
@@ -269,6 +271,7 @@ class TsCallTracer:
         self.requests = Requests(self)
         self.loads = Loads(self)
         self.given = Given(self)
+        self._asked: dict[str, dict[tuple[str, str], bool | list[str]]] = {}  # file -> what ASKED_OF_SETTINGS says of it
 
     # -- modules ---------------------------------------------------------------------------------------------------
 
@@ -1313,16 +1316,9 @@ class TsCallTracer:
         decl = self._decl_node(m, name)
         if decl is None or "generator" in decl.type:  # a call of a generator gives its iterator
             return None
-        body = decl.child_by_field_name("body")
-        returned = [body] if body is not None and body.type != "statement_block" else []
-        stack = [body] if body is not None and not returned else []
-        while stack:
-            n = stack.pop()
-            for c in n.named_children:
-                if c.type == "return_statement":
-                    returned += [r for r in c.named_children if r.type != "comment"][:1]
-                elif c.type not in _FUNCTIONS and c.type not in _CLASSES:
-                    stack.append(c)
+        if not shows_its_body(decl):
+            return None
+        returned = returned_by(decl)
         objects: list[dict[str, Any]] = []
         others: list[Any] = []
         while returned:
@@ -1448,8 +1444,22 @@ class TsCallTracer:
         self._link_constructors()
         link_dispatch(self.graph)
         self.given.finish()
-        place_requests(self.graph, files, self.requests.found, {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found})
+        asked = {path: [[*question, answer] for question, answer in sorted(those.items())] for path, those in self._asked.items()}
+        notes = {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found, ASKED_OF_SETTINGS: asked}
+        place_requests(self.graph, files, self.requests.found, notes)
         return added
+
+    @overload
+    def of_settings(self, path: str, question: Literal["package"], text: str) -> bool: ...
+
+    @overload
+    def of_settings(self, path: str, question: Literal["places", "sources"], text: str) -> list[str]: ...
+
+    def of_settings(self, path: str, question: str, text: str) -> bool | list[str]:
+        """An answer of the project's settings about a text in the file that is walked: noted, for an update to ask again."""
+        answer = self.resolver.of_settings(question, text, path.removeprefix("frontend/"))
+        self._asked.setdefault(path, {})[question, text] = answer
+        return answer
 
     def _walk(self, m: Module) -> _Walker:
         self.walked.add(m.path)
@@ -2464,7 +2474,10 @@ class _Walker:
         name, parent = _text(node), node.parent
         if parent.type in _BINDS and parent.child_by_field_name(_BINDS[parent.type]) != node:
             return
-        if self.lookup(name) is not None:
+        if (local := self.lookup(name)) is not None:
+            symbol = local[1] if local[0] == "function" else local[1].node_id if local[0] == "static" else None
+            if symbol is not None and self.is_named(node, node, symbol):  # of an inner one only the code around it knows
+                self.tr.used.append((self.place(node, node), self.owner(self.written_at(node)[0] + 1), symbol))
             return
         if (name, "") not in self._bound:
             self._bound[name, ""] = self.tr.bind_module_name(self.m, name) or self.store_of(node)
@@ -2479,7 +2492,8 @@ class _Walker:
             return
         used = (b[1].path, b[2])
         symbol = b[1].decls.get(b[2])
-        if symbol is not None and (b[2] in b[1].functions or symbol == b[1].component) and not _is_called(whole):
+        by_name = symbol is not None and (b[2] in b[1].functions or symbol == b[1].component or symbol.endswith(_NAMED_KINDS))
+        if symbol is not None and by_name and self.is_named(node, whole, symbol):
             self.hand_on(node, symbol)  # ``fetchChunks(all, assertCoversKeys)``, ``createApp(App)``
         for built in self.building:
             if (self.m.path, built) != used:
@@ -2487,6 +2501,16 @@ class _Walker:
         if self.functions or not any(self.tr.constant((self.m.path, built)) for built in self.building):
             at = self.written_at(node)
             self.tr.reads[self.owner(at[0] + 1), used].append((self.lines, at))
+
+    def is_named(self, name: Any, whole: Any, symbol: str) -> bool:
+        """Whether code names a function, a class or an enum itself, as in ``show(Shop)``, ``[Shop]`` and ``x instanceof Shop``. A call, a base
+        of a class and a member that is a symbol, ``Shop.make()``, have a link of their own. *whole*: ``shop.Kind`` for the name ``Kind``."""
+        named, around = self.tr.graph.get_node(symbol), whole.parent
+        if named is None or _is_called(whole) or around.type in ("extends_clause", "class_heritage"):
+            return False
+        if named.kind not in (NodeKind.CLASS, NodeKind.ENUM):
+            return True
+        return (taken := _taken(around)) is None or taken[0] != whole or self._resolved(around)[0] is None
 
     def visit(self, node: Any, depth: int) -> None:
         t = node.type

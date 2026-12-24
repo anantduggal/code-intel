@@ -7,6 +7,7 @@ Rust are read, by the names their grammars (tree-sitter-python, -typescript, -go
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -15,6 +16,7 @@ from typing import Any
 import tree_sitter_python
 from tree_sitter import Language, Parser
 
+from code_intel.review.wording import COMMENTS, python_says, says
 from pipeline.languages import go, rust
 from pipeline.languages.engine import Grammar
 from pipeline.languages.of_file import as_text_says
@@ -33,7 +35,7 @@ _DECLARES = frozenset(
     }
 )
 _NAMES = frozenset({"field_identifier", "identifier", "property_identifier", "private_property_identifier"})
-_COMMENTS = frozenset({"comment", "line_comment", "block_comment"})
+_QUOTED = re.compile(rb"(['\"])[A-Za-z_$][\w$]*\1")  # TypeScript: ``"total": number``, a name that needs no quotes
 
 
 @dataclass(frozen=True)
@@ -41,7 +43,7 @@ class Field:
     name: str
     first: int
     last: int
-    code: tuple[str, ...]  # its declaration, token by token: no layout, no comment
+    code: tuple[str, ...]  # what its declaration says, however it is written
 
 
 @dataclass(frozen=True)
@@ -72,7 +74,7 @@ def field_lines(path: str, source: bytes) -> FieldLines | None:
     stack = [root]
     while stack:
         node = stack.pop()
-        if node.type in (*_COMMENTS, "pass_statement") or _is_docstring(node):
+        if node.type in (*COMMENTS, "pass_statement") or _is_docstring(node):
             continue
         names = _declared(node)
         if names:
@@ -100,7 +102,7 @@ def _declared(node: Any) -> list[Any]:
     """The names *node* declares as fields; none where it is no field, or one that code uses without naming it (a Go type
     that is embedded, a computed name, Python's ``__slots__``)."""
     if node.type in _DECLARES:
-        return [n for n in node.children_by_field_name("name") if n.type in _NAMES]
+        return [n for n in node.children_by_field_name("name") if n.type in _NAMES or _QUOTED.fullmatch(n.text or b"")]
     if node.type == "property_identifier" and node.parent.type == "enum_body":
         return [node]
     if node.type != "expression_statement" or node.parent.type != "block" or node.parent.parent.type != "class_definition":
@@ -114,15 +116,15 @@ def _declared(node: Any) -> list[Any]:
 
 
 def _fields(node: Any, names: list[Any]) -> Iterator[Field]:
-    code = tuple(leaf.text.decode("utf-8", "replace") for leaf in _leaves(node))
+    code = python_says(node) if node.type == "expression_statement" else says(node)  # only Python declares a field in a statement
     before = node.prev_named_sibling
     first = node
-    while before is not None and (before.type in _COMMENTS or _belongs_to_next_field(before)):
-        if before.type not in _COMMENTS:
-            first, code = before, (*(leaf.text.decode("utf-8", "replace") for leaf in _leaves(before)), *code)
+    while before is not None and (before.type in COMMENTS or _belongs_to_next_field(before)):
+        if before.type not in COMMENTS:
+            first, code = before, (*says(before), *code)
         before = before.prev_named_sibling
     for name in names:
-        yield Field(name.text.decode("utf-8", "replace"), first.start_point[0] + 1, node.end_point[0] + 1, code)
+        yield Field(name.text.decode("utf-8", "replace").strip("'\""), first.start_point[0] + 1, node.end_point[0] + 1, code)
 
 
 def _belongs_to_next_field(node: Any) -> bool:
@@ -130,7 +132,7 @@ def _belongs_to_next_field(node: Any) -> bool:
     if node.type != "attribute_item" or node.parent.type not in ("field_declaration_list", "enum_variant_list"):
         return False
     after = node.next_named_sibling
-    while after is not None and (after.type == "attribute_item" or after.type in _COMMENTS):
+    while after is not None and (after.type == "attribute_item" or after.type in COMMENTS):
         after = after.next_named_sibling
     return after is not None and bool(_declared(after))
 
@@ -145,18 +147,6 @@ def _nested(node: Any) -> Iterator[Any]:
         inner = stack.pop()
         yield inner
         stack.extend(inner.children)
-
-
-def _leaves(node: Any) -> Iterator[Any]:
-    stack = [node]
-    while stack:
-        inner = stack.pop()
-        if inner.type in _COMMENTS:
-            continue
-        if inner.child_count and "string" not in inner.type:
-            stack.extend(reversed(inner.children))
-        elif inner.text not in (b",", b";"):
-            yield inner
 
 
 @dataclass(frozen=True)

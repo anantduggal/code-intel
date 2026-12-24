@@ -10,6 +10,7 @@ from typing import Any
 from code_intel.constants import NodeKind
 from code_intel.mcp.formatting import field_places, format_places
 from code_intel.mcp.tools.impact import how_through, through_text, tier_limits
+from code_intel.models import is_unnamed
 
 try:  # rich comes with mcp[cli] (via typer); keep a plain fallback so the CLI never depends on it.
     from rich.console import Console
@@ -28,7 +29,7 @@ def label(sym: dict[str, Any]) -> str:
     """``Class.method`` for a method (from the node id ``path:Class.method:Kind``), else the name."""
     nid = sym.get("id") or ""
     parts = nid.rsplit(":", 2)
-    if len(parts) == 3 and parts[2] in ("Method", "Function", "Class") and parts[1]:
+    if not is_unnamed(nid, sym.get("name") or "") and len(parts) == 3 and parts[2] in ("Method", "Function", "Class") and parts[1]:
         return parts[1]
     return sym.get("name") or nid
 
@@ -101,6 +102,8 @@ def _via(row: Mapping[str, Any]) -> str:
 
 
 def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
+    from code_intel.mcp.tools.unexplained import Unexplained, whole  # here: no other table needs the search
+
     s = d["symbol"]
     c = d["counts"]
     total = sum(c.values())
@@ -108,6 +111,8 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
     summary = "  ".join(f"{n} {TIER_LABEL[k].lower()}" for k, n in c.items() if n)
     within = "" if d["depth"] is None else f" within {d['depth']} hop{'' if d['depth'] == 1 else 's'}"
     out.line(f"{total} dependents{within}" + (f": {summary}" if summary else ""))
+    if d["whole"]:
+        out.line(f"{whole('', [row for rows in d['tiers'].values() for row in rows])}.")
     if total == 0 and not s.get("is_test"):
         note = "No dependents in the graph. Dynamic dispatch, string lookups and callers outside this repo are not tracked."
         if "public_api" in (s.get("alive_reason") or "") or "exported" in (s.get("alive_reason") or ""):
@@ -128,6 +133,9 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
         out.table(f"Needs only its shape, runs nothing ({len(d['needs_only_its_shape'])})", ["symbol", "kind", "where", "at", "via"],
                   [[label(r), r["kind"], loc(r), format_places(r["called_at"]), _via(r)] for r in shown],
                   more=len(d["needs_only_its_shape"]) - len(shown))
+    if told := Unexplained(*(d[part] for part in Unexplained._fields)).told():
+        out.line("\n".join(told).lstrip("\n"))
+        out.line()
     if d["callees"]:
         shown = d["callees"][:limit]
         out.table(f"Calls into ({len(d['callees'])})", ["symbol", "kind", "where", "conf"],

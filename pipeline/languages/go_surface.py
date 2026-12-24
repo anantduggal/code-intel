@@ -663,7 +663,7 @@ class Surface:
             for name, fields in std_fields().get(path, {}).items():
                 found.members.setdefault(name, {}).update({field: Member(Place(path, 0, 0), (path, name)) for field in fields.split()})
             return found
-        for folder in self.modules.values():
+        for folder in (each.rpartition("/")[0] for each in self._mod_files):  # beside a go.work as well
             if (vendored := "/".join(filter(None, (folder, "vendor", path)))) in self._files:
                 return self.package(vendored)
         files = self._others.files(path)

@@ -1,0 +1,2 @@
+The database holds what an update has to know beside the symbols and links (table Kept: which files a file's imports and types
+came from). A graph stored before has no such table.

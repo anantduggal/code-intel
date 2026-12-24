@@ -811,7 +811,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         if _inherited_in_head(ctx, bn):
             continue
         in_go = bn.file_path.endswith(".go") and "#" not in qual_of(sid)  # with one it has no name of its own that others could write
-        if class_id_of(bn) in ctx.removed_ids and not (in_go and type_stays(ctx, bn)):
+        if class_id_of(bn) in ctx.removed_ids and sid not in left and not (in_go and type_stays(ctx, bn)):
             continue  # its class is gone too: a use of the class has its own finding, and its bare name is someone else's
         lost_where: set[str] = set()  # in Go: "" for every build
         new_id = ctx.moved.get(sid) or ctx.renamed.get(sid)

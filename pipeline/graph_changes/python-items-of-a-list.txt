@@ -1,0 +1,2 @@
+In Python, an item of a list, a set, a dict or a tuple that the code writes out, makes with a comprehension or fills has the type of what is put into it, and
+the condition of a comprehension says what its variable is, as an if statement does.

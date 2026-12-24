@@ -9,11 +9,12 @@ queries can scope to the frontend repo by the start of the id.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import subprocess
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Container, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -53,14 +54,15 @@ def is_ts_test_path(rel_path: str) -> bool:
 def is_ts_path(rel_path: str) -> bool:
     """Whether a path can be TS/JS source: not a declaration file, which holds types and no code, and not in
     ``node_modules``, where Node's module resolution looks for installed packages."""
-    path = PurePosixPath(rel_path)
-    return path.suffix in _TS_EXTENSIONS and not _is_declaration(path) and "node_modules" not in path.parts
+    name = rel_path.rpartition("/")[2]  # not by pathlib: an update asks this of every symbol
+    stem, _, suffix = name.rpartition(".")
+    return bool(stem) and f".{suffix}" in _TS_EXTENSIONS and not _is_declaration(name) and "node_modules" not in rel_path.split("/")
 
 
-def _is_declaration(path: PurePosixPath) -> bool:
+def _is_declaration(name: str) -> bool:
     """``x.d.ts``, ``x.d.mts``, ``x.d.cts`` and ``x.d.css.ts`` (the tsconfig reference, ``allowArbitraryExtensions``).
     ``x.d.js`` is JavaScript like any other."""
-    return path.name.endswith((".d.ts", ".d.mts", ".d.cts")) or (path.suffix == ".ts" and ".d." in path.name)
+    return name.endswith((".d.ts", ".d.mts", ".d.cts")) or (name.endswith(".ts") and ".d." in name)
 
 
 # Minified JavaScript, whatever it is called: a bundler's output (Vite's
@@ -94,17 +96,32 @@ class SourceFiles:
         return ", ".join(f"{n} {why}" for why, n in counts.most_common())
 
 
-def source_files(root: Path, tracked: list[str]) -> SourceFiles:
+def source_files(root: Path, tracked: list[str], known: Container[str] = ()) -> SourceFiles:
     """Every tracked TS/JS file is source, whatever its folder is called and whoever wrote it, except a minified one: the
-    names in it are the minifier's."""
+    names in it are the minifier's. Those that are ``known`` to be source are not opened to see it."""
     paths = [f for f in tracked if Path(f).suffix in _TS_EXTENSIONS]
     left_out: dict[str, str] = {}
     for f in paths:
         if not is_ts_path(f):
             left_out[f] = "in node_modules" if "node_modules" in PurePosixPath(f).parts else "with types only (.d.ts)"
-        elif _is_minified(root / f):
+        elif f not in known and _is_minified(root / f):
             left_out[f] = "minified"
     return SourceFiles([f for f in paths if f not in left_out], left_out)
+
+
+def has_source(root: Path, tracked: list[str]) -> bool:
+    """Whether :func:`source_files` keeps any of them. One that shows it is enough, and most show it by their name."""
+    paths = [f for f in tracked if is_ts_path(f)]
+    return any(not f.endswith(_MINIFIED_SUFFIXES) for f in paths) or any(not _is_minified(root / f) for f in paths)
+
+
+def _measured(path: Path) -> tuple[int, int]:
+    """Size and number of lines of a file, 0 for what cannot be read."""
+    size = lines = 0
+    with contextlib.suppress(OSError):
+        size = path.stat().st_size
+        lines = count_lines(path)
+    return size, lines
 
 
 def walk_ts_repo(
@@ -112,6 +129,7 @@ def walk_ts_repo(
     *,
     files: list[str] | None = None,
     path_filter: Callable[[str], bool] | None = None,
+    counted: Mapping[str, tuple[int, int]] | None = None,
 ) -> KnowledgeGraph:
     """Walk the Frontend TS repository and build a KnowledgeGraph of File/Folder nodes.
 
@@ -119,6 +137,7 @@ def walk_ts_repo(
         frontend_root: Path to the Frontend repository root.
         files: Tracked files already listed by ``pipeline.scan`` (skips the ``git ls-files`` call).
         path_filter: Predicate on repo-relative paths; files it rejects are left out.
+        counted: Size and number of lines of source files that did not change since: these are not opened.
 
     Returns:
         A :class:`KnowledgeGraph` populated with File and Folder nodes
@@ -141,7 +160,7 @@ def walk_ts_repo(
     all_tracked = files if path_filter is None else [f for f in files if path_filter(f)]
 
     # 2. Leave out what is no source
-    matched_files = source_files(frontend_root, all_tracked).kept
+    matched_files = source_files(frontend_root, all_tracked, known=counted or ()).kept
 
     # 3. Build pruned folder set (only folders containing matched files)
     folders: set[str] = set()
@@ -170,22 +189,15 @@ def walk_ts_repo(
     # 5. Create File nodes with frontend/ prefix and repo metadata
     for file_path in matched_files:
         abs_path = frontend_root / file_path
-        if not abs_path.is_file():
+        if counted is not None and file_path in counted:
+            size_bytes, line_count = counted[file_path]
+        elif abs_path.is_file():
+            size_bytes, line_count = _measured(abs_path)
+        else:
             continue
         prefixed_path = f"frontend/{file_path}"
-        file_name = Path(file_path).name
+        file_name = file_path.rpartition("/")[2]
         file_id = f"{prefixed_path}:{file_name}:File"
-
-        try:
-            stat = abs_path.stat()
-            size_bytes = stat.st_size
-        except OSError:
-            size_bytes = 0
-
-        try:
-            line_count = count_lines(abs_path)
-        except OSError:
-            line_count = 0
 
         graph.add_node(
             Node(
@@ -202,16 +214,14 @@ def walk_ts_repo(
 
     # 6. Create CONTAINS edges (Folder -> File)
     for file_path in matched_files:
-        abs_path = frontend_root / file_path
-        if not abs_path.is_file():
+        parent_dir, _, file_name = file_path.rpartition("/")
+        file_id = f"frontend/{file_path}:{file_name}:File"
+        if graph.get_node(file_id) is None:
             continue
-        parent_dir = str(Path(file_path).parent)
-        prefixed_path = f"frontend/{file_path}"
-        file_name = Path(file_path).name
         graph.add_edge(
             Edge(
-                source_id=root_id if parent_dir == "." else f"frontend/{parent_dir}:{Path(parent_dir).name}:Folder",
-                target_id=f"{prefixed_path}:{file_name}:File",
+                source_id=f"frontend/{parent_dir}:{parent_dir.rpartition('/')[2]}:Folder" if parent_dir else root_id,
+                target_id=file_id,
                 type=EdgeType.CONTAINS,
             )
         )

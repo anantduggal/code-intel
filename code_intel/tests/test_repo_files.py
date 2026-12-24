@@ -17,6 +17,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import Repo
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import load_plugins
@@ -108,7 +109,12 @@ class _Seen:
         self.listings: set[str] = set()
 
     def _where(self) -> str:
-        frames = [f for f in traceback.extract_stack() if "/pipeline/" in f.filename and not f.name.startswith("<")]
+        stack = traceback.extract_stack()
+        # The directory of words reads each file that git lists, and none decides anything in the graph. No update has to watch them: a row
+        # has the stamp of its file, so a question sees by itself which one changed (test_files_of_a_word.py, "an edit in a stub").
+        if any(f.filename.endswith("/code_intel/skills/words.py") for f in stack):
+            return ""
+        frames = [f for f in stack if "/pipeline/" in f.filename and not f.name.startswith("<")]
         where = [f"{Path(f.filename).relative_to(ROOT)}:{f.name}" for f in frames]
         while where and where[-1] in ("pipeline/scan.py:read_file", "pipeline/scan.py:leads_out"):  # for the stage that calls it
             where.pop()
@@ -194,6 +200,12 @@ def test_no_stage_reads_a_repository_file_the_next_update_does_not_watch(tmp_pat
     assert direct == {}  # a noted name read past the helper may be noted for the wrong kind of stage
     assert seen.listings <= LISTS_FOLDERS
     assert {"pyproject.toml", "AGENTS.md", "go.mod", "Cargo.toml", "packages/web/base.json"} <= known.keys()  # they were read
+    settings = ("package.json", "tsconfig.json", "pnpm-workspace.yaml", "packages/web/base.json")
+    assert {path for path in settings if manifest.looked_for.links.reads(path)} == set()  # else each edit of one is a full build
+    assert all(manifest.looked_for.ts_imports.reads(path) for path in settings)
+    installs = ("pyproject.toml", "setup.py", "setup.cfg")
+    assert {path for path in installs if manifest.looked_for.links.reads(path)} == set()  # an edit of one is compared by its answers
+    assert all(manifest.looked_for.python.reads(path) for path in installs) and manifest.looked_for.python_names == {"shop", "pay"}
 
 
 def test_what_was_looked_for_is_found_by_name_ending_or_module() -> None:
@@ -270,7 +282,7 @@ def _build_graph(repo: Repo, db: Path) -> tuple[list[str], KnowledgeGraph]:
     result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--verbose"])
     assert result.exit_code == 0, result.output
     named = [line.strip().removeprefix(LEAVES) for line in result.output.splitlines() if LEAVES in line]
-    return named, KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")[0]
+    return named, load_graph(graph_dir(db))
 
 
 def _content(graph: KnowledgeGraph) -> tuple[list[str], list[str]]:
@@ -406,8 +418,7 @@ def test_a_build_opens_no_source_file_that_git_ignores(tmp_path: Path, monkeypat
         _opened.clear()
         result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), *options, *mode])
         assert result.exit_code == 0, result.output
-        decides_links = step in ("a text joins git", "that leaves")
-        assert ("Incremental build complete" in result.output) == (update and not decides_links), step
+        assert ("Incremental build complete" in result.output) == update, step
         opened = {os.path.relpath(path, root) for path in _opened}
         assert opened & not_held == set(), step
         assert update or "packages/web/.gen/tsconfig.json" in opened

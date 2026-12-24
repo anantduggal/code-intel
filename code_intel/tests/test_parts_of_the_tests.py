@@ -5,6 +5,9 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
+import subprocess
+import sys
 import threading
 import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -105,19 +108,35 @@ def test_a_part_that_never_ended_a_new_file_and_one_that_is_gone_are_named(repo:
 
 
 def test_of_two_attempts_each_part_counts_by_its_last(repo: Path, capsys) -> None:
-    given = dict(enumerate(parts.divide(TOOK, 5), 1))
-    _run(repo, given, attempt=9)
-    _run(repo, {2: given[2], 4: given[4]}, attempt=10)  # "Re-run failed jobs"
+    given, again = (dict(enumerate(parts.divide({f: weight(s) for f, s in TOOK.items()}, 5), 1)) for weight in (float, lambda s: s % 7 + 1))
+    _run(repo, given, red=3, attempt=9)
+    _run(repo, {3: given[3]}, attempt=10)  # "Re-run failed jobs"
     assert _gather(repo, capsys) == (0, [])
-    again = dict(enumerate(parts.divide({f: s % 7 + 1 for f, s in TOOK.items()}, 5), 1))
-    _run(repo, again, attempt=11)  # "Re-run all jobs": other seconds, another division
-    assert again != given and _gather(repo, capsys) == (0, [])
+    _run(repo, {n: files for n, files in again.items() if n != 5}, attempt=11)  # "Re-run all jobs": other seconds, another division
+    assert again != given and _gather(repo, capsys)[0] == 1  # part 5 has only its old report, of the other division
+    _run(repo, {5: again[5]}, attempt=12)
+    assert _gather(repo, capsys) == (0, [])
 
 
 def test_the_files_are_those_that_pytest_finds(repo: Path) -> None:
     (repo / "code_intel/tests/cart_test.py").write_text("")  # its second pattern, ``*_test.py``
     (repo / "code_intel/tests/cart_fixture.py").write_text("")
     assert parts.files_of(repo) == sorted([*TOOK, "code_intel/tests/cart_test.py"])
+
+
+def test_a_part_runs_its_own_files_alone_in_the_order_given() -> None:
+    def collected(*names: str) -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "TEST_FILES": " ".join(names)}
+        command = [sys.executable, "-m", "pytest", "--collect-only", "-q", "-n0", "-p", "no:cacheprovider", "code_intel/tests"]
+        return subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+
+    names = ["code_intel/tests/test_reexport_map.py", "code_intel/tests/test_dogfood.py"]  # not as the folder has them
+    lines = [line.partition("::")[0] for line in collected(*names).stdout.splitlines() if "::" in line]
+    assert list(dict.fromkeys(lines)) == names
+    left = collected(names[1], "code_intel/tests/test_gone.py", "eval/dogfood.py")  # one is not there, pytest never comes to the other
+    assert left.returncode != 0 and all(
+        f"{ROOT / name}" in left.stdout + left.stderr for name in ("code_intel/tests/test_gone.py", "eval/dogfood.py")
+    )
 
 
 def test_the_seconds_come_from_the_newest_commit_of_main_that_left_some() -> None:

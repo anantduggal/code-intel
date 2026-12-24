@@ -1,9 +1,6 @@
 """The commands of the toolkit that need most of its libraries; the others live beside their features.
 
   - ``build``: Build the complete code intelligence graph from a repository.
-  - ``serve``: Start the MCP server over HTTP (for ngrok tunneling).
-  - ``synthesize``: Generate feature documentation from PR, commit range, or recent changes.
-  - ``backfill-features``: Rebuild Pinecone + JSON index + _index.md from existing markdown.
   - ``check``, ``docs``, ``languages``.
 
 ``code_intel/commands.py`` names all commands and is what ``code-intel`` starts.
@@ -34,11 +31,11 @@ if TYPE_CHECKING:
     from pipeline.ts_real_paths import TsSource
 
 import click
-import uvicorn
 from click.core import ParameterSource
 
 from code_intel.commands import cli
-from code_intel.extras import EXTRA_PACKAGES, LOCAL_SEARCH, has_extra, how_to_add
+from code_intel.db import UnreadableDatabase
+from code_intel.extras import LOCAL_SEARCH, how_to_add
 from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.current import inputs_digest, matching_revision, mounts
 from code_intel.freshness.options import BuildOptions
@@ -46,16 +43,11 @@ from code_intel.freshness.refresh import refresh
 from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, graph_dir, resolve_graph, state_of
 from code_intel.freshness.status import record_update
 from code_intel.freshness.unreadable import as_noted, keep_texts, read_as_before
-from code_intel.graph import KnowledgeGraph, UnreadableGraph
+from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
 from code_intel.repo_config import find_config
 from code_intel.repo_top import CODE_OR_FOLDER, how_to_build, repository_of
-from code_intel.synthesis.assembler import assemble_context, split_context_by_directory
-from code_intel.synthesis.frontmatter import parse_frontmatter
-from code_intel.synthesis.index import FeatureIndex
-from code_intel.synthesis.prompts import format_context_for_llm
-from code_intel.synthesis.store import FeatureStore, _chunk_markdown_sections, write_feature_doc
-from code_intel.synthesis.synthesizer import DEFAULT_MODEL, TOKEN_BUDGET, synthesize_feature, synthesize_parallel
 from pipeline import checker
 from pipeline.api_client_mapper import match_api_calls
 from pipeline.build_memory import build_collection_interval
@@ -87,7 +79,6 @@ from search.local_embed import load_local_embedder, turned_off
 from search.text_repr import generate_text_representations
 
 DEFAULT_DB_PATH = ".code-intel/graph.db"
-DEFAULT_PORT = 8765
 
 
 def _fail(message: str, next_step: str = "", code: int = 1) -> NoReturn:
@@ -332,16 +323,16 @@ def _publish_build(
         with store.lock(wait):
             before = store.input_dir()  # None: nothing was queryable before this build
             queryable = BuildManifest.load(before) if before else None
-            # An incremental build patches a private copy of the current database (StorageDelta + apply_delta).
+            # An incremental build patches a private copy of the current database (GraphStore.update).
             staging = store.stage(seed_from=before, seed_db=incremental)
             try:
                 went_incremental, history = _build_into(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
                     exclude, exclude_file, config, no_language, for_a_question,
                 )
-                manifest = BuildManifest.load(staging)
+                sha = history.head if history else manifest.be_commit_sha if (manifest := BuildManifest.load(staging)) else ""
                 BuildOptions.given(frontend, exclude, exclude_file, config, no_language, repo_path, store.state_dir).save(staging)
-                revision = store.publish(staging, manifest.be_commit_sha if manifest else "")
+                revision = store.publish(staging, sha)
             except BaseException:
                 store.discard(staging)
                 raise
@@ -555,13 +546,13 @@ def _build_into(
 
     _log("Detecting dead code...")
     stage("dead_code")
-    graph = detect_dead_code(graph, repo_path)
+    graph = detect_dead_code(graph, repo_path, frontend_root=frontend_root)
 
     _log("Analyzing change coupling...")
     stage("coupling")
     graph = detect_coupling(graph, repo_path, history=history)
 
-    # The summary, the pickle and the DB all describe the stored graph: drop what the
+    # The summary and the DB both describe the stored graph: drop what the
     # DB would not store (dangling and duplicate edges) before counting.
     stage("storage_prep")
     dangling, duplicates, externals = graph.normalize_for_storage()
@@ -571,6 +562,8 @@ def _build_into(
 
     # ── Persist the graph ──
     from code_intel.db import GraphStore
+    from code_intel.skills.sites import Mounts
+    from code_intel.skills.words import renew
 
     _log("Saving the graph...")
     stage("database")
@@ -578,14 +571,9 @@ def _build_into(
     adapter = GraphStore(db_path)
     adapter.init_db()
     adapter.bulk_load(graph)
+    renew(adapter, Mounts.by_root(default_source_roots(repo_path, frontend_root)))
     if not enrich:  # only enrichment asks the database again
         adapter.close()
-
-    # ── Serialize pickle for incremental builds (Phase 46) ──
-    pickle_path = output_dir / "graph.pickle"
-    _log("Serializing graph pickle...")
-    stage("serialize")
-    pickle_checksum = KnowledgeGraph.serialize(graph, symbol_table, pickle_path)
 
     # ── Search indexes (Phase 11) ──
     _log("Building text representations...")
@@ -727,10 +715,8 @@ def _build_into(
         fe_repo=frontend_root,
         graph_node_count=graph.node_count,
         graph_edge_count=graph.edge_count,
-        symbol_table=symbol_table,
         be_head=history.head,
     )
-    manifest_out.pickle_checksum = pickle_checksum
     manifest_out.path_filter = scan.fingerprint()
     manifest_out.languages_off = sorted(disabled)
     manifest_out.checkers, manifest_out.unanswered = checker.answered(graph), checker.unanswered(graph)
@@ -748,203 +734,8 @@ def _build_into(
     return False, history
 
 
-_LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})
-
-
 @click.command()
-@click.option("--port", default=DEFAULT_PORT, show_default=True, help="Port to listen on")
-@click.option("--host", default="127.0.0.1", show_default=True, help="Address to bind; widen (e.g. 0.0.0.0) explicitly")
-@click.option("--db", envvar="CODE_INTEL_DB", default=DEFAULT_DB_PATH, show_default=True, help="Path to the graph database (env CODE_INTEL_DB)")
-@click.option("--repo", envvar="CODE_INTEL_REPO", default=None, help="Repository the graph was built from (env CODE_INTEL_REPO; default: recorded at build time)")
-@click.option("--token", envvar="CODE_INTEL_TOKEN", default=None, help="Require 'Authorization: Bearer <token>' (env CODE_INTEL_TOKEN)")
-@click.option("--allowed-host", "allowed_hosts", multiple=True, help="Extra Host header name to accept (repeatable)")
-@click.option("--cors-origin", "cors_origins", multiple=True, help="Browser origin allowed by CORS (repeatable; default none)")
-@click.option(
-    "--review-context", envvar="CODE_INTEL_REVIEW_CONTEXT", default=None, type=click.Path(exists=True, dir_okay=False),
-    help="A change's `code-intel review-context --all --format json`: every reply puts the places it flagged first, "
-    "and the review_context tool answers from it (env CODE_INTEL_REVIEW_CONTEXT)",
-)
-@click.option("--verbose", is_flag=True, default=False, help="Show full request/response logging")
-def serve(
-    port: int, host: str, db: str, repo: str | None, token: str | None, allowed_hosts: tuple[str, ...],
-    cors_origins: tuple[str, ...], review_context: str | None, verbose: bool,
-) -> None:
-    """Start the MCP server over HTTP (JSON-RPC transport), on localhost unless --host says otherwise."""
-    # Imported here: fastapi + mcp cost ~0.35-1 s at import, which every other command would pay.
-    from code_intel.explorer.app import create_serve_app
-
-    db_path = _validate_db(str(up_to_date(db, repo)))
-    logging.basicConfig(level=logging.DEBUG if verbose else logging.WARNING)
-    if review_context:  # read by every revision the server loads (code_intel.mcp.flagged)
-        os.environ["CODE_INTEL_REVIEW_CONTEXT"] = str(Path(review_context).resolve())
-
-    shown = "localhost" if host in _LOOPBACK_BINDS else host
-    click.echo(
-        f"Starting code-intel MCP server on {host}:{port}...\n"
-        f"  DB:           {db_path}\n"
-        f"  MCP endpoint: http://{shown}:{port}/mcp\n"
-        f"  Health:       http://{shown}:{port}/health\n"
-        "Press Ctrl+C to stop. Graphs published by `code-intel build` are picked up without a restart."
-    )
-    if host not in _LOOPBACK_BINDS:
-        click.echo(
-            f"WARNING: listening on {host}, not only this machine."
-            + ("" if token else " No --token is set: anyone who can reach this port can read the code graph.")
-            + " Clients must send a Host header named by --host or --allowed-host.",
-            err=True,
-        )
-
-    app = create_serve_app(
-        Path(db), verbose=verbose, host=host, allowed_hosts=allowed_hosts, cors_origins=cors_origins, token=token,
-        repo_path=repo,
-    )  # follows the published revision (hot reload)
-    uvicorn.run(app, host=host, port=port, log_level="debug" if verbose else "warning")
-
-
-@click.command()
-@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to the graph database")
-@click.option("--model", default=DEFAULT_MODEL, show_default=True, help="Claude model for synthesis")
-@click.option("--recent", is_flag=True, default=False, help="Synthesize all changes since last run")
-@click.argument("scope", required=False)
-def synthesize(db: str, model: str, recent: bool, scope: str | None) -> None:
-    """Generate feature documentation from a PR, commit range, or recent changes.
-
-    SCOPE can be a PR number (e.g. 42), a commit range (e.g. abc..def),
-    or omitted when using --recent.
-    """
-    # Validate the optional 'synthesis' extra and ANTHROPIC_API_KEY before doing any work
-
-    if not has_extra("synthesis"):
-        _fail("synthesize needs the optional 'synthesis' extra.", how_to_add(*EXTRA_PACKAGES["synthesis"]))
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        _fail("ANTHROPIC_API_KEY not set.",
-              "export ANTHROPIC_API_KEY=..., or use `code-intel docs` for module docs that need no LLM")
-
-    from code_intel.agent.setup import leads_out
-    from code_intel.synthesis.index import FEATURES_DIR
-
-    if away := leads_out(Path.cwd(), FEATURES_DIR):  # before a model is paid
-        _fail(f"{FEATURES_DIR} is a link that leads out of the repository, to {away}.", "remove that link, or put a folder there")
-
-    # Exactly one of scope or --recent must be provided
-    if recent and scope:
-        _fail("Provide either SCOPE or --recent, not both.")
-    if not recent and not scope:
-        _fail("Provide a SCOPE (PR number or commit range) or use --recent.")
-
-    db_path = _validate_db(str(up_to_date(db)))
-
-    scope_str = "recent" if recent else scope
-    assert scope_str is not None  # guaranteed by validation above
-
-    from code_intel.db import GraphStore
-
-    adapter = GraphStore(db_path)
-    adapter.init_db(read_only=True)
-
-    # Create IntentStore if Pinecone key available (graceful degradation)
-    intent_store = None
-    if os.getenv("PINECONE_API_KEY"):
-        try:
-            from code_intel.intent.store import IntentStore
-
-            intent_store = IntentStore()
-        except Exception:
-            click.echo("Warning: IntentStore init failed, continuing without intent data.", err=True)
-
-    repo_path = Path.cwd()
-    click.echo(f"Assembling context for scope: {scope_str}")
-    ctx = assemble_context(adapter, intent_store, repo_path, scope_str)
-    click.echo(f"Assembled context: {len(ctx.changed_symbols)} symbols, {len(ctx.changed_files)} files")
-
-    # Output setup (shared between single and multi-doc paths)
-    output_dir = Path(FEATURES_DIR)
-    index = FeatureIndex(output_dir)
-
-    feature_store: FeatureStore | None = None
-    if os.getenv("PINECONE_API_KEY"):
-        try:
-            feature_store = FeatureStore()
-        except Exception:
-            click.echo("Warning: FeatureStore init failed, continuing without Pinecone.", err=True)
-
-    # Check if context is oversized and needs splitting
-    estimated_tokens = len(format_context_for_llm(ctx)) // 4
-
-    if estimated_tokens > TOKEN_BUDGET:
-        chunks = split_context_by_directory(ctx)
-        click.echo(f"Context oversized ({estimated_tokens:,} est. tokens), splitting into {len(chunks)} chunks")
-
-        chunk_results = synthesize_parallel(chunks, model)
-        click.echo(f"Synthesized {len(chunk_results)} of {len(chunks)} chunks")
-
-        for chunk_ctx, chunk_result in chunk_results:
-            output_path = write_feature_doc(chunk_result, chunk_ctx, output_dir, index, feature_store)
-            click.echo(f"  Created: {output_path} ({chunk_result.schema_used} schema, {chunk_result.input_tokens} input tokens)")
-    else:
-        click.echo(f"Synthesizing with {model}...")
-        result = synthesize_feature(ctx, model)
-        output_path = write_feature_doc(result, ctx, output_dir, index, feature_store)
-        click.echo(f"Created: {output_path} ({result.schema_used} schema, {result.input_tokens} input tokens)")
-
-
-@click.command("backfill-features")
-@click.option("--docs-dir", default="docs/features", show_default=True, help="Path to feature docs directory")
-def backfill_features(docs_dir: str) -> None:
-    """Rebuild Pinecone + JSON index + _index.md from existing markdown files.
-
-    This is the nuclear option for drift recovery: re-reads all markdown
-    files, rebuilds the JSON index, regenerates _index.md, and optionally
-    re-upserts all sections to Pinecone.
-    """
-    from code_intel.agent.setup import leads_out
-
-    docs_path = Path(docs_dir)
-    if away := leads_out(Path.cwd(), docs_dir):
-        _fail(f"{docs_dir} is a link that leads out of the repository, to {away}.", f"--docs-dir {away}, if you mean that folder")
-    if not docs_path.exists():
-        _fail(f"directory not found: {docs_path}",
-              "pass --docs-dir <folder of feature docs>, or write some first with `code-intel synthesize`")
-
-    # Rebuild JSON index from markdown files
-    index = FeatureIndex(docs_path)
-    count = index.rebuild_from_markdown(docs_path)
-    click.echo(f"Rebuilt JSON index: {count} features indexed")
-
-    # Regenerate _index.md
-    index.generate_index_md(docs_path)
-    click.echo("Regenerated _index.md")
-
-    # Sync to Pinecone if API key is set
-    if os.getenv("PINECONE_API_KEY"):
-        try:
-            store = FeatureStore()
-            store.delete_namespace()
-            click.echo("Cleared Pinecone features namespace")
-
-            upserted = 0
-            for md_file in sorted(docs_path.glob("*.md")):
-                if md_file.name == "_index.md":
-                    continue
-                content = md_file.read_text()
-                fm, body = parse_frontmatter(content)
-                if not fm:
-                    continue
-                slug = fm.get("slug", md_file.stem)
-                sections = _chunk_markdown_sections(str(slug), body, fm)
-                if sections:
-                    store.upsert_feature(str(slug), sections)
-                    upserted += len(sections)
-
-            click.echo(f"Pinecone synced: {upserted} sections upserted")
-        except Exception as exc:
-            click.echo(f"Warning: Pinecone sync failed: {exc}", err=True)
-    else:
-        click.echo("Pinecone sync skipped (PINECONE_API_KEY not set)")
-
-
-@click.command()
-@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Graph to check (its graph.pickle is read)")
+@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Graph to check")
 @click.option("--baseline", default=None, help="Optional reference graph of the same commit (e.g. a full build)")
 @click.option("--repo", default=None, help="Optional repo root: File nodes must be tracked at its HEAD")
 @click.option("--tolerance", default=0.10, show_default=True, help="Count-band tolerance against --baseline")
@@ -969,14 +760,12 @@ def check(
         _fail("--strict needs --baseline.", "pass --baseline <graph.db of a full build of the same commit>", code=2)
 
     def _load(path: str) -> KnowledgeGraph:
-        pickle_path = graph_dir(path) / "graph.pickle"
-        if not pickle_path.exists():
-            _fail(f"{pickle_path} not found.", f"build the graph first: {how_to_build(path)}", code=2)
         try:
-            graph, _ = KnowledgeGraph.deserialize(pickle_path)
-        except UnreadableGraph as exc:
-            _fail(f"{pickle_path} cannot be read: {exc}.", f"build the graph again: {how_to_build(path)}", code=2)
-        return graph
+            return load_graph(resolve_graph(path))
+        except FileNotFoundError:
+            _fail(f"no graph at {resolve_graph(path)}.", f"build the graph first: {how_to_build(path)}", code=2)
+        except UnreadableDatabase as exc:
+            _fail(str(exc), code=2)
 
     graph = _load(db)
     base = _load(baseline) if baseline else None
@@ -1041,7 +830,7 @@ def docs(
     writes nothing. `--dry-run` lists what would change; `--check` also exits 1 when something would.
     """
     from code_intel.agent.setup import leads_out
-    from code_intel.synthesis.module_docs import DocsOptions, LinkedFolder, generate_docs, load_graph
+    from code_intel.synthesis.module_docs import DocsOptions, LinkedFolder, generate_docs
 
     repo_path = Path(repo).resolve()
     # the graph that is typed can be of another repository: it is read there, and what is written goes where one stands
@@ -1053,16 +842,13 @@ def docs(
         _fail(f"{out} is a link that leads out of the repository, to {out_dir}.", f"{again} --out {out_dir}, if you want the pages there")
     asked = Path(db) if db else repo_path / DEFAULT_DB_PATH
     db_path = up_to_date(asked)
-    if not (graph_dir(db_path) / "graph.pickle").exists():
-        _fail(f"no graph at {graph_dir(db_path) / 'graph.pickle'}.", f"build it first: {how_to_build(asked, repo_path)}")
+    if not db_path.exists():
+        _fail(f"no graph at {db_path}.", f"build it first: {how_to_build(asked, repo_path)}")
     opts = DocsOptions(
         include_tests=include_tests, git=not no_git, only=modules, frontend_root=Path(frontend).resolve() if frontend else None,
         dry_run=dry_run or check,
     )
-    try:
-        graph = load_graph(db_path)
-    except UnreadableGraph as exc:
-        _fail(f"{graph_dir(db_path) / 'graph.pickle'} cannot be read: {exc}.", f"build it again: {how_to_build(asked, repo_path)}")
+    graph = load_graph(db_path)
     try:
         result = generate_docs(graph, repo_path, out_dir, opts)
     except LinkedFolder as exc:

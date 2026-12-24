@@ -90,12 +90,24 @@ def use_of(name: SyntaxNode) -> Use:
         return Use(False, True, "del")
     if above.type == "augmented_assignment" and above.child_by_field_name("left") == node:
         return Use(True, True, f"{one_line(above.child_by_field_name('operator'))} {one_line(above.child_by_field_name('right'))}")
+    if (assigned := set_on_a_type(node)) is not None:
+        return Use(False, True, one_line(assigned))
     if above.type == "as_pattern" and above.child_by_field_name("alias") == node:
         return Use(False, True, one_line(above.named_children[0]))
     if above.type in _SETS and above.child_by_field_name(_SETS[above.type][0]) == node:
         value = one_line(above.child_by_field_name(_SETS[above.type][1]))
         return Use(False, bool(value), value)  # ``x: int`` alone sets nothing
     return Use(True, False)
+
+
+def set_on_a_type(target: SyntaxNode) -> SyntaxNode | None:
+    """The value of ``type(self).size = 4`` for its ``.size``. The parser takes the line for the statement ``type Size = ...``, which can only
+    begin with a name."""
+    written = target.parent
+    statement = written.parent if target.type == "attribute" and written is not None and written.type == "type" else None
+    if written is None or statement is None or statement.type != "type_alias_statement" or statement.child_by_field_name("left") != written:
+        return None
+    return statement.child_by_field_name("right")
 
 
 def one_line(node: SyntaxNode | None, longest: int = 400) -> str:
@@ -130,18 +142,21 @@ class FieldLinks:
     """The links to fields, one for each user, field and kind, with every line and what is written there."""
 
     def __init__(self) -> None:
-        self._links: dict[tuple[str, str, EdgeType], tuple[set[int], list[tuple[int, str]], bool]] = {}
+        self._links: dict[tuple[str, str, EdgeType], tuple[dict[int, bool], list[tuple[int, str]]]] = {}
 
     def add(self, source: str, target: str, kind: EdgeType, line: int, value: str = "", sure: bool = True) -> None:
-        lines, values, certain = self._links.setdefault((source, target, kind), (set(), [], True))
-        lines.add(line)
+        lines, values = self._links.setdefault((source, target, kind), ({}, []))
+        lines[line] = sure or lines.get(line, False)
         if value:
             values.append((line, value))
-        self._links[source, target, kind] = lines, values, certain and sure
 
     def into(self, graph: KnowledgeGraph) -> int:
-        for (source, target, kind), (lines, values, certain) in self._links.items():
+        """A link is as sure as its surest line; one that is less sure says so itself."""
+        for (source, target, kind), (lines, values) in self._links.items():
             meta: dict[str, object] = {"resolution_tier": TIER, "language": "python", "lines": sorted(lines), "call_line": min(lines)}
+            certain = any(lines.values())
+            if certain and not all(lines.values()):
+                meta["places"] = [[line] if lines[line] else [line, None, MAY_RUN] for line in sorted(lines)]
             if kind == EdgeType.WRITES:
                 meta["values"] = [list(value) for value in sorted(values)]
             graph.add_edge(Edge(source, target, kind, 1.0 if certain else MAY_RUN, meta))

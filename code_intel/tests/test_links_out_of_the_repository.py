@@ -14,6 +14,7 @@ from code_intel.advanced.resolve import NodeInfo
 from code_intel.cli import cli
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.review.engine import review
 from code_intel.review.removed_uses import named_in_code
 from code_intel.review.snapshot import WORKTREE, Snapshot, SnapshotBuilder, tracked_worktree
@@ -65,7 +66,7 @@ def _build(repo: GitRepo, *args: str) -> tuple[str, KnowledgeGraph]:
     assert res.exit_code == 0, res.output
     from code_intel.freshness.revisions import resolve_graph
 
-    return res.output, KnowledgeGraph.deserialize(resolve_graph(db).parent / "graph.pickle")[0]
+    return res.output, load_graph(resolve_graph(db).parent)
 
 
 def test_only_a_link_out_of_the_repository_is_left_out(linked):

@@ -241,7 +241,7 @@ def test_check_passes(built) -> None:
     assert res.exit_code == 0, res.output
 
 
-def test_no_language_go_and_incremental_falls_back_on_go_changes(tmp_path: Path) -> None:
+def test_no_language_go_and_an_update_after_go_changes(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     db = tmp_path / "o" / "graph.db"
     res = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db), "--no-language", "go"])
@@ -253,7 +253,7 @@ def test_no_language_go_and_incremental_falls_back_on_go_changes(tmp_path: Path)
                     "commit", "-qam", "markup"], cwd=repo, check=True)
     res = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db), "--incremental", "--verbose"])
     assert res.exit_code == 0, res.output
-    assert "without incremental support" in res.output
+    assert "Incremental build complete" in res.output
     assert "pricing/pricing.go:Markup:Function" in {n.id for n in load_graph(db.parent).iter_nodes()}
 
 

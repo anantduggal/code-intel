@@ -591,7 +591,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--index", required=True, help="scip-clang index (index.scip)")
     ap.add_argument("--repo", required=True, help="repository root the index was built from")
-    ap.add_argument("--graph", required=True, help="code-intel graph directory (holds graph.pickle)")
+    ap.add_argument("--graph", required=True, help="code-intel graph directory (holds graph.db)")
     ap.add_argument("--language", required=True, choices=("c", "cpp"))
     ap.add_argument("--detail", help="write the missed/extra lists as JSON here")
     args = ap.parse_args(argv)
