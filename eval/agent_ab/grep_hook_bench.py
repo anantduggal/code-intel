@@ -141,7 +141,6 @@ def main() -> int:
                 "annotated": st.get("annotated", 0),
                 "resolved": st.get("resolved", 0),
                 "idents": st.get("idents", 0),
-                "stale_files": st.get("stale_files", 0),
                 "error": st.get("error"),
                 "rc": p.returncode,
                 "stderr": p.stderr[-200:],

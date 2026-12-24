@@ -61,6 +61,9 @@ class LanguagePlugin(Protocol):
     extensions: frozenset[str]
     maturity: Maturity
     shares_code_with: frozenset[str]  # the ids of the languages that its code can use without a binding, and that can use it
+    # A question waits for the edits of this language before it is answered. Yes only where the whole update after an edit was
+    # measured under 2 s on a large project, not merely where there is an update file by file.
+    quick_update: bool
 
     def available(self) -> bool:
         """True when the grammar and anything else the plug-in needs can be imported."""
@@ -95,6 +98,7 @@ class BaseLanguagePlugin:
     extensions: frozenset[str] = frozenset()
     maturity: Maturity = "L0"
     shares_code_with: frozenset[str] = frozenset()
+    quick_update = False
     grammar_module: str | None = None
 
     def available(self) -> bool:

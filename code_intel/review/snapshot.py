@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Self
 
-from code_intel.freshness.revisions import LinkedState, refuse_links
+from code_intel.freshness.revisions import LinkedState, make_state_dir
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
 from code_intel.review.scratch import ScratchDir, stop_waits
@@ -159,8 +159,11 @@ def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> None:
     """Write the files of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks, or with
     *links* those that stay inside; nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's
     own reason."""
+    # the commit's tree: of the commit itself git also writes the id, and that alone, with no file behind it, is an archive that Python
+    # calls broken; and it rewrites the files marked ``export-subst``
+    tree = f"{sha}^{{tree}}"
     errors = tempfile.TemporaryFile()  # not a pipe: git's stderr is read after the archive, so it can never block
-    proc = subprocess.Popen(["git", *LFS_AS_STORED, "archive", "--format=tar", sha], cwd=repo, stdout=subprocess.PIPE,
+    proc = subprocess.Popen(["git", *LFS_AS_STORED, "archive", "--format=tar", tree], cwd=repo, stdout=subprocess.PIPE,
                             stderr=errors, env=os.environ | {"GIT_LFS_SKIP_SMUDGE": "1"})
     assert proc.stdout is not None
     root = dest.resolve()
@@ -478,8 +481,8 @@ def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path 
     if graph.unanswered:  # the next review asks again
         return graph, asked
     try:
-        refuse_links(cache_dir.parent)
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        make_state_dir(cache_dir.parent)
+        cache_dir.mkdir(exist_ok=True)
         # Concurrent PRs can share a base. Never share a half-written temporary file.
         with tempfile.TemporaryDirectory(dir=cache_dir) as folder:
             tmp = Path(folder) / "graph"

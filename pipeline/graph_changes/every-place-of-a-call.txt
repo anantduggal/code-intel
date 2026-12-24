@@ -1,0 +1,2 @@
+A link has the places of all the calls it stands for (`places`), and of those that can reach an override (`dispatch_places`),
+where it had the place of one of them.

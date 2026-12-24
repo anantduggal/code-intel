@@ -36,7 +36,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, ClassVar
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, in_order
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.languages.base import BaseLanguagePlugin
@@ -1680,7 +1680,7 @@ class _CallWalker:
         self.pkg = gf.package
         self.file_id = f"{gf.path}:{gf.path.rsplit('/', 1)[-1]}:File"
         self.scopes = _Scopes()
-        self.used: set[tuple[str, str]] = set()  # (user, type) links made
+        self.used: dict[tuple[str, str], tuple[list[Edge], set[int]]] = {}  # (user, type) -> the links made, and the lines
         self._known: dict[tuple[int, int], tuple[object, _Gives]] = {}  # place of an expression -> the names as they were, and what it gives
         self.handover = Handover(self)
 
@@ -1713,6 +1713,10 @@ class _CallWalker:
                     if spec.type in ("type_spec", "type_alias"):
                         self.scopes = _Scopes()
                         self._walk_type(spec)
+        for links, lines in self.used.values():
+            if len(lines) > 1:
+                for link in links:
+                    link.metadata["places"] = in_order([line] for line in lines)
 
     def _node_at(self, decl) -> str | None:
         line = decl.start_point[0] + 1
@@ -1847,12 +1851,22 @@ class _CallWalker:
                 refs.append(target)
 
     def _type_edge(self, user: str, target: str, context: str, n) -> None:
-        if target != user and (user, target) not in self.used:
-            self.used.add((user, target))
-            for to, confidence, twin in self._builds(target, 1.0):
-                self._refer(user, to)
-                self.graph.add_edge(Edge(source_id=user, target_id=to, type=EdgeType.USES_TYPE, confidence=confidence, metadata={
-                    "context": context, "language": "go", "source_line": n.start_point[0] + 1, **twin}))
+        """One link for a user and a type, which `run` gives every line at the end: types are named so often that a link for each
+        place would be work for all that reads the links before they are joined."""
+        if target == user:
+            return
+        line = n.start_point[0] + 1
+        if (user, target) not in self.used:
+            links = [
+                Edge(source_id=user, target_id=to, type=EdgeType.USES_TYPE, confidence=confidence,
+                     metadata={"context": context, "language": "go", "source_line": line, **twin})
+                for to, confidence, twin in self._builds(target, 1.0)
+            ]
+            for link in links:
+                self._refer(user, link.target_id)
+                self.graph.add_edge(link)
+            self.used[user, target] = links, set()
+        self.used[user, target][1].add(line)
 
     def _bind_params(self, decl) -> None:
         """Declare the parameters and named results of a function. They begin with its body (Go spec, "Declarations and

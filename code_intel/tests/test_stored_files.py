@@ -74,6 +74,7 @@ def test_a_command_that_reads_it_says_so_in_one_line(built, tmp_path, held):
         "a graph with something else for its nodes": (odd, SymbolTable()),
     }
     bring(built, pickle.dumps(stored[held]) if held in stored else b"")
+    built.write("shop/a.py", "def a():\n    return 1\n")  # as it was built: a question has nothing to update
     check = ["check", "--db", str(built.db)]
     docs = ["docs", "--repo", str(built.path), "--db", str(built.db), "--out", str(tmp_path / "docs")]
     for command in (check, docs):

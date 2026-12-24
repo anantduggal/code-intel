@@ -11,6 +11,7 @@ class PythonPlugin(BaseLanguagePlugin):
     extensions = frozenset({".py"})
     maturity = "L4"
     grammar_module = "tree_sitter_python"
+    quick_update = True
 
     def parse(self, graph, symtab, ctx):
         from pipeline.parser import parse_repo

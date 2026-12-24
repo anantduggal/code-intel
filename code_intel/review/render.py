@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING
 
 from code_intel.review.issues import UNRANKED
@@ -10,6 +11,7 @@ from code_intel.review.model import Finding, Report
 from code_intel.review.price import price_line
 
 if TYPE_CHECKING:
+    from code_intel.review.accepted import Accepted
     from code_intel.review.design import DesignNote
     from code_intel.review.issues import Answer, Cite, Issue
 
@@ -24,10 +26,16 @@ def _short(sha: str) -> str:
     return sha if sha == "WORKTREE" else sha[:10]
 
 
+def _compared(report: Report) -> str:
+    if report.compared:
+        return f"code-intel review: {report.compared}"
+    return f"code-intel review {report.base} ({_short(report.base_sha)}) → {report.head} ({_short(report.head_sha)})"
+
+
 def render_text(report: Report, max_evidence: int = 5) -> str:
     c = report.counts()
     out = [
-        f"code-intel review {report.base} ({_short(report.base_sha)}) → {report.head} ({_short(report.head_sha)})",
+        _compared(report),
         (f"{len(report.files)} file(s), {len(report.changed)} changed symbol(s): "
          f"{c['error']} error(s), {c['warning']} warning(s), {c['info']} note(s) — {report.verdict()}"),
         *_prefixed("INCOMPLETE REVIEW: ", report.problems),
@@ -99,7 +107,7 @@ def render_markdown(report: Report, max_evidence: int = 8) -> str:
     lines = [
         "### code-intel review",
         "",
-        (f"`{report.base}` → `{report.head}` · {len(report.files)} file(s) · {len(report.changed)} changed symbol(s) · "
+        (f"{report.compared or f'`{report.base}` → `{report.head}`'} · {len(report.files)} file(s) · {len(report.changed)} changed symbol(s) · "
          f"**{c['error']}** error(s), **{c['warning']}** warning(s), {c['info']} note(s)"),
         "",
         *_prefixed("> **Incomplete review:** ", report.problems, end="\n"),
@@ -139,18 +147,48 @@ def render_answer(report: Report, answer: Answer) -> str:
     if answer.graph_flags:
         out += ["", "CODE-INTEL FLAGS (its checks' findings, not ranked with the issues)"]
         out += [line for i in answer.graph_flags for line in (f"  - {_loc(i.path, i.line)}  {_flat(i.what)}", *_also(i, "    also  "))]
+    if untrue := _not_as_described(report):
+        out += ["", "THE DESCRIPTION AND THE CHANGE DO NOT AGREE", *(f"  - {_loc(f.path, f.line)}  {_with_the_quote(f)}" for f in untrue)]
+    if answer.accepted:
+        out += ["", "LEFT OUT (the author names and accepts it)"]
+        out += [line for a in answer.accepted for line in _left_out(a)]
     out += ["", "NOTES", *(f"  - {n}" for n in answer.notes)] if answer.notes else []
     return "\n".join([*out, "", "SUMMARY", f"  {_summary(report, answer)}", *_prefixed("  ", _price(report))]) + "\n"
 
 
+def _left_out(a: Accepted, md: bool = False) -> list[str]:
+    """Its grade, its place, the remark and the author's words; and what it rests on, where our own checks found it, too."""
+    i = a.issue
+    place, gap = (f"`{_loc(i.path, i.line)}`", " ") if md else (_loc(i.path, i.line), "  ")
+    said, words = (_shown(_first_line(i.what)), _shown(_flat(a.words))) if md else (_first_line(i.what), _flat(a.words))
+    proof = [] if i.source == "model" else [_cite(c, md=md) for c in i.evidence[:4]]
+    line = f"{'- ' if md else '  - '}{i.severity.upper()} {place}{gap}{said}{gap}The author: \u201c{words}\u201d"
+    return [line, *_also(i, "    - also: ", md), *(f"    - {cite}" for cite in proof)]
+
+
+def _shown(text: str) -> str:
+    """*text* in Markdown, where an open ``<!--`` hides all that comes after it, but in code."""
+    return re.sub(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|<!--", lambda m: "&lt;!--" if m[0] == "<!--" else m[0], text, flags=re.DOTALL)
+
+
+def _not_as_described(report: Report) -> list[Finding]:
+    """What the check of the author's words against the change found, but for the notes. The model is not shown it."""
+    return [f for f in report.findings if f.source == "description" and f.severity != "info"]
+
+
+def _with_the_quote(f: Finding) -> str:
+    return " ".join([_flat(f.title), *(f"({_flat(e.note)})" for e in f.evidence if e.path == "(description)")])
+
+
 def _proof(issue: Issue) -> str:
     """How well the issue is shown, and by what; for one that nobody looked at, only what is known of it."""
-    return issue.why if issue.proof == UNRANKED else f"{issue.proof}: {issue.why}" if issue.why else issue.proof
+    why = _flat(issue.why)
+    return why if issue.proof == UNRANKED else f"{issue.proof}: {why}" if why else issue.proof
 
 
-def _also(issue: Issue, before: str) -> list[str]:
+def _also(issue: Issue, before: str, md: bool = False) -> list[str]:
     """What another answer says of the same failure, a line each: wherever an issue is shown, all that was said of it is."""
-    return [before + _flat(said) for said in issue.also]
+    return [before + (_shown(_flat(said)) if md else _flat(said)) for said in issue.also]
 
 
 def _issue_text(n: int, issue: Issue) -> list[str]:
@@ -158,15 +196,15 @@ def _issue_text(n: int, issue: Issue) -> list[str]:
     out = ["", f"{n}  {grade}{_loc(issue.path, issue.line)}" + _sym(issue.symbol), f"   {_flat(issue.what)}"]
     out += _also(issue, f"   {'also':10} ")
     out += [f"   {'evidence' if k == 0 else '':9} {c.kind:6}  {_cite(c)}" for k, c in enumerate(issue.evidence[:4])]
-    out += [f"   fix        {issue.fix}"] if issue.fix else []
-    out += [f"   {'severity':10} {issue.severity_why}"] if issue.severity_why else []
+    out += [f"   fix        {_inert(issue.fix)}"] if issue.fix else []
+    out += [f"   {'severity':10} {_flat(issue.severity_why)}"] if issue.severity_why else []
     return out + ([f"   {'note' if issue.proof == UNRANKED else 'proof':10} {proof}"] if (proof := _proof(issue)) else [])
 
 
 def render_answer_markdown(report: Report, answer: Answer) -> str:
     """The PR body: the count line, a table of the issues, each issue with its evidence folded, then NOTES, SUMMARY
     and a machine line for CI (``<!-- code-intel-review: {...} -->``)."""
-    lines = ["### code-intel review", "", f"**{answer.headline()}**", "",
+    lines = ["### code-intel review", "", f"**{answer.headline()}**", "", *([f"Reviewed: {report.compared}.", ""] if report.compared else []),
              *_prefixed("> **Incomplete review:** ", report.problems, end="\n"),
              *_prefixed("> **Not in the graph:** ", report.not_in_graph, end="\n")]
     if answer.issues:
@@ -180,7 +218,13 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
     lines += _design_markdown(answer)
     if answer.graph_flags:
         lines += ["", "**Code-intel flags** (its checks' findings, not ranked with the issues)", ""]
-        lines += [line for i in answer.graph_flags for line in (f"- `{_loc(i.path, i.line)}` {_cell(i.what)}", *_also(i, "  - also: "))]
+        lines += [line for i in answer.graph_flags for line in (f"- `{_loc(i.path, i.line)}` {_cell(i.what)}", *_also(i, "  - also: ", md=True))]
+    if untrue := _not_as_described(report):
+        lines += ["", "**The description and the change do not agree**", ""]
+        lines += [f"- `{_loc(f.path, f.line)}` {_shown(_with_the_quote(f))}" for f in untrue]
+    if answer.accepted:
+        lines += ["", "**Left out** (the author names and accepts it)", ""]
+        lines += [line for a in answer.accepted for line in _left_out(a, md=True)]
     lines += ["", "**Notes**", "", *(f"- {n}" for n in answer.notes)] if answer.notes else []
     counts = answer.counts()
     return "\n".join([*lines, "", f"_{_summary(report, answer)}_", "", *_prefixed("", _price(report), end="\n"),
@@ -213,20 +257,20 @@ def _design_markdown(answer: Answer) -> list[str]:
 
 def issue_comment(issue: Issue) -> str:
     """One issue as a PR comment, inline at its line: severity and sentence, the evidence, the fix."""
-    lines = [f"**{issue.severity.upper()}** · {issue.what}", *(f"\nAlso: {said}" for said in issue.also)]
+    what, fix, bad = _shown(_inert(issue.what)), _shown(_inert(issue.fix)), _shown(_flat(issue.severity_why))
+    lines = [f"**{issue.severity.upper()}** · {what}", *_also(issue, "\nAlso: ", md=True)]
     if issue.evidence:
         lines += ["", "Evidence" if issue.proof == UNRANKED else "Evidence (code-intel)", *(f"- {c.kind} {_cite(c, md=True)}" for c in issue.evidence)]
-    lines += [f"\n**Fix:** {issue.fix}"] if issue.fix else []
-    said = [f"Severity: {issue.severity_why}." if issue.severity_why else "", "" if not (proof := _proof(issue)) else f"Proof: {proof}."]
-    why = " ".join(filter(None, said)) if issue.proof != UNRANKED else " ".join(filter(None, [said[0], issue.why]))
+    lines += [f"\n**Fix:** {fix}"] if fix else []
+    said = [f"Severity: {bad}." if bad else "", "" if not (proof := _shown(_proof(issue))) else f"Proof: {proof}."]
+    why = " ".join(filter(None, said)) if issue.proof != UNRANKED else " ".join(filter(None, [said[0], _shown(_flat(issue.why))]))
     return "\n".join(lines + ([f"\n_{why}_"] if why else []))
 
 
 def _header(report: Report, answer: Answer) -> str:
     with_graph = " + code-intel" if report.context is not None else ""  # else the model reviewed without its facts
     who = answer.model + with_graph if answer.model else "code-intel checks only (no model)"
-    return (f"code-intel review {report.base} ({_short(report.base_sha)}) → {report.head} ({_short(report.head_sha)})"
-            f"    {len(report.files)} file(s) · " + (f"{len(report.changed)} changed symbol(s) · " if report.context is not None else "") + who)
+    return (f"{_compared(report)}    {len(report.files)} file(s) · " + (f"{len(report.changed)} changed symbol(s) · " if report.context is not None else "") + who)
 
 
 def _cite(c: Cite, md: bool = False) -> str:
@@ -241,18 +285,27 @@ def _cite(c: Cite, md: bool = False) -> str:
 
 def _first_line(text: str, cap: int = 160) -> str:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    first = lines[0] if lines else ""
+    first = _inert(lines[0]) if lines else ""
     return first[:cap] + (" …" if len(lines) > 1 or len(first) > cap else "")
+
+
+#: Signs that are not shown but obeyed: a terminal's, but for the end of a line and the tab, and those that turn the direction of a text.
+_OBEYED = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
+def _inert(text: str) -> str:
+    """*text* as it is, without the signs by which whoever wrote it could wipe or change what stands beside it."""
+    return _OBEYED.sub("", text.replace("\r\n", "\n"))
 
 
 def _flat(text: str) -> str:
     """A sentence on one line: newlines and runs of spaces become one space."""
-    return " ".join(text.split())
+    return " ".join(_inert(text).split())
 
 
 def _cell(text: str) -> str:
     """*text* as one Markdown table cell: on one line, its pipes escaped."""
-    return _flat(text).replace("|", "\\|")
+    return _shown(_flat(text)).replace("|", "\\|")
 
 
 def _code(text: str) -> str:

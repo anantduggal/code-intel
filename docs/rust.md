@@ -47,6 +47,9 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   `BTreeMap::new()`, `HashSet::new()`), the first `v.push(x)`, `insert(..)` or `entry(k)` gives the element, key and
   value types, as rust-analyzer infers them, so `v.iter()` and closures over the elements resolve further down.
   A type written on the `let` is never replaced.
+- **Awaiting a value** uses the output of its resolved standard `IntoFuture` or `Future` implementation.
+  Awaiting an async function once yields its declared return type, even when that type can itself be awaited.
+  For an async block the tail expression supplies the output. Pinning or boxing a future preserves it.
 - **A block's value is its last expression, read with the block's own `let`s:** so a closure such as
   `|| { let mut c = dir.command(); c.set(); c }`, or `let made = { let c = make(); c };`, gives `c`'s type to what
   calls it or reads it.
@@ -56,6 +59,13 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.
+
+For a macro invoked in a module, trait or impl, `callers` names the file once per macro,
+however many times the file invokes it. A generated function with its own node owns its
+invocation instead. Only the macro itself is called at an item site. Its arguments may be
+declarations or data.
+An unqualified macro from a dependency needs an import, including a matching `#[macro_use]`.
+Rust keeps imports and exports inside `cfg_attr` across build configurations.
 
 ## How dead code decides
 
@@ -69,11 +79,18 @@ A Rust function is alive when an alive function calls it, or when it is a root
 | A trait's declaration of a method that an impl implements | `alive_protocol` |
 | A library crate's public API: `pub` and reachable from the crate root through `pub mod` or `pub use`, or a `pub` type that an exposed signature or field names | `alive_public_api` |
 | `#[no_mangle]`, `#[export_name]`, a declaration in an `extern` block | `alive_exported` |
+| A function that an attribute macro hands out of the crate, on the function, its `impl` or a `mod` around it: `#[pyfunction]`, `#[pymethods]`, `#[napi]`, `#[wasm_bindgen]`, `#[tauri::command]`, `#[uniffi::export]`, `#[cxx::bridge]`, `#[program]`, `#[Object]`, `#[interface]`, `#[OpenApi]`, `#[ctor]` and more | `alive_exported` |
 | A function an attribute names (`#[arg(value_parser = parse_millis)]`, `#[serde(default = "port")]`) | `alive_reference` |
 
 Some uses are not calls: a function passed as a value (`.map(Error::regex)`) and a call written in a
 `macro_rules!` body. These keep a function alive only while the function using it is alive. They are in
 `metadata.dead_code_refs` of the user, and are not CALLS edges.
+
+**Attribute macros.** A macro is known by the crate it comes from (the `use` lines, a glob import, `#[macro_use] extern crate`, a renamed
+dependency), and what it hands out by its own source: `#[napi] impl` only the methods marked `#[napi]`, `#[wasm_bindgen] impl` only the `pub` ones.
+Macros such as `#[tracing::instrument]` leave the function to the crate, so it is judged as without them. What any other macro does with its
+function is not known: where nothing uses the function, it is `suspected` with `dead_detail: given_to_macro`, not dead, and what it calls is
+kept. The tables are in `pipeline/languages/rust_macros.py`.
 
 ## What to expect
 

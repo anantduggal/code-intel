@@ -4,7 +4,6 @@ Provides five resources exposing graph metadata:
 - repo://schema -- node/edge types and their properties
 - repo://communities -- community list with metadata
 - repo://processes -- process list with entry points
-- repo://staleness -- index freshness status
 - repo://context -- repository overview with aggregate counts
 """
 
@@ -12,14 +11,12 @@ from __future__ import annotations
 
 import json
 import logging
-import subprocess
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
-from code_intel.mcp.staleness import check_staleness
 
 logger = logging.getLogger(__name__)
 
@@ -50,13 +47,14 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
         "1.0 direct resolved | 0.8 re-export/alias | 0.5 fuzzy match",
     ),
     "CALLS": (
-        "Function/method invocation; a constructed class to the __init__ it runs (tier constructor_init)",
+        "Function/method invocation; a constructed class to the __init__ it runs (tier constructor_init). Metadata places: each "
+        "call as [line, column] or [line], where there are several; else call_at and call_line",
         "Created by call_tracer from AST call-expression analysis",
         "1.0 same-file/import-resolved | 0.8 receiver method | 0.5 global fuzzy",
     ),
     "REFERENCES": (
         "A function or method used as a value, not called there: passed, stored, assigned or returned "
-        "(Thread(target=f), {'GET': handler}, register(callback=f)); metadata call_line is where. A property "
+        "(Thread(target=f), {'GET': handler}, register(callback=f)); metadata places is where, or call_line if it is one. A property "
         "read runs its getter: it is not one. In TypeScript also a read of a module-level constant, and from the "
         "constant to the function that built its value (const api = make(); metadata built_by). In Python also from a def "
         "or class to what its header or decorators call, which the code that runs the statement calls (metadata built_by)",
@@ -269,61 +267,6 @@ def register_resources(
             if entry_point:
                 lines.append(f"- **Entry point:** {entry_point}")
             lines.append("")
-        return "\n".join(lines)
-
-    @mcp.resource("repo://staleness")
-    async def staleness_resource() -> str:
-        """Index freshness: commits behind, changed files since last index."""
-        if not db_path:
-            return "# Staleness\n\nNo database path configured."
-
-        is_stale, commits_behind = check_staleness(repo_path, db_path)
-
-        lines = ["# Index Staleness", ""]
-        lines.append(f"- **Commits behind HEAD:** {commits_behind}")
-        lines.append(f"- **Stale:** {'Yes' if is_stale else 'No'}")
-
-        # Read last indexed commit from metadata
-        from code_intel.freshness.revisions import graph_dir
-
-        metadata_path = graph_dir(db_path) / "metadata.json"
-        if metadata_path.exists():
-            try:
-                with open(metadata_path) as f:
-                    metadata = json.load(f)
-                last_sha = metadata.get("last_indexed_commit", "unknown")
-                lines.append(f"- **Last indexed commit:** {last_sha}")
-            except (json.JSONDecodeError, OSError):
-                lines.append("- **Last indexed commit:** (error reading metadata)")
-        else:
-            lines.append("- **Last indexed commit:** (no metadata file)")
-
-        # List changed files since last index
-        if commits_behind > 0 and metadata_path.exists():
-            try:
-                with open(metadata_path) as f:
-                    metadata = json.load(f)
-                last_sha = metadata.get("last_indexed_commit")
-                if last_sha:
-                    result = subprocess.run(
-                        ["git", "diff", "--name-only", f"{last_sha}..HEAD"],
-                        cwd=repo_path,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                    if result.returncode == 0:
-                        changed = [f for f in result.stdout.strip().splitlines() if f]
-                        if changed:
-                            lines.append("")
-                            lines.append(f"### Changed Files ({len(changed)})")
-                            for fpath in changed[:50]:
-                                lines.append(f"- {fpath}")
-                            if len(changed) > 50:
-                                lines.append(f"- ...and {len(changed) - 50} more")
-            except (json.JSONDecodeError, OSError, subprocess.SubprocessError):
-                pass
-
         return "\n".join(lines)
 
     @mcp.resource("repo://context")

@@ -8,6 +8,7 @@ import textwrap
 
 import pytest
 
+from code_intel.constants import EdgeType
 from code_intel.tests.test_java_plugin import _calls, needs_grammar
 from pipeline.build import build_languages, legacy_plans
 from pipeline.languages import load_plugins
@@ -128,7 +129,27 @@ def test_a_reference_to_a_type_the_repository_lacks_links_nothing(calls) -> None
 
 
 @needs_grammar
-def test_an_edge_only_references_make_says_so_and_a_written_call_makes_it_a_call(calls) -> None:
-    assert calls[(EACH, SHOP + "Orders.add")]["via"] == "method_reference"
-    tally = calls[(TALLY, SHOP + "Orders.add")]
-    assert (tally["via"], tally["sites"]) == ("bare", 2)
+def test_each_call_and_each_reference_has_an_edge_that_says_which_it_is_and_where(git_repo) -> None:
+    repo = git_repo("lines")
+    source = """\
+    package shop;
+
+    class Orders {
+        void add(String sku) { }
+        void run(java.util.List<String> skus) {
+            skus.forEach(this::add);
+            add("a");
+            add("b"); add("c");
+        }
+    }
+    """
+    repo.write("Orders.java", textwrap.dedent(source))
+    repo.commit("init")
+    graph = build_languages(legacy_plans(repo.path, None, load_plugins(), disabled=set())).graph
+    edges = [e.metadata for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.target_id.endswith("Orders.add:Method")]
+    assert sorted((m["call_at"], m["via"]) for m in edges) == [
+        ([6, 27], "method_reference"),
+        ([7, 8], "bare"),
+        ([8, 8], "bare"),
+        ([8, 18], "bare"),
+    ]

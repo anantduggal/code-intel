@@ -21,10 +21,11 @@ import logging
 import re
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
+from types import MappingProxyType
 
 from code_intel.constants import DUNDER_METHODS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -35,6 +36,7 @@ from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.source import read_source_text
+from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.unused_imports import mark_dead_imports
 
 logger = logging.getLogger(__name__)
@@ -95,14 +97,6 @@ def _classify_framework(node: Node, graph: KnowledgeGraph, rules: list[tuple[str
         for reason_prefix, pattern in rules if rules is not None else _framework_rules():
             if pattern.search(dec_str):
                 return f"{reason_prefix}: {dec_str}"
-    return None
-
-
-def _classify_protocol(node: Node, graph: KnowledgeGraph) -> str | None:
-    """DEAD-003: Protocol/ABC implementations are alive."""
-    edges = graph.get_edges(edge_type=EdgeType.IMPLEMENTS, source_id=node.id)
-    if edges:
-        return f"alive_protocol: implements {edges[0].target_id}"
     return None
 
 
@@ -207,7 +201,6 @@ def _classify_signal(node: Node, graph: KnowledgeGraph) -> str | None:
 
 DEFAULT_CLASSIFIERS: list[Classifier] = [
     _classify_framework,  # DEAD-002, DEAD-008 (@property, Celery, signal handlers)
-    _classify_protocol,  # DEAD-003
     _classify_dunder,  # DEAD-004
     _classify_exported,  # DEAD-008 (__init__.py exports)
     _classify_test,  # DEAD-007
@@ -698,6 +691,7 @@ def _name_read_demotions(
     dead_candidates: set[str],
     callers_of: dict[str, set[str]],
     in_text: dict[str, list[tuple[str, int]]],
+    by_modules: Mapping[str, list[tuple[str, int]]] = MappingProxyType({}),
 ) -> tuple[dict[str, str], dict[str, str], set[str], set[str]]:
     """Dead candidates whose bare name is read outside their own definition -> reason; for every candidate that
     stays dead, what the name-read check found (its evidence must say why reads did not count, not "0 reads");
@@ -715,13 +709,18 @@ def _name_read_demotions(
     # the parser keeps at most MAX_LINES_PER_NAME lines per (file, name): a full list may hide a later read in live
     # code, so reads from a full list are never discounted as "inside dead code"
     capped: set[tuple[str, str]] = set()
+    # lines with several definitions or statements on them: such a line does not say which of them reads
+    shared: set[tuple[str, int]] = set()
     for node in graph.iter_nodes():
         if node.kind == NodeKind.FILE and node.metadata and "name_reads" in node.metadata:
             files_with_reads.add(node.file_path)
+            shared.update((node.file_path, line) for line in node.metadata.get("shared_lines", ()))
             for name, lines in (node.metadata["name_reads"] or {}).items():
                 reads[name].extend((node.file_path, line) for line in lines)
                 if len(lines) >= MAX_LINES_PER_NAME:
                     capped.add((node.file_path, name))
+    for name, places in by_modules.items():
+        reads[name].extend(places)
     not_collected = "name reads not collected for this language"
     if not reads and not in_text:
         return {}, {nid: not_collected for nid in dead_candidates if symbol_by_id[nid].file_path not in files_with_reads}, set(), set()
@@ -743,8 +742,12 @@ def _name_read_demotions(
             class_of[edge.target_id] = edge.source_id
 
     def enclosing(file_path: str, line: int) -> str | None:
-        inside = [(e - s, sid) for s, e, sid in spans.get(file_path, ()) if s <= line <= e]
-        return min(inside)[1] if inside else None
+        inside = sorted((e - s, sid) for s, e, sid in spans.get(file_path, ()) if s <= line <= e)
+        if len(inside) > 1 and inside[0][0] == inside[1][0]:
+            shared.add((file_path, line))
+        if (file_path, line) in shared:
+            return None
+        return inside[0][1] if inside else None
 
     wanted = {symbol_by_id[nid].name.rsplit(".", 1)[-1] for nid in dead_candidates}
     # getattr(x, "do_" + cmd) is stored as "do_*", getattr(self, "do_" + cmd) as "self.do_*"
@@ -824,7 +827,7 @@ def _name_read_demotions(
             bare = node.name.rsplit(".", 1)[-1]
             start, end = node.start_line or 0, node.end_line or node.start_line or 0
             for file_path, line, key in sites(nid, bare):
-                if file_path == node.file_path and start <= line <= end:
+                if file_path == node.file_path and start <= line <= end and (file_path, line) not in shared:
                     continue
                 if (file_path, key) not in capped and not can_run((file_path, line)):
                     continue
@@ -858,6 +861,31 @@ def _name_read_demotions(
         if any(not is_test_path(path) for path, _ in _reads_outside(symbol_by_id[nid], text_sites[nid]))
     }
     return demoted, notes, referenced, in_live_text
+
+
+def _named_by_modules(
+    graph: KnowledgeGraph, repo_path: Path, symbol_by_id: dict[str, Node], dead_candidates: set[str]
+) -> dict[str, list[tuple[str, int]]]:
+    """Name -> where a JavaScript or TypeScript module may name a function that a script defines for all files of the page. A module's
+    ``name_reads`` leave out what it neither defines nor imports; this is asked for a candidate in a script only, so hardly ever."""
+    files = [n for n in graph.iter_nodes() if n.kind == NodeKind.FILE and Path(n.file_path).suffix in _TS_EXTENSIONS]
+    scripts = {n.file_path for n in files if (n.metadata or {}).get("script")}
+    wanted = {symbol_by_id[nid].name for nid in dead_candidates if symbol_by_id[nid].file_path in scripts}
+    found: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    for path in (n.file_path for n in files if wanted and n.file_path not in scripts):
+        try:
+            text = read_source_text(repo_path / path, encoding="utf-8", errors="replace")
+        except OSError:  # it cannot be told, so it counts
+            text = " ".join(wanted)
+        if wanted.isdisjoint(_BARE_WORD.findall(text)):
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            for name in wanted.intersection(_BARE_WORD.findall(line)):
+                found[name].append((path, number))
+    return found
+
+
+_BARE_WORD = re.compile(r"(?<![\w$.])[A-Za-z_$][\w$]*")
 
 
 def _reads_outside(node: Node, sites: list[tuple[str, int, str]]) -> list[tuple[str, int]]:
@@ -1729,8 +1757,8 @@ def _direct_calls(graph: KnowledgeGraph) -> list[Edge]:
 
 
 def _implied_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
-    """(user, used, confidence) for the uses that are not direct calls: nested defs, and overrides reached by
-    dispatch."""
+    """(user, used, confidence) for the uses that are not direct calls: nested defs, overrides reached by dispatch, and
+    methods that implement one of a base, an interface or a trait."""
     return _nested_uses(graph) + _dispatch_uses(graph)
 
 
@@ -1758,12 +1786,19 @@ def _unread_nested_lines(graph: KnowledgeGraph) -> dict[str, set[int]]:
 def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
     """An override reached by dispatch (``self.m()`` in a base class) runs only on an instance of its class or of a
     subclass, so those classes are its users, not the calling site (rapid type analysis). Taking the calling site
-    kept every override of a never-built subclass alive."""
+    kept every override of a never-built subclass alive. The same holds for a method that implements another, which
+    whoever has the interface may call."""
     dispatch = [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if _is_dispatch(e)]
-    if not dispatch:
+    implementing = [e for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS) if e.source_id.endswith(f":{NodeKind.METHOD}")]
+    if not dispatch and not implementing:
         return []
     class_of, subclasses = _method_classes(graph), _subclass_index(graph)
     uses: list[tuple[str, str, float]] = []
+    for e in implementing:
+        cls = class_of.get(e.source_id)
+        users = _with_subclasses(cls, subclasses) if cls is not None else {e.target_id}
+        sure = 1.0 if (e.metadata or {}).get("by_shape") else e.confidence  # Go: it does fit, and nobody says so in the code
+        uses.extend((user, e.source_id, sure) for user in sorted(users))
     for e in dispatch:
         cls = class_of.get(e.target_id)
         caller = graph.get_node(e.source_id)
@@ -1861,12 +1896,6 @@ def detect_dead_code(
         users.discard(nid)
 
     # 2b. Pre-compute indices for expensive classifiers (Phase 19 perf fix)
-    # Protocol: source_id -> first IMPLEMENTS target_id
-    implements_target: dict[str, str] = {}
-    for edge in graph.get_edges(edge_type=EdgeType.IMPLEMENTS):
-        if edge.source_id not in implements_target:
-            implements_target[edge.source_id] = edge.target_id
-
     # Pydantic: set of method IDs defined by Pydantic classes
     all_nodes = graph.iter_nodes()
     pydantic_class_ids = {n.id for n in all_nodes if n.kind == NodeKind.CLASS and n.metadata and n.metadata.get("is_pydantic")}
@@ -1884,12 +1913,6 @@ def detect_dead_code(
                 depends_names.update(_DEPENDS_RE.findall(text))
 
     # Build optimized classifiers that use O(1) lookups instead of O(N) scans
-    def _fast_classify_protocol(node: Node, _graph: KnowledgeGraph) -> str | None:
-        target = implements_target.get(node.id)
-        if target:
-            return f"alive_protocol: implements {target}"
-        return None
-
     def _fast_classify_pydantic(node: Node, _graph: KnowledgeGraph) -> str | None:
         if node.metadata and node.metadata.get("is_pydantic"):
             return "alive_pydantic: Pydantic model"
@@ -1910,15 +1933,13 @@ def detect_dead_code(
     # Swap expensive classifiers with fast versions
     classifier_replacements: dict[Classifier, Classifier] = {
         _classify_framework: _fast_classify_framework,
-        _classify_protocol: _fast_classify_protocol,
         _classify_pydantic: _fast_classify_pydantic,
         _classify_fastapi_depends: _fast_classify_fastapi_depends,
     }
     optimized_classifiers = [classifier_replacements.get(c, c) for c in active_classifiers]
 
     logger.info(
-        "Pre-computed indices: %d IMPLEMENTS, %d pydantic methods, %d Depends names",
-        len(implements_target),
+        "Pre-computed indices: %d pydantic methods, %d Depends names",
         len(pydantic_method_ids),
         len(depends_names),
     )
@@ -1965,6 +1986,14 @@ def detect_dead_code(
         if isinstance(reason, str) and reason.startswith("alive_"):
             alive_reasons.setdefault(nid, reason)
 
+    # 3a'''''. What a language plug-in cannot judge: something it cannot read may use the symbol (a Rust attribute macro). Such a
+    # symbol keeps what it uses, and where nothing else uses it, it is suspected with that reason (rust_macros.py)
+    unsure = {
+        nid: reason
+        for nid, node in symbol_by_id.items()
+        if nid not in alive_reasons and isinstance(reason := (node.metadata or {}).get("dead_code_unsure"), str)
+    }
+
     logger.info("Alive classifications: %d", len(alive_reasons))
 
     # 3b. Forward BFS from entry points (FWD-01 through FWD-05)
@@ -1974,10 +2003,10 @@ def detect_dead_code(
     unmounted_endpoints = _verify_router_mounts(graph, symbol_ids)
 
     # 4. Multi-pass fixed-point (DEAD-001)
-    dead_candidates = _run_fixed_point(symbol_ids, alive_reasons, callers_of)
+    dead_candidates = _run_fixed_point(symbol_ids, alive_reasons | unsure, callers_of)
 
     # 5. SCC detection (DEAD-001)
-    scc_dead = _detect_dead_sccs(symbol_ids, dead_candidates, alive_reasons, callers_of)
+    scc_dead = _detect_dead_sccs(symbol_ids, dead_candidates, alive_reasons | unsure, callers_of)
     dead_candidates.update(scc_dead)
 
     # 5b. Name-read rule: a zero-caller symbol whose name is read anywhere outside its own definition is ALIVE,
@@ -1987,7 +2016,7 @@ def detect_dead_code(
     # The read is kept as ``dead_gap`` so the gaps can be reported to the call-graph owners and counted.
     in_text = _paths_in_text(graph)
     name_read_gaps, read_notes, read_in_dead, in_live_text = _name_read_demotions(
-        graph, symbol_by_id, dead_candidates, callers_of, in_text
+        graph, symbol_by_id, dead_candidates, callers_of, in_text, _named_by_modules(graph, repo_path, symbol_by_id, dead_candidates)
     )
     dead_candidates -= name_read_gaps.keys()
 
@@ -1998,6 +2027,10 @@ def detect_dead_code(
             test_node_ids.add(node.id)
 
     suspected = _detect_suspected(symbol_ids, dead_candidates, alive_reasons, callers_of, caller_confidence, test_node_ids, in_live_text)
+
+    for nid, reason in unsure.items():
+        if not callers_of.get(nid, set()) - dead_candidates:
+            suspected[nid] = reason
 
     # 7. Deprecated detection
     deprecated = _detect_deprecated(symbol_ids, symbol_by_id, repo_path)
@@ -2034,7 +2067,9 @@ def detect_dead_code(
             node.metadata["dead_reason"] = suspected[nid]
             # Determine suspected dead_detail
             reason_text = suspected[nid]
-            if "test" in reason_text:
+            if reason_text == unsure.get(nid):
+                node.metadata["dead_detail"] = "given_to_macro"
+            elif "test" in reason_text:
                 node.metadata["dead_detail"] = "test_only"
             elif "low-confidence" in reason_text or "low_confidence" in reason_text:
                 node.metadata["dead_detail"] = "low_confidence"

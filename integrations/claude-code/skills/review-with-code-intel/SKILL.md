@@ -14,8 +14,8 @@ review context: step 1 says where to get it. (The MCP server serves the other to
 
 ## code-intel's review context for this change
 
-code-intel ran this when the skill loaded, for the range in `CODE_INTEL_REVIEW_RANGE` (the uncommitted changes when
-that is unset): every flag it raised, each whole, with nothing cut for length. It opens with `## CODE-INTEL FLAGS:`.
+code-intel ran this when the skill loaded, for the range in `CODE_INTEL_REVIEW_RANGE` (all that a pull
+request of this branch would hold, uncommitted work too, when that is unset): every flag it raised, each whole, with nothing cut for length. It opens with `## CODE-INTEL FLAGS:`.
 
 !`code-intel review-context --all --format markdown`
 

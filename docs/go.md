@@ -11,7 +11,7 @@ no Go toolchain. Turn it off with `--no-language go`.
 | L2 imports | IMPORTS from a file to every file of the module package it imports, or to one ExternalModule node per package of another module. |
 | L3 calls | CALLS from each function or method to the module function or method it calls. A call in the value of a package variable comes from the File. |
 | L3 values | REFERENCES from whatever names a module function or method without calling it (`RunE: runList`) to that function. REFERENCES also from a place that hands a type over as an interface, see below. |
-| L4 types | USES_TYPE from whatever names a type of the module (a parameter, result, field, literal, conversion, assertion or type switch) to that type. IMPLEMENTS from a type and its methods to each module interface it satisfies. |
+| L4 types | USES_TYPE from whatever names a type of the module (a parameter, result, field, literal, conversion, assertion or type switch) to that type, with every line where it does (`metadata.places`, where there are several). IMPLEMENTS from a type and its methods to each module interface it satisfies. |
 | L4 dead code | Functions, methods and types get a `dead_status`. |
 
 A package in `testdata`, or in a directory that starts with `_` or `.`, is read only when a package that is read

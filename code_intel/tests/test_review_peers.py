@@ -274,7 +274,7 @@ def test_each_unit_gets_its_own_lines_peers_and_the_runner_passes_them_only_to_a
 
     seen: list[dict[str, Any]] = []
     module = SimpleNamespace(
-        unit_prompt=lambda *, unit, diff, body, description, callers, callees, tests, linked, fields=None, siblings=None: seen.append(
+        unit_prompt=lambda *, unit, diff, body, callers, callees, tests, linked, fields=None, siblings=None: seen.append(
             {"fields": fields, "siblings": siblings}
         )
         or "prompt"

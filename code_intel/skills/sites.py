@@ -25,9 +25,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from code_intel.advanced.resolve import edge_line
 from code_intel.cli_graph.queries import node_info
 from code_intel.freshness.revisions import graph_dir
+from code_intel.graph import places_at
+from code_intel.mcp.formatting import doubtful_lines
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
 from code_intel.skills.source import Match, Shape, SourceView, Span, innermost, names_itself, receiver, search, use_shape, view_of
 from pipeline.dead_code import is_test_path
@@ -149,6 +150,7 @@ class Hit:
     resolved_to: str = ""  # node id the graph resolves this use to (calls-target / calls-other / decorator)
     how: str = ""  # how the use was matched to a graph edge: at its line, or by the receiver of the def's edge line
     note: str = ""
+    uncertain: bool = False  # the call may reach the target, or another definition of the name
 
 
 @dataclass
@@ -184,12 +186,16 @@ class Sites:
     def callers(self, include_tests: bool = False) -> list[str]:
         """``path:def`` of each graph-confirmed call or decoration of the target (``path:<module>`` at module
         level): who uses it directly."""
-        confirmed = (
-            h
-            for h in self.hits
-            if h.cls in ("calls-target", "decorator") and h.resolved_to == self.target.id and (include_tests or not h.is_test)
-        )
-        return list(dict.fromkeys(f"{h.path}:{h.enclosing or MODULE}" for h in confirmed))
+        return list(self.doubtful_callers(include_tests))
+
+    def doubtful_callers(self, include_tests: bool) -> dict[str, bool]:
+        """Each of the ``callers``, and whether all its uses are uncertain."""
+        found: dict[str, bool] = {}
+        for h in self.hits:
+            if h.cls in ("calls-target", "decorator") and h.resolved_to == self.target.id and (include_tests or not h.is_test):
+                caller = f"{h.path}:{h.enclosing or MODULE}"
+                found[caller] = found.get(caller, True) and h.uncertain
+        return found
 
     def open_items(self, include_tests: bool = False) -> int:
         """How many lines the agent still has to decide by reading; 0 means the caller list is complete."""
@@ -286,6 +292,7 @@ class _Resolution(NamedTuple):
     reached: frozenset[str] = frozenset()
     how: str = ""
     note: str = ""  # for the reader, when the graph has an edge nearby but none for this line
+    line: int = 0  # of the edge
 
 
 @dataclass
@@ -296,6 +303,7 @@ class _Edges:
     at_line: dict[tuple[str, int], set[str]]  # (file, call line) -> the symbols the graph resolves that line to
     by_caller: dict[str, dict[str, set[int]]]  # caller id -> same-name symbol it calls -> the edge's recorded lines
     into_target: dict[str, GraphOnly]  # caller id -> its first edge into the target itself
+    certain: set[tuple[str, int]]  # (file, call line) where a call surely reaches the target
 
     @classmethod
     def load(cls, adapter: KuzuAdapter, target: Target, names: list[str], mounts: Mounts) -> _Edges:
@@ -303,32 +311,36 @@ class _Edges:
         under the searched root."""
         rows = adapter.query(
             "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE (t.name IN $names OR t.id = $id) AND r.type IN $types "
-            "RETURN c.id, c.file_path, r.metadata, r.type, t.id, c.is_test",
+            "RETURN c.id, c.file_path, r.metadata, r.confidence, r.type, t.id, c.is_test",
             {"names": names or [target.name], "id": target.id, "types": list(DEPENDENT_EDGES)},
         )
-        edges = cls(target.id, defaultdict(set), defaultdict(lambda: defaultdict(set)), {})
-        for caller, graph_file, meta, edge_type, callee, caller_is_test in rows:
+        edges = cls(target.id, defaultdict(set), defaultdict(lambda: defaultdict(set)), {}, set())
+        for caller, graph_file, meta, confidence, edge_type, callee, caller_is_test in rows:
             caller_file = mounts.to_text(graph_file or "")
-            line = edge_line(meta)
-            if line is not None and caller_file:
+            lines = doubtful_lines(places_at(confidence, meta))
+            for line in lines if caller_file else ():
                 edges.at_line[(caller_file, line)].add(callee)
                 edges.by_caller[caller][callee].add(line)
             if callee and callee == target.id and caller != callee:
-                edges.into_target.setdefault(caller, GraphOnly(caller, caller_file, line, edge_type, bool(caller_is_test)))
+                first = next(iter(lines), None)
+                edges.into_target.setdefault(caller, GraphOnly(caller, caller_file, first, edge_type, bool(caller_is_test)))
+            if callee == target.id:
+                edges.certain.update((caller_file, line) for line, doubtful in lines.items() if not doubtful)
         return edges
 
     def resolve(self, m: Match, graph_def: str, shape: Shape, receivers: Mapping[int, Collection[str]]) -> _Resolution:
-        """What the graph says the use at ``m`` reaches. An edge records only its first call line, so a later call in
+        """What the graph says the use at ``m`` reaches. The edges of some languages have only their first call line, so a later call in
         the same def is matched to the one edge of this name whose line has the same receiver (``self.fail(`` twice);
         a call on a receiver no edge line has, or on one two edges share, stays open."""
         at_line = self.at_line.get((m.path, m.line))
         if at_line:
-            return _Resolution(frozenset(at_line), "edge at this line")
+            return _Resolution(frozenset(at_line), "edge at this line", line=m.line)
         callees = self.by_caller.get(graph_def, {}) if shape is not Shape.OTHER else {}
-        same = {c: min(lines) for c, lines in callees.items() if any(receiver(m) in receivers.get(line, ()) for line in lines)}
+        alike = {c: [line for line in sorted(lines) if receiver(m) in receivers.get(line, ())] for c, lines in callees.items()}
+        same = {c: lines[0] for c, lines in alike.items() if lines}
         if len(same) == 1:
             ((callee, line),) = same.items()
-            return _Resolution(frozenset({callee}), f"same receiver as the def's edge at line {line}")
+            return _Resolution(frozenset({callee}), f"same receiver as the def's edge at line {line}", line=line)
         if callees:
             return _Resolution(
                 note="this def's calls of this name resolve to " + ", ".join(sorted(map(short_name, callees))) + "; read the line"
@@ -351,6 +363,7 @@ class _Use(NamedTuple):
     resolved_to: str = ""
     how: str = ""
     note: str = ""
+    uncertain: bool = False
 
 
 @dataclass
@@ -403,7 +416,7 @@ class _File:
         use = _Use(lexical) if lexical else _code_use(m, graph_def, edges, receivers, outer if nested else "")
         if use.cls in _SHADOWABLE and edges.target and self.view.local(m):  # open, but scope rules settle it: not
             use = _Use("local")  # the target symbol (with no symbol, in name mode, the word itself is wanted)
-        return Hit(m.path, m.line, m.text.strip()[:160], use.cls, m.name, enclosing, self.is_test, use.resolved_to, use.how, use.note)
+        return Hit(m.path, m.line, m.text.strip()[:160], use.cls, m.name, enclosing, self.is_test, *use[1:])
 
     def _lexical_class(self, m: Match) -> str:
         """The class the text alone decides, or ``""`` for a code use the graph must resolve."""
@@ -427,7 +440,8 @@ def _code_use(m: Match, graph_def: str, edges: _Edges, receivers: Mapping[int, C
         return _Use("reference" if shape is Shape.OTHER else "unresolved-call", note=res.note)
     cls = ("decorator" if shape is Shape.DECORATOR else "calls-target") if to_target else "calls-other"
     note = f"the graph credits the outer def {outer}" if outer else ""
-    return _Use(cls, edges.target if to_target else sorted(res.reached)[0], res.how, note)
+    uncertain = to_target and (m.path, res.line) not in edges.certain
+    return _Use(cls, edges.target if to_target else sorted(res.reached)[0], res.how, note, uncertain)
 
 
 #: The open classes a local binding can settle: a bare name, never a string.

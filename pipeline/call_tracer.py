@@ -451,8 +451,10 @@ def _add_override_dispatch(
             if override is None or override == target or key in seen_edges:
                 continue
             seen_edges.add(key)
-            extra = {k: v for k, v in meta.items() if k != "dispatch_from"}
+            extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places", "dispatch_places")}
             extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target)
+            if len(places := meta.get("dispatch_places") or meta.get("places") or ()) > 1:  # a stored link: several calls
+                extra["places"] = [at[:2] for at in places]
             added.append(Edge(source_id=caller, target_id=override, type=EdgeType.CALLS, confidence=MAY_RUN, metadata=extra))
 
     def has_its_own(class_id: str, member: str) -> bool:
@@ -779,7 +781,7 @@ def _build_import_name_index(
     lines = {(n.file_path, rec.get("dot_count") or 0, rec.get("module_path") or "", name): rec.get("line", 0)
              for n in file_nodes for rec in (n.metadata or {}).get("py_imports") or () if not rec.get("deferred")
              for name in _bound_by_record(rec)}
-    for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
+    for edge in import_edges(graph):
         # source_id format: "{file_path}:{filename}:File"
         source_parts = edge.source_id.rsplit(":", 2)
         for local_name, target in import_bindings(edge, files) if len(source_parts) == 3 else ():
@@ -795,6 +797,15 @@ def _build_import_name_index(
         if target is not None and not hasattr(builtins, key[1]):  # ``from rich import print`` in one function changes no other's
             index.setdefault(key, target)
     return index
+
+
+def import_edges(graph: KnowledgeGraph) -> Iterator[Edge]:
+    """The IMPORTS edges, with every way a file imports one target (``import Box`` and ``import Box as Default``): a stored
+    graph holds one edge for each target, and the File node the others (``imported_twice``)."""
+    yield from graph.get_edges(edge_type=EdgeType.IMPORTS)
+    for node in graph.iter_nodes():
+        for target, way in (node.metadata or {}).get("imported_twice") or () if node.kind == NodeKind.FILE else ():
+            yield Edge(source_id=node.id, target_id=target, type=EdgeType.IMPORTS, metadata=way)
 
 
 def _import_line(lines: dict[tuple[str, int, str, str], int], key: tuple[str, str], edge: Edge) -> int:
@@ -2812,7 +2823,7 @@ class _ClassResolver:
         """The repository file an import of ``module_path`` in ``file_path`` resolved to (its module File edge)."""
         if self._imports_by_file is None:
             self._imports_by_file = {}
-            for edge in self.graph.get_edges(edge_type=EdgeType.IMPORTS):
+            for edge in import_edges(self.graph):
                 self._imports_by_file.setdefault(edge.source_id.rsplit(":", 2)[0], []).append(edge)
         for edge in self._imports_by_file.get(file_path, ()):
             if (edge.metadata or {}).get("import_path") == module_path and edge.target_id.endswith(f":{NodeKind.FILE}"):
