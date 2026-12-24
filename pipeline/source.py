@@ -5,13 +5,16 @@ the same text, also when the file changes meanwhile. What asks whether it did (`
 disk itself.
 """
 
+from __future__ import annotations
+
 import contextlib
 import io
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from tree_sitter import Node
+if TYPE_CHECKING:  # a question that needs no parser loads none
+    from tree_sitter import Node
 
 _texts: dict[str, bytes] | None = None  # absolute path -> what the file held
 
