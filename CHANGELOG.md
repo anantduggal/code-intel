@@ -277,6 +277,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel callers bus.py:utc` finds the `utc` of that file,** as the tools do: `callers`, `impact` and `where` said "No symbol named
+  `bus.py:utc`". `bus.py:Cart.low` works too, and the end of a path is enough. If the file has no such name, the answer says where it is.
 - **`callers`, `impact` and `context` know the fields of a type.** `code-intel callers Cart.total` said "No symbol named `Cart.total`"; now it
   lists who sets the field, to what, and who reads it, each with its lines. `cart.py:Cart.total` finds it too, a bare `total` where nothing
   else has the name, and a field that the type has from a base or, in Go, from a struct that it embeds.
