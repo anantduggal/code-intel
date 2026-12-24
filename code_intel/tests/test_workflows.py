@@ -67,6 +67,7 @@ def test_test_workflow_matrix_within_requires_python() -> None:
     wf = _load("test.yml")
     lower, upper = _python_range()
     matrix = wf["jobs"]["pytest"]["strategy"]["matrix"]
+    assert wf["jobs"]["tests"]["strategy"]["matrix"]["python"] == matrix["python"]  # who gathers waits for those that ran
     owner, full = _linux_python_versions(matrix["python"])
     assert owner == ["3.13"]
     versions = set(full)
@@ -142,14 +143,10 @@ def test_the_explorer_page_is_built_where_it_is_in_the_change(tmp_path: Path, ev
 
 def test_hosted_macos_runs_the_same_suite_separately() -> None:
     checks = _load("test.yml")
-    linux = checks["jobs"]["pytest"]
-    matrix = linux["strategy"]["matrix"]
-    assert set(matrix) == {"os", "python"}
-    assert matrix["os"] == ["ubuntu-latest"]
-    assert linux["runs-on"] == "${{ matrix.os }}"
-    assert all(job["runs-on"] in matrix["os"] for name, job in checks["jobs"].items() if name != "pytest")
+    linux, gather = checks["jobs"]["tests"], checks["jobs"]["pytest"]
+    assert gather["strategy"]["matrix"]["os"] == ["ubuntu-latest"] and gather["runs-on"] == "${{ matrix.os }}"
+    assert all(job["runs-on"] == "ubuntu-latest" for name, job in checks["jobs"].items() if name != "pytest")
     assert set(_triggers(checks)) == {"workflow_call", "pull_request", "workflow_dispatch"}
-    assert "--durations=60 --durations-min=0.5" in linux["steps"][-1]["run"]
 
     mac = _load("test-macos.yml")
     triggers = _triggers(mac)
@@ -157,9 +154,36 @@ def test_hosted_macos_runs_the_same_suite_separately() -> None:
     [nightly] = triggers["schedule"]
     assert re.fullmatch(r"\d+ \d+ \* \* \*", nightly["cron"])
     python = (ROOT / ".python-version").read_text().strip()
-    assert python in _linux_python_versions(matrix["python"])[1]
-    mac_matrix = {"include": [{"os": "macos-latest", "python": python}]}
-    assert mac["jobs"]["pytest"] == {**linux, "strategy": {**linux["strategy"], "matrix": mac_matrix}}
+    assert python in _linux_python_versions(linux["strategy"]["matrix"]["python"])[1]
+    whole = mac["jobs"]["pytest"]
+    assert whole["strategy"] == {"fail-fast": False, "matrix": {"include": [{"os": "macos-latest", "python": python}]}}
+    assert whole["name"] == gather["name"] and whole["timeout-minutes"] == linux["timeout-minutes"]
+    *before, tests = whole["steps"]
+    assert before == linux["steps"][: len(before)]  # the same environment
+    [part] = [step for step in linux["steps"] if step.get("name") == "Run tests"]
+    assert tests["env"] == part["env"] and tests["run"].endswith("--durations=60 --durations-min=0.5 code_intel/tests")
+
+
+def test_the_tests_run_in_five_parts_and_the_check_that_a_merge_asks_for_waits_for_all() -> None:
+    jobs = _load("test.yml")["jobs"]
+    divide, tests, gather = jobs["divide"], jobs["tests"], jobs["pytest"]
+    parts = tests["strategy"]["matrix"]["part"]
+    assert parts == [str(n) for n in range(1, len(parts) + 1)] and tests["name"].endswith(f"of {len(parts)})")
+    scripts = {step.get("name") or step.get("id"): step["run"] for job in (divide, tests, gather) for step in job["steps"] if "run" in step}
+    assert scripts["divide"].endswith(f"test_parts.py divide {len(parts)}")
+    assert f"test_parts.py gather {len(parts)} " in scripts["Every test file ran, once"]
+    # one place says who runs what, and a part runs and reports exactly that
+    assert tests["env"] == {"FILES": "${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}"}
+    assert scripts["Run tests"].endswith(" $FILES") and scripts["What ran"].endswith(" $FILES")
+    assert tests["needs"] == "divide" and tests["strategy"]["fail-fast"] is False
+    # the check has the name that main's rules ask for; left out it would count as passed, so it always runs and asks for "success"
+    assert gather["name"] == "pytest (${{ matrix.os }}, Python ${{ matrix.python }})"
+    assert gather["needs"] == ["divide", "tests"] and gather["if"] == "always()"
+    [green] = [step for step in gather["steps"] if step.get("name") == "Every part was green"]
+    assert green["env"] == {"PARTS": "${{ needs.tests.result }}"} and "if" not in green
+    for result, code in (("success", 0), ("failure", 1), ("cancelled", 1), ("skipped", 1), ("", 1)):
+        ran = subprocess.run(["bash", "-e", "-c", green["run"]], env={"PARTS": result}, capture_output=True, check=False)
+        assert ran.returncode == code, result
 
 
 @pytest.mark.parametrize("name", ["test.yml", "test-macos.yml"])
@@ -511,6 +535,9 @@ def test_main_uses_the_full_suite_unless_the_same_commit_passed() -> None:
     full = wf["jobs"]["full"]
     assert full["needs"] == "proof" and full["if"] == "needs.proof.outputs.tested != 'yes'"
     assert full["uses"] == "./.github/workflows/test.yml"
+    # A called workflow gets no more than its caller has, and GitHub refuses the whole run where a job of it asks for more.
+    asked = {scope for job in _load("test.yml")["jobs"].values() for scope in job.get("permissions", {})}
+    assert asked <= full["permissions"].keys()
 
 
 def test_main_rejects_an_earlier_success_or_an_incomplete_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
