@@ -19,11 +19,19 @@ and there Kuzu's faults reached whoever asked: a search for an empty text missed
 - Store the graph in one SQLite file, with the `sqlite3` module that comes with Python. `CodeNode` has a row for each symbol
   and a number of its own for it. `Link` has a row for each link and holds two such numbers. The view `CodeRelation`
   puts the ids back.
+- `FileWords` has a row for each file of the project, docs and settings included: the numbers of its words
+  (`code_intel/skills/words.py`). A question for a name opens the files that hold it and no other. What stands there is read
+  from the file as it is now, and a file that is new or was changed since is held to have every word: a file can be opened for
+  nothing, and none is left out. An update asks it, too, for the files that say a name which changed.
 - `GraphStore` in `code_intel/db.py`, with `code_intel/question.py` that opens the file, is the only code that knows which
   database it is: open, write a graph, apply an update, ask a query. Queries stand where they are used, in SQL.
 - The explorer page sends no query. It asks for a drawing or for a name, and the server asks the store
   (`code_intel/explorer/project.py`).
-- An update changes the rows that the delta names, in one transaction. A symbol that changes keeps its number, and with it
+- The database is the only copy of the graph. Whoever needs all of it in memory reads it from there (`GraphStore.read`,
+  `load_graph`): an update, `check`, `docs`, a pull request's report. Before, a build also wrote `graph.pickle` and an update read
+  and wrote that file whole, however small the edit.
+- An update compares the graph with the rows it read and changes those that differ, in one transaction (`GraphStore.update`).
+  It says which, and from that `stale_records` in `code_intel/freshness/delta.py` tells whose search records to make again. A symbol that changes keeps its number, and with it
   the links that did not change.
   With Kuzu this was given up ([0009](0009-arrow-and-private-graph-writes.md)): its file grew with each update, and it could
   crash. SQLite writes new rows where deleted ones were. `test_updates_change_rows_and_the_database_does_not_grow` compares

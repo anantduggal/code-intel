@@ -3,26 +3,33 @@ that nobody has to run one."""
 
 from __future__ import annotations
 
-import re
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple, Self
 
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, NodeKind
-from code_intel.db import GraphStore, among
-from code_intel.graph import CONFIDENT
+from code_intel.constants import ASIDE_EDGES, MAY_RUN, RUNS, EdgeType, NodeKind
+from code_intel.db import LINKS, GraphStore, among
+from code_intel.dispatch import ByShape
+from code_intel.graph import CONFIDENT, places_at
 from code_intel.mcp.code import Source, cut
 from code_intel.mcp.formatting import doubtful_lines, format_symbol_ref, qualified_name_of, stable_key
 from code_intel.mcp.room import Place, Room
 from code_intel.mcp.tools.impact import _seed_members, how_called, only_shape
 from code_intel.mcp.tools.users import users_of
-from code_intel.skills.sites import AT_LINE, OPEN_CLASSES, Mounts, find_sites
+from code_intel.skills.grammar import under_a_decorator
+from code_intel.skills.sites import AT_LINE, OPEN_CLASSES, Mounts, Sites, find_sites_of_each
+from code_intel.skills.source import hands_it_on, has_a_name, is_a_name
+from pipeline.doc_paths import is_docs
+from pipeline.languages.of_file import suffix
+from pipeline.ts_file_walker import _TS_EXTENSIONS
 from search.symbols import GROUP_KINDS
 
 _ROOM_BESIDE_MANY = 4_000  # of each, for the other lines of the text where the answer is of several symbols
 _ROOM_NO_CODE = 1_500  # for the lines that are no code
 _IDS = 60  # symbols of one name in a list to choose from
+#: What can be run from where it was handed to; a type is only named there.
+_CAN_BE_RUN = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK})
 #: What a user does with the symbol, by the type of its link.
 _DOES = {
     "RENDERS": "renders it",
@@ -101,6 +108,97 @@ def _answer(ids: list[str], adapter: Any, source: Source | None, store: GraphSto
     return lines + text.beside(shown, room) if text.name else lines
 
 
+def beside_the_users(node_id: str, shown: set[Place], store: GraphStore, source: Source) -> tuple[list[dict[str, Any]], list[str]]:
+    """What the text has beside the lines where the graph has a user of the symbol, which are ``shown``, for the command: the lines of code
+    that no link explains, and all of it in the words of the tool."""
+    text = _InText.of([node_id], [store.find_node(node_id)], source, store) if source.roots else _InText()
+    if not text.name:
+        return [], []
+    left = [
+        {"file_path": path, "line": line, "in": around, "code": cut(code)}
+        for (path, line), (around, code) in text.unexplained(shown).items()
+    ]
+    return left, text.beside(shown, Room())
+
+
+class Open(NamedTuple):
+    """What the text has of some symbols, by name, that the graph does not explain."""
+
+    code: dict[str, list[Place]]  # the lines of code
+    beside: dict[str, list[Place]]  # the lines in files that are no code and no docs: settings, scripts, pages
+    handed_on: dict[
+        str, list[Place]
+    ]  # the lines with a link that hand one that can be run on as a value: who runs it there need not name it
+    too_many: list[str]  # the names that were not looked at
+    unknown: bool  # that cannot be all: a file that names one is not in the graph, or one has no name that a search can find (a route)
+
+
+def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphStore, most: int) -> Open:
+    """The lines that name one of these symbols and that no link explains, in ``most`` files, those of the first symbols first. The files
+    are read once for all."""
+    ids = list(ids)
+    of_name: dict[str, list[str]] = {}
+    nodes = {i: node for i in ids if (node := adapter.find_node(i)) and is_a_name(str(node[1]))}
+    for i, node in nodes.items():
+        of_name.setdefault(node[1], []).append(i)
+    found, beside, too_many, unknown = dict[str, list[Place]](), dict[str, list[Place]](), list[str](), len(nodes) < len(ids)
+    texts = _InText.of_each([(same, [nodes[i] for i in same]) for same in of_name.values()], source, store, most)
+    as_a_value, names = (
+        dict[str, dict[str, Any]](),
+        dict[tuple[str, str], list[str]](),
+    )  # who has which one as a value; and by file, what it is called there
+    for (name, same), text in zip(of_name.items(), texts, strict=True):
+        if text.too_many:
+            too_many.append(name)
+            continue
+        unknown |= text.unknown
+        explained = set(text.its_imports)
+        names |= {(name, path): [name, *others] for path, others in text.aliases.items()}
+        for i in same:
+            running, others = users_of(adapter, i, _seed_members(adapter, i))
+            explained.update((row["file_path"], line) for row in [*running, *others] for line, *_ in row["places"])
+            for row in others if nodes[i][2] in _CAN_BE_RUN else ():
+                if row["via"] == EdgeType.REFERENCES and i in row["targets"]:
+                    as_a_value.setdefault(row["id"], {})[i] = row["targets"][i]
+        if left := sorted(text.code.keys() - explained):
+            found[name] = left
+        if text.in_settings:
+            beside[name] = sorted(text.in_settings)
+    shape, handed_on = only_shape(adapter, as_a_value), dict[str, set[Place]]()
+    lines = source.lines_of({row["file_path"] for on in as_a_value.values() for row in on.values()})
+    for i, row in ((i, row) for user, on in as_a_value.items() for i, row in on.items() if (user, i) not in shape):
+        name, path = nodes[i][1], row["file_path"]
+        for line, *_ in row["places"]:
+            text_there = lines[path][line - 1] if line <= len(lines.get(path, ())) else ""
+            if hands_it_on(text_there, names.get((name, path), [name]), path):
+                handed_on.setdefault(name, set()).add((path, line))
+    for i, place in _decorated({i: node for i, node in nodes.items() if node[2] in _CAN_BE_RUN}, source, store):
+        handed_on.setdefault(nodes[i][1], set()).add(place)
+    return Open(found, beside, {name: sorted(places) for name, places in handed_on.items()}, too_many, unknown)
+
+
+def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> Iterator[tuple[str, Place]]:
+    """Those of these symbols that a decorator of the project gets, with its line: it can keep what it gets. Who uses the decorator is the
+    symbol, so there is no link to the symbol."""
+    rows = store.query(
+        f"SELECT a.id, r.metadata, r.confidence FROM {LINKS} WHERE a.id {among('ids')} AND r.type IN ('CALLS', 'REFERENCES') "
+        f"AND b.kind {among('can_be_run')}",
+        {"ids": list(nodes), "can_be_run": [kind.value for kind in _CAN_BE_RUN]},
+    )
+    for i, metadata, confidence in rows:
+        path, start = nodes[i][3], nodes[i][4]
+        yield from ((i, (path, line)) for line, *_ in places_at(confidence, metadata) if start is not None and line < start)
+    # In TypeScript a decorator has no link at all.
+    begins = {(node[3], str(node[1]), node[4]): i for i, node in nodes.items()}
+    named = dict[str, list[tuple[str, Place]]]()
+    for path, lines in source.lines_of({path for path, _, _ in begins if suffix(path) in _TS_EXTENSIONS}).items():
+        for name, line, decorator, at in under_a_decorator("\n".join(lines).encode(), suffix(path)):
+            if (path, name, line) in begins:
+                named.setdefault(decorator, []).append((begins[path, name, line], (path, at)))
+    ours = store.query(f"SELECT DISTINCT name FROM CodeNode WHERE name {among('names')} AND kind = 'Function'", {"names": list(named)})
+    yield from (found for (name,) in ours for found in named[name])
+
+
 def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, room: Room) -> tuple[list[str], set[Place]]:
     """The users of one symbol under their heading, and where they use it."""
     target, members = adapter.find_node(node_id), _seed_members(adapter, node_id)
@@ -120,7 +218,9 @@ def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, roo
     if is_field:
         lines = [f"## Field {ref}: {_how_many(running, 'WRITES', 'set')}, {_how_many(running, 'READS', 'read')}\n"]
     else:
-        lines = [f"## Callers of {ref}{inside}: {len(running)}\n"]
+        may_call = sum(any(row["via"] in RUNS for row in rows) and all(row["confidence"] <= MAY_RUN for row in rows) for rows in running)
+        count = f"{len(running)}, {may_call} of them only may call it" if may_call else f"{len(running)}"
+        lines = [f"## Callers of {ref}{inside}: {count}\n"]
     if not running and not moved and not is_field:
         lines.append(
             "The graph has no call of it." if text.name else "No calls to it were found in the indexed code (dynamic calls are not seen)."
@@ -185,8 +285,7 @@ def _take_moved(running: list[Rows], others: list[Rows], text: _InText, code: Ma
         for users in (running, others):
             for rows in [rows for rows in users if rows[0]["file_path"] == path]:
                 names = {text.name, *text.aliases.get(path, ()), *(_last_name(t).partition("(")[0] for row in rows for t in row["targets"])}
-                named = re.compile(rf"\b(?:{'|'.join(map(re.escape, sorted(names)))})\b")
-                gone = {line for _, line in _places(rows) if line > len(lines) or not named.search(lines[line - 1])}
+                gone = {line for _, line in _places(rows) if line > len(lines) or not has_a_name(lines[line - 1], names, path)}
                 if not gone:
                     continue
                 moved += [(path, line) for line in sorted(gone)]
@@ -259,40 +358,52 @@ class _InText:
     no_use: dict[Place, str] = field(default_factory=dict)  # what else such a line is
     its_imports: set[Place] = field(default_factory=set)  # the imports in files whose links all lead to it
     no_code: set[Place] = field(default_factory=set)  # in a comment, in a longer string, in a file that is no code
+    in_settings: set[Place] = field(default_factory=set)  # those in a file that is no code and no docs: each may be a use
+    unknown: bool = False  # a file that names it is not in the graph
+    too_many: bool = False  # it was not looked at, for too many files have it
 
     @classmethod
-    def of(cls, ids: list[str], nodes: list[Any], source: Source, store: GraphStore) -> _InText:
+    def of(cls, ids: list[str], nodes: list[Any], source: Source, store: GraphStore) -> Self:
         """Searches the files now for the name of these symbols."""
-        found = cls()
-        own = {(node[3], node[4]) for node in nodes}  # the lines that define them: each has its heading
-        by_kind = sorted(ids, key=lambda i: i.endswith(":Method"))  # what is no method can be used in more ways
+        return cls.of_each([(ids, nodes)], source, store)[0]
+
+    @classmethod
+    def of_each(cls, asked: list[tuple[list[str], list[Any]]], source: Source, store: GraphStore, most: int | None = None) -> list[Self]:
+        """The same for several names, each with its symbols: the files are read once for all. ``most``: as `find_sites_of_each` has it."""
+        each, by_shape = [cls() for _ in asked], ByShape(store)
+        one = [min(ids, key=lambda i: i.endswith(":Method")) for ids, _ in asked]  # what is no method can be used in more ways
         for root, mounts in Mounts.by_root(source.roots):
-            sites = find_sites(store, by_kind[0], root, mounts=mounts)
-            found.name = sites.names[0] if sites.names else ""
-            found.aliases |= {mounts.to_graph(path): names for path, names in sites.aliases.items()}
-            for hit in sites.hits:
-                place = mounts.to_graph(hit.path), hit.line
-                if place in own:
-                    continue
-                if hit.cls == "import":
-                    found.imports.setdefault(place[0], []).append(hit.line)
-                    found.code.setdefault(place, (hit.enclosing, hit.code))
-                elif hit.cls == "calls-other" and hit.how == AT_LINE and hit.resolved_to not in ids:
-                    found.other[place] = hit.resolved_to
-                elif hit.cls in OPEN_CLASSES or hit.cls in ("calls-target", "decorator", "calls-other"):
-                    found.code[place] = (hit.enclosing, hit.code)
-                elif hit.cls == "definition":
-                    found.no_use[place] = "other definition"
-                elif hit.cls in ("text", "unindexed"):
-                    found.no_code.add(place)
-                else:
-                    found.no_use.setdefault(place, _IS_NO_USE[hit.cls])
-            found._sort_imports(set(ids), {mounts.to_graph(path): to for path, to in sites.leads.items()})
-        fields = {"name": found.name, "fields": [kind.value for kind in ASIDE_KINDS]}
-        for path, line in store.query(f"SELECT file_path, start_line FROM CodeNode WHERE name = :name AND kind {among('fields')}", fields):
-            if found.code.pop((path, line), None):
-                found.no_use[path, line] = "other definition"
-        return found
+            found = find_sites_of_each(store, one, root, mounts=mounts, most=most, alike=[ids for ids, _ in asked])
+            for text, (ids, nodes), sites in zip(each, asked, found, strict=True):
+                text._take(ids, nodes, sites, mounts, by_shape)
+                text.too_many |= sites.too_many
+        return each
+
+    def _take(self, ids: list[str], nodes: list[Any], sites: Sites, mounts: Mounts, by_shape: ByShape) -> None:
+        own = {(node[3], node[4]) for node in nodes}  # the lines that define them: each has its heading
+        self.unknown |= bool(sites.unknown)
+        self.name = sites.names[0] if sites.names else ""
+        self.aliases |= {mounts.to_graph(path): names for path, names in sites.aliases.items()}
+        for hit in sites.hits:
+            place, to = (mounts.to_graph(hit.path), hit.line), hit.resolved_to
+            if place in own:
+                continue
+            if hit.cls == "import":
+                self.imports.setdefault(place[0], []).append(hit.line)
+                self.code.setdefault(place, (hit.enclosing, hit.code))
+            elif hit.cls == "calls-other" and hit.how == AT_LINE and not any(i == to or by_shape.may_run(to, i) for i in ids):
+                self.other[place] = to
+            elif hit.cls in OPEN_CLASSES or hit.cls in ("calls-target", "decorator", "calls-other"):
+                self.code[place] = (hit.enclosing, hit.code)
+            elif hit.cls == "definition":
+                self.no_use[place] = "other definition"
+            elif hit.cls in ("text", "unindexed"):
+                self.no_code.add(place)
+                if hit.cls == "unindexed" and not is_docs(place[0]):
+                    self.in_settings.add(place)
+            else:
+                self.no_use.setdefault(place, _IS_NO_USE[hit.cls])
+        self._sort_imports(set(ids), {mounts.to_graph(path): to for path, to in sites.leads.items()})
 
     def _sort_imports(self, ids: set[str], leads: Mapping[str, set[str]]) -> None:
         """An import is of the symbol to which the links of its file lead, where they lead to one of the name."""
@@ -304,13 +415,17 @@ class _InText:
                     self.other[path, line] = min(to)
                     del self.code[path, line]
 
+    def unexplained(self, shown: set[Place]) -> dict[Place, tuple[str, str]]:
+        """The lines of code beside those that are ``shown`` where no link says what is meant."""
+        return {place: use for place, use in sorted(self.code.items()) if place not in shown and place not in self.its_imports}
+
     def beside(self, shown: set[Place], room: Room) -> list[str]:
         """What the text has beside the places that are ``shown``: the lines of code that no link explains, the number of those that
         are no use of it, and what can be said of all."""
         others = sorted({name for names in self.aliases.values() for name in names})
         quoted = " or ".join(f"`{name}`" for name in (self.name, *others))
-        left = {place: use for place, use in sorted(self.code.items()) if place not in shown}
-        imports = {place: left.pop(place) for place in sorted(self.its_imports & left.keys())}
+        left = self.unexplained(shown)
+        imports = {place: self.code[place] for place in sorted((self.its_imports & self.code.keys()) - shown)}
         out = []
         if imports:
             out.append(f"\n{len(imports)} more import{'' if len(imports) > 1 else 's'} it:")
@@ -359,9 +474,15 @@ class _InText:
 _IS_NO_USE = {
     "alone": "line where the name stands alone, as no method is used",
     "local": "local name",
+    "closes": "end of an element",
+    "module": "module of that name in an import",
+    "elsewhere": "line that the language keeps from naming it",
 }
 _MANY = {
     "line where the name stands alone, as no method is used": "lines where the name stands alone, as no method is used",
     "local name": "local names",
+    "end of an element": "ends of elements",
+    "module of that name in an import": "modules of that name in imports",
+    "line that the language keeps from naming it": "lines that the language keeps from naming it",
     "other definition": "other definitions",
 }

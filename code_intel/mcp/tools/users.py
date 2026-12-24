@@ -40,8 +40,15 @@ def users_of(adapter: Any, node_id: str, members: list[str]) -> tuple[list[dict[
     users = [row | {"values": values.get(row["id"], [])} if row["via"] == EdgeType.WRITES else row for row in users]
     main = (*RUNS, *ASIDE_EDGES) if node_id.rpartition(":")[2] in ASIDE_KINDS else RUNS
     running = [row for row in users if row["via"] in main]
-    calling = {row["id"] for row in running}
-    return running, [row for row in users if row["via"] not in main and (row["places"] or row["id"] not in calling)]
+    shown: dict[str, set[int]] = {}  # who runs it -> the lines where it does: ``Mail.send(m)`` names the class on the line of the call
+    for row in running:
+        shown.setdefault(row["id"], set()).update(line for line, *_ in row["places"])
+    others = [
+        row | {"places": [place for place in row["places"] if place[0] not in shown.get(row["id"], ())]}
+        for row in users
+        if row["via"] not in main
+    ]
+    return running, [row for row in others if row["places"] or row["id"] not in shown]
 
 
 def _surest(known: dict[str, Any] | None, row: dict[str, Any]) -> dict[str, Any]:

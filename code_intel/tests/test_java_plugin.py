@@ -435,7 +435,7 @@ def test_build_without_the_grammar_skips_java(tmp_path: Path, monkeypatch: pytes
 
 
 @needs_grammar
-def test_no_language_java_and_incremental_falls_back_on_java_changes(tmp_path: Path) -> None:
+def test_no_language_java_and_an_update_after_java_changes(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     db = tmp_path / "o" / "graph.db"
     res = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db), "--no-language", "java"])
@@ -448,7 +448,7 @@ def test_no_language_java_and_incremental_falls_back_on_java_changes(tmp_path: P
                     "commit", "-qam", "refund"], cwd=repo, check=True)
     res = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db), "--incremental", "--verbose"])
     assert res.exit_code == 0, res.output
-    assert "without incremental support" in res.output
+    assert "Incremental build complete" in res.output
     assert f"{MAIN}/orders/OrderService.java:OrderService.refund:Method" in _ids(load_graph(db.parent))
 
 

@@ -13,6 +13,7 @@
 | L3 calls | CALLS from inside function, method and arrow bodies (and from top-level code, owned by the File). RENDERS for JSX tags, and USES_HOOK for `useX()` calls in a component or a hook. Each edge records `resolution_tier`, `call_line`, `call_at` (the line and column, in characters, of the name that is called) and `call_kind` (`call`, `new`, `super`, `jsx`, `possible`). |
 | L3 values | REFERENCES from what reads a module-level constant to the constant, and from the constant to the function that built its value (`const api = make()`, with `built_by`). They are no calls, but `impact` can follow them. |
 | L4 bases | EXTENDS and IMPLEMENTS from a class or interface to each class, interface or type of the project that its head names, also through imports, other names and `export *`. IMPLEMENTS from each method to every one whose place it takes, over several steps too, also when a class inherits the method that an interface asks for (`class Taken extends Plain implements Router`). A method that others take the place of has the mark `metadata.dispatches`: a call of it may run each of them, and `callers`, `impact` and `trace` name such a caller as possible, through that method. A base from an installed package, or one that a call makes (`extends mixed(Base)`), has none. |
+| L4 fields | A Field for each property of a class, an interface or an object type, each member of an enum and each key of a validator's object, with its written type and default. READS from whatever reads one, WRITES from whatever sets one, with every line and each value that is written. They are found by the type of the object, never by the name alone. |
 
 ## Vue and Svelte components
 
@@ -44,6 +45,8 @@ A call links only to the definition its name binds to. Nothing is matched by nam
   returns an object literal gives that object: after `const api = make()`, `api.save()` is a call of `make.save`. The
   same holds for an object in a variable: `book.seal()` calls the `seal` written in `const book = { seal() {…} }`. When
   the file writes to `book.seal` later, the link is only `possible`.
+- **`instanceof` says the class** where the code runs only if the check holds: the true side of `if`, `? :`, `&&` and a loop, the other
+  side of a negated check, and the rest of a block after a negated one that leaves it. A new value ends it.
 - **Tiers:** `same_file` (confidence 1.0), `import_resolved` (1.0), `receiver_method` (0.8). Where only the type
   checker could choose, for example between two overloads, each candidate gets a `possible` link (0.5) and none a
   certain one. There is no class-hierarchy fan-out: a call on a base type links to the base method, and `impact`
@@ -92,17 +95,10 @@ top-level statement holding the error is dropped, and the File node carries `met
 
 ## How it is graded
 
-`eval/oracle/ts_calls_oracle.mjs` asks the TypeScript compiler what each call calls. With TypeScript 6.0.3, of the calls whose
-target is in the repository (tests, examples and benchmarks included):
-
-| Project | Commit | Calls | Certain link to the right target | Certain links the compiler contradicts |
-|---|---|---|---|---|
-| hono | f740898a | 14,928 | 92% | 2 |
-| TanStack query | 40991b16 | 27,301 | 91% | 2 |
-| ky | 1feef4d0 | 4,239 | 61% | 0 |
-| taxonomy, a Next.js app | 298a8857 | 472 | 81% | 0 |
-
-In taxonomy, 372 more calls have no answer from the compiler, because its packages were not installed.
+`eval/oracle/ts_calls_oracle.mjs` asks the TypeScript compiler what each call calls; it never sees the graph. The
+[benchmarks page](benchmarks.md) shows what it says of umami, a Next.js app, and valibot, a library for schemas: how many calls have
+a certain link to the right definition, outside tests and in tests, how many have none, and how many links the compiler contradicts.
+A script writes that page, with the commit that it measured.
 
 ## Not handled yet
 

@@ -93,7 +93,7 @@ def test_who_hands_the_name_on_or_reads_from_it_uses_it(tmp_path):
     reads = ["Old.made()", "kinds.Old.made()", "print(Old.limit)"]
     graph = build_graph(tmp_path, {**SHOP, "app.py": IMPORTS + _defs(HANDED_ON + reads)})
     used = [_links(graph, f"app.py:use{n}", EdgeType.REFERENCES).keys() for n in range(len(HANDED_ON + reads))]
-    assert used == [{"insert", "add"}] * len(HANDED_ON) + [{"Old"}] * len(reads)
+    assert used == [{"insert", "add"}] * len(HANDED_ON) + [{"Old", "Order"}] * len(reads)
     assert _links(graph, f"app.py:use{len(HANDED_ON)}") == {"Order.made": 1.0}
 
 
@@ -163,7 +163,8 @@ def test_a_name_that_one_of_two_imports_brings_is_used_as_a_possible_link(tmp_pa
     files = {"kinds.py": kinds, "more.py": kinds}
     files |= {"app.py": either.format("kinds", "more"), "load.py": either.format("kinds", "importlib.machinery")}
     graph = build_graph(tmp_path, files)
-    used = {(e.source_id.split(":")[0], e.target_id): e.confidence for e in graph.get_edges(edge_type=EdgeType.REFERENCES)}
+    names = [e for e in graph.get_edges(edge_type=EdgeType.REFERENCES) if e.target_id.endswith(f":{NodeKind.CONSTANT}")]
+    used = {(e.source_id.split(":")[0], e.target_id): e.confidence for e in names}
     first, second = "kinds.py:Old:Constant", "more.py:Old:Constant"
     assert used == {("app.py", first): MAY_RUN, ("app.py", second): MAY_RUN, ("load.py", first): MAY_RUN}
 

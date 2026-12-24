@@ -20,7 +20,7 @@ step's Layer 2 must equal the full build's, and no more than 50 steps pass betwe
 
     python -P -m code_intel.layer2_bands REFRESHED FULL [--prev PREVIOUS] [--changed PATH ...] [--replies OURS FULL]
 
-Each graph is a graph.pickle, a directory holding one, or a state directory. Prints a JSON report and exits 0 when
+Each graph is a graph.db, a directory holding one, or a state directory. Prints a JSON report and exits 0 when
 the refresh passes.
 """
 

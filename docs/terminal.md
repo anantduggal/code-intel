@@ -93,8 +93,9 @@ kind     ┃ name         ┃ where             ┃ callers ┃ status ┃ id
 Function │ format_price │ shop/pricing.py:1 │ 1       │ alive  │ shop/pricing.py:format_price:Function
 ```
 
-`callers` lists what calls a symbol, production code first; code that only refers to it (imports it, passes it on,
-extends it) stands in a table of its own. `conf` is the edge's confidence (see [Tiers](#tiers)):
+`callers` lists what calls a symbol, production code first; what only may call it (`conf` 0.60) stands below and is
+counted apart, and code that only refers to it (imports it, passes it on, extends it) stands in a table of its own. `conf` is the edge's confidence (see [Tiers](#tiers)).
+Then it says what a search of the files finds besides: each line of code that names the symbol and that no link explains, and how many lines are no use of it:
 
 ```console
 $ code-intel callers Cart.add_item
@@ -104,11 +105,16 @@ caller       ┃ kind     ┃ where                ┃ at ┃ via   ┃ conf
 ━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━╇━━━━━━━╇━━━━━
 quick_buy    │ Function │ shop/checkout.py:4   │ 6  │ CALLS │ 0.80
 test_receipt │ Function │ tests/test_cart.py:4 │ 6  │ CALLS │ 0.80
+
+Every line in the project's files that names `add_item`, as they are now, is above or counted here: a text search finds
+no more. A use under another name is not in the text.
 ```
 
 `impact` follows dependents to the end: who calls a caller, and who calls that one. `--depth` stops it earlier. The
 package's `__init__.py` imports `quick_buy`, so it is two hops away, at 0.80 × 0.9 for the import. The two direct callers
-**will break**; the import is only **likely affected**:
+**will break**; the import is only **likely affected**. "Whole" stands there only when nobody can be missing. Else the answer
+names what is left to read, by file and line: a line of code that no link explains, a line in settings or scripts, and a
+line that hands the symbol on as a value:
 
 ```console
 $ code-intel impact Cart.add_item
@@ -125,6 +131,9 @@ LIKELY AFFECTED (1)
 symbol      ┃ kind ┃ where            ┃ at ┃ depth ┃ via     ┃ conf
 ━━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━━━━━━╇━━━━╇━━━━━━━╇━━━━━━━━━╇━━━━━
 __init__.py │ File │ shop/__init__.py │    │ 2     │ IMPORTS │ 0.72
+
+1 line of code names one of these, and no link says what is meant there:
+- `quick_buy`: shop/__init__.py: 5
 
 Tests that reach it: tests/test_cart.py
 Files most likely to change with it: shop/checkout.py, tests/test_cart.py, shop/__init__.py
@@ -194,7 +203,7 @@ It reports:
 
 - the changed symbols (a symbol the diff adds is marked `added`);
 - **changed fields**: when only a field of a class, struct, interface or enum changed, its name, who sets it and who reads it
-  by the links of the graph (Python and Go), and the other places in the code that name it. Those are unproven: another class
+  by the links of the graph (Python, TypeScript, JavaScript and Go), and the other places in the code that name it. Those are unproven: another class
   may have a field of that name. None of them is in a tier. Who uses the class
   is likely affected; who builds a Python dataclass or `NamedTuple` will break where its new constructor refuses the old call;
 - every dependent by tier;

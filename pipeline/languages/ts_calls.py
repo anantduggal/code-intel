@@ -27,22 +27,25 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict, overload
 
 from tree_sitter import Node
 
-from code_intel.constants import GIVEN, LOADS, EdgeType, NodeKind
+from code_intel.constants import ASKED_OF_SETTINGS, GIVEN, LOADS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
+from code_intel.models import Node as GraphNode
 from pipeline.api_client_mapper import place_requests
 from pipeline.languages import ts_builtins as builtin
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch
+from pipeline.languages.ts_field_uses import FieldUses, set_anew
 from pipeline.languages.ts_given import Given
 from pipeline.languages.ts_kept import given_to, is_svelte, kept, of_store, opened
 from pipeline.languages.ts_loads import Loads
 from pipeline.languages.ts_requests import Requests
 from pipeline.overrides import OUTSIDE_BASES
 from pipeline.source import read_source
+from pipeline.ts_checks import REPEATS, Check, Use, checks_of, path_of
 from pipeline.ts_components import Code
 from pipeline.ts_flow import Flow, Held, Marks
 from pipeline.ts_modules import below
@@ -59,6 +62,7 @@ from pipeline.ts_scopes import names_bound_by
 from pipeline.ts_scopes import parameters as _parameters
 from pipeline.ts_scopes import pattern_names as _pattern_names
 from pipeline.ts_scopes import var_names as _var_names
+from pipeline.ts_shown import returned_by, shows_its_body
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +73,8 @@ _CAN_BE_BASE = frozenset({NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIA
 _TAKEN_NAMES = frozenset({"property_identifier", "shorthand_property_identifier_pattern"})
 _NAMES_OF_CALLS = _TAKEN_NAMES | {"identifier", "shorthand_property_identifier", "super", "type_identifier"}
 _READS = frozenset({"identifier", "shorthand_property_identifier"})
+_CHECKED = _READS | {"member_expression"}  # what ``instanceof`` may have been asked of
+_NAMED_KINDS = (f":{NodeKind.CLASS}", f":{NodeKind.ENUM}")  # as an id ends
 # Where a name is bound or passed through, and in which field it is used nevertheless.
 _BINDS = {
     "pair_pattern": "",
@@ -211,6 +217,7 @@ class Module:
     # Variable -> the members that its code writes on it: where, which one (None: it may be any), and the call that does, which may be of
     # an ``Object`` of the file's own.
     written: dict[str, list[tuple[int, str | None, Any]]] = field(default_factory=dict)
+    checks: list[Any] = field(default_factory=list)  # each ``x instanceof Box``
     bound: dict[str, tuple | None] = field(default_factory=dict)  # what ``bind_module_name`` answered
 
 
@@ -234,6 +241,7 @@ class TsCallTracer:
         self._given: dict[str, Any] = {}  # path of a component -> the type of what it is given
         self.namesakes: dict[str, list[str]] = {}  # method -> all of its name in the same class, where it is not the only one
         self._set_on_this: dict[int, dict[str, list[Any]]] = {}
+        self._checks: dict[str, dict[tuple[str, ...], list[Check]]] = {}
         self._marks: dict[str, Marks] = {}
         self._flows: dict[tuple[str, int, str], Flow] = {}
         self._bound: dict[tuple, dict[str, int | None]] = {}
@@ -262,6 +270,7 @@ class TsCallTracer:
         self.requests = Requests(self)
         self.loads = Loads(self)
         self.given = Given(self)
+        self._asked: dict[str, dict[tuple[str, str], bool | list[str]]] = {}  # file -> what ASKED_OF_SETTINGS says of it
 
     # -- modules ---------------------------------------------------------------------------------------------------
 
@@ -324,6 +333,7 @@ class TsCallTracer:
                 m.assigned.setdefault(name, []).append(target.start_byte)
             if target.parent is not None and target.parent.type == "assignment_expression" and (found := _member_written(target)):
                 m.written.setdefault(found[0], []).append((target.start_byte, found[1], None))
+        m.checks = marks.get("check", [])
         for call in marks.get("writer", []):
             target = _unwrap(next(iter(_arguments(call)), None))
             if target is not None and target.type in ("identifier", "this"):
@@ -1070,6 +1080,11 @@ class TsCallTracer:
         kinds = (NodeKind.METHOD, NodeKind.FUNCTION)
         return {n.name for nodes in self.nodes_by_file.values() for n in nodes if n.kind in kinds}
 
+    @cached_property
+    def fields(self) -> set[str]:
+        """The names that fields have anywhere."""
+        return {n.name for n in self.graph.iter_nodes() if n.kind == NodeKind.FIELD}
+
     def of_that_name(self, method: str, *, static: bool, written: bool = False) -> str:
         """The one that is meant of a getter, a setter and a static member with the same name in a class."""
         for each in self.namesakes.get(method, ()):
@@ -1178,6 +1193,20 @@ class TsCallTracer:
             self._marks[m.path] = Marks(m.tree.root_node)
         return self._marks[m.path]
 
+    def checks(self, m: Module) -> dict[tuple[str, ...], list[Check]]:
+        if m.path not in self._checks:
+            self._checks[m.path] = checks_of(m.checks, self.marks(m))
+        return self._checks[m.path]
+
+    def is_one(self, c: ClassInfo, cls: ClassInfo) -> bool:
+        """Whether a class is another one or built on it."""
+        at: ClassInfo | None = c
+        for _ in range(_MAX_CHAIN):
+            if at is None or at is cls or (at.node_id is not None and at.node_id == cls.node_id):
+                return at is not None
+            at = self.base_of(at)
+        return False
+
     def after_writes(self, m: Module, function: Any, name: str, ty: Any) -> Any:
         """The type of a variable that holds an object, when a function or file also writes to it: a member that
         ``book.stamp = other`` replaces may be the first one or another."""
@@ -1284,16 +1313,9 @@ class TsCallTracer:
         decl = self._decl_node(m, name)
         if decl is None or "generator" in decl.type:  # a call of a generator gives its iterator
             return None
-        body = decl.child_by_field_name("body")
-        returned = [body] if body is not None and body.type != "statement_block" else []
-        stack = [body] if body is not None and not returned else []
-        while stack:
-            n = stack.pop()
-            for c in n.named_children:
-                if c.type == "return_statement":
-                    returned += [r for r in c.named_children if r.type != "comment"][:1]
-                elif c.type not in _FUNCTIONS and c.type not in _CLASSES:
-                    stack.append(c)
+        if not shows_its_body(decl):
+            return None
+        returned = returned_by(decl)
         objects: list[dict[str, Any]] = []
         others: list[Any] = []
         while returned:
@@ -1391,6 +1413,7 @@ class TsCallTracer:
                     source = source or m.tree.root_node.text  # each time a copy of it
                     node = declared_method(member, source, owner)
                     self.graph.add_node(node)
+                    self.graph.remove_nodes({f"{node.id.rsplit(':', 1)[0]}:{NodeKind.FIELD}"})  # one symbol for it: it is no value
                     self.graph.add_edge(Edge(source_id=owner.id, target_id=node.id, type=EdgeType.DEFINES))
                     self.nodes_by_file[path].append(node)
                     info.methods[name] = node.id
@@ -1411,15 +1434,29 @@ class TsCallTracer:
             w = self._walk(m)
             self.given.exported(w)
             w.link_possible()
-            for e in w.edges:
+            for e in (*w.edges, *w.fields.edges(), *set_anew(self, ((n.id, self.class_of(n.id)) for n in w.own_classes()))):
                 self.graph.add_edge(e)
             added += len(w.edges)
         added += self._link_module_values()
         self._link_constructors()
         link_dispatch(self.graph)
         self.given.finish()
-        place_requests(self.graph, files, self.requests.found, {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found})
+        asked = {path: [[*question, answer] for question, answer in sorted(those.items())] for path, those in self._asked.items()}
+        notes = {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found, ASKED_OF_SETTINGS: asked}
+        place_requests(self.graph, files, self.requests.found, notes)
         return added
+
+    @overload
+    def of_settings(self, path: str, question: Literal["package"], text: str) -> bool: ...
+
+    @overload
+    def of_settings(self, path: str, question: Literal["places", "sources"], text: str) -> list[str]: ...
+
+    def of_settings(self, path: str, question: str, text: str) -> bool | list[str]:
+        """An answer of the project's settings about a text in the file that is walked: noted, for an update to ask again."""
+        answer = self.resolver.of_settings(question, text, path.removeprefix("frontend/"))
+        self._asked.setdefault(path, {})[question, text] = answer
+        return answer
 
     def _walk(self, m: Module) -> _Walker:
         self.walked.add(m.path)
@@ -1713,6 +1750,16 @@ def _bound_names(node: Any) -> dict[str, int | None]:
     return {name: lines[name][0] if len(lines[name]) == 1 else None for name in names_bound_by(node)}
 
 
+def _whose_this(this: Any) -> tuple[Any, Any]:
+    """The function that gives ``this`` its meaning, or the file, and the object literal that this function is a method of."""
+    function = _function_around(this)
+    while function.type == "arrow_function":
+        function = _function_around(function)
+    member = function.parent if function.type == "function_expression" else function
+    holder = member.parent if member is not None and member.type in ("pair", "method_definition") else None
+    return function, holder if holder is not None and holder.type == "object" else None
+
+
 def _overloads(m: Module, functions: list[Any]) -> list[tuple[Module, Any]]:
     """A function with overloads is seen through them; its own signature is hidden."""
     return [(m, f) for f in functions if f.type in ("method_signature", "function_signature")] or [(m, f) for f in functions]
@@ -1940,6 +1987,7 @@ class _Walker:
                 spans.append((n.start_line, n.end_line or n.start_line, n.id))
         self.spans = spans
         self.outside = m.component or f"{m.path}:{Path(m.path).name}:File"  # whose code that is which stands in no other symbol
+        self.fields = FieldUses(self)
         self.kinds = {n.id: n.kind for n in tracer.nodes_by_file.get(m.path, ())}
         self._owner_cache: dict[tuple[int, bool], str] = {}
         self.functions_at = {
@@ -2351,22 +2399,32 @@ class _Walker:
 
     def used_member(self, node: Any) -> None:
         """``a.name`` and ``a["name"]`` that are not called: a getter runs when it is read, and a setter when it is written. A method
-        or function that is handed on, ``run(this.save.bind(this))``, is used there."""
+        or function that is handed on, ``run(this.save.bind(this))``, is used there. Any other member is a field that is read or set."""
         taken = _taken(node)
-        holder = _text(taken[0]) if taken is not None else ""
-        by_other_name = holder in self.m.imports and self.m.imports[holder][1] == "*"  # ``export { check as verify }``: ``all.verify``
-        if taken is None or not (by_other_name or taken[1] in self.tr.used_uncalled) or _is_called(node):
+        if taken is None or _is_called(node):
             return
-        found = self._resolved(node) if node.type == "member_expression" else self.member(self.infer(taken[0]), taken[1])
-        self.used_without_a_call(node, *found, _uses(node))
+        holder = _text(taken[0])
+        by_other_name = holder in self.m.imports and self.m.imports[holder][1] == "*"  # ``export { check as verify }``: ``all.verify``
+        if by_other_name or taken[1] in self.tr.used_uncalled:
+            target, tier = self._resolved(node) if node.type == "member_expression" else self.member(self.infer(taken[0]), taken[1])
+            if target is not None:
+                self.used_without_a_call(node, target, tier, _uses(node))
+                return
+        if taken[1] in self.tr.fields:
+            self.fields.member(node, *taken)
 
     def taken_apart(self, pattern: Any) -> None:
         """``const { size } = box`` and ``({ size }: Box) => size`` read ``box.size``."""
         keys = [part.child_by_field_name("key") or part.child_by_field_name("left") or part for part in pattern.named_children]
-        names = {name: key for key in keys if (name := _text(key) if key.type in _TAKEN_NAMES else _fixed_text(key)) in self.tr.used_uncalled}
+        named = {name: key for key in keys if (name := _text(key) if key.type in _TAKEN_NAMES else _fixed_text(key)) is not None}
+        names = {name: key for name, key in named.items() if name in self.tr.used_uncalled or name in self.tr.fields}
         ty = self.of_pattern(pattern) if names else None
         for name, key in names.items() if ty is not None else ():
-            self.used_without_a_call(key, *self.member(ty, name), (False,))
+            target, tier = self.member(ty, name)
+            if target is not None:
+                self.used_without_a_call(key, target, tier, (False,))
+            else:
+                self.fields.taken(key, ty, name)
 
     def of_pattern(self, pattern: Any) -> Any:
         """The type of what a pattern takes apart, also of one inside another: ``{ first: { size } }``, ``[{ size }]``."""
@@ -2390,8 +2448,8 @@ class _Walker:
     def used_without_a_call(self, node: Any, target: str | None, tier: str, uses: tuple[bool, ...]) -> None:
         """*uses*: as `_uses` gives them, False for each time it is read and True for each time it is written."""
         used = self.tr.graph.get_node(target) if target is not None else None
-        if used is None or used.kind not in (NodeKind.METHOD, NodeKind.FUNCTION):
-            return
+        if used is None or used.kind not in (NodeKind.METHOD, NodeKind.FUNCTION) or used.name == "constructor":
+            return  # ``box.constructor`` is the class
         meta = used.metadata or {}
         if "accessor" not in meta:
             if False in uses:  # ``b.save = other`` puts another one there and runs none
@@ -2413,7 +2471,10 @@ class _Walker:
         name, parent = _text(node), node.parent
         if parent.type in _BINDS and parent.child_by_field_name(_BINDS[parent.type]) != node:
             return
-        if self.lookup(name) is not None:
+        if (local := self.lookup(name)) is not None:
+            symbol = local[1] if local[0] == "function" else local[1].node_id if local[0] == "static" else None
+            if symbol is not None and self.is_named(node, node, symbol):  # of an inner one only the code around it knows
+                self.tr.used.append((self.place(node, node), self.owner(self.written_at(node)[0] + 1), symbol))
             return
         if (name, "") not in self._bound:
             self._bound[name, ""] = self.tr.bind_module_name(self.m, name) or self.store_of(node)
@@ -2428,7 +2489,8 @@ class _Walker:
             return
         used = (b[1].path, b[2])
         symbol = b[1].decls.get(b[2])
-        if symbol is not None and (b[2] in b[1].functions or symbol == b[1].component) and not _is_called(whole):
+        by_name = symbol is not None and (b[2] in b[1].functions or symbol == b[1].component or symbol.endswith(_NAMED_KINDS))
+        if symbol is not None and by_name and self.is_named(node, whole, symbol):
             self.hand_on(node, symbol)  # ``fetchChunks(all, assertCoversKeys)``, ``createApp(App)``
         for built in self.building:
             if (self.m.path, built) != used:
@@ -2436,6 +2498,16 @@ class _Walker:
         if self.functions or not any(self.tr.constant((self.m.path, built)) for built in self.building):
             at = self.written_at(node)
             self.tr.reads[self.owner(at[0] + 1), used].append((self.lines, at))
+
+    def is_named(self, name: Any, whole: Any, symbol: str) -> bool:
+        """Whether code names a function, a class or an enum itself, as in ``show(Shop)``, ``[Shop]`` and ``x instanceof Shop``. A call, a base
+        of a class and a member that is a symbol, ``Shop.make()``, have a link of their own. *whole*: ``shop.Kind`` for the name ``Kind``."""
+        named, around = self.tr.graph.get_node(symbol), whole.parent
+        if named is None or _is_called(whole) or around.type in ("extends_clause", "class_heritage"):
+            return False
+        if named.kind not in (NodeKind.CLASS, NodeKind.ENUM):
+            return True
+        return (taken := _taken(around)) is None or taken[0] != whole or self._resolved(around)[0] is None
 
     def visit(self, node: Any, depth: int) -> None:
         t = node.type
@@ -2505,6 +2577,8 @@ class _Walker:
             self.used_member(node)
         elif t == "object_pattern":
             self.taken_apart(node)
+        elif t == "object":
+            self.fields.literal(node)
         if t == "call_expression":
             self.call(node)
         elif t == "new_expression":
@@ -2691,7 +2765,10 @@ class _Walker:
         if call.type == "new_expression":
             c = self.class_value(_unwrap(call.child_by_field_name("constructor")))
             return _overloads(c.module, c.functions.get("constructor", [])) if c is not None else []
-        fn = _unwrap(self.callee(call))
+        return self.functions_behind(_unwrap(self.callee(call)))
+
+    def functions_behind(self, fn: Any) -> list[tuple[Module, Any]]:
+        """The declarations of the function that an expression stands for: the callee of a call, or the name of a tag."""
         if fn is None:
             return []
         if fn.type == "identifier":
@@ -2724,7 +2801,72 @@ class _Walker:
             only_awaits = self.m.prefixed.get((expr.start_byte, expr.end_byte, expr.type))
             if only_awaits is not None:
                 return ty[1] if only_awaits and ty and ty[0] == "promise" else None
+        return self.as_checked(expr, ty) if self.m.checks and expr is not None and expr.type in _CHECKED else ty
+
+    def as_checked(self, expr: Any, ty: Any) -> Any:
+        """The type of a value after what the code has asked of it by then: ``if (c instanceof Box) c.open()``."""
+        path = path_of(expr)
+        checks = self.tr.checks(self.m).get(path, ()) if path is not None else ()
+        if path is None or not checks:
+            return ty
+        places = self.m.assigned.get(path[0], []) + [at for at, member, _ in self.m.written.get(path[0], ()) if member in (None, *path[1:2])]
+
+        def written(start: int, end: int) -> bool:
+            return any(start <= at < end and not self.is_given(at, expr) for at in places)
+
+        def changes(place: Any) -> bool:
+            """Whether a name can be given anew after a place: behind it, in a loop around it, or by another function whenever it runs."""
+            root, function = self.m.tree.root_node, _function_around(place)
+            for at in places:
+                node = root.descendant_for_byte_range(at, at + 1)
+                if at >= place.start_byte or _function_around(node).id != function.id:
+                    return True
+                while node is not None and not (node.start_byte <= place.start_byte and place.end_byte <= node.end_byte):
+                    node = node.parent
+                while node is not None and node.id != function.id:
+                    if node.type in REPEATS:
+                        return True
+                    node = node.parent
+            return False
+
+        use = Use(expr, written, changes, lambda node: path[0] in self.tr.bound_in(self.m, node))
+        said: set[tuple[bool, str]] = set()  # the same check again says nothing new
+        for check in checks:
+            if (check.holds, _text(check.cls)) not in said and use.sees(check):
+                said.add((check.holds, _text(check.cls)))
+                cls = self.class_value(check.cls)
+                if cls is not None:
+                    options = [] if ty is None else ty[1] if ty[0] == "one of" else [ty]
+                    kept = [o for o in options if check.holds == (o[0] == "class" and self.tr.is_one(o[1], cls))]
+                    if not kept and check.holds:  # of a written type that is not read, one that is built on it may be meant
+                        kept = [("class", cls), *([] if ty is not None or self.says_nothing(expr) else [_UNKNOWN])]
+                    ty = _agreed(kept) if kept else ty
         return ty
+
+    def says_nothing(self, expr: Any) -> bool:
+        """Whether no type is written for a name or a member, or one that is nothing but ``any`` or ``unknown``."""
+        return _text(self.written_type(_unwrap(expr))).removeprefix(":").strip() in ("", "any", "unknown")
+
+    def written_type(self, expr: Any) -> Any:
+        """The annotation of a variable, a parameter or a field."""
+        if expr.type in _READS:
+            name, scope = _text(expr), self.tr.scope_of(self.m, expr)
+            if scope is None:
+                return self.m.variables.get(name, (None, None))[0]
+            return next((d.child_by_field_name("type") for d in self.tr.variable(self.m, name, scope).declarations if _names_one(d)), None)
+        taken = _taken(expr)
+        holder = self.infer(taken[0]) if taken is not None and taken[0] is not None else None
+        if taken is None or holder is None or holder[0] != "class":
+            return None
+        fields = (c.fields.get(taken[1], ("", None)) for c in self.tr._chain(holder[1], taken[1]))
+        return next((node for how, node in fields if how == "ann"), None)
+
+    def is_given(self, at: int, expr: Any) -> bool:
+        """Whether an expression is part of the value that is written at a place: ``item = item.next()`` reads the one before."""
+        node = self.m.tree.root_node.descendant_for_byte_range(at, at + 1)
+        while node is not None and node.type != "assignment_expression":
+            node = node.parent
+        return node is not None and node.child_by_field_name("left").end_byte <= expr.start_byte < node.end_byte
 
     def infer_operand(self, expr: Any, depth: int) -> Any:
         """The type of an expression without an operator that the grammar puts inside it."""
@@ -2826,14 +2968,19 @@ class _Walker:
         on = self.infer(fn.child_by_field_name("object"))
         return args[1] if on is None or on[0] not in ("class", "static", "obj", "ns") else None
 
+    def said_of(self, literal: Any) -> list[Any]:
+        """The types that are written for the place an object literal stands in, None for one that cannot be read."""
+        return [self.tr.ty_from_annotation(m, ann) for m, ann in self.expected(literal)]
+
+    def said_of_this(self, this: Any) -> list[Any]:
+        """The same for ``this`` in a method of such a literal."""
+        literal = _whose_this(this)[1]
+        return self.said_of(literal) if literal is not None else []
+
     def this_ty(self, this: Any) -> Any:
         """The type of ``this``: the object literal whose method it stands in, or the class."""
-        function = _function_around(this)
-        while function.type == "arrow_function":
-            function = _function_around(function)
-        member = function.parent if function.type == "function_expression" else function
-        obj = member.parent if member is not None and member.type in ("pair", "method_definition") else None
-        if obj is None or obj.type != "object":
+        function, obj = _whose_this(this)
+        if obj is None:
             if function.type in ("function_declaration", "function_expression", "generator_function", "generator_function_declaration"):
                 given = self.given_this(function)  # what calls it decides
                 return self.infer(given) if given is not None else None
@@ -3026,6 +3173,8 @@ class _Walker:
                 self.tr.requests.call(self, node, _arguments(node))
             return
         self.tr.stats["unresolved"] += 1
+        if (taken := _taken(fn)) is not None:  # ``this.onSave()`` runs what the field holds
+            self.fields.member(fn, *taken)
         arguments = _arguments(node)
         self.tr.requests.call(self, node, arguments)
         self.tr.loads.call(self, node, arguments)
@@ -3055,6 +3204,7 @@ class _Walker:
         c = self.class_value(made)
         if c is not None and c.node_id is not None:
             self.edge(node, made, c.node_id, self._tier(c.module), "new")
+            self.fields.made(node, c, _arguments(node))
         elif c is None:
             self.tr.requests.new(self, node, _arguments(node))
             self.tr.given.outside(self, node, _arguments(node))
@@ -3071,9 +3221,14 @@ class _Walker:
                 metadata = {"resolution_tier": "receiver_method", **place, "call_kind": "possible", "language": "typescript"}
                 self.edges.append(Edge(source_id=caller, target_id=target, type=EdgeType.CALLS, confidence=0.5, metadata=metadata))
 
+    def own_classes(self) -> list[GraphNode]:
+        return [n for n in self.tr.nodes_by_file.get(self.m.path, ()) if n.kind == NodeKind.CLASS]
+
     def jsx(self, node: Any) -> None:
         name = node.child_by_field_name("name")
         if name is not None and (name.type != "identifier" or _text(name)[:1].isupper()):
+            types = (self.tr.ty_from_annotation(m, _parameter_type(f, 0)) for m, f in self.functions_behind(name) if f is not None)
+            self.fields.properties(node, list(types))
             self.shows(node, name)
 
     def shows(self, node: Any, name: Any) -> None:

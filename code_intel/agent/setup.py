@@ -419,9 +419,9 @@ CURSOR_HEADER = ("---\ndescription: When to use the code-intel graph tools inste
 
 
 def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -> list[Change]:
-    from code_intel.agent.grep_index import build_index, default_index, graph_pickle, index_is_fresh
-    from code_intel.freshness.revisions import LinkedState, refuse_links, state_of
-    from code_intel.graph import UnreadableGraph
+    from code_intel.agent.grep_index import build_index, default_index, index_is_fresh
+    from code_intel.db import UnreadableDatabase
+    from code_intel.freshness.revisions import LinkedState, refuse_links, resolve_graph, state_of
 
     named = Path(db) if Path(db).is_absolute() else repo / db
     db_abs = named.resolve()
@@ -440,7 +440,7 @@ def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -
                 index.with_suffix(".refreshing").unlink(missing_ok=True)
             out.append(Change(index, "unchanged", linked) if linked else Change(index, "removed", "grep-hook index"))
         return out
-    if not graph_pickle(db_abs).exists():  # in graphs/<CURRENT rev>/ once builds publish revisions
+    if not resolve_graph(db_abs).exists():  # in graphs/<CURRENT rev>/ once builds publish revisions
         return [Change(settings, "refused", f"no graph at {db_abs}: run `code-intel build` first, then setup again")]
     out = []
     if index_is_fresh(index, db_abs):
@@ -452,8 +452,8 @@ def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -
         if not dry_run:
             try:
                 info = build_index(db_abs, repo, index)
-            except UnreadableGraph as exc:
-                return [Change(settings, "refused", f"the stored graph cannot be read ({exc}): run `code-intel build`, then setup again")]
+            except UnreadableDatabase as exc:
+                return [Change(settings, "refused", str(exc))]
             detail = f"grep-hook index: {info['defs']} defs, {info['calls']} calls, {info['build_s']} s"
         else:
             detail = "grep-hook index"

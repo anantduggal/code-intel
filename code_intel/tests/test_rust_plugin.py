@@ -1702,7 +1702,7 @@ def test_grammar_missing_build_skips_rust(tmp_path: Path, monkeypatch: pytest.Mo
     assert "crates/cart/Cargo.toml:Cargo.toml:File" in g.node_ids()  # the rest of the repository is built
 
 
-def test_no_language_rust_and_incremental_falls_back_on_rust_changes(tmp_path: Path) -> None:
+def test_no_language_rust_and_an_update_after_rust_changes(tmp_path: Path) -> None:
     pytest.importorskip("tree_sitter_rust")
     from code_intel.graph_diff import load_graph
 
@@ -1717,7 +1717,7 @@ def test_no_language_rust_and_incremental_falls_back_on_rust_changes(tmp_path: P
                     "commit", "-qam", "markup"], cwd=repo, check=True)
     res = CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db), "--incremental", "--verbose"])
     assert res.exit_code == 0, res.output
-    assert "without incremental support" in res.output
+    assert "Incremental build complete" in res.output
     assert "crates/cart/src/pricing/rules.rs:markup:Function" in load_graph(db.parent).node_ids()
 
 

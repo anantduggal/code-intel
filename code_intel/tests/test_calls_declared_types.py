@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from code_intel.constants import MAY_RUN
 from code_intel.tests.graph_fixture import build_python_graph, call_pairs, called_by
 
@@ -597,3 +599,20 @@ def test_a_two_name_loop_target_over_an_undeclared_or_open_ended_iterable_is_unt
         ),
     )
     assert TOTAL not in _targets(g, "shop/flow.py:run:Function")
+
+
+IN_PARENTHESES = {
+    "a field": "class Page:\n    def __init__(self, x):\n        self.cart: (\n            {}\n        ) = x\n\n    def run(self):\n        self.cart.total()\n",
+    "a field of the class body": "class Page:\n    cart: (\n        {}\n    )\n\n    def run(self):\n        self.cart.total()\n",
+    "a parameter": "class Page:\n    def run(self, cart: (\n        {}\n    )):\n        cart.total()\n",
+    "a variable": "class Page:\n    def run(self, x):\n        cart: (\n            {}\n        ) = x\n        cart.total()\n",
+    "a result": "def make() -> (\n    {}\n):\n    ...\n\n\nclass Page:\n    def run(self):\n        make().total()\n",
+}
+
+
+@pytest.mark.parametrize("written", ["models.Cart", "models.Cart | None", "models  # ours\n        .Cart", '"models.Cart"', "Cart"])
+@pytest.mark.parametrize("code", IN_PARENTHESES.values(), ids=IN_PARENTHESES)
+def test_a_type_in_parentheses_is_the_type(tmp_path: Path, code: str, written: str) -> None:
+    """Black puts a long type in parentheses, on lines of its own."""
+    graph = _graph(tmp_path, "from shop import models\nfrom shop.models import Cart\n\n\n" + code.format(written))
+    assert _targets(graph, "shop/flow.py:Page.run:Method") - {"shop/flow.py:make:Function"} == {TOTAL}

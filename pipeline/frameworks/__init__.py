@@ -21,10 +21,10 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
-from importlib import metadata
 from typing import Any
 
 from pipeline.frameworks.base import AliveBase, AliveFunctions, BaseFrameworkPlugin, EndpointHit, FrameworkPlugin
+from pipeline.plug_ins import declared
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +113,7 @@ def discover(refresh: bool = False) -> list[FrameworkInfo]:
     infos = [FrameworkInfo(p, p.id, "builtin") for p in _builtins()]
     seen = {i.id for i in infos} | {"config"}
     try:
-        eps = sorted(metadata.entry_points(group=ENTRY_POINT_GROUP), key=lambda e: e.name)
+        eps = declared(ENTRY_POINT_GROUP)
     except Exception as exc:  # pragma: no cover - broken environment metadata
         logger.warning("Could not list %s entry points: %s", ENTRY_POINT_GROUP, exc)
         eps = []

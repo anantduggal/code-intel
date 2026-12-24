@@ -60,9 +60,9 @@ def _imports(nodes: Iterable[ast.AST]) -> dict[str, str]:
                 top = item.name.partition(".")[0]
                 names[item.asname or top] = item.name if item.asname else top
         elif isinstance(node, ast.ImportFrom):
-            module = "." * node.level + (node.module or "")
+            module = "." * node.level + (f"{node.module}." if node.module else "")
             for item in node.names:
-                names[item.asname or item.name] = f"{module}.{item.name}"
+                names[item.asname or item.name] = f"{module}{item.name}"
     return names
 
 
@@ -91,7 +91,7 @@ def _qualified(expr: ast.expr, names: dict[str, str]) -> str:
 
 @dataclass
 class _Body:
-    definition: _Function
+    definition: _Function | None  # None: the code of a module that stands in no function
     parents: dict[ast.AST, ast.AST]
     names: dict[str, str]
     blocking: _BlockingCalls
@@ -102,6 +102,15 @@ class _Body:
         parents = dict(_scope(ast.Module(body=definition.body, type_ignores=[])))
         args = (n for n in ast.walk(definition.args) if isinstance(n, ast.arg))
         return cls(definition, parents, _bindings([*parents, *args], names), blocking)
+
+    @classmethod
+    def from_module(cls, module: ast.Module, names: dict[str, str], blocking: _BlockingCalls) -> _Body:
+        return cls(None, dict(_scope(module)), names, blocking)
+
+    @property
+    def declared(self) -> ast.expr | None:
+        """What the function says that it gives."""
+        return self.definition.returns if self.definition is not None else None
 
     def calls(self) -> Iterator[ast.Call]:
         return (node for node in self.parents if isinstance(node, ast.Call))
@@ -121,26 +130,29 @@ class _Sources:
     def __init__(self, index: Index):
         self.index = index
         self.blocking = _BlockingCalls(index)
-        self.files: dict[str, tuple[dict[int, _Function], dict[str, str]]] = {}
+        self.files: dict[str, tuple[ast.Module, dict[int, _Function], dict[str, str]]] = {}
         self.bodies: dict[str, _Body] = {}
 
-    def _parse(self, path: str) -> tuple[dict[int, _Function], dict[str, str]]:
+    def _parse(self, path: str) -> tuple[ast.Module, dict[int, _Function], dict[str, str]]:
         try:
             module = ast.parse("\n".join(self.index.snap.lines(path)))
         except (SyntaxError, ValueError, RecursionError):
-            return {}, {}
+            return ast.Module([], []), {}, {}
         names = _bindings((n for n, _ in _scope(module)), IMPLICIT_CALLS)
-        return {n.lineno: n for n in ast.walk(module) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}, names
+        return module, {n.lineno: n for n in ast.walk(module) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}, names
 
     def body(self, sid: str) -> _Body | None:
         if sid in self.bodies:
             return self.bodies[sid]
-        node = self.index.symbols.get(sid)
-        if not node or not is_python(node) or node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD):
+        node = self.index.nodes.get(sid)
+        if not node or not is_python(node) or node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.FILE):
             return None
         if node.file_path not in self.files:
             self.files[node.file_path] = self._parse(node.file_path)
-        defs, names = self.files[node.file_path]
+        module, defs, names = self.files[node.file_path]
+        if node.kind == NodeKind.FILE:
+            self.bodies[sid] = _Body.from_module(module, names, self.blocking)
+            return self.bodies[sid]
         definition = defs.get(node.start_line or 0)
         if not definition or definition.name != node.name:
             return None
@@ -168,15 +180,14 @@ def _site(edge: Edge, body: _Body, name: str) -> ast.Call | None:
 
 
 def _declares_awaitable(body: _Body) -> bool:
-    annotation = body.definition.returns
-    return annotation is not None and any(t in ast.unparse(annotation) for t in ("Awaitable", "Coroutine", "Future", "Task"))
+    return body.declared is not None and any(t in ast.unparse(body.declared) for t in ("Awaitable", "Coroutine", "Future", "Task"))
 
 
 def _forwards_result(body: _Body) -> bool:
     # Dropping async can be deliberate when the wrapper now returns the underlying coroutine.
     if _declares_awaitable(body):
         return True
-    return body.definition.returns is None and any(isinstance(n, ast.Return) and isinstance(n.value, ast.Call) for n in body.parents)
+    return body.declared is None and any(isinstance(n, ast.Return) and isinstance(n.value, ast.Call) for n in body.parents)
 
 
 def _consumed_later(body: _Body, assignment: ast.Assign | ast.AnnAssign) -> bool:
@@ -213,12 +224,44 @@ def _evidence(ctx: Context, edge: Edge, line: int, note: str) -> Evidence:
     return Evidence(path, line, note, ctx.head.line(path, line).strip(), fact=fact, in_diff=ctx.in_diff(path, line))
 
 
-def _mismatches(ctx: Context, head: _Sources, node: Node, became_async: bool) -> Iterator[Evidence]:
+def _hands_on(caller: Node, body: _Body, call: ast.Call) -> bool:
+    """Whether a plain function without a declared result gives its caller what *call* gives, and does nothing else with it."""
+    if caller.is_async or body.declared is not None or not _plain_function(caller, body):
+        return False
+    given: ast.AST = call
+    while isinstance(at := body.parents[given], ast.IfExp) and given is not at.test:
+        given = at
+    if isinstance(at, ast.Assign) and len(at.targets) == 1 and isinstance(name := at.targets[0], ast.Name):
+        uses = [parent for node, parent in body.parents.items() if isinstance(node, ast.Name) and node.id == name.id and node is not name]
+        return bool(uses) and all(isinstance(use, ast.Return) for use in uses)
+    return isinstance(at, ast.Return)
+
+
+#: Said of a function that only gives the coroutine to its own users, where one of them cannot be read.
+HANDS_ON = "sync caller hands the coroutine on without awaiting it"
+
+
+def _all_seen(ctx: Context, head: _Sources, caller: Node) -> bool:
+    """Whether each use of *caller* is a call that can be read: not one outside of a function, or the function handed over as a value."""
+    users = [e for e in ctx.hix.incoming.get(caller.id, []) if e.type in (EdgeType.CALLS, EdgeType.REFERENCES) and e.source_id != caller.id]
+    bodies = [(e, head.body(e.source_id)) for e in users]
+    return bool(users) and all(e.type == EdgeType.CALLS and body is not None and _site(e, body, caller.name) for e, body in bodies)
+
+
+def _mismatches(ctx: Context, head: _Sources, node: Node, became_async: bool, way: tuple[str, ...] = ()) -> Iterator[Evidence]:
+    """The uses that do not fit any more. Who only hands the coroutine on (*way*) breaks nothing where all who call him await it; where one
+    of them does not, that one is named, and where not all can be read, he is."""
     for edge in ctx.hix.callers(node.id):
         body = head.body(edge.source_id)
         if not body or not (call := _site(edge, body, node.name)):
             continue
-        if note := _mismatch(body, call, became_async):
+        caller = ctx.hix.symbols.get(edge.source_id)
+        if became_async and caller is not None and _hands_on(caller, body, call):
+            further = [] if caller.id in way else list(_mismatches(ctx, head, caller, became_async, (*way, caller.id)))
+            yield from further
+            if not further and caller.id not in way and not _all_seen(ctx, head, caller):
+                yield _evidence(ctx, edge, call.lineno, HANDS_ON)
+        elif note := _mismatch(body, call, became_async):
             yield _evidence(ctx, edge, call.lineno, note)
 
 
@@ -249,6 +292,7 @@ def _transition(ctx: Context, head: _Sources, node: Node, became_async: bool) ->
             "change": change,
             "callers": ctx.hix.fan_in(node.id),
             "sites_outside_diff": sum(not ctx.changed_file(s.path) for s in sites),
+            "handed_on": sum(s.note == HANDS_ON for s in sites),
         },
         suggestion="Await the result or schedule the coroutine."
         if became_async

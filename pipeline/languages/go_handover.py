@@ -10,12 +10,25 @@ interface of another module is left out, unless it is the standard library's: it
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from itertools import product
 from typing import TYPE_CHECKING, ClassVar
 
 from code_intel.constants import EdgeType
 from pipeline.languages.engine import text
 from pipeline.languages.go_parse import instantiated
-from pipeline.languages.go_types import ERROR, TYPE_PARAMETER, EitherOf, FuncOf, GoType, InterfaceOf, ListOf, ParamOf, StructOf, TypeRef
+from pipeline.languages.go_types import (
+    ERROR,
+    TYPE_PARAMETER,
+    EitherOf,
+    FuncOf,
+    GoType,
+    InterfaceOf,
+    ListOf,
+    ParamOf,
+    StructOf,
+    TypeRef,
+    in_each_build,
+)
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -47,16 +60,17 @@ class Handover:
         can tell whether the place asks for anything."""
         if isinstance(wanted, TypeRef) and wanted.pkg == TYPE_PARAMETER:  # it takes its own values only: `T(x)` asks for no method
             return
+        named = given, wanted
         given, wanted = self.p.unaliased(given), self.p.unaliased(wanted)
         if isinstance(given, EitherOf) or isinstance(wanted, EitherOf):
-            for each in given.types if isinstance(given, EitherOf) else (given,):
-                for asks in wanted.types if isinstance(wanted, EitherOf) else (wanted,):
-                    self.give(each, asks, user, n, twin=True, possible=possible)
+            all_given, all_wanted = (in_each_build(t, self.p.unaliased) for t in named)
+            for each, asks in product(all_given, all_wanted):
+                self.give(each, asks, user, n, twin=True, possible=possible)
             return
-        named, wanted = wanted, self.p.underlying(wanted) if self._asks(wanted) else None
+        interface, wanted = wanted, self.p.underlying(wanted) if self._asks(wanted) else None
         if not isinstance(given, TypeRef) or given == wanted or not isinstance(wanted, (TypeRef, InterfaceOf)):
             return
-        via = named.written.lstrip(".") if isinstance(named, TypeRef) else "interface"
+        via = interface.written.lstrip(".") if isinstance(interface, TypeRef) else "interface"
         for name in self.p.method_set(wanted):
             offered, asked = self.w.meant(given, name), self.w.meant(wanted, name)
             own = {method for method, _sure, _twin in offered}
@@ -82,10 +96,9 @@ class Handover:
         """Whether a type is an interface whose methods are known, in one build at least."""
         if t is None:
             return False
-        t = self.p.underlying(t)
-        if isinstance(t, EitherOf):
-            return any(map(self._asks, t.types))
-        return t == ERROR or self.p.is_interface(t)
+        made_of = self.p.underlying(t)
+        each = in_each_build(t, self.p.underlying) if isinstance(made_of, EitherOf) else (made_of,)
+        return any(one == ERROR or self.p.is_interface(one) for one in each)
 
     def _values(self, exprs: list, wanted: Sequence[GoType | None], user: str) -> None:
         """Values given to places of the wanted types; one call may give them all."""
@@ -153,9 +166,9 @@ class Handover:
     def asserted(self, to: GoType | None, operand: GoType | None, user: str, n) -> None:
         """``x.(T)``, or a case of a type switch. A type has to have the methods of x's interface; an interface or a type parameter asks for
         nothing, as something in x may have the methods of both (Go spec, "Type assertions")."""
-        to = self.p.unaliased(to)
+        named, to = to, self.p.unaliased(to)
         if isinstance(to, EitherOf):
-            for each in to.types:
+            for each in in_each_build(named, self.p.unaliased):
                 self.asserted(each, operand, user, n)
         elif to == ERROR or self.p.is_interface(to):
             self._shared(to, operand, user, n)

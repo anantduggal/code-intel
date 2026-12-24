@@ -17,9 +17,10 @@ from typing import Any
 from code_intel.advanced.resolve import NodeInfo
 from code_intel.advanced.tests_for import file_id, is_fixture, is_rust_test, is_test_case
 from code_intel.constants import NodeKind
-from code_intel.db import LINKS, among
+from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import StoredFits, called_through
-from code_intel.mcp.formatting import format_places, qualified_name_of, stable_key
+from code_intel.mcp.code import Source
+from code_intel.mcp.formatting import counted, format_places, qualified_name_of, stable_key
 from code_intel.mcp.room import Place, Room
 from code_intel.mcp.serving import DECORATORS, METADATA, ServingGraph
 from code_intel.mcp.tools.impact import (
@@ -29,6 +30,7 @@ from code_intel.mcp.tools.impact import (
     through_text,
     who_reaches,
 )
+from code_intel.mcp.tools.unexplained import unexplained, whole
 from pipeline.languages.of_file import suffix
 from search.symbols import looks_like_test_path
 from search.text_repr import resolve_source_path
@@ -41,10 +43,6 @@ _CODE_LINES = 3
 UNSEEN = "Risk unknown, not zero: calls through dynamic dispatch, callbacks, reflection, strings or code outside this index are not seen."
 #: Of a row, the ones it uses on the way that are named.
 _WAYS_SHOWN = 4
-
-
-def _n(count: int, word: str) -> str:
-    return f"{count} {word}" + ("" if count == 1 else "s")
 
 
 _TIER_WORDS = {"WILL BREAK": "will break", "LIKELY AFFECTED": "likely affected", "MAY NEED TESTING": "may need testing"}
@@ -132,7 +130,11 @@ def format_impact_answer(
     staleness_header: str = "",
     symbols: Any = None,
     include: list[str] | None = None,
+    source: Source | None = None,
+    store: GraphStore | None = None,
 ) -> str:
+    """``source`` and ``store``: the files of the project, and where the graph is asked about their text. Without them the answer is what
+    the graph alone knows, and never whole."""
     row = adapter.find_node(node_id)
     if row is None:
         return staleness_header + f"No symbol with id `{node_id}`."
@@ -154,31 +156,35 @@ def format_impact_answer(
     files = {s["file_path"] for s in prod}
 
     parts: list[str] = [staleness_header] if staleness_header else []
+    beside = unexplained(node_id, affected, max_depth, adapter, source, store)
     if not affected and not shape:
         users = "nobody found that sets or reads it" if node_id.endswith(f":{NodeKind.FIELD}") else "no callers found"
         parts.append(f"## Changing `{target}` [{loc}]: {users}\n")
-        parts.append(f"{UNSEEN} Check with `grep -rn` before assuming it is safe.")
+        parts += beside.told()
+        checked = "No line of code, settings or scripts in the project names it, but for imports." if beside.whole else "Check with `grep -rn` before assuming it is safe."
+        parts.append(f"{UNSEEN}{'' if beside.lines_without_a_link or beside.lines_beside_the_code else f' {checked}'}")
         return "\n".join(parts)
 
-    held = f"{_n(len(cases), 'test')} in {_n(len({s['file_path'] for s in cases}), 'file')}"
+    held = f"{counted(len(cases), 'test')} in {counted(len({s['file_path'] for s in cases}), 'file')}"
     if not cases:
-        held = f"test code in {_n(len(test_files), 'file')}" if test_files else "no tests"
+        held = f"test code in {counted(len(test_files), 'file')}" if test_files else "no tests"
     possible = sum(s.get("possible", False) for s in prod)
     doubt = f", {possible} of them only possible" if possible else ""
-    parts.append(f"## Changing `{target}` [{loc}] affects {_n(len(prod), 'symbol')} in {_n(len(files), 'file')}{doubt}, and {held}\n")
+    parts.append(f"## Changing `{target}` [{loc}] affects {counted(len(prod), 'symbol')} in {counted(len(files), 'file')}{doubt}, and {held}\n")
 
     tested = sorted(tests, key=lambda s: (order[s["file_path"]], stable_key(s)))
     of_prod, of_tests = _by_file(_together(prod)), _by_file(tested, {s["id"] for s in cases})
     everything = (include is not None and "all" in include) or sum(len(block) + 1 for block, _ in [*of_prod, *of_tests]) <= Room().left
-    last = [*_only_its_shape(shape), *_beyond(node_id, adapter, max_depth, affected)]
+    last = [*_only_its_shape(shape), *beside.told(), *_beyond(node_id, adapter, max_depth, affected)]
     if everything and affected:
-        far = "to the end" if max_depth is None else f"up to {_n(max_depth, 'step')}"
-        parts.append(f"All that the graph has {far}, tests among it. Each row beyond the first step names whom it uses on the way (via).\n")
+        far = "to the end" if max_depth is None else f"up to {counted(max_depth, 'step')}"
+        head = whole(f" {far}, tests among it", affected) if beside.whole else f"All that the graph has {far}, tests among it"
+        parts.append(f"{head}. Each row beyond the first step names whom it uses on the way (via).\n")
     if not everything:  # as much as an answer holds, the surest and nearest first, and the rest by file and line
         return "\n".join([*parts, *_in_room(_by_file(prod), of_tests, test_files), *last])
     parts += [block for block, _ in of_prod]
     if test_files:
-        parts += [f"\nTests to run ({_n(len(test_files), 'file')}): {', '.join(test_files)}", *(block for block, _ in of_tests)]
+        parts += [f"\nTests to run ({counted(len(test_files), 'file')}): {', '.join(test_files)}", *(block for block, _ in of_tests)]
     return "\n".join(parts + last)
 
 
@@ -195,22 +201,33 @@ def _only_its_shape(rows: list[dict[str, Any]]) -> list[str]:
         under = path
         blocks.append((f"{heading}- `{qualified_name_of(row['id'], row['name'])}`{line}{f' at {at}' if at else ''}", [(path, row["start_line"] or 1)]))
     head = (
-        f"\n{_n(len(rows), 'place')} only need{'s' if len(rows) == 1 else ''} its shape and run{'s' if len(rows) == 1 else ''} nothing: a value is "
+        f"\n{counted(len(rows), 'place')} only need{'s' if len(rows) == 1 else ''} its shape and run{'s' if len(rows) == 1 else ''} nothing: a value is "
         "taken as an interface there, or a type implements one. A changed signature breaks it:"
     )
     return [head, *Room().show(blocks, "impact")]
 
 
 def impact_of_each(
-    asked: str, ids: list[str], adapter: Any, max_depth: int | None, staleness_header: str, symbols: Any, include: list[str] | None
+    asked: str,
+    ids: list[str],
+    adapter: Any,
+    max_depth: int | None,
+    staleness_header: str,
+    symbols: Any,
+    include: list[str] | None,
+    source: Source | None = None,
+    store: GraphStore | None = None,
 ) -> str | None:
-    """One answer for a name of several symbols, each under a heading of its own. None where all of them have no room in it."""
-    told, room = [f"`{asked}` names {len(ids)} symbols, each under a heading of its own."], Room().left
-    for node_id in ids:
-        told.append(format_impact_answer(node_id, adapter, max_depth, symbols=symbols, include=include))
-        room -= len(told[-1])
-        if room < 0:
-            return None
+    """One answer for a name of several symbols, each under a heading of its own. None where all of them have no room in it: that is asked first
+    of the graph alone, for the lines that no link explains take a search of the files and only make an answer longer."""
+    told = list[str]()
+    for files, graph in ((None, None), (source, store)):
+        told, room = [f"`{asked}` names {len(ids)} symbols, each under a heading of its own."], Room().left
+        for node_id in ids:
+            told.append(format_impact_answer(node_id, adapter, max_depth, symbols=symbols, include=include, source=files, store=graph))
+            room -= len(told[-1])
+            if room < 0:
+                return None
     return staleness_header + "\n\n".join(told)
 
 
@@ -219,7 +236,7 @@ def _in_room(of_prod: list[tuple[str, list[Place]]], of_tests: list[tuple[str, l
     room = Room()
     parts = room.show(of_prod, "impact")
     if test_files:
-        parts += [f"\nTests to run ({_n(len(test_files), 'file')}):", *room.show(of_tests, "impact")]
+        parts += [f"\nTests to run ({counted(len(test_files), 'file')}):", *room.show(of_tests, "impact")]
     return parts
 
 
@@ -227,12 +244,10 @@ def _beyond(node_id: str, adapter: Any, max_depth: int | None, affected: list[di
     """That there is more, where a depth was asked for and callers stand beyond it."""
     if max_depth is None:
         return []
-    # Code that builds the object is "direct" but was found one hop further, so at 2 hops its callers were not searched.
-    last = (1, 2) if max_depth == 2 else (max_depth,)
-    deepest = [s["id"] for s in affected if s["depth"] in last]
+    deepest = [s["id"] for s in affected if s["depth"] == max_depth]
     searched = {node_id, *_seed_members(adapter, node_id), *(s["id"] for s in affected)}
     if _more_callers_beyond(adapter, deepest, searched):
-        return [f"\nUsers farther away than {_n(max_depth, 'step')} are left out, as asked."]
+        return [f"\nUsers farther away than {counted(max_depth, 'step')} are left out, as asked."]
     return []
 
 
@@ -274,7 +289,7 @@ def format_callees(
     per_depth = ", ".join(f"{sum(c['depth'] == d for c in found)} at depth {d}" for d in range(1, depth + 1))
     possible = sum(c["possible"] for c in found)
     more = f" and may run {possible} more" if possible else ""
-    parts.append(f"## `{target}` [{loc}] calls {_n(len(found) - possible, 'symbol')}{more} within {depth} calls ({per_depth})\n")
+    parts.append(f"## `{target}` [{loc}] calls {counted(len(found) - possible, 'symbol')}{more} within {depth} calls ({per_depth})\n")
     cache: dict[str, list[str]] = {}
     for c in found[:_CALLEES_SHOWN]:
         line = f":{c['start_line']}" if c["start_line"] is not None else ""

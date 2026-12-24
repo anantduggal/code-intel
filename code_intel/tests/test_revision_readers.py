@@ -1,7 +1,7 @@
 """Every command that reads a graph finds it through CURRENT (published revisions).
 
 With revisions, ``<state>/`` holds only CURRENT, ``graphs/`` and the build lock; the graph's files
-live in ``graphs/<rev>/``. A reader that joins ``Path(db).parent / "graph.pickle"`` or checks
+live in ``graphs/<rev>/``. A reader that joins a file name onto ``Path(db).parent`` or checks
 ``<state>/graph.db`` in place finds nothing and reports "no graph" (PR #20's commands and the agent
 hook did, before they went through ``resolve_graph`` / ``graph_dir``).
 
@@ -43,7 +43,7 @@ def published(tmp_path_factory):
     build(repo.path, db, incremental=True)
     state = db.parent
     assert (state / "CURRENT").exists()
-    leftovers = [n for n in ("graph.db", "graph.pickle", "manifest.json", "bm25_index.json") if (state / n).exists()]
+    leftovers = [n for n in ("graph.db", "manifest.json", "bm25_index.json") if (state / n).exists()]
     assert leftovers == [], f"files at the state root would hide a reader that does not resolve: {leftovers}"
     return repo, db
 
@@ -117,30 +117,3 @@ def test_explore_serves_the_state_path_so_it_follows_new_revisions(published, mo
     res = CliRunner().invoke(cli, ["explore", "--db", str(db), "--no-browser"], catch_exceptions=False)
     assert res.exit_code == 0, res.output
     assert seen["db"] == db
-
-
-ROOT = Path(__file__).resolve().parents[2]
-# Each reads a path that is already a revision directory, or resolves it first.
-_PICKLE_READERS = {
-    "code_intel/cli.py",
-    "code_intel/freshness/ask.py",  # reads what lies beside the resolved database, where an earlier version wrote that
-    "code_intel/freshness/refresh.py",  # reads the private copy that the build seeded from the resolved revision
-    "code_intel/graph_diff.py",
-    "code_intel/synthesis/module_docs.py",
-    "search/symbols.py",
-    "eval/dogfood.py",
-}
-
-
-def test_graph_pickles_are_read_only_where_the_revision_is_resolved():
-    """A new reader that joins "graph.pickle" onto a --db folder would miss the published revision; use
-    code_intel.graph_diff.load_graph (a file, a revision directory or a state directory) instead."""
-    found = set()
-    for folder in ("code_intel", "pipeline", "search", "eval"):
-        for path in (ROOT / folder).rglob("*.py"):
-            rel = path.relative_to(ROOT).as_posix()
-            if "/tests/" in rel:
-                continue
-            if "KnowledgeGraph.deserialize(" in path.read_text(encoding="utf-8", errors="replace"):
-                found.add(rel)
-    assert found <= _PICKLE_READERS, sorted(found - _PICKLE_READERS)

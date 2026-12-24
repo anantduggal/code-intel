@@ -19,7 +19,7 @@ from __future__ import annotations
 import posixpath
 import re
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
@@ -170,12 +170,12 @@ def _meant(one: Handed, files: Mapping[str, _File]) -> tuple[list[str], bool, li
         path = posixpath.normpath(posixpath.join(base, text))
         if path.startswith(("..", "/")) or path == ".":
             continue
+        if path in files:  # also one in a folder ``[id]``, which looks like a glob
+            return [path], True, []
         if _GLOB.search(text):
             if found := _matching(globs := _compiled(path), files):
                 return found, False, globs
             continue
-        if path in files:
-            return [path], True, []
         below = f"{path}/"
         if found := [file for file in files if file.startswith(below)]:
             return ([] if one.by.startswith(below) else found), False, []  # the project itself, or a folder of it
@@ -190,5 +190,9 @@ def _compiled(glob: str) -> list[str]:
 
 
 def _matching(globs: Iterable[str], files: Iterable[str]) -> list[str]:
+    return list(_each_matching(globs, files))
+
+
+def _each_matching(globs: Iterable[str], files: Iterable[str]) -> Iterator[str]:
     tests = [(fixed_start(glob), Glob(glob)) for glob in globs]
-    return [file for file in files if any(file.startswith(start) and glob.matches(file) for start, glob in tests)]
+    return (file for file in files if any(file.startswith(start) and glob.matches(file) for start, glob in tests))

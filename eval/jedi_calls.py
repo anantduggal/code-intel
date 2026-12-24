@@ -12,6 +12,9 @@ For each edge, ask Jedi where the callee name at the call site goes (``goto`` fo
   DISAGREE  Jedi resolves the name somewhere else (another file or class, the stdlib, a builtin)
   UNKNOWN   Jedi resolves nothing, or the callee name is not on the call line
 
+Jedi is asked at the place that the edge says it was read from. An edge for which no call is written (a class and the constructor
+it runs, a test and its fixture) is not graded.
+
 Precision per tier is (agree + dispatch) / (agree + dispatch + disagree); UNKNOWN edges are reported, not
 counted. An empty Jedi answer is retried once in a fresh session (inference state persists inside one).
 Jedi never runs the subject code; its cache goes under $TMPDIR. Calibrate it on the hand labels first.
@@ -33,6 +36,10 @@ import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from eval.oracle.call_places import NO_CALL_WRITTEN
 
 LABELS = Path(__file__).resolve().parent / "labels"
 VERDICTS = ("AGREE", "DISPATCH", "DISAGREE", "UNKNOWN")
@@ -69,16 +76,21 @@ class Oracle:
 
     def judge(
         self, caller_file: str, line: int, callee_qual: str, callee_kind: str, callee_file: str,
-        callee_span: tuple[int, int] | None = None, is_override=None,
+        callee_span: tuple[int, int] | None = None, is_override=None, column: int | None = None,
+        property_of: tuple[int, int] | None = None, runs_its_call=None,
     ) -> tuple[str, str]:
         """Verdict and where Jedi went, for a call at ``caller_file:line`` bound to ``callee_qual``.
 
         ``callee_span`` (start, end lines of the callee node) makes AGREE class-exact; ``is_override(rel, line,
-        name)`` says whether the Jedi definition at rel:line is a base-class method the callee overrides."""
+        name)`` says whether the Jedi definition at rel:line is a base-class method the callee overrides. ``column``: where the
+        called name stands on the line; without it, it is looked for by the callee's name. ``property_of`` (start, end lines of
+        the class) for a property that is read: its setter, and an assignment to its name in there, which runs the setter, are
+        the property, too. ``runs_its_call(rel, line)`` says whether an object of the class at rel:line runs the callee, a
+        ``__call__`` that the class inherits."""
         parts = callee_qual.split(".")
         leaf = parts[-1]
         want = {leaf}
-        if leaf == "__init__" and len(parts) > 1:  # ``Cls(...)`` bound to ``Cls.__init__``
+        if leaf in ("__init__", "__call__") and len(parts) > 1:  # ``Cls(...)`` bound to ``Cls.__init__``, ``obj(...)`` to its class
             leaf = parts[-2]
             want.add(leaf)
         if callee_kind == "Class":
@@ -88,13 +100,13 @@ class Oracle:
             text = self._lines[caller_file][line - 1]
         except (OSError, IndexError):
             return "UNKNOWN", "no source line"
-        m = re.search(rf"\b{re.escape(leaf)}\s*\(", text) or re.search(rf"\b{re.escape(leaf)}\b", text)
-        if m is None:
-            return "UNKNOWN", "callee name not on the call line"
+        if column is None:
+            m = re.search(rf"\b{re.escape(leaf)}\s*\(", text) or re.search(rf"\b{re.escape(leaf)}\b", text)
+            if m is None:
+                return "UNKNOWN", "callee name not on the call line"
+            column = m.start()
         try:
-            found = self._ask(caller_file, line, m.start())
-            if not found:
-                found = self._ask(caller_file, line, m.start(), fresh=True)
+            found = self._ask(caller_file, line, column) or self._ask(caller_file, line, column, fresh=True)
         except Exception as exc:  # noqa: BLE001 - Jedi raises internal errors on unusual code
             return "UNKNOWN", f"jedi error {type(exc).__name__}"
         # ``f = Cls.method`` then ``f()``: goto stops at the local alias and infer yields the descriptor's
@@ -118,8 +130,11 @@ class Oracle:
             seen.append(f"{rel}:{d.line}:{d.name}")
             if rel == callee_file and d.name in want:
                 exact = callee_span is None or d.name != own_name or callee_span[0] <= (d.line or 0) <= callee_span[1]
-                if exact:
+                set_there = property_of is not None and d.type != "param" and property_of[0] <= (d.line or 0) <= property_of[1]
+                if exact or set_there:
                     return "AGREE", seen[-1]
+            if runs_its_call is not None and runs_its_call(rel, d.line):
+                return "AGREE", seen[-1]
             if dispatch is None and is_override is not None and d.name == parts[-1] and is_override(rel, d.line, d.name):
                 dispatch = seen[-1]
         if dispatch is not None:
@@ -197,6 +212,13 @@ def grade_edges(args: argparse.Namespace) -> None:
             return False
         return is_override
 
+    classes = {(nid.rsplit(":", 2)[0], span[0]): nid for nid, span in spans.items() if nid.endswith(":Class")}
+
+    def call_check(dst_id: str):
+        if not dst_id.endswith(".__call__:Method"):
+            return None
+        return lambda rel, line: (heir := classes.get((rel, line))) is not None and reaches(heir, class_of(dst_id))
+
     calls = graph.query(
         "SELECT a.id, a.file_path, b.id, b.kind, b.file_path, r.metadata FROM Link r JOIN CodeNode a ON a.num = "
         "r.source JOIN CodeNode b ON b.num = r.target WHERE r.type = 'CALLS'"
@@ -204,7 +226,7 @@ def grade_edges(args: argparse.Namespace) -> None:
     tally: Counter = Counter()
     with contextlib.ExitStack() as stack:
         out = stack.enter_context(open(args.out, "w", encoding="utf-8")) if args.out else None
-        _grade_rows(calls, out, tally, oracle, spans, override_check)
+        _grade_rows(calls, out, tally, oracle, spans, override_check, call_check)
     print(f"CALLS graded by jedi: {args.db}")
     _report(tally, "tier")
     a, x, d, u = (sum(v for (_, k), v in tally.items() if k == verdict) for verdict in VERDICTS)
@@ -212,18 +234,23 @@ def grade_edges(args: argparse.Namespace) -> None:
           f"precision={(a + x) / (a + x + d):.3f}" if a + x + d else "  no edges")
 
 
-def _grade_rows(calls, out, tally: Counter, oracle, spans: dict, override_check) -> None:
+def _grade_rows(calls, out, tally: Counter, oracle, spans: dict, override_check, call_check) -> None:
     """Judge each CALLS row with Jedi, tally (tier, verdict), and write one JSON line per edge to ``out``."""
     for src_id, caller_file, dst_id, kind, callee_file, meta in calls:
         meta = json.loads(meta) if meta else {}
         tier = meta.get("resolution_tier", "?")
+        if tier in NO_CALL_WRITTEN:
+            continue
         line = int(meta.get("source_line") or 0)
         qual = dst_id.rsplit(":", 2)[1] if dst_id.count(":") >= 2 else dst_id
         if not callee_file or callee_file.startswith("<"):
             verdict, where = "UNKNOWN", "callee outside the repo"
         else:
-            verdict, where = oracle.judge(caller_file, line, qual, kind, callee_file,
-                                          callee_span=spans.get(dst_id), is_override=override_check(dst_id))
+            line, column = meta.get("call_at") or (line, None)
+            owner = f"{callee_file}:{qual.rpartition('.')[0]}:Class" if meta.get("call_type") == "property" else ""
+            verdict, where = oracle.judge(caller_file, line, qual, kind, callee_file, callee_span=spans.get(dst_id),
+                                          is_override=override_check(dst_id), column=column, property_of=spans.get(owner),
+                                          runs_its_call=call_check(dst_id))
         tally[(tier, verdict)] += 1
         if out:
             out.write(json.dumps({"source": src_id, "target": dst_id, "tier": tier, "line": line,

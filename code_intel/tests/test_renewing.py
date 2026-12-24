@@ -4,9 +4,11 @@ stand-in that says which one it is, over another of the same version."""
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -16,7 +18,7 @@ import venv
 import zipfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pytest
 
@@ -31,17 +33,19 @@ WHO, HOW, TOOLS = {who!r}, {how!r}, {tools!r}
 here = pathlib.Path(__file__)
 with here.with_name("started").open("a") as started: print(os.getpid(), file=started)
 if HOW == "is deaf": time.sleep(600)
-if HOW == "does not hear SIGINT": signal.signal(signal.SIGINT, signal.SIG_IGN)
+if HOW == "does not hear SIGINT": signal.signal(signal.SIGINT, lambda *_: here.with_name("heard").touch())
 out = threading.Lock()
 def say(**message):
     with out:
         print(json.dumps({{"jsonrpc": "2.0", **message}}), flush=True)
+def wait_for(name):  # a file that the test writes when the time has come: no seconds that a slow machine makes too few
+    while not here.with_name(name).exists(): time.sleep(0.01)
 def answer(m):
     how, params = m["method"], m.get("params") or {{}}
     if how == "initialize":
         if HOW == "ends": os._exit(3)
         if HOW == "hangs": time.sleep(600)
-        if HOW == "starts slowly": time.sleep(1)
+        if HOW == "starts when told": wait_for("told")
         if HOW == "talks": say(method="notifications/message", params={{"data": "starting"}})
         if HOW == "comes in two parts" and not (first := here.with_name("first")).exists():
             first.touch()
@@ -54,16 +58,15 @@ def answer(m):
         return
     if how == "ping": return say(id=m["id"], result={{"pid": os.getpid()}})
     if HOW == "ends at its first question": os._exit(9)
-    if HOW == "ends a second after its first question": time.sleep(1); os._exit(9)
+    if HOW == "ends when told": wait_for("told"); os._exit(9)
     name = params["name"]
     if name == "never": return
     given = params["arguments"]
-    if name == "slow": time.sleep(given["s"])
-    if name == "end" and given.get("who", WHO) == WHO:
-        while "when" in given and not os.path.exists(given["when"]): time.sleep(0.01)
+    if name == "answer when told" or (name == "end when told" and given.get("who", WHO) == WHO): wait_for("told")
+    if name in ("end", "end when told") and given.get("who", WHO) == WHO:
         if given.get("half"): os.write(1, b'{{"jsonrpc": "2.0", "id": ')
         os._exit(7)
-    say(id=m["id"], result={{"who": WHO, "pid": os.getpid(), "ready": ready, "name": name, "long": "x" * given.get("long", 0)}})
+    say(id=m["id"], result={{"who": WHO, "pid": os.getpid(), "ready": ready, "name": name, "flags": [sys.flags.safe_path, sys.flags.ignore_environment, sys.flags.no_user_site], "long": "x" * given.get("long", 0)}})
 ready, asked = False, []
 for line in sys.stdin:
     m = json.loads(line)
@@ -130,6 +133,31 @@ class Installation:
     def record(self) -> Path:
         return next(self.folder.glob("env/lib/*/site-packages/code_intel-0.1.0.dist-info/RECORD"))
 
+    def tell(self) -> None:
+        """The servers that wait for it."""
+        self.beside("told").touch()
+
+    def beside(self, name: str) -> Path:
+        """A file beside the servers, by which they and a test tell each other that something has come."""
+        return self.record.parents[1] / "code_intel/mcp" / name
+
+    def takes(self, **seconds: float) -> None:
+        """Other limits, for the windows from now on."""
+        program = self.beside("renewing.py")
+        for name, value in seconds.items():
+            program.write_text(re.sub(rf"(?m)^{name} = .*$", f"{name} = {value}", program.read_text()))
+
+    @contextlib.contextmanager
+    def half_done(self) -> Iterator[None]:
+        """In the middle of an installation the list of its files is not there."""
+        record = self.record
+        text = record.read_bytes()
+        record.unlink()
+        try:
+            yield
+        finally:
+            record.write_bytes(text)
+
     def started(self) -> list[int]:
         """The servers that were started, by their process ids."""
         return [int(pid) for each in self.folder.glob("env/lib/*/site-packages/code_intel/mcp/started") for pid in each.read_text().split()]
@@ -138,9 +166,14 @@ class Installation:
 class Window:
     """The agent's side of the connection."""
 
-    def __init__(self, python: Path) -> None:
+    def __init__(self, python: Path, *flags: str, stderr: IO[bytes] | None = None) -> None:
         self.process = subprocess.Popen(
-            [python, "-P", "-m", "code_intel.mcp.server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=python.parent, env=_alone()
+            [python, *(flags or ["-P"]), "-m", "code_intel.mcp.server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            cwd=python.parent,
+            env=_alone(),
         )
         self.answers: dict[int, dict[str, Any]] = {}
         self.told: list[str] = []
@@ -181,9 +214,12 @@ class Window:
         assert found["ready"]  # the handshake was finished
         return found["who"]
 
-    def close(self) -> int:
+    def close_the_pipe(self) -> None:
         assert self.process.stdin is not None
         self.process.stdin.close()
+
+    def close(self) -> int:
+        self.close_the_pipe()
         return self.process.wait(20)
 
 
@@ -210,6 +246,8 @@ def place(tmp_path_factory: pytest.TempPathFactory) -> Installation:
 @pytest.fixture
 def installation(place: Installation) -> Installation:
     place.install("A")
+    for name in ("told", "heard", "looks count"):  # by the test before
+        place.beside(name).unlink(missing_ok=True)
     return place
 
 
@@ -249,9 +287,10 @@ def test_the_same_program_installed_again_changes_nothing(installation: Installa
 
 def test_a_question_that_is_open_is_answered_by_who_has_it(installation: Installation, window: Window) -> None:
     before = window.answer(window.call())
-    slow = window.call("slow", s=3)
+    slow = window.call("answer when told")
     installation.install("B")
     assert window.who() == "B" and slow not in window.answers
+    installation.tell()
     assert window.answer(slow)["who"] == "A"
     _until(lambda: not _is_there(before["pid"]))
 
@@ -278,8 +317,8 @@ def test_a_new_program_that_does_not_start_leaves_the_old_one(installation: Inst
     installation.install("B", how)
     asked = [window.call(), window.call()]
     assert [window.answer(each)["who"] for each in asked] == ["A", "A"]
-    start = time.monotonic()
-    assert window.who() == "A" and time.monotonic() - start < 1  # it is not tried for each question
+    tried = len(installation.started())
+    assert window.who() == "A" and len(installation.started()) == tried  # it is not tried for each question
     installation.install("C")
     assert window.who() == "C"
 
@@ -287,18 +326,101 @@ def test_a_new_program_that_does_not_start_leaves_the_old_one(installation: Inst
 def test_a_new_program_that_has_answered_no_call_yet_can_still_give_way(installation: Installation, window: Window) -> None:
     """A ping or the list of the tools does not show that it can answer from the graph."""
     old = window.answer(window.call())["pid"]
-    installation.install("B", "ends a second after its first question")
+    installation.install("B", "ends when told")
     asked = window.call()
     _until(lambda: window.answer(window.ask("ping"))["pid"] != old)
     window.answer(window.ask("tools/list"))
-    assert asked not in window.answers and window.answer(asked)["who"] == "A"
+    assert asked not in window.answers
+    installation.tell()
+    assert window.answer(asked)["who"] == "A"
     assert window.who() == "A"
 
 
-@pytest.mark.parametrize("how", ["starts slowly", "hangs"])
+@pytest.mark.parametrize("how", ["with a question", "with half an answer", "with nothing to do", "in the middle of an installation"])
+def test_a_server_that_dies_before_anybody_saw_the_upgrade_leaves_its_questions_to_the_new_one(
+    installation: Installation, window: Window, how: str
+) -> None:
+    old = window.answer(window.call())["pid"]
+    asked = [window.call("end when told", who="A", half=how == "with half an answer")] if how != "with nothing to do" else []
+    window.answer(window.ask("ping"))  # so it has the question
+    installation.install("B")
+    if how == "with half an answer":
+        installation.tell()
+    else:
+        with installation.half_done() if how == "in the middle of an installation" else contextlib.nullcontext():
+            os.kill(old, signal.SIGKILL)
+            _until(lambda: not _is_there(old))  # the one in between has seen it: a process is there until somebody asks how it ended
+            asked += [window.call()] if how == "in the middle of an installation" else []
+    assert [window.answer(each)["who"] for each in asked] == ["B"] * len(asked) and window.who() == "B"
+    assert not window.told and len(window.answers) == window.count  # of its handshake the client hears nothing, and nothing twice
+
+
+@pytest.mark.parametrize("last", [1, 2, 3, 4])
+def test_the_installation_may_come_to_its_end_between_any_two_looks(installation: Installation, last: int) -> None:
+    """The one in between sees a whole installation from the *last* look on."""
+    with installation.beside("renewing.py").open("a") as program:
+        program.write(f"""
+_seen, _looks = installed, []
+def installed():
+    if Path(__file__).with_name("looks count").exists(): _looks.append(1)
+    return _seen()._replace(record=None) if 0 < len(_looks) < {last} else _seen()
+""")
+    window = Window(installation.python)
+    old = window.answer(window.call())["pid"]
+    installation.install("B")
+    installation.beside("looks count").touch()
+    os.kill(old, signal.SIGKILL)
+    _until(lambda: not _is_there(old))
+    assert window.who() == "B" and window.close() == 0
+
+
+def test_a_new_program_that_dies_at_each_start_is_started_once(installation: Installation, window: Window) -> None:
+    old = window.answer(window.call())["pid"]
+    before = len(installation.started())
+    installation.install("B", "ends")
+    os.kill(old, signal.SIGKILL)
+    assert window.process.wait(20) == 128 + signal.SIGKILL
+    assert len(installation.started()) == before + 1
+
+
+def test_an_installation_that_does_not_come_to_its_end_is_told(installation: Installation, tmp_path: Path) -> None:
+    with (tmp_path / "said").open("wb") as said:
+        window = Window(installation.python, stderr=said)
+    old = window.answer(window.call())["pid"]
+    with installation.half_done():
+        os.kill(old, signal.SIGKILL)
+        assert window.process.wait(20) == 128 + signal.SIGKILL
+    assert "during an installation" in (tmp_path / "said").read_text()
+
+
+def test_what_is_installed_while_the_new_one_hangs_gets_the_questions_of_a_server_that_died(
+    installation: Installation, window: Window
+) -> None:
+    before = len(installation.started())
+    asked = [window.call("end when told", who="A")]
+    old = window.answer(window.ask("ping"))["pid"]
+    installation.install("B", "hangs")
+    asked.append(window.call())
+    _until(lambda: len(installation.started()) > before)
+    installation.install("C")
+    os.kill(old, signal.SIGKILL)
+    assert [window.answer(each)["who"] for each in asked] == ["C", "C"] and window.who() == "C"
+
+
+def test_who_closes_the_pipe_does_not_wait_for_an_installation(installation: Installation) -> None:
+    installation.takes(HANDSHAKE_S=600)
+    window = Window(installation.python)
+    old = window.answer(window.call())["pid"]
+    with installation.half_done():
+        os.kill(old, signal.SIGKILL)
+        _until(lambda: not _is_there(old))
+        assert window.close() == 128 + signal.SIGKILL
+
+
+@pytest.mark.parametrize("how", ["starts when told", "hangs"])
 def test_the_old_server_dies_while_the_new_one_starts(installation: Installation, window: Window, how: str) -> None:
     before = len(installation.started())
-    asked = [window.call("end", who="A", when="never")]
+    asked = [window.call("end when told", who="A")]
     old = window.answer(window.ask("ping"))["pid"]
     installation.install("B", how)
     asked.append(window.call())
@@ -309,6 +431,7 @@ def test_the_old_server_dies_while_the_new_one_starts(installation: Installation
         assert window.process.wait(20) == 128 + signal.SIGKILL  # nobody is left who could answer
     else:
         asked.append(window.call())
+        installation.tell()
         assert window.answer(window.ask("ping"))["pid"] != old
         assert [window.answer(each)["who"] for each in asked] == ["B", "B", "B"] and window.who() == "B"
 
@@ -319,14 +442,11 @@ def test_a_program_that_is_installed_in_two_parts_gets_its_questions_when_it_is_
 
 
 @pytest.mark.parametrize("half", [False, True], ids=["before it answers", "in the middle of its answer"])
-def test_a_question_whose_server_dies_after_an_upgrade_goes_to_the_new_one(
-    installation: Installation, window: Window, tmp_path: Path, half: bool
-) -> None:
-    now = tmp_path / "now"
-    asked = window.call("end", who="A", when=str(now), half=half)
+def test_a_question_whose_server_dies_after_an_upgrade_goes_to_the_new_one(installation: Installation, window: Window, half: bool) -> None:
+    asked = window.call("end when told", who="A", half=half)
     installation.install("B")
     assert window.who() == "B" and asked not in window.answers
-    now.touch()
+    installation.tell()
     assert window.answer(asked)["who"] == "B" and window.who() == "B"
 
 
@@ -337,11 +457,8 @@ def test_what_a_new_program_says_before_its_answer_is_for_nobody(installation: I
 
 def test_in_the_middle_of_an_installation_the_old_one_answers(installation: Installation, window: Window) -> None:
     installation.install("B")
-    record = installation.record
-    text = record.read_bytes()
-    record.unlink()
-    assert window.who() == "A"
-    record.write_bytes(text)
+    with installation.half_done():
+        assert window.who() == "A"
     assert window.who() == "B"
 
 
@@ -388,14 +505,13 @@ def test_a_new_server_that_reads_nothing_goes_with_the_client(installation: Inst
 
 def test_a_second_signal_reaches_a_server_that_did_not_hear_the_first(installation: Installation) -> None:
     installation.install("A", "does not hear SIGINT")
-    renewed = installation.record.parents[1] / "code_intel/mcp/renewing.py"
-    renewed.write_text(renewed.read_text().replace("END_S = 1.0", "END_S = 60.0"))
+    installation.takes(END_S=60)
     window = Window(installation.python)
     server = window.answer(window.call())["pid"]
-    window.call("slow", s=30)
+    window.call("answer when told")  # and nobody does
     window.answer(window.ask("ping"))  # so it has the question
     window.process.send_signal(signal.SIGINT)
-    time.sleep(0.2)
+    _until(installation.beside("heard").exists)
     window.process.send_signal(signal.SIGTERM)
     assert window.process.wait(20) == 130 and not _is_there(server)
 
@@ -410,18 +526,25 @@ def test_a_ping_waits_for_no_new_server(installation: Installation, window: Wind
 
 def test_who_only_closes_the_pipe_still_gets_the_answer(installation: Installation) -> None:
     installation.install("A", "one by one")
+    installation.takes(END_S=0.1)
     window = Window(installation.python)
-    asked = window.call("slow", s=2.5)  # longer than a server gets that nobody needs
-    assert window.close() == 0
+    asked = window.call("answer when told")
+    window.close_the_pipe()
+    time.sleep(0.5)  # longer than a server gets that nobody needs: a slow machine makes the test miss a fault, never see one
+    installation.tell()
+    assert window.process.wait(20) == 0
     assert window.answer(asked)["who"] == "A"
 
 
 def test_an_answer_of_the_old_server_comes_also_after_the_pipe_was_closed(installation: Installation) -> None:
     installation.install("A", "one by one")
     window = Window(installation.python)
-    asked = window.call("slow", s=2.5)
+    asked = window.call("answer when told")
     installation.install("B")
-    assert window.who() == "B" and window.close() == 0
+    assert window.who() == "B"
+    window.close_the_pipe()
+    installation.tell()
+    assert window.process.wait(20) == 0
     assert window.answer(asked)["who"] == "A"
 
 
@@ -434,13 +557,24 @@ def test_long_lines_both_ways_hold_nothing_up(installation: Installation) -> Non
 
 
 def test_what_is_no_proper_cancelling_cancels_nothing(installation: Installation, window: Window) -> None:
-    slow = window.call("slow", s=1)
+    slow = window.call("answer when told")
     installation.install("B")
     held = window.call()
     for params in ([slow], {"requestId": str(slow)}, {"requestId": str(held)}, None):
         window.send(method="notifications/cancelled", params=params)
-    assert window.answer(held)["who"] == "B" and window.answer(slow)["who"] == "A"
+    assert window.answer(held)["who"] == "B"
+    installation.tell()
+    assert window.answer(slow)["who"] == "A"
     assert renewing._message(b"[" * 200_000) == {}
+
+
+@pytest.mark.parametrize(
+    ("flags", "kept"), [(["-P"], [1, 0, 0]), (["-P", "-s"], [1, 0, 1]), (["-I"], [1, 1, 1])], ids=["-P", "-P -s", "-I"]
+)
+def test_the_server_runs_with_the_flags_that_the_client_gave(installation: Installation, flags: list[str], kept: list[int]) -> None:
+    window = Window(installation.python, *flags)
+    assert window.answer(window.call())["flags"] == kept
+    assert window.close() == 0
 
 
 def test_a_server_that_ends_by_itself_ends_the_connection(window: Window) -> None:
@@ -451,6 +585,17 @@ def test_a_server_that_ends_by_itself_ends_the_connection(window: Window) -> Non
 def test_a_server_that_is_killed_ends_the_connection_as_a_shell_says_it(window: Window) -> None:
     os.kill(window.answer(window.call())["pid"], signal.SIGKILL)
     assert window.process.wait(20) == 128 + signal.SIGKILL
+
+
+def test_an_environment_made_anew_with_another_python_is_looked_into(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    package = tmp_path / "lib/python3.99/site-packages/code_intel-0.1.0.dist-info"
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(sys, "path", [str(tmp_path / "lib/python3.12/site-packages")])  # it was there at the start
+    assert renewing.installed().record is None
+    package.mkdir(parents=True)
+    (package / "METADATA").write_text("Metadata-Version: 2.1\nName: code-intel\nVersion: 0.1.0\n")
+    (package / "RECORD").write_text("code_intel/__init__.py,,\n")
+    assert renewing.installed().record is not None and renewing._packages() == package.parent.stat().st_mtime_ns
 
 
 def test_the_process_in_between_loads_none_of_the_servers_libraries() -> None:

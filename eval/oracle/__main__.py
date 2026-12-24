@@ -4,7 +4,7 @@
                           [--targets-file list.json | --save-targets list.json] [--batch 10] [--out result.json]
 
 Build the repo first (``code-intel build --repo PATH --db PATH/.code-intel/graph.db``). ``--graph`` is the
-``graph.pickle`` or its directory; ``--via impact`` reads the stored graph (``--db``, default ``<graph dir>/graph.db``)
+``graph.db`` or its directory; ``--via impact`` reads the stored graph (``--db``, default ``<graph dir>/graph.db``)
 the way the ``impact`` tool does at depth 1. Use the same ``--targets-file`` for a before/after comparison.
 """
 
@@ -61,7 +61,7 @@ def _impact_predictor(db_path: Path):
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m eval.oracle", description="Score impact depth-1 callers against a type checker.")
     ap.add_argument("--repo", required=True, type=Path, help="git repository the graph was built from")
-    ap.add_argument("--graph", required=True, type=Path, help="graph.pickle or the directory holding it")
+    ap.add_argument("--graph", required=True, type=Path, help="graph.db or the directory holding it")
     ap.add_argument("--db", type=Path, help="stored graph for --via impact (default: <graph dir>/graph.db)")
     ap.add_argument("--via", choices=("graph", "impact"), default="graph")
     ap.add_argument("--checker", default="pyright")

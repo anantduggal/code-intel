@@ -129,6 +129,7 @@ class _CFamilyPlugin(BaseLanguagePlugin):
     spec: LanguageSpec
     calls_module: str  # the module whose trace_calls(graph, files, language) adds the CALLS edges
     heritage_module: str | None = None  # the module whose add_heritage(graph, files) adds EXTENDS and IMPLEMENTS
+    heritage_phase = "trace_calls"
     roots_module: str | None = None  # the module whose add_roots(graph, files, language, repo) readies dead code
 
     def __init__(self) -> None:

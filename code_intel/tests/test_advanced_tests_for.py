@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import subprocess
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -13,6 +14,7 @@ from typing import cast
 import pytest
 from click.testing import CliRunner
 
+from code_intel.advanced import graphview
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.advanced.graphview import FIELDS, GraphView, MemoryView, StoreView
 from code_intel.advanced.mcp import register_advanced_tools
@@ -35,6 +37,8 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from code_intel.review.checks import Index
+from code_intel.review.snapshot import SnapshotBuilder
 from code_intel.tests.graph_fixture import build_python_graph
 
 CART = (
@@ -856,3 +860,40 @@ def test_a_test_behind_the_last_of_many_thousands_is_found():
     view = MemoryView(graph)
     found = Selector(view).select([view.infos([target.id])[target.id]])
     assert [hit.node.id for hit in found] == [test.id]
+
+
+def test_a_review_of_several_changed_symbols_reads_each_link_once(git_repo, monkeypatch) -> None:
+    """Four changed prices with the same callers: each was searched back from on its own, through the same links. A later commit is a graph of
+    its own, and what it adds is seen."""
+    prices = [f"price{n}" for n in range(4)]
+    shop = "".join(f"def {name}():\n    return {{}}\n\n\n" for name in prices)
+    shop += f"def total():\n    return {' + '.join(f'{name}()' for name in prices)}\n\n\ndef bill():\n    return total()\n"
+    repo = git_repo("shop")
+    repo.write("shop.py", shop.format(*range(4)))
+    repo.write("tests/test_shop.py", "from shop import bill\n\n\ndef test_bill():\n    assert bill()\n")
+    repo.commit("the shop")
+    repo.write("shop.py", shop.format(*range(1, 5)))
+    changed = repo.commit("each price is new")
+    read = Counter[int]()
+    places = graphview.places_at
+    monkeypatch.setattr(graphview, "places_at", lambda sure, link: (read.update([id(link)]), places(sure, link))[1])
+    with SnapshotBuilder(repo.path) as sides:
+        index = Index.of(sides.at(changed))
+        assert [index.tests_reaching(f"shop.py:{name}:Function") for name in prices] == [["tests/test_shop.py::test_bill"]] * 4
+        assert len(read) >= 6 and set(read.values()) == {1}
+        repo.write("tests/test_total.py", "from shop import total\n\n\ndef test_total():\n    assert total()\n")
+        later = Index.of(sides.at(repo.commit("a test of the total")))
+        assert later.tests_reaching("shop.py:price0:Function") == ["tests/test_total.py::test_total", "tests/test_shop.py::test_bill"]
+
+
+def test_links_that_are_kept_are_given_as_they_were_found(shop_both) -> None:
+    """With the kinds of who calls, in the order of the first answer, and whatever was done to that one."""
+    _, view, graph, _ = shop_both
+    ids, types = [n.id for n in graph.iter_nodes()], ("CALLS", "IMPORTS", "EXTENDS", "DEFINES")
+    kinds: dict[str, str] = {}
+    first = view.reverse_edges(ids, types, kinds)
+    as_found = list(first)
+    first.clear()
+    again: dict[str, str] = {}
+    assert view.reverse_edges(ids, types, again) == as_found and again == kinds
+    assert {info.type for _, _, info in as_found} >= {"CALLS", "override", "nested", "constructs"}

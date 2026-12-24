@@ -17,6 +17,7 @@ from code_intel.agent.setup import SERVER_NAME, apply_codex
 from code_intel.cli import cli
 from code_intel.explorer.app import create_mcp_server
 from code_intel.mcp.surface import LONG_ANSWERS
+from code_intel.mcp.tools import explain
 from code_intel.tests.graph_fixture import build_graph, write_repo
 
 #: "Reminders" stands in no name: only the lines of these functions speak of them.
@@ -228,6 +229,116 @@ def test_two_calls_in_one_line_stand_in_the_order_of_the_text(tmp_path: Path) ->
     called = "".join(f"def {name}(it):\n    return it\n\n\n" for name in sorted(names))
     build_graph(tmp_path, {"shop/a.py": f"{called}def ring(it):\n    return [{', '.join(f'{name}(it)' for name in names)}]\n"})
     assert steps(ask(tmp_path, "bells")) == ["ring", *names]
+
+
+def long(word: str, line: str) -> str:
+    """A body of some 4,000 characters: thirty of them are more than an answer has room for."""
+    return "".join(f"{line.format(word=word, i=i)}\n" for i in range(130))
+
+
+_TS, _PY = "  if ({word} > {i}) {word} -= {i};", "    if {word} > {i}: {word} -= {i}"
+#: More functions that speak of bells than an answer holds. The nearest calls what others implement, who say nothing of bells.
+BEHIND = {
+    "an_interface": (
+        {
+            "src/own.ts": 'import { held } from "./held";\n\nexport interface Bells { pick(to: number): number }\n'
+            f"export class First implements Bells {{\n  pick(to: number) {{\n{long('to', _TS)}  return to;\n  }}\n}}\n"
+            "export class Held implements Bells {\n  pick: typeof held = held\n}\n",
+            "src/held.ts": f"export function held(to: number) {{\n{long('to', _TS)}  return to;\n}}\n",
+            "src/bells.ts": 'import type { Bells } from "./own";\n\n'
+            "export function ring(bell: number, by: Bells) {\n  return by.pick(bell);\n}\n"
+            + "".join(f"export function bell{i}(bell: number) {{\n{long('bell', _TS)}  return bell;\n}}\n" for i in range(100)),
+        },
+        ["ring", "Bells.pick", "First.pick", "Held.pick", "held"],
+    ),
+    "a_base_class": (
+        {
+            "shop/own.py": "class Bells:\n    def pick(self, to):\n        raise NotImplementedError\n\n\n"
+            + "\n\n".join(
+                f"class {name}(Bells):\n    def pick(self, to):\n{long('to', f'    {_PY}')}        return to\n"
+                for name in ("First", "Last")
+            ),
+            "shop/__init__.py": "",
+            "shop/bells.py": "from shop.own import Bells, Last\n\n\n"
+            "def ring(bell, by: Bells):\n    bell = by.pick(bell)\n    return Last().pick(bell)\n\n\n"  # that link is the surer one
+            + "\n\n".join(f"def bell{i}(bell):\n{long('bell', _PY)}    return bell\n" for i in range(100)),
+        },
+        ["ring", "Bells.pick", "First.pick", "Last.pick"],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", BEHIND)
+def test_what_a_call_through_an_interface_runs_stands_in_its_place(tmp_path: Path, name: str) -> None:
+    files, way = BEHIND[name]
+    build_graph(tmp_path, files)
+    told = steps(ask(tmp_path, "bells"))
+    at = told.index("ring")
+    assert told[at : at + len(way)] == way, told
+
+
+CIRCLES = {
+    "a_tree_through_its_interface": (
+        "src/bell.ts",
+        "export interface Bell { ring(at: number): number }\n"
+        + "".join(
+            f"export class {name} implements Bell {{\n  parts: Bell[] = [];\n  ring(at: number) {{ return this.parts[0].ring(at); }}\n}}\n"
+            for name in ("Chain", "Tower")
+        ),
+        {"Bell.ring", "Chain.ring", "Tower.ring"},
+    ),
+    "with_something_below_it": (
+        "shop/bell.py",
+        f'def bell(bell):\n    """{"A bell of bells. " * 9}"""\n    return bell\n\n\ndef one(n):\n    return two(bell(n))\n\n\ndef two(n):\n    return one(n)\n',
+        {"one", "two"},
+    ),
+}
+
+
+@pytest.mark.parametrize("name", CIRCLES)
+def test_the_way_begins_in_the_circle_where_each_is_called_by_another(tmp_path: Path, name: str) -> None:
+    """Nobody was named as the beginning, or one that the circle only leads to."""
+    path, code, circle = CIRCLES[name]
+    build_graph(tmp_path, {path: code})
+    out = ask(tmp_path, "bells")
+    assert f"It begins at {steps(out)[0]}." in out and steps(out)[0] in circle <= set(steps(out)), out
+
+
+def test_what_implements_a_method_comes_with_it_though_nobody_calls_it(tmp_path: Path) -> None:
+    code = "export interface Bells { pick(to: number): number }\n"
+    code += "".join(f"export class {name} implements Bells {{\n  pick(to: number) {{ return to; }}\n}}\n" for name in ("First", "Last"))
+    build_graph(tmp_path, {"src/own.ts": code})
+    assert steps(ask(tmp_path, "bells")) == ["Bells.pick", "First.pick", "Last.pick"]
+
+
+def test_the_first_calls_of_a_caller_have_the_room(tmp_path: Path) -> None:
+    """Of many calls to the same method the order of a set decided: another answer after each start of the server."""
+    names = [f"On{c}" for c in "HCAGFBEDPLKNMOIJ"]
+    own = "class Bells:\n    def pick(self, to):\n        raise NotImplementedError\n\n\n" + "\n\n".join(
+        f"class {name}(Bells):\n    pass\n\n\nclass Low{name[-1]}({name}):\n    def pick(self, to):\n{long('to', f'    {_PY}')}        return to\n"
+        for name in names
+    )
+    ring = "\n".join(f"    bell = by{i}.pick(bell)" for i in range(len(names)))
+    typed = ", ".join(f"by{i}: {name}" for i, name in enumerate(names))
+    use = f"from shop.own import {', '.join(names)}\n\n\ndef ring(bell, {typed}):\n{ring}\n    return bell\n\n\n{bells(100)}"
+    build_graph(tmp_path, {"shop/__init__.py": "", "shop/own.py": own, "shop/use.py": use})
+    whole = [name for name in steps(ask(tmp_path, "bells")) if name.startswith("Low")]
+    assert 3 < len(whole) < len(names) and whole == [f"Low{name[-1]}.pick" for name in names[: len(whole)]]
+
+
+def test_many_callers_of_what_many_classes_implement_are_no_product(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Of 2,500 each the answer took 6 seconds and 1 GiB. Counted, not timed: the calls that an answer holds."""
+    code = "export interface Bell { ring(at: number): number }\n" + "".join(
+        f"export class Bell{i} implements Bell {{ ring(at: number) {{ return at; }} }}\nexport function pull{i}(bell: Bell) {{ return bell.ring({i}); }}\n"
+        for i in range(150)
+    )
+    build_graph(tmp_path, {"src/bell.ts": code})
+    held: list[explain._Links] = []
+    make = explain._Links.__init__
+    monkeypatch.setattr(explain._Links, "__init__", lambda self, *args: held.append(self) or make(self, *args))
+    out = ask(tmp_path, "bells")
+    assert sum(name.startswith("Bell") for name in steps(out)) > 100, out[:900]
+    assert sum(map(len, held[0].runs.values())) + sum(map(len, held[0].uses.values())) + sum(map(len, held[0].instead.values())) < 1_000
 
 
 def test_the_command_that_leads_into_the_topic_comes_before_the_middle(tmp_path: Path) -> None:

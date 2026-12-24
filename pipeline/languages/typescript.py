@@ -3,8 +3,15 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.ts_file_walker import _TS_EXTENSIONS
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
+    from tree_sitter import Node
 
 
 class TypeScriptPlugin(BaseLanguagePlugin):
@@ -17,12 +24,26 @@ class TypeScriptPlugin(BaseLanguagePlugin):
     grammar_module = "tree_sitter_typescript"
     quick_update = True
     import_statements = frozenset({"import_statement"})
-    member_names = frozenset({"property_identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern"})
 
     def grammar_function(self, ending: str) -> str:
         from pipeline.ts_parser import _TS_GRAMMAR_EXTENSIONS
 
         return "language_typescript" if ending in _TS_GRAMMAR_EXTENSIONS else "language_tsx"
+
+    def reads_a_key(self, name: Node) -> bool:
+        from pipeline.languages.ts_objects import reads_a_key
+
+        return reads_a_key(name)
+
+    def says_a_key(self, name: Node, readers: Collection[str]) -> bool:
+        from pipeline.languages.ts_objects import says_a_key
+
+        return says_a_key(name, readers)
+
+    def read_by_a_key(self, root: Node, line: int, name: str) -> frozenset[str]:
+        from pipeline.languages.ts_objects import read_by_a_key
+
+        return read_by_a_key(root, line, name)
 
     def runs_through_its_class(self, method: str) -> bool:
         return method == "constructor"  # https://tc39.es/ecma262/#sec-static-semantics-constructormethod

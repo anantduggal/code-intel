@@ -13,7 +13,7 @@ script never touches the network.
 
 Code: ``--repos DIR`` holds one clone per repo, named ``owner__name``. Each base commit is checked out as a detached
 worktree under ``--work`` and built with ``code-intel build``. Builds are kept, so a rerun only searches.
-``--graphs DIR --sources DIR`` instead reuses graphs built elsewhere (``DIR/<sha>/graph.pickle`` and the source tree
+``--graphs DIR --sources DIR`` instead reuses graphs built elsewhere (``DIR/<sha>/graph.db`` and the source tree
 ``DIR/<sha>/``) and rebuilds only the search indexes, with the code under test.
 
 Scoring: ``metrics.py`` (LocAgent's Acc@k with deduplicated, ``__init__``-folded predictions; MRR; all-gold recall).
@@ -114,9 +114,8 @@ def checkout_and_build(
     """(index dir, source root) of ``repo`` at ``sha``: a detached worktree built once with ``code-intel build``
     (``frontend``: as the frontend of an empty stub, see FRONTEND_LANGUAGES).
 
-    The graph database is deleted after the build. Scoring reads only the search indexes (and graph.pickle for a
-    rebuild), and the database is the largest artifact: 47 of 128 MB on a Django build, which adds up over hundreds of
-    base commits. A build slower than ``timeout`` seconds raises ``subprocess.TimeoutExpired``, a counted miss.
+    The graph database is deleted after the build. Scoring reads only the search indexes, and the database is the largest
+    artifact: 47 of 128 MB on a Django build, which adds up over hundreds of base commits. A build slower than ``timeout`` seconds raises ``subprocess.TimeoutExpired``, a counted miss.
     The build publishes its files as a revision (``graphs/<rev>/``, named by ``CURRENT``); ``graph_dir`` finds it."""
     from code_intel.freshness.revisions import graph_dir
 
@@ -139,7 +138,7 @@ def checkout_and_build(
 
 
 def repo_pipeline() -> None:
-    """Import the repo's ``pipeline`` package, which a graph.pickle's symbol table names (pipeline.symbol_table). Run as
+    """Import the repo's ``pipeline`` package, which ``search`` and the graph import (pipeline.symbol_table). Run as
     a script, this folder is first on sys.path and its pipeline.py (the A/B harness's retrieval agent) would stand for
     the package, so the package is imported with this folder off the path; once imported, it stays the one used."""
     if getattr(sys.modules.get("pipeline"), "__path__", None) is not None:
@@ -162,7 +161,7 @@ def index_from_graph(graphs: Path, sources: Path, work: Path, sha: str, rebuild:
     out = work / sha / "index"
     if rebuild or not (out / "symbols.json").exists():
         out.mkdir(parents=True, exist_ok=True)
-        graph = load_graph(graphs / sha / "graph.pickle")
+        graph = load_graph(graphs / sha)
         write_search_indexes(graph, out, generate_text_representations(graph), source_roots={"": sources / sha})
     return out, sources / sha
 
@@ -310,7 +309,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--tasks", type=Path, required=True)
     ap.add_argument("--ids", type=Path, help="file of instance ids to keep, one per line")
     ap.add_argument("--repos", type=Path, help="one clone per repo, named owner__name")
-    ap.add_argument("--graphs", type=Path, help="prebuilt graphs: <dir>/<sha>/graph.pickle")
+    ap.add_argument("--graphs", type=Path, help="prebuilt graphs: <dir>/<sha>/graph.db")
     ap.add_argument("--sources", type=Path, help="with --graphs: source trees, <dir>/<sha>/")
     ap.add_argument("--work", type=Path, required=True, help="worktrees, builds and indexes (kept between runs)")
     ap.add_argument("--rebuild", action="store_true", help="with --graphs: write the search indexes again")
@@ -340,7 +339,7 @@ def code_commit() -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
     """Score the set, print the summary (and the comparison with ``--baseline``), write ``--out``; exit status 0."""
-    repo_pipeline()  # first: ``search`` imports it, and so does a graph.pickle
+    repo_pipeline()  # first: ``search`` imports it
     args = parse_args(argv)
     ids = set(args.ids.read_text().split()) if args.ids else None
     sets = parse_sets(args.sets)

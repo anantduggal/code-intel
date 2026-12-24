@@ -7,7 +7,6 @@ Provides:
 - Git helper functions for SHA validation.
 - Source file filter functions reusing existing walker patterns.
 - ``source_states`` and ``changed_sources``: what a build reads of each source file, and what differs from the last one.
-- ``extract_symbol_names``: Extract sorted qualified names from a SymbolTable.
 - ``create_manifest``: Convenience factory from live build state.
 
 Phase 44 (v1.3 Self-Healing Graph): Foundation for incremental builds.
@@ -26,14 +25,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pipeline
-from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, FileState, as_known, as_read, aside, file_state, is_source, was_read
+from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, FileState, as_known, as_read, aside, file_state, is_source, stamp, was_read
 from pipeline.file_walker import DEFAULT_EXTENSIONS, is_walked
 from pipeline.git_head import damaged_branch
 from pipeline.languages import all_extensions, load_plugins
 from pipeline.languages.of_file import language_of, suffix
 from pipeline.repo_files import RepoReads, folded
 from pipeline.scan import ScanContext, Scanner, leads_out
-from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import is_ts_path
 
 # ---------------------------------------------------------------------------
@@ -54,8 +52,6 @@ class BuildManifest:
     build_timestamp: str
     node_count: int
     edge_count: int
-    symbol_names: list[str] = field(default_factory=list)
-    pickle_checksum: str | None = None
     # Include/exclude pattern set of the build (pipeline.scan); a different set forces a full rebuild.
     path_filter: str | None = None
     # The languages switched off, by a flag or the configuration; None when the build did not record them.
@@ -96,20 +92,30 @@ class BuildManifest:
     def save(self, output_dir: Path) -> Path:
         """Write manifest to ``output_dir/manifest.json``. Returns the path."""
         path = output_dir / "manifest.json"
-        with open(path, "w") as f:
-            json.dump({**asdict(replace(self, looked_for=RepoReads())), "looked_for": self.looked_for.to_json()}, f)
+        path.write_text(json.dumps({**asdict(replace(self, looked_for=RepoReads())), "looked_for": self.looked_for.to_json()}))
+        (output_dir / _SOURCES).write_text(sources_digest(self.read_files) if self.read_files is not None else "")
         return path
 
     @classmethod
     def load(cls, output_dir: Path) -> BuildManifest | None:
-        """Load manifest from ``output_dir/manifest.json``.
+        """The manifest in ``output_dir/manifest.json``, not to be changed: whoever asks for the same file next gets the same one.
 
         Returns None if the file is missing, unreadable, or contains invalid JSON.
         Graceful degradation: the caller should fall through to a full build.
         """
+        global _loaded
         path = output_dir / "manifest.json"
-        if not path.exists():
+        seen = stamp(path)
+        if seen is None:
             return None
+        if _loaded is not None and _loaded[0] == seen:
+            return _loaded[1]
+        manifest = cls._read(path)
+        _loaded = (seen, manifest) if manifest is not None else None
+        return manifest
+
+    @classmethod
+    def _read(cls, path: Path) -> BuildManifest | None:
         try:
             with open(path) as f:
                 data = json.load(f)
@@ -121,6 +127,15 @@ class BuildManifest:
             return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
         except (json.JSONDecodeError, TypeError, KeyError):
             return None
+
+    @staticmethod
+    def can_be_of(output_dir: Path, sources: str) -> bool:
+        """Whether the build there can have read the files that *sources* (:func:`sources_digest`) stands for. Its manifest, with
+        thousands of files, need not be read for a no."""
+        try:
+            return (output_dir / _SOURCES).read_text() == sources
+        except OSError:
+            return True  # from before builds noted it
 
     def changed_since_build(self, graph_path: str, path: Path | None = None) -> bool | None:
         """Whether a source file was edited or deleted after this build read it; None when the build did not record it.
@@ -134,6 +149,19 @@ class BuildManifest:
                 path = Path(self.frontend_root, graph_path.removeprefix("frontend/"))
         now = file_state(path, stored)
         return now is None or now.sha256 != stored.sha256
+
+
+#: The last manifest that was read, by its file's stamp: a question asks for the same one several times, a server at each question.
+_loaded: tuple[tuple[int, int, int, int], BuildManifest] | None = None
+_SOURCES = "sources.sha256"  # beside the manifest
+
+
+def sources_digest(states: Mapping[str, FileState]) -> str:
+    """One value for all that a build read of git's files. Where two differ, :func:`changed_sources` finds what does."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p, state in states.items() if is_source(state)):
+        digest.update(f"{path}\0{states[path].sha256}\n".encode("utf-8", "surrogateescape"))
+    return digest.hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -390,17 +418,11 @@ def changed_beside(stored: Mapping[str, FileState], now: Mapping[str, FileState]
     )
 
 
-def extract_symbol_names(symbol_table: SymbolTable) -> list[str]:
-    """Extract sorted list of all qualified_name strings from a SymbolTable."""
-    return sorted(qname for qname, _node in symbol_table.items())
-
-
 def create_manifest(
     be_repo: Path,
     fe_repo: Path | None,
     graph_node_count: int,
     graph_edge_count: int,
-    symbol_table: SymbolTable,
     *,
     be_head: str | None = None,
 ) -> BuildManifest:
@@ -411,7 +433,6 @@ def create_manifest(
         fe_repo: Path to frontend repository (None or non-existent to skip).
         graph_node_count: Number of nodes in the built graph.
         graph_edge_count: Number of edges in the built graph.
-        symbol_table: SymbolTable for extracting qualified names.
         be_head: Commit used to read history. Later commits belong to the next update.
 
     Returns:
@@ -423,8 +444,6 @@ def create_manifest(
         build_timestamp=datetime.now(UTC).isoformat(),
         node_count=graph_node_count,
         edge_count=graph_edge_count,
-        symbol_names=extract_symbol_names(symbol_table),
-        pickle_checksum=None,  # Phase 45 will populate this
         repo_root=str(be_repo.resolve()),
         frontend_root=str(fe_repo.resolve()) if fe_repo and fe_repo.exists() else None,
     )

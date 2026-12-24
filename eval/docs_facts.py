@@ -217,7 +217,7 @@ def run(args: argparse.Namespace) -> dict:
     folders = tracked_source_files(Path(args.src))
     graph = None
     if args.db:
-        from code_intel.synthesis.module_docs import load_graph
+        from code_intel.graph_diff import load_graph
 
         graph = load_graph(Path(args.db))
     calls = {(e.source_id, e.target_id) for e in graph.iter_edges() if e.type == "CALLS"} if graph is not None else None

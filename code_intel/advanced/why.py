@@ -44,6 +44,7 @@ from code_intel.advanced.resolve import (
     resolution_note,
     resolve,
 )
+from pipeline.doc_paths import DOC_SUFFIXES
 from pipeline.languages.of_file import as_text_says
 from pipeline.scan import leads_out
 from search.text_repr import resolve_source_path
@@ -107,7 +108,7 @@ _NOTE = re.compile(
 _HASH_COMMENT = frozenset({".py", ".pyi", ".rb", ".sh", ".bash", ".zsh", ".yaml", ".yml", ".toml", ".r", ".pl", ".ex",
                            ".exs", ".cmake", ".mk"})
 _DASH_COMMENT = frozenset({".sql", ".lua", ".hs", ".elm"})
-_DOC_GLOBS = ("*.md", "*.rst", "*.txt", "*.adoc")
+_DOC_GLOBS = tuple(f"*{suffix}" for suffix in DOC_SUFFIXES)
 _DOC_RANK = (("adr", 0), ("decision", 0), ("design", 1), ("rfc", 1), ("change", 2), ("release", 2), ("news", 2),
              ("history", 2), ("docs/", 3))
 
