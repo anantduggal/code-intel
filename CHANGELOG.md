@@ -1100,6 +1100,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- A review through the `claude` CLI no longer pays extra to keep its prompts in a cache. Each call wrote its prompt to one, though most calls
+  have one turn and no later call has the same prompt: with an API key at 1.25 times the input price, with a claude.ai login at twice.
 - **A question never goes to the net.** In a clone made without its files or trees (`git clone --filter`), git fetches what it has not
   got, and the first question waited for that. It goes by what is there now. In a clone without trees (`tree:0`) the files that change
   together are left out until you run `code-intel build`, which fetches; a question after a pull keeps what that build knew.
