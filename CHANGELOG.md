@@ -784,6 +784,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The tests of a running server wait for no time that passes.** Whether a new graph is loaded by itself is awaited as an event, on
+  revisions without a graph, in place of a sleep and full builds. Nothing changes in how code-intel behaves.
 - The tests of a review's login, of its scratch folder and of its parallel calls wait for no clock any more: an event or a
   pipe tells them what they used to sleep for, and a fault shows as a failed test, not as a long run.
 - **A build of a TypeScript or JavaScript project takes about a seventh less processor time** (8 to 22 % in seven projects). The call
