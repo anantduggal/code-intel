@@ -872,6 +872,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A question on a project where nothing changed compares nothing any more.** Since questions are answered for the code as it is, each
+  one asked git five times and compared every file, also when nothing had changed. Now the graph keeps a note of what lay on the disk when
+  it was last found up to date, and a question looks whether all of it is still there.
 - **The tests of what `include` opens, and of the "Next Steps" that can be left out, read one graph.** 38 cases are 30, 701 lines
   are 160, and each section has a row of its own. Nothing changes in how code-intel behaves.
 - The tests of the Python checker's updates, of a checker that was killed and of what an update stores build and ask much less
