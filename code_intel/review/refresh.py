@@ -53,7 +53,7 @@ def _inputs(
     root: Path, graph: KnowledgeGraph, notes: RepoReads, paths: set[str], files: list[str], ts: TsSource, disabled: set[str]
 ) -> tuple[ChangedFileSet, ChangedFileSet, bool, bool, DoneWhole] | Fallback:
     """The changed Python files, the changed TypeScript and JavaScript, whether a file changed that says where the imports of
-    these lead, or one that the stages over the whole graph read, and the other languages that the change makes the update do whole."""
+    these lead, or one that the search for routes read, and the other languages that the change makes the update do whole."""
     if any(Path(p).name in _RULES for p in paths):
         return Fallback("build configuration or export rules changed")
     if POST_CALLS.get():
@@ -93,7 +93,7 @@ def _inputs(
     programs |= programs_now
     others = of(lambda path: any(plugin.owns(path) or programs.get(path) == plugin.id for plugin in plugins), now)
     whole = done_whole(root, ts.scan, disabled, there, notes, others, changed, programs)
-    return python, typescript, asked(changed, notes.ts_imports) is not None, asked(changed, notes.whole_graph) is not None, whole
+    return python, typescript, asked(changed, notes.ts_imports) is not None, asked(changed, notes.routes) is not None, whole
 
 
 def _private(node: Node) -> Node:

@@ -77,7 +77,8 @@ class LookedFor:
 @dataclass
 class RepoReads:
     """One build's notes. ``links``: asked by a stage that an update runs for the changed files only, so a change needs
-    a full build. ``whole_graph``: asked by stages that an update can run over the whole graph again. ``ts_imports``: asked
+    a full build. ``whole_graph``: asked by stages that an update can run over the whole graph again, and ``routes`` by the one of them that
+    looks for the routes in every file: what the others read moves none. ``ts_imports``: asked
     to find where a TypeScript import leads (``package.json``, ``tsconfig.json``): an update looks all of them up again.
     ``python``: asked to find how Python projects are installed (``pyproject.toml``), of which the graph depends on three
     answers alone: ``python_names``, the import names that they declare, and by project ``python_folders``, what it installs from, and
@@ -103,6 +104,7 @@ class RepoReads:
         default_factory=dict
     )  # by graph path, those read as an earlier build read them, if any did
     python_tests: dict[str, frozenset[str]] = field(default_factory=dict)
+    routes: LookedFor = field(default_factory=LookedFor)
 
     def includes(self, path: str, in_git: bool = True) -> bool:
         return any(notes.asks_whether_exists(path, in_git) for notes in self._all())
@@ -114,7 +116,13 @@ class RepoReads:
         return [*self._by_kind().values(), *self.languages.values()]
 
     def _by_kind(self) -> dict[Kind, LookedFor]:
-        return {"links": self.links, "whole_graph": self.whole_graph, "ts_imports": self.ts_imports, "python": self.python}
+        return {
+            "links": self.links,
+            "whole_graph": self.whole_graph,
+            "routes": self.routes,
+            "ts_imports": self.ts_imports,
+            "python": self.python,
+        }
 
     def to_json(self) -> dict[str, dict[str, list[str]]]:
         """The names by kind, a language's under ``languages/`` and its id, and under ``folders`` those by their state. The answers for
@@ -146,12 +154,13 @@ class RepoReads:
         }
         folders = {folder: state for state, those in stored.get("folders", {}).items() for folder in those}
         tests = {project: frozenset(told) for project, told in stored.get("python_tests", {}).items()}
-        return cls(links, whole_graph, ts_imports, python, names, projects, languages, folders=folders, python_tests=tests)
+        routes = LookedFor.from_json(stored.get("routes", {}))
+        return cls(links, whole_graph, ts_imports, python, names, projects, languages, folders=folders, python_tests=tests, routes=routes)
 
     def notes(self) -> RepoReads:
         """What was looked for, without what the running build knows of the files: to keep beside a graph in memory."""
         kept = RepoReads(self.links, self.whole_graph, self.ts_imports, self.python, self.python_names, self.python_folders, self.languages)
-        return replace(kept, folders=self.folders, python_tests=self.python_tests)
+        return replace(kept, folders=self.folders, python_tests=self.python_tests, routes=self.routes)
 
     def changed_folder(self) -> str | None:
         """A folder of ``folders`` that is not in the state noted."""
@@ -164,6 +173,7 @@ class RepoReads:
             self,
             links=self.links.merge(other.links),
             whole_graph=self.whole_graph.merge(other.whole_graph),
+            routes=self.routes.merge(other.routes),
             ts_imports=self.ts_imports.merge(other.ts_imports),
             python=self.python.merge(other.python),
             python_names=self.python_names if self.python_names is not None else other.python_names,
@@ -180,7 +190,7 @@ class RepoReads:
 
 _build: ContextVar[RepoReads | None] = ContextVar("repo_reads", default=None)
 _NAMES, _FOLDERS, _LANGUAGES = "python_names", "python_folders/", "languages/"
-Kind = Literal["links", "whole_graph", "ts_imports", "python"]
+Kind = Literal["links", "whole_graph", "routes", "ts_imports", "python"]
 _kind: ContextVar[Kind] = ContextVar("kind_of_stage", default="links")
 _language: ContextVar[str | None] = ContextVar("language_done_whole", default=None)
 
@@ -220,6 +230,8 @@ def _noting_in(kind: Kind) -> Callable[[Callable[P, R]], Callable[P, R]]:
 
 #: For a stage that an update runs again over the whole graph.
 whole_graph_stage = _noting_in("whole_graph")
+#: For the one of these that looks for the routes: it reads every file again, so an update runs it only where one can have moved.
+route_stage = _noting_in("routes")
 #: For a question about TypeScript imports, which an update asks again when a file read for it changes.
 ts_import_lookup = _noting_in("ts_imports")
 #: For a question about how a Python project is installed, of which the notes keep the answer too.
