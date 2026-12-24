@@ -536,7 +536,7 @@ ANEW_USES = {
     "a dict or ours": ("def use(x: dict | A):\n    x = A(x)\n    x.keys()\n", {"A.keys": 0.8}),
     "set anew, then from itself": ("def use(x: str | A):\n    x = A(x)\n    x = x.strip()\n    return x\n", STRIP),
     "from itself alone": ("def use(x: str | A):\n    x = x.strip()\n    return x\n", {"A.strip": MAY_RUN}),
-    "a text again": ("def use(x: str | A):\n    x = str(x)\n    x.strip()\n", {"A.strip": MAY_RUN}),
+    "a text again": ("def use(x: str | A):\n    x = str(x)\n    x.strip()\n", {}),
     "not set anew": ("def use(x: str | A): x.strip()\n", {"A.strip": MAY_RUN}),
     "overloads": ("def use(): over(1).strip()\n", STRIP),
     "none": ("def use(): wide(1).strip()\n", {"A.strip": MAY_RUN}),
