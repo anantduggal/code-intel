@@ -53,6 +53,10 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
 - **Generic and trait-object receivers** (`T: Trait`, `impl Trait`, `dyn Trait`) link to the trait's declaration of
   the method, with `metadata.dispatch = "trait"`, as rust-analyzer does. Ask `impact` on the trait method to reach
   those callers.
+- **Function items** can receive methods from blanket implementations constrained by a callable
+  trait and from traits that extend those implementations. The receiver must resolve to a function
+  and the argument count must match. A unique visible candidate stays possible (0.5) because
+  other bounds and the return type may still rule it out.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.
