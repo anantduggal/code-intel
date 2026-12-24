@@ -9,7 +9,6 @@ from pathlib import Path
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.freshness.refresh import (
-    MAX_CASCADE_FILES,
     Fallback,
     SourceState,
     asked,
@@ -39,6 +38,7 @@ from pipeline.ts_real_paths import TsSource
 
 _DECLARATIONS = {NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.CONSTANT}
 _RULES = {".code-intel.toml", ".gitattributes"}  # what is read, and what git archive leaves out
+MAX_CHANGED_FILES = 500  # with more, the head's graph is built from nothing
 
 
 def _changed(repo: Path, before: str, after: str) -> set[str]:
@@ -89,8 +89,8 @@ def _inputs(
     typescript = of(is_ts_path, ts.sources.kept) if "typescript" not in disabled else ChangedFileSet()
     if not typescript.is_empty and not (ts.real_paths and any(map(is_ts_path, there))):
         return Fallback("the first or the last TypeScript of the project")
-    if (count := python.total_count + typescript.total_count) > MAX_CASCADE_FILES:
-        return Fallback(f"{count} changed files exceed the parse budget of {MAX_CASCADE_FILES}")
+    if (count := python.total_count + typescript.total_count) > MAX_CHANGED_FILES:
+        return Fallback(f"{count} changed files, more than {MAX_CHANGED_FILES}")
     return python, typescript, asked(changed, notes.ts_imports) is not None
 
 
