@@ -20,7 +20,7 @@ import click
 from click.core import ParameterSource
 
 from code_intel.db import GraphStore
-from code_intel.freshness.current import git_answers, has_same_inputs, matching_revision
+from code_intel.freshness.current import git_answers, has_same_inputs, matching_revision, repositories
 from code_intel.freshness.options import BuildOptions, project_of
 from code_intel.freshness.revisions import (
     DATABASE,
@@ -35,6 +35,7 @@ from code_intel.freshness.revisions import (
     state_dir_of,
     state_of,
 )
+from code_intel.freshness.unreadable import named
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from pipeline.file_state import stamp
 from pipeline.fingerprint import BuildManifest
@@ -112,7 +113,8 @@ def up_to_date(db: str | Path, repo: str | Path | None = None, *, apart: bool = 
         elif not store.wait():  # a build that ran may have been just the one that is needed
             last = store.input_dir()
             _update(home, root, options, last, apart=apart)
-            if left := _still_left(left, last, store.input_dir()):
+            made = store.input_dir()
+            if left := _still_left(left, last, made) | _cannot_be_read(made, root, options):
                 tell(_as_of_the_last_build(left))
             return resolve_graph(home)
 
@@ -234,11 +236,17 @@ def _given(options: BuildOptions) -> tuple[str, tuple[str, ...], Path | None, Pa
 
 
 def _still_left(left: dict[str, str], last: Path | None, now: Path | None) -> dict[str, str]:
-    """Those of these files that the update left as they were. One that had to build the whole graph has read them."""
+    """Those of these edits that the update left to the next build. One that had to build the whole graph has read them."""
     if last is None or now is None:
         return {}
     before, after = ((manifest.read_files or {}) if (manifest := BuildManifest.load(folder)) else {} for folder in (last, now))
-    return {path: why for path, why in left.items() if before.get(path) == after.get(path)}
+    return {path: why for path, why in left.items() if not why and before.get(path) == after.get(path)}
+
+
+def _cannot_be_read(graph: Path | None, root: Path, options: BuildOptions) -> dict[str, str]:
+    """The files that the build of this graph could not read, with what the answer says of each."""
+    manifest = BuildManifest.load(graph) if graph is not None else None
+    return named(manifest, repositories(root, *_given(options))) if manifest is not None else {}
 
 
 def _as_of_the_last_build(left: dict[str, str]) -> str:

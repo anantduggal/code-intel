@@ -88,6 +88,15 @@ def test_other_files_change_meanwhile(repo: Repo, tmp_path: Path) -> None:
     assert _links(kept) == _links(tmp_path / "fresh/graph.db")  # the routes under /v1 and the lines too, and no ghost of old()
 
 
+def test_it_stays_when_it_was_committed_like_that(repo: Repo) -> None:
+    _break(repo, "a")
+    repo.commit("not finished")
+    for n in range(3):
+        repo.write("shop/b.py", B + f"\n\ndef more{n}():\n    return 1\n")
+        found, said = _callers("far")
+        assert found == {"near"} and "shop/a.py cannot be read now" in said
+
+
 def _links(db: Path) -> set[tuple[str, str, str, str]]:
     from code_intel.tests.differential import load
 
@@ -107,6 +116,8 @@ def test_one_that_could_never_be_read_is_named(repo: Repo) -> None:
     assert "shop/new.py cannot be read, line 4" in _callers("old")[1]
     repo.commit("test data")
     assert "cannot be read" not in _callers("old")[1]
+    repo.write("shop/a.py", A + "\n\ndef added():\n    return 1\n")
+    assert ["cannot be read" in _callers("old")[1] for _ in range(2)] == [False, False]
     (repo.path / "shop/new.py").unlink()
     assert _callers("old")[0] == set()
 

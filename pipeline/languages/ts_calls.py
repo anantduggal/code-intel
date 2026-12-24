@@ -35,6 +35,7 @@ from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
 from pipeline.api_client_mapper import place_requests
 from pipeline.languages import ts_builtins as builtin
+from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch
 from pipeline.languages.ts_requests import Requests
 from pipeline.source import read_source
 from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS
@@ -57,6 +58,8 @@ from pipeline.ts_scopes import var_names as _var_names
 logger = logging.getLogger(__name__)
 
 _REACT = frozenset({NodeKind.COMPONENT, NodeKind.HOOK})  # what may call a hook, by React's rules
+_BASES = {"extends_clause": EdgeType.EXTENDS, "extends_type_clause": EdgeType.EXTENDS, "implements_clause": EdgeType.IMPLEMENTS}
+_CAN_BE_BASE = frozenset({NodeKind.CLASS, NodeKind.INTERFACE, NodeKind.TYPE_ALIAS})
 _NAMES_OF_CALLS = frozenset({"identifier", "shorthand_property_identifier", "super", "type_identifier"})
 _READS = frozenset({"identifier", "shorthand_property_identifier"})
 # Where a name is bound or passed through, and in which field it is used nevertheless.
@@ -1329,6 +1332,7 @@ class TsCallTracer:
             added += len(w.edges)
         added += self._link_module_values()
         self._link_constructors()
+        link_dispatch(self.graph)
         place_requests(self.graph, files, self.requests.found, self.requests.notes())
         return added
 
@@ -1412,6 +1416,11 @@ class TsCallTracer:
                 self.behind[used] = self._made_with(used, set())
             return self.behind[used]
         return self._made_with(used, seen) if used not in seen else {}
+
+    def is_static(self, method: str) -> bool:
+        """Whether a method is called on its class and not on an object of it."""
+        node = self.graph.get_node(method)
+        return node is not None and bool((node.metadata or {}).get("is_static"))
 
     def _link_constructors(self) -> None:
         """A class that is constructed runs its own constructor or the nearest base's: one ``constructor_init`` link
@@ -1880,9 +1889,41 @@ class _Walker:
     # -- traversal -------------------------------------------------------------------------------------------------
 
     def run(self) -> None:
+        for name, body in self.m.types.items():
+            if body is not None and body.parent.type == "interface_declaration":
+                self.link_bases(body.parent, self.m.decls.get(name), {})
         for child in self.m.tree.root_node.children:
             if child.type not in ("ERROR", "import_statement"):
                 self.walk(child, 0)
+
+    def link_bases(self, declaration: Any, node_id: str | None, methods: dict[str, str]) -> None:
+        """EXTENDS and IMPLEMENTS from a class or interface to each one of the project that its head names, and IMPLEMENTS from each of
+        its *methods* to the one of theirs that it takes the place of."""
+        for clause in (c for h in declaration.named_children for c in (h.named_children if h.type == "class_heritage" else [h])):
+            kind = _BASES.get(clause.type)
+            if kind is None or node_id is None:
+                continue
+            for base in clause.named_children:
+                name = base.child_by_field_name("name") if base.type == "generic_type" else base
+                if (local := self.lookup(_text(name))) is not None:
+                    c = local[1] if local[0] == "static" else None
+                    target = c.node_id if c is not None else None
+                else:
+                    b = self.tr.bind_reference(self.m, name)
+                    held = self.tr.held_by(b) if b is not None else None
+                    c = held[1].classes.get(held[2]) if held is not None else None
+                    target = held[1].decls.get(held[2]) if held is not None else None
+                used = self.tr.graph.get_node(target) if target not in (None, node_id) else None
+                if used is None or used.kind not in _CAN_BE_BASE:
+                    continue
+                metadata = {"is_direct": True, "language": "typescript"}
+                self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata=metadata))
+                for method, own in methods.items() if c is not None else ():
+                    replaced = self.tr.method_of(c, method) if c is not None and method != "constructor" else None
+                    if replaced is not None and self.tr.is_static(own) == self.tr.is_static(replaced[1]):
+                        has_code = any(f.child_by_field_name("body") is not None for f in replaced[0].functions.get(method, ()))
+                        more = {**metadata, **({"replaces_code": True} if has_code else {})}
+                        self.edges.append(Edge(own, replaced[1], EdgeType.IMPLEMENTS, confidence=TAKES_PLACE, metadata=more))
 
     def lookup(self, name: str) -> Any:
         for scope in reversed(self.scopes):
@@ -2159,6 +2200,8 @@ class _Walker:
                 info = local[1]
             if info is None:
                 info = self.tr.class_info(self.m, node)
+            if info is not None:
+                self.link_bases(node, info.node_id, info.methods)
             self.classes.append(info)
             if own := self.own_name(node, info):
                 self.scopes.append(own)

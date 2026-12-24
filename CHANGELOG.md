@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **"What is built on this class?" has an answer in TypeScript and JavaScript.** A class or interface is linked to each class, interface or type of the
+  project that its head names with `extends` or `implements`, also through an import, another name or `export *`. So `impact` of a base class names the
+  classes below it, and `context` shows what a class is built on. Before, no TypeScript class had these links. Existing graphs are rebuilt once.
 - **`context` gives an agent the code of a symbol, and answers for several names at once.** It gave the signature and the callers, so
   the agent opened the file next. Now the whole definition stands in the answer, with its line numbers, its decorators and the comment
   on it, as the file is at that moment, also when it was edited after the last build. Of a long one the answer has the first 12,000
@@ -252,6 +255,22 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a function that imports a name itself uses that one.** With `from shop.b import price` at the top of the file and
+  `from shop.a import price` in the function, its call led to `shop.b`, with certainty; and two functions that imported one name from two
+  modules had no link. An object is followed out of such a function, too: what it returns and what it keeps in a field.
+  Existing graphs are rebuilt once.
+- **A review no longer calls a function gone that moved and that its old file still gives** (`export { price } from './prices'`,
+  `export * from`, an index file, `module.exports`, an alias such as `@/`, and `pub use` in Rust). Each use of it was reported as an
+  error, though nothing fails. A use that finds nothing any more is told as before.
+- **"Who calls this method?" names the callers through an interface or a base class in TypeScript and JavaScript.** With
+  `class Fast implements Router`, `router.add(route)` on a `Router` may run `Fast.add`. `callers`, `impact` and `trace` of `Fast.add` name
+  that caller now, as possible and with `Router.add` as the way there; before, they left it out. Existing graphs are rebuilt once.
+- **A class that is used through one built on it is no longer called dead, and neither is a method that runs for an interface.** In TypeScript and JavaScript, with
+  `class Sub extends Live`, `new Sub()` and `function start(j: Job) { j.run() }`, `Live` and `Live.run` stood on the list of dead code. A class that is used
+  uses what it is built on now, and a method is linked to the one it takes the place of. Existing graphs are rebuilt once.
+- **A Python file that was committed with a syntax error is treated right.** One that is meant so, as test data, is not named in every
+  answer any more. One that somebody committed unfinished keeps its functions in the answers until it is mended, also when other files
+  change in between, and the first answer after the commit names it.
 - **`code-intel dead` no longer names an app factory that a Python string starts.** `wsgi_app = "shop.web:create_app()"` in `gunicorn.conf.py`
   gives the server the function `create_app`. With the `()` behind it the path was not read, and the function was listed as confirmed dead.
 - **The command that code-intel prints for an optional part works where code-intel is installed.** It said
@@ -772,6 +791,10 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The tests of a running server wait for no time that passes.** Whether a new graph is loaded by itself is awaited as an event, on
+  revisions without a graph, in place of a sleep and full builds. Nothing changes in how code-intel behaves.
+- The tests of a review's login, of its scratch folder and of its parallel calls wait for no clock any more: an event or a
+  pipe tells them what they used to sleep for, and a fault shows as a failed test, not as a long run.
 - **A build of a TypeScript or JavaScript project takes about a seventh less processor time** (8 to 22 % in seven projects). The call
   tracer walked the code again to find which names it assigns and which members it writes. Now it asks once for each file.
 - The slowest test, of an index of the Python checker that ends anywhere, and the one of a long chain of imports take seconds.

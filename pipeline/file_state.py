@@ -57,6 +57,11 @@ def is_unparsed(state: FileState) -> bool:
     return state.sha256.startswith(_UNPARSED)
 
 
+def as_known(state: FileState, stored: FileState | None) -> FileState:
+    """``state``, and that Python cannot read this text, where the build that ``stored`` is from found so."""
+    return unparsed(state) if stored is not None and is_unparsed(stored) and as_read(stored).sha256 == state.sha256 else state
+
+
 def was_read(state: FileState | None, ignored: bool) -> bool:
     """Whether a stage read the file while git did not hold it, and it was ignored or not, as it is now."""
     read = as_read(state)

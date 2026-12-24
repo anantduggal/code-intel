@@ -2,7 +2,8 @@
 
 Such a call is stored as one certain link to the method M that the interface declares. M's node carries the mark
 ``dispatches``: the id of a method G. G is M itself, or the first of several places that ask for the same methods; M then
-has an IMPLEMENTS link into G. Each method that a type has for M has an IMPLEMENTS link into G too, and no mark.
+has an IMPLEMENTS link into G. Each method that a type has for M has an IMPLEMENTS link into G too, and no mark, or one of its
+own: a class that has the method for an interface may be replaced by a class below it.
 
 So "the caller of M may run X" is read from two links and is ONE step. It is sure only where the build says that nobody else can
 fit: a single link into G, of confidence 1.0. Any other step is only possible. A store of links says what its links are
@@ -32,7 +33,7 @@ class Fit(NamedTuple):
 
     source: str
     target: str
-    marked: bool  # the source carries one too
+    marked: bool  # the source carries the same one: another place that asks for the same
     confidence: float
 
 
@@ -153,7 +154,7 @@ class Dependents:
         for row in links:
             target = row["target_id"]
             if row["via"] == EdgeType.IMPLEMENTS:
-                if row["id"] in places:  # one place that asks for the same as another does not depend on it
+                if places.get(row["id"]) == target:  # one place that asks for the same as another does not depend on it
                     continue
                 if ("fit", target) in new:
                     self._shared["fit", target].append(row)
@@ -195,7 +196,7 @@ class StoredFits:
             "AND r.type = 'IMPLEMENTS'",
             {"ids": list(ids)},
         )
-        return [Fit(a, b, _mark(of_a) is not None, sure if sure is not None else MAY_RUN) for a, b, of_a, of_b, sure in rows if _mark(of_b)]
+        return [Fit(a, b, _mark(of_a) == b, sure if sure is not None else MAY_RUN) for a, b, of_a, of_b, sure in rows if _mark(of_b)]
 
 
 def _mark(metadata: str | None) -> str | None:
@@ -212,7 +213,7 @@ class HeldFits:
         self._into: dict[str, list[Fit]] = {}
         for a, b, sure in links if marks else ():
             if b in marks:
-                fit = Fit(a, b, a in marks, sure if sure is not None else MAY_RUN)
+                fit = Fit(a, b, marks.get(a) == b, sure if sure is not None else MAY_RUN)
                 self._out.setdefault(a, []).append(fit)
                 self._into.setdefault(b, []).append(fit)
 
