@@ -14,6 +14,12 @@ def test_global_config_is_empty() -> None:
     assert out.strip() == ""
 
 
+def test_a_new_repository_has_the_folders_of_git_and_no_example_hooks(git_repo) -> None:
+    git_folder = git_repo("shop").path / ".git"
+    assert list((git_folder / "hooks").iterdir()) == []
+    assert (git_folder / "info/exclude").read_text() == ""
+
+
 def test_commit_works_without_user_config(git_repo) -> None:
     repo = git_repo("shop")
     repo.write("orders/models.py", "class Order:\n    pass\n")
