@@ -255,6 +255,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **"Who calls this method?" names the callers through an interface or a base class in TypeScript and JavaScript.** With
+  `class Fast implements Router`, `router.add(route)` on a `Router` may run `Fast.add`. `callers`, `impact` and `trace` of `Fast.add` name
+  that caller now, as possible and with `Router.add` as the way there; before, they left it out. Existing graphs are rebuilt once.
 - **A class that is used through one built on it is no longer called dead, and neither is a method that runs for an interface.** In TypeScript and JavaScript, with
   `class Sub extends Live`, `new Sub()` and `function start(j: Job) { j.run() }`, `Live` and `Live.run` stood on the list of dead code. A class that is used
   uses what it is built on now, and a method is linked to the one it takes the place of. Existing graphs are rebuilt once.
