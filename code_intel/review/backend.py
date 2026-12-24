@@ -54,6 +54,11 @@ ISOLATION_ENV = {
     "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS": "1",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
 }
+#: The CLI writes each prompt to a cache: with an API key for five minutes, at 1.25 times the input price, with a claude.ai login for an
+#: hour, at twice that price (https://code.claude.com/docs/en/prompt-caching). No later call has the prompt of a call with one turn, so
+#: nothing reads what it would write; more turns follow each other in seconds, so five minutes are enough for them.
+ONE_TURN_ENV = {"DISABLE_PROMPT_CACHING": "1"}
+MORE_TURNS_ENV = {"FORCE_PROMPT_CACHING_5M": "1"}
 CLI_TIMEOUT = 900  # seconds for one answer
 
 
@@ -308,9 +313,8 @@ def _claude(prompt: str, model: str, cwd: str, *, turns: int, tools: str, timeou
         "--permission-mode",
         "dontAsk",
     ]
-    proc = subprocess.run(
-        argv, input=prompt, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=os.environ | ISOLATION_ENV, check=False
-    )
+    env = os.environ | ISOLATION_ENV | (ONE_TURN_ENV if turns == 1 else MORE_TURNS_ENV)
+    proc = subprocess.run(argv, input=prompt, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env, check=False)
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
