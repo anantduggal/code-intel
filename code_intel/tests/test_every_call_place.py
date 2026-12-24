@@ -463,9 +463,10 @@ def test_a_question_about_a_class_says_which_places_are_only_possible(repo: Repo
     repo.commit("jobs")
     build(repo.path, _db(repo), incremental=False)
     assert _places_of(json.loads(_asked(repo, "callers", "Mail", "--json"))["callers"], "use") == [(15, 0.6), (16, None), (17, None)]
+    assert _places_of(json.loads(_asked(repo, "callers", "Mail", "--json"))["references"], "use") == [(14, None)]  # its type
     assert _places_of(json.loads(_asked(repo, "callers", "Mail.run", "--json"))["callers"], "use") == [(15, 0.6)]
     impact = json.loads(_asked(repo, "impact", "Mail", "--json"))["tiers"]
-    assert _places_of([row for rows in impact.values() for row in rows], "use") == [(15, 0.6), (16, None), (17, None)]
+    assert _places_of([row for rows in impact.values() for row in rows], "use") == [(14, None), (15, 0.6), (16, None), (17, None)]
     for said in (_asked(repo, "callers", "Mail"), _asked(repo, "impact", "Mail"), _told(repo, "impact", symbol="Mail")):
         assert "15 (uncertain), 16, 17" in next(line for line in said.splitlines() if "use" in line and ":14" in line)
 
@@ -501,7 +502,8 @@ def test_a_call_is_no_surer_for_what_else_its_row_stands_for(repo: Repo) -> None
     impact = json.loads(_asked(repo, "impact", "Mail", "--json"))["tiers"]
     outside = json.loads(_asked(repo, "diff-impact", "HEAD~1..HEAD", "--json"))["outside_callers"]
     rows = [row for found in impact.values() for row in found]
-    assert _places_of(rows, "typed") == _places_of(outside, "typed") == [(8, 0.6)] and _places_of(rows, "main.py") == [(4, 0.6)]
+    assert _places_of(rows, "typed") == _places_of(outside, "typed") == [(7, None), (8, 0.6)]
+    assert _places_of(rows, "main.py") == [(1, None), (4, 0.6)]
     for said in (_asked(repo, "impact", "Mail"), _told(repo, "impact", symbol="Mail"), _asked(repo, "diff-impact", "HEAD~1..HEAD")):
         assert "8 (uncertain)" in next(line for line in said.splitlines() if "typed" in line), said
 

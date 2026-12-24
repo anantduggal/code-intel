@@ -32,7 +32,7 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
         "Always 1.0",
     ),
     "IMPORTS": (
-        "Module/symbol import statement",
+        "Module/symbol import statement; metadata call_at (or places) is where the name or module is written",
         "Created by import_resolver with 4-tier resolution",
         "1.0 direct resolved | 0.8 re-export/alias | 0.5 fuzzy match",
     ),
@@ -62,7 +62,7 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
         "Always 1.0",
     ),
     "USES_TYPE": (
-        "Type annotation reference in function/method signatures",
+        "Type annotation reference in function/method signatures; metadata call_at (or places) is where",
         "Created by type_analyzer from parameter and return annotations",
         "Always 1.0",
     ),
