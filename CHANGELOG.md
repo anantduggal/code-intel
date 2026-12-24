@@ -323,6 +323,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The docs say for which languages a constant's page shows who sets it: Go.** They said it of Python, too, where the page of a constant
+  shows the files that import it.
 - **`callers` and `impact` of a Go package variable name who sets it.** Asked about `Default`, both left out a function that only does
   `lib.Default = 8`; now it is there with its line, and the command `callers` shows to what each sets it. Until now only the page of the
   variable in the explorer had them.
