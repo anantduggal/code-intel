@@ -259,22 +259,28 @@ RECEIVERS = {
 }
 
 
-def _python(root: Path, ask: str) -> str:
-    """What running ``ask`` in the module prints."""
-    code = f"import mod; print(eval({ask!r}, vars(mod)))"
-    return subprocess.run([sys.executable, "-B", "-c", code], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
-
-
-@pytest.mark.parametrize("module_class", ["above", "below", "none"])
-@pytest.mark.parametrize("name", RECEIVERS)
-def test_a_receiver_is_of_the_class_python_gives_it(name: str, module_class: str, tmp_path: Path) -> None:
-    body, method, ask = RECEIVERS[name]
-    if module_class == "none" and name in ("a value in a method", "a value kept on self"):
-        pytest.skip("Python raises NameError")
-    cart, item = f"class Cart:\n{NESTED}{body}", f"class Item:\n{PRICED}"
-    source = "\n\n".join({"above": [item, cart], "below": [cart, item], "none": [cart]}[module_class])
-    calls = _calls(tmp_path, source, reverse=False)
-    assert {to for caller, to in calls if caller == f"Cart.{method}" and to.endswith("price")} == {_python(tmp_path, ask)}
+def test_a_receiver_is_of_the_class_python_gives_it(tmp_path: Path) -> None:
+    """Every way to name it, with the module's own ``Item`` above ``Cart``, below it and not there; each in a module of its own."""
+    asked: dict[str, tuple[str, str]] = {}  # module -> the method, how to run it
+    sources = {}
+    for name, (body, method, ask) in RECEIVERS.items():
+        cart, item = f"class Cart:\n{NESTED}{body}", f"class Item:\n{PRICED}"
+        for where, parts in (("above", [item, cart]), ("below", [cart, item]), ("none", [cart])):
+            if where != "none" or name not in ("a value in a method", "a value kept on self"):  # Python raises NameError
+                module = f"{where}_{name.replace(' ', '_')}"
+                sources[f"{module}.py"], asked[module] = "\n\n".join(parts), (method, ask)
+    graph, symbols = _imported(tmp_path, sources, reverse=False)
+    linked: dict[str, set[str]] = {module: set() for module in asked}
+    for edge in trace_calls(graph, symbols, tmp_path).get_edges(EdgeType.CALLS):
+        path, caller, _ = edge.source_id.rsplit(":", 2)
+        target = edge.target_id.rsplit(":", 2)[1]
+        if caller == f"Cart.{asked[path.removesuffix('.py')][0]}" and target.endswith("price"):
+            linked[path.removesuffix(".py")].add(target)
+    code = "import importlib, json, sys\nask = json.load(sys.stdin)\n"
+    code += "print(json.dumps({m: eval(a, vars(importlib.import_module(m))) for m, (_, a) in ask.items()}))"
+    command = [sys.executable, "-B", "-c", code]
+    ran = subprocess.run(command, cwd=tmp_path, input=json.dumps(asked), capture_output=True, text=True, check=True)
+    assert linked == {module: {price} for module, price in json.loads(ran.stdout).items()}
 
 
 def test_a_receiver_of_a_class_made_in_a_function(tmp_path: Path) -> None:
@@ -376,13 +382,16 @@ def _random_block(rng: random.Random, depth: int) -> list[str]:
     return lines
 
 
-@pytest.mark.parametrize("reverse", [False, True])
-def test_a_name_imported_in_branches_may_be_each_of_them(reverse: bool, tmp_path: Path) -> None:
+def test_a_name_imported_in_branches_may_be_each_of_them(tmp_path: Path) -> None:
     """Which branch runs is not told by the source: what Python runs is always among the links, and a certain link is
-    never to anything else."""
+    never to anything else. The order in which the graph holds its nodes and edges decides nothing: half of them see it reversed."""
     rng = random.Random(7)
-    modules = {f"mod{n}": "\n".join(_random_block(rng, 3)) + "\n" for n in range(600)}
-    links, python = _run_links(tmp_path, modules, reverse=reverse)
+    modules, links, python = {}, {}, {}
+    for reverse in (False, True):
+        some = {f"mod{reverse:d}_{n}": "\n".join(_random_block(rng, 3)) + "\n" for n in range(300)}
+        (tmp_path / str(reverse)).mkdir()
+        linked, ran = _run_links(tmp_path / str(reverse), some, reverse=reverse)
+        modules, links, python = modules | some, links | linked, python | ran
     missed = [name for name, ran in python.items() if ran not in links[name]]
     wrong = [name for name, ran in python.items() if any(sure == 1.0 and file != ran for file, sure in links[name].items())]
     several = [found for found in links.values() if len(found) > 1]
@@ -451,10 +460,9 @@ def _random_modules(rng: random.Random, folder: str, names: int) -> dict[str, st
     return files
 
 
-@pytest.mark.parametrize("names", [2, 3, 4])
-def test_choices_in_several_files_reach_what_python_runs_for_each_combination(names: int, tmp_path: Path) -> None:
-    rng = random.Random(names)
-    sources = [_random_modules(rng, f"p{n}", names) for n in range(60)]
+def test_choices_in_several_files_reach_what_python_runs_for_each_combination(tmp_path: Path) -> None:
+    """Two, three or four files with a choice between them, thirty projects of each."""
+    sources = [_random_modules(random.Random(n), f"p{n}", 2 + n % 3) for n in range(90)]
     for files in sources:
         (tmp_path / next(iter(files))).parent.mkdir()
     graph, symbols = _imported(tmp_path, {name: text for files in sources for name, text in files.items()}, reverse=False)
@@ -471,7 +479,7 @@ for bits in itertools.product([False, True], repeat=6):
     sys.modules["flags"] = types.SimpleNamespace(on=dict(enumerate(bits, start=3)))
     for name in [name for name in sys.modules if name[0] == "p" and name[1:].partition(".")[0].isdigit()]:
         del sys.modules[name]
-    for n in range(60):
+    for n in range(90):
         mod = importlib.import_module(f"p{n}.mod")
         assert mod.made() == mod.typed(mod.K())
         ran.setdefault(f"p{n}", []).append(mod.made())
@@ -479,7 +487,7 @@ print(json.dumps(ran))
 """
     done = subprocess.run([sys.executable, "-B", "-c", ask], cwd=tmp_path, capture_output=True, text=True, check=True)
     python = {name: set(ran) for name, ran in json.loads(done.stdout).items()}
-    assert sum(len(ran) > 1 for ran in python.values()) > 20
+    assert sum(len(ran) > 1 for ran in python.values()) > 30
     for name, ran in python.items():
         modules = {k: v for k, v in sources[int(name[1:])].items() if v}
         for found in (links[name]["made"], links[name]["typed"]):
