@@ -252,6 +252,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer names an app factory that a Python string starts.** `wsgi_app = "shop.web:create_app()"` in `gunicorn.conf.py`
+  gives the server the function `create_app`. With the `()` behind it the path was not read, and the function was listed as confirmed dead.
 - **The command that code-intel prints for an optional part works where code-intel is installed.** It said
   `pip install 'code-intel[intent]'` or `pip install 'fastembed...'`. code-intel is installed from its repository, not by its
   bare name, so that command did not install it. And after `uv tool install` your `pip` belongs to another environment. Now
