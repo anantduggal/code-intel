@@ -22,7 +22,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from os.path import splitext
 from typing import Any, NamedTuple, NotRequired, Protocol, TypedDict
 
-from code_intel.constants import MAY_RUN, EdgeType, NodeKind
+from code_intel.constants import MAY_RUN, PYTHON_EXTENSIONS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.graph import KnowledgeGraph
 
@@ -31,7 +31,7 @@ OTHERS_FIT = "dispatches_open"
 #: The links into M that lead to what it may run: a call, and M given as a value (``s.Load`` without a call).
 _PASSED_ON = (EdgeType.CALLS, EdgeType.REFERENCES)
 _METHOD, _PROTOCOL = f":{NodeKind.METHOD}", "Protocol"
-_PYTHON = frozenset({".py", ".pyi", ""})  # a program without an ending is Python
+_PYTHON = frozenset({*PYTHON_EXTENSIONS, ""})  # a file without an ending that has symbols is a program
 #: The languages where a type fits another by its shape (:class:`ByShape`). Go's does, too, and its build knows every type that fits.
 _FITS_BY_SHAPE = (_PYTHON, frozenset({".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte"}))
 

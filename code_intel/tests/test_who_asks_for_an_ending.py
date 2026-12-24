@@ -28,6 +28,7 @@ WHY = {
     "pipeline/coupling.py:parse_log": IS_ASKED,
     "pipeline/fingerprint.py:_is_python_source": IS_ASKED,
     "code_intel/advanced/tests_for.py:referrers": OF_SYMBOLS,
+    "code_intel/dispatch.py:_PYTHON": OF_SYMBOLS,
     "code_intel/advanced/tests_for.py:run_commands": COLLECTED,
     "code_intel/advanced/tests_for.py:runner_id": COLLECTED,
     "code_intel/contextpack/plan.py:_plan_commands": COLLECTED,
