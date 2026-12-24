@@ -37,7 +37,8 @@ class NodeKind(_Stored):
     API_CALL = "APICall"
 
 
-#: What source code defines and a person asks for by name. Every other kind is a file, a folder or made by an analysis.
+#: What source code defines and a person asks for by name. Every other kind is a file, a folder, made by an analysis, or one of
+#: `ASIDE_KINDS`.
 DEFINITION_KINDS = frozenset(
     {
         NodeKind.FUNCTION,
