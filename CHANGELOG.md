@@ -339,6 +339,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **An agent window keeps code-intel when its old server dies right after an upgrade.** The window looked for the new program only when the next question came: a
+  server that died before that took the connection with it. Now the installed version is looked at once more, also in the middle of an installation, and
+  a new one gets the questions that were open.
 - `docs/typescript.md` no longer shows a table typed in by hand, counted with a judge that left out calls of functions taken from an
   object; it leads to `docs/benchmarks.md`, whose numbers a script writes.
 - **Python: who sets a constant is told, with the line and the value.** `conf.MODE = "off"`, and `MODE = "off"` in a function that says
