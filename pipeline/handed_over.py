@@ -3,6 +3,8 @@ loads them, and which exports it takes only the package knows. So the project it
 
 1. A path that means one file: all that it exports is in use.
 2. A folder or a glob of which no file is imported by the rest of the project: the package loads them, all is in use.
+   In the settings that a file exports for a tool, both may be in use and no more: ``schema: "./src/db.ts"`` is loaded, but the
+   ``files: ["src/legacy/*.ts"]`` of a linter are only read, and the project does not say which it is.
 3. One of which some are imported: a folder of routes with a helper in it, or all sources, which a tool only reads for its own ends. What
    nobody imports may be in use where the project shows that the package asks for it (:func:`_asked_for`): the glob asks for the files by
    a part of their name, ``*.entity.ts``; the file itself imports that package; or the name, ``default``, ``up``, is one that the files
@@ -42,6 +44,7 @@ class Handed(NamedTuple):
     by: str = ""  # the file that says it: a folder that has it, too, is the project itself
     names: tuple[str, ...] = ()  # the key that it stands under, and the texts beside it
     package: str = ""  # the one that gets it, where it is known
+    is_setting: bool = False  # a tool finds it in what a file exports, and may only read the files
 
 
 @dataclass
@@ -68,7 +71,7 @@ def handed_over(graph: KnowledgeGraph, handed: Iterable[Handed]) -> tuple[dict[s
         lone = [path for path in meant if not files[path].users]
         if is_file or (lone and len(lone) == len(meant)):
             for symbol in _symbols(files[path] for path in meant):
-                used.setdefault(symbol, one.reason)
+                (perhaps if one.is_setting else used).setdefault(symbol, one.reason)
         elif lone and ("/" in one.text or "." in one.text):  # a word alone, ``app``, need not be a path
             for symbol in _asked_for(one.package, globs, {path: files[path] for path in meant}):
                 perhaps.setdefault(symbol, one.reason)
@@ -89,7 +92,8 @@ def _asked_for(package: str, globs: list[str], files: Mapping[str, _File]) -> se
     names = {name for name, those in having.items() if len(those) > 1 and 2 * sum(name in file.taken for file in those) < len(those)}
     if all(file.users <= files.keys() for file in files.values()):  # nobody else comes in: one route, and the helper that it imports
         names |= set.intersection(*(set(file.exports) for file in lone.values()))
-    return own | _symbols(files.values(), names)
+    loaded = _symbols(file for file in lone.values() if names & file.exports.keys())  # with its ``default`` the package has the rest, too
+    return own | loaded | _symbols(files.values(), names)
 
 
 def _asks_by_name(globs: Iterable[str], files: Iterable[str]) -> bool:

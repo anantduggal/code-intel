@@ -55,6 +55,7 @@ class _Text(TypedDict):
     names: list[str]  # the key that it stands under, and the texts beside it
     to: str  # the package; "" for what a file exports
     of: str  # the function whose parameters are the holes, as ``name:Kind``; "" where there are none
+    exported: bool  # stands in what the file exports: ``export default defineConfig({ … })``
 
 
 class _Call(TypedDict):
@@ -108,10 +109,7 @@ class Given:
         if self._is_test(walker):
             return
         for child in walker.m.tree.root_node.named_children:
-            value = child.child_by_field_name("value") if child.type == "export_statement" else None
-            inner = child.named_children[0] if child.type == "expression_statement" and child.named_children else None
-            if inner is not None and inner.type == "assignment_expression" and _text(inner.child_by_field_name("left")) == "module.exports":
-                value = inner.child_by_field_name("right")
+            value = _exported_value(child)
             if value is not None and self._may_hold_one(walker.m, value, 0):
                 self._notes(walker)["settings"] += [one for one in self._texts(walker, value, child, "") if not one["of"]]
 
@@ -148,7 +146,8 @@ class Given:
     def _texts(self, walker: _Walker, value: SyntaxNode, at: SyntaxNode, to: str) -> list[_Text]:
         line = at.start_point[0] + 1
         return [
-            _Text(text=text, line=line, names=list(names), to=to, of=of) for text, names, of in self._leaves(walker, walker.m, value, (), 0)
+            _Text(text=text, line=line, names=list(names), to=to, of=of, exported=not to or _is_exported(at))
+            for text, names, of in self._leaves(walker, walker.m, value, (), 0)
         ]
 
     # -- which calls ---------------------------------------------------------------------------------------------------
@@ -328,6 +327,31 @@ def _first_name(node: SyntaxNode | None) -> str:
     return _text(node) if node is not None and node.type == "identifier" else ""
 
 
+def _exported_value(statement: SyntaxNode) -> SyntaxNode | None:
+    """What a statement of a module exports as its default, or as ``module.exports``."""
+    if statement.type == "export_statement":
+        return statement.child_by_field_name("value")
+    inner = statement.named_children[0] if statement.type == "expression_statement" and statement.named_children else None
+    if inner is not None and inner.type == "assignment_expression" and _text(inner.child_by_field_name("left")) == "module.exports":
+        return inner.child_by_field_name("right")
+    return None
+
+
+def _is_exported(node: SyntaxNode) -> bool:
+    """Whether an expression stands in what its module exports, also through a name: ``const config = defineConfig({ … })``."""
+    name, up = "", node.parent
+    while up is not None and up.parent is not None and up.parent.parent is not None:
+        if up.type == "variable_declarator":
+            name = _text(up.child_by_field_name("name"))
+        node, up = up, up.parent
+    if up is None or up.parent is None:
+        return False
+    if (value := _exported_value(up)) is not None:
+        return value.start_byte <= node.start_byte and node.end_byte <= value.end_byte
+    given = (unwrap_expression(_exported_value(statement)) for statement in up.parent.named_children) if name else ()
+    return any(value is not None and value.type == "identifier" and _text(value) == name for value in given)
+
+
 def _may_be_a_text(annotation: SyntaxNode | None) -> bool:
     """Whether the type of a parameter lets it be a path: ``string``, ``string[]``, ``any``, or none is written."""
     return annotation is None or any(name in _text(annotation) for name in ("string", "any", "unknown", "URL"))
@@ -364,7 +388,8 @@ def given_paths(graph: KnowledgeGraph) -> list[Handed]:
             for text, by in _filled(one["text"], node.file_path, one["of"], calls, 0):
                 bases = (mounts[by],) if text.startswith(HERE) else _folders_around(by)
                 path = text.removeprefix(HERE).replace(ANY, "**")
-                out.append(Handed(path, bases, reason, node.file_path, tuple(one["names"]), one["to"]))
+                is_setting = one["exported"] and node.id not in imported
+                out.append(Handed(path, bases, reason, node.file_path, tuple(one["names"]), one["to"], is_setting))
     return out
 
 

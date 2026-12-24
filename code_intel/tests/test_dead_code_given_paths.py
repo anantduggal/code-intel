@@ -31,7 +31,6 @@ GIVEN = {
         "const m = new Migrator({ db: null as any, provider: new FileMigrationProvider({ fs, path, migrationFolder }) })\nawait m.migrateToLatest()\n",
         "src/migrations/one.ts": STEPS,
     },
-    "knex": {"knexfile.ts": "export default { client: 'pg', migrations: { directory: './migrations' } }\n", "migrations/one.ts": STEPS},
     "umzug": {
         "src/migrate.ts": "import { Umzug } from 'umzug'\nconst u = new Umzug({ migrations: { glob: 'migrations/*.ts' }, logger: console })\nawait u.up()\n",
         "migrations/one.ts": STEPS,
@@ -54,12 +53,6 @@ GIVEN = {
     "piscina": {
         "src/pool.ts": "import Piscina from 'piscina'\nconst p = new Piscina({ filename: new URL('./work.mjs', import.meta.url).href })\nawait p.run(1)\n",
         "src/work.mjs": "export default function work(n) {\n  return n\n}\n",
-    },
-    "@playwright/test": {
-        "playwright.config.ts": "import { defineConfig } from '@playwright/test'\n"
-        "export default defineConfig({ globalSetup: require.resolve('./config/begin'), globalTeardown: import.meta.resolve('./config/end.ts') })\n",
-        "config/begin.ts": JOB,
-        "config/end.ts": JOB,
     },
     "graphile-worker": {
         "src/run.ts": "import { run } from 'graphile-worker'\nawait run({ connectionString: process.env.DB, taskDirectory: `${__dirname}/tasks` })\n",
@@ -90,6 +83,49 @@ GIVEN = {
 }
 
 
+#: What a file exports for a tool, which may load the files or only read them -> the names that may be in use
+SETTINGS = {
+    "a_folder_of_migrations": (
+        {"knexfile.ts": "export default { client: 'pg', migrations: { directory: './migrations' } }\n", "migrations/one.ts": STEPS},
+        {"up", "down"},
+    ),
+    "one_file_each": (
+        {
+            "playwright.config.ts": "import { defineConfig } from '@playwright/test'\n"
+            "export default defineConfig({ globalSetup: require.resolve('./config/begin'), globalTeardown: import.meta.resolve('./config/end.ts') })\n",
+            "config/begin.ts": JOB,
+            "config/end.ts": JOB.replace("send", "end"),
+        },
+        {"send", "end"},
+    ),
+    "a_linter_that_reads_them": (
+        {
+            "eslint.config.js": "const rules = [{ files: ['src/legacy/**/*.ts'], rules: {} }]\nmodule.exports = rules\n",
+            "src/legacy/tax.ts": "export function tax() {\n  return 1\n}\n",
+        },
+        {"tax"},
+    ),
+    "through_a_name": (
+        {
+            "vitest.config.ts": "import { defineConfig } from 'vitest/config'\n"
+            "const config = defineConfig({ test: { coverage: { exclude: ['src/tax.ts'] } } })\nexport default config\n",
+            "src/tax.ts": "export function tax() {\n  return 1\n}\n",
+        },
+        {"tax"},
+    ),
+}
+
+
+@pytest.mark.parametrize("name", SETTINGS)
+def test_what_a_tools_settings_name_may_be_in_use(tmp_path: Path, name: str) -> None:
+    files, loaded = SETTINGS[name]
+    said = _said(_graph(tmp_path, files | {"lib/other.ts": OTHER}))
+    assert {symbol.split("@")[0]: how for symbol, how in said.items() if "other.ts" not in symbol} == dict.fromkeys(
+        loaded, "perhaps_loaded"
+    )
+    assert LONELY.items() <= said.items()
+
+
 BUILT = {  # the tsconfig says that dist is written from src
     "a_glob": "entities: ['dist/**/*.entity.js']",
     "a_glob_from_here": "entities: ['./dist/shop/*.entity{.ts,.js}']",
@@ -110,7 +146,7 @@ def test_a_path_into_the_build_means_its_sources(tmp_path: Path, name: str) -> N
 
 
 def _graph(tmp_path: Path, files: dict[str, str]) -> KnowledgeGraph:
-    names = "@fastify/autoload @nestjs/typeorm @playwright/test fastify kysely knex umzug typeorm yargs bullmq piscina graphile-worker bree vite tailwindcss".split()
+    names = "@fastify/autoload @nestjs/typeorm @playwright/test fastify kysely knex umzug typeorm yargs bullmq piscina graphile-worker bree vite vitest tailwindcss".split()
     config = {"package.json": json.dumps({"name": "shop", "type": "module", "dependencies": dict.fromkeys(names, "1")}) + "\n"}
     for path, text in (config | files).items():
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
@@ -202,8 +238,8 @@ ENTITIES = {"order.entity.ts": _entity("Order", "Item"), "item.entity.ts": _enti
 MIXED = {
     "routes_and_a_helper": (
         ROUTES | {"src/routes/a.ts": USES_IT, "src/routes/b.ts": ROUTE, "src/routes/helper.ts": HELPER, "src/routes/old.ts": OTHER},
-        {"route@src/routes/a.ts", "route@src/routes/b.ts", "lonely@src/routes/old.ts"},
-        {"spare@src/routes/helper.ts", "down@src/routes/old.ts"},
+        {"route@src/routes/a.ts", "route@src/routes/b.ts", "lonely@src/routes/old.ts", "down@src/routes/old.ts"},
+        {"spare@src/routes/helper.ts"},
     ),
     "one_route_and_a_helper": (
         ROUTES | {"src/routes/a.ts": USES_IT, "src/routes/helper.ts": HELPER},

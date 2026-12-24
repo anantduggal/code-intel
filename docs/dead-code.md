@@ -38,11 +38,12 @@ A symbol is confirmed dead only when every gate came back empty:
   - by a package that gets its path: `new Umzug({ migrations: { glob: "migrations/*.ts" } })`,
     `new Worker(name, path.join(__dirname, "send.js"))`, also through a function of the project or in the settings that a
     file exports. What the package takes only the package knows, so all exports of one file are used, and all of a
-    folder or a glob from which nothing else imports. Where something else does, an export that nobody uses is "possibly
-    dead" if the project shows that the package asks for it: by a part of the file's name (`**/*.entity.ts`), by an import
-    of that package in the file, or by a name that the files have in common and the project itself takes from fewer than
-    half of them (`default` in a folder of routes). A folder of sources that a tool only reads, as Tailwind does, changes
-    no verdict, and neither does an alias (`"@": "./src"`);
+    folder or a glob from which nothing else imports. In settings they are "possibly dead", as a tool may load the files
+    (`schema: "./src/db.ts"`) or only read them (`files: ["src/legacy/*.ts"]`). Where something else does import from the
+    folder, an export that nobody uses is "possibly dead" if the project shows that the package asks for it: by a part of
+    the file's name (`**/*.entity.ts`), by an import of that package in the file, or by a name that the files have in
+    common and the project itself takes from fewer than half of them (`default` in a folder of routes). All sources, which
+    a tool only reads, as Tailwind does, change no verdict, and neither does an alias (`"@": "./src"`);
 - no use of it in live code, in Go, Rust, C and C++: there each use is resolved to the definition that it means, so a
   name is not only compared;
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
