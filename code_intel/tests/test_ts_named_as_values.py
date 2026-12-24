@@ -76,3 +76,26 @@ export function use() { return Rules.before() }
     named = {(e.source_id.split(":")[1], e.target_id.split(":")[1]) for e in links if e.type == EdgeType.REFERENCES}
     assert ("Rules.before", "Rules.before.maker") in named and ("Rules.after", "Rules.after.Made") in named
     assert not [pair for pair in named if pair[0] == "use" and pair[1].endswith(("maker", "Made"))]
+
+
+@pytest.mark.parametrize(
+    ("page", "function"),
+    [
+        ("  const show = (v: string) => v\n  return <List render={show} />", "Page.show"),
+        ("  function show(v: string) { return v }\n  return <List render={show} />", "Page.show"),
+        ("  const show = (v: string) => v\n  return <>{all.map(show)}</>", "Page.show"),
+        ("  const show = (v: string) => v\n  return { show }", "Page.show"),
+        ("  const show = (v: string) => v\n  return { render: show }", "Page.show"),
+        ("  return <List render={top} />", "top"),
+    ],
+)
+def test_who_hands_on_a_function_of_a_component(tmp_path: Path, page: str, function: str) -> None:
+    code = f"""import {{ List }} from "./list"
+const top = (v: string) => v
+export function Page({{ all }}: {{ all: string[] }}) {{
+{page}
+}}
+"""
+    shown = "export function List({ render }: { render?: (v: string) => string }) { return <p>{render?.('a')}</p> }\n"
+    links = build_graph(tmp_path, {"list.tsx": shown, "page.tsx": code}).iter_edges()
+    assert {e.source_id.split(":")[1] for e in links if e.type == EdgeType.REFERENCES and e.target_id.split(":")[1] == function} == {"Page"}
