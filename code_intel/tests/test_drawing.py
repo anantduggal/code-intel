@@ -104,6 +104,39 @@ def test_a_small_project_is_drawn_function_by_function(tmp_path: Path) -> None:
     assert dict(zip(_labels(seen), [row["code"] for row in seen["rows"]], strict=True))["total"] == ["def total(): return price()"]
 
 
+@pytest.mark.parametrize("sizes", [(290, 3, 2), (30, 30), (4, 5, 6, 7, 8)], ids=["one large", "two equal", "five small"])
+def test_the_room_that_files_leave_goes_to_their_functions(tmp_path: Path, sizes: tuple[int, ...]) -> None:
+    """In each file the first function uses the most and the last is the most used."""
+    files = {f"m{k}.py": " ".join(f"f{k}_{i}" for i in range(n)) for k, n in enumerate(sizes)}
+    links = [(f"f{k}_0", f"f{k}_{i}", CALLS) for k, n in enumerate(sizes) for i in range(1, n)]
+    links += [(f"f{k}_{i}", f"f{k}_{n - 1}", CALLS) for k, n in enumerate(sizes) for i in range(1, n - 1)]
+    with _project(tmp_path, _graph(files, links)) as project:
+        seen = draw(project, {}, {})
+        rests = [row for row in seen["rows"] if "at" not in row["open"]]
+        behind = [draw(project, row["open"], {}) for row in rests]
+    named = {row["open"]["at"] for row in seen["rows"] if "at" in row["open"]}
+    opened = [k for k, n in enumerate(sizes) if n == max(sizes)]
+    assert {f"m{k}.py:f{k}_{i}:Function" for k in opened for i in (0, sizes[k] - 1)} <= named
+    assert len(seen["rows"]) == ROOM
+    assert seen["base"]["by"] == max(sizes) - 1  # so many functions use the most used one, whatever has a row
+    assert {row["open"]["in"] for row in rests} == set(files)
+    assert len(named) + sum(row["size"] for row in rests) == sum(sizes)
+    whole = [sizes[int(row["open"]["in"][1:-3])] for row in rests]
+    assert [len(page["rows"]) for page in behind] == whole  # a file's own page has them all
+
+
+def test_a_file_keeps_its_row_beside_its_functions(tmp_path: Path) -> None:
+    """Imports lead from file to file, and code outside of functions has no other place."""
+    files = {f"m{k}.py": f"f{k} g{k}" for k in range(9)}
+    links = [("m1.py:m1.py:File", "m0.py:m0.py:File", EdgeType.IMPORTS), *((f"{path}:{path}:File", "f0", CALLS) for path in files)]
+    with _project(tmp_path, _graph(files, links)) as project:
+        seen = draw(project, {}, {"break": "m0.py:f0:Function"})
+    place = [row["open"].get("in") for row in seen["rows"]]
+    assert set(files) < set(place) and len(place) == ROOM
+    assert (place.index("m1.py"), place.index("m0.py")) in {(a, b) for a, b, _ in seen["links"]}
+    assert seen["mark"]["count"] == sum(row["hits"] for row in seen["rows"]) == 9
+
+
 def test_what_can_break_is_the_impact_tools_answer(tmp_path: Path) -> None:
     with _project(tmp_path, _graph(SHOP, SHOP_LINKS)) as project:
         seen = draw(project, {}, {"break": "shop.py:price:Function"}, names=1)
@@ -578,9 +611,10 @@ def test_a_row_opens_what_it_says_also_in_a_group_and_for_one_kind(tmp_path: Pat
                 assert seen["rows"] and not seen["gone"], scope
                 if seen["level"] == "function":
                     continue
-                for row in seen["rows"]:
+                beside = Counter(row["open"]["at"].partition(":")[0] for row in seen["rows"] if "at" in row["open"])
+                for row in [row for row in seen["rows"] if "at" not in row["open"]]:
                     below = {**{key: scope[key] for key in ("kind",) if key in scope}, **row["open"]}  # as the page does it
-                    assert sum(draw(project, below, {})["kinds"].values()) == row["size"], below
+                    assert sum(draw(project, below, {})["kinds"].values()) == row["size"] + beside[row["open"].get("in")], below
                     places.append(below)
                     opened += 1
             assert opened or "tests" in start

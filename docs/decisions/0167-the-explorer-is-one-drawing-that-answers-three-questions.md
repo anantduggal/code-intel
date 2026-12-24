@@ -14,7 +14,9 @@ the project is made of, what hangs on what, or what a change would break.
 - **Rows with names, in an order that means something.** Users stand above what they use, in the order in which the fewest links lead
   back up. A line that does lead up is on the other side, so a circle is seen at once.
 - **One drawing for every size.** Its rows are functions while they fit, else files, else folders. So it is never empty while the
-  graph holds a definition, and every definition is reached by opening parts.
+  graph holds a definition, and every definition is reached by opening parts. Rows that files leave free go to the functions in
+  them, the next one always from the file with the most that have no row yet: one large file beside small ones, two equal
+  ones and five small ones show by name what they are made of, by one rule. A file keeps its own row: imports lead to it.
 - **One red.** It shows the answer to one question: what can break (at first for the function called most from other files), what a diff touches, what
   nothing uses. The answers come from the tools' own functions (`impact`, `diff_impact`, `dead_code`, `trace`), never from the page.
 - **Red is sure.** What the graph only thinks possible is counted apart, says "may" and is not red. A single number for both would

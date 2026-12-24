@@ -68,8 +68,10 @@ test("the two black sentences say what it is made of and what hangs on what", ()
   const three = { ...two, rows: [row("pay"), row("total"), row("price")] };
   assert.equal(hangsOn({ ...three, links: [[0, 1, 1], [0, 2, 1]] }), "pay uses 2 of them.");
   assert.equal(hangsOn({ ...three, links: [[0, 2, 1], [1, 2, 1]] }), "2 of them use price.");
-  const many = drawn({ kinds: { function: 8000, class: 993 }, rows: [row("a"), row("b")], parts: 17, base: { file: "a/graph.py", by: 13 }, links: [[0, 1, 1]] });
+  const many = drawn({ kinds: { function: 8000, class: 993 }, rows: [row("a"), row("b")], parts: 17, base: { name: "a/graph.py", by: 13 }, links: [[0, 1, 1]] });
   assert.deepEqual([madeOf(many), hangsOn(many)], ["17 parts, 8,993 functions and classes.", "13 of them use a/graph.py."]);
+  const cut = { ...three, rows: [row("pay"), row("price"), { ...row("275 more"), rest: true }] };
+  assert.equal(hangsOn({ ...cut, links: [[0, 1, 1], [0, 2, 9], [1, 2, 9]] }), "pay uses price."); // not "2 of them use 275 more"
   assert.equal(madeOf({ ...two, kinds: {}, files: 0, rows: [] }, "type"), "No type here.");
 });
 

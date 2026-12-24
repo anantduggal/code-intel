@@ -109,18 +109,18 @@ LOOSE = [f"helper_{a}{b}" for a in "abcde" for b in "stuvwxyz"]
                 "cart.py": SHOP + "\n\ndef receipt(cart):\n    return total(cart), price(cart[0])\n",
                 **{f"util/part{i}.py": "\n\n".join(f"def {name}(x):\n    return x\n" for name in LOOSE[i::4]) for i in range(4)},
             },
-            ["cart.py", *(f"util/part{i}.py" for i in range(4))],
+            ["cart.py", *(f"7 more in util/part{i}.py" for i in range(4))],
             id="a group of three beside forty others",
         ),
     ],
 )
 def test_the_first_view_shows_what_the_graph_holds(chrome: Browser, tmp_path: Path, files: dict[str, str], rows: list[str]) -> None:
     with _opened(chrome, _project(tmp_path, files)) as page:
-        assert sorted(_rows(page)) == sorted(rows)
-        if "util/part0.py" in rows:
+        assert sorted(name for name in _rows(page) if name not in LOOSE) == sorted(rows)
+        if "cart.py" in rows:
             found = []
             for k in range(4):
-                _go(page, f"util/part{k}.py", f"part{k}.py")
+                _go(page, f"7 more in util/part{k}.py", f"part{k}.py")
                 found += _rows(page)
                 _go(page, tmp_path.name, tmp_path.name, "header a")
             assert sorted(found) == sorted(LOOSE)

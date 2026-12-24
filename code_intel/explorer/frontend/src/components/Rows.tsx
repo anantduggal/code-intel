@@ -33,7 +33,8 @@ export function Rows({ drawing: d, place }: { drawing: Drawing; place: Place }) 
   const f: Fold = folded(d, open);
   const big = d.level === "function" && d.rows.length <= 4;
   const high = heights(f.rows, d.level, size.room, CODE);
-  const most = Math.max(1, ...f.rows.map((r) => r.size));
+  /** Of rows of the same kind: a function is measured in lines, a file in functions. */
+  const most = (row: Row) => Math.max(1, ...f.rows.filter((r) => !r.open.at === !row.open.at).map((r) => r.size));
   const one = d.level === "one";
   return (
     <div className={`rows${big ? " big" : ""}${one ? " one" : ""}`} ref={box} style={big ? { "--letters": Math.max(5, ...f.rows.map((r) => r.label.length)) } as CSSProperties : undefined}>
@@ -44,7 +45,7 @@ export function Rows({ drawing: d, place }: { drawing: Drawing; place: Place }) 
             <small>{r.sub}</small>
           </div>
           <div className="size">
-            {r.code.length ? <Code row={r} call={one ? d.one!.name : d.mark?.subject?.name} /> : !one && !r.more && r.size > 0 && <Bar row={r} most={most} unit={d.level === "function" && r.open.at ? "lines" : ""} />}
+            {r.code.length ? <Code row={r} call={one ? d.one!.name : d.mark?.subject?.name} /> : !one && !r.more && r.size > 0 && <Bar row={r} most={most(r)} unit={r.open.at ? "lines" : ""} />}
           </div>
           <div className="lines" />
           <div className="says">{r.more ? null : one ? <Via row={r} /> : <Hits row={r} place={place} level={d.level} />}</div>
@@ -87,7 +88,7 @@ function Via({ row }: { row: Row }) {
 
 /** What is marked in a row: how many, and the first by name. */
 function Hits({ row, place, level }: { row: Row; place: Place; level: Drawing["level"] }) {
-  if (level === "function" && !row.many) return row.end ? <b className="red">the change is here</b> : row.hits ? <span className="red">{row.names[0].why}</span> : null;
+  if ((level === "function" || row.open.at) && !row.many) return row.end ? <b className="red">the change is here</b> : row.hits ? <span className="red">{row.names[0].why}</span> : null;
   if (!row.hits) return <><b className="n grey">0</b>{row.end && <b className="red">the change is here</b>}</>;
   const shown = row.names.slice(0, 2);
   return (
