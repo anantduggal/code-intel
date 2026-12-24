@@ -247,6 +247,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript or JavaScript field that a class sets more than once stands for each value.** With `this.store = new Shop()` in the
+  constructor and `this.store = new Order()` in a method, `this.store.save()` was linked to `Shop.save`, for certain; both are
+  possible links now. A field that only another method sets had no link and has one, and in `this.store = store` the parameter
+  counts, not a `store` of the file. Existing graphs are rebuilt once.
 - **Rust callers now name the file that invokes a macro in a module, trait or impl.**
   The file appears once per macro, however many times it invokes that macro. An export
   from another crate needs an import before an unqualified call can reach it.
