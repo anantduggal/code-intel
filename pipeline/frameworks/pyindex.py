@@ -1,49 +1,64 @@
 """Python name resolution for framework plug-ins: imports per file and dotted references to graph symbols.
 
-Shared by every Python plug-in through ``py_index(ctx)`` so each file's imports are parsed once per stage.
+Shared by every Python plug-in through ``py_index(ctx)``. It has no syntax tree: what a file says comes from the parser's records and
+from the notes of ``pynotes.py``, so a file that is as it was is not parsed again.
 """
 
 from __future__ import annotations
 
 from collections import deque
-from typing import Any
+from collections.abc import Iterable, Sequence, Set
+from typing import Any, NamedTuple
 
 from code_intel.constants import NodeKind
 from code_intel.models import Node
-from pipeline.frameworks import pyast
-from pipeline.frameworks.context import FrameworkCtx
+from pipeline.frameworks import pynotes
+from pipeline.frameworks.context import FrameworkCtx, local_name
+from pipeline.frameworks.pynotes import Said
+from pipeline.py_imports import PyImport
+
+
+class ImportRef(NamedTuple):
+    module: str  # absolute dotted module ("orders.views"), relative ones resolved against the file
+    attr: str | None  # the imported name for ``from m import attr``; None for ``import m``
 
 
 class PyIndex:
     def __init__(self, ctx: FrameworkCtx) -> None:
         self.ctx = ctx
-        self._imports: dict[str, dict[str, pyast.ImportRef]] = {}
-        self._roots: dict[str, set[str]] = {}
+        self._imports: dict[str, dict[str, ImportRef]] = {}
+        self._lineage: dict[str, list[Node]] = {}
 
-    def tree(self, file_path: str) -> Any | None:
-        tree = self.ctx.tree(file_path, "python")
-        return tree.root_node if tree is not None else None
+    def web(self, file_path: str, finder: str) -> Any:
+        """What a finder's reader found in a file (``pynotes.py``); something empty where that is nothing."""
+        return self.ctx.note(file_path, pynotes.web).get(finder, {})
 
-    def imports(self, file_path: str) -> dict[str, pyast.ImportRef]:
+    def imports(self, file_path: str) -> dict[str, ImportRef]:
+        """Local name -> where it comes from, for every import in the file (any depth: imports inside functions count), as the
+        parser has noted them."""
         if file_path not in self._imports:
-            root = self.tree(file_path)
-            self._imports[file_path] = (
-                pyast.imports(root, file_path, self.ctx.py_resolve_relative) if root is not None else {}
-            )
+            out = self._imports[file_path] = {}
+            for rec in self._import_records(file_path):
+                module, names = rec.get("module_path", ""), rec.get("names", [])
+                if rec.get("style") == "import":
+                    if names:
+                        out[names[0][1] or ""] = ImportRef(module, None)
+                    else:
+                        out.setdefault(module.split(".", 1)[0], ImportRef(module.split(".", 1)[0], None))
+                        out.setdefault(module, ImportRef(module, None))
+                    continue
+                if rec.get("is_relative"):
+                    module = self.ctx.py_resolve_relative(file_path, rec.get("dot_count", 0), module)
+                out.update({alias or name or "": ImportRef(module, name) for name, alias in names if not rec.get("is_star")})
         return self._imports[file_path]
 
-    def imported_roots(self, file_path: str) -> set[str]:
-        """Top-level packages the file imports; a cheap byte check first, so only candidate files are parsed."""
-        if file_path not in self._roots:
-            root = self.tree(file_path)
-            self._roots[file_path] = pyast.imported_roots(root) if root is not None else set()
-        return self._roots[file_path]
+    def _import_records(self, file_path: str) -> Sequence[PyImport]:
+        return self.ctx.noted(file_path).get("py_imports") or ()
 
-    def imports_any(self, file_path: str, packages: frozenset[str] | set[str]) -> bool:
-        src = self.ctx.source(file_path)
-        if src is None or not any(p.encode() in src for p in packages):
-            return False
-        return bool(self.imported_roots(file_path) & set(packages))
+    def imports_any(self, file_path: str, packages: Set[str]) -> bool:
+        """Whether the file imports one of these top-level packages."""
+        records = self._import_records(file_path)
+        return any(not rec.get("is_relative") and rec.get("module_path", "").split(".", 1)[0] in packages for rec in records)
 
     # -- references ----------------------------------------------------------------------------------------
 
@@ -63,7 +78,7 @@ class PyIndex:
             return self._from_import(imp, rest.split(".") if rest else [], mf, depth - 1)
         return None
 
-    def _from_import(self, imp: pyast.ImportRef, rest: list[str], near: str, depth: int) -> Node | None:
+    def _from_import(self, imp: ImportRef, rest: list[str], near: str, depth: int) -> Node | None:
         if imp.attr is not None:
             node = self._symbol_in_module(imp.module, ".".join([imp.attr, *rest]), near, depth)
             if node is not None:
@@ -128,9 +143,8 @@ class PyIndex:
         Each base is resolved through the imports of the file that names it. The context's name-only fallback
         would also take an unrelated in-repo class of the same simple name, and with it methods the view lacks.
         """
-        memo = self.__dict__.setdefault("_lineage", {})
-        if cls.id in memo:
-            return memo[cls.id]
+        if cls.id in self._lineage:
+            return self._lineage[cls.id]
         out: list[Node] = []
         seen = {cls.id}
         queue = deque([cls])
@@ -142,7 +156,7 @@ class PyIndex:
                 if parent is not None and parent.kind == NodeKind.CLASS and parent.id not in seen:
                     seen.add(parent.id)
                     queue.append(parent)
-        memo[cls.id] = out
+        self._lineage[cls.id] = out
         return out
 
     def inherited_members(self, cls: Node) -> dict[str, Node]:
@@ -165,31 +179,13 @@ class PyIndex:
 
     # -- string constants --------------------------------------------------------------------------------
 
-    def _assignments(self, file_path: str) -> dict[str, Any]:
-        """Module-level ``NAME = value`` / ``NAME: T = value`` -> value node (last one wins)."""
-        cache = self.__dict__.setdefault("_assign_cache", {})
-        if file_path not in cache:
-            root = self.tree(file_path)
-            cache[file_path] = {n: v for n, v, _ in pyast.module_assignments(root)} if root is not None else {}
-        return cache[file_path]
+    def _values(self, file_path: str) -> dict[str, Said]:
+        return self.ctx.note(file_path, pynotes.values)
 
-    def _class_attr(self, file_path: str, cls_name: str, attr: str) -> Any | None:
-        root = self.tree(file_path)
-        if root is None:
-            return None
-        for d in pyast.iter_definitions(root):
-            if d.kind == "class" and d.local == cls_name:
-                body = d.node.child_by_field_name("body")
-                if body is not None:
-                    found = {n: v for n, v, _ in pyast.module_assignments(body)}
-                    return found.get(attr)
-        return None
-
-    def _name_value(self, file_path: str, name: str, depth: int) -> tuple[str, Any] | None:
-        """Where a bare name's value is: (file, value node) in this module or the one it is imported from."""
-        value = self._assignments(file_path).get(name)
-        if value is not None:
-            return file_path, value
+    def _name_value(self, file_path: str, name: str, depth: int) -> tuple[str, Said] | None:
+        """Where a bare name's value is: (file, value) in this module or the one it is imported from."""
+        if name in self._values(file_path):
+            return file_path, self._values(file_path)[name]
         imp = self.imports(file_path).get(name)
         if imp is not None and imp.attr is not None and depth > 0:
             mf = self.ctx.py_module_file(imp.module, file_path)
@@ -197,62 +193,48 @@ class PyIndex:
                 return self._name_value(mf, imp.attr, depth - 1)
         return None
 
-    def const_str(self, file_path: str, node: Any, depth: int = 4) -> str | None:
-        """The string a simple expression always evaluates to: literals, f-strings and ``+`` of them, module
+    def const_str(self, file_path: str, said: Said, depth: int = 4) -> str | None:
+        """The string a simple expression (:func:`pynotes.said`) always evaluates to: literals, f-strings and ``+`` of them, module
         constants (also imported ones), ``module.CONST`` and ``settings.ATTR`` where ``settings = Settings()`` and
         ``ATTR`` has a string default in the class body. None when it cannot be known."""
-        if node is None or depth < 0:
+        if said is None or depth < 0:
             return None
-        t = node.type
-        if t in ("string", "concatenated_string"):
-            plain = pyast.string_value(node)
-            if plain is not None:
-                return plain
-            if t == "string":
-                out = []
-                for child in node.children:
-                    if child.type == "string_content":
-                        out.append(pyast.txt(child))
-                    elif child.type == "interpolation":
-                        expr = next((c for c in child.named_children if c.type not in ("format_specifier", "type_conversion")), None)
-                        val = self.const_str(file_path, expr, depth - 1)
-                        if val is None:
-                            return None
-                        out.append(val)
-                return "".join(out)
-            return None
-        if t == "binary_operator" and pyast.txt(node.child_by_field_name("operator")) == "+":
-            left = self.const_str(file_path, node.child_by_field_name("left"), depth - 1)
-            right = self.const_str(file_path, node.child_by_field_name("right"), depth - 1)
-            return left + right if left is not None and right is not None else None
-        if t == "identifier":
-            found = self._name_value(file_path, pyast.txt(node), depth)
-            return self.const_str(found[0], found[1], depth - 1) if found else None
-        if t == "attribute":
-            obj = node.child_by_field_name("object")
-            attr = pyast.txt(node.child_by_field_name("attribute"))
-            ref = pyast.dotted(obj)
-            if ref is None:
-                return None
-            # module.CONST
-            imp = self.imports(file_path).get(ref)
-            if imp is not None:
-                module = imp.module if imp.attr is None else f"{imp.module}.{imp.attr}"
-                mf = self.ctx.py_module_file(module, file_path)
-                if mf is not None and attr in self._assignments(mf):
-                    return self.const_str(mf, self._assignments(mf)[attr], depth - 1)
-            # instance.ATTR, the instance built from a class with a string default
-            found = self._name_value(file_path, ref, depth) if "." not in ref else None
-            if found is not None:
-                call = pyast.as_call(found[1])
-                if call is not None and call.func is not None and not call.args and "." not in call.func:
-                    cls = self.resolve(found[0], call.func)
-                    if cls is not None and cls.kind == NodeKind.CLASS:
-                        from pipeline.frameworks.context import local_name
-
-                        value = self._class_attr(cls.file_path, local_name(cls), attr)
-                        return self.const_str(cls.file_path, value, depth - 1) if value is not None else None
+        if said[0] == "text":
+            return said[1]
+        if said[0] == "format":
+            return _joined(part if isinstance(part, str) else self.const_str(file_path, part, depth - 1) for part in said[1])
+        if said[0] == "+":
+            return _joined(self.const_str(file_path, side, depth - 1) for side in said[1:])
+        if said[0] == "name":
+            holder, _, name = said[1].rpartition(".")
+            if holder:
+                return self._attribute(file_path, holder, name, depth)
+            found = self._name_value(file_path, name, depth)
+            return self.const_str(*found, depth - 1) if found else None
         return None
+
+    def _attribute(self, file_path: str, holder: str, attr: str, depth: int) -> str | None:
+        """``module.CONST``, or ``instance.ATTR``, the instance built from a class with a string default."""
+        imp = self.imports(file_path).get(holder)
+        if imp is not None:
+            module = imp.module if imp.attr is None else f"{imp.module}.{imp.attr}"
+            mf = self.ctx.py_module_file(module, file_path)
+            if mf is not None and attr in self._values(mf):
+                return self.const_str(mf, self._values(mf)[attr], depth - 1)
+        found = self._name_value(file_path, holder, depth) if "." not in holder else None
+        if found is None or found[1] is None or found[1][0] != "call":
+            return None
+        _call, made_by, has_arguments = found[1]
+        cls = self.resolve(found[0], made_by) if made_by and "." not in made_by and not has_arguments else None
+        if cls is None or cls.kind != NodeKind.CLASS:
+            return None
+        return self.const_str(cls.file_path, self.ctx.note(cls.file_path, pynotes.class_values).get(local_name(cls), {}).get(attr), depth - 1)
+
+
+def _joined(parts: Iterable[str | None]) -> str | None:
+    """The parts as one string; None where one of them is not known."""
+    known = list(parts)
+    return None if None in known else "".join(part for part in known if part is not None)
 
 
 def py_index(ctx: FrameworkCtx) -> PyIndex:
