@@ -4,6 +4,7 @@ Layout of a state directory (default ``.code-intel/``)::
 
     CURRENT              {"rev", "sha", "published_at"}: the revision readers use; replaced atomically
     build.lock           held by the one build that may run at a time
+    .gitignore           "*": the repository's git leaves the folder out (:func:`make_state_dir`)
     graphs/<rev>/        graph.db, graph.pickle, manifest.json, search sidecars, caches
     graphs/.staging-*/   a build in progress, never read
 
@@ -184,6 +185,25 @@ def refuse_links(state_dir: Path) -> None:
             raise LinkedState(f"{link} is a link, and code-intel writes nothing where a link leads")
 
 
+def _keeps_itself_out(state_dir: Path, ours: bool) -> bool:
+    return ours or state_dir.name == STATE_DIR
+
+
+def make_state_dir(state_dir: Path, ours: bool = False) -> None:
+    """Make ``state_dir``, or LinkedState (:func:`refuse_links`).
+
+    ``.code-intel`` keeps itself out of the repository's git, as ``.venv`` and ``.mypy_cache`` do, and so does a folder that is
+    ``ours``. A ``.gitignore`` that is there stays as it is. A folder that the user named with ``--db`` gets none, even
+    if its name ends like ours: it would hide the user's own files, from git and from a build. There only ``graphs/`` stays out
+    (:meth:`RevisionStore.stage`).
+    """
+    refuse_links(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    if _keeps_itself_out(state_dir, ours):
+        with contextlib.suppress(FileExistsError), open(state_dir / ".gitignore", "x") as f:
+            f.write("*\n")
+
+
 @dataclass(frozen=True)
 class Revision:
     rev: str
@@ -195,8 +215,10 @@ class Revision:
 class RevisionStore:
     """Revisions of one state directory (:func:`state_of`)."""
 
-    def __init__(self, state_dir: str | Path) -> None:
+    def __init__(self, state_dir: str | Path, ours: bool = False) -> None:
+        """``ours``: :func:`state_of` made its name, so the folder is not one that the user named."""
         self.state_dir = Path(state_dir)
+        self._ours = ours
         self.graphs = self.state_dir / GRAPHS_DIR
         self._name = self.state_dir.name.removesuffix(STATE_DIR) if self.state_dir.name.endswith(STATE_DIR) else ""
 
@@ -258,10 +280,7 @@ class RevisionStore:
 
     def stage(self, seed_from: Path | None = None) -> Path:
         """Create a staging directory, seeded with the previous state's files."""
-        self.graphs.mkdir(parents=True, exist_ok=True)
-        ours = self.state_dir if self.state_dir.name.endswith(STATE_DIR) else self.graphs  # --db can name a folder of the user's
-        if not (ours / ".gitignore").exists():
-            (ours / ".gitignore").write_text("*\n")  # a build reads what git does not ignore, and this is no source
+        make_state_dir(self.graphs, ours=not _keeps_itself_out(self.state_dir, self._ours))  # a build reads what git does not ignore
         staging = self.graphs / f"{STAGING_PREFIX}{os.getpid()}-{uuid.uuid4().hex[:8]}"
         staging.mkdir()
         if seed_from is not None and seed_from.is_dir():
@@ -349,8 +368,7 @@ class RevisionStore:
     def lock(self, wait: bool = False) -> Iterator[None]:
         """Hold the build lock; where another build has it, ``wait`` for its end or raise BuildLocked. LinkedState
         (:func:`refuse_links`) before anything is written."""
-        refuse_links(self.state_dir)
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        make_state_dir(self.state_dir, self._ours)
         f = open(self.state_dir / LOCK_FILE, "a+")
         try:
             (_wait_for_lock if wait else _try_lock)(f)

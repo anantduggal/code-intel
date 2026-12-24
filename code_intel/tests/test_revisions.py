@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from code_intel.agent.augmentation import _setup_prompt_once
 from code_intel.commands import cli
 from code_intel.db import KuzuAdapter
 from code_intel.explorer.app import create_mcp_server
@@ -25,6 +26,7 @@ from code_intel.freshness.revisions import (
     state_of,
 )
 from code_intel.graph_diff import diff_graphs, load_graph
+from code_intel.review.snapshot import commit_side
 from code_intel.tests.differential import INITIAL_FILES, Repo, as_it_was
 from code_intel.tests.test_cli_touches import _runner  # keeps stderr apart from stdout on every supported click
 from pipeline.fingerprint import BuildManifest, resolve_repo_root
@@ -244,6 +246,45 @@ def test_a_build_into_the_folder_of_a_revision_does_not_hide_the_next_ones(tmp_p
     repo.commit("add discount")
     assert _build(repo, db).exit_code == 0
     assert resolve_graph(db).is_file() and "apply_discount" in _symbols(resolve_graph(db))
+
+
+def test_git_does_not_show_our_folder(tmp_path: Path) -> None:
+    repo = _shop(tmp_path)
+    db = repo.path / ".code-intel" / "graph.db"
+    assert _build(repo, db).exit_code == 0
+    assert _build(repo, repo.path / "graphs" / "one.db").exit_code == 0  # its state is graphs/one.db.code-intel/
+    assert repo.git("status", "--porcelain") == ""
+    assert "nothing to build" in _build(repo, db, "--incremental").output
+
+    (db.parent / ".gitignore").write_text("!CURRENT\n")  # the user's word stands
+    assert _build(repo, db).exit_code == 0
+    assert (db.parent / ".gitignore").read_text() == "!CURRENT\n"
+
+
+@pytest.mark.parametrize("folder", [".", "notes", "notes.code-intel"])
+@pytest.mark.parametrize("there", [True, False])
+def test_a_folder_that_the_user_named_gets_no_gitignore(tmp_path: Path, folder: str, there: bool) -> None:
+    """``*`` would hide the user's own new files, in the repository itself or in a folder that only sounds like ours."""
+    repo = _shop(tmp_path)
+    draft = repo.path / folder / "draft.txt"
+    if there:
+        repo.write(f"{folder}/draft.txt", "mine")
+    assert _build(repo, repo.path / folder / "graph.db").exit_code == 0
+    draft.write_text("mine")
+    assert not (repo.path / folder / ".gitignore").exists()
+    assert f"?? {draft.relative_to(repo.path)}" in repo.git("status", "--porcelain", "-uall").splitlines()
+
+
+@pytest.mark.parametrize("by", ["the review's cache", "the hook that says there is no graph"])
+def test_whoever_makes_our_folder_first_keeps_it_out_of_git(tmp_path: Path, by: str) -> None:
+    repo = _shop(tmp_path)
+    if by == "the review's cache":
+        cache = repo.path / ".code-intel" / "review-cache"
+        commit_side(repo.path, repo.git("rev-parse", "HEAD"), repo.path, cache, "v1", lambda line: None)
+        assert list(cache.glob("*.pickle"))
+    else:
+        assert _setup_prompt_once(str(repo.path))
+    assert (repo.path / ".code-intel").is_dir() and repo.git("status", "--porcelain") == ""
 
 
 def test_build_lock_is_exclusive(tmp_path: Path) -> None:

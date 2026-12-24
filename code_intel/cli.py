@@ -283,7 +283,7 @@ def build(
             require_files(repo_path)
     else:
         initial = worktree_status(repo_path) if incremental else None
-    store = RevisionStore(state_of(db))
+    store = RevisionStore(state_of(db), ours=Path(db).name != DATABASE)
     started = time.perf_counter()
     # With --json, stdout carries only the summary: every progress line the build prints goes to stderr.
     with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
