@@ -176,6 +176,21 @@ def test_an_import_under_a_global_declaration_binds_the_module_name(tmp_path: Pa
     assert _dead_imports(graph, "shop/num.py") == {"json": 7}
 
 
+def test_an_import_as_a_name_that_python_asks_a_module_for_is_no_unused_import(tmp_path: Path) -> None:
+    lazy = (
+        "from shop.tools import find as __getattr__, spare, other as __getattribute__\n"
+        "if True:\n    from shop.tools import names as __dir__\n\n\n"
+        "def load():\n    from shop.tools import inner as __getattr__\n"
+    )
+    tools = "".join(f"def {name}(*_):\n    return []\n\n\n" for name in ("find", "spare", "other", "names", "inner"))
+    graph = build_python_graph(
+        tmp_path, {"main.py": "import shop.lazy\nprint(shop.lazy.CART)\n", "shop/lazy.py": lazy, "shop/tools.py": tools}
+    )
+    assert _dead_imports(graph, "shop/lazy.py") == {"spare": 1, "other": 1, "inner": 7}
+    find = next(node for node in graph.iter_nodes() if node.id == "shop/tools.py:find:Function")
+    assert (find.metadata or {})["dead_status"] == "alive"
+
+
 def test_noqa_on_the_first_line_of_a_parenthesised_import_keeps_every_name(tmp_path: Path) -> None:
     source = "from json import (  # noqa: F401\n    dumps,\n    loads,\n)\nfrom os import (\n    sep,\n)\n"
     graph = build_python_graph(tmp_path, {"shop/compat.py": source})
