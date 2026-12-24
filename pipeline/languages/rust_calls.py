@@ -2067,9 +2067,24 @@ class CallTracer:
             self.bind(c, inner if len(kids) == 1 else None, src, frame, depth + 1, saved)
 
     def _bind_tuple(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
+        if pat.named_child_count == 1 and pat.named_children[0].type == "or_pattern" and not any(c.type == "," for c in pat.children):
+            self.bind(pat.named_children[0], ty, src, frame, depth + 1, saved)  # `(A(x) | B(x))`: a pattern in brackets and no tuple
+            return
         whole = ty if ty is not None and ty.kind == "tuple" else None
         for i, c in _by_place(pat.children, len(whole.args) if whole is not None else None):
             self.bind(c, whole.arg(i) if whole is not None and i is not None else None, src, frame, depth + 1, saved)
+
+    def _bind_either(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
+        """`A(x) | B(x)`: each side binds the same names with the same types (rustc, E0408 and E0308), so the first that gives a type counts."""
+        found: dict[str, Ty | None] = {}
+        for side in pat.named_children:
+            before: dict = {}
+            self.bind(side, ty, src, frame, depth + 1, before)
+            for name in before:
+                found[name] = found.get(name) or frame.env.get(name)
+            _restore(frame, before)
+        for name, its in found.items():
+            self.set(frame, name, its, saved)
 
     def _bind_captured(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
         """`x @ pattern`: x is the whole value; the pattern's names are untyped."""
@@ -2101,7 +2116,7 @@ class CallTracer:
             n = stack.pop()
             if n.type == "identifier":
                 self.set(frame, _t(n, src), None, saved)
-            elif n.type.endswith("_pattern") or n.type in ("or_pattern",):
+            elif n.type.endswith("_pattern"):
                 stack.extend(n.named_children)
 
     _BIND: ClassVar[dict[str, Callable[..., None]]] = {
@@ -2114,6 +2129,7 @@ class CallTracer:
         "tuple_pattern": _bind_tuple,
         "captured_pattern": _bind_captured,
         "struct_pattern": _bind_struct,
+        "or_pattern": _bind_either,
     }
 
     def set(self, frame: Frame, name: str, ty, saved: dict | None) -> None:
