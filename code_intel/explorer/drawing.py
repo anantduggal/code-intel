@@ -426,7 +426,7 @@ def _opened(project: Project, rows: list[Row], top: str) -> list[Row]:
             break
         named[k] += 1
     uses, used = defaultdict[str, set[str]](set), defaultdict[str, set[str]](set)
-    drawn = {i for row in rows for i in row.ids} if any(named.values()) else set[str]()
+    drawn = {i for row in rows for i in row.ids if thing(i).kind in SCOPE_KINDS} if any(named.values()) else set[str]()
     for a, b, *_ in project.links:
         if a != b and a in drawn and b in drawn:
             uses[a].add(b)
@@ -690,7 +690,7 @@ def draw(project: Project, scope: dict[str, str], question: dict[str, str], name
             continue
         there = thing(b)
         if opened:  # there a function is counted, not its row: one row stands for many
-            if a in placed and b in placed and a != b:
+            if a in placed and b in placed and a != b and thing(a).kind in SCOPE_KINDS and there.kind in SCOPE_KINDS:
                 users[b].add(a)
         elif kind != EdgeType.IMPORTS and there.file != thing(a).file and not there.test:
             users[there.file].add(user)

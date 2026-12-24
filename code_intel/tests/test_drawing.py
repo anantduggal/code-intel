@@ -129,12 +129,16 @@ def test_a_file_keeps_its_row_beside_its_functions(tmp_path: Path) -> None:
     """Imports lead from file to file, and code outside of functions has no other place."""
     files = {f"m{k}.py": f"f{k} g{k}" for k in range(9)}
     links = [("m1.py:m1.py:File", "m0.py:m0.py:File", EdgeType.IMPORTS), *((f"{path}:{path}:File", "f0", CALLS) for path in files)]
+    links += [("g1", "f0", CALLS), ("g2", "f0", CALLS), ("m3.py:m3.py:File", "g3", CALLS)]
     with _project(tmp_path, _graph(files, links)) as project:
-        seen = draw(project, {}, {"break": "m0.py:f0:Function"})
+        seen, dead = draw(project, {}, {"break": "m0.py:f0:Function"}), draw(project, {}, {"dead": ""})
     place = [row["open"].get("in") for row in seen["rows"]]
     assert set(files) < set(place) and len(place) == ROOM
     assert (place.index("m1.py"), place.index("m0.py")) in {(a, b) for a, b, _ in seen["links"]}
-    assert seen["mark"]["count"] == sum(row["hits"] for row in seen["rows"]) == 9
+    assert seen["mark"]["count"] == sum(row["hits"] for row in seen["rows"]) == 11
+    # Whatever the question marks: so many functions use it, and the same ones have a row
+    assert seen["base"] == dead["base"] == {"name": "f0", "by": 2}
+    assert set(_labels(seen)) == set(_labels(dead))
 
 
 def test_what_can_break_is_the_impact_tools_answer(tmp_path: Path) -> None:
