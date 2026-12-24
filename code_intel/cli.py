@@ -67,6 +67,7 @@ from pipeline.fingerprint import (
     BuildManifest,
     _git_rev_parse,
     create_manifest,
+    listed,
     source_states,
 )
 from pipeline.git_head import WorktreeStatus, damaged_branch, no_commit_yet, worktree_status
@@ -738,6 +739,7 @@ def _build_into(
     keep_texts(output_dir, manifest_out.read_files, {"": repo_path})
     manifest_out.ts_at_real_paths = ts.real_paths
     manifest_out.excluded = scan.excluded()
+    manifest_out.listed = listed(scan.scanner, [repo_path, *([frontend_root] if frontend_root else [])])
     manifest_out.save(output_dir)
     _log(f"Manifest saved: {output_dir / 'manifest.json'}")
     _say_what_was_left_out()

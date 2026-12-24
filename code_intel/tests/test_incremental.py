@@ -23,6 +23,7 @@ from pipeline.symbol_table import SymbolTable
 def _no_files_to_list(monkeypatch: pytest.MonkeyPatch) -> None:
     """These refreshes run in a folder without git; each test says what changed by replacing ``changed_sources``."""
     monkeypatch.setattr("code_intel.freshness.refresh.source_states", lambda *args: {})
+    monkeypatch.setattr("code_intel.freshness.refresh.listed", lambda *args: "")
 
 
 def _get(graph: KnowledgeGraph, node_id: str) -> Node:
