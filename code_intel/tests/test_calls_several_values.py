@@ -463,3 +463,49 @@ def returned(): gives(1).go()
     found = {(e.source_id.split(":")[1], e.target_id.split(":")[1].partition(".")[0]): e.confidence for e in calls}
     each = {(use, cls): MAY_RUN for use in ("variable", "Shop.field", "returned") for cls in ("Command", "Item")}
     assert found == {**each, ("either", "Command"): MAY_RUN}
+
+
+SHARED = """from typing import Optional, Union
+
+
+class Base:
+    def go(self): ...
+class A(Base):
+    def own(self): ...
+class B(Base):
+    def own(self): ...
+class C:
+    def go(self): ...
+class Rows:
+    def all(self) -> list[A | B]: ...
+Both = Union[A, B]
+
+
+"""
+ONE, EITHER = {"Base.go": 0.8}, {"Base.go": MAY_RUN}
+SHARED_USES = {
+    "an element": ("def use(r: Rows):\n    for x in r.all(): x.go()\n", ONE),
+    "a union": ("def use(x: A | B): x.go()\n", ONE),
+    "an alias": ("def use(x: Both): x.go()\n", ONE),
+    "or None": ("def use(x: Optional[A | B]): x.go()\n", ONE),
+    "a branch": ("def use(c):\n    x = A() if c else B()\n    x.go()\n", ONE),
+    "two statements": ("def use(c):\n    x = A()\n    if c:\n        x = B()\n    x.go()\n", ONE),
+    "returned": ("def make(c): return A() if c else B()\n\n\ndef use(c): make(c).go()\n", ONE),
+    "kept": ("class K:\n    def __init__(self, c): self.x = A() if c else B()\n    def use(self): self.x.go()\n", ONE),
+    "what a guard leaves": ("def use(x: A | B | C):\n    if isinstance(x, C): pass\n    else: x.go()\n", ONE),
+    "a method of each": ("def use(x: A | B): x.own()\n", {"A.own": MAY_RUN, "B.own": MAY_RUN}),
+    "another beside them": ("def use(x: A | B | C): x.go()\n", {**EITHER, "C.go": MAY_RUN}),
+    "one that nobody knows": ("def use(c, y):\n    x = A() if c else y\n    x.go()\n", EITHER),
+    "one that lacks it": ("def use(x: A | Rows): x.go()\n", EITHER),
+}
+
+
+def test_where_each_of_several_classes_has_the_same_method_it_is_the_one(tmp_path):
+    files = {f"app{n}.py": SHARED + use for n, (use, _) in enumerate(SHARED_USES.values())}
+    graph = build_python_graph(tmp_path, files, dead_code=False)
+    found = {name: {} for name in SHARED_USES}
+    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+        path, user, _ = edge.source_id.split(":")
+        if user in ("use", "K.use") and edge.target_id.endswith((".go:Method", ".own:Method")):
+            found[[*SHARED_USES][int(path.removeprefix("app").removesuffix(".py"))]][edge.target_id.split(":")[1]] = edge.confidence
+    assert found == {name: links for name, (_, links) in SHARED_USES.items()}

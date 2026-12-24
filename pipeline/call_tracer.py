@@ -194,7 +194,7 @@ def trace_calls(
 
             classes.imports.own = classes.own_imports.seen_from(call.caller_node_id)
             classes.beside = set()
-            found, unsure = classes.ways.answers(link) if not call.unread else ([], False)
+            found, unsure = classes.ways.each(link) if not call.unread else ([], False)
             undecided = _NOBODY_KNOWS in classes.beside
             others = classes.beside - {_NOBODY_KNOWS}
             unsure = unsure or (call.receiver is not None and any(_has_method(t, call.call_name) for t in others))
@@ -559,7 +559,13 @@ class _Ways:
         self._running = False
 
     def answers(self, work: Callable[[], _T]) -> tuple[list[_T], bool]:
-        """The different values of ``work()``, and whether there are several or a name with several choices had a part in them."""
+        """The different values of ``work()``, and whether there are several or it may be something else, too (``each``)."""
+        found, unsure = self.each(work)
+        return found, unsure or len(found) > 1
+
+    def each(self, work: Callable[[], _T]) -> tuple[list[_T], bool]:
+        """The different values of ``work()``, and whether it may be something else, too: a name with several choices had a part in them, or
+        nobody knows one of them. Without that it surely is one of these: ``x: Cart | Box``."""
         outer = self.unsure, self._path, self._sizes, self._names, self._running
         found: list[_T] = []
         unsure, path = False, []
@@ -573,7 +579,7 @@ class _Ways:
                 while path and path[-1] == self._sizes[len(path) - 1] - 1:
                     path.pop()
                 if not path:
-                    return found, unsure or len(found) > 1
+                    return found, unsure
                 path[-1] += 1
         finally:
             self.unsure, self._path, self._sizes, self._names, self._running = outer
@@ -765,11 +771,12 @@ def _has_method(type_name: str, method: str) -> bool:
 
 
 def _links(answers: Sequence[Edge | None], unsure: bool) -> list[Edge]:
-    """The links a call's answers make (``_Ways.answers``): the one there is, or each as a link that only may be."""
+    """The links a call's answers make (``_Ways.each``): the one that all of them are, or each as a link that only may be."""
     found: dict[str, Edge] = {}
     for edge in answers:
         if edge is not None and (edge.target_id not in found or outranks(edge, found[edge.target_id])):
             found[edge.target_id] = edge
+    unsure = unsure or len(found) > 1 or None in answers
     return [replace(edge, confidence=min(edge.confidence, MAY_RUN)) if unsure else edge for edge in found.values()]
 
 
@@ -3070,7 +3077,7 @@ class _ClassResolver:
         """All that ``work()`` may give (``_Ways.answers``), and the unfinished answers it came back to."""
         outer, self._looped = self._looped, set()
         try:
-            return self.ways.answers(work), self._looped
+            return self.ways.each(work), self._looped
         finally:
             self._looped = outer | self._looped
 
@@ -3088,6 +3095,8 @@ class _ClassResolver:
             return above
         if None in given:
             self._undecided()
+        elif not any(unsure for _, unsure in found):
+            return self.ways.take(classes, unsure=False) if classes else None
         return self.ways.take([*classes, None], unsure=True) if classes else None
 
     def _undecided(self) -> None:
@@ -3101,7 +3110,7 @@ class _ClassResolver:
         """The project class type text ``ann`` names in ``file_path``'s scope: a class, or a union's project class
         (``Union[str, Text]``, ``Optional[TextType]``), of several each as possible; None for none."""
         found = sorted(self.type_classes(ann, file_path))
-        return self.ways.take(found, unsure=len(found) > 1) if found else None
+        return self.ways.take(found, unsure=False) if found else None
 
     def type_classes(self, ann: str, file_path: str) -> frozenset[str]:
         """Every project class a value of type ``ann`` may be: the class it names, or each union member's, a module
@@ -3835,7 +3844,7 @@ class _ClassResolver:
             left += [cls] if False in excludes else []
         if unsure:
             return self.ways.take([*left, None], unsure=True)
-        return self.ways.take(left, unsure=len(left) > 1) if left else None
+        return self.ways.take(left, unsure=False) if left else None
 
     def _hint_classes(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
