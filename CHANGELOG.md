@@ -886,6 +886,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The first page of `code-intel explore` names the functions of a small program that has a few files.** A program of one large file
+  and a small one had two rows, "290" and "11", and an empty page. Rows that files leave free now go to their functions, the largest
+  file first: what uses the most stands at the top, what most rest on at the bottom, and the row of the file opens to the others.
 - **A question on a project where nothing changed compares nothing any more.** Since questions are answered for the code as it is, each
   one asked git five times and compared every file, also when nothing had changed. Now the graph keeps a note of what lay on the disk when
   it was last found up to date, and a question looks whether all of it is still there.
