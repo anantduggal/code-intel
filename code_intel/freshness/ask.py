@@ -180,14 +180,14 @@ def _still_left(left: dict[str, str], last: Path | None, now: Path | None) -> di
 def _cannot_be_read(graph: Path | None, root: Path, options: BuildOptions) -> dict[str, str]:
     """The files that the build of this graph could not read, with what the answer says of each."""
     manifest = BuildManifest.load(graph) if graph is not None else None
-    return named(manifest, repositories(root, *_given(options))) if manifest is not None else {}
+    return named(manifest, graph, repositories(root, *_given(options))) if graph is not None and manifest is not None else {}
 
 
 def _as_of_the_last_build(left: dict[str, str]) -> str:
     """What the answer lacks: a Python file that cannot be read now, and the edits of a language whose update takes longer than a question
     should wait."""
     said = [why for _, why in sorted(left.items()) if why]
-    said[_TOLD:] = [f"{len(said) - _TOLD} more Python files cannot be read."] if len(said) > _TOLD else []
+    said[_TOLD:] = [f"{len(said) - _TOLD} more files cannot be read."] if len(said) > _TOLD else []
     if others := [path for path, why in left.items() if not why]:
         more = f"{min(others)} and {len(others) - 1} more files changed"
         changed, it = (f"{others[0]} changed", "it") if len(others) == 1 else (more, "them")

@@ -1,4 +1,4 @@
-"""In the middle of an edit a file has a syntax error. The answers have it as it was when Python could read it last, and say so."""
+"""In the middle of an edit a file has a syntax error. The answers have it as it was when it could be read last, and say so."""
 
 from __future__ import annotations
 
@@ -134,3 +134,56 @@ def test_what_only_it_calls_is_not_dead(repo: Repo) -> None:
     repo.write("shop/b.py", B + "\n\ndef more():\n    return 1\n")
     after, said = dead()
     assert after == before and "shop/run.py cannot be read now" in said
+
+
+NEAR = "import { far } from './b'\n\nexport function near(a: number) {\n  return far(a)\n}\n"
+#: Valid, and the grammar of tree-sitter knows no ``out``.
+ODD = "\nexport interface Box<out T> {\n  get(): T\n}\n"
+
+
+@pytest.fixture
+def web(repo: Repo) -> Repo:
+    for name, text in {"a": NEAR, "b": "export function far(a: number) {\n  return a\n}\n", "odd": NEAR.replace("near", "nearby") + ODD}.items():
+        repo.write(f"web/{name}.ts", text)
+    repo.write("web/user.ts", "import { near } from './a'\n\nexport function user() {\n  return near(1)\n}\n")
+    repo.commit("web")
+    build(repo.path, _db(repo), incremental=False)
+    return repo
+
+
+def _above(repo: Repo, path: str, line: str, before: str) -> None:
+    text = (repo.path / path).read_text()
+    repo.write(path, text.replace(before, f"{line}\n\n{before}"))
+
+
+def test_a_half_written_line_takes_nothing_else_of_its_file(web: Repo, tmp_path: Path) -> None:
+    """In a language whose parser goes on after an error. Also in a file that the grammar never reads whole, and after an edit that nobody
+    committed."""
+    web.write("web/a.ts", NEAR + "\nexport function added() {\n  return near(2)\n}\n")
+    assert _callers("web/a.ts:near:Function")[0] == {"user", "added"}
+    _above(web, "web/a.ts", "const broken = {", "export function near")
+    _above(web, "web/odd.ts", "function broken( {", "export function nearby")
+    web.write("shop/b.py", B + "\n\ndef more():\n    return 1\n")
+    for name, callers in {"web/a.ts:near:Function": {"user", "added"}, "web/b.ts:far:Function": {"near", "nearby"}}.items():
+        found, said = _callers(name)
+        assert found == callers and "web/a.ts cannot be read now, line 3" in said and "web/odd.ts cannot be read now, line 3" in said
+    web.write("web/a.ts", NEAR)
+    web.write("web/odd.ts", NEAR.replace("near", "nearby") + ODD)
+    _equals_a_fresh_build(web, tmp_path)
+
+
+def test_an_error_that_takes_nothing_away_holds_nothing_up(web: Repo) -> None:
+    web.write("web/a.ts", NEAR + ODD + "\nexport function later() {\n  return far(2)\n}\n")
+    found, said = _callers("web/b.ts:far:Function")
+    assert found == {"near", "nearby", "later"} and "cannot be read" not in said
+
+
+def test_a_build_by_hand_that_starts_from_a_graph_does_so_too(repo: Repo) -> None:
+    """The way of a language whose edits no question waits for."""
+    repo.write("go.mod", "module example.com/shop\n\ngo 1.22\n")
+    repo.write("a.go", "package shop\n\nfunc near(a int) int { return far(a) }\n")
+    repo.write("b.go", "package shop\n\nfunc far(a int) int { return a }\n")
+    build(repo.path, _db(repo), incremental=False)
+    _above(repo, "a.go", "type Box struct {", "func near")
+    assert "a.go cannot be read now, line " in build(repo.path, _db(repo), incremental=True)
+    assert _callers("b.go:far:Function")[0] == {"near"}

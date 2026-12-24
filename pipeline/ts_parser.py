@@ -191,6 +191,11 @@ def _find_inner_function(args_node: Any) -> Any | None:
 # ---------------------------------------------------------------------------
 
 
+def tree_of(path: str, source: bytes) -> Tree:
+    """The syntax tree of one file, as a build reads it."""
+    return parse_ts(Parser(TS_LANGUAGE if Path(path).suffix in _TS_GRAMMAR_EXTENSIONS else TSX_LANGUAGE), source)
+
+
 def parse_ts_repo(
     graph: KnowledgeGraph,
     frontend_root: Path,
