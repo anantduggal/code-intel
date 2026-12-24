@@ -24,7 +24,7 @@ DECLARATIONS = frozenset(
         "abstract_class_declaration",
     }
 )
-# Subtrees no runtime call can sit in: type syntax and imports. The walk skips them (and leaves) because its cost is
+# Subtrees no runtime call can sit in: type syntax, imports, and the name that closes a tag. The walk skips them (and leaves) because its cost is
 # per visited node: on TanStack query (510 files) this cut the walk's visits from 142k, with identical edges.
 NO_CALLS = frozenset(
     {
@@ -41,6 +41,7 @@ NO_CALLS = frozenset(
         "asserts_annotation",
         "comment",
         "predefined_type",
+        "jsx_closing_element",
         "type_identifier",
         "nested_type_identifier",
         "generic_type",

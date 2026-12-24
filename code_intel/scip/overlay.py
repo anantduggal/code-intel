@@ -113,9 +113,6 @@ class _Language:
     defines: tuple[str, ...] = ("method", "type")
     # the edge types the plug-in writes for a call: TS's links a JSX tag with RENDERS and a hook with USES_HOOK
     call_edges: tuple[EdgeType, ...] = (EdgeType.CALLS,)
-    # the plug-in writes one edge per (caller, callee), at its first call, as TS's does across its call edge types. Such
-    # an edge stands for every call of its pair (`_Merge`)
-    one_edge_per_pair: bool = False
     constructors: _Constructors | None = None
     # `@name` applies a callable; Java and Kotlin annotations are not calls
     decorators_call: bool = False
@@ -145,7 +142,6 @@ _TYPESCRIPT = _Language(
     symbols=(NodeKind.COMPONENT, NodeKind.HOOK),
     defines=("method", "type", "term"),
     call_edges=(EdgeType.CALLS, EdgeType.RENDERS, EdgeType.USES_HOOK),
-    one_edge_per_pair=True,
     type_call_after=_AFTER_NEW,
     decorators_call=True,
     constructors=_Constructors("<constructor>", graph_name="constructor", calls_reach_class=True),
@@ -173,11 +169,6 @@ _OTHER = _Language()
 
 def _language(path: str) -> _Language:
     return _LANGUAGES.get(PurePosixPath(path).suffix, _OTHER)
-
-
-def writes_one_edge_per_pair(path: str) -> bool:
-    """Does the plug-in of ``path``'s language write one call edge per (caller, callee)? Precise mode keeps it so."""
-    return _language(path).one_edge_per_pair
 
 
 @dataclass
@@ -576,26 +567,17 @@ def _is_call(occ: Occurrence, lines: list[str], language: _Language) -> bool:
 class _Merge:
     """Settles each index call against the plug-in's edges: confirmed, added, replaced or kept (module docstring).
 
-    Most plug-ins write one edge per call, and a call is found where the name of what it calls is written: by line and
+    The plug-ins write one edge per call, and a call is found where the name of what it calls is written: by line and
     column (`call_at`), so two calls on one line are two. By its line alone where the plug-in or the index has no column, or
-    where the index has no call at the plug-in's.
-
-    The TS plug-in writes one edge per (caller, callee), at its first call. Such an edge stands for every call of its pair:
-    any call of the pair confirms it, wherever the plug-in placed it (TS puts a chained call on the line its expression
-    starts), an added pair follows the same convention, and a rival goes only if the index never makes its call."""
+    where the index has no call at the plug-in's."""
 
     def __init__(self, graph: KnowledgeGraph, sites: dict[tuple[str, int], set[_Call]], stats: OverlayStats) -> None:
         self.graph, self.sites, self.stats = graph, sites, stats
         self.at_site: dict[tuple[str, int], list[Edge]] = defaultdict(list)  # the plug-in's edges by (caller, line)
-        self.of_pair: dict[tuple[str, str], Edge] = {}  # its edges that stand for every call of their pair
         for e in _call_edges(graph):
             line, _ = _written(e)
             if line is not None:
                 self.at_site[(e.source_id, line)].append(e)
-            if _language_of(graph, e.source_id).one_edge_per_pair:
-                self.of_pair.setdefault((e.source_id, e.target_id), e)
-        self.index_pairs = {(caller, callee) for (caller, _line), calls in sites.items() for callee, _ in calls}
-        self.added_pairs: set[tuple[str, str]] = set()
         self.drop: dict[int, Edge] = {}  # by identity: two calls to one callee are two edges
 
     def run(self) -> None:
@@ -610,12 +592,9 @@ class _Merge:
         callee = call[0]
         here = [e for e in self.at_site.get((caller, line), []) if call in _calls_at(e, calls)]
         same = [e for e in here if e.target_id == callee]
-        match = next((e for e in same if _written(e)[1] == call[1]), same[0] if same else self.of_pair.get((caller, callee)))
-        if match is not None:
-            _confirm(match)
+        if same:
+            _confirm(next((e for e in same if _written(e)[1] == call[1]), same[0]))
             self.stats.confirmed += 1
-        elif (caller, callee) in self.added_pairs:  # another site of a pair added above
-            self.stats.added += 1
         else:
             self._add_or_keep(caller, line, call, self._rivals(here, callee, calls))
 
@@ -639,12 +618,11 @@ class _Merge:
         if language.names_rebind and any((e.metadata or {}).get("resolution_tier") in _BOUND_TIERS for e in rivals):
             self.stats.kept += 1
             return
-        self._add(caller_node, caller, language, line, call)
+        self._add(caller_node, caller, line, call)
         for e in rivals:
-            if not language.one_edge_per_pair or (caller, e.target_id) not in self.index_pairs:
-                self.drop.setdefault(id(e), e)
+            self.drop.setdefault(id(e), e)
 
-    def _add(self, caller_node: Node | None, caller: str, language: _Language, line: int, call: _Call) -> None:
+    def _add(self, caller_node: Node | None, caller: str, line: int, call: _Call) -> None:
         """A CALLS edge in the caller's plug-in's convention (the TS plug-in's own edge for a call it cannot tell is
         a hook's or a component's is CALLS too)."""
         callee, column = call
@@ -655,8 +633,6 @@ class _Merge:
         if scope is not None:
             meta["caller_scope"] = scope
         self.graph.add_edge(Edge(caller, callee, EdgeType.CALLS, 1.0, meta))
-        if language.one_edge_per_pair:
-            self.added_pairs.add((caller, callee))
         self.stats.added += 1
 
 

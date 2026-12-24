@@ -79,11 +79,10 @@ Three rules follow the Java plug-in's graph, which differs from Python's in each
 
 The TS plug-in writes its graph differently again (decision 0057):
 
-- **One edge per caller and callee, of three types.** The TS plug-in links a call with `CALLS`, a JSX tag with
-  `RENDERS` and a hook with `USES_HOOK`, one edge per pair across the three, at the line where the first call's
-  expression starts. So any call of a pair confirms the pair's edge, of whichever type, even when a chained call
-  (`client` on one line, `.getQueryCache()` on the next) puts the index's name a line below the plug-in's. An added
-  pair gets one `CALLS` edge.
+- **Edges of three types.** The TS plug-in links a call with `CALLS`, a JSX tag with `RENDERS` and a hook with `USES_HOOK`.
+  The index confirms the edge, of whichever type, where the name of the callee is written (`call_at`), also in a chained
+  call (`client` on one line, `.getQueryCache()` on the next), which starts on another line. A call that the plug-in missed
+  gets a `CALLS` edge.
 - **Constructors.** `new Cart(1)` reaches the class, where the plug-in links it, though scip-typescript names Cart's
   constructor when Cart declares one. Calls in a constructor's body belong to the graph's `Cart.constructor`.
 - **Components, hooks and arrow functions.** Components and hooks are callers and callees like functions, and
