@@ -66,7 +66,7 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
   ([Frameworks](docs/frameworks.md)).
 - **Fresh:** every build publishes a new graph revision atomically. A failed build leaves the last one current, and
   running servers switch to a new revision on their next request, with no restart. `--incremental` rebuilds only
-  what changed. `code-intel status` shows how far the graph is behind HEAD, and with `--max-lag` it fails a CI job
+  what changed, and a question does that first when Python, TypeScript or JavaScript has changed, whether you ask on the command line, an agent asks the server, or you use the explorer. `code-intel status` shows how far the graph is behind HEAD, and with `--max-lag` it fails a CI job
   when the graph falls too far behind. `code-intel check` validates graph invariants
   ([Keeping the graph fresh](docs/freshness.md)).
 - **General:** a plug-in per language (`code-intel languages` lists them and how deep each goes), `.code-intel.toml` for excludes and
@@ -185,4 +185,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Run the tests with `uv run --extra dev p
 
 ## License
 
-MIT
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE): free for everyone except Anthropic. You can use code-intel with any agent you
+like, Claude Code included. What was published before this change stays under MIT.

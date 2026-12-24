@@ -11,6 +11,7 @@ from collections.abc import Callable, Collection
 from dataclasses import replace
 from pathlib import Path
 
+from code_intel.gitref import default_branches, target_branch
 from code_intel.qa.history import attach_fix_tests, check_undoes_recent_fix, cut_history_note, recent_fix_findings
 from code_intel.review.checks import (
     ALL_CHECKS,
@@ -42,7 +43,7 @@ from code_intel.review.snapshot import (
     SnapshotBuilder,
     git,
     resolve_ref,
-    tracked_worktree,
+    working_files,
 )
 from code_intel.review.sources import read_listed
 from pipeline.scan import LINKED, leads_out, some
@@ -68,7 +69,7 @@ def parse_range(repo: Path, spec: str | None) -> tuple[str, str]:
     """(base ref, head ref) of a range spec.
 
     ``A..B`` → A, B. ``A...B`` → merge-base(A, B), B (what a PR shows). ``A`` → A vs the working tree.
-    None → HEAD vs the working tree (uncommitted changes).
+    None → HEAD vs the working tree (uncommitted changes; a review takes :func:`own_work`).
     """
     if not spec:
         return "HEAD", WORKTREE
@@ -83,6 +84,32 @@ def parse_range(repo: Path, spec: str | None) -> tuple[str, str]:
         a, b = spec.split("..", 1)
         return a or "HEAD", b or "HEAD"
     return spec, WORKTREE
+
+
+def own_work(repo: Path, target: str | None = None) -> tuple[str, str, str]:
+    """What a review without a range compares, and how it is called: all that a pull request of this branch would hold.
+    That is its commits since it left *target* (default: the branch that git knows it goes to) and the work that is not
+    committed. Where git knows no such branch, or the two share no commit, only the work that is not committed. A default
+    branch with another number of commits since is named too: git does not tell a branch below this one from this one's own
+    pushed copy, nor to which of several remotes it goes."""
+    target = target or target_branch(repo)
+    left = str(git(repo, "merge-base", "HEAD", resolve_ref(repo, target), check=False)).strip() if target else ""
+    if not target or not left:
+        why = f"no commit in common with {target}" if target else "git knows no branch this one goes to: `code-intel review --base BRANCH` names it"
+        return "HEAD", WORKTREE, f"uncommitted work against HEAD ({why})"
+
+    def commits(since: str) -> str:
+        count = str(git(repo, "rev-list", "--count", f"{since}..HEAD")).strip()
+        return f"{count} commit{'' if count == '1' else 's'}"
+
+    ours = commits(target)
+    said = f"what this branch adds to {target}: {ours} and any uncommitted work"
+    if left != resolve_ref(repo, "HEAD"):
+        said += " (that work alone: code-intel review HEAD)"
+    for other in default_branches(repo):
+        if (more := commits(other)) != ours:
+            said += f". The whole branch against {other}: {more}; --base {other}"
+    return left, WORKTREE, said
 
 
 def _merge(findings: list[Finding]) -> list[Finding]:
@@ -120,19 +147,24 @@ def review(
     *,
     base: str | None = None,
     head: str | None = None,
+    target: str | None = None,
     cache_dir: Path | None = None,
     checks=DEFAULT_CHECKS,
     log: Callable[[str], None] = lambda _m: None,
     graphs: bool = True,
     note: Callable[[str], None] = lambda _m: None,
 ) -> Report:
-    """Review the change *spec* (or *base* → *head*) of the git repository at *repo*. ``graphs=False`` stops after the
-    diff: no graph, no checks (the plain-model control of an evaluation). *note* hears, before any graph is built, each
-    changed file the graphs will lack (:func:`code_intel.review.coverage.before_build`)."""
+    """Review the change *spec* (or *base* → *head*; with neither, :func:`own_work` against *target*) of the git
+    repository at *repo*. ``graphs=False`` stops after the diff: no graph, no checks (the plain-model control of an
+    evaluation). *note* hears, before any graph is built, what a review without a range compares, and each changed file
+    the graphs will lack (:func:`code_intel.review.coverage.before_build`)."""
     repo = repo.resolve()
     t0 = time.perf_counter()
+    compared = ""
     if base is None or head is None:
-        base, head = parse_range(repo, spec)
+        base, head, compared = (*parse_range(repo, spec), "") if spec else own_work(repo, target)
+    if compared:
+        note(f"reviewing {compared}")  # before a graph is built or a model is paid
     base_sha = resolve_ref(repo, base)
     head_sha = WORKTREE if head == WORKTREE else resolve_ref(repo, head)
     timings: dict[str, float] = {}
@@ -140,7 +172,7 @@ def review(
         t = time.perf_counter()
         diff: Diff = git_diff(repo, base_sha, head_sha)
         timings["diff_s"] = round(time.perf_counter() - t, 3)
-        report = Report(base, head, base_sha, head_sha)
+        report = Report(base, head, base_sha, head_sha, compared=compared)
         report.files = _files(diff)
         if not diff.files:
             report.notes.append("no changes in range")
@@ -151,7 +183,7 @@ def review(
         if not graphs:
             report.stats = {"timings": timings, "elapsed_s": round(time.perf_counter() - t0, 3)}
             return report
-        files = frozenset(tracked_worktree(repo)) if head_sha == WORKTREE else frozenset()
+        files = working_files(repo) if head_sha == WORKTREE else frozenset()
         for line in before_build(diff, lambda side, path: _blob(repo, base_sha if side == "base" else head_sha, path, files)):
             note(line)
         t = time.perf_counter()

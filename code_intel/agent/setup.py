@@ -123,7 +123,8 @@ def rules_block(tools: Iterable[str], db: str, grep_hook: bool = False) -> str:
         "Grep or Read.",
         "- For literal text (an error message, a string constant, a config key, a file name), plain Grep is right: "
         "the graph adds nothing there.",
-        f"- If the server reports that the graph is stale, rebuild it: `code-intel build --repo . --db {db}`.",
+        "- The server compares the graph with the files at each question, also with edits that are not committed: never rebuild it, "
+        "unless an answer ends with a line that a changed file is not in it yet.",
         BLOCK_END,
     ]
     block = "\n".join(lines) + "\n"

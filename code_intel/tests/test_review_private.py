@@ -59,6 +59,14 @@ def _put(path: Path, text: str) -> None:
     path.write_text(text)
 
 
+def _head(folder: Path) -> folder_tools.Head:
+    """The files of *folder* as a commit, which is what a reviewer without a shell reads."""
+    who = ("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false")
+    for args in (("init", "-q"), ("add", "-A"), (*who, "commit", "-q", "--allow-empty", "-m", "all")):
+        subprocess.run(["git", *args], cwd=folder, check=True, capture_output=True)
+    return folder_tools.Head(folder, "HEAD")
+
+
 def _start_files(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A shell that starts leaves a file in *folder*; codex's own variables for its files point there too."""
     _put(folder / ".zshenv", f"touch {folder}/started\n")
@@ -173,7 +181,7 @@ def test_of_the_users_codex_setup_a_call_has_the_service_they_chose_and_nothing_
     _start_files(tmp_path / "again", monkeypatch)  # a shell of the codex above can still be starting, and writes to its own
     calls: list[Callable[[], str]] = [
         lambda: backend.codex_complete(QUESTION, MODEL),
-        lambda: backend.codex_review_complete(folder)(QUESTION, MODEL),
+        lambda: backend.codex_review_complete(_head(folder))(QUESTION, MODEL),
     ]
     for call in calls:
         catcher.bodies.clear()
@@ -198,7 +206,7 @@ def test_no_codex_call_runs_a_command_but_one_for_which_the_caller_installed_an_
         assert len(outputs) == len(asks)
         return "42-is-the-answer" in json.dumps(outputs)
 
-    assert not ran(backend.codex_complete) and not ran(backend.codex_review_complete(folder))
+    assert not ran(backend.codex_complete) and not ran(backend.codex_review_complete(_head(folder)))
     _put(tmp_path / "env/python", "#!/bin/sh\n")
     (tmp_path / "env/python").chmod(0o755)
     monkeypatch.setenv(backend.EXEC_ENV, str(tmp_path / "env"))
@@ -207,12 +215,13 @@ def test_no_codex_call_runs_a_command_but_one_for_which_the_caller_installed_an_
 
 @needs_codex
 def test_the_reviewer_reads_the_change_and_nothing_else_with_our_tools(catcher, folder, tmp_path, monkeypatch):
-    table = folder_tools.server(folder)
-    late = ["-c", f"sleep 2; exec {sys.executable} -m {folder_tools.__name__} {shlex.quote(str(folder))}"]
-    monkeypatch.setattr(folder_tools, "server", lambda _tree: table | {"command": "/bin/sh", "args": late})  # as on a busy machine
     _put(folder / "shop/cart.py", "def total(items):\n    return sum(items)\n")
     _put(tmp_path / "outside.txt", "MARK-OUTSIDE\n")
     (folder / "link.txt").symlink_to(tmp_path / "outside.txt")
+    head = _head(folder)
+    table = folder_tools.server(head)
+    late = ["-c", f"sleep 2; exec {sys.executable} -m {folder_tools.__name__} {shlex.join(head.args())}"]
+    monkeypatch.setattr(folder_tools, "server", lambda _head: table | {"command": "/bin/sh", "args": late})  # as on a busy machine
     asked = [("search", {"pattern": r"\btotal\("}), ("read", {"path": "shop/cart.py", "first": 2}), ("files", {"path": "shop"})]
     asked += [("read", {"path": path}) for path in ("link.txt", "../../outside.txt", str(tmp_path / "outside.txt"))]
     asks = [
@@ -220,17 +229,17 @@ def test_the_reviewer_reads_the_change_and_nothing_else_with_our_tools(catcher, 
         | {"arguments": json.dumps(arguments)}
         for n, (name, arguments) in enumerate(asked)
     ]
-    found, line, names, *refused = catcher.outputs(backend.codex_review_complete(folder), asks)
+    found, line, names, *refused = catcher.outputs(backend.codex_review_complete(head), asks)
     assert "shop/cart.py:1: def total(items):" in found and "2:     return sum(items)" in line and "shop/cart.py" in names
     assert all("no file" in answer and "MARK" not in answer for answer in refused)
 
 
 @needs_codex
 def test_no_model_reviews_when_its_tools_do_not_start(catcher, folder, monkeypatch):
-    broken = folder_tools.server(folder) | {"command": "/usr/bin/false"}
-    monkeypatch.setattr(folder_tools, "server", lambda _tree: broken)
+    broken = folder_tools.server(_head(folder)) | {"command": "/usr/bin/false"}
+    monkeypatch.setattr(folder_tools, "server", lambda _head: broken)
     with pytest.raises(RuntimeError, match=folder_tools.SERVER):
-        backend.codex_review_complete(folder)(QUESTION, MODEL)
+        backend.codex_review_complete(_head(folder))(QUESTION, MODEL)
     assert not catcher.bodies
 
 
@@ -249,7 +258,7 @@ def test_the_model_cannot_find_out_which_files_the_user_has(catcher, folder, tmp
     asks += [
         {"type": "custom_tool_call", "id": f"p{n}", "call_id": f"p{n}", "name": "apply_patch", "input": p} for n, p in enumerate(patches)
     ]
-    for call in (backend.codex_complete, backend.codex_review_complete(folder)):
+    for call in (backend.codex_complete, backend.codex_review_complete(_head(folder))):
         scripted, *said = catcher.outputs(call, asks)
         assert ('"text": "1"' in scripted or "unsupported" in scripted) and len(said) == len(patches) and len(set(said)) == 1
 
@@ -284,7 +293,7 @@ def test_a_program_that_prints_the_token_has_the_users_own_home_and_starts_in_th
     config = home / ".codex/config.toml"
     service = config.read_text().replace('env_key = "OUR_KEY"\n', "").partition("[mcp_servers.theirs]")[0]
     config.write_text(service + '[model_providers.ours.auth]\ncommand = "./token"\nargs = ["an argument"]\n')
-    for call in (backend.codex_complete, backend.codex_review_complete(folder)):
+    for call in (backend.codex_complete, backend.codex_review_complete(_head(folder))):
         catcher.logins.clear()
         with pytest.raises(RuntimeError):
             call(QUESTION, MODEL)

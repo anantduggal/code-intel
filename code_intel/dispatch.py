@@ -1,0 +1,234 @@
+"""Who a call through an interface may run: the one rule, for every reader of call links.
+
+Such a call is stored as one certain link to the method M that the interface declares. M's node carries the mark
+``dispatches``: the id of a method G. G is M itself, or the first of several places that ask for the same methods; M then
+has an IMPLEMENTS link into G. Each method that a type has for M has an IMPLEMENTS link into G too, and no mark.
+
+So "the caller of M may run X" is read from two links and is ONE step. It is sure only where the build says that nobody else can
+fit: a single link into G, of confidence 1.0. Any other step is only possible. A store of links says what its links are
+(``Fits``); nothing else about the rule depends on the store.
+
+Every search asks ``groups_through`` and goes through G: a call counts once, and so does a method. Never list each caller
+beside each method that fits: in generated code thousands of callers meet thousands of methods.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, Protocol, TypedDict
+
+from code_intel.constants import MAY_RUN, EdgeType
+from code_intel.graph import KnowledgeGraph
+
+if TYPE_CHECKING:
+    from code_intel.db import KuzuAdapter
+
+DISPATCHES = "dispatches"
+#: The links into M that lead to what it may run: a call, and M given as a value (``s.Load`` without a call).
+_PASSED_ON = (EdgeType.CALLS, EdgeType.REFERENCES)
+
+
+class Fit(NamedTuple):
+    """An IMPLEMENTS link whose target carries a mark."""
+
+    source: str
+    target: str
+    marked: bool  # the source carries one too
+    confidence: float
+
+
+class Fits(Protocol):
+    """What one store of links knows about the methods of interfaces."""
+
+    def marks(self, ids: Collection[str]) -> dict[str, str]:
+        """id -> the id its mark holds, for those of ``ids`` that carry one."""
+        ...
+
+    def implements(self, ids: Collection[str], *, into: bool) -> Iterable[Fit]:
+        """The links out of ``ids``, or ``into`` them."""
+        ...
+
+
+def called_through(ids: Collection[str], fits: Fits) -> dict[str, list[str]]:
+    """Interface method -> those of ``ids`` that a call to it may run."""
+    found = groups_through(ids, fits)
+    return {method: found.run[g] for method, g in found.group.items()}
+
+
+class Groups(NamedTuple):
+    """What is asked of some symbols by calls through interfaces."""
+
+    group: dict[str, str]  # interface method -> its G
+    run: dict[str, list[str]]  # G -> those of the symbols that a call to any method of that G may run
+    asks: dict[str, list[str]]  # G -> those that are such a method themselves, another place that asks for the same
+    sure: dict[str, float]  # G -> how sure a call to it runs each of ``run``, itself being sure
+
+
+def groups_through(ids: Collection[str], fits: Fits) -> Groups:
+    """See :class:`Groups`."""
+    run: dict[str, list[str]] = {}
+    asks: dict[str, list[str]] = {}
+    for fit in sorted(set(fits.implements(ids, into=False))):
+        (asks if fit.marked else run).setdefault(fit.target, []).append(fit.source)
+    into = sorted(set(fits.implements(list(run), into=True))) if run else []
+    group = {g: g for g in run} | {fit.source: fit.target for fit in into if fit.marked}
+    return Groups(group, run, asks, _how_sure(into))
+
+
+def _how_sure(into: Iterable[Fit]) -> dict[str, float]:
+    """G -> 1.0 where one method fits and the build says that no other can, else what a possible step is worth."""
+    fitting: dict[str, dict[str, float]] = {}
+    for fit in into:
+        if not fit.marked:
+            fitting.setdefault(fit.target, {})[fit.source] = fit.confidence
+    return {g: 1.0 if len(found) == 1 and min(found.values()) >= 1.0 else MAY_RUN for g, found in fitting.items()}
+
+
+def may_run(ids: Collection[str], fits: Fits) -> tuple[dict[str, list[str]], dict[str, float]]:
+    """Interface method, of ``ids`` -> the methods that a call to it may run; and -> how sure it does."""
+    marks = fits.marks(ids)
+    into = sorted(set(fits.implements(sorted(set(marks.values())), into=True))) if marks else []
+    run: dict[str, list[str]] = {}
+    for fit in into:
+        if not fit.marked:
+            run.setdefault(fit.target, []).append(fit.source)
+    sure = _how_sure(into)
+    return {m: run[g] for m, g in marks.items() if g in run}, {m: sure[g] for m, g in marks.items() if g in run}
+
+
+def only_possible(row: Mapping[str, Any]) -> bool:
+    """Whether a caller, a callee or a symbol on the way to one is linked by a step through an interface that need not be so."""
+    return "through" in row and row["confidence"] <= MAY_RUN
+
+
+class Dependent(TypedDict):
+    """One link into a symbol: who depends on it. ``through``: the interface's method that the link goes to, when the symbol is
+    only what that one may run."""
+
+    id: str
+    name: str
+    kind: str
+    file_path: str
+    start_line: int | None
+    confidence: float
+    target_id: str
+    via: str
+    is_test: bool
+    constructs: bool
+    through: NotRequired[str]
+
+
+class Dependents:
+    """Who depends on each symbol read so far: the stored links into it, and into the interface method that it may run for.
+
+    The links into the methods of one G are held once for all methods that fit. A row has the link's source as ``id``, its ``target_id``, its type as
+    ``via``, and its ``confidence``; who calls through an interface has its method as ``through`` and is never sure."""
+
+    def __init__(self) -> None:
+        self._own: dict[str, list[Dependent]] = {}
+        self._shared: dict[tuple[str, str], list[Dependent]] = {}  # ("run" or "fit", G) -> links, see `read`
+        self._shares: dict[str, list[tuple[str, str]]] = {}  # symbol -> its keys in `_shared`
+
+    def __contains__(self, symbol_id: str) -> bool:
+        return symbol_id in self._own
+
+    def read(self, ids: Iterable[str], fits: Fits, links_into: Callable[[list[str]], Iterable[Dependent]]) -> None:
+        """Read who depends on ``ids``: ``links_into`` gives the stored links. ``run`` holds the calls of all methods of a G,
+        ``fit`` the methods that fit it, which a place that asks for the same depends on."""
+        ids = [i for i in dict.fromkeys(ids) if i not in self]
+        self._own.update((i, []) for i in ids)
+        group, run, asks, sure = groups_through(ids, fits)
+        new: set[tuple[str, str]] = set()
+        for kind, found in (("run", run), ("fit", asks)):
+            for g, methods in found.items():
+                if (kind, g) not in self._shared:
+                    self._shared[kind, g] = []
+                    new.add((kind, g))
+                for method in methods:
+                    self._shares.setdefault(method, []).append((kind, g))
+        group = {method: g for method, g in group.items() if ("run", g) in new}
+        links = list(links_into(list(dict.fromkeys([*ids, *group, *(g for g in asks if ("fit", g) in new)]))))
+        fitting = {row["id"] for row in links if row["via"] == EdgeType.IMPLEMENTS}
+        places = fits.marks(fitting) if fitting else {}
+        wanted = set(ids)
+        for row in links:
+            target = row["target_id"]
+            if row["via"] == EdgeType.IMPLEMENTS:
+                if row["id"] in places:  # one place that asks for the same as another does not depend on it
+                    continue
+                if ("fit", target) in new:
+                    self._shared["fit", target].append(row)
+            elif row["via"] in _PASSED_ON and target in group:
+                may: Dependent = {**row, "confidence": min(row["confidence"], sure[group[target]]), "through": target}
+                self._shared["run", group[target]].append(may)
+            if target in wanted:
+                self._own[target].append(row)
+
+    def into(self, ids: Iterable[str], *, once: bool = False) -> Iterator[Dependent]:
+        """The rows of ``ids``, each with one of them as ``target_id``. ``once``: what several of them share comes for the
+        first of these only, which is enough for a walk that asks for the surest first."""
+        given: set[tuple[str, str]] = set()
+        for symbol_id in ids:
+            yield from self._own[symbol_id]
+            for key in self._shares.get(symbol_id, ()):
+                if key not in given:
+                    for row in self._shared[key]:
+                        yield {**row, "target_id": symbol_id}
+                    if once:
+                        given.add(key)
+
+
+class StoredFits:
+    """:class:`Fits` of the database."""
+
+    def __init__(self, adapter: KuzuAdapter) -> None:
+        self._query = adapter.query
+
+    def marks(self, ids: Collection[str]) -> dict[str, str]:
+        """See :meth:`Fits.marks`."""
+        rows = self._query("MATCH (n:CodeNode) WHERE n.id IN $ids RETURN n.id, n.metadata", {"ids": list(ids)})
+        return {i: mark for i, metadata in rows if (mark := _mark(metadata))}
+
+    def implements(self, ids: Collection[str], *, into: bool) -> list[Fit]:
+        """See :meth:`Fits.implements`."""
+        rows = self._query(  # asking the database for the mark (CONTAINS) made this query three times as slow
+            f"MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE {'b' if into else 'a'}.id IN $ids "
+            "AND r.type = 'IMPLEMENTS' RETURN a.id, b.id, a.metadata, b.metadata, r.confidence",
+            {"ids": list(ids)},
+        )
+        return [Fit(a, b, _mark(of_a) is not None, sure if sure is not None else MAY_RUN) for a, b, of_a, of_b, sure in rows if _mark(of_b)]
+
+
+def _mark(metadata: str | None) -> str | None:
+    """The mark in a node's metadata, which the database holds as JSON text."""
+    return json.loads(metadata).get(DISPATCHES) if metadata and DISPATCHES in metadata else None
+
+
+class HeldFits:
+    """:class:`Fits` of links in memory: every mark, and the IMPLEMENTS links as (source, target, confidence)."""
+
+    def __init__(self, marks: dict[str, str], links: Iterable[tuple[str, str, float | None]]) -> None:
+        self._marks = marks
+        self._out: dict[str, list[Fit]] = {}
+        self._into: dict[str, list[Fit]] = {}
+        for a, b, sure in links if marks else ():
+            if b in marks:
+                fit = Fit(a, b, a in marks, sure if sure is not None else MAY_RUN)
+                self._out.setdefault(a, []).append(fit)
+                self._into.setdefault(b, []).append(fit)
+
+    @classmethod
+    def of(cls, graph: KnowledgeGraph) -> HeldFits:
+        """Those of a graph."""
+        marks = {n.id: mark for n in graph.iter_nodes() if (mark := (n.metadata or {}).get(DISPATCHES))}
+        return cls(marks, ((e.source_id, e.target_id, e.confidence) for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS)))
+
+    def marks(self, ids: Collection[str]) -> dict[str, str]:
+        """See :meth:`Fits.marks`."""
+        return {i: self._marks[i] for i in ids if i in self._marks}
+
+    def implements(self, ids: Collection[str], *, into: bool) -> list[Fit]:
+        """See :meth:`Fits.implements`."""
+        held = self._into if into else self._out
+        return [fit for i in ids for fit in held.get(i, ())]

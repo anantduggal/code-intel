@@ -24,7 +24,10 @@ for the verdict:
 A symbol is confirmed dead only when every gate came back empty:
 - no call from live code;
 - no string in live code that is its path (`"shop.cart.total"`), Python;
-- no read of its name in live code outside its own definition;
+- no read of its name in live code outside its own definition, in Python, TypeScript and JavaScript: a function that
+  is passed on, put in an object, exported by name or written as a tag, and a member of that name of any object
+  (`module.total`). A default export is used when another file imports the module's default, under any name. A
+  function's own variable of the same name is another thing;
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
   decorators, protocol and dunder methods, configured whitelists.
 
@@ -36,8 +39,8 @@ code. Three cases:
   shop/legacy.py:6)", or "its class SegmentSuite is dead, so it cannot run (its name is read at ...)".
 
 Deleted alone, an unreachable symbol would leave a dangling name in that code. Delete the confirmed tier first, and
-the next run lists what the deletion orphaned. For a language whose name reads are not collected yet, the evidence
-says so instead of claiming zero reads.
+the next run lists what the deletion orphaned. For the other languages, whose name reads are not collected
+yet, the evidence says so instead of claiming zero reads.
 
 **Unused imports** (Python) are listed with kind `Import`. An import is unused when both hold:
 - the file never reads the name it binds;

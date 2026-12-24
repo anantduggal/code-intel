@@ -26,6 +26,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from code_intel.repo_top import git_env
 from pipeline.file_state import FileState, file_state, stamp
 from pipeline.source import read_source
 
@@ -194,7 +195,7 @@ def _said_ignored(top: str | None, base: str, paths: set[str]) -> set[str]:
     """Those of *paths*, files of the repository at *top*, that git does not say it holds or would take: all of them
     when it gives no answer. None where there is no repository (*top* None). In a *base* that is itself ignored git
     calls every file so, and those in it do not count: whoever names that folder wants it read."""
-    env = _git_env()
+    env = git_env()
     if top is None:
         if "GIT_DIR" not in os.environ:
             return set()
@@ -229,12 +230,6 @@ def _repository(folder: str) -> str | None:
     return next((at for at in (folder, *map(str, Path(folder).parents)) if os.path.lexists(os.path.join(at, ".git"))), None)
 
 
-def _git_env() -> dict[str, str]:
-    """The environment without what git sets for a hook: which repository it runs for, and how to read names."""
-    place = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX")
-    return {k: v for k, v in os.environ.items() if k not in place and not k.endswith("_PATHSPECS")}
-
-
 def _same_file(a: str, b: str) -> bool:
     try:
         return os.path.samefile(a, b)
@@ -259,7 +254,7 @@ def _is_under(path: str, folder: str) -> bool:
 def _top(root: str) -> str:
     """The repository's own root: *root* may be a folder of it, which may link to the folders beside it."""
     try:
-        res = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, env=_git_env(), capture_output=True, text=True, check=False)
+        res = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, env=git_env(), capture_output=True, text=True, check=False)
     except OSError:
         return root  # no git: the folder is all there is
     return res.stdout.removesuffix("\n") if res.returncode == 0 and res.stdout.strip() else root
@@ -302,46 +297,49 @@ def _ls_files(root: Path, *options: str) -> list[str]:
     return [os.fsdecode(f) for f in result.stdout.split(b"\0") if f]
 
 
-def _not_held(root: Path, others: list[str] | None = None) -> tuple[list[str], set[str]]:
-    """Keep neither optional list if git refuses either one, as it does with core.bare."""
-    try:
-        if others is None:
-            others = _ls_files(root, "--others", "--exclude-standard")
-        return others, set(_ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory"))
-    except subprocess.CalledProcessError as exc:
-        if _repository(os.path.realpath(root)):  # a review can supply a list of files outside a checkout
-            logger.warning("Files that git does not hold in %s are not known: %s", root, os.fsdecode(exc.stderr).strip())
-        return [], set()
-
-
-def _tracked(root: Path) -> tuple[list[str], list[str], set[str]]:
-    """Read index entries and other files together. Keep ignored directories closed in their own listing."""
+def _source_files(root: Path) -> list[str]:
+    """What a build reads: every file that git holds, and every new one that it does not ignore, whether or not anybody has
+    added it yet. Another repository that lies in the folder is one entry to git, ending in "/", and is not read. Nor is a new
+    file whose name is no text (Linux allows any bytes), since the graph stores names as text."""
     try:
         entries = _ls_files(root, "-t", "--cached", "--others", "--exclude-standard")
-    except subprocess.CalledProcessError:
-        # Retry separately. The index is required even where git refuses to list other files.
-        return _ls_files(root), *_not_held(root)
-    tracked: list[str] = []
-    others: list[str] = []
-    for entry in entries:
-        # '?' alone marks untracked files, including names beginning with a question mark.
-        (others if entry.startswith("? ") else tracked).append(entry[2:])
-    return tracked, *_not_held(root, others)
+    except subprocess.CalledProcessError as exc:  # git refuses to look at the disk, as with core.bare: the index still answers
+        names = _ls_files(root)
+        _say_not_known(root, os.fsdecode(exc.stderr).strip())
+        return names
+    # '?' marks the new ones; dict, for a file in conflict has an entry for each side
+    names = {entry[2:]: entry.startswith("?") for entry in entries}
+    return [name for name, new in names.items() if not name.endswith("/") and not (new and printable(name) != name)]
+
+
+def _ignored_files(root: Path) -> set[str]:
+    """Those that git ignores, a folder ignored as a whole as one entry; none is known where git refuses to look for them."""
+    try:
+        return set(_ls_files(root, "--others", "--ignored", "--exclude-standard", "--directory"))
+    except subprocess.CalledProcessError as exc:
+        if _repository(os.path.realpath(root)):  # a review can supply a list of files outside a checkout
+            _say_not_known(root, os.fsdecode(exc.stderr).strip())
+        return set()
+
+
+@lru_cache(maxsize=128)  # several stages ask, and it is said once
+def _say_not_known(root: Path, why: str) -> None:
+    logger.warning("Files that git does not hold in %s are not known: %s", root, why)
 
 
 def tracked_files(root: Path) -> list[str]:
-    """All files tracked by git under *root* (one ``git ls-files -z``), without those :func:`leads_out` names."""
-    names = _ls_files(root)
+    """All files of the repository under *root* (:func:`_source_files`), without those :func:`leads_out` names."""
+    names = _source_files(root)
     led = _followed(root, names)
     return [f for f in names if f not in led or not led[f][1]]
 
 
 def held(root: Path, names: Iterable[str]) -> list[str]:
-    """Those of *names*, paths under *root* found by a look at the disk, that git holds: a build takes source only from
-    those. In a folder without a repository nobody can say, and all count that no link takes out of it."""
+    """Those of *names*, paths under *root* found by a look at the disk, that are the repository's: a build takes source only
+    from those. In a folder without a repository nobody can say, and all count that no link takes out of it."""
     names = list(names)
     try:
-        listed = set(_ls_files(root))
+        listed = set(_source_files(root))
     except (OSError, subprocess.CalledProcessError):
         listed = set() if _repository(os.path.realpath(root)) else set(names)
     names = [n for n in names if n in listed]
@@ -357,7 +355,7 @@ def left_out(roots: Iterable[Path | None], verbose: bool = False, refused: Itera
     rest = list(refused)
     for root in present:
         try:
-            out = leads_out(root, _ls_files(root))
+            out = leads_out(root, _source_files(root))
         except (OSError, subprocess.CalledProcessError):
             out = []  # not a git repository: the walk of it says so
         out += sorted({p.relative_to(root).as_posix() for p in rest if p.is_relative_to(root)}.difference(out))
@@ -384,7 +382,7 @@ class Scanner:
     def __init__(self) -> None:
         self._cache: dict[Path, list[str]] = {}
         self._led: dict[Path, dict[str, tuple[str, bool]]] = {}
-        self._not_held: dict[Path, tuple[list[str], set[str]]] = {}
+        self._ignored: dict[Path, set[str]] = {}
         self._states: dict[Path, FileState | None] = {}
         self._stamps: dict[Path, tuple[int, int, int, int] | None] = {}  # of the files in _states, taken just before
 
@@ -392,8 +390,7 @@ class Scanner:
         """Tracked files under *root* that no link takes out. Later calls reuse the lists."""
         key = root.resolve()
         if key not in self._cache:
-            names, others, ignored = _tracked(key)
-            self._not_held[key] = others, ignored
+            names = _source_files(key)
             led = _followed(key, names)
             self._led[root] = led
             self._cache[key] = [f for f in names if f not in led or not led[f][1]]
@@ -413,23 +410,13 @@ class Scanner:
             led[name] = target, bool(leads_out(root, [name]))
         return led[name][1]
 
-    def untracked(self, root: Path) -> list[str]:
-        """Files under *root* that git does not track: no source file, but a stage may read one (a new
-        ``pyproject.toml``). A folder that git ignores as a whole is one entry, ending in ``/``."""
-        others, ignored = self._beside(root)
-        return others + sorted(ignored)
-
     def ignored(self, root: Path) -> set[str]:
-        """Those that git ignores."""
-        return self._beside(root)[1]
-
-    def _beside(self, root: Path) -> tuple[list[str], set[str]]:
+        """Files under *root* that git ignores: no source file, but a stage may read one (a generated ``pyproject.toml``). A
+        folder that git ignores as a whole is one entry, ending in ``/``."""
         key = root.resolve()
-        if key not in self._cache:
-            self.files(root)
-        if key not in self._not_held:  # review.snapshot supplied only the tracked names
-            self._not_held[key] = _not_held(key)
-        return self._not_held[key]
+        if key not in self._ignored:
+            self._ignored[key] = _ignored_files(key)
+        return self._ignored[key]
 
     def state(self, path: Path, stored: FileState | None = None) -> FileState | None:
         """``path``'s state (:func:`pipeline.file_state.file_state`) when the build first asked, before it parsed the

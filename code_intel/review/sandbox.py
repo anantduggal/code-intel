@@ -25,10 +25,11 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
+from typing import IO, BinaryIO
 
 from code_intel.advanced.gitutil import git_env
-from code_intel.review.sources import WORKTREE
+from code_intel.review.snapshot import hidden_files
+from code_intel.review.sources import WORKTREE, stored
 
 if os.name == "posix":
     import pwd
@@ -258,6 +259,7 @@ class _Source:
             raise Unavailable("the working copy needs a Unix host and a tree within the file limit")
         total = 0
         links = {}
+        hidden = hidden_files(self.repo)
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         root = os.open(self.repo, flags)
         try:
@@ -279,25 +281,35 @@ class _Source:
                             continue
                         if not stat.S_ISREG(mode):
                             raise Unavailable("the working copy needs regular files")
+                        if path in hidden:  # what a test prints is read by the model
+                            held = stored(self.repo, path)
+                            if held is None or total + len(held) > _MAX_INPUT:
+                                raise Unavailable("the working copy needs what git holds of each file, within the test input budget")
+                            total += len(held)
+                            self._add(tar, path, mode, io.BytesIO(held), len(held))
+                            continue
                         fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
                         src = handles.enter_context(os.fdopen(fd, "rb"))
                         before = os.fstat(fd)
                         total += before.st_size
                         if not stat.S_ISREG(before.st_mode) or total > _MAX_INPUT:
                             raise Unavailable("the working copy needs regular files within the test input budget")
-                        info = tarfile.TarInfo(path)
-                        info.size, info.mode = before.st_size, before.st_mode & 0o777
-                        tar.addfile(info, src)
+                        self._add(tar, path, before.st_mode, src, before.st_size)
                         after = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
                         if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
                             raise Unavailable("the working copy changed while preparing tests")
-                        self.files[path] = (tar.offset - ((info.size + 511) // 512) * 512, info.size)
                 self.offset = tar.offset
             regular = sorted(self.files)
             for path, target in links.items():
                 self._link(path, target, regular)
         finally:
             os.close(root)
+
+    def _add(self, tar: tarfile.TarFile, path: str, mode: int, src: IO[bytes], size: int) -> None:
+        info = tarfile.TarInfo(path)
+        info.size, info.mode = size, mode & 0o777
+        tar.addfile(info, src)
+        self.files[path] = (tar.offset - ((size + 511) // 512) * 512, size)
 
     def _link(self, path: str, target: str, regular: list[str]) -> None:
         if _internal(path, target, regular):

@@ -17,9 +17,10 @@ from typing import Any
 
 from code_intel.advanced.resolve import NodeInfo
 from code_intel.advanced.tests_for import file_id, is_fixture, is_rust_test, is_test_case
+from code_intel.dispatch import StoredFits, called_through
 from code_intel.mcp.formatting import qualified_name_of, stable_key
 from code_intel.mcp.serving import DECORATORS, METADATA, ServingGraph
-from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _seed_members, callees_by_depth, surest_first
+from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _seed_members, callees_by_depth, surest_first, through_text
 from search.symbols import looks_like_test_path
 from search.text_repr import resolve_source_path
 
@@ -64,6 +65,7 @@ def _more_callers_beyond(adapter: Any, frontier: list[str], seen: set[str]) -> b
         return False
     if isinstance(adapter, ServingGraph):
         return adapter.more_callers(frontier, seen)
+    frontier = [*frontier, *called_through(frontier, StoredFits(adapter))]
     rows = adapter.query(
         "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE t.id IN $ids AND r.type = 'CALLS' RETURN DISTINCT c.id",
         {"ids": frontier},
@@ -85,6 +87,7 @@ def _by_file(symbols: list[dict[str, Any]], cases: set[str] | None = None) -> li
                 continue
             direct = "direct caller" if s["via"] == "CALLS" else "uses it directly"
             how = direct if s["depth"] == 1 else f"{s['depth']} hops"
+            how += f", {through_text(s['through'])}" if "through" in s else ""
             line = f":{s['start_line']}" if s["start_line"] is not None else ""
             helper = ", no test itself" if cases is not None and s["id"] not in cases else ""
             lines.append(f"- `{qualified_name_of(s['id'], s['name'])}`{line} -- {_TIER_WORDS[s['tier']]} ({how}{helper})")
@@ -202,11 +205,14 @@ def format_callees(
         parts.append("Calls through dynamic dispatch, callbacks, strings or code outside this index are not seen.")
         return "\n".join(parts)
     per_depth = ", ".join(f"{sum(c['depth'] == d for c in found)} at depth {d}" for d in range(1, depth + 1))
-    parts.append(f"## `{target}` [{loc}] calls {_n(len(found), 'symbol')} within {depth} calls ({per_depth})\n")
+    possible = sum(c["possible"] for c in found)
+    more = f" and may run {possible} more" if possible else ""
+    parts.append(f"## `{target}` [{loc}] calls {_n(len(found) - possible, 'symbol')}{more} within {depth} calls ({per_depth})\n")
     cache: dict[str, list[str]] = {}
     for c in found[:_CALLEES_SHOWN]:
         line = f":{c['start_line']}" if c["start_line"] is not None else ""
-        parts.append(f"- depth {c['depth']}: `{qualified_name_of(c['id'], c['name'])}` {c['file_path']}{line}")
+        doubt = f" (possible{', ' + through_text(c['through']) if 'through' in c else ''})" if c["possible"] else ""
+        parts.append(f"- depth {c['depth']}: `{qualified_name_of(c['id'], c['name'])}` {c['file_path']}{line}{doubt}")
         parts += [f"    | {code}" for code in _code_lines(roots or {}, c["file_path"] or "", c["start_line"], cache)]
     if len(found) > _CALLEES_SHOWN:
         parts.append(f"\n+{len(found) - _CALLEES_SHOWN} more callees: a smaller max_depth, or impact on one of them.")

@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from click.testing import CliRunner
 
 from code_intel import cli
 from code_intel.constants import EdgeType
-from code_intel.freshness import refresh
+from code_intel.freshness import current, refresh
 from code_intel.freshness.revisions import RevisionStore
 from code_intel.tests.conftest import GitRepo
 from code_intel.tests.differential import build, load, load_search, stored_db_diff
@@ -92,7 +93,7 @@ def test_a_new_head_with_the_same_files_can_change_coupling(tmp_path: Path, monk
     repo.git("update-ref", "HEAD", before, after)
 
     # Advance HEAD exactly once, just after comparing a saved candidate or reading the staged history.
-    module, name = (refresh, "source_states") if during == "selection" else (coupling, "_parse_git_log")
+    module, name = (current, "source_states") if during == "selection" else (coupling, "_parse_git_log")
     read = getattr(module, name)
 
     def advance(*args, **kwargs):
@@ -169,9 +170,9 @@ def test_a_failed_status_prevents_reuse_but_does_not_diagnose_a_broken_branch(tm
 
     monkeypatch.setattr(subprocess, "run", refuse_status)
     assert "Nothing changed" not in build(repo.path, db, incremental=True)
-    current = store.current()
-    assert current and current != previous
-    manifest = BuildManifest.load(current.path)
+    published = store.current()
+    assert published and published != previous
+    manifest = BuildManifest.load(published.path)
     assert manifest and manifest.be_commit_sha == repo.head() and manifest.inputs_digest is None
 
 
@@ -217,31 +218,25 @@ def test_tagged_paths_and_a_refused_ignored_listing(
     repo.write("dir/file.py", "z = 3\n")
     repo.write(".git/info/exclude", "dir/\n")
     scanner = scan.Scanner()
-    assert scanner.files(repo.path) == ["? tracked.py"]
-    assert scanner.untracked(repo.path) == ["H other.py", "dir/"]
+    assert sorted(scanner.files(repo.path)) == ["? tracked.py", "H other.py"]
     assert scanner.ignored(repo.path) == {"dir/"}
 
     listing = scan._ls_files
 
-    def refuse_ignored(root: Path, *options: str) -> list[str]:
-        if "--ignored" in options:
-            raise subprocess.CalledProcessError(1, "git", stderr=b"ignored listing refused")
-        return listing(root, *options)
+    def refuse(option: str) -> Callable[..., list[str]]:
+        def answer(root: Path, *options: str) -> list[str]:
+            if option in options:
+                raise subprocess.CalledProcessError(1, "git", stderr=f"{option} refused".encode())
+            return listing(root, *options)
 
-    monkeypatch.setattr(scan, "_ls_files", refuse_ignored)
+        return answer
+
+    monkeypatch.setattr(scan, "_ls_files", refuse("--ignored"))
     scanner = scan.Scanner()
-    assert scanner.files(repo.path) == ["? tracked.py"]
-    assert scanner.untracked(repo.path) == [] and scanner.ignored(repo.path) == set()
-    assert "ignored listing refused" in caplog.text
+    assert sorted(scanner.files(repo.path)) == ["? tracked.py", "H other.py"] and scanner.ignored(repo.path) == set()
+    assert "--ignored refused" in caplog.text
 
-    def refuse_combined(root: Path, *options: str) -> list[str]:
-        if "--cached" in options and "--others" in options:
-            raise subprocess.CalledProcessError(1, "git", stderr=b"combined listing refused")
-        return listing(root, *options)
-
-    monkeypatch.setattr(scan, "_ls_files", refuse_combined)
+    monkeypatch.setattr(scan, "_ls_files", refuse("--cached"))
     scanner = scan.Scanner()
-    assert scanner.files(repo.path) == ["? tracked.py"]
-    assert scanner.untracked(repo.path) == ["H other.py", "dir/"]
-    assert scanner.ignored(repo.path) == {"dir/"}
-    assert "combined listing refused" not in caplog.text
+    assert scanner.files(repo.path) == ["? tracked.py"] and scanner.ignored(repo.path) == {"dir/"}
+    assert "--cached refused" in caplog.text

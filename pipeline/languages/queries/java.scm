@@ -1,4 +1,4 @@
-; code-intel's own Java captures (MIT, part of code-intel). Used with java-tags.scm, which covers classes,
+; code-intel's own Java captures (part of code-intel). Used with java-tags.scm, which covers classes,
 ; interfaces and methods; these add the declarations it leaves out.
 
 (package_declaration (_) @package.name)

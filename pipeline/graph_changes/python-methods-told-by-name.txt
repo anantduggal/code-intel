@@ -1,0 +1,2 @@
+A Python method that gives its own object a name as text, self.call_method("_render"), has a REFERENCES link of 0.6, call_type "named", to
+the method of that name, or to the function of the file when the class has none. Dead code follows it.
