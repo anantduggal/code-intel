@@ -149,7 +149,7 @@ class RawCall:
     call_at: tuple[int, int] | None = None  # Where the call's name is written, the column in characters; None where none is
     set_anew: bool = False  # The receiver is a parameter with a written type that the function sets to another value, too
     sets: str | None = None  # What the place sets the attribute to, as it is written (``cart.size = 4``, ``+= 1``)
-    only_sets: bool = False  # ... and it takes no value there: a field's link, or a use of what a module holds (``lib.LIMIT = 9``)
+    only_sets: bool = False  # ... and it takes no value there: a field's link, the setter or deleter of a property, or a use of what a module holds (``lib.LIMIT = 9``)
     as_base: bool = False  # The name is read as what a class is based on
     read_in: str | None = None  # For a name in the decorators or the header of the caller, or in the value of a constant: whose names it is read with
     guarded: bool = False  # ``receiver_hint`` is what a guard around the call says (``isinstance``)
@@ -244,7 +244,7 @@ def trace_calls(
                 if edge is not None and call.one_of:
                     edge = replace(edge, confidence=min(edge.confidence, MAY_RUN))
                 if edge is not None and call.as_value:
-                    return _as_reference(edge, graph, only_sets=call.only_sets, on_class=_on_class_object(call, classes), as_base=call.as_base)
+                    return _as_reference(edge, graph, only_sets=call.only_sets, on_class=functools.partial(_on_class_object, call, classes), as_base=call.as_base)
                 return edge
 
             classes.beside = set()
@@ -646,7 +646,7 @@ def _checked(
                 meta["dispatch_from"] = f"{path}:{qualified.rpartition('.')[0]}:{NodeKind.CLASS}"
             edge = Edge(source_id=call.caller_node_id, target_id=target, type=EdgeType.CALLS, confidence=confidence, metadata=meta)
             if call.as_value:
-                edge = _as_reference(edge, graph, only_sets=call.only_sets, on_class=_on_class_object(call, classes), as_base=call.as_base)
+                edge = _as_reference(edge, graph, only_sets=call.only_sets, on_class=functools.partial(_on_class_object, call, classes), as_base=call.as_base)
         elif edge.metadata is not None:
             edge = replace(edge, confidence=confidence, metadata={**edge.metadata, "resolution_tier": CHECKER})
         if edge is not None:
@@ -680,31 +680,34 @@ def _set_own(call: RawCall, graph: KnowledgeGraph, setters: FieldLinks) -> None:
 
 
 def _as_reference(
-    edge: Edge, graph: KnowledgeGraph, only_sets: bool = False, on_class: bool = False, as_base: bool = False,
+    edge: Edge, graph: KnowledgeGraph, only_sets: bool = False, on_class: Callable[[], bool] = lambda: False, as_base: bool = False,
 ) -> Edge | None:
     """A name that is read without being called, resolved as a call to it would be, with the call's metadata (``call_line``
     is where it stands): a ``REFERENCES`` edge to the function, method, class or constant. A property read through an instance runs
     its getter: a ``CALLS`` edge of call type ``property`` that keeps ``dispatch_from``, so it reaches the getter's overrides as a
-    method call reaches a method's; *on_class* (``Box.size``, ``cls.size``) gives the property object, which runs nothing. *only_sets*
-    (``lib.LIMIT = 9``): only what a module holds. *as_base*, no class: ``EXTENDS`` says that. Never by a fuzzy match on the name alone (``global_fuzzy``), and never to the scope
+    method call reaches a method's; *on_class* (``Box.size``, ``cls.size``) gives the property object, which runs nothing: a value used, as any
+    other. *only_sets*: what a module holds (``lib.LIMIT = 9``), or the property that such a write runs, its setter or deleter, or the error that it has none. *as_base*, no class: ``EXTENDS`` says that. Never by a fuzzy match on the name alone (``global_fuzzy``), and never to the scope
     itself."""
     meta = edge.metadata or {}
     if _is_fuzzy(edge) or edge.source_id == edge.target_id:
         return None
     if meta.get("call_type") in ("path", "named"):
         return edge
-    kind = edge.target_id.rpartition(":")[2]
-    if kind not in _USED or (only_sets and kind == NodeKind.METHOD) or (as_base and kind == NodeKind.CLASS):
+    kind, named = edge.target_id.rpartition(":")[2], graph.get_node(edge.target_id)
+    is_property = _is_property(named)
+    if kind not in _USED or (only_sets and kind == NodeKind.METHOD and not is_property) or (as_base and kind == NodeKind.CLASS):
         return None
     kept = {k: v for k, v in meta.items() if k != "arg_count"}
-    if _is_property(graph.get_node(edge.target_id)):
-        if on_class:
+    if is_property:
+        if only_sets and _keeps_what_is_set(named):
             return None
-        # ``dispatch_from`` stays: a read through a base type reaches every override, as a method call does.
-        return Edge(source_id=edge.source_id, target_id=edge.target_id, type=EdgeType.CALLS,
-                    confidence=edge.confidence, metadata=kept | {"call_type": "property"})
-    for mark in ("dispatch_from", _DISPATCH_IF):
-        kept.pop(mark, None)
+        if not on_class():  # ``dispatch_from`` stays: a read through a base type reaches every override, as a method call does.
+            return Edge(source_id=edge.source_id, target_id=edge.target_id, type=EdgeType.CALLS,
+                        confidence=edge.confidence, metadata=kept | {"call_type": "property"})
+        kept.pop(_DISPATCH_IF, None)  # and ``k.size`` of a ``k: type[Box]`` every override as well: k may be a class below
+    else:
+        for mark in ("dispatch_from", _DISPATCH_IF):
+            kept.pop(mark, None)
     return Edge(source_id=edge.source_id, target_id=edge.target_id, type=EdgeType.REFERENCES,
                 confidence=edge.confidence, metadata=kept)
 
@@ -730,8 +733,10 @@ class _Found(list[RawCall]):
 
 def _on_class_object(call: RawCall, classes: _ClassResolver) -> bool:
     """Whether *call* names an attribute of a class object itself (``Box.size``, ``cls.size``), not of an instance."""
-    if call.call_type != "attribute" or call.receiver_hint is not None:
+    if call.call_type != "attribute":
         return False
+    if (hint := call.receiver_hint) is not None:
+        return classes.is_class_object(hint, call.caller_file, call.enclosing_class_id, call.scope_hints)
     receiver = call.receiver or ""
     if receiver == "cls" and call.enclosing_class_id:
         return True
@@ -743,6 +748,12 @@ def _is_property(node: Node | None) -> bool:
     getter, setter or deleter."""
     decorators = (node.decorators or ()) if node is not None else ()
     return any(d.lstrip("@").split("(")[0].rsplit(".", 1)[-1] in _PROPERTY_DECORATORS for d in decorators)
+
+
+def _keeps_what_is_set(prop: Node | None) -> bool:
+    """A ``cached_property``: a write puts the value beside it and runs nothing (the documentation of ``functools``)."""
+    decorators = (prop.decorators or ()) if prop is not None else ()
+    return any(d.lstrip("@").split("(")[0].rsplit(".", 1)[-1] == "cached_property" for d in decorators)
 
 
 def _add_constructor_inits(graph: KnowledgeGraph, classes: _ClassResolver) -> int:
@@ -781,6 +792,7 @@ def _add_override_dispatch(
 ) -> int:
     """A call bound to ``B.m`` on a receiver whose type is declared as C (``self`` in C, ``x: C``) also reaches
     every in-repo override of ``m`` in C's descendants: one ``override_dispatch`` CALLS edge each (confidence 0.6).
+    A property that is used on a class (``k: type[C]``) reaches them the same way, as the ``REFERENCES`` edge that it is.
     So does a ``self.m()`` that nothing in C or its bases answers (``open_self_calls``): it runs a descendant's ``m``, or
     builds the class an attribute ``m`` holds.
 
@@ -810,7 +822,7 @@ def _add_override_dispatch(
         return descendants[class_id]
 
     added: list[Edge] = []
-    direct = graph.get_edges(edge_type=EdgeType.CALLS)
+    direct = [e for kind in (EdgeType.CALLS, EdgeType.REFERENCES) for e in graph.get_edges(edge_type=kind)]
     # with the place: two calls on one line are two, and a call that leads to an override by itself needs no second link to it
     seen_edges: set[tuple[str, str, int, tuple[int, ...]]] = {
         (e.source_id, e.target_id, e.metadata["call_line"], tuple(e.metadata.get("call_at") or ()))
@@ -818,7 +830,7 @@ def _add_override_dispatch(
         if e.metadata and e.metadata.get("call_line")
     }
 
-    def reach(caller: str, target: str, origin: str, meta: dict[str, Any]) -> None:
+    def reach(caller: str, target: str, origin: str, meta: dict[str, Any], kind: EdgeType = EdgeType.CALLS) -> None:
         name = target.rsplit(":", 2)[1].rsplit(".", 1)[-1]
         if name.startswith("__") and name.endswith("__") and name != "__call__":  # ``x()`` runs the subclass's, as ``x.m()`` does
             return
@@ -832,7 +844,7 @@ def _add_override_dispatch(
             extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target, derived=True)
             if len(places := meta.get("dispatch_places") or meta.get("places") or ()) > 1:  # a stored link: several calls
                 extra["places"] = [at[:2] for at in places]
-            added.append(Edge(source_id=caller, target_id=override, type=EdgeType.CALLS, confidence=MAY_RUN, metadata=extra))
+            added.append(Edge(source_id=caller, target_id=override, type=kind, confidence=MAY_RUN, metadata=extra))
 
     def has_its_own(class_id: str, member: str) -> bool:
         node = graph.get_node(class_id)
@@ -841,7 +853,7 @@ def _add_override_dispatch(
 
     for edge in direct:
         for call in dispatched_calls(edge.metadata or {}):
-            reach(edge.source_id, edge.target_id, call["dispatch_from"], dict(call))
+            reach(edge.source_id, edge.target_id, call["dispatch_from"], dict(call), edge.type)
     for file_node in graph.iter_nodes():
         for caller, target, origin, members, meta in (file_node.metadata or {}).get(_MADE_UNLESS, ()):
             if any(has_its_own(sub, member) for class_id, member in members for sub in below(class_id)):
@@ -4228,6 +4240,15 @@ class _ClassResolver:
         """The class ``receiver`` names when it is the class object itself (``Cart.empty()``, ``cart.Cart.empty()``):
         one defined in ``file_path`` or imported there. A subscript or call receiver is no class object."""
         return self._named_class(receiver, file_path) if all(p.isidentifier() for p in receiver.split(".")) else None
+
+    def is_class_object(self, hint: tuple[str, str], file_path: str, ctx_class: str | None, scope: dict[str, tuple[str, str]] | None) -> bool:
+        """Whether a value is a class, no object of it: ``k = Cart``, or one whose type is ``type[Cart]``."""
+        found = (scope or {}).get(hint[1], hint) if hint[0] == "name" else hint
+        if found[0] in ("classref", "local_class"):
+            return True
+        texts, _ = self.ways.answers(lambda: self._declared_text(found, file_path, ctx_class, scope, 0)[0])
+        members = [m for text in texts for m in (_union_members(_unwrap_optional(text)) if text else [""]) if m != "None"]
+        return bool(members) and all(map(_is_type_of, members))
 
     def _named_class(self, ann: str, file_path: str) -> str | None:
         """The class one (non-union) type text names: ``C``, ``mod.C``, ``Optional[C]``, ``C[X]``."""
