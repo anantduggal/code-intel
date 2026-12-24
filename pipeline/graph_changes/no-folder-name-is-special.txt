@@ -1,0 +1,2 @@
+TypeScript nodes carry no layer (L0 to L8) any more: it was read off the folder names of one project. A community keeps the
+folder names of its files, where a folder example/services was cut off before.

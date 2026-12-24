@@ -315,10 +315,7 @@ def community_id(member_ids: Iterable[str]) -> str:
     return f"community:{digest}:Community"
 
 
-def _label_community(
-    members: list[Node],
-    common_prefix: str = "example/services/",
-) -> str:
+def _label_community(members: list[Node]) -> str:
     """Derive a unique community label from directory + top symbols.
 
     Uses 2-level directory paths for specificity. When a label would collide
@@ -327,8 +324,6 @@ def _label_community(
     dir_counts: Counter[str] = Counter()
     for member in members:
         fp = member.file_path
-        if fp.startswith(common_prefix):
-            fp = fp[len(common_prefix) :]
         parts = [p for p in fp.split("/") if p]
         if len(parts) >= 3:
             directory = "/".join(parts[:2])
@@ -421,8 +416,6 @@ def _build_community_metadata(
     Includes top symbols, directories, decorator patterns, member count,
     intent from AGENTS.md, and directory concentration metric.
     """
-    common_prefix = "example/services/"
-
     # top_symbols: top 5 by in-degree within the call network
     if call_graph is not None and call_graph.vertex_ids:
         member_degrees: list[tuple[str, int]] = [(m.name, call_graph.in_degree.get(m.id, 0)) for m in members]
@@ -435,8 +428,6 @@ def _build_community_metadata(
     dir_counts: Counter[str] = Counter()
     for m in members:
         fp = m.file_path
-        if fp.startswith(common_prefix):
-            fp = fp[len(common_prefix) :]
         parts = [p for p in fp.split("/") if p]
         if len(parts) >= 3:
             directory = "/".join(parts[:2])
