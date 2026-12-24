@@ -53,6 +53,21 @@ FILES = {
     "lib/client.c": '#include "compat.h"\nvoid drop(char *s) { sdsfree(s); }\n',
     "src/sds.c": "void sdsfree(char *s) { (void)s; }\n",
     "src/server.c": "void sdsfree(char *s);\nvoid release(char *s) { sdsfree(s); }\n",
+    # a macro that is taken back: generated headers rename the functions of another header so, and then define their own
+    "gen/gen.h": '#define fetch fetch_orig\n#include "real.h"\n#undef fetch\nstatic inline int fetch(int v) { return v; }\n',
+    "gen/real.h": "int fetch(int v);\n",
+    "gen/use.c": '#include "gen.h"\nint used(int v) { return fetch(v); }\n',
+    "gen/own.c": """
+        static int low(int v) { return v; }
+        #define step(v) low(v)
+        int before(int v) { return step(v); }
+        #undef step
+        static int step(int v) { return v + 1; }
+        int after(int v) { return step(v); }
+    """,
+    "gen/maybe.h": "#define pick(v) (v)\n#ifdef _WIN32\n#undef pick\n#endif\n",
+    "gen/pick.c": "int pick(int v) { return v; }\n",
+    "gen/maybe.c": '#include "maybe.h"\nint chosen(int v) { return pick(v); }\n',
     "src/limits.h": "#define lock(l) ((void)(l))\n",
     "src/ltests.h": "#define lock(l) check(l)\nint check(int l);\n",
     "src/state.c": '#include "limits.h"\nvoid enter(int l) { lock(l); }\n',
@@ -193,6 +208,16 @@ def test_a_macro_the_calling_file_includes_comes_before_a_function_of_that_name(
     assert edges[("lib/client.c:drop", "lib/sds.c:hi_sdsfree")]["via_macro"] == "sdsfree"
     assert ("lib/client.c:drop", "src/sds.c:sdsfree") not in edges
     assert ("src/server.c:release", "src/sds.c:sdsfree") in edges
+
+
+def test_a_macro_that_is_taken_back_hides_no_function(calls) -> None:
+    assert {callee for caller, callee in calls if caller == "gen/use.c:used"} == {"gen/gen.h:fetch"}
+    assert {callee for caller, callee in calls if caller == "gen/own.c:before"} == {"gen/own.c:step!", "gen/own.c:low"}
+    assert {callee for caller, callee in calls if caller == "gen/own.c:after"} == {"gen/own.c:step"}
+
+
+def test_a_macro_that_is_taken_back_under_a_condition_may_still_be_there(calls) -> None:
+    assert {callee for caller, callee in calls if caller == "gen/maybe.c:chosen"} == {"gen/maybe.h:pick!"}
 
 
 def test_a_macro_in_a_header_the_caller_does_not_include_is_not_called(edges) -> None:
