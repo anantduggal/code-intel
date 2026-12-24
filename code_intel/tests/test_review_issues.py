@@ -515,6 +515,14 @@ def test_a_design_note_without_its_place_and_quote_in_the_change_is_a_counted_no
     assert any(n.startswith("design note not grounded (") and why in n for n in data["notes"])
 
 
+@pytest.mark.parametrize("line, text, kept", [(3, "raise", 1), (3, "rais", 0), (2, "raise", 0)])
+def test_a_design_note_may_quote_a_short_line_when_it_is_the_whole_line_it_cites(documented, model, line, text, kept):
+    documented.write("shop/cart.py", CART_HEAD.replace("return None", "raise"))
+    documented.commit("an empty cart is an error")
+    model["design"] = [NOTE | {"line": line, "text": text}]
+    assert json.loads(run(documented, "--docs-context", "--format", "json")[1])["stats"]["design"]["kept"] == kept
+
+
 def test_without_docs_context_no_design_is_asked_or_shown(documented, model):
     model["design"] = [NOTE]
     data = json.loads(run(documented, "--format", "json")[1])
