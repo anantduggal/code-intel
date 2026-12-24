@@ -230,6 +230,51 @@ def test_two_calls_in_one_line_stand_in_the_order_of_the_text(tmp_path: Path) ->
     assert steps(ask(tmp_path, "bells")) == ["ring", *names]
 
 
+def long(word: str, line: str) -> str:
+    """A body of some 4,000 characters: thirty of them are more than an answer has room for."""
+    return "".join(f"{line.format(word=word, i=i)}\n" for i in range(130))
+
+
+_TS, _PY = "  if ({word} > {i}) {word} -= {i};", "    if {word} > {i}: {word} -= {i}"
+#: More functions that speak of bells than an answer holds. The nearest calls what others implement, who say nothing of bells.
+BEHIND = {
+    "an_interface": (
+        {
+            "src/own.ts": 'import { held } from "./held";\n\nexport interface Bells { pick(to: number): number }\n'
+            f"export class First implements Bells {{\n  pick(to: number) {{\n{long('to', _TS)}  return to;\n  }}\n}}\n"
+            "export class Held implements Bells {\n  pick: typeof held = held\n}\n",
+            "src/held.ts": f"export function held(to: number) {{\n{long('to', _TS)}  return to;\n}}\n",
+            "src/bells.ts": 'import type { Bells } from "./own";\n\n'
+            "export function ring(bell: number, by: Bells) {\n  return by.pick(bell);\n}\n"
+            + "".join(f"export function bell{i}(bell: number) {{\n{long('bell', _TS)}  return bell;\n}}\n" for i in range(100)),
+        },
+        ["First.pick", "Held.pick", "held"],
+    ),
+    "a_base_class": (
+        {
+            "shop/own.py": "class Bells:\n    def pick(self, to):\n        raise NotImplementedError\n\n\n"
+            + "\n\n".join(
+                f"class {name}(Bells):\n    def pick(self, to):\n{long('to', f'    {_PY}')}        return to\n"
+                for name in ("First", "Last")
+            ),
+            "shop/__init__.py": "",
+            "shop/bells.py": "from shop.own import Bells\n\n\ndef ring(bell, by: Bells):\n    return by.pick(bell)\n\n\n"
+            + "\n\n".join(f"def bell{i}(bell):\n{long('bell', _PY)}    return bell\n" for i in range(100)),
+        },
+        ["First.pick", "Last.pick"],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", BEHIND)
+def test_what_a_call_through_an_interface_runs_stands_in_its_place(tmp_path: Path, name: str) -> None:
+    files, those = BEHIND[name]
+    build_graph(tmp_path, files)
+    told = steps(ask(tmp_path, "bells"))
+    at = told.index("ring")
+    assert told[at : at + 2 + len(those)] == ["ring", "Bells.pick", *those], told
+
+
 def test_the_command_that_leads_into_the_topic_comes_before_the_middle(tmp_path: Path) -> None:
     """``send`` says little of bells itself: of a long chain it was one of many that were only named."""
     files = {

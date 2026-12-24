@@ -33,6 +33,7 @@ from collections import Counter, defaultdict
 from pathlib import PurePosixPath
 
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.dispatch import OVERRIDES
 from code_intel.models import Edge, Node
 from pipeline.languages.cfamily_cond import DefaultBuild, MacroDef
 from pipeline.languages.cfamily_emit import _DEFINE_HEAD, ParsedFile, _core
@@ -393,7 +394,7 @@ class CallLinker:
     def dispatch(self, caller: str, override: Node, line: int, of: str) -> None:
         """The edge to an override a virtual call of ``of`` may reach (C++), marked with the method it overrides."""
         self.stats["dispatch"] += 1
-        self._edge(caller, override, "dispatch", line, {"dispatch_of": of})
+        self._edge(caller, override, "dispatch", line, {OVERRIDES: of})
 
     def _edge(self, caller: str, target: Node, rule: str, line: int, extra: dict) -> None:
         if (caller, target.id, line) in self._seen:
