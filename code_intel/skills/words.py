@@ -6,6 +6,7 @@ every word. So a file can be named for nothing, and none that has the word is le
 from __future__ import annotations
 
 import functools
+import os
 import re
 import time
 import unicodedata
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.db import GraphStore
-from code_intel.freshness.seen import named_as_before
+from code_intel.freshness.seen import differs_as_before
 from code_intel.skills import source
 from pipeline import file_state
 
@@ -72,20 +73,28 @@ def renew(store: GraphStore, places: Iterable[tuple[Path, Mounts]]) -> None:
     store.renew_words(rows, known.keys() - there)
 
 
-def has_all(store: GraphStore, places: Iterable[tuple[Path, Mounts]]) -> bool:
-    """Whether there is a row for each file that git lists now in these folders, and none besides."""
-    listed = {mounts.to_graph(name) for root, mounts in places for name in source.source_files(root)}
-    return listed == {path for (path,) in store.query("SELECT path FROM FileWords")}
+def _with_a_row(store: GraphStore, mounts: Mounts) -> list[str]:
+    """The files that the rows are of, by their paths under the folder of ``mounts``. Those of another repository can be among them."""
+    paths = store.query("SELECT path FROM FileWords ORDER BY path")
+    return [name for (path,) in paths if not (name := mounts.to_text(path)).startswith("/")]
+
+
+def differences(store: GraphStore, places: Iterable[tuple[Path, Mounts]]) -> dict[str, tuple[list[str], list[str]]]:
+    """By folder: the files that git lists there now and that have no row, and those that have one and that it does not list."""
+    found = dict[str, tuple[list[str], list[str]]]()
+    for root, mounts in places:
+        listed, known = set(source.source_files(root)), set(_with_a_row(store, mounts))
+        found[os.path.realpath(root)] = sorted(listed - known), sorted(known - listed)
+    return found
 
 
 def _files(store: GraphStore, root: Path, mounts: Mounts) -> Iterable[str]:
     """The files under ``root``, as `source.source_files` lists them: git is asked only where something moved since it said so."""
-    prefixes = named_as_before(store.path.parent, root)
-    if prefixes is None:
+    difference = differs_as_before(store.path.parent, root)
+    if difference is None:
         return source.source_files(root)
-    others = tuple({prefix for prefix in prefixes if prefix} - {prefix for prefix, _ in mounts.to_folder})
-    paths = (path for (path,) in store.query("SELECT path FROM FileWords ORDER BY path") if not (others and path.startswith(others)))
-    return [name for path in paths if not (name := mounts.to_text(path)).startswith("/")]
+    more, gone = difference
+    return {*_with_a_row(store, mounts), *more} - {*gone}
 
 
 def _rows_of(store: GraphStore) -> _Rows:

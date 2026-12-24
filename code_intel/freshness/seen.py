@@ -10,7 +10,7 @@ there now. A stamp as young as a clock can be coarse proves nothing by itself, s
 of such a place is noted too, and git has to list the very files that the comparison, or the build, went by.
 
 The same places decide which files git lists at all, docs and settings among them. So while they stand as noted, a question for a word
-takes the names from the graph's own directory of words (:func:`named_as_before`) and starts no git either.
+takes the names from the graph's own directory of words, with what git listed otherwise (:func:`differs_as_before`), and starts no git either.
 
 Every question comes through here first, so nothing here loads the build or the comparison.
 """
@@ -74,15 +74,15 @@ def what_is_left(graph: Path, repo: str | Path | None = None) -> dict[str, str] 
     return None
 
 
-def named_as_before(graph: Path, root: Path) -> list[str] | None:
-    """Where git would list in ``root`` the very files that the directory of words has beside the ``graph``: how the paths of each repository
-    begin there. None where that is not known, at this moment and by a look of its own: then git has to say it."""
+def differs_as_before(graph: Path, root: Path) -> tuple[list[str], list[str]] | None:
+    """By what git's list of the files under ``root`` differs from the directory of words beside the ``graph``: which it has more, and which it
+    lacks. None where that is not known, at this moment and by a look of its own: then git has to say it."""
     try:
         note = json.loads((graph / NOTE).read_bytes())
-        roots = note["directory"]
-        if roots is None or note["of"] != _of(graph) or os.path.realpath(root) not in roots.values():
+        if note["of"] != _of(graph):
             return None
-        return [*roots] if all(_as_noted(path, found) for path, found in note["disk"].items()) else None
+        more, gone = note["directory"][os.path.realpath(root)]
+        return (more, gone) if all(_as_noted(path, found) for path, found in note["disk"].items()) else None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
@@ -168,14 +168,14 @@ class Look:
         edited: Set[Path],
         others: Iterable[str] = (),
         counts: Callable[[str], bool] = lambda path: False,
-        directory: Callable[[], Mapping[str, Path] | None] = lambda: None,
+        directory: Callable[[], Mapping[str, tuple[list[str], list[str]]]] = dict,
     ) -> None:
         """Write beside the ``graph``, which is up to date, what makes it so: this look, if it still holds, and the files that the
         graph was made of, if they are as it ``read`` them, with the ``folders`` that no list of git's has. ``given``: see
         :func:`what_is_left`, None where the graph finds its project. ``left``: the edits that it lacks, with their places on the disk. ``went_by``: whether these folders are as the graph knows them and,
         unless that is ``certain``, whether git lists the files, and there are the settings and the commit, that it is up to date with. ``others``: files that the graph has nothing of,
-        and would have with other content: with what one has now, if it ``counts``. ``directory``: the repositories by the beginning of their
-        paths in the graph, if its directory of words has the very files that git lists now."""
+        and would have with other content: with what one has now, if it ``counts``. ``directory``: by repository, how git's list of its
+        files differs now from the graph's directory of words."""
         try:
             files = {
                 os.path.abspath(path): (_as_edited if path in edited else _as_read)(os.path.abspath(path), as_read(state))
@@ -200,7 +200,7 @@ class Look:
                 disk |= {path: again.disk[path] for path in self.indexes}
             if not went_by(certain):
                 return
-            named = {prefix: os.path.realpath(root) for prefix, root in (directory() or {}).items()} if self._is_alone() else {}
+            differs = directory() if self._is_alone() else {}
             if not all(_as_noted(path, found) for path, found in disk.items()):  # after all that was asked for the note
                 return
             made = {str(file): _identity(str(file)) for file in graph.iterdir() if not file.name.startswith(NOTE) and file.is_file()}
@@ -211,7 +211,7 @@ class Look:
                     "disk": disk,
                     "files": {**files, **made},
                     "left": dict(left),
-                    "directory": named or None,
+                    "directory": differs,
                 }
                 json.dump({**note, "around": self._around(), "indexes": [*self.indexes], "ignored": [*self.ignored]}, f)
             os.replace(f.name, graph / NOTE)

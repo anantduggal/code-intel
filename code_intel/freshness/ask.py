@@ -179,7 +179,7 @@ def _note(
     from code_intel.freshness.unreadable import place
     from code_intel.repo_config import ConfigError
     from code_intel.skills.sites import Mounts
-    from code_intel.skills.words import has_all
+    from code_intel.skills.words import differences
     from pipeline.fingerprint import BuildManifest
     from pipeline.languages.of_file import is_program
 
@@ -194,11 +194,11 @@ def _note(
             return certain or goes_by(manifest, names or manifest.listed, root, *_given(options))
         return False
 
-    def directory() -> dict[str, Path] | None:
+    def directory() -> dict[str, tuple[list[str], list[str]]]:
         with contextlib.suppress(UnreadableDatabase), contextlib.closing(GraphStore(graph / DATABASE)) as adapter:
             adapter.init_db(read_only=True)
-            return mounted if has_all(adapter, Mounts.by_root(mounted)) else None
-        return None  # a damaged one: who opens it for the answer says so
+            return differences(adapter, Mounts.by_root(mounted))
+        return {}  # a damaged one: who opens it for the answer says so
 
     with contextlib.suppress(ConfigError, RuntimeError, subprocess.SubprocessError):  # settings or a branch that broke just now
         mounted = repositories(root, *_given(options))

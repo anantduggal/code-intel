@@ -327,6 +327,11 @@ def told(repo: Repo) -> Repo:
     return repo
 
 
+def _has_another_repository(repo: Repo) -> bool:
+    """No look goes into one: there git is asked each time."""
+    return any(inside.parent != repo.path for inside in repo.path.rglob(".git"))
+
+
 @pytest.mark.parametrize("by", ["the server", "the command"])
 @pytest.mark.parametrize("change", SAYS)
 def test_a_question_for_a_word_starts_no_git_and_sees_each_change(
@@ -337,14 +342,38 @@ def test_a_question_for_a_word_starts_no_git_and_sees_each_change(
     build(told.path, told.path / ".code-intel/graph.db", incremental=False)
     ask = _asks(told, by)
     assert ask() == _say_it(told)
-    if "submodule" not in change and "any more" not in change:  # no look goes into another repository: there git is asked each time
+    if not _has_another_repository(told):
         with monkeypatch.context() as patch:
             _no_more_than_stamps(patch)
             again = ask()
         assert again == _say_it(told)
     comes(told)
     assert ask() == _say_it(told)
-    assert ask() == _say_it(told)
+    with monkeypatch.context() as patch:
+        if not _has_another_repository(told):
+            _no_more_than_stamps(patch)
+        again = ask()
+    assert again == _say_it(told)
+
+
+def test_a_folder_that_is_called_as_the_second_repository_is_in_the_graph_keeps_its_files(
+    told: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The graph has the files of ``--frontend`` below ``frontend/``, and the project can have such a folder of its own."""
+    web, db = Repo(told.path.parent / "web"), str(told.path / ".code-intel/graph.db")
+    web.write("a.ts", "export const price = 1\n")
+    web.write("own.md", "nothing\n")
+    web.commit("web")
+    for path in ("frontend/own.md", "frontend/more.md"):
+        told.write(path, "`rate`\n")
+    built = CliRunner().invoke(cli, ["build", "--repo", str(told.path), "--frontend", str(web.path), "--db", db])
+    assert built.exit_code == 0, built.output
+    ask = _asks(told, "the server")
+    assert ask() == _say_it(told) >= {"frontend/own.md", "frontend/more.md"}
+    with monkeypatch.context() as patch:
+        _no_more_than_stamps(patch)
+        again = ask()
+    assert again == _say_it(told)
 
 
 @pytest.mark.parametrize("by", ["the server", "the command"])
