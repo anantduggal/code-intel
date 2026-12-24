@@ -20,12 +20,13 @@ unknown means no edge).
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Collection
 from typing import Any
 
 from tree_sitter import Node as SyntaxNode
 
-_BARE_NAME = re.compile(r"(?<![\w.])[^\W\d]\w*")
+_BARE_NAME = re.compile(r"(?<![\w.])[^\W\d]\w*(?![\w\0])")  # none that has its place already (`read_at`)
 _SCOPES = frozenset({"function_definition", "class_definition", "lambda"})
 
 
@@ -46,6 +47,49 @@ def holds_class(ann: str) -> bool:
 def with_names(text: str, full: Callable[[str], str]) -> str:
     """``text`` (a type, a callee) with ``full(name)`` for each bare name in it; ``b`` of ``a.b`` is none."""
     return _BARE_NAME.sub(lambda m: full(m[0]), text)
+
+
+#: Stands between a name and the line of the ``def`` or ``class`` that reads it (0: the module). No Python source can hold it: Python
+#: refuses a file with one.
+_READ_AT = "\0"
+
+
+def read_at(text: str, names: Collection[str], line: int) -> str:
+    """``text`` (a type, a callee) with the place that reads it written to each of ``names`` in it: ``Cart`` in the head of a function is the
+    file's, although the function imports a ``Cart`` itself."""
+    return with_names(text, lambda name: f"{name}{_READ_AT}{line}" if name in names else name) if names else text
+
+
+def place_of(text: str) -> tuple[str, int | None]:
+    """``read_at`` taken back: the text, and the line that was written to it."""
+    if _READ_AT not in text:
+        return text, None
+    return re.sub(f"{_READ_AT}\\d+", "", text), int(re.findall(f"{_READ_AT}(\\d+)", text)[0])
+
+
+def imported_in(scope_node: Any) -> frozenset[str]:
+    """The names that a function's or class's own body imports, but for those of Python's library: they are known by their names."""
+    body = scope_node.child_by_field_name("body")
+    if body is None or b"import" not in body.text:
+        return frozenset()
+    found: set[str] = set()
+    stack = [body]
+    while stack:
+        node = stack.pop()
+        if node.type in ("import_statement", "import_from_statement"):
+            module = node.child_by_field_name("module_name")
+            for name in node.children_by_field_name("name"):
+                path = name.child_by_field_name("name") if name.type == "aliased_import" else name
+                bound = name.child_by_field_name("alias") if name.type == "aliased_import" else name
+                if not of_python(name_text(module if module is not None else path)):
+                    found.add(name_text(bound).split(".", 1)[0])
+        elif node.type not in _SCOPES:
+            stack.extend(node.named_children)
+    return frozenset(found)
+
+
+def of_python(module: str) -> bool:
+    return module.split(".", 1)[0] in sys.stdlib_module_names
 
 
 def return_annotation(func_node: Any) -> str | None:
@@ -225,6 +269,7 @@ def class_attr_types(cls_node: Any, qualified: str) -> dict[str, list[str]]:
             if not self_name:
                 continue
             params = {name: seen([["annotation", ann]])[0][1] for name, ann in params.items()}
+            imported, line = imported_in(inner), inner.start_point[0] + 1
             stack = [inner.child_by_field_name("body")]
             while stack:
                 node = stack.pop()
@@ -242,9 +287,13 @@ def class_attr_types(cls_node: Any, qualified: str) -> dict[str, list[str]]:
                     ):
                         ann = node.child_by_field_name("type")
                         if ann is not None:
-                            add(name_text(attr), [["annotation", name_text(ann)]], declared=True)
+                            add(name_text(attr), [["annotation", read_at(name_text(ann), imported, line)]], declared=True)
                         else:
-                            add(name_text(attr), _value_hints(node.child_by_field_name("right"), params, self_name))
+                            hints = _value_hints(node.child_by_field_name("right"), params, self_name)
+                            add(
+                                name_text(attr),
+                                [[how, text if how == "annotation" else read_at(text, imported, line)] for how, text in hints],
+                            )
                 for child in node.children:
                     if child.type not in _SCOPES:
                         stack.append(child)
