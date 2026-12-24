@@ -58,6 +58,7 @@ from pipeline.languages.go_build import (
     programs,
     together,
 )
+from pipeline.languages.go_fields import Members, Uses
 from pipeline.languages.go_handover import Handover
 from pipeline.languages.go_modules import OtherModules
 from pipeline.languages.go_parse import declarations, imports_of, instantiated, not_declared, parse_go, part, top_level
@@ -382,6 +383,8 @@ class GoPlugin(BaseLanguagePlugin):
         self._written_in_place: list[InterfaceOf] = []
         self._of_interfaces: set[str] = set()  # the methods of interfaces with a name
         self._alias_keys: dict[str, set[str]] = defaultdict(set)  # alias -> the text of what each declaration says it is
+        self.members = Members()  # of a project's own packages, see `parse`
+        self._keeps_members = False
         self._outside: dict[tuple[str, str], str | None] = {}  # see outside_method
         # types declared in functions: (path, byte of the name) -> node id, and what the name means
         self.local_types: dict[tuple[str, int], tuple[str, GoType | None]] = {}
@@ -411,6 +414,7 @@ class GoPlugin(BaseLanguagePlugin):
 
     # -- parse ---------------------------------------------------------------------------------------------------
     def parse(self, graph, symtab, ctx):
+        self._keeps_members = True  # another module's are no symbols, so those who read its packages make none
         mods = _module_paths(ctx.root)
         self._others = OtherModules(ctx.root, mods.written)
         mount = ctx.mount
@@ -548,6 +552,13 @@ class GoPlugin(BaseLanguagePlugin):
             symtab.add(node)
             return node.id
 
+        def add_member(node: Node, file_id: str = "") -> str:  # found by its type or its package, never by its name alone
+            gf.mark(node)
+            graph.add_node(node)
+            if file_id:
+                graph.add_edge(Edge(source_id=file_id, target_id=node.id, type=EdgeType.DEFINES))
+            return node.id
+
         for _pattern, caps in self._grammar.matches(root):
             if "import" in caps:
                 self._add_import(gf, caps, source)
@@ -591,6 +602,8 @@ class GoPlugin(BaseLanguagePlugin):
                 if in_function:
                     self.local_types[path, caps["name"][0].start_byte] = node_id, TypeRef(ipath, _local_key(name, node_id))
                     self._local_type_keys[path, caps["name"][0].start_byte] = f"{ipath}.{_local_key(name, node_id)}"
+                if self._keeps_members:
+                    self.members.struct(spec, source, gf, node_id, _local_key(name, node_id) if in_function else name, add_member)
                 seen_from = self._seen_from(gf, spec, source, in_function)
                 members = self._interface_methods(spec, source, seen_from, name) if kind == NodeKind.INTERFACE else []
                 method_ids = [add(method, node_id) for method, _type, _key in members]
@@ -630,6 +643,8 @@ class GoPlugin(BaseLanguagePlugin):
                 node_id = add(node, fnode.id)
                 in_function = spec.parent is not None and spec.parent.parent is not None and spec.parent.parent.type != "source_file"
                 seen_from = self._seen_from(gf, spec, source, in_function)
+                if self._keeps_members and not in_function:
+                    self.members.struct(spec, source, gf, node_id, name, add_member)
                 old, stands_for = pkg.types.get(name), read_type(spec, source, seen_from)
                 if in_function:
                     self.local_types[path, caps["name"][0].start_byte] = node_id, stands_for
@@ -653,7 +668,7 @@ class GoPlugin(BaseLanguagePlugin):
             if child.type == "method_declaration":
                 self._add_method(graph, symtab, child, source, gf, seen_ids)
             elif child.type in ("var_declaration", "const_declaration"):
-                self._add_vars(child, source, gf)
+                self._add_vars(child, source, gf, partial(add_member, file_id=fnode.id))
 
     def _add_import(self, gf: GoFile, caps, source: bytes) -> None:
         path = text(caps["import.path"][0], source).strip('"`')
@@ -806,7 +821,7 @@ class GoPlugin(BaseLanguagePlugin):
             key = f"{ref.name}.{name}"
             pkg.func_types[key] = agreed(pkg.func_types.get(key), read_type(decl, source, gf))
 
-    def _add_vars(self, decl, source: bytes, gf: GoFile) -> None:
+    def _add_vars(self, decl, source: bytes, gf: GoFile, add: Callable[[Node], str]) -> None:
         """The package variables of one ``var``, or constants of one ``const``: their written type, or the value to read it from later."""
         pkg = gf.package
         for group in decl.named_children:
@@ -826,6 +841,8 @@ class GoPlugin(BaseLanguagePlugin):
                         expr, result = (exprs[i], 0) if len(exprs) == len(names) else (exprs[0], i)
                         given_by = Given(gf, source[expr.start_byte : expr.end_byte], expr.start_point, result)
                     pkg.given.setdefault(name, []).append(given_by)
+                    if self._keeps_members:
+                        self.members.value(name, spec, source, gf, (exprs[i] if i < len(exprs) else exprs[0]) if exprs else None, add)
                     taken = pkg.takes(name, gf.rank)
                     pkg.declared.setdefault(name, []).append(("", gf.condition))
                     if not taken and not pkg.ties(name, gf.rank):
@@ -1691,7 +1708,7 @@ class _CallWalker:
         self.scopes = _Scopes()
         self.used: dict[tuple[str, str], tuple[list[Edge], set[int]]] = {}  # (user, type) -> the links made, and the lines
         self._known: dict[tuple[int, int], tuple[object, _Gives]] = {}  # place of an expression -> the names as they were, and what it gives
-        self.handover = Handover(self)
+        self.handover, self.uses = Handover(self), Uses(self)
 
     def run(self, root) -> None:
         for child in root.children:
@@ -1726,6 +1743,7 @@ class _CallWalker:
             if len(lines) > 1:
                 for link in links:
                     link.metadata["places"] = in_order([line] for line in lines)
+        self.uses.give()
 
     def _node_at(self, decl) -> str | None:
         line = decl.start_point[0] + 1
@@ -1779,7 +1797,9 @@ class _CallWalker:
                 self._use_type(n, user, context)
             else:
                 self.handover.visit(n, user)
-                stack.extend(n.named_children)
+                if n.type == "array_type":  # its length can name a constant
+                    self._walk([part(n, "length")], user)
+                stack.extend(c for c in n.named_children if n.type != "array_type" or c != n.child_by_field_name("length"))
 
     def _use_type(self, n, user: str, context: str = "body") -> None:
         """USES_TYPE to the type of the module a name means here, if it means one."""
@@ -1913,6 +1933,7 @@ class _CallWalker:
         """What to walk for ``n``: its children, with the steps that open and close its block and declare its names."""
         t = n.type
         self.handover.visit(n, caller)
+        self.uses.visit(n, caller)
         if t in ("call_expression", "type_conversion_expression"):
             self._call(n, caller)
             fn = n.child_by_field_name("function")
@@ -1924,6 +1945,7 @@ class _CallWalker:
             if fn is not None and fn.type in ("identifier", "selector_expression"):
                 self._use_type(fn, caller)
                 self._use_variable(fn, caller)
+                self.uses.visit(fn, caller)
                 return [*fn.named_children[:1], *rest]
             return [*([fn] if fn is not None else []), *rest]
         elif t in ("type_identifier", "qualified_type"):
@@ -2034,6 +2056,11 @@ class _CallWalker:
                     local.give(t)
 
     def _bind_var(self, n) -> None:
+        group = n.parent
+        while group is not None and group.type in ("var_spec_list", "var_declaration", "const_declaration"):
+            group = group.parent
+        if group is not None and group.type == "source_file":
+            return  # a name of the package, not of this place
         names = [text(c, self.src) for c in n.children_by_field_name("name")]
         n = repeated(n) if n.type == "const_spec" else n
         tnode = n.child_by_field_name("type")

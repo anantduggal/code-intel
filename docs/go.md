@@ -7,10 +7,11 @@ no Go toolchain. Turn it off with `--no-language go`.
 
 | Level | Graph content |
 |---|---|
-| L1 symbols | One File node per `.go` file. Functions, methods, types, type aliases, and the methods an interface declares. |
+| L1 symbols | One File node per `.go` file. Functions, methods, types, type aliases, and the methods an interface declares. The fields of a struct that has a name, the constants and the package variables, each with its type and its value as written. |
 | L2 imports | IMPORTS from a file to every file of the module package it imports, or to one ExternalModule node per package of another module. |
 | L3 calls | CALLS from each function or method to the module function or method it calls. A call in the value of a package variable comes from the File. |
 | L3 values | REFERENCES from whatever names a module function or method without calling it (`RunE: runList`) to that function. REFERENCES also from a place that hands a type over as an interface, see below. |
+| L3 fields | READS and WRITES from each function or method to the field that it reads or sets, with every line and what is put in; for a constant or a package variable REFERENCES and WRITES. Code that runs when the package loads counts as the File's. A field of an embedded type is its own type's. A field of another module, or of a struct without a name, is no symbol. |
 | L4 types | USES_TYPE from whatever names a type of the module (a parameter, result, field, literal, conversion, assertion or type switch) to that type, with every line where it does (`metadata.places`, where there are several). IMPLEMENTS from a type and its methods to each module interface it satisfies. |
 | L4 dead code | Functions, methods and types get a `dead_status`. |
 
