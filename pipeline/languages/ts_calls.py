@@ -1893,13 +1893,14 @@ class _Walker:
     def run(self) -> None:
         for name, body in self.m.types.items():
             if body is not None and body.parent.type == "interface_declaration":
-                self.link_bases(body.parent, self.m.decls.get(name))
+                self.link_bases(body.parent, self.m.decls.get(name), {})
         for child in self.m.tree.root_node.children:
             if child.type not in ("ERROR", "import_statement"):
                 self.walk(child, 0)
 
-    def link_bases(self, declaration: Any, node_id: str | None) -> None:
-        """EXTENDS and IMPLEMENTS from a class or interface to each one of the project that its head names."""
+    def link_bases(self, declaration: Any, node_id: str | None, methods: dict[str, str]) -> None:
+        """EXTENDS and IMPLEMENTS from a class or interface to each one of the project that its head names, and IMPLEMENTS from each of
+        its *methods* to the one of theirs that it takes the place of."""
         for clause in (c for h in declaration.named_children for c in (h.named_children if h.type == "class_heritage" else [h])):
             kind = _BASES.get(clause.type)
             if kind is None or node_id is None:
@@ -1907,15 +1908,24 @@ class _Walker:
             for base in clause.named_children:
                 name = base.child_by_field_name("name") if base.type == "generic_type" else base
                 if (local := self.lookup(_text(name))) is not None:
-                    target = local[1].node_id if local[0] == "static" else None
+                    c = local[1] if local[0] == "static" else None
+                    target = c.node_id if c is not None else None
                 else:
                     b = self.tr.bind_reference(self.m, name)
                     held = self.tr.held_by(b) if b is not None else None
+                    c = held[1].classes.get(held[2]) if held is not None else None
                     target = held[1].decls.get(held[2]) if held is not None else None
                 used = self.tr.graph.get_node(target) if target not in (None, node_id) else None
-                if used is not None and used.kind in _CAN_BE_BASE:
-                    metadata = {"is_direct": True, "language": "typescript"}
-                    self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata=metadata))
+                if used is None or used.kind not in _CAN_BE_BASE:
+                    continue
+                metadata = {"is_direct": True, "language": "typescript"}
+                self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata=metadata))
+                for method, own in methods.items() if c is not None else ():
+                    replaced = self.tr.method_of(c, method) if c is not None and method != "constructor" else None
+                    if replaced is not None:
+                        has_code = any(f.child_by_field_name("body") is not None for f in replaced[0].functions.get(method, ()))
+                        more = {**metadata, **({"replaces_code": True} if has_code else {})}
+                        self.edges.append(Edge(source_id=own, target_id=replaced[1], type=EdgeType.IMPLEMENTS, metadata=more))
 
     def lookup(self, name: str) -> Any:
         for scope in reversed(self.scopes):
@@ -2190,7 +2200,8 @@ class _Walker:
                 info = local[1]
             if info is None:
                 info = self.tr.class_info(self.m, node)
-            self.link_bases(node, info.node_id if info is not None else None)
+            if info is not None:
+                self.link_bases(node, info.node_id, info.methods)
             self.classes.append(info)
             if own := self.own_name(node, info):
                 self.scopes.append(own)
