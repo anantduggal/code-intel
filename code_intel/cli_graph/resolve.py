@@ -26,7 +26,7 @@ from typing import Any
 from code_intel.constants import ASIDE_EDGES, DEFINITION_KINDS, RUNS, SCOPE_KINDS
 from code_intel.db import LINKS, among
 from code_intel.dispatch import StoredFits, groups_through
-from code_intel.mcp.resolve import also_fields, by_path, elsewhere, fields_meant, in_file
+from code_intel.mcp.resolve import also_fields, by_path, elsewhere, fields_beside, fields_meant, in_file
 from code_intel.models import is_nested_def
 
 _KIND_RANK = {"Method": 1, "Constant": 2, "File": 3}  # any other definition: 0
@@ -39,6 +39,7 @@ class Resolution:
     candidates: list[dict[str, Any]] = field(default_factory=list)
     how: str = ""  # id | file:line | file | qualified | name | name-ci | in-file | field
     message: str = ""
+    beside: list[str] = field(default_factory=list)  # the fields with the name of the method that is meant: `Price.rate`
 
 
 def _rows_to_dicts(rows: list[list[Any]]) -> list[dict[str, Any]]:
@@ -234,7 +235,7 @@ def resolve(adapter: Any, arg: str, pick: int | None = None) -> Resolution:
             return Resolution(ranked[pick - 1]["id"], ranked, how=how, message=beside)
         return Resolution(None, ranked, how=how, message=f"--pick {pick} is out of range (1-{len(ranked)}).")
     if len(ranked) == 1:
-        return Resolution(ranked[0]["id"], ranked, how=how, message=beside)
+        return Resolution(ranked[0]["id"], ranked, how=how, message=beside, beside=fields_beside(q, adapter) if how != "field" else [])
     best, second = ranked[0], ranked[1]
     clear = not best["is_test"] and (
         second["is_test"] or _kind_rank(best) < _kind_rank(second)

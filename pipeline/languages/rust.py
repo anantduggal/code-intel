@@ -38,6 +38,7 @@ from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.languages.base import BaseLanguagePlugin
 from pipeline.languages.engine import Grammar, LanguageSpec, text
+from pipeline.languages.rust_fields import field_id, one_line
 from pipeline.source import read_source
 from pipeline.symbol_names import DefinitionIds
 
@@ -1664,39 +1665,42 @@ class _Emitter:
     def _body(self, node_id: str, decl) -> None:
         self.st.bodies[self.rf.path].append((node_id, decl.start_byte, decl.end_byte))
 
+    def _fields(self, body, item: Item, fields: dict[str, str], inside: str = "") -> None:
+        """The fields in a struct's, a union's or a variant's body: their types for the call tracer, and a node for each.
+        A field names its type in ``owner`` and is no member of it (constants.py, ASIDE_KINDS)."""
+        owner = self.graph.get_node(item.node_id)
+        if body is None or owner is None:
+            return
+        for fd in body.named_children:
+            name, ty = fd.child_by_field_name("name"), fd.child_by_field_name("type")
+            if body.type == "ordered_field_declaration_list" and fd.type not in ("visibility_modifier", "attribute_item", "line_comment",
+                                                                                 "block_comment"):
+                key, ty = str(len(fields)), fd
+            elif fd.type == "field_declaration" and name is not None and ty is not None:
+                key = self.t(name)
+            else:
+                continue
+            fields[key] = self.t(ty)
+            node_id = field_id(item.node_id, inside + key)
+            if self.graph.get_node(node_id) is None:  # another build's twin of the field keeps the first one's place
+                self.graph.add_node(Node(
+                    node_id, key, NodeKind.FIELD, self.rf.path, fd.start_point[0] + 1, fd.end_point[0] + 1, is_test=owner.is_test,
+                    qualified_name=f"{owner.qualified_name}.{inside}{key}", source=one_line(self.t(fd)),
+                    metadata={"owner": item.node_id, "type": fields[key], "language": "rust"}))
+
     def _type_info(self, decl, item: Item) -> None:
         item.generics = self._generics(decl)
         body = decl.child_by_field_name("body")
         parts = body.named_children if body is not None and decl.type != "trait_item" else []
         inside = [part for variant in parts if variant.type == "enum_variant" for fields in variant.named_children for part in fields.named_children]
         item.inner_attributes = [(self.t(a)[2:-1].strip(), a.start_point[0] + 1) for a in (*parts, *inside) if a.type == "attribute_item"]
-        if decl.type in ("struct_item", "union_item") and body is not None:
-            if body.type == "field_declaration_list":
-                for fd in body.named_children:
-                    nm, ty = fd.child_by_field_name("name"), fd.child_by_field_name("type")
-                    if fd.type == "field_declaration" and nm is not None and ty is not None:
-                        item.fields[self.t(nm)] = self.t(ty)
-            elif body.type == "ordered_field_declaration_list":
-                types = [c for c in body.named_children if c.type not in ("visibility_modifier", "attribute_item",
-                                                                           "line_comment", "block_comment")]
-                for i, ty in enumerate(types):
-                    item.fields[str(i)] = self.t(ty)
+        if decl.type in ("struct_item", "union_item"):
+            self._fields(body, item, item.fields)
         elif decl.type == "enum_item" and body is not None:
             for var in body.named_children:
-                vname, vbody = var.child_by_field_name("name"), var.child_by_field_name("body")
-                if var.type != "enum_variant" or vname is None:
-                    continue
-                fields = item.variants.setdefault(self.t(vname), {})
-                if vbody is not None and vbody.type == "field_declaration_list":
-                    for fd in vbody.named_children:
-                        nm, ty = fd.child_by_field_name("name"), fd.child_by_field_name("type")
-                        if fd.type == "field_declaration" and nm is not None and ty is not None:
-                            fields[self.t(nm)] = self.t(ty)
-                elif vbody is not None and vbody.type == "ordered_field_declaration_list":
-                    types = [c for c in vbody.named_children if c.type not in (
-                        "visibility_modifier", "attribute_item", "line_comment", "block_comment")]
-                    for i, ty in enumerate(types):
-                        fields[str(i)] = self.t(ty)
+                name = var.child_by_field_name("name")
+                if var.type == "enum_variant" and name is not None:
+                    self._fields(var.child_by_field_name("body"), item, item.variants.setdefault(self.t(name), {}), f"{self.t(name)}.")
         elif decl.type == "trait_item":
             bounds = decl.child_by_field_name("bounds")
             item.supertraits = [self.t(b) for b in bounds.named_children] if bounds is not None else []
