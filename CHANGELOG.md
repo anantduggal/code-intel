@@ -1149,6 +1149,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **An answer about a Go field, constant, variable or type knows where in the line the name stands.** `t.count + t.count` are two uses, and a word beside it that only
+  looks the same is no longer left for you to check. A place where a value gets into a field without its name, `Till{4}` or `Till(other)`, says that.
 - **The tests of a pull request run on five machines at once.** One job divides the test files by the seconds that they took in an
   earlier run, and the check that a merge asks for is green only when every file ran in one part, once. Nothing changes in how
   code-intel behaves.
