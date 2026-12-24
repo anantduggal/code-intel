@@ -35,11 +35,11 @@ class TestDeriveRepo:
 
 
 class TestBuildScopeClause:
-    """Tests for build_scope_clause Cypher fragment generator."""
+    """Tests for the generator of the scope's condition."""
 
     def test_scope_fe(self) -> None:
         clause, params = build_scope_clause("n", "fe")
-        assert clause == " AND n.repo = $scope"
+        assert clause == " AND n.repo = :scope"
         assert params == {"scope": "fe"}
 
     def test_scope_none(self) -> None:
@@ -49,7 +49,7 @@ class TestBuildScopeClause:
 
     def test_scope_be_custom_alias(self) -> None:
         clause, params = build_scope_clause("sym", "be")
-        assert clause == " AND sym.repo = $scope"
+        assert clause == " AND sym.repo = :scope"
         assert params == {"scope": "be"}
 
     def test_scope_invalid(self) -> None:
@@ -66,7 +66,7 @@ class TestBuildScopeClause:
 
     def test_custom_param_name(self) -> None:
         clause, params = build_scope_clause("n", "fe", param_name="repo_filter")
-        assert clause == " AND n.repo = $repo_filter"
+        assert clause == " AND n.repo = :repo_filter"
         assert params == {"repo_filter": "fe"}
 
 
@@ -229,8 +229,8 @@ class TestScopeQueryIntegration:
 class TestScopeToolSignatures:
     """Verify scope parameter presence/absence on tool signatures."""
 
-    def test_all_non_cypher_tools_have_scope(self) -> None:
-        """All 7 non-cypher tool format functions accept a scope parameter."""
+    def test_all_other_tools_have_scope(self) -> None:
+        """All 7 other tool format functions accept a scope parameter."""
         from code_intel.mcp.tools.context import format_context
         from code_intel.mcp.tools.coupling import format_coupling
         from code_intel.mcp.tools.dead_code import format_dead_code
@@ -243,11 +243,11 @@ class TestScopeToolSignatures:
             sig = inspect.signature(fn)
             assert "scope" in sig.parameters, f"{fn.__name__} missing scope parameter"
 
-    def test_cypher_tool_has_no_scope(self) -> None:
-        """The cypher format function does NOT have a scope parameter."""
-        from code_intel.mcp.tools.cypher import format_cypher
+    def test_sql_tool_has_no_scope(self) -> None:
+        """The sql format function does NOT have a scope parameter."""
+        from code_intel.mcp.tools.sql import format_sql
 
-        sig = inspect.signature(format_cypher)
+        sig = inspect.signature(format_sql)
         assert "scope" not in sig.parameters
 
     def test_mcp_instructions_contains_scope_docs(self) -> None:
@@ -259,15 +259,6 @@ class TestScopeToolSignatures:
         assert "'fe'" in text
         assert "'be'" in text
         assert "cross" not in text
-
-    def test_cypher_schema_includes_repo(self) -> None:
-        """_cypher_schema string mentions 'repo' column."""
-        # Need to read the schema string from within the register_tools closure.
-        # We check the source code directly since the schema is defined as a local.
-        import code_intel.explorer.app as app_module
-
-        source = inspect.getsource(app_module.register_tools)
-        assert "repo, metadata" in source
 
 
 class TestScopeDetectChangesExtensions:
@@ -298,7 +289,7 @@ class TestScopeBuildClauseIntegration:
         base_where = "WHERE n.kind = 'Function'"
         clause, params = build_scope_clause("n", "be")
         full_where = base_where + clause
-        assert full_where == "WHERE n.kind = 'Function' AND n.repo = $scope"
+        assert full_where == "WHERE n.kind = 'Function' AND n.repo = :scope"
         assert params == {"scope": "be"}
 
     def test_clause_none_leaves_where_unchanged(self) -> None:
@@ -314,7 +305,7 @@ class TestScopeResourceSchema:
     """Verify schema resource documents the repo field."""
 
     def test_node_properties_include_repo(self) -> None:
-        """_NODE_PROPERTIES string in resources.py includes the repo field."""
-        from code_intel.mcp.resources import _NODE_PROPERTIES
+        """The properties that the resource names are the store's columns, the repo field among them."""
+        from code_intel.db import SYMBOL_COLUMNS
 
-        assert "repo" in _NODE_PROPERTIES
+        assert "repo" in SYMBOL_COLUMNS.split(", ")

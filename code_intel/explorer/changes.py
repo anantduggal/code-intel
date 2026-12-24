@@ -1,6 +1,6 @@
 """What a diff changes and what it may break, as JSON for the explorer's changes overlay (bridge branch ``changes``).
 
-Why a module and not cypher from the page: the answer starts with ``git diff``, which cypher cannot run, and it has
+Why a module and not one of the page's questions to the graph: the answer starts with ``git diff``, and it has
 to be the ``diff_impact`` tool's answer, not a look-alike. So it composes that tool's own pieces: changed files
 (``_get_changed_files``, which refuses a ref that is not a commit-ish before git sees it), the symbols the diff touches
 (``read_change``) and what depends on them (``dependents``, from the 25 most-called when there are more). The tool prints counts and names; the page needs the lists, plus which
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.gitref import BadRef, bad_ref_message
 from code_intel.mcp.tools.detect_changes import (
     _get_changed_files,
@@ -27,7 +27,7 @@ CHANGES_MAX_SYMBOLS = 2000
 ROOTS_PER_SYMBOL = 3
 
 
-def changes_payload(adapter: KuzuAdapter, repo_path: str, ref: str | None, max_depth: int = 3) -> dict[str, Any]:
+def changes_payload(adapter: GraphStore, repo_path: str, ref: str | None, max_depth: int = 3) -> dict[str, Any]:
     """The blast radius of a diff (``ref`` as in ``diff_impact``; empty = the working tree against HEAD).
 
     ``counts`` equal the tool's merged tier counts, so a changed symbol that another changed symbol reaches is

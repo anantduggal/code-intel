@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import subprocess
 import textwrap
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 import pytest
 from click.testing import CliRunner
@@ -16,7 +18,9 @@ from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph_diff import load_graph
 from code_intel.tests.graph_fixture import build_graph
-from pipeline.languages.ts_calls import TsCallTracer, _Walker
+from pipeline.languages.ts_calls import Module, TsCallTracer, _Walker
+from pipeline.ts_parser import replaces_require
+from pipeline.ts_scopes import var_names
 from pipeline.tsconfig import read_tsconfig, strip_jsonc
 
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
@@ -920,6 +924,75 @@ export function builtIn() { const xs: Array<A> = []; return xs[0].go() }
 """,
     }
     assert {c: t for c, t in _calls(tmp_path, files, "two.ts").items() if "A.go" in t} == {"builtIn": {"A.go"}}
+
+
+def test_what_a_name_of_a_module_is_is_worked_out_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each use of a name asks."""
+    asked: Counter[tuple[str, str]] = Counter()
+    bound_by = TsCallTracer._bound_by
+
+    def counted(self: TsCallTracer, m: Module, name: str) -> tuple | None:
+        if m.path == "frontend/use.ts":
+            asked[m.path, name] += 1
+        return bound_by(self, m, name)
+
+    monkeypatch.setattr(TsCallTracer, "_bound_by", counted)
+    uses = "\n".join(f"export function f{n}(b: Box) {{ const x = new Box(); x.go(); b.go(); load().go() }}" for n in range(20))
+    found = _calls(
+        tmp_path,
+        {
+            "box.ts": "export class Box { go() {} }\nexport function load() { return new Box() }\n",
+            "all.ts": "export * from './box'\n",
+            "use.ts": f"import {{ Box, load }} from './all'\n{uses}\n",
+        },
+        "box.ts",
+    )
+    assert found["f7"] == {"Box", "Box.go", "load"}
+    assert asked and max(asked.values()) == 1, asked.most_common(3)
+
+
+@pytest.mark.parametrize(("search", "none"), [(var_names, set()), (replaces_require, False)])
+def test_a_file_without_the_word_is_not_searched_for_it(search: Callable[[Node], object], none: object) -> None:
+    class Unread:
+        text = b"let total = 1"
+
+        @property
+        def named_children(self) -> list[Node]:
+            raise AssertionError("searched")
+
+        children = named_children
+
+    assert search(cast("Node", Unread())) == none
+
+
+def test_a_loop_with_a_variable_of_the_same_name_assigns_nothing_to_that_of_the_file(tmp_path: Path) -> None:
+    files = {
+        "one.ts": "export function real() {}\nexport const go = real\nexport function all(xs: number[]) { for (const go of xs) { String(go) } }\n",
+        "use.ts": "import { go } from './one'\nexport function f() { go() }\n",
+    }
+    assert _calls(tmp_path / "a", files, "one.ts")["f"] == {"real"}
+    files["one.ts"] = files["one.ts"].replace("const go = real", "let go = real").replace("for (const go of", "for (go of")
+    assert "f" not in _calls(tmp_path / "b", files, "one.ts")
+
+
+@pytest.mark.parametrize(
+    ("again", "sure"),
+    [
+        ("x = new B()", False),
+        ("x ??= new B()", False),
+        ("[x] = [new B()]", False),
+        ("({ y: x } = { y: new B() })", False),
+        ("for (x of [new B()]) {}", False),
+        ("(() => { x = new B() })()", False),
+        ("for (const x of [new B()]) {}", True),
+        ("{ let x = new B(); x.go() }", True),
+        ("const o = { x: new B() }", True),
+    ],
+)
+def test_a_variable_keeps_its_first_type_only_while_nothing_else_is_assigned(tmp_path: Path, again: str, sure: bool) -> None:
+    text = f"{_TWO}export function f() {{ let x: A | B = new A(); {again}; return () => x.go() }}\n"
+    certain = _calls(tmp_path, {"one.ts": text}, "one.ts").get("f", set())
+    assert ("A.go" in certain) == sure, certain
 
 
 def test_a_file_with_its_own_require_loads_nothing_through_it(tmp_path: Path) -> None:

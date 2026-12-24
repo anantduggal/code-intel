@@ -12,9 +12,6 @@ import pytest
 from code_intel.gitref import BadRef, NotARepository, check_ref
 from code_intel.mcp.tools.detect_changes import _get_changed_files
 from code_intel.synthesis.assembler import _git_log_commits
-from code_intel.tests.mcp_fixture import release_databases  # noqa: F401
-
-pytestmark = pytest.mark.usefixtures("release_databases")
 
 ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
@@ -99,14 +96,14 @@ def test_a_folder_with_no_repository_is_named_never_an_unknown_ref_or_no_changes
 
 @pytest.mark.parametrize("tool", ["detect_changes", "diff_impact"])
 def test_mcp_tools_reject_option_refs_and_say_bad_ref(repo, tool, monkeypatch):
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.explorer.app import create_mcp_server
 
     monkeypatch.setenv("CODE_INTEL_TOOLS", "all")
     db = repo / ".code-intel" / "graph.db"
     if not db.exists():
         db.parent.mkdir(exist_ok=True)
-        KuzuAdapter(db).init_db()
+        GraphStore(db).init_db()
     mcp = create_mcp_server(db)
     target = repo.parent / "written.txt"
     for ref in (f"--output={target}", "no-such-branch"):

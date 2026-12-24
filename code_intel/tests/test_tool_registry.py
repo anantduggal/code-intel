@@ -10,13 +10,12 @@ import pytest
 
 from code_intel.advanced import ADVANCED_TOOLS
 from code_intel.mcp.surface import CORE_TOOLS, OPTIONAL_TOOLS
-from code_intel.tests.mcp_fixture import build_mcp_db, release_databases  # noqa: F401
+from code_intel.tests.mcp_fixture import build_mcp_db
 
 README = Path(__file__).resolve().parents[2] / "README.md"
 #: Registered only with the 'intent' extra and PINECONE_API_KEY.
 VENDOR_TOOLS = {"query_intent", "link_doc", "query_feature"}
 
-pytestmark = pytest.mark.usefixtures("release_databases")
 
 
 def _registered(db: Path) -> set[str]:

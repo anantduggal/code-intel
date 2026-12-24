@@ -1,6 +1,6 @@
-// The single data brain: the only module that talks to cypher(). Every view is laid out before it is returned.
+// The single data brain: the only module that asks the graph. Every view is laid out before it is returned.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { callTool, cypher, cypherAll, cypherForIds, cypherString } from "@/api/rpc";
+import { ask, callTool } from "@/api/rpc";
 import { colorForLabel, getRepoColor, lightenTowardWhite, regionsFor, stellarColor } from "@/lib/colors";
 import { computeLayout } from "@/lib/layout";
 import type {
@@ -46,28 +46,6 @@ export const BLOOM_MEMBER_LIMIT = 60;
 const CONNECTION_LIMIT = 500;
 const EDGE_TOUCH_LIMIT = 5000;
 
-/** Community ids are validated before they are inlined into a query. */
-export const COMMUNITY_ID_RE = /^community:[A-Za-z0-9_.-]+:Community$/;
-
-/** Code-to-code edges: what makes a node a hub and what the scene draws. */
-export const STRUCTURAL_EDGES = [
-  "CALLS",
-  "IMPORTS",
-  "EXTENDS",
-  "IMPLEMENTS",
-  "USES_TYPE",
-  "RENDERS",
-  "USES_HOOK",
-  "ROUTES_TO",
-  "CALLS_ENDPOINT",
-];
-const STRUCTURAL_LIST = `[${STRUCTURAL_EDGES.map((t) => `'${t}'`).join(", ")}]`;
-const MEMBER_OF = "[:CodeRelation {type: 'MEMBER_OF'}]";
-
-function idList(ids: string[]): string {
-  return `[${ids.map(cypherString).join(", ")}]`;
-}
-
 function num(v: unknown): number {
   const n = typeof v === "number" ? v : Number(v);
   return Number.isFinite(n) ? n : 0;
@@ -104,11 +82,7 @@ let totalsPromise: Promise<GraphTotals> | null = null;
 /** The honest denominators behind the HUD; cached, and cleared on error so a retry can succeed. */
 export function fetchGraphTotals(): Promise<GraphTotals> {
   if (!totalsPromise) {
-    totalsPromise = Promise.all([
-      cypher<{ c: number }>("MATCH (n:CodeNode) RETURN count(n) AS c"),
-      cypher<{ c: number }>("MATCH ()-[r:CodeRelation]->() RETURN count(r) AS c"),
-      cypher<{ c: number }>("MATCH (c:CodeNode) WHERE c.kind = 'Community' RETURN count(c) AS c"),
-    ]).then(([n, e, c]) => ({ nodes: num(n[0]?.c), edges: num(e[0]?.c), communities: num(c[0]?.c) }));
+    totalsPromise = ask<GraphTotals>("totals");
     totalsPromise.catch(() => {
       totalsPromise = null;
     });
@@ -120,12 +94,10 @@ let communitiesPromise: Promise<CommunitySummary[]> | null = null;
 
 export function fetchCommunities(): Promise<CommunitySummary[]> {
   if (!communitiesPromise) {
-    communitiesPromise = cypherAll<{ id: string; name: string; metadata: unknown; members: number }>(
-      `MATCH (m:CodeNode)-${MEMBER_OF}->(c:CodeNode) WITH c, count(m) AS members ` +
-        `WHERE members >= ${GALAXY_MIN_MEMBERS} ` +
-        "RETURN c.id AS id, c.name AS name, c.metadata AS metadata, members ORDER BY members DESC, id",
-      GALAXY_LIMIT,
-    ).then((rows) => {
+    communitiesPromise = ask<{ id: string; name: string; metadata: unknown; members: number }[]>("communities", {
+      min_members: GALAXY_MIN_MEMBERS,
+      limit: GALAXY_LIMIT,
+    }).then((rows) => {
       const metas = rows.map((r) => parseMeta(r.metadata));
       const dirs = metas.map((m) => parseList(m.directories));
       const regions = regionsFor(dirs);
@@ -183,12 +155,7 @@ export async function fetchGalaxy(): Promise<GraphData> {
     memberCount: c.memberCount,
     region: c.region,
   }));
-  const rows = await cypherAll<{ source: string; target: string; weight: number }>(
-    `MATCH (ca:CodeNode)<-${MEMBER_OF}-(a:CodeNode)-[r:CodeRelation]->(b:CodeNode)-${MEMBER_OF}->(cb:CodeNode) ` +
-      `WHERE r.type IN ${STRUCTURAL_LIST} AND ca.id <> cb.id ` +
-      "RETURN ca.id AS source, cb.id AS target, count(*) AS weight ORDER BY weight DESC, source, target",
-    GALAXY_EDGE_LIMIT,
-  );
+  const rows = await ask<{ source: string; target: string; weight: number }[]>("community_links", { limit: GALAXY_EDGE_LIMIT });
   // Fold a->b and b->a into one weighted, undirected edge.
   const merged = new Map<string, GraphEdge>();
   for (const r of rows) {
@@ -226,53 +193,22 @@ function memberNode(r: { id: string; name: string; kind: string; file_path: stri
   };
 }
 
-/** Members of a community by structural degree, one page at a time; only the first page pays for the total. */
+/** Members of a community by structural degree, one page at a time. */
 export async function fetchCommunityMembers(
   communityId: string,
   { offset, limit }: { offset: number; limit: number },
 ): Promise<MemberPage> {
-  if (!COMMUNITY_ID_RE.test(communityId)) throw new Error(`Not a community id: ${communityId}`);
-  const cid = cypherString(communityId);
-  const [rows, total] = await Promise.all([
-    cypher<{ id: string; name: string; kind: string; file_path: string; start_line: number; degree: number }>(
-      `MATCH (m:CodeNode)-${MEMBER_OF}->(c:CodeNode {id: ${cid}}) ` +
-        `OPTIONAL MATCH (m)-[r:CodeRelation]-(:CodeNode) WHERE r.type IN ${STRUCTURAL_LIST} ` +
-        "WITH m, count(r) AS degree " +
-        "RETURN m.id AS id, m.name AS name, m.kind AS kind, m.file_path AS file_path, m.start_line AS start_line, degree " +
-        `ORDER BY degree DESC, id SKIP ${offset} LIMIT ${limit}`,
-    ),
-    offset === 0
-      ? cypher<{ c: number }>(`MATCH (m:CodeNode)-${MEMBER_OF}->(c:CodeNode {id: ${cid}}) RETURN count(m) AS c`)
-      : Promise.resolve(null),
-  ]);
-  return { nodes: rows.map(memberNode), total: total ? num(total[0]?.c) : null };
+  const page = await ask<{ members: Parameters<typeof memberNode>[0][]; total: number }>("members", { community: communityId, offset, limit });
+  return { nodes: page.members.map(memberNode), total: page.total };
 }
 
 /** Structural edges touching `fresh` whose other end is in `shown` (fresh included). */
 export async function fetchEdgesTouching(fresh: string[], shown: Set<string>): Promise<GraphEdge[]> {
   if (fresh.length === 0) return [];
-  const list = idList(fresh);
-  const ret = "RETURN a.id AS source, b.id AS target, r.type AS type, count(*) AS weight ORDER BY source, target, type";
-  const [out, inn] = await Promise.all([
-    cypherAll<{ source: string; target: string; type: string; weight: number }>(
-      `MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE a.id IN ${list} AND r.type IN ${STRUCTURAL_LIST} ${ret}`,
-      EDGE_TOUCH_LIMIT,
-    ),
-    cypherAll<{ source: string; target: string; type: string; weight: number }>(
-      `MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE b.id IN ${list} AND r.type IN ${STRUCTURAL_LIST} ${ret}`,
-      EDGE_TOUCH_LIMIT,
-    ),
-  ]);
-  const seen = new Set<string>();
-  const edges: GraphEdge[] = [];
-  for (const r of [...out, ...inn]) {
-    if (r.source === r.target || !shown.has(r.source) || !shown.has(r.target)) continue;
-    const key = `${r.source}|${r.target}|${r.type}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    edges.push({ source: r.source, target: r.target, type: r.type, weight: num(r.weight) });
-  }
-  return edges;
+  const rows = await ask<{ source: string; target: string; type: string }[]>("links_of", { ids: fresh, limit: 2 * EDGE_TOUCH_LIMIT });
+  return rows
+    .filter((r) => r.source !== r.target && shown.has(r.source) && shown.has(r.target))
+    .map((r) => ({ ...r, weight: 1 }));
 }
 
 export async function fetchCommunityGraph(communityId: string): Promise<{ data: GraphData; total: number }> {
@@ -283,60 +219,19 @@ export async function fetchCommunityGraph(communityId: string): Promise<{ data: 
   return { data: computeLayout({ nodes: page.nodes, edges, total_nodes: total }), total };
 }
 
-export async function fetchNodeConnections(id: string): Promise<NodeConnection[]> {
-  const nid = cypherString(id);
-  const cols = "r.type AS type, m.id AS id, m.name AS name, m.kind AS kind, m.file_path AS file_path";
-  const [out, inn] = await Promise.all([
-    cypher<Omit<NodeConnection, "direction">>(
-      `MATCH (n:CodeNode {id: ${nid}})-[r:CodeRelation]->(m:CodeNode) WHERE r.type <> 'MEMBER_OF' ` +
-        `RETURN ${cols} ORDER BY type, name LIMIT ${CONNECTION_LIMIT}`,
-    ),
-    cypher<Omit<NodeConnection, "direction">>(
-      `MATCH (n:CodeNode {id: ${nid}})<-[r:CodeRelation]-(m:CodeNode) WHERE r.type <> 'MEMBER_OF' ` +
-        `RETURN ${cols} ORDER BY type, name LIMIT ${CONNECTION_LIMIT}`,
-    ),
-  ]);
-  return [
-    ...out.map((c) => ({ ...c, direction: "out" as const })),
-    ...inn.map((c) => ({ ...c, direction: "in" as const })),
-  ];
+export function fetchNodeConnections(id: string): Promise<NodeConnection[]> {
+  return ask<NodeConnection[]>("connections", { id, limit: CONNECTION_LIMIT });
 }
 
 export async function fetchNodeInfo(id: string): Promise<NodeInfo | null> {
-  const rows = await cypher<{
-    id: string; name: string; kind: string; file_path: string; start_line: number | null; end_line: number | null;
-    docstring: string | null; repo: string | null; metadata: unknown; cid: string | null; cname: string | null;
-  }>(
-    `MATCH (n:CodeNode {id: ${cypherString(id)}}) OPTIONAL MATCH (n)-${MEMBER_OF}->(c:CodeNode) ` +
-      "RETURN n.id AS id, n.name AS name, n.kind AS kind, n.file_path AS file_path, n.start_line AS start_line, " +
-      "n.end_line AS end_line, n.docstring AS docstring, n.repo AS repo, n.metadata AS metadata, " +
-      "c.id AS cid, c.name AS cname LIMIT 1",
-  );
-  const r = rows[0];
-  if (!r) return null;
-  return {
-    id: r.id,
-    name: r.name,
-    kind: r.kind,
-    file_path: r.file_path,
-    start_line: r.start_line,
-    end_line: r.end_line,
-    docstring: r.docstring,
-    repo: r.repo,
-    metadata: parseMeta(r.metadata),
-    communityId: r.cid,
-    communityName: r.cname,
-  };
+  const r = await ask<(Omit<NodeInfo, "metadata"> & { metadata: unknown }) | null>("node", { id });
+  return r && { ...r, metadata: parseMeta(r.metadata) };
 }
 
 /** Degree for nodes pulled in from outside the current view (1-hop expansion, navigation). */
 export async function fetchDegrees(ids: string[]): Promise<Map<string, number>> {
   if (ids.length === 0) return new Map();
-  const rows = await cypher<{ id: string; degree: number }>(
-    `MATCH (m:CodeNode) WHERE m.id IN ${idList(ids)} ` +
-      `OPTIONAL MATCH (m)-[r:CodeRelation]-(:CodeNode) WHERE r.type IN ${STRUCTURAL_LIST} ` +
-      "RETURN m.id AS id, count(r) AS degree LIMIT 1000",
-  );
+  const rows = await ask<{ id: string; degree: number }[]>("degrees", { ids });
   return new Map(rows.map((r) => [r.id, num(r.degree)]));
 }
 
@@ -346,7 +241,7 @@ export function connectionNode(c: NodeConnection, degree = 0): GraphNode {
 
 /**
  * Name resolution for the search box: the server's search engine (exact-name pinning + BM25) through the bridge's
- * `query` branch; a cypher name match when the graph has no search index. Hits come back with their community.
+ * `query` branch; a match on the name when the graph has no search index. Hits come back with their community.
  */
 export async function searchSymbols(text: string, limit = 12): Promise<SearchHit[]> {
   const q = text.trim();
@@ -356,23 +251,11 @@ export async function searchSymbols(text: string, limit = 12): Promise<SearchHit
     const hits = await callTool<{ node_id: string }[]>("query", { query: q, top_k: limit });
     if (Array.isArray(hits)) ids = hits.map((h) => h.node_id);
   } catch {
-    /* no search index: fall back to cypher */
+    /* no search index: ask for the name */
   }
-  if (ids.length === 0) {
-    const rows = await cypher<{ id: string }>(
-      `MATCH (n:CodeNode) WHERE lower(n.name) CONTAINS lower(${cypherString(q)}) ` +
-        `RETURN n.id AS id ORDER BY size(n.name), id LIMIT ${limit}`,
-    );
-    ids = rows.map((r) => r.id);
-  }
+  if (ids.length === 0) ids = await ask<string[]>("named", { text: q, limit });
   if (ids.length === 0) return [];
-  const rows = await cypher<{
-    id: string; name: string; kind: string; file_path: string; start_line: number | null; cid: string | null; cname: string | null;
-  }>(
-    `MATCH (n:CodeNode) WHERE n.id IN ${idList(ids)} OPTIONAL MATCH (n)-${MEMBER_OF}->(c:CodeNode) ` +
-      "RETURN n.id AS id, n.name AS name, n.kind AS kind, n.file_path AS file_path, n.start_line AS start_line, " +
-      "c.id AS cid, c.name AS cname",
-  );
+  const rows = await ask<SearchHit[]>("with_communities", { ids });
   const byId = new Map(rows.map((r) => [r.id, r]));
   return ids.flatMap((id) => {
     const r = byId.get(id);
@@ -383,8 +266,8 @@ export async function searchSymbols(text: string, limit = 12): Promise<SearchHit
       kind: r.kind,
       file_path: r.file_path,
       start_line: r.start_line,
-      communityId: r.kind === "Community" ? r.id : r.cid,
-      communityName: r.kind === "Community" ? r.name : r.cname,
+      communityId: r.kind === "Community" ? r.id : r.communityId,
+      communityName: r.kind === "Community" ? r.name : r.communityName,
     }];
   });
 }
@@ -420,47 +303,22 @@ export async function fetchTrace(source: string, target: string, allEdges = fals
   return r;
 }
 
-/** Each id's community, to tint the stars a diff (or a path) touches; every id, however many (see cypherForIds). */
+/** Each id's community, to tint the stars a diff (or a path) touches; every id, however many. */
 export async function fetchCommunitiesOf(ids: string[]): Promise<Map<string, string>> {
-  const rows = await cypherForIds<{ id: string; community: string }>(
-    ids,
-    (list) => `MATCH (n:CodeNode)-${MEMBER_OF}->(c:CodeNode) WHERE n.id IN ${list} RETURN n.id AS id, c.id AS community ORDER BY id`,
-  );
-  return new Map(rows.map((r) => [r.id, r.community]));
+  if (ids.length === 0) return new Map();
+  const rows = await ask<SearchHit[]>("with_communities", { ids });
+  return new Map(rows.flatMap((r) => (r.communityId ? [[r.id, r.communityId] as const] : [])));
 }
-
-/**
- * The dead_code tool's own filter, as cypher: Function / Class / Method nodes with a dead_reason whose dead_status is
- * dead (confirmed) or suspected / deprecated (possibly dead).
- */
-const DEAD_FILTER =
-  "n.kind IN ['Function', 'Class', 'Method'] AND n.metadata CONTAINS '\"dead_reason\"' AND (" +
-  ["dead", "suspected", "deprecated"].map((s) => `n.metadata CONTAINS '"dead_status": "${s}"'`).join(" OR ") +
-  ")";
 
 let deadPromise: Promise<DeadSymbol[]> | null = null;
 
 /** Every definition that the build flagged as dead or possibly dead, whatever community it is in, or in none, with the reason. */
 export function fetchDead(): Promise<DeadSymbol[]> {
   if (!deadPromise) {
-    deadPromise = cypherAll<{ id: string; name: string; kind: string; file_path: string; start_line: number | null; metadata: unknown; cid: string | null }>(
-      `MATCH (n:CodeNode) WHERE ${DEAD_FILTER} OPTIONAL MATCH (n)-${MEMBER_OF}->(c:CodeNode) ` +
-        "RETURN n.id AS id, n.name AS name, n.kind AS kind, n.file_path AS file_path, n.start_line AS start_line, " +
-        "n.metadata AS metadata, c.id AS cid ORDER BY file_path, start_line, id",
-      Infinity,
-    ).then((rows) =>
-      rows.map((r) => {
-        const m = parseMeta(r.metadata);
-        return {
-          id: r.id,
-          name: r.name,
-          kind: r.kind,
-          file_path: r.file_path,
-          start_line: r.start_line,
-          status: (m.dead_status as DeadStatus) ?? "suspected",
-          reason: String(m.dead_reason ?? ""),
-          communityId: r.cid,
-        };
+    deadPromise = ask<(Omit<DeadSymbol, "status" | "reason"> & { metadata: unknown })[]>("dead").then((rows) =>
+      rows.map(({ metadata, ...symbol }) => {
+        const m = parseMeta(metadata);
+        return { ...symbol, status: (m.dead_status as DeadStatus) ?? "suspected", reason: String(m.dead_reason ?? "") };
       }),
     );
     deadPromise.catch(() => {

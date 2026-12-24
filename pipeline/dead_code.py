@@ -1830,9 +1830,16 @@ def _direct_calls(graph: KnowledgeGraph) -> list[Edge]:
 
 
 def _implied_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
-    """(user, used, confidence) for the uses that are not direct calls: nested defs, overrides reached by dispatch, and
-    methods that implement one of a base, an interface or a trait."""
-    return _nested_uses(graph) + _dispatch_uses(graph)
+    """(user, used, confidence) for the uses that are not direct calls: nested defs, overrides reached by dispatch,
+    methods that implement one of a base, an interface or a trait, and what a class is built on."""
+    return _nested_uses(graph) + _dispatch_uses(graph) + _base_uses(graph)
+
+
+def _base_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
+    """A class that is used needs the classes and interfaces it is built on: ``class Sub extends Live``, ``new Sub()``."""
+    classes = tuple(f":{kind}" for kind in (NodeKind.CLASS, NodeKind.INTERFACE))
+    links = [e for kind in (EdgeType.EXTENDS, EdgeType.IMPLEMENTS) for e in graph.get_edges(edge_type=kind)]
+    return [(e.source_id, e.target_id, e.confidence) for e in links if e.source_id.endswith(classes)]
 
 
 def _nested_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
@@ -1860,14 +1867,17 @@ def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
     """An override reached by dispatch (``self.m()`` in a base class) runs only on an instance of its class or of a
     subclass, so those classes are its users, not the calling site (rapid type analysis). Taking the calling site
     kept every override of a never-built subclass alive. The same holds for a method that implements another, which
-    whoever has the interface may call."""
+    whoever has the interface may call; for one that takes the place of code (``replaces_code``) only if somebody calls that."""
     dispatch = [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if _is_dispatch(e)]
     implementing = [e for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS) if e.source_id.endswith(f":{NodeKind.METHOD}")]
     if not dispatch and not implementing:
         return []
     class_of, subclasses = _method_classes(graph), _subclass_index(graph)
     uses: list[tuple[str, str, float]] = []
+    wanted = _wanted_methods(graph, implementing)
     for e in implementing:
+        if e.metadata.get("replaces_code") and e.target_id not in wanted:
+            continue
         cls = class_of.get(e.source_id)
         users = _with_subclasses(cls, subclasses) if cls is not None else {e.target_id}
         sure = 1.0 if (e.metadata or {}).get("by_shape") else e.confidence  # Go: it does fit, and nobody says so in the code
@@ -1880,6 +1890,24 @@ def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
         users = _with_subclasses(cls, subclasses) if cls is not None else {e.source_id}
         uses.extend((user, e.target_id, e.confidence) for user in sorted(users))
     return uses
+
+
+def _wanted_methods(graph: KnowledgeGraph, implementing: list[Edge]) -> set[str]:
+    """The methods with code of their own that a call may reach through another one: those that something names, but for the methods
+    that take their place (``super.save()``), and those that stand for one that is wanted themselves."""
+    below: dict[str, set[str]] = defaultdict(set)
+    for e in implementing:
+        below[e.target_id].add(e.source_id)
+    if not any(e.metadata.get("replaces_code") for e in implementing):
+        return set()
+    named = {e.target_id for e in (*_direct_calls(graph), *graph.get_edges(edge_type=EdgeType.REFERENCES)) if e.source_id not in below[e.target_id]}
+    wanted: set[str] = set()
+    todo = [*named, *(e.source_id for e in implementing if not e.metadata.get("replaces_code"))]
+    while todo:
+        if (method := todo.pop()) not in wanted:
+            wanted.add(method)
+            todo += below[method]
+    return wanted
 
 
 def _method_classes(graph: KnowledgeGraph) -> dict[str, str]:

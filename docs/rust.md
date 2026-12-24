@@ -115,11 +115,13 @@ rust-analyzer index of the default features does not see. The calls phase takes 
 
 - **Items behind every `cfg` gate are kept, with the gate in `metadata.cfg`.** The index does not depend on the
   platform. Items with one name under different gates keep separate IDs, numbered `#2`, `#3` and so on in file order.
-- **Only test-generating macros are expanded.** Items made by other `macro_rules!`, by proc macros or by
-  `include!` of build output are not in the graph.
+- **Macro expansion is partial.** For a local `macro_rules!` in textual scope, the index reads a single
+  generated function or method signature from positional `ident` and `ty` arguments. It also handles a
+  rule that adds attributes and calls the same macro. Test generators and table macros have separate
+  support. Arbitrary expansions, procedural macros and `include!` of build output remain outside the graph.
 - **Visibility is not checked.** Code that compiles only names items it can see.
 - **Dead code judges functions and methods only.** Structs, enums, consts, statics and macros keep
-  `dead_code_roots: false` and get no verdict: a struct literal, a const read and a macro use are not CALLS edges yet.
+  `dead_code_roots: false` and get no verdict. Struct literals and const reads have no CALLS edges.
   Neither do functions in a file outside every module tree (`orphan`), which `include!` or a build script may
   still compile.
 - **Test helpers are never called dead.** Like every test symbol, a helper in a `#[cfg(test)]` module is alive. On

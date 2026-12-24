@@ -48,7 +48,7 @@ from pipeline.scan import leads_out
 from search.text_repr import resolve_source_path
 
 if TYPE_CHECKING:
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
 DEFAULT_TIMEOUT_S = 5.0
 DEFAULT_MAX_COMMITS = 8
@@ -613,7 +613,7 @@ def _select(commits: list[CommitWhy], introduced: CommitWhy | None, limit: int) 
 
 
 def why(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     symbol: str,
     roots: dict[str, Path],
     *,

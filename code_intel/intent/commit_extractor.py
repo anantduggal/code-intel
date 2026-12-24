@@ -1,7 +1,7 @@
 """Commit extraction pipeline — git log to intent records.
 
 Parses git history, filters trivial commits, maps changed files to
-structural graph symbols via KuzuDB, and batch-upserts enriched
+structural graph symbols in the graph, and batch-upserts enriched
 IntentRecords to Pinecone.
 """
 
@@ -12,7 +12,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import LINKS, GraphStore
 from code_intel.intent.models import TRIVIAL_COMMIT_PATTERNS, IntentRecord
 from code_intel.intent.store import IntentStore
 
@@ -36,7 +36,7 @@ class _CommitInfo:
 
 def extract_commits(
     repo_path: Path,
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     store: IntentStore,
     max_commits: int = 500,
 ) -> int:
@@ -45,13 +45,13 @@ def extract_commits(
     Pipeline:
     1. Parse git log into raw commit dicts
     2. Filter trivial commits (typos, wip, merge, bump, formatting, lint)
-    3. Map changed files to structural graph symbol IDs via KuzuDB
+    3. Map changed files to structural graph symbol IDs in the graph
     4. Build enriched IntentRecords with symbol context
     5. Batch upsert to Pinecone
 
     Args:
         repo_path: Absolute path to the repository root.
-        adapter: KuzuAdapter for symbol lookup in the structural graph.
+        adapter: GraphStore for symbol lookup in the structural graph.
         store: IntentStore for Pinecone upsert.
         max_commits: Maximum number of commits to parse.
 
@@ -181,10 +181,10 @@ def _is_trivial(message: str) -> bool:
     return any(pattern.search(message) for pattern in TRIVIAL_COMMIT_PATTERNS)
 
 
-def _map_changed_files_to_symbols(adapter: KuzuAdapter, file_paths: list[str]) -> list[str]:
-    """Map changed file paths to structural graph symbol IDs via KuzuDB.
+def _map_changed_files_to_symbols(adapter: GraphStore, file_paths: list[str]) -> list[str]:
+    """Map changed file paths to structural graph symbol IDs in the graph.
 
-    For each file path, queries KuzuDB for symbols defined in that file.
+    For each file path, asks the graph for symbols defined in that file.
     Returns unique symbol IDs, capped at 50 per INTENT-003 metadata limits.
     """
     seen: set[str] = set()
@@ -193,7 +193,7 @@ def _map_changed_files_to_symbols(adapter: KuzuAdapter, file_paths: list[str]) -
     for file_path in file_paths:
         try:
             rows = adapter.query(
-                "MATCH (f:CodeNode {file_path: $path})-[r:CodeRelation {type: 'DEFINES'}]->(s:CodeNode) RETURN s.id",
+                f"SELECT b.id FROM {LINKS} WHERE a.file_path = :path AND r.type = 'DEFINES'",
                 {"path": file_path},
             )
             for row in rows:

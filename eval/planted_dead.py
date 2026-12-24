@@ -75,13 +75,13 @@ def _build(repo: Path, db: Path) -> dict[str, tuple[str, str, str]]:
     exe = Path(sys.executable).parent / "code-intel"
     cmd = [str(exe)] if exe.exists() else [sys.executable, "-m", "code_intel.cli"]
     subprocess.run([*cmd, "build", "--repo", str(repo), "--db", str(db)], check=True, capture_output=True, text=True)
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
-    graph = KuzuAdapter(db)
+    graph = GraphStore(db)
     graph.init_db(read_only=True)
     try:
         rows = graph.query(
-            "MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class', 'Constant'] RETURN n.id, n.kind, n.name, n.metadata"
+            "SELECT n.id, n.kind, n.name, n.metadata FROM CodeNode n WHERE n.kind IN ('Function', 'Method', 'Class', 'Constant')"
         )
     finally:
         graph.close()

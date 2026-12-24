@@ -14,7 +14,7 @@ from code_intel.advanced.budget import estimate_tokens
 from code_intel.advanced.mcp import register_advanced_tools
 from code_intel.advanced.overview import Place, format_overview, overview
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.models import Edge, Node
 from code_intel.tests.graph_fixture import build_python_graph
 
@@ -69,7 +69,7 @@ def shop_db(tmp_path_factory) -> Path:
             graph.add_edge(Edge(member, cid, EdgeType.MEMBER_OF))
     db = root / "repo" / ".code-intel" / "graph.db"
     db.parent.mkdir(parents=True, exist_ok=True)
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db()
     adapter.bulk_load(graph)
     del adapter
@@ -77,8 +77,8 @@ def shop_db(tmp_path_factory) -> Path:
 
 
 @pytest.fixture(scope="module")
-def adapter(shop_db) -> KuzuAdapter:
-    a = KuzuAdapter(shop_db)
+def adapter(shop_db) -> GraphStore:
+    a = GraphStore(shop_db)
     a.init_db(read_only=True)
     return a
 

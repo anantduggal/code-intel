@@ -13,7 +13,7 @@ DEFAULT_DB_PATH = ".code-intel/graph.db"
 
 @click.command()
 @click.option("--repo", default=".", show_default=True, help="Repository root")
-@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to KuzuDB database (its state directory is read)")
+@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Path to the graph database (its state directory is read)")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Machine-readable output")
 @click.option(
     "--max-lag",

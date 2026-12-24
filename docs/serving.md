@@ -32,7 +32,9 @@ code-intel serve --db .code-intel/graph.db --port 8765 --allowed-host <your-subd
 - CORS is off unless you pass `--cors-origin`.
 - `--token` (or `CODE_INTEL_TOKEN`) requires a bearer token on every request.
 - The graph is opened read-only.
-- The `cypher` tool accepts only reading clauses: no `LOAD FROM`, `COPY`, `CALL`, writes or extensions.
+- The `sql` tool can only read the graph: SQLite itself refuses every other action. A question
+  runs in a process of its own, which ends after 10 seconds, or when SQLite needs more than 256 MB of memory in it, or a file
+  of more than 1 GB for sorting. The server answers others meanwhile.
 
 Restart the server after a full `code-intel build` to pick up the new graph.
 

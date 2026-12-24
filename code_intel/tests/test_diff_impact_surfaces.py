@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.explorer.changes import changes_payload
 from code_intel.mcp.tools.diff_impact import format_diff_impact
 from code_intel.tests.test_pr_removed_uses import FUNCTION_USERS, GONE, LIB, TWIN, UNSETTLED
@@ -21,7 +21,7 @@ FILES = {"lib/__init__.py": "", "app/__init__.py": "", "lib/core.py": LIB, "app/
 def _surfaces(tmp_path, base: dict[str, str], head: dict[str, str | None]) -> tuple[dict, str, dict]:
     """The report, the MCP reply with every section, and the overlay's payload, for one commit."""
     report = _report(tmp_path, {**FILES, **base}, {**FILES, **base, **head})
-    adapter = KuzuAdapter(tmp_path / "graph" / "graph.db")
+    adapter = GraphStore(tmp_path / "graph" / "graph.db")
     adapter.init_db(read_only=True)
     root = str(tmp_path / "repo")
     return (
@@ -63,7 +63,7 @@ def test_a_use_in_no_tier_is_in_the_short_reply_too(tmp_path):
         "app/rate.py": "from lib.core import fetch_rate\n\nRATE = fetch_rate(1)\n",
     }
     _surfaces(tmp_path, base, {"lib/core.py": GONE})
-    adapter = KuzuAdapter(tmp_path / "graph" / "graph.db")
+    adapter = GraphStore(tmp_path / "graph" / "graph.db")
     adapter.init_db(read_only=True)
     reply = format_diff_impact(adapter, str(tmp_path / "repo"), SPEC, 3, "")
     assert "## Removed, but still used (1)\n\n- fetch_rate (was lib/core.py:5): app/rate.py:1, app/rate.py:3\n" in reply

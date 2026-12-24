@@ -33,5 +33,5 @@ def format_callers(node_id: str, adapter: Any, staleness_header: str = "", limit
         ref = format_symbol_ref(qualified_name_of(row["id"], row["name"]), row["file_path"], row["start_line"])
         lines.append(f"{n}. {ref} ({row['kind']}){how_called(row, places.get((row['id'], 'CALLS'), []))}")
     if len(rows) > limit:
-        lines.append(f"\n{len(rows) - limit} more not shown. For all of them use cypher, or impact for transitive callers.")
+        lines.append(f"\n{len(rows) - limit} more not shown. For all of them use sql, or impact for transitive callers.")
     return staleness_header + "\n".join(lines)

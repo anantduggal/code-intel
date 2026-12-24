@@ -152,7 +152,7 @@ STEERING_NOTE = (
     "This repository has been indexed by code-intel, a code knowledge graph, available as MCP tools named "
     f"{MCP_PREFIX}*. Use them for structural questions before grepping: `context` for a symbol's callers, callees "
     "and types; `impact` for what breaks if a symbol changes (its blast radius); `query` to find where something is "
-    "defined or handled; `dead_code` for unused symbols; `cypher` for anything else about the graph. Tool results "
+    "defined or handled; `dead_code` for unused symbols; `sql` for anything else about the graph. Tool results "
     "carry file paths and line numbers, so read only the code you need to confirm. The graph can miss some calls "
     "(for example through untyped variables), so confirm with Grep or Read when a result looks incomplete."
 )
@@ -422,13 +422,15 @@ LANG_SUFFIXES = {
 # definitions per file suffix in a graph, read-only, in code-intel's own Python
 _COUNT_DEFS = (
     "import collections, json, sys\n"
-    "import kuzu\n"
-    "from code_intel.db import open_database\n"
-    "res = kuzu.Connection(open_database(sys.argv[1], read_only=True)).execute(\n"
-    "    \"MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class'] RETURN n.file_path\")\n"
-    "c = collections.Counter()\n"
-    "while res.has_next():\n"
-    "    c['.' + (res.get_next()[0] or '').rsplit('.', 1)[-1]] += 1\n"
+    "try:\n"
+    "    from code_intel.db import GraphStore as Store\n"
+    "    ask = \"SELECT file_path FROM CodeNode WHERE kind IN ('Function', 'Method', 'Class')\"\n"
+    "except ImportError:  # an arm from before December 2026\n"
+    "    from code_intel.db import KuzuAdapter as Store\n"
+    "    ask = \"MATCH (n:CodeNode) WHERE n.kind IN ['Function', 'Method', 'Class'] RETURN n.file_path\"\n"
+    "graph = Store(sys.argv[1])\n"
+    "graph.init_db(read_only=True)\n"
+    "c = collections.Counter('.' + (path or '').rsplit('.', 1)[-1] for (path,) in graph.query(ask))\n"
     "print(json.dumps(c))\n"
 )
 
