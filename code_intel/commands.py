@@ -43,7 +43,7 @@ _ROWS = (
     _Row(
         "callers",
         "code_intel.cli_graph.commands:callers",
-        "Direct callers of SYMBOL, then who only refers to it (passes it on, extends, imports or type-references it).",
+        "Direct callers of SYMBOL, then who only refers to it (passes it on, extends, imports or type-references it), and every other line of the project's files that names it.",
     ),
     _Row(
         "changes",
@@ -80,7 +80,7 @@ _ROWS = (
     _Row(
         "impact",
         "code_intel.cli_graph.commands:impact",
-        "What breaks if SYMBOL changes: dependents by tier, what it calls, tests that reach it.",
+        "What breaks if SYMBOL changes: dependents by tier, lines that may use it and that no link explains, what it calls, tests that reach it.",
     ),
     _Row(
         "languages",

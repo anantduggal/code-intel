@@ -13,13 +13,13 @@ from search.bm25 import build_bm25_index
 from search.neighbours import NEIGHBOURS_FILE, write_neighbours
 from search.segments import write_segments
 from search.symbols import SYMBOLS_FILE, SymbolIndex
-from search.text_repr import generate_body_representations
+from search.text_repr import MANIFEST_FILE, generate_body_representations
+from search.text_repr import load_source_roots as load_source_roots  # for all who read an index
 from search.tokenizer import TOKENIZER_VERSION
 
 logger = logging.getLogger(__name__)
 
 BODY_INDEX_FILE = "bm25_body.json"
-MANIFEST_FILE = "search_manifest.json"
 #: Lower-cased definition name -> number of definitions; small and fast to load (the hook's gate reads only this).
 NAMES_FILE = "names.json"
 _MANIFEST_FORMAT = 1
@@ -153,22 +153,3 @@ def _embed_locally(
     stats = build_local_embedding_index(rendered, ids, output_dir, embedder, unchanged=unchanged, render=render)
     logger.info("Local embeddings (%s): %d records, %d rendered, %d embedded, %d reused, %.1f s",
                 embedder.spec.name, stats.records, stats.rendered, stats.embedded, stats.reused, stats.seconds)
-
-
-def load_source_roots(index_dir: str | Path, repo_root: str | Path | None = None) -> dict[str, Path]:
-    """Source roots recorded at build time, keeping only those that still exist; ``repo_root`` fills a missing ``""``.
-
-    The literal retriever reads source from these roots, so an index whose repo has moved still works when the
-    server is told where the repo is now.
-    """
-    roots: dict[str, Path] = {}
-    path = Path(index_dir) / MANIFEST_FILE
-    if path.exists():
-        try:
-            recorded = json.loads(path.read_text()).get("source_roots", {})
-            roots = {prefix: Path(root) for prefix, root in recorded.items() if Path(root).is_dir()}
-        except (OSError, ValueError):
-            logger.warning("Unreadable search manifest at %s", path, exc_info=True)
-    if "" not in roots and repo_root is not None and Path(repo_root).is_dir():
-        roots[""] = Path(repo_root)
-    return roots

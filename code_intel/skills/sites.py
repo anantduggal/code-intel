@@ -19,11 +19,9 @@ import dataclasses
 import functools
 import json
 import os
-import re
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -31,15 +29,28 @@ from code_intel.cli_graph.queries import node_info
 from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
-from code_intel.graph import places_at
+from code_intel.graph import Place, places_at
 from code_intel.mcp.formatting import doubtful_lines
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
 from code_intel.skills.grammar import Stands
-from code_intel.skills.source import Match, Shape, SourceView, Span, innermost, names_itself, receiver, search, use_shape, view_of
-from pipeline.dead_code import is_test_path
+from code_intel.skills.source import (
+    Match,
+    Shape,
+    SourceView,
+    Span,
+    innermost,
+    is_a_name,
+    names_itself,
+    receiver,
+    runs_as_text,
+    search,
+    use_shape,
+    view_of,
+)
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import all_extensions
 from pipeline.languages.of_file import LANGUAGE, with_ending
+from pipeline.test_paths import is_test_path
 
 #: Edge types that make the source depend on the target, as ``callers`` reads them.
 DEPENDENT_EDGES = tuple(DEPENDENT_EDGE_WEIGHTS)
@@ -116,7 +127,9 @@ KINDS: dict[str, Kind] = {
     "unresolved-call": Kind("UNRESOLVED CALLS: read each line; the receiver's type decides", open=True, evidence=True),
     "reference": Kind("OTHER CODE REFERENCES (passed, assigned, attribute): read for indirect calls", open=True, evidence=True),
     "name-string": Kind(
-        "STRING LITERALS THAT ARE EXACTLY THE NAME (getattr, registries, config keys): possible dynamic use", open=True, evidence=True
+        "STRINGS THAT ARE THE NAME (getattr, registries, config keys) OR RUN IT (python -c, eval): possible dynamic use",
+        open=True,
+        evidence=True,
     ),
     "calls-other": Kind("CALLS ANOTHER SYMBOL WITH THIS NAME"),
     "import": Kind("IMPORTS / RE-EXPORTS", evidence=True),
@@ -198,6 +211,8 @@ class Sites:
     leads: dict[str, set[str]] = field(default_factory=dict)  # by file, the symbols of the name that its links lead to
     notes: list[str] = field(default_factory=list)
     aliases: dict[str, list[str]] = field(default_factory=dict)  # by file, the other names that an import gives the symbol there
+    unknown: list[str] = field(default_factory=list)  # files that name it, in a language the graph parses, that are not in the graph
+    too_many: bool = False  # so many files have its name that they were not looked at (``most`` of `find_sites_of_each`)
     mounts: Mounts = field(default_factory=Mounts)  # how the report names a graph symbol's file
 
     def by_class(self, include_tests: bool = True) -> dict[str, list[Hit]]:
@@ -254,81 +269,135 @@ def find_sites(
     """Join the graph's edges into ``node_id`` (and into every symbol sharing its name) with a whole-word search of the
     source under ``root``, and classify every hit. Import aliases (``import x as y``) are searched too, in the files that have them,
     unless ``aliases`` are given: these are searched everywhere. ``mounts`` maps the graph's paths to the files under ``root`` (`Mounts.of`)."""
-    target = Target.lookup(adapter, node_id)
-    target = dataclasses.replace(target, file_path=mounts.to_text(target.file_path))
-    names = [n for n in dict.fromkeys([target.name, *aliases]) if n and re.fullmatch(r"\w+", n)]
-    sites = Sites(target, names, notes=[] if names else ["the target has no plain name to search for; graph edges only"], mounts=mounts)
-    edges = _Edges.load(adapter, target, names, mounts)
-    indexed = _graph_files(adapter, mounts)
-
-    spans: dict[str, list[Span]] = {}  # by the file's path in the graph
-
-    @functools.cache
-    def file_at(path: str) -> _File:
-        return _File.open(root, path, spans.get(indexed.get(path, ""), []), path in indexed)
-
-    def read_spans(matches: list[Match]) -> list[Match]:  # of all files that have one with a single question
-        spans.update(_graph_spans(adapter, {indexed[m.path] for m in matches if m.path in indexed}))
-        return matches
-
-    if follow_import_aliases and not aliases and names:
-        matches = _search(
-            sites, root, file_at, read_spans, {link.path for link in edges.into_target.values() if not link.path.startswith("/")}
-        )
-    else:
-        matches = read_spans(search(root, names)) if names else []
-    covered: set[str] = set()
-    for path, in_file in _by_file(matches):
-        hits, cover = file_at(path).classify(in_file, edges)
-        sites.hits += hits
-        covered |= cover
-    sites.graph_only, sites.leads = edges.uncovered(covered), edges.leads
-    sites.notes += _coverage_notes(set(indexed), {m.path for m in matches})
-    return sites
+    return find_sites_of_each(adapter, [node_id], root, aliases, follow_import_aliases, mounts)[0]
 
 
-def _search(
-    sites: Sites,
+def find_sites_of_each(
+    adapter: GraphStore,
+    node_ids: Sequence[str],
     root: Path,
-    file_at: Callable[[str], _File],
-    read_spans: Callable[[list[Match]], list[Match]],
-    linked: Collection[str],
-) -> list[Match]:
-    """The matches of ``sites.names``, and of each other name that an import gives them (``sites.aliases``), where that is one: in the
-    file of the import, and in those of the ``linked`` files that import it from there under it."""
-    matches = read_spans(search(root, sites.names))
-    given: dict[str, set[str]] = defaultdict(set)
-    for m in matches:
-        alias = file_at(m.path).view.import_alias(m)
-        if alias and alias not in sites.names:
-            given[m.path].add(alias)
-    if not given:
-        return matches
-    others = sorted(set().union(*given.values()))
-    found = read_spans(search(root, others, sorted({*given, *linked})))
-    for m in found:
-        if m.path in linked and file_at(m.path).view.imports(m):
-            given[m.path].add(m.name)
-    sites.aliases = {path: sorted(names) for path, names in given.items()}
-    sites.names = sites.names + others
-    sites.notes.append("also searched import aliases, in the files that have them: " + ", ".join(others))
-    return matches + [m for m in found if m.name in given.get(m.path, ())]
+    aliases: Sequence[str] = (),
+    follow_import_aliases: bool = True,
+    mounts: Mounts = NO_MOUNTS,
+    most: int | None = None,
+) -> list[Sites]:
+    """`find_sites` of several symbols at the cost of little more than one: the graph is asked once for all of them, and each file is
+    read and parsed once, one after the other, so that never more than one is held. ``most``: so many files are looked at for all,
+    those of the first symbols first; one whose files do not fit any more has no hits, and says so (`Sites.too_many`)."""
+    each = []
+    for node_id in node_ids:
+        target = Target.lookup(adapter, node_id)
+        target = dataclasses.replace(target, file_path=mounts.to_text(target.file_path))
+        names = [n for n in dict.fromkeys([target.name, *aliases]) if is_a_name(n)]
+        notes = [] if names else ["the target has no plain name to search for; graph edges only"]
+        each.append(_Question(Sites(target, names, notes=notes, mounts=mounts), _Edges(target.id, target.kind == "Method")))
+    _Edges.load(adapter, [(q.edges, {*q.sites.names, q.sites.target.name}) for q in each], mounts)
+    files = _Files(adapter, root, mounts)
+    found = files.search({name for q in each for name in q.sites.names})
+    if most is not None:
+        files_of: dict[str, set[str]] = defaultdict(set)
+        for path, by_name in found.items():
+            for name in by_name:
+                files_of[name].add(path)
+        taken = set[str]()
+        for q in each:
+            wanted = taken.union(*(files_of[name] for name in q.sites.names))
+            taken, q.sites.too_many = (wanted, False) if len(wanted) <= most else (taken, True)
+    looked_for = [q for q in each if not q.sites.too_many]
+    for file, matches in files.each(found, {name for q in looked_for for name in q.sites.names}):
+        for q in looked_for:
+            if q.take(file, matches, q.sites.names) and follow_import_aliases and not aliases:
+                q.note_other_names(file)
+    if renamed := [(q, set().union(*q.other_names.values())) for q in each if q.other_names]:
+        where = {path for q, _ in renamed for path in (*q.other_names, *q.linked)}
+        others = {name for _, names in renamed for name in names}
+        for file, matches in files.each(files.search(others, where), others):
+            for q, names in renamed:
+                if file.path in q.linked:
+                    q.note_imported_names(file, matches, names)
+                q.take(file, matches, q.other_names.get(file.path, ()))
+    return [q.answer(files.indexed) for q in each]
 
 
-def _by_file(matches: list[Match]) -> Iterator[tuple[str, list[Match]]]:
-    """The matches per file, files in path order, each file's matches in line order."""
-    per_file: dict[str, list[Match]] = defaultdict(list)
-    for m in matches:
-        per_file[m.path].append(m)
-    for path in sorted(per_file):
-        yield path, sorted(per_file[path])
+_Found = dict[str, dict[str, list[Match]]]  # by file and name
 
 
-def _coverage_notes(indexed: set[str], paths: set[str]) -> list[str]:
+class _Files:
+    """The files under ``root``, and what the graph has of them."""
+
+    def __init__(self, adapter: GraphStore, root: Path, mounts: Mounts) -> None:
+        self._adapter, self._root = adapter, root
+        self.indexed = _graph_files(adapter, mounts)
+
+    def search(self, names: Collection[str], where: Collection[str] | None = None) -> _Found:
+        """The places of the names in the text of all files, or of these."""
+        found: _Found = {}
+        for m in search(self._root, sorted(names), sorted(where) if where is not None else None) if names else ():
+            found.setdefault(m.path, {}).setdefault(m.name, []).append(m)
+        return found
+
+    def each(self, found: _Found, names: Collection[str]) -> Iterator[tuple[_File, dict[str, list[Match]]]]:
+        """Each file that has one of these names, in path order, read when it is its turn."""
+        paths = sorted(path for path, by_name in found.items() if not by_name.keys().isdisjoint(names))
+        spans = _graph_spans(self._adapter, {self.indexed[path] for path in paths if path in self.indexed})
+        for path in paths:
+            yield _File.open(self._root, path, spans.get(self.indexed.get(path, ""), []), path in self.indexed), found[path]
+
+
+@dataclass
+class _Question:
+    """One symbol whose uses are looked for, while the files go by."""
+
+    sites: Sites
+    edges: _Edges
+    matches: dict[str, list[Match]] = field(default_factory=dict)  # by file
+    found: dict[str, tuple[list[Hit], set[str]]] = field(default_factory=dict)  # by file, what `_File.classify` says of them
+    other_names: dict[str, set[str]] = field(default_factory=dict)  # by file, what an import calls it there
+
+    @functools.cached_property
+    def linked(self) -> set[str]:
+        """The files under the searched root that have a link into it."""
+        return {link.path for link in self.edges.into_target.values() if not link.path.startswith("/")}
+
+    def take(self, file: _File, matches: Mapping[str, list[Match]], names: Collection[str]) -> bool:
+        """Classifies the matches of ``names`` in the file, with those that it has there already. Whether there are any."""
+        here = [m for name in names for m in matches.get(name, ())]
+        if here:
+            self.matches[file.path] = sorted([*self.matches.get(file.path, ()), *here])
+            self.found[file.path] = file.classify(self.matches[file.path], self.edges)
+        return bool(here)
+
+    def note_other_names(self, file: _File) -> None:
+        """What the imports of the file rename it to."""
+        if others := {alias for m in self.matches[file.path] if (alias := file.view.import_alias(m)) and alias not in self.sites.names}:
+            self.other_names[file.path] = others
+
+    def note_imported_names(self, file: _File, matches: Mapping[str, list[Match]], names: Collection[str]) -> None:
+        """Under which of these other names the file imports it from where it has that name."""
+        if others := {name for name in names if any(file.view.imports(m) for m in matches.get(name, ()))}:
+            self.other_names.setdefault(file.path, set()).update(others)
+
+    def answer(self, indexed: Collection[str]) -> Sites:
+        """``indexed``: the files that the graph has."""
+        sites, covered = self.sites, set[str]()
+        for _, (hits, cover) in sorted(self.found.items()):
+            sites.hits += hits
+            covered |= cover
+        if self.other_names:
+            others = sorted(set().union(*self.other_names.values()))
+            sites.aliases = {path: sorted(names) for path, names in self.other_names.items()}
+            sites.names = sites.names + others
+            sites.notes.append("also searched import aliases, in the files that have them: " + ", ".join(others))
+        sites.graph_only, sites.leads = self.edges.uncovered(covered), self.edges.leads
+        sites.unknown = sorted(path for path in self.matches if _is_code(path) and path not in indexed)
+        sites.notes += _coverage_notes(indexed, sites.unknown)
+        return sites
+
+
+def _coverage_notes(indexed: Collection[str], missing: list[str]) -> list[str]:
     """What the reader must know about files the graph lacks: their code uses are open, never settled."""
     if not indexed:
         return ["the graph indexes no files: every code use is open"]
-    missing = sorted(p for p in paths if _is_code(p) and p not in indexed)
     if not missing:
         return []
     shown = ", ".join(missing[:5]) + (", …" if len(missing) > 5 else "")
@@ -350,56 +419,57 @@ class _Edges:
     """The graph's dependent edges into every symbol named like the target."""
 
     target: str
-    at_line: dict[tuple[str, int], dict[str, set[int | None]]]  # (file, call line) -> the symbols it reaches, each with its columns
-    at_word: dict[tuple[str, int, int], set[str]]  # the same by the column of the name
-    by_caller: dict[str, dict[str, set[int]]]  # caller id -> same-name symbol it calls -> the edge's recorded lines
-    into_target: dict[str, GraphOnly]  # caller id -> its first edge into the target itself
-    certain: set[tuple[str, int]]  # (file, call line) where a call surely reaches the target
     of_method: bool  # the target is a method
-    leads: dict[str, set[str]]  # file -> the symbols of the name that its links lead to
+    #: (file, call line) -> the symbols it reaches, each with its columns
+    at_line: dict[tuple[str, int], dict[str, set[int | None]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
+    at_word: dict[tuple[str, int, int], set[str]] = field(default_factory=lambda: defaultdict(set))  # the same by the column of the name
+    #: caller id -> same-name symbol it calls -> the edge's recorded lines
+    by_caller: dict[str, dict[str, set[int]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
+    into_target: dict[str, GraphOnly] = field(default_factory=dict)  # caller id -> its first edge into the target itself
+    certain: set[tuple[str, int]] = field(default_factory=set)  # (file, call line) where a call surely reaches the target
+    leads: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))  # file -> the symbols of the name that its links lead to
     # Of a line, once for all its words: their columns, and what they are looked up on where an edge to a symbol stands.
     columns: dict[tuple[str, int], frozenset[int]] = field(default_factory=dict)
     receivers: dict[tuple[str, int, str], set[str]] = field(default_factory=dict)
 
-    @classmethod
-    def load(cls, adapter: GraphStore, target: Target, names: list[str], mounts: Mounts) -> _Edges:
-        """One query: every dependent edge into the target or into a symbol named like it, keyed by the caller's file
-        under the searched root."""
+    @staticmethod
+    def load(adapter: GraphStore, each: Sequence[tuple[_Edges, Collection[str]]], mounts: Mounts) -> None:
+        """One query for all: every dependent edge into a symbol that has one of the names, which the target has, too, keyed by the
+        caller's file under the searched root."""
+        by_name: dict[str, list[_Edges]] = defaultdict(list)
+        for edges, names in each:
+            for name in names:
+                by_name[name].append(edges)
         rows = adapter.query(
-            f"SELECT a.id, a.file_path, r.metadata, r.confidence, r.type, b.id, a.is_test FROM {LINKS} "
+            f"SELECT a.id, a.file_path, r.metadata, r.confidence, r.type, b.id, b.name, a.is_test FROM {LINKS} "
             # The symbols first: asked of the two ends of a link in one condition, SQLite walks through every link there is.
-            f"WHERE r.target IN (SELECT num FROM CodeNode WHERE name {among('names')} OR id = :id) AND r.type {among('types')} "
+            f"WHERE r.target IN (SELECT num FROM CodeNode WHERE name {among('names')}) AND r.type {among('types')} "
             # What a value can be by its use alone settles no line: the reader decides what it is.
             "AND coalesce(json_extract(r.metadata, '$.resolution_tier'), '') <> :guess ORDER BY a.id, r.type",
-            {
-                "names": names or [target.name],
-                "id": target.id,
-                "types": [*DEPENDENT_EDGES, *ASIDE_EDGES],
-                "guess": USED_ON_VALUE,
-            },
+            {"names": list(by_name), "types": [*DEPENDENT_EDGES, *ASIDE_EDGES], "guess": USED_ON_VALUE},
         )
-        by_symbol = partial(defaultdict, set)
-        edges = cls(
-            target.id, defaultdict(by_symbol), defaultdict(set), defaultdict(by_symbol), {}, set(), target.kind == "Method", by_symbol()
-        )
-        for caller, graph_file, meta, confidence, edge_type, callee, caller_is_test in rows:
-            caller_file = mounts.to_text(graph_file or "")
-            edges.leads[caller_file].add(callee)
+        for caller, graph_file, meta, confidence, edge_type, callee, name, is_test in rows:
+            user = GraphOnly(caller, mounts.to_text(graph_file or ""), None, edge_type, bool(is_test))
             places = places_at(confidence, meta)
-            lines = doubtful_lines(places)
-            for line, *more in places if caller_file else ():
-                column = more[0] if more else None
-                edges.at_line[(caller_file, line)][callee].add(column)
-                if column is not None:
-                    edges.at_word[(caller_file, line, column)].add(callee)
-            for line in lines if caller_file else ():
-                edges.by_caller[caller][callee].add(line)
-            if callee and callee == target.id and caller != callee:
-                first = next(iter(lines), None)
-                edges.into_target.setdefault(caller, GraphOnly(caller, caller_file, first, edge_type, bool(caller_is_test)))
-            if callee == target.id:
-                edges.certain.update((caller_file, line) for line, doubtful in lines.items() if not doubtful)
-        return edges
+            for edges in by_name[name]:
+                edges._add(user, callee, places)
+
+    def _add(self, user: GraphOnly, callee: str, places: Sequence[Place]) -> None:
+        """A link of ``user``, whose line is not known yet, to ``callee``."""
+        caller, path = user.caller, user.path
+        self.leads[path].add(callee)
+        lines = doubtful_lines(places)
+        for line, *more in places if path else ():
+            column = more[0] if more else None
+            self.at_line[(path, line)][callee].add(column)
+            if column is not None:
+                self.at_word[(path, line, column)].add(callee)
+        for line in lines if path else ():
+            self.by_caller[caller][callee].add(line)
+        if callee == self.target:
+            if caller != callee:
+                self.into_target.setdefault(caller, dataclasses.replace(user, line=next(iter(lines), None)))
+            self.certain.update((path, line) for line, doubtful in lines.items() if not doubtful)
 
     def resolve(self, m: Match, graph_def: str, shape: Shape, by_line: Mapping[int, Collection[Match]]) -> _Resolution:
         """What the graph says the use at ``m`` reaches. An edge that stands at another word of the line says nothing of this one. The edges of some languages have only their first call line, so a later call in
@@ -413,7 +483,7 @@ class _Edges:
             self.columns[here] = frozenset(other.col for other in by_line[m.line])
         words = self.columns[here]
         at_line = {symbol for symbol, columns in self.at_line.get((m.path, m.line), {}).items() if not columns <= words}
-        if at_line:
+        if at_line and (len(words) == 1 or self.target in at_line):  # of two words an edge without a column can stand for either
             return _Resolution(frozenset(at_line), AT_LINE, line=m.line)
         callees = self.by_caller.get(graph_def, {}) if shape is not Shape.OTHER else {}
         alike = {
@@ -529,7 +599,7 @@ class _File:
             return "unindexed"
         literal = self.view.text_at(m)
         if literal is not None:
-            return "name-string" if names_itself(literal, m.name) else "text"
+            return "name-string" if names_itself(literal, m.name) or (runs_as_text(m) and not self.view.in_docs(m)) else "text"
         if self.view.defines(m):
             return "definition"
         return "import" if self.view.imports(m) else ""

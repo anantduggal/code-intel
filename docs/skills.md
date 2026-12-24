@@ -97,7 +97,7 @@ outside git). Every hit lands in exactly one class:
 | unresolved-call | a call or a decoration the graph has no edge for: read the line |
 | decorator | `@name`, resolved by the graph to the symbol |
 | reference | a use that is not a call (passed, assigned, an attribute) |
-| name-string | a string literal that is exactly the name (`getattr`, a registry, a config key) |
+| name-string | a string that is exactly the name (`getattr`, a registry, a config key), or code that runs it (`lib.pay(4)` for `python -c` or `eval`) |
 | import, definition | an import or re-export; a `def` / `class` of the name |
 | local | Python: a parameter, a `name=` label, or a name its function assigns for itself; never the symbol (not with `--name`) |
 | text | prose in a string or a comment (in C-like languages, a trailing `//` or `/*` comment too) |
