@@ -1948,3 +1948,57 @@ def test_scip_typed_ranges_decode(tmp_path: Path) -> None:
     assert (first.line, first.col, first.end_line, first.end_col) == (29, 17, 29, 32)
     assert first.enclosing == (29, 0, 33, 1) and first.is_definition
     assert (second.line, second.col, second.end_line, second.end_col, second.enclosing) == (3, 4, 3, 9, None)
+
+
+BLOCKS = """\
+use std::collections::HashMap;
+#[derive(PartialEq, Eq, Hash, Default)] pub struct Key;
+impl Key { pub fn id(&self) -> u8 { 1 } }
+#[derive(Default)] pub struct Order;
+impl Order { pub fn id(&self) -> u8 { 2 } pub fn key(&self) -> Key { Key } }
+fn close() -> u8 { 3 }
+pub fn block(o: Order) -> u8 { { let o = Key; drop(o); } o.id() }  // Order.id
+pub fn inside(o: Order) -> u8 { { let o = o.key(); o.id() } }  // Order.key Key.id
+pub fn nested(o: Order) -> u8 { { let o = Key; { let o = Order; drop(o); } o.id() } }  // Key.id
+pub fn twice(o: Order) -> u8 { { let o = o.key(); let o = (o, 1); drop(o); } o.id() }  // Order.key Order.id
+pub fn same_block(o: Order) -> u8 { let o = o.key(); o.id() }  // Order.key Key.id
+pub fn condition(o: Order, k: bool) -> u8 { if k { let o = Key; drop(o); } else { let o = Key; drop(o); } o.id() }  // Order.id
+pub fn arm(o: Order, k: u8) -> u8 { match k { 0 => { let o = Key; drop(o); } _ => {} } o.id() }  // Order.id
+pub fn loops(o: Order) -> u8 { for _ in 0..1 { let o = Key; drop(o); } while o.id() > 9 { let o = Key; drop(o); } o.id() }  // Order.id
+pub fn closure(o: Order) -> u8 { let f = || { let o = Key; drop(o); }; f(); o.id() }  // Order.id
+pub fn unsafely(o: Order) -> u8 { unsafe { let o = Key; drop(o); } o.id() }  // Order.id
+pub fn or_else(o: Order, k: Option<Key>) -> u8 { { let Some(o) = k else { return 0 }; drop(o); } o.id() }  // Order.id
+pub fn value(o: Order) -> u8 { let n = { let o = Key; o.id() }; n + o.id() }  // Key.id Order.id
+pub fn in_macro(o: Order) -> u8 { println!("{}", { let o = Key; o.id() }); o.id() }  // Key.id Order.id
+pub fn function(k: bool) -> u8 { if k { let close = 1; return close; } close() }  // close
+pub fn second(mut m: HashMap<Key, Order>) { m.retain(|_, o| o.id() > 1); }  // Order.id
+pub fn second_typed() -> u8 { let f = |_, o: Order| o.id(); f(1, Order) }  // Order.id
+pub fn lives_on(k: Option<Key>) -> u8 { let o = Order; drop(o); let Some(o) = k else { return 0 }; drop(1); o.id() }  // Key.id
+pub fn two_deep(o: Order) -> u8 { { let o = Key; { let o = Order; { let o = Key; drop(o); } o.key(); } o.id(); } o.key(); 1 }  // Order.key Key.id
+pub fn awaited(o: Order) -> u8 { let f = async { let o = Key; drop(o); }; let g = async move { let o = Key; drop(o); }; drop((f, g)); o.id() }  // Order.id
+pub fn labelled(o: Order) -> u8 { let n = 'a: { let o = Key; if o.id() > 0 { break 'a 1; } 2 }; o.key(); n }  // Key.id Order.key
+pub fn constant(o: Order) -> u8 { let n = const { let o = 1; o }; o.id() + n }  // Order.id
+pub fn inner(o: Order) -> u8 { fn helper(o: Key) -> u8 { let o = o; o.id() } { let o = Key; helper(o); } o.id() }  // inner.helper Order.id
+pub fn in_a_closure(o: Order) -> u8 { let f = |o: Key| { { let o = Order; o.key(); } o.id() }; f(Key); o.key(); 1 }  // Order.key Key.id
+pub fn places(all: Vec<(Order, (u8, u8), Key)>) { all.iter().map(|(o, _, k)| (1, (o, 2), k)).for_each(|(_, (o, _), k)| { o.key(); k.id(); }); }  // Order.key Key.id
+pub trait Third { fn third(&self, _: Key, o: Order) -> u8 { o.id() } }
+pub fn to_the_end(o: Order) -> u8 { let k = o.key(); { let k = 1; drop(k); } if k.id() > 1 { let k = Order; drop(k); } k.id() }  // Order.key Key.id
+"""
+
+
+def test_a_name_ends_with_its_block_and_an_unnamed_parameter_has_its_place(tmp_path: Path) -> None:
+    rustc = shutil.which("rustc")
+    if rustc:
+        (tmp_path / "judge.rs").write_text(BLOCKS)
+        subprocess.run([rustc, "--edition=2021", "--crate-type=lib", "--emit=metadata", "--out-dir", str(tmp_path), str(tmp_path / "judge.rs")],
+                       check=True, capture_output=True, timeout=60)
+    graph = build_graph(tmp_path / "repo", {"Cargo.toml": '[package]\nname = "blocks"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": BLOCKS})
+    expected = {m[1]: set(m[2].split()) for m in re.finditer(r"^pub fn (\w+).*// (.+)$", BLOCKS, re.M)}
+    found: dict[str, set[str]] = {name: set() for name in expected}
+    calls = [(source.split(":")[1], target.split(":")[1]) for source, target in _calls(graph)]
+    for source, target in calls:
+        found.get(source, set()).add(target)
+    assert found == expected
+    assert {("inner.helper", "Key.id"), ("Third.third", "Order.id")} <= set(calls)
+    close = graph.get_node("src/lib.rs:close:Function")
+    assert close is not None and (close.metadata or {})["dead_status"] == "alive"
