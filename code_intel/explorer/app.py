@@ -40,6 +40,7 @@ from code_intel.explorer.changes import changes_payload
 from code_intel.explorer.drawing import draw, how
 from code_intel.explorer.project import SURE, Project, about, find
 from code_intel.extras import EXTRA_PACKAGES, MissingExtraError, has_extra, has_module, how_to_add
+from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.options import project_of
 from code_intel.freshness.revisions import graph_dir, resolve_graph, state_of
 from code_intel.mcp.code import Source
@@ -747,6 +748,7 @@ def create_mcp_server(
     allowed_hosts: list[str] | None = None,
     allowed_origins: list[str] | None = None,
     repo_path: str | Path | None = None,
+    now: Callable[..., Path] = up_to_date,
 ) -> FastMCP:
     """Create and configure the FastMCP server with registered tools.
 
@@ -756,6 +758,7 @@ def create_mcp_server(
         adapter: An open adapter to share; by default the database is opened read-only here.
         allowed_hosts: Host headers the HTTP transport accepts (DNS-rebinding protection); default loopback only.
         allowed_origins: Origin headers it accepts; default loopback only.
+        now: What gives the graph of the code as it is, for each question.
 
     Returns:
         A configured FastMCP instance with tools registered. Without ``adapter`` it follows the
@@ -799,7 +802,7 @@ def create_mcp_server(
         graph = register_tools(inner, revision_adapter, repo_path=repo_path, db_path=path)
         return GraphState(db_path=path, rev=rev, adapter=revision_adapter, mcp=inner, graph=graph)
 
-    follower = GraphFollower(db_path, load, given)
+    follower = GraphFollower(db_path, load, given, now)
     can_build = project_of(db_path, given) is not None
     if resolve_graph(db_path).exists() or not can_build:
         try:
@@ -823,6 +826,7 @@ def create_serve_app(
     cors_origins: tuple[str, ...] = (),
     token: str | None = None,
     repo_path: str | Path | None = None,
+    now: Callable[..., Path] = up_to_date,
 ) -> FastAPI:
     """Create the full FastAPI application wrapping the MCP server.
 
@@ -837,6 +841,7 @@ def create_serve_app(
         allowed_hosts: Further Host header names to accept (e.g. a public hostname in front of the server).
         cors_origins: Browser origins allowed to call the server (none by default).
         token: Shared secret required as a bearer token on every request.
+        now: As for :func:`create_mcp_server`.
 
     Returns:
         A FastAPI app with /health, the /api/mcp bridge, and the MCP transport mounted at /.
@@ -848,6 +853,7 @@ def create_serve_app(
         allowed_hosts=[h for n in names for h in (n, f"{n}:*")],
         allowed_origins=list(LOOPBACK_ORIGINS) + list(cors_origins),
         repo_path=repo_path,
+        now=now,
     )
     follower: GraphFollower = mcp.graph_follower  # type: ignore[attr-defined]
     from pipeline.fingerprint import resolve_repo_root

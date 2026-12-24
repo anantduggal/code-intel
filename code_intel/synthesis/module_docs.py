@@ -73,6 +73,7 @@ class DocsOptions:
     max_commits: int = 5000  # commits read per repository, counting only those that change documented code
     frontend_root: Path | None = None  # source root of paths under frontend/
     dry_run: bool = False  # compute every page and report what would change; write nothing
+    hidden: frozenset[str] = frozenset()  # files with an edit that the user hides from git: a summary written of them can tell of it
 
 
 @dataclass
@@ -1488,7 +1489,8 @@ def generate_docs(
         info = PageInfo(m.path, w.page, len(m.files), len(m.symbols), w.facts)
         target = out_dir / w.page
         old_text = target.read_text(encoding="utf-8") if target.is_file() else None
-        writes[w.page] = _summarize(info, w.text(), old_text, old_facts.get(w.page), summarizer)
+        tells = not opts.hidden.isdisjoint(f.file_path for f in m.files)
+        writes[w.page] = _summarize(info, w.text(), None if tells else old_text, old_facts.get(w.page), summarizer)
         pages.append(info)
     iw = _write_index(repo_root.name, head, idx, sources, mods, opts)
     stamp = head  # the commit the index names and docs.json records; the two always agree

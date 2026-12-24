@@ -46,6 +46,8 @@ if TYPE_CHECKING:
 
 P = ParamSpec("P")
 R = TypeVar("R")
+#: Gets a line for who asks.
+Tell = Callable[[str], None]
 
 #: Marks a command that answers from a graph (:func:`from_the_code_as_it_is`).
 ASKS = "asks_the_code_as_it_is"
@@ -86,7 +88,7 @@ def _on_stderr(text: str) -> None:
     click.echo(text, err=True)
 
 
-def up_to_date(db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Callable[[str], None] = _on_stderr) -> Path:
+def up_to_date(db: str | Path, repo: str | Path | None = None, *, apart: bool = False, tell: Tell = _on_stderr) -> Path:
     """The database file to read for a question on ``db``, once the graph is that of the files as they are now. ``repo`` is where
     the user says that the project is, for a graph whose own project is not found.
 

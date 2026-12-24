@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Callable, Collection
 from typing import Any
 
 from code_intel.extras import require
@@ -84,6 +85,16 @@ class IntentStore:
         )
         return results
 
+    def delete_saying(self, id_prefix: str, contents: Collection[str], of_this_project: Callable[[str], bool]) -> None:
+        """Delete the records under *id_prefix* whose content is one of *contents*, where the commit that they name is *of_this_project*."""
+        if not contents:
+            return
+        ids = [i for batch in self._index.list(namespace=PINECONE_NAMESPACE, prefix=id_prefix) for i in batch]
+        for n in range(0, len(ids), BATCH_SIZE):
+            held = self._index.fetch(ids=ids[n : n + BATCH_SIZE], namespace=PINECONE_NAMESPACE).vectors
+            said = {i: record.metadata or {} for i, record in held.items()}
+            self._delete([i for i, m in said.items() if m.get("content") in contents and of_this_project(m.get("commit_sha", ""))])
+
     def delete_by_prefix(self, id_prefix: str) -> None:
         """Delete all records whose ID starts with the given prefix.
 
@@ -95,11 +106,10 @@ class IntentStore:
         for id_batch in self._index.list(namespace=PINECONE_NAMESPACE, prefix=id_prefix):
             ids_to_delete.extend(id_batch)
 
-        if ids_to_delete:
-            # Delete in batches of 1000 (Pinecone limit)
-            for i in range(0, len(ids_to_delete), 1000):
-                batch = ids_to_delete[i : i + 1000]
-                self._index.delete(ids=batch, namespace=PINECONE_NAMESPACE)
-            logger.info("Deleted %d records with prefix '%s'", len(ids_to_delete), id_prefix)
-        else:
-            logger.info("No records found with prefix '%s'", id_prefix)
+        self._delete(ids_to_delete)
+        logger.info("Deleted %d records with prefix '%s'", len(ids_to_delete), id_prefix)
+
+    def _delete(self, ids: list[str]) -> None:
+        """In batches of 1000 (Pinecone limit)."""
+        for i in range(0, len(ids), 1000):
+            self._index.delete(ids=ids[i : i + 1000], namespace=PINECONE_NAMESPACE)

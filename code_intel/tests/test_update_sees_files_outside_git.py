@@ -334,7 +334,7 @@ case "$*" in {listing}) printf '{names}' ;; esac
     monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
 
 
-FILES = "*ls-files*--cached*--others*"  # with -t: "?" before a new name, "H" before one that git holds
+FILES = "*ls-files*--cached*--others*"  # with -v: "?" before a new name, "H" before one that git holds
 IGNORED = "*ls-files*--ignored*"
 
 

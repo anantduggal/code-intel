@@ -23,7 +23,7 @@ import click
 
 from code_intel.cli import _fail, require_files  # the CLI's one error style; cli imports this module only inside build
 from code_intel.freshness.current import workspace_commits, workspace_fingerprint, workspace_scans, workspace_states
-from code_intel.freshness.unreadable import as_noted, keep_texts
+from code_intel.freshness.unreadable import as_noted, keep_texts, read_hidden
 from code_intel.graph import KnowledgeGraph
 from code_intel.workspace import RepoMount, Workspace
 from pipeline.repo_files import noted, refused
@@ -215,19 +215,8 @@ def _write_outputs(
     text = generate_text_representations(graph)
     roots = {r.mount: r.root for r in workspace.repos}
     write_search_indexes(graph, output_dir, text, build_bm25=build_bm25_index, source_roots=roots, embedder="auto")
-    _write_embeddings(text, output_dir)
     workspace.save_sidecar(output_dir)
     _write_manifest(graph, symtab, workspace, scans, config_dir, output_dir, pickle_checksum, digest, commits)
-
-
-def _write_embeddings(text: dict[str, str], output_dir: Path) -> None:
-    from search.embeddings import build_embedding_index
-
-    try:
-        index = build_embedding_index(text, cache_dir=output_dir)
-        index.save(output_dir / "embedding_index")
-    except Exception as exc:  # noqa: BLE001 -- the single build's policy: search works without the embedding index
-        click.echo(f"  Warning: Embedding index skipped ({exc})", err=True)
 
 
 def _write_manifest(
@@ -241,7 +230,7 @@ def _write_manifest(
     digest: str,
     commits: dict[str, str],
 ) -> None:
-    from pipeline.fingerprint import create_manifest, listed
+    from pipeline.fingerprint import BuildManifest, create_manifest, listed
 
     manifest = create_manifest(_root_repository(workspace).root, None, graph.node_count, graph.edge_count, symtab)
     manifest.repo_root = str(config_dir.resolve())  # the workspace folder: its .code-intel.toml names every repository
@@ -253,6 +242,8 @@ def _write_manifest(
     mounted = {repo.mount: repo.root for repo in workspace.repos}
     manifest.read_files = as_noted(workspace_states(workspace, scans, noted()), mounted)
     manifest.as_before = sorted(noted().as_before)
+    folders = {repo.mount: (repo.root, scans[repo.name].scanner) for repo in workspace.repos}
+    manifest.read_hidden = read_hidden(manifest.read_files, folders, BuildManifest.load(output_dir))
     keep_texts(output_dir, manifest.read_files, mounted)
     manifest.excluded = _excluded(scans)
     manifest.listed = listed(next(iter(scans.values())).scanner, [repo.root for repo in workspace.repos])

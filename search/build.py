@@ -25,6 +25,7 @@ BODY_INDEX_FILE = "bm25_body.json"
 MANIFEST_FILE = "search_manifest.json"
 #: Lower-cased definition name -> number of definitions; small and fast to load (the hook's gate reads only this).
 NAMES_FILE = "names.json"
+TEXTS_FILE = "text_representations.json"
 _MANIFEST_FORMAT = 1
 
 
@@ -83,7 +84,7 @@ def write_search_indexes(
         logger.info("%s: indexed %d of %d documents", filename, count, len(text_reprs))
 
     write_index("bm25_index.json")
-    with open(output_dir / "text_representations.json", "w") as f:
+    with open(output_dir / TEXTS_FILE, "w") as f:
         json.dump(text_reprs, f)
     symbols = SymbolIndex.from_graph(graph)
     symbols.save(output_dir / SYMBOLS_FILE)

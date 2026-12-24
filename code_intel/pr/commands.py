@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 import click
 
 from code_intel.cli_graph.commands import _DEFAULT_DB, open_graph
+from code_intel.for_others import for_others
 from code_intel.freshness.ask import from_the_code_as_it_is
 from code_intel.gitref import NO_COMMIT, target_branch
 from pipeline.git_head import no_commit_yet
@@ -159,12 +160,13 @@ def pr(
     --post). The comment is sticky: each push edits the same comment.
     """
     target = _target(event_path, base, head, repo, gh_repo)
-    report, report_ms = _build(db, repo, target, depth, checks)
-    client = _client(post, target.number, target.gh_repo, token, api_url)
-    body = _comment(report, report_ms, db, target, client, previous, note, server_url, quiet=as_json)
+    with for_others(Path(repo), db, "the report is made") as handed:
+        report, report_ms = _build(str(handed.db), str(handed.repo), target, depth, checks)
+        client = _client(post, target.number, target.gh_repo, token, api_url)
+        body = _comment(report, report_ms, str(handed.db), target, client, previous, note, server_url, quiet=as_json)
+        # Read again rather than threaded out of build_report: only --review pays for it (one `git diff`).
+        diffs = _read_diff(str(handed.repo), target.spec) if with_review else None
     _write_out(body, output)
-    # Read again rather than threaded out of build_report: only --review pays for it (one `git diff`).
-    diffs = _read_diff(repo, target.spec) if with_review else None
     if as_json:
         click.echo(json.dumps(report, indent=2, default=str))
     elif not post:

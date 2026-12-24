@@ -69,6 +69,9 @@ class BuildManifest:
     as_before: list[str] = field(default_factory=list)
     # Digest of the names that git gave to the build (:func:`listed`). None where the build did not keep it.
     listed: str | None = None
+    # The files whose changes were hidden from git (``git update-index --skip-worktree``, ``--assume-unchanged``) when their text in
+    # ``read_files`` was read, by graph path. None when the build did not record them.
+    read_hidden: list[str] | None = None
     # Files left out per pattern, by repo side ("be"/"fe").
     excluded: dict[str, dict[str, int]] = field(default_factory=dict)
     # Digest of the build's non-git inputs (tool version, config file, patterns, frontend, disabled

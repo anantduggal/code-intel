@@ -35,6 +35,10 @@ code-intel serve --db .code-intel/graph.db --port 8765 --allowed-host <your-subd
 - The `sql` tool can only read the graph: SQLite itself refuses every other action. A question
   runs in a process of its own, which ends after 10 seconds, or when SQLite needs more than 256 MB of memory in it, or a file
   of more than 1 GB for sorting. The server answers others meanwhile.
+- With `--host` or `--allowed-host` others ask, too. If you hide a change of a file from git (`git update-index --skip-worktree` or
+  `--assume-unchanged`), they are answered from git's version of it, on a second graph that follows your code. A change that you hide while
+  the server runs ends its answers until you start it again. In a sparse checkout git takes `--skip-worktree` off a file that lies on the
+  disk, so the change is not hidden: use `--assume-unchanged` there.
 
 Restart the server after a full `code-intel build` to pick up the new graph.
 

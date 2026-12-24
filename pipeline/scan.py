@@ -301,15 +301,26 @@ def _source_files(root: Path) -> list[str]:
     """What a build reads: every file that git holds, and every new one that it does not ignore, whether or not anybody has
     added it yet. Another repository that lies in the folder is one entry to git, ending in "/", and is not read. Nor is a new
     file whose name is no text (Linux allows any bytes), since the graph stores names as text."""
+    return _listed(root)[0]
+
+
+def _listed(root: Path) -> tuple[list[str], frozenset[str]]:
+    """The :func:`_source_files`, and those of them whose changes the user hides from git: one question to git for both."""
     try:
-        entries = _ls_files(root, "-t", "--cached", "--others", "--exclude-standard")
+        entries = _ls_files(root, "-v", "--cached", "--others", "--exclude-standard")
     except subprocess.CalledProcessError as exc:  # git refuses to look at the disk, as with core.bare: the index still answers
-        names = _ls_files(root)
+        entries = _ls_files(root, "-v")
         _say_not_known(root, os.fsdecode(exc.stderr).strip())
-        return names
+        return [entry[2:] for entry in entries], hidden_among(entries)
     # '?' marks the new ones; dict, for a file in conflict has an entry for each side
     names = {entry[2:]: entry.startswith("?") for entry in entries}
-    return [name for name, new in names.items() if not name.endswith("/") and not (new and printable(name) != name)]
+    return [name for name, new in names.items() if not name.endswith("/") and not (new and printable(name) != name)], hidden_among(entries)
+
+
+def hidden_among(entries: Iterable[str]) -> frozenset[str]:
+    """Of the entries of ``git ls-files -v`` the names with a mark that hides changes: S is skip-worktree, a small letter assume
+    unchanged."""
+    return frozenset(entry[2:] for entry in entries if entry[:1] == "S" or entry[:1].islower())
 
 
 def _ignored_files(root: Path) -> set[str]:
@@ -383,6 +394,7 @@ class Scanner:
     def __init__(self) -> None:
         self._cache: dict[Path, list[str]] = {}
         self._out: dict[Path, list[str]] = {}
+        self._hidden: dict[Path, frozenset[str]] = {}
         self._led: dict[Path, dict[str, tuple[str, bool]]] = {}
         self._ignored: dict[Path, set[str]] = {}
         self._states: dict[Path, FileState | None] = {}
@@ -392,7 +404,7 @@ class Scanner:
         """Tracked files under *root* that no link takes out. Later calls reuse the lists."""
         key = root.resolve()
         if key not in self._cache:
-            names = _source_files(key)
+            names, self._hidden[key] = _listed(key)
             led = _followed(key, names)
             self._led[root] = led
             self._out[key] = [f for f in names if f in led and led[f][1]]
@@ -403,6 +415,12 @@ class Scanner:
         """The files under *root* that a link takes out: not among :meth:`files`."""
         self.files(root)
         return list(self._out[root.resolve()])
+
+    def hidden(self, root: Path) -> frozenset[str]:
+        """The files under *root* whose changes the user hides from git, as they were marked when :meth:`files` listed them, which is
+        before any of them is read."""
+        self.files(root)
+        return self._hidden[root.resolve()]
 
     def leads_out(self, root: Path, name: str) -> bool:
         """Whether :func:`leads_out` names *name*. git is asked once for each place to which a link leads: a file may
