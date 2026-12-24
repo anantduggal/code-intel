@@ -85,6 +85,8 @@ Some live code is reached by no call and no plain read of its name. code-intel k
   `HOOKS.append(fn)`);
 - Python definitions named by their path in a string (`BACKENDS = {"card": "shop.cards.charge"}`): a function, a class, a
   constant, or a method and its class;
+- definitions of Python, TypeScript and JavaScript named by their path in a settings file (`handler: src/orders.create`,
+  `uvicorn shop.web:create_app`): see `settings` in [frameworks](frameworks.md);
 - names read inside f-string interpolations (`f"{PREFIX}-tag"`);
 - handlers a framework calls (routes, hooks, tasks, Django conventions): see [frameworks](frameworks.md). Dead code
   adds pluggy markers bound to any name (`impl = pluggy.HookimplMarker("shop")`, then `@impl`);

@@ -638,15 +638,15 @@ def _framework_roots(
     graph: KnowledgeGraph, repo_path: Path, symbol_by_id: dict[str, Node]
 ) -> tuple[dict[str, str], frozenset[str]]:
     """The framework plug-ins' roots among the symbols, and the classes they claim by a base or a route. A user's
-    ``[dead_code] alive_patterns`` (the config plug-in) keeps a class without saying which of its methods run, so it
-    claims none."""
+    ``[dead_code] alive_patterns`` (the config plug-in) or a path in a settings file keeps a class without saying which of its
+    methods run, so neither claims one."""
     from pipeline.frameworks.stage import framework_alive_roots
 
     roots = {nid: r for nid, r in framework_alive_roots(graph, repo_path).items() if nid in symbol_by_id}
     claimed = frozenset(
         nid
         for nid, reason in roots.items()
-        if symbol_by_id[nid].kind == NodeKind.CLASS and not reason.startswith("alive_framework: config:")
+        if symbol_by_id[nid].kind == NodeKind.CLASS and not reason.startswith(("alive_framework: config:", "alive_framework: settings:"))
     )
     return roots, claimed
 

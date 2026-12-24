@@ -22,7 +22,7 @@ import os
 import subprocess
 import time
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -185,6 +185,21 @@ def ending_with(root: Path, *endings: str) -> list[Path]:
     except (subprocess.CalledProcessError, OSError):
         return []
     return [root / path for path in listed if path.endswith(endings)]
+
+
+def texts_ending_with(root: Path, *endings: str, most: int) -> Iterator[tuple[str, str]]:
+    """(path under *root*, text) of each of those files that has at most *most* bytes. The list holds no file that a link
+    takes out of the repository, but one may have become such a link since."""
+    for path in ending_with(root, *endings):
+        name = path.relative_to(root).as_posix()
+        try:
+            if _leads_out(root, name):
+                is_file(root, path)  # notes it as refused
+            elif path.stat().st_size <= most:
+                _take_state(path)
+                yield name, read_as_noted(path).decode("utf-8", errors="replace")
+        except OSError:  # gone since, not to be read, or a folder: another repository that git holds by its name
+            is_file(root, path)
 
 
 def look_for_listed(root: Path, *names: str) -> None:
