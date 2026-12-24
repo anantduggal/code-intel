@@ -112,11 +112,8 @@ def test_a_place_that_is_given_on_may_be_set(tmp_path: Path) -> None:
 def test_the_symbols(tmp_path: Path) -> None:
     code = 'package shop\ntype Till struct {\n\t// how many\n\tcount, sold int `json:"c"`\n\t*Base\n}\ntype Base struct{}\nconst (\n\tlow int = iota\n\thigh\n)\nvar a, b = 1, f()\n'
     graph = link_module(tmp_path, {"a.go": code})
-    said = {
-        n.id: (n.start_line, n.metadata.get("type"), n.metadata.get("default"))
-        for n in graph.iter_nodes()
-        if n.kind in ("Field", "Constant")
-    }
+    members = [(n, n.metadata or {}) for n in graph.iter_nodes() if n.kind in ("Field", "Constant")]
+    said = {n.id: (n.start_line, metadata.get("type"), metadata.get("default")) for n, metadata in members}
     assert said == {
         "a.go:Till.count:Field": (4, "int", None),
         "a.go:Till.sold:Field": (4, "int", None),
@@ -129,7 +126,8 @@ def test_the_symbols(tmp_path: Path) -> None:
     defined = {(e.source_id, e.target_id) for e in graph.added if e.type == EdgeType.DEFINES}
     assert ("a.go:a.go:File", "a.go:low:Constant") in defined and not any(target.endswith(":Field") for _source, target in defined)
     count = graph.get_node("a.go:Till.count:Field")
-    assert count is not None and count.metadata["owner"] == "a.go:Till:Class" and count.source == 'count, sold int `json:"c"`'
+    assert count is not None and count.source == 'count, sold int `json:"c"`'
+    assert (count.metadata or {})["owner"] == "a.go:Till:Class"
 
 
 def test_a_value_on_several_lines_stands_on_one(tmp_path: Path) -> None:

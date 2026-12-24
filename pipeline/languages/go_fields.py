@@ -15,6 +15,7 @@ from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from pipeline.languages.engine import text
 from pipeline.languages.go_build import meant
+from pipeline.languages.go_parse import part
 from pipeline.languages.go_types import EitherOf, GoType, StructOf, TypeRef, embedded_name, repeated
 
 if TYPE_CHECKING:
@@ -47,22 +48,25 @@ class Members:
                 names = [text(n, source) for n in decl.children_by_field_name("name")] or [embedded_name(written, source)]
                 for name in names:
                     if name != "_":
-                        made = _symbol(f"{type_id.rsplit(':', 1)[0]}.{name}", NodeKind.FIELD, name, decl, source, gf, type=written)
-                        made.metadata["owner"] = type_id  # no DEFINES link: fields are no members to those who walk these
+                        at = f"{type_id.rsplit(':', 1)[0]}.{name}"
+                        # `owner`, no DEFINES link: fields are no members to those who walk these
+                        made = _symbol(at, NodeKind.FIELD, name, decl, source, gf, {"owner": type_id}, type=written)
                         self.declared[gf.package.import_path, type_key, name].append((add(made), gf.condition))
 
     def value(self, name: str, spec: SyntaxNode, source: bytes, gf: GoFile, value: SyntaxNode | None, add: Callable[[Node], str]) -> None:
         """A constant, or a variable, of the package."""
         given = repeated(spec) if spec.type == "const_spec" else spec
         made = _symbol(
-            f"{gf.path}:{name}", NodeKind.CONSTANT, name, spec, source, gf, type=given.child_by_field_name("type"), default=value
+            f"{gf.path}:{name}", NodeKind.CONSTANT, name, spec, source, gf, {}, type=given.child_by_field_name("type"), default=value
         )
         self.declared[gf.package.import_path, "", name].append((add(made), gf.condition))
 
 
-def _symbol(at: str, kind: NodeKind, name: str, decl: SyntaxNode, source: bytes, gf: GoFile, **said: SyntaxNode | None) -> Node:
+def _symbol(
+    at: str, kind: NodeKind, name: str, decl: SyntaxNode, source: bytes, gf: GoFile, more: dict[str, str], **said: SyntaxNode | None
+) -> Node:
     owner = at.rsplit(":", 1)[1]
-    metadata = {key: _short(n, source) for key, n in said.items() if n is not None}
+    metadata = more | {key: _short(n, source) for key, n in said.items() if n is not None}
     return Node(
         id=f"{at}:{kind}",
         name=name,
@@ -201,7 +205,7 @@ class Uses:
         elements = [e for e in body.named_children if e.type != "comment"] if body is not None else []
         for i, element in enumerate(elements):
             key = element.child_by_field_name("key") if element.type == "keyed_element" else None
-            value = _inner(element.child_by_field_name("value") if key is not None else element)
+            value = _inner(part(element, "value") if key is not None else element)
             if isinstance(shape, StructOf):
                 name = text(key, self.w.src) if key is not None else shape.fields[i][0] if i < len(shape.fields) else ""
                 if (member := self._field(t, name)) is not None:  # of an embedded type, too, since Go 1.27
