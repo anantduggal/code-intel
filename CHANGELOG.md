@@ -1297,6 +1297,10 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`callers`, `impact` and `sites` start no git where nothing changed.** Each of them asked git for the list of all files of the project. Now the note that
+  says that the graph is up to date also says that the graph's directory of words has the very files that git lists. A question looks whether the folders,
+  the lists of what is ignored, git's index, the branch and the settings are still as they were noted, and asks git only where one is not. A project with
+  a submodule, or with another repository in a folder, is listed by git each time, as before.
 - **`callers` and `impact` leave you fewer lines to read.** Of a name that is also a common word they listed many lines that cannot be a use. These count
   as "Not it" now: `</Row>`, whose beginning is the use, and `<main>`; the field that a type declares; the path of an import that says by name what it
   brings in, such as `import { x } from "a/set"`; and code outside of the function in which a function is defined that is only called there. A string
