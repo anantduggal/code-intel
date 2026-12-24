@@ -9,7 +9,7 @@ from pathlib import Path
 
 from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
-from code_intel.tests.differential import Repo, run_replay
+from code_intel.tests.differential import Repo, build, load, run_replay
 
 PICK = {
     "shop/__init__.py": "",
@@ -46,5 +46,10 @@ def test_a_refreshed_python_call_binds_no_typescript_class(tmp_path: Path) -> No
 
 
 def test_a_python_call_binds_no_go_function(tmp_path: Path) -> None:
-    full = run_replay(tmp_path, [("settings", _writer(SETTINGS))])[-1].full
-    assert not _foreign_calls(full, "shop/load.py:load:Function")
+    repo, db = Repo(tmp_path / "repo"), tmp_path / "state" / "graph.db"
+    _writer(SETTINGS)(repo)
+    repo.commit("settings")
+    build(repo.path, db, incremental=False)
+    graph = load(db)
+    assert graph.get_node("svc/settings.go:Default:Function")  # it is there to be taken for the Python name
+    assert not _foreign_calls(graph, "shop/load.py:load:Function")
