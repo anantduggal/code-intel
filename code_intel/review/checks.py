@@ -12,7 +12,7 @@ import difflib
 import re
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import PurePosixPath
@@ -39,13 +39,14 @@ from code_intel.review.signatures import (
     index_calls,
 )
 from code_intel.review.snapshot import Snapshot
+from code_intel.review.written import ONLY_BEHIND, Does, does, language_of
 
 if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
     from code_intel.advanced.tests_for import SelectedTest, Selector
     from code_intel.review.drift import SiblingIndex
     from code_intel.review.go_uses import GoUses
-    from code_intel.review.removed_uses import _Head
+    from code_intel.review.removed_uses import Verdict, _Head
     from pipeline.languages.go_surface import Surface
 
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
@@ -802,6 +803,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             said[u.path, u.line].add(u.verdict)
         broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts and at[0].endswith(".py")}
         found = {at for at, verdicts in said.items() if verdicts == {Verdict.FOUND}}  # not REBOUND: what takes the use over may not fit
+        names_it = _Names(ctx, bn, said if sid in left else None)
         sites = [_broken_use(ctx, bn, path, line) for path, line in sorted(broken)]
         site_conf = [0.95] * len(sites)
         seen_sites = {(s.path, s.line or 0) for s in sites}
@@ -828,14 +830,14 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                 # the referencing line was edited: still broken only if its new text keeps the old name
                 fd = ctx.diff.by_old().get(src_b.file_path)
                 h = fd.hunk_for_old(bline) if fd else None
-                hit = next((ln for ln, t in sorted((h.added if h else {}).items()) if written.search(t)), None)
+                hit = next((ln for ln, t in sorted((h.added if h else {}).items()) if written.search(t) and names_it.at(hpath, ln)), None)
                 if hit is None:
                     continue
                 hline, conf = hit, 0.8
             else:
                 conf = 0.95
             text = ctx.head.line(hpath, hline)
-            if not written.search(text) or (hpath, hline) in found:
+            if not written.search(text) or (hpath, hline) in found or not names_it.at(hpath, hline):
                 continue
             hline_owner = src_h_id
             if in_go:
@@ -861,7 +863,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`"
             sites.append(Evidence(hpath, hline, note, text.strip()[:160], "RIGHT",
                                   f"base {_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(hpath, hline)))
-        for site in (s for s in _text_references(ctx, bn, seen_sites) if (s.path, s.line or 0) not in found):
+        for site in (s for s in _text_references(ctx, bn, seen_sites) if (s.path, s.line or 0) not in found and names_it.at(s.path, s.line or 0)):
             where = "" if not in_go else lost_to(ctx, bn, site.path, site.line) if site.line is not None else None
             if where is not None:
                 sites.append(site)
@@ -905,6 +907,33 @@ def _broken_use(ctx: Context, bn: Node, path: str, line: int) -> Evidence:
     imported = _FROM_IMPORT.match(text)
     note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`"
     return Evidence(path, line, note, text[:160], "RIGHT", f"`{bn.name}` leads to no definition there", ctx.in_diff(path, line))
+
+
+class _Names:
+    """Whether a line of the head that has the name of the removed definition *gone* can mean it. It cannot where every place of the name on
+    the line is certainly something else: a variable of that name, which is set and read, and no method is used by it. Any other form can.
+    *said*: what the look-up by name says of a Python project."""
+
+    def __init__(self, ctx: Context, gone: Node, said: Mapping[tuple[str, int], set[Verdict]] | None) -> None:
+        self._ctx, self._gone, self._said = ctx, gone, said
+        self._does: dict[str, dict[int, set[Does]] | None] = {}
+
+    def at(self, path: str, line: int) -> bool:
+        if path.endswith(".py"):
+            module = self._ctx.names.module(path)
+            if self._said is None or module is None:
+                return True  # not looked for, or a file that cannot be parsed
+            there = self._said.get((path, line), set())  # what is loaded, read behind a dot or imported there, and no name that is set
+            looked_up = there - {"unseen"} if class_id_of(self._gone) is not None else there
+            return bool(looked_up) or line in module.said_otherwise(self._gone.name)
+        if path not in self._does:
+            self._does[path] = does(path, "\n".join(self._ctx.head.lines(path)), self._gone.name)
+        if (lines := self._does[path]) is None or line not in lines:
+            return True
+        a_variable = {Does.BOUND, Does.NOTED}
+        if self._gone.kind == NodeKind.METHOD and language_of(path) in ONLY_BEHIND:
+            a_variable.add(Does.READ)
+        return not lines[line] <= a_variable
 
 
 def _text_references(ctx: Context, bn: Node, seen: set[tuple[str, int]]) -> list[Evidence]:
