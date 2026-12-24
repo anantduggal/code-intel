@@ -1340,6 +1340,11 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **After an upgrade your agent goes by the rules of the new code-intel; `code-intel setup` need not run again.** The rules and the procedures were copied
+  into `CLAUDE.md`, `AGENTS.md` and the skill files on the day of `setup`, and stayed as they were. Now the server says them itself, and that they hold over
+  such a copy. The files keep a few lines that point there; `code-intel rules` and `code-intel skill NAME` print the texts of the installed version. A build
+  or setup that you run brings older files to this form and names each one. Where these files are in git, upgrade together: an older code-intel lacks the
+  two commands.
 - **A symbol is found by its name without reading all symbols of the graph.** Each command and tool that is given a name, and each question for the
   places of a name, read every symbol, so it took longer the larger the project is. The graph's database has an index on the names now. A graph of an
   older version is built anew once.
