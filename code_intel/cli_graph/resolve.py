@@ -24,12 +24,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.constants import ASIDE_EDGES, DEFINITION_KINDS, RUNS, SCOPE_KINDS
-from code_intel.db import LINKS, among
+from code_intel.db import LINKS, among, in_any_letters
 from code_intel.dispatch import StoredFits, groups_through
 from code_intel.mcp.resolve import also_fields, by_path, elsewhere, fields_beside, fields_meant, in_file
 from code_intel.models import is_nested_def
 
 _KIND_RANK = {"Method": 1, "Constant": 2, "File": 3}  # any other definition: 0
+_NUMBERED = re.compile(r"#\d+$")  # one of several symbols of a name
 _FILE_LINE = re.compile(r"^(?P<file>.+?):(?P<line>\d+)$")
 
 
@@ -52,6 +53,8 @@ def _rows_to_dicts(rows: list[list[Any]]) -> list[dict[str, Any]]:
 
 _NODES = "SELECT id, name, kind, file_path, start_line, end_line, is_test, qualified_name FROM CodeNode WHERE "
 _DEFINITIONS = f"{_NODES}kind {among('kinds')} AND "
+#: Those that can have a qualified name with a given end. A symbol is found by its name in an index, by the end of a longer text never.
+_NAMED = f"{_DEFINITIONS}name {among('own')} AND "
 
 
 def _file_paths_matching(adapter: Any, path: str) -> list[str]:
@@ -110,6 +113,14 @@ def caller_counts(adapter: Any, ids: list[str], types: tuple[str, ...] = RUNS) -
     return counts
 
 
+def _own_names(end: str) -> list[str]:
+    """What a symbol can be called whose qualified name has this end: a qualified name ends in the symbol's own, and after that at most in the
+    ``!`` of a macro and the parameters of a Java method. One with a number at its end (``till::pay#2``) can be of a function without a name,
+    ``app.get#1``, which is called by its text: ``app.get('/orders')``."""
+    ends = {end, re.sub(r"!?(?:\([^()]*\))?$", "", end)}  # C++ has a name with brackets: ``operator()``
+    return sorted(ends | {end[sign.end() :] for end in ends for sign in re.finditer(r"[.:]+", end)})
+
+
 def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
     """Every definition named ``name`` (exact, then dotted-qualified, then case-insensitive). Returns (matches, how).
 
@@ -119,11 +130,12 @@ def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
         return _with_ids(adapter, ids), "qualified"
     if "." in name and not name.endswith("."):
         # Class.method or module.func: match the tail of the qualified name ("module.path:Class.method").
+        own, those = _own_names(name), _DEFINITIONS if _NUMBERED.search(name) else _NAMED
         rows = adapter.query(
-            _DEFINITIONS + "(ends_with(qualified_name, :colon) OR ends_with(qualified_name, :dot) OR qualified_name = :q "
+            those + "(ends_with(qualified_name, :colon) OR ends_with(qualified_name, :dot) OR qualified_name = :q "
             "OR ends_with(qualified_name, :path))",
             # :path: the Rust form (`Db.get` -> `..::Db::get`); Python qualified names never contain `::`
-            {"kinds": kinds, "colon": ":" + name, "dot": "." + name, "q": name, "path": "::" + name.replace(".", "::")},
+            {"kinds": kinds, "own": own, "colon": ":" + name, "dot": "." + name, "q": name, "path": "::" + name.replace(".", "::")},
         )
         # Dots all the way: the graph stores "pkg.mod:Class.method", but people type "pkg.mod.Class.method", and
         # nothing in the text says where the module ends. Try each split, rightmost first: "pkg.mod:func" is the
@@ -136,8 +148,8 @@ def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
                 break
             split = ".".join(parts[:i]) + ":" + ".".join(parts[i:])
             rows = adapter.query(
-                _DEFINITIONS + "(qualified_name = :q OR ends_with(qualified_name, :dq))",
-                {"kinds": kinds, "q": split, "dq": "." + split},
+                those + "(qualified_name = :q OR ends_with(qualified_name, :dq))",
+                {"kinds": kinds, "own": own, "q": split, "dq": "." + split},
             )
         if rows:
             return _rows_to_dicts(rows), "qualified"
@@ -148,7 +160,7 @@ def find_by_name(adapter: Any, name: str) -> tuple[list[dict[str, Any]], str]:
     if rows:
         return _rows_to_dicts(rows), "name"
     rows = adapter.query(
-        _DEFINITIONS + "lower(name) = :q",
+        _DEFINITIONS + in_any_letters("q", name),
         {"kinds": kinds, "q": name.lower()},
     )
     if not rows and (ids := in_file(name, adapter)):
