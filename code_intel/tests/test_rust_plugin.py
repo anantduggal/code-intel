@@ -1171,10 +1171,14 @@ pub fn changed(State(mut app): State<App>) -> u8 { app = App; app.db() }  // App
 pub async fn handler(web::State(app): web::State<App>, web::Json(k): web::Json<Key>) -> u8 { app.db() + k.id() }  // App.db? Key.id?
 pub async fn path(web::Path((k, n)): web::Path<(Key, u8)>) -> u8 { k.id() + n }  // Key.id?
 pub async fn shared(web::State(app): web::State<std::sync::Arc<App>>) -> u8 { app.db() }  // App.db?
-pub async fn parts(web::State(Pair { a, .. }): web::State<Pair>) -> u8 { a.db() }  // App.db?
+pub async fn parts(web::State(Pair { a, .. }): web::State<Pair>) -> u8 { a.db() }  // App.db
+pub async fn variant(web::State(way): web::State<Way>) -> u8 { match way { Way::In(a) => a.db(), Way::Out => 0 } }  // App.db
+pub async fn generic(web::State(State(k)): web::State<State<Key>>) -> u8 { k.id() }  // Key.id?
 pub async fn in_let(all: web::Json<Key>) -> u8 { let web::Json(k) = all; k.id() }  // Key.id?
 pub async fn handed_on(web::State(p): web::State<Pair>) -> u8 { let a = p.a; let b = &a; [b].iter().map(|x| x.db()).sum() }  // App.db?
 pub async fn sure_again(web::State(p): web::State<Pair>, app: App) -> u8 { drop(p); app.db() }  // App.db
+pub async fn both(web::Json(k): web::Json<Key>, own: Key) -> u8 { k.id() + own.id() }  // Key.id
+pub async fn both_again(web::Json(k): web::Json<Key>, own: Key) -> u8 { own.id() + k.id() }  // Key.id
 pub fn inline() -> u8 { web::get(|web::State(app): web::State<App>| async move { app.db() }) }  // App.db?
 pub struct Filter { pub n: u8 } impl Filter { pub fn filter(self, _: u8) -> u8 { self.n } }
 pub async fn optional(web::Optional(q): web::Optional<Filter>) -> Option<Filter> { q.filter(|_| true) }  // Filter.filter?

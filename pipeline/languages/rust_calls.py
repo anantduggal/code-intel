@@ -430,7 +430,7 @@ class CallTracer:
         self.query = Query(plugin._grammar.language, _QUERY)
         self.QueryCursor = QueryCursor
         self.stats: dict[str, int] = defaultdict(int)
-        self.seen: set[tuple[str, str, int]] = set()
+        self.seen: dict[tuple[str, str, int], Edge] = {}
         self.ty_cache: dict[tuple, Resolved | None] = {}
         self.macros_of_crate: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
         for item in st.items.values():
@@ -935,15 +935,18 @@ class CallTracer:
             confidence = MAY_RUN
         for target in self.twins.get(id(callee), (callee,)):
             key = (caller, target.node_id, line)
-            if key in self.seen or not target.node_id:
+            known = self.seen.get(key)
+            if not target.node_id or (known is not None and known.confidence >= confidence):
                 continue
-            self.seen.add(key)
-            self.stats[tier] += 1
+            self.stats[tier] += known is None
             meta = {"resolution_tier": tier, "call_line": line, "source_line": line, "language": "rust", **extra}
             if target is not callee or id(callee) in self.twins:
                 meta["cfg_twin"] = True
-            self.graph.add_edge(Edge(source_id=caller, target_id=target.node_id, type=EdgeType.CALLS,
-                                     confidence=confidence, metadata=meta))
+            if known is not None:  # of two calls on one line the surer one counts
+                known.confidence, known.metadata = confidence, meta
+                continue
+            self.seen[key] = Edge(source_id=caller, target_id=target.node_id, type=EdgeType.CALLS, confidence=confidence, metadata=meta)
+            self.graph.add_edge(self.seen[key])
 
     # -- names and paths ---------------------------------------------------------------------------------------------
     def value(self, name: str, frame: Frame):
@@ -1989,6 +1992,7 @@ class CallTracer:
             self.bind(kids[0], ty.args[0].as_likely(), src, frame, depth + 1, saved)
             return
         fields, owner = self.pattern_fields(head, ty, src, frame)
+        self.in_a_likely = self.in_a_likely and fields is None  # a pattern that names our own type fits no other: its fields are sure
         for i, c in _by_place([c for c in pat.children if c != head], len(fields) if fields else None):
             text = fields.get(str(i)) if fields else None
             self.bind(c, self.member_ty(text, owner), src, frame, depth + 1, saved)
@@ -2015,6 +2019,7 @@ class CallTracer:
         """`S { a, b: pattern }`: each field's declared type."""
         head = pat.child_by_field_name("type")
         fields, owner = self.pattern_fields(head, ty, src, frame)
+        self.in_a_likely = self.in_a_likely and fields is None  # a pattern that names our own type fits no other: its fields are sure
         for fp in pat.named_children:
             if fp.type != "field_pattern":
                 continue
