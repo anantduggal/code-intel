@@ -116,7 +116,7 @@ def _named(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
 def fields_meant(q: str, adapter: Any) -> tuple[list[str], str]:
     """The fields that ``q`` means (``_fields``), or where a type has it from another one, a base or in Go an embedded struct, the
     field of that one, and a sentence that says so."""
-    path, _, dotted = q.rpartition(":")
+    path, dotted = _path_and_dotted(q)
     owner, _, name = dotted.rpartition(".")
     if (fields := _fields(q, adapter)) or not owner:
         return fields, ""
@@ -133,13 +133,22 @@ def fields_meant(q: str, adapter: Any) -> tuple[list[str], str]:
 
 def _fields(q: str, adapter: Any) -> list[str]:
     """The fields named ``total``, ``Cart.total``, also with the module or package before it, or ``path:Cart.total``."""
-    path, _, dotted = q.rpartition(":")
+    path, dotted = _path_and_dotted(q)
     name = dotted.rpartition(".")[2]
     if isinstance(adapter, ServingGraph):
         return _meant(adapter.fields(name), path, dotted, adapter)
     fields = {"name": name, "fields": [kind.value for kind in ASIDE_KINDS]}
     rows = adapter.query(f"SELECT id FROM CodeNode WHERE name = :name AND kind {among('fields')} ORDER BY id", fields)
     return _meant([r[0] for r in rows], path, dotted, adapter)
+
+
+def _path_and_dotted(q: str) -> tuple[str, str]:
+    """The two of ``path:Cart.total``, which Rust writes ``Cart::total`` or ``crate::Cart::total``."""
+    path, _, dotted = q.replace("::", ".").rpartition(":")
+    names = dotted.split(".")
+    while len(names) > 1 and names[0] in _FROM_HERE:
+        names = names[1:]
+    return path, ".".join(names)
 
 
 def _meant(ids: list[str], path: str, dotted: str, adapter: Any) -> list[str]:
@@ -149,7 +158,8 @@ def _meant(ids: list[str], path: str, dotted: str, adapter: Any) -> list[str]:
         name = node_id.rsplit(":", 2)[1]
         if path and not _is_in(node_id, path):
             return False
-        return f".{name}".endswith(f".{dotted}") or f".{adapter.find_node(node_id)[QUALIFIED_NAME]}".replace(":", ".").endswith(f".{dotted}")
+        qualified = f".{adapter.find_node(node_id)[QUALIFIED_NAME]}".replace("::", ".").replace(":", ".")
+        return f".{name}".endswith(f".{dotted}") or qualified.endswith(f".{dotted}")
 
     return [i for i in ids if ends(i)]
 
@@ -167,7 +177,7 @@ def _has_fields_of(type_id: str, adapter: Any) -> list[str]:
 
 def fields_beside(q: str, adapter: Any) -> list[str]:
     """The fields that ``Price.rate`` means beside a method: in Rust a getter has the name of its field. Of a name without a type, none."""
-    return _fields(q, adapter) if "." in q.rpartition(":")[2] else []
+    return _fields(q, adapter) if "." in _path_and_dotted(q)[1] else []
 
 
 def also_fields(q: str, adapter: Any) -> str:
