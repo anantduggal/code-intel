@@ -93,7 +93,7 @@ and Cursor: start the agent in the folder `click`, approve the server `codeintel
   ([Frameworks](docs/frameworks.md)).
 - **Fresh:** every build publishes a new graph revision atomically. A failed build leaves the last one current, and
   running servers switch to a new revision on their next request, with no restart. `--incremental` rebuilds only
-  what changed, and a question does that first when Python, TypeScript or JavaScript has changed, whether you ask on the command line, an agent asks the server, or you use the explorer. `code-intel status` shows how far the graph is behind HEAD, and with `--max-lag` it fails a CI job
+  what changed, and a question does that first when Go, Python, TypeScript or JavaScript has changed, whether you ask on the command line, an agent asks the server, or you use the explorer. `code-intel status` shows how far the graph is behind HEAD, and with `--max-lag` it fails a CI job
   when the graph falls too far behind. `code-intel check` validates graph invariants
   ([Keeping the graph fresh](docs/freshness.md)).
 - **General:** a plug-in per language (`code-intel languages` lists them and how deep each goes), `.code-intel.toml` for excludes and

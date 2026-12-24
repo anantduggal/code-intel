@@ -260,26 +260,28 @@ def test_hook_asks_for_no_update_when_nothing_changed(built: tuple[Repo, Path], 
 
 def test_no_grep_waits_for_a_language_whose_update_takes_long(built: tuple[Repo, Path], monkeypatch: pytest.MonkeyPatch) -> None:
     repo, idx = built
-    cart = "package cart\n\nfunc total() int { return 1 }\n\nfunc order() int { return total() + tax() }\n"
-    repo.write("cart/cart.go", cart)
-    repo.write("cart/more.go", "package cart\n\nfunc more() int { return total() }\n\nfunc tax() int { return 2 }\n")
-    repo.write("cart/both.go", "package cart\n\nfunc both() int { return total() + tax() }\n")
-    repo.commit("go")
+    cart = "use crate::more::tax;\n\npub fn total() -> u32 { 1 }\n\npub fn order() -> u32 { total() + tax() }\n"
+    repo.write("Cargo.toml", '[package]\nname = "cart"\nversion = "0.1.0"\nedition = "2021"\n')
+    repo.write("src/lib.rs", "mod both;\nmod cart;\nmod more;\n")
+    repo.write("src/cart.rs", cart)
+    repo.write("src/more.rs", "use crate::cart::total;\n\npub fn more() -> u32 { total() }\n\npub fn tax() -> u32 { 2 }\n")
+    repo.write("src/both.rs", "use crate::{cart::total, more::tax};\n\npub fn both() -> u32 { total() + tax() }\n")
+    repo.commit("rust")
     db = repo.path / ".code-intel" / "graph.db"
     build(repo.path, db, incremental=False)
     build_index(db, repo.path)
-    hits = "cart/cart.go:5:func order\ncart/more.go:3:func more\n"
+    hits = "src/cart.rs:5:pub fn order\nsrc/more.rs:3:pub fn more\n"
     said = _hook(repo.path, idx, hits, pattern="total")
-    assert "5: def order" in said and "3: def more" in said and "cart/cart.go:total (Function, line 3)" in said
-    repo.write("cart/cart.go", "// Every line has moved.\n" + cart)
-    repo.write("cart/new.go", "package cart\n")
+    assert "5: def order" in said and "3: def more" in said and "src/cart.rs:total (Function, line 3)" in said
+    repo.write("src/cart.rs", "// Every line has moved.\n" + cart)
+    repo.write("src/new.rs", "// nothing yet\n")
     with monkeypatch.context() as nothing:
         nothing.setattr(gh, "_begin", lambda *_args: pytest.fail("nobody waits for this"))
         assert not gh.Index(str(idx), str(repo.path)).behind()
     said = _hook(repo.path, idx, hits, pattern="total")
-    assert "3: def more" in said and "5: " not in said and "cart/cart.go:" not in said  # what stands in its lines now is not known
+    assert "3: def more" in said and "5: " not in said and "src/cart.rs:" not in said  # what stands in its lines now is not known
     said = _hook(repo.path, idx, hits, pattern="tax")
-    assert "cart/more.go:tax (Function, line 5)" in said and "both (cart/both.go:3)" in said and "cart/cart.go:" not in said
+    assert "src/more.rs:tax (Function, line 5)" in said and "both (src/both.rs:3)" in said and "src/cart.rs:" not in said
     _edited(repo)
     assert "Choice.change (pkg/types.py:9)" in _hook(repo.path, idx, "")
     assert not gh.Index(str(idx), str(repo.path)).behind()
