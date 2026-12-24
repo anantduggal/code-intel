@@ -1,0 +1,1 @@
+In Python, a name in small letters that a statement at the top of a file sets is a Variable, with a READS link from who reads it and a WRITES link from who sets it.

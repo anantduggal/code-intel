@@ -116,12 +116,15 @@ def _named(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
 
 
 def fields_meant(q: str, adapter: Any) -> tuple[list[str], str]:
-    """The fields that ``q`` means (``_fields``), or where a type has it from another one, a base or in Go an embedded struct, the
-    field of that one, and a sentence that says so."""
+    """The fields and variables that ``q`` means (``_fields``), one field alone before every variable, or where a type has it from another
+    one, a base or in Go an embedded struct, the field of that one, and a sentence that says so."""
     path, dotted = _path_and_dotted(q)
     owner, _, name = dotted.rpartition(".")
-    if (fields := _fields(q, adapter)) or not owner:
-        return fields, ""
+    found = _fields(q, adapter)
+    if len(fields := [i for i in found if i.endswith(f":{NodeKind.FIELD}")]) == 1:
+        return fields, _beside(q, [i for i in found if i not in fields])
+    if found or not owner:
+        return found, ""
     types = _meant(_named(owner.rpartition(".")[2], adapter, None), path, owner, adapter)
     seen = set(types)
     while types := [t for t in types if adapter.find_node(_member(t, name, NodeKind.METHOD)) is None]:  # its own method hides the field
@@ -134,7 +137,7 @@ def fields_meant(q: str, adapter: Any) -> tuple[list[str], str]:
 
 
 def _fields(q: str, adapter: Any) -> list[str]:
-    """The fields named ``total``, ``Cart.total``, also with the module or package before it, or ``path:Cart.total``."""
+    """The fields and variables named ``total``, ``Cart.total``, also with the module or package before it, or ``path:Cart.total``."""
     path, dotted = _path_and_dotted(q)
     name = dotted.rpartition(".")[2]
     if isinstance(adapter, ServingGraph):
@@ -179,19 +182,24 @@ def _has_fields_of(type_id: str, adapter: Any) -> list[str]:
 
 def fields_beside(q: str, adapter: Any) -> list[str]:
     """The fields that ``Price.rate`` means beside a method: in Rust a getter has the name of its field. Of a name without a type, none."""
-    return _fields(q, adapter) if "." in _path_and_dotted(q)[1] else []
+    return [i for i in _fields(q, adapter) if i.endswith(f":{NodeKind.FIELD}")] if "." in _path_and_dotted(q)[1] else []
 
 
 def also_fields(q: str, adapter: Any) -> str:
-    """A line for the fields that share the name with a definition; ``""`` when none does."""
-    if both := fields_beside(q, adapter):
-        return f"`{q}` is also a field. Ask {' or '.join(f'`{i}`' for i in both[:_FIELDS_BESIDE])} for who reads and who sets it.\n\n"
-    fields = _fields(q, adapter)
-    if not fields:
-        return ""
-    shown = ", ".join(f"`{i.rsplit(':', 2)[1]}` [{i.rsplit(':', 2)[0]}]" for i in fields[:_FIELDS_BESIDE])
-    more = f" and {len(fields) - _FIELDS_BESIDE} more" if len(fields) > _FIELDS_BESIDE else ""
-    return f"`{q}` is also a field: {shown}{more}. Ask with its type for who reads and who sets it.\n\n"
+    """A line for the fields, and one for the variables, that share the name with a definition; ``""`` when none does."""
+    both = fields_beside(q, adapter)
+    line = f"`{q}` is also a field. Ask {' or '.join(f'`{i}`' for i in both[:_FIELDS_BESIDE])} for who reads and who sets it.\n\n" if both else ""
+    return line + _beside(q, [i for i in _fields(q, adapter) if i not in both])
+
+
+def _beside(q: str, ids: list[str]) -> str:
+    lines = ""
+    for kind, ask in ((NodeKind.FIELD, "its type"), (NodeKind.VARIABLE, "its file")):
+        found = [i.rsplit(":", 2) for i in ids if i.endswith(f":{kind}")]
+        shown = ", ".join(f"`{name}` [{path}]" for path, name, _ in found[:_FIELDS_BESIDE])
+        more = f" and {len(found) - _FIELDS_BESIDE} more" if len(found) > _FIELDS_BESIDE else ""
+        lines += f"`{q}` is also a {kind.lower()}: {shown}{more}. Ask with {ask} for who reads and who sets it.\n\n" if found else ""
+    return lines
 
 
 def by_path(q: str, adapter: Any) -> list[str]:

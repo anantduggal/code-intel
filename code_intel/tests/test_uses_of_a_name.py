@@ -152,6 +152,8 @@ def test_a_field_in_a_decorator_and_one_set_on_the_type(tmp_path):
         ("App.run", "WRITES", "App.left", 12, "4"),
         ("one", "READS", "App.hooks", 18),
         ("two", "READS", "App.hooks", 22),
+        ("one", "READS", "app", 18),
+        ("two", "READS", "app", 22),
     }
 
 
