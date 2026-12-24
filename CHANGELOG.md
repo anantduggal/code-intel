@@ -335,6 +335,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`explain` goes on where the code calls an interface or a base class.** It stopped at the method that the interface declares, or at that of
+  the base class, and the classes that do the work were only named or not there at all. Now their code stands in that place, also where it
+  never says a word of your question, and a field that holds a function (`match: Match = matchAll`) brings the function along. Asked how hono
+  finds the handler of a request, the answer has its routers. In TypeScript, JavaScript, Python, Go and Rust, as far as the graph knows who
+  implements what.
 - **When a function becomes `async`, the review names the line that forgets to await it**, not a plain function in between that only
   returns the result to callers who do await it.
 - **A field that is only written in another way is no changed field.** `diff-impact`, the pull request report, the MCP tool and the
