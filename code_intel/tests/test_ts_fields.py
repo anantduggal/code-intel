@@ -142,7 +142,7 @@ def _uses(tmp_path: Path, code: str) -> dict[str, set[str]]:
             "export function f() { const amount = 2; take({ amount, unit: 'x' }) }",
             {"writes": {"Price.amount = amount", "Price.unit = 'x'"}},
         ),
-        ("export function f(t: Till) { t.price = { amount: 3 } }", {"writes": {"Till.price = { amount: 3 }"}}),
+        ("export function f(t: Till) { t.price = { amount: 3 } }", {"writes": {"Till.price = { amount: 3 }", "Price.amount = 3"}}),
         ("export function f(x: Till | Price) { return x.amount }", {"reads": {"Price.amount?"}}),
         (
             "export function f(all: Map<string, Till>) { let t = all.get('a'); if (!t) { t = { count: 1 } as const }; return t.count }",

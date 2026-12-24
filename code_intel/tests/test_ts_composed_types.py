@@ -49,6 +49,8 @@ def _opened(tmp_path: Path, code: str, more: dict[str, str] | None = None) -> di
     ("code", "opened"),
     [
         # what stands for T is what the call is given, not the bound of T
+        ("each([new Sub()], (x) => x.open())", {"Sub": SURE}),
+        ("each([new Box()], (x) => x.open())", {"Box": SURE}),
         ("each<Sub>([], (x) => x.open())", {"Sub": SURE}),
         ("function f(all: Sub[]) { each(all, (x) => x.open()) }", {"Sub": SURE}),
         ("one(new Sub()).open()", {"Sub": SURE}),
@@ -379,10 +381,10 @@ export type Boxes = <T extends Box>(x: T) => void
         ("handle(({ input }) => input.open())", {}),
         ("wants(({ input }) => input.open())", {"Box": SURE}),
         ("gives(new Sub(), ({ input }) => input.open())", {"Sub": SURE}),
-        ("menu({ items: subs, onOpen: (x) => x.open() })", {"Sub": SURE}),
+        ("menu({ items: [new Sub()], onOpen: (x) => x.open() })", {"Sub": SURE}),
         ("menu({ onOpen(x) { x.open() }, items: subs })", {"Sub": SURE}),
         ("menu({ ...others, onOpen: (x) => x.open() })", {"Box": False}),  # it is a Box, or more than that
-        ("beside({ items: subs }, (x) => x.open())", {"Sub": SURE}),
+        ("beside({ items: [new Sub()] }, (x) => x.open())", {"Sub": SURE}),
         ("boxed(new Sub()).value.open()", {"Sub": SURE}),
         ("boxed(new Sub()).get().open()", {"Sub": SURE}),
         ("boxed(new Sub()).read().open()", {"Sub": SURE}),
