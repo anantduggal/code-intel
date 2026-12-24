@@ -335,6 +335,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- A review compared the type of a field by how it is written. A field that went from a project's own `List` to `list`, from one
+  of the project's classes to another of the same name (`from shop.a import Status` to `from shop.b import Status`), or from one
+  of its classes to a library's or back, looked unchanged, and `import typing as tp` made the same type look new. The type is
+  now looked up through the imports of its own module.
 - **Python: a type in parentheses is the type.** `self.cart: (Cart | None) = None`, as Black writes a long type hint on lines of its own, gave no type, so
   calls on `self.cart` had no link; the same for a parameter, a variable and the result of a function.
 - **`code-intel dead PATH` says when the graph holds nothing there.** A mistyped path was answered with "0 confirmed, 0 possibly dead", as if
