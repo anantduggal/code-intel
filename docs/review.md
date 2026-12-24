@@ -13,10 +13,11 @@ another language changing, a configuration change or a large edit can still requ
 memory of two builds at once. See [the snapshot decision](decisions/0087-refresh-review-snapshots.md).
 
 By default a model reviews the change: a Claude model over those facts, and code-intel checks every issue it raises, or,
-where you are logged in to Codex, a Codex model that reads the files itself ([below](#the-model-review-the-default)). `--no-model` runs the graph checks alone, offline, for CI:
+where you are logged in to Codex, a Codex model that reads the files itself ([below](#the-model-review-the-default)). `--no-model` runs the graph checks alone, offline, for CI. `main...HEAD` is
+what the PR shows; `A..B`, `A` (against the working tree) and no range at all work, too:
 
 ```
-$ code-intel review main...HEAD --no-model   # what the PR shows; also A..B, A (vs the working tree)
+$ code-intel review main...HEAD --no-model
 ✖ ERROR   broken-call               src/click/_base_utils.py:7  (confidence 0.95)
     9 call(s) of `_split_opt` no longer match its signature
     `_split_opt` takes `(opt, sep)` (was `(opt)`); 9 call site(s) would raise TypeError, 9 in files this change does not touch.
@@ -524,11 +525,14 @@ reader or a harness can tell a review that had code-intel's answer from one that
 `code-intel` on the agent's PATH, and one that fails stops the skill rather than letting the review go on without it.
 
 ```bash
-export CODE_INTEL_REVIEW_RANGE=main...HEAD          # the change the skill's commands review
+export CODE_INTEL_REVIEW_RANGE=main...HEAD
 code-intel review main...HEAD --format json > review.json
-export CODE_INTEL_REVIEW_FINDINGS=review.json       # optional: code-intel's own findings, for the model to check
-code-intel review-findings --format json            # the same numbered list, for a harness
+export CODE_INTEL_REVIEW_FINDINGS=review.json
+code-intel review-findings --format json
 ```
+
+The first line names the change that the skill's commands review. The next two are optional: they give the model code-intel's own findings
+to check. The last prints the same numbered list for a harness.
 
 `code-intel setup --review` also registers the server with every tool served (`CODE_INTEL_TOOLS=all`, see
 [decision 0143](decisions/0143-setup-review-serves-the-tools-the-pack-calls.md)): the skills and agents call `why`,
@@ -546,14 +550,12 @@ Every reviewer starts from the graph facts instead of grepping:
 - `review-premortem` writes the three most likely incidents after merge;
 - `review-crosscheck` verifies every finding against the code before it is reported.
 
-```bash
-code-intel setup --review                    # install or update; files without the pack's marker are never touched
-code-intel setup --review --dry-run          # show what would change
-code-intel setup --review --remove           # remove the pack's files
-code-intel review main...HEAD --context      # the packet the reviewers read: per changed symbol, the signature
-                                             # before and after, callers (marked outside the diff), tests, the
-                                             # contracts of the functions it newly calls, hunk
-```
+| Command | What it does |
+|---|---|
+| `code-intel setup --review` | installs or updates the pack; files without the pack's marker are never touched |
+| `code-intel setup --review --dry-run` | shows what would change |
+| `code-intel setup --review --remove` | removes the pack's files |
+| `code-intel review main...HEAD --context` | prints the packet the reviewers read: per changed symbol, the signature before and after, callers (marked outside the diff), tests, the contracts of the functions it newly calls, and the hunk |
 
 `--llm` adds an older, narrower model pass to the graph checks; evaluation runs use it as one of their arms. It looks
 for what the graph cannot see, such as a wrong value, a swapped argument of the same type, or a branch that now does
