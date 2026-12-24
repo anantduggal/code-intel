@@ -37,6 +37,23 @@ A call links only to the definition its name binds to. Nothing is matched by nam
 
 The design and the alternatives that lost are in [decision 0050](decisions/0050-ts-calls-binding-table.md).
 
+## What a package gives its users is not dead
+
+Whoever installs a package can call what its `package.json` leads to, though nothing in the repository does. So dead code takes as alive:
+- what the file behind each entry exports, its own or passed on (`export { X } from`, `export *`, `module.exports`, `export =`), with the reason
+  `alive_public_api: given to the users of NAME`. Entries are `exports` with every subpath and pattern, else `main`, `module` and `types`,
+  else an `index` beside the `package.json`;
+- in every file that an entry leads to, the members of a class that is alive itself, `private` and `#private` ones aside, the class that
+  it is built on, and the functions of an object that is alive. A user gets objects in many ways (returned, in a list, handed to a callback, thrown), and each was made by code of
+  the package that runs. A class that nothing makes and no entry exports is judged with its members like any other code.
+
+An entry often names a compiled file (`dist/index.js`) that is not in the repository. Its source is the one that the package's own
+settings name for it (`entry: { index: 'src/index.ts' }` in a `*.config.*` file, or a script such as `tsup src/index.ts`), else the one an
+import from another package of the repository is led to.
+
+A package that says `"private": true` cannot be installed by others, and one without a name or an entry gives nothing. What no entry leads
+to is judged like any other code. A package without `exports` also lets its users import any file by its path; that alone keeps nothing alive.
+
 ## Test files
 
 Test files are indexed and marked `is_test`: names ending in `.test.*`, `.spec.*` or `.test-d.*`, files under

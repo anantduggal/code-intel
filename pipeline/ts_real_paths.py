@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from pipeline.build import LanguageBuild, RepoPlan, apply_post_calls, build_languages, language_phases, select_plugins
+from pipeline.languages.ts_public_api import take_over_marks
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import SourceFiles, is_ts_path, source_files
 from pipeline.workspace_graph import FRONTEND, RepoGraph, WorkspaceGraph
@@ -152,6 +153,7 @@ def put_ts_back(graph: KnowledgeGraph, symbols: SymbolTable, ts: KnowledgeGraph,
             graph.add_node(node)
     for edge in moved.graph.iter_edges():
         graph.add_edge(edge)
+    take_over_marks(graph, moved.graph)
     symbols.merge(moved.symtab)
 
 

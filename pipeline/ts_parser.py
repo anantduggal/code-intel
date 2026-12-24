@@ -558,6 +558,8 @@ def _build_class_node(
     qname = f"{file_path}:{cls_name}"
 
     metadata = dict(meta_base)
+    if any(clause.type == "extends_clause" for child in cls_node.named_children for clause in child.named_children):
+        metadata["has_base"] = True
 
     cls_node_obj = Node(
         id=f"{file_path}:{cls_name}:{NodeKind.CLASS}",
@@ -621,6 +623,8 @@ def _build_method_node(
 
     method_meta = dict(meta_base)
     method_meta["is_static"] = is_static
+    if name_node.type == "private_property_identifier" or any(c.type == "accessibility_modifier" and c.text == b"private" for c in method_node.children):
+        method_meta["private"] = True  # only the class itself can use it
 
     return Node(
         id=f"{file_path}:{qualified_method_name}:{NodeKind.METHOD}",
