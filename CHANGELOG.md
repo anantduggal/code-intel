@@ -1244,6 +1244,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **An edit of a file that more than 500 others import is an update, too.** `code-intel build --incremental` built everything again then. For
+  TypeScript it reads the files again that import the changed one, and the rest of the graph stays.
 - **`callers`, `impact` and `sites` open only the files that hold the name.** They read every file of the project for each question. A build notes now which
   file holds which word, in the graph's database, and an update renews that for the files that changed. What is said is still read from your files as they
   are now, and a file that is new or was edited since the build is read in any case. A graph of an older version is built anew once.
