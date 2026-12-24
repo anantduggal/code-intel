@@ -8,7 +8,7 @@ import pytest
 
 from code_intel.advanced.trace import trace
 from code_intel.cli_graph.queries import callers_data, impact_data
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.tests.go_fixture import link_module
 
 pytest.importorskip("tree_sitter_go")
@@ -42,7 +42,7 @@ SOURCE = """
 
 def test_each_caller_through_an_interface_is_named(tmp_path: Path) -> None:
     graph = link_module(tmp_path, {"a.go": SOURCE})
-    with KuzuAdapter(tmp_path / "graph.db") as db:
+    with GraphStore(tmp_path / "graph.db") as db:
         db.init_db()
         db.bulk_load(graph)
         for method, callers in {"Tape.Load": {"Named", "InPlace", "Again"}, "Log.Write": {"Outside"}}.items():

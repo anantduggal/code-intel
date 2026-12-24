@@ -34,6 +34,7 @@ from code_intel.cli_graph.queries import (
     _slim,
     sort_affected,
 )
+from code_intel.db import among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph_diff import load_graph
 from code_intel.mcp.tools.impact import _TIER_ORDER, _is_test_path
@@ -53,7 +54,7 @@ DISPLAY_LIMIT = 15
 def _meta(adapter: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
     if not ids:
         return {}
-    rows = adapter.query("MATCH (n:CodeNode) WHERE n.id IN $ids RETURN n.id, n.metadata", {"ids": ids})
+    rows = adapter.query(f"SELECT id, metadata FROM CodeNode WHERE id {among('ids')}", {"ids": ids})
     out: dict[str, dict[str, Any]] = {}
     for nid, meta in rows:
         try:
@@ -100,8 +101,8 @@ def _selection_graph(adapter: Any) -> Any:
     """What the report's test selection walks: an in-memory view of the build's ``graph.pickle`` beside the database
     the adapter opened, else the database itself.
 
-    The selection takes a few hundred graph reads per changed symbol. From memory each is a dict lookup, not a Cypher
-    query, so the report is 2-7x faster (median 3.3x over 9 changes), with the same tests: the two views answer every
+    The selection takes a few hundred graph reads per changed symbol. From memory each is a dict lookup, not a
+    query, and the tests are the same: the two views answer every
     read alike (test_advanced_tests_for). The build writes the pickle and the database into the same revision, and
     the adapter's path is that revision's, resolved once. A mere copy of a graph has none (``graph_dir``). Then, and
     where a pickle cannot be read (another version's, a damaged one), the database answers."""

@@ -9,7 +9,7 @@ import asyncio
 import pytest
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.explorer.app import create_mcp_server
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.serving import ServingGraph
@@ -41,7 +41,7 @@ def chain(tmp_path):
         graph.add_node(Node(_id(path, name), name, NodeKind.FUNCTION, path, start_line=lines[name]))
     for caller, callee in [("run", "check"), ("run", "save"), ("check", "validate"), ("save", "write"), ("validate", "write")]:
         graph.add_edge(Edge(_id(files[caller], caller), _id(files[callee], callee), EdgeType.CALLS, 0.9))
-    with KuzuAdapter(tmp_path / "graph.db") as db:
+    with GraphStore(tmp_path / "graph.db") as db:
         db.init_db()
         db.bulk_load(graph)
         yield db, ServingGraph(db), tmp_path
@@ -76,7 +76,7 @@ def test_the_in_memory_graph_and_the_database_give_the_same_answer(chain):
 
 def test_the_impact_tool_answers_callees_callers_or_both(tmp_path):
     path = build_mcp_db(tmp_path)
-    with KuzuAdapter(path) as db:
+    with GraphStore(path) as db:
         db.init_db(read_only=True)
         server = create_mcp_server(path, adapter=db)
 

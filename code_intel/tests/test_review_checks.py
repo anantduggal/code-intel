@@ -1063,6 +1063,110 @@ def test_a_removed_public_class_is_one_break_with_its_members(git_repo):
     assert f.facts["members"] == 2 and "Its 2 public member(s) go with it." in f.message
 
 
+GO_NOTES = "package notes\n\n// Get reads a note.\nfunc Get(id int) int { return id }\n\n// Keep stays.\nfunc Keep() int { return 1 }\n"
+
+
+@pytest.mark.parametrize(
+    ("tag", "folder", "told", "noted"),
+    [
+        ("v1.2.0", "notes", True, False),
+        ("v0.6.2", "notes", False, False),  # nothing is promised before v1
+        ("server-v2.1.0", "notes", False, False),  # no release of the module
+        ("v1.2.0", "internal/notes", False, False),  # nobody outside can import it
+        (None, "notes", False, True),
+        (None, "internal/notes", False, False),
+    ],
+)
+def test_a_removed_go_function_is_a_break_only_where_a_release_promised_it(git_repo, tag, folder, told, noted):
+    repo = git_repo("shop")
+    repo.write("go.mod", "module example.com/shop\n\ngo 1.24\n")
+    repo.write(f"{folder}/notes.go", GO_NOTES)
+    repo.commit("notes")
+    if tag:
+        repo.git("tag", tag)
+    repo.write(f"{folder}/notes.go", GO_NOTES.replace("// Get reads a note.\nfunc Get(id int) int { return id }\n\n", ""))
+    repo.commit("without Get")
+    report = review(repo.path, "HEAD~1..HEAD")
+    assert [f.title for f in _by_rule(report, "public-api-break")] == (["public `Get` was removed"] if told else [])
+    assert any("git fetch --tags" in note for note in report.notes) == noted
+
+
+def test_a_change_that_gives_a_go_module_its_next_major_version_breaks_nobody(git_repo):
+    """Others keep the old path, and its releases, until they choose the new one (go.dev/ref/mod, "Major version suffixes")."""
+    repo = git_repo("shop")
+    repo.write("go.mod", "module example.com/shop\n\ngo 1.24\n")
+    repo.write("notes/notes.go", GO_NOTES)
+    repo.commit("notes")
+    repo.git("tag", "v1.2.0")
+    repo.write("go.mod", "module example.com/shop/v2\n\ngo 1.24\n")
+    repo.write("notes/notes.go", GO_NOTES.replace("// Get reads a note.\nfunc Get(id int) int { return id }\n\n", ""))
+    repo.commit("version 2 without Get")
+    assert not _by_rule(review(repo.path, "HEAD~1..HEAD"), "public-api-break")
+
+
+def test_a_go_function_that_a_release_only_mentions_is_no_break(git_repo):
+    repo = git_repo("shop")
+    till = "package shop\n\n// Total is there; Tax will come later.\nfunc Total() int { return 1 }\n"
+    repo.write("go.mod", "module example.com/shop\n\ngo 1.24\n")
+    repo.write("till.go", till)
+    repo.write("till_test.go", "package shop\n\nfunc Helper() {}\n")
+    repo.commit("till")
+    repo.git("tag", "v1.0.0")
+    repo.write("more.go", "package shop\n\nfunc Tax() {}\n\nfunc Assist() {}\n")
+    repo.commit("more")
+    repo.write("till.go", "package shop\n")
+    repo.write("more.go", "package shop\n")
+    repo.commit("without them")
+    found = _by_rule(review(repo.path, "HEAD~1..HEAD"), "public-api-break")
+    assert [f.title for f in found] == ["public `Total` was removed"]
+
+
+@pytest.mark.parametrize(
+    "bound",
+    ["//go:linkname nanotime runtime.nanotime\nfunc nanotime() int64\n\n", "//export noteDone\nfunc noteDone(id C.int) {}\n\n"],
+    ids=["one of the runtime", "a callback for C"],
+)
+def test_a_go_function_that_no_importer_can_name_was_promised_to_nobody(git_repo, bound):
+    """Go spec, "Exported identifiers": only a name with an upper case first letter can be used from another package."""
+    repo = git_repo("shop")
+    notes = 'package notes\n\nimport (\n\t"C"\n\t_ "unsafe"\n)\n\n%sfunc Keep() int { return 1 }\n'
+    repo.write("go.mod", "module example.com/shop\n\ngo 1.24\n")
+    repo.write("notes/notes.go", notes % bound)
+    repo.commit("notes")
+    repo.git("tag", "v1.0.0")
+    repo.write("notes/notes.go", notes % "")
+    repo.commit("without it")
+    assert not _by_rule(review(repo.path, "HEAD~1..HEAD"), "public-api-break")
+
+
+@pytest.mark.parametrize(
+    ("after", "titles"),
+    [
+        ({"notes/more.go": "package notes\n\nfunc Get(id int) int { return id }\n"}, []),
+        ({"notes/get_linux.go": "package notes\n\nfunc Get(id int) int { return id }\n",
+          "notes/get_windows.go": "package notes\n\nfunc Get(id int) int { return -id }\n"}, []),
+        ({"memo/memo.go": "package memo\n\nfunc Get(id int) int { return id }\n",
+          "notes/more.go": 'package notes\n\nimport "example.com/shop/memo"\n\nvar Get = memo.Get\n'}, []),
+        ({"memo/memo.go": "package memo\n\nfunc Get(id int) int { return id }\n"},
+         ["public `Get` was removed from its package"]),
+        ({"notes/more_test.go": "package notes\n\nfunc Get(id int) int { return id }\n"},
+         ["public `Get` was removed from its package"]),
+    ],
+    ids=["another file", "a file for each system", "an alias stays", "another package", "a test"],
+)
+def test_a_go_function_is_named_by_its_package(git_repo, after, titles):
+    repo = git_repo("shop")
+    repo.write("go.mod", "module example.com/shop\n\ngo 1.24\n")
+    repo.write("notes/notes.go", GO_NOTES)
+    repo.commit("notes")
+    repo.git("tag", "v1.2.0")
+    repo.write("notes/notes.go", GO_NOTES.replace("// Get reads a note.\nfunc Get(id int) int { return id }\n\n", ""))
+    for path, text in after.items():
+        repo.write(path, text)
+    repo.commit("Get elsewhere")
+    assert [f.title for f in _by_rule(review(repo.path, "HEAD~1..HEAD"), "public-api-break")] == titles
+
+
 def test_overrides_that_break_like_their_base_are_one_break(git_repo):
     repo = git_repo("lib")
     repo.write("pyproject.toml", LIB)
@@ -2049,7 +2153,7 @@ def test_report_context_outlives_the_scratch_folder(shop):
 def cart_pr(tmp_path_factory):
     """feat-pr's shop repo, where the pull request adds a required parameter to ``cart_total``: the dependency
     report lists its callers; only the graph checks can say that those calls now raise TypeError."""
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.tests.graph_fixture import build_python_graph, write_repo
     from code_intel.tests.review_fixture import BASE_FILES, CART_BASE
     from code_intel.tests.review_fixture import git as g
@@ -2063,9 +2167,8 @@ def cart_pr(tmp_path_factory):
     graph = build_python_graph(root, head)
     g(root, "commit", "-q", "-am", "feature: totals per currency")
     db = tmp_path_factory.mktemp("cartdb") / "graph.db"
-    adapter = KuzuAdapter(db)
+    adapter = GraphStore(db)
     adapter.init_db()
-    adapter.drop_and_recreate()
     adapter.bulk_load(graph)
     del adapter
     return root, db

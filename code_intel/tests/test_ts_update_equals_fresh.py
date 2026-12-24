@@ -9,7 +9,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
-from code_intel.tests.differential import Repo, load
+from code_intel.tests.differential import Repo, load, stored_db_diff
 from pipeline.invariants import diff_layer1
 from pipeline.languages.ts_calls import Module, TsCallTracer
 
@@ -209,6 +209,8 @@ def _kept_and_fresh(
         web.git("add", "-A")
         (log, updated), (_, fresh) = rows("kept", "--incremental"), rows(f"fresh{number}")
         assert fresh != known, "the step changes nothing, so this proves nothing"
+        assert "Database: patched" in log, "the whole graph was written anew, so the rows prove nothing"
+        assert stored_db_diff(tmp_path / "kept" / "graph.db", tmp_path / f"fresh{number}" / "graph.db") == ""
         known = fresh
         yield log, updated, fresh
 

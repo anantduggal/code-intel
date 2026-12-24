@@ -60,7 +60,7 @@ from pipeline.languages.go_build import (
 )
 from pipeline.languages.go_handover import Handover
 from pipeline.languages.go_modules import OtherModules
-from pipeline.languages.go_parse import declarations, imports_of, instantiated, not_declared, parse_go, part
+from pipeline.languages.go_parse import declarations, imports_of, instantiated, not_declared, parse_go, part, top_level
 from pipeline.languages.go_roots import mark_roots
 from pipeline.languages.go_std import std_declarations, std_name
 from pipeline.languages.go_types import (
@@ -495,14 +495,7 @@ class GoPlugin(BaseLanguagePlugin):
 
     def _top_level(self, source: bytes, *, types_only: bool = False) -> set[str]:
         """The names a file declares at package level."""
-        out: set[str] = set()
-        for decl in parse_go(self._grammar, source).root_node.named_children:
-            if decl.type == "type_declaration" or (not types_only and decl.type in ("var_declaration", "const_declaration")):
-                specs = [s for c in decl.named_children for s in (c.named_children if c.type == "var_spec_list" else [c])]
-                out.update(text(name, source) for spec in specs for name in spec.children_by_field_name("name"))
-            elif decl.type == "function_declaration" and not types_only:
-                out.add(text(decl.child_by_field_name("name"), source))
-        return out
+        return top_level(parse_go(self._grammar, source).root_node, source, types_only=types_only)
 
     def _add_dot_import(self, gf: GoFile, path: str, source: bytes) -> None:
         """Learn what the names of ``import . "path"`` mean in a file. Where its package declares one of them as well, the

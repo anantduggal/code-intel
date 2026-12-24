@@ -671,6 +671,9 @@ def _build_method_node(
     )
 
 
+_DECLARED = "alive_declared: its code is written elsewhere"
+
+
 def declared_method(member: Any, source: bytes, owner: Node) -> Node:
     """The Method node of a member that is a function by its declaration alone: a field with a function type
     (``get!: Handler``) or a method of an interface or an abstract class."""
@@ -679,8 +682,13 @@ def declared_method(member: Any, source: bytes, owner: Node) -> Node:
     assert node is not None and node.metadata is not None  # a field always has a name
     node.is_test = owner.is_test
     if _field_function(member) is None:
-        node.metadata["dead_code_root"] = "alive_declared: its code is written elsewhere"
+        node.metadata["dead_code_root"] = _DECLARED
     return node
+
+
+def is_declared(method: Node | None) -> bool:
+    """Whether a Method node has no code of its own: one of an interface, or an abstract one."""
+    return method is not None and (method.metadata or {}).get("dead_code_root") == _DECLARED
 
 
 def _build_interface_node(
@@ -1205,6 +1213,8 @@ _NODE_MODULE = ("module", "node:module")
 def replaces_require(root: Any) -> bool:
     """Whether a file has its own top-level ``require``, which then loads no module. One made by Node's
     ``createRequire`` (node:module) does load."""
+    if b"require" not in root.text:  # nearly always
+        return False
     loaders: set[str] = set()
     own = False
     for child in root.named_children:

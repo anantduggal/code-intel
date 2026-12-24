@@ -3,7 +3,7 @@ import { ArrowDownLeft, ArrowUpRight, Copy, Orbit, X } from "lucide-react";
 import { fetchNodeConnections, fetchNodeInfo } from "@/hooks/useGraphData";
 import { colorForLabel } from "@/lib/colors";
 import type { NodeConnection, NodeInfo } from "@/lib/types";
-import { basename, cn } from "@/lib/utils";
+import { basename, cn, linesOf } from "@/lib/utils";
 import { ScrollArea } from "./ui/scroll-area";
 
 interface Props {
@@ -158,7 +158,10 @@ export function NodeDetailPanel({ nodeId, onClose, onNavigate, onOpenCommunity, 
                   title={c.id}
                 >
                   <span className="size-1.5 shrink-0 rounded-full" style={{ background: colorForLabel(c.kind) }} />
-                  <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{c.name}</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-mono text-[11.5px]">{c.name}</span>
+                    {linesOf(c.called_at) && <span className="block truncate text-[10px] text-muted-foreground">at {linesOf(c.called_at)}</span>}
+                  </span>
                   <span className="max-w-28 shrink-0 truncate text-[10px] text-muted-foreground">{basename(c.file_path)}</span>
                 </button>
               ))}

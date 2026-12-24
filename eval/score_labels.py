@@ -24,10 +24,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
-import kuzu
-
-from code_intel.db import open_database
-from code_intel.freshness.revisions import resolve_graph
+from code_intel.db import GraphStore
 from code_intel.models import is_nested_def
 
 SYMBOL_KINDS = ("Function", "Method", "Class", "Constant")
@@ -47,27 +44,25 @@ def main() -> None:
     args = ap.parse_args()
 
     # A build publishes the database under <state>/graphs/<revision>/, not at the --db path itself.
-    conn = kuzu.Connection(open_database(resolve_graph(args.db), read_only=True))
+    graph = GraphStore(args.db)
+    graph.init_db(read_only=True)
 
     status: dict[str, str] = {}
-    res = conn.execute("MATCH (n:CodeNode) RETURN n.qualified_name, n.kind, n.metadata")
     dead_now = 0
-    while res.has_next():
-        qn, kind, meta = res.get_next()
+    for qn, kind, meta in graph.query("SELECT qualified_name, kind, metadata FROM CodeNode"):
         st = (json.loads(meta) if meta else {}).get("dead_status", "")
         status[qn] = st
         if st == "dead" and kind in SYMBOL_KINDS:
             dead_now += 1
 
     edges: dict[tuple[str, str], str] = {}
-    res = conn.execute(
-        "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' "
-        "RETURN a.qualified_name, a.id, b.qualified_name, b.id, r.metadata"
+    calls = graph.query(
+        "SELECT a.qualified_name, a.id, b.qualified_name, b.id, r.metadata FROM Link r JOIN CodeNode a ON a.num = "
+        "r.source JOIN CodeNode b ON b.num = r.target WHERE r.type = 'CALLS'"
     )
     # callee -> [(caller qualified name, tier)] for callers that are nested defs (``outer.inner``)
     nested_callers: dict[str, list[tuple[str, str]]] = {}
-    while res.has_next():
-        src, src_id, dst, dst_id, meta = res.get_next()
+    for src, src_id, dst, dst_id, meta in calls:
         tier = (json.loads(meta) if meta else {}).get("resolution_tier", "")
         # Labels name symbols by qualified name; module callers (File nodes) have none, so by node id.
         edges[(src or src_id, dst or dst_id)] = tier

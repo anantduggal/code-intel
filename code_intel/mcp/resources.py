@@ -16,19 +16,9 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import SYMBOL_COLUMNS, GraphStore
 
 logger = logging.getLogger(__name__)
-
-_NODE_PROPERTIES = (
-    "id STRING PRIMARY KEY, name STRING, kind STRING, file_path STRING, "
-    "start_line INT64, end_line INT64, docstring STRING, size_bytes INT64, "
-    "line_count INT64, qualified_name STRING, decorators STRING, "
-    "parameters STRING, is_async BOOLEAN, is_test BOOLEAN, "
-    "source STRING, repo STRING, metadata STRING"
-)
-
-_EDGE_PROPERTIES = "type STRING, confidence DOUBLE, metadata STRING"
 
 _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
     "CONTAINS": (
@@ -113,32 +103,33 @@ _EDGE_SEMANTICS: dict[str, tuple[str, str, str]] = {
     ),
 }
 
+#: Each runs as it stands. The names in them are only examples.
 _EXAMPLE_QUERIES: list[tuple[str, str]] = [
-    ("Find by name", "MATCH (n:CodeNode) WHERE n.name = $name RETURN n.id, n.kind, n.file_path"),
-    ("Find by kind", "MATCH (n:CodeNode) WHERE n.kind = 'Function' RETURN n.id, n.name LIMIT 10"),
-    ("Filter by repo", "MATCH (n:CodeNode) WHERE n.repo = 'fe' RETURN n.id, n.name, n.kind LIMIT 10"),
-    ("Direct callers", "MATCH (caller)-[r:CodeRelation]->(n) WHERE n.id = $id AND r.type = 'CALLS' RETURN caller.id, caller.name, r.confidence"),
-    ("2-hop call chain", "MATCH (a)-[r1:CodeRelation]->(b)-[r2:CodeRelation]->(n) WHERE n.id = $id AND r1.type = 'CALLS' AND r2.type = 'CALLS' RETURN a.id, a.name, r1.confidence * r2.confidence AS cumulative_conf"),
-    ("Filter by call metadata", "MATCH ()-[r:CodeRelation]->(n) WHERE r.type = 'CALLS' AND r.metadata CONTAINS '\"is_method\":true' RETURN n.id, n.name"),
-    ("Entry point trace", "MATCH (ep)-[r:CodeRelation]->(handler) WHERE r.type = 'ROUTES_TO' RETURN ep.id, ep.name, handler.id"),
-    ("Dead code check", "MATCH (n:CodeNode) WHERE n.metadata CONTAINS '\"dead_reason\"' RETURN n.id, n.name, n.kind"),
-    ("Heritage chain", "MATCH (child)-[r:CodeRelation]->(parent) WHERE r.type = 'EXTENDS' RETURN child.id, child.name, parent.id, parent.name"),
+    ("Find by name", "SELECT id, kind, file_path FROM CodeNode WHERE name = 'checkout'"),
+    ("Find by kind", "SELECT id, name FROM CodeNode WHERE kind = 'Function' LIMIT 10"),
+    ("Filter by repo", "SELECT id, name, kind FROM CodeNode WHERE repo = 'fe' LIMIT 10"),
+    ("Direct callers", "SELECT source_id, confidence FROM CodeRelation JOIN CodeNode ON id = target_id WHERE type = 'CALLS' AND name = 'checkout'"),
+    ("2-hop call chain", "SELECT far.source_id, far.confidence * near.confidence AS both FROM CodeRelation near JOIN CodeRelation far ON far.target_id = near.source_id JOIN CodeNode ON id = near.target_id WHERE near.type = 'CALLS' AND far.type = 'CALLS' AND name = 'checkout'"),
+    ("Filter by call metadata", "SELECT source_id, target_id FROM CodeRelation WHERE type = 'CALLS' AND json_extract(metadata, '$.is_method')"),
+    ("Entry point trace", "SELECT source_id, target_id FROM CodeRelation WHERE type = 'ROUTES_TO'"),
+    ("Dead code check", "SELECT id, kind, json_extract(metadata, '$.dead_reason') AS reason FROM CodeNode WHERE reason IS NOT NULL"),
+    ("Heritage chain", "SELECT source_id AS child, target_id AS parent FROM CodeRelation WHERE type = 'EXTENDS'"),
 ]
 
 
-def _build_schema_markdown(adapter: KuzuAdapter) -> str:
+def _build_schema_markdown(adapter: GraphStore) -> str:
     """Build enriched graph schema markdown with semantics, counts, and examples.
 
     Returns a structured markdown document covering node kinds, edge types
     with semantic descriptions and confidence tiers, live counts, and
-    example Cypher queries.
+    example queries.
     """
     # Live count queries
     node_rows = adapter.query(
-        "MATCH (n:CodeNode) RETURN n.kind, count(n) ORDER BY count(n) DESC",
+        "SELECT kind, count(*) FROM CodeNode GROUP BY kind",
     )
     edge_rows = adapter.query(
-        "MATCH ()-[r:CodeRelation]->() RETURN r.type, count(r) ORDER BY count(r) DESC",
+        "SELECT type, count(*) FROM Link GROUP BY type",
     )
 
     node_counts: dict[str, int] = {r[0]: int(r[1]) for r in node_rows} if node_rows else {}
@@ -150,7 +141,7 @@ def _build_schema_markdown(adapter: KuzuAdapter) -> str:
 
     # -- Nodes section --
     lines.append(f"## Nodes (CodeNode) -- {total_nodes} total")
-    lines.append(f"Properties: {_NODE_PROPERTIES}")
+    lines.append(f"Properties: {SYMBOL_COLUMNS}")
     lines.append("")
     lines.append("### Node Kinds")
     for kind in NodeKind:
@@ -160,7 +151,7 @@ def _build_schema_markdown(adapter: KuzuAdapter) -> str:
 
     # -- Edges section --
     lines.append(f"## Edges (CodeRelation) -- {total_edges} total")
-    lines.append(f"Properties: {_EDGE_PROPERTIES}")
+    lines.append("Properties: source_id, target_id, type, confidence, metadata")
     lines.append("")
     lines.append("### Edge Types")
     for etype in EdgeType:
@@ -174,16 +165,16 @@ def _build_schema_markdown(adapter: KuzuAdapter) -> str:
 
     # -- Example Queries section --
     lines.append("## Example Queries")
-    for i, (title, cypher) in enumerate(_EXAMPLE_QUERIES, 1):
+    for i, (title, sql) in enumerate(_EXAMPLE_QUERIES, 1):
         lines.append(f"**{i}. {title}**")
-        lines.append("```cypher")
-        lines.append(cypher)
+        lines.append("```sql")
+        lines.append(sql)
         lines.append("```")
 
     return "\n".join(lines)
 
 
-def _build_context_markdown(adapter: KuzuAdapter, repo_name: str) -> str:
+def _build_context_markdown(adapter: GraphStore, repo_name: str) -> str:
     """Build trimmed context markdown with repo name only (counts moved to schema)."""
     lines = ["# Repository Context", ""]
     lines.append(f"**Repository:** {repo_name}")
@@ -192,7 +183,7 @@ def _build_context_markdown(adapter: KuzuAdapter, repo_name: str) -> str:
 
 def register_resources(
     mcp: FastMCP,
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     repo_path: str,
     db_path: Path | None,
 ) -> None:
@@ -200,9 +191,9 @@ def register_resources(
 
     Args:
         mcp: The FastMCP server to register resources on.
-        adapter: KuzuAdapter for Cypher graph queries.
+        adapter: The stored graph.
         repo_path: Path to the git repository root.
-        db_path: Path to the KuzuDB database directory.
+        db_path: Path to the graph database.
     """
 
     @mcp.resource("repo://schema")
@@ -220,7 +211,7 @@ def register_resources(
     async def communities_resource() -> str:
         """List of detected communities with metadata."""
         rows = adapter.query(
-            "MATCH (comm:CodeNode) WHERE comm.kind = 'Community' RETURN comm.id, comm.name, comm.metadata ORDER BY comm.name, comm.id",
+            "SELECT id, name, metadata FROM CodeNode WHERE kind = 'Community' ORDER BY name, id",
         )
         if not rows:
             return "# Communities\n\nNo communities detected."
@@ -247,7 +238,7 @@ def register_resources(
     async def processes_resource() -> str:
         """List of detected processes with entry points and step counts."""
         rows = adapter.query(
-            "MATCH (proc:CodeNode) WHERE proc.kind = 'Process' RETURN proc.id, proc.name, proc.file_path, proc.metadata ORDER BY proc.name, proc.id",
+            "SELECT id, name, file_path, metadata FROM CodeNode WHERE kind = 'Process' ORDER BY name, id",
         )
         if not rows:
             return "# Processes\n\nNo processes detected."

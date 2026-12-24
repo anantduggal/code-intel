@@ -2,7 +2,8 @@
 
 Such a call is stored as one certain link to the method M that the interface declares. M's node carries the mark
 ``dispatches``: the id of a method G. G is M itself, or the first of several places that ask for the same methods; M then
-has an IMPLEMENTS link into G. Each method that a type has for M has an IMPLEMENTS link into G too, and no mark.
+has an IMPLEMENTS link into G. Each method that a type has for M has an IMPLEMENTS link into G too, and no mark, or one of its
+own: a class that has the method for an interface may be replaced by a class below it.
 
 So "the caller of M may run X" is read from two links and is ONE step. It is sure only where the build says that nobody else can
 fit: a single link into G, of confidence 1.0, and no mark ``dispatches_open`` on G (others can fit that the build does not know,
@@ -17,13 +18,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, Protocol, TypedDict
+from typing import Any, NamedTuple, NotRequired, Protocol, TypedDict
 
 from code_intel.constants import MAY_RUN, EdgeType
+from code_intel.db import LINKS, GraphStore, among
 from code_intel.graph import KnowledgeGraph
-
-if TYPE_CHECKING:
-    from code_intel.db import KuzuAdapter
 
 DISPATCHES = "dispatches"
 OTHERS_FIT = "dispatches_open"
@@ -36,7 +35,7 @@ class Fit(NamedTuple):
 
     source: str
     target: str
-    marked: bool  # the source carries one too
+    marked: bool  # the source carries the same one: another place that asks for the same
     confidence: float  # that no other can fit; MAY_RUN at most where the target says that others can
 
 
@@ -157,7 +156,7 @@ class Dependents:
         for row in links:
             target = row["target_id"]
             if row["via"] == EdgeType.IMPLEMENTS:
-                if row["id"] in places:  # one place that asks for the same as another does not depend on it
+                if places.get(row["id"]) == target:  # one place that asks for the same as another does not depend on it
                     continue
                 if ("fit", target) in new:
                     self._shared["fit", target].append(row)
@@ -184,7 +183,7 @@ class Dependents:
 class StoredFits:
     """:class:`Fits` of the database."""
 
-    def __init__(self, adapter: KuzuAdapter) -> None:
+    def __init__(self, adapter: GraphStore) -> None:
         self._query = adapter.query
 
     def marks(self, ids: Collection[str]) -> dict[str, str]:
@@ -193,17 +192,18 @@ class StoredFits:
 
     def marked(self, ids: Collection[str]) -> tuple[dict[str, str], frozenset[str]]:
         """The marks of ``ids``, and those of them for which others can fit that the build does not know."""
-        rows = self._query("MATCH (n:CodeNode) WHERE n.id IN $ids RETURN n.id, n.metadata", {"ids": list(ids)})
+        rows = self._query(f"SELECT id, metadata FROM CodeNode WHERE id {among('ids')}", {"ids": list(ids)})
         return _marked((i, _mark(metadata)) for i, metadata in rows)
 
     def implements(self, ids: Collection[str], *, into: bool) -> list[Fit]:
         """See :meth:`Fits.implements`."""
-        rows = self._query(  # asking the database for the mark (CONTAINS) made this query three times as slow
-            f"MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE {'b' if into else 'a'}.id IN $ids "
-            "AND r.type = 'IMPLEMENTS' RETURN a.id, b.id, a.metadata, b.metadata, r.confidence",
+        rows = self._query(
+            f"SELECT a.id, b.id, a.metadata, b.metadata, r.confidence FROM {LINKS} WHERE {'b' if into else 'a'}.id {among('ids')} "
+            "AND r.type = 'IMPLEMENTS'",
             {"ids": list(ids)},
         )
-        return [Fit(a, b, _mark(of_a) is not None, _only(sure, mark.others)) for a, b, of_a, of_b, sure in rows if (mark := _mark(of_b))]
+        found = ((a, b, _mark(of_a), _mark(of_b), sure) for a, b, of_a, of_b, sure in rows)
+        return [Fit(a, b, own is not None and own.group == b, _only(sure, mark.others)) for a, b, own, mark, sure in found if mark]
 
 
 class _Mark(NamedTuple):
@@ -242,7 +242,7 @@ class HeldFits:
         self._into: dict[str, list[Fit]] = {}
         for a, b, sure in links if marks else ():
             if b in marks:
-                fit = Fit(a, b, a in marks, _only(sure, b in others))
+                fit = Fit(a, b, marks.get(a) == b, _only(sure, b in others))
                 self._out.setdefault(a, []).append(fit)
                 self._into.setdefault(b, []).append(fit)
 

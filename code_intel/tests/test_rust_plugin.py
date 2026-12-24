@@ -15,7 +15,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.dispatch import only_possible
 from code_intel.mcp.tools.impact import _batch_query_callers
 from code_intel.models import Edge
@@ -346,6 +346,27 @@ FILES = {
             ($ty:ty) => { impl From<$ty> for Record { fn from(_: $ty) -> Self { Record } } };
         }
         convert!(&str);
+        macro_rules! builder {
+            ($name:ident) => { fn $name() -> Record { Record } };
+        }
+        builder!(record);
+        macro_rules! step {
+            ($kind:ident, $name:ident) => { step!(#[inline] $kind, $name); };
+            ($(#[$a:meta])+ $kind:ident, $name:ident) => {
+                $(#[$a])+ pub fn $name(self) -> Self { self }
+            };
+        }
+        impl Record { step!(fast, apply); }
+        pub fn proceed() -> Record { record().apply().apply() }
+        macro_rules! getter {
+            (skip, $name:ident) => {};
+            ($name:ident, $ty:ty) => { fn $name(&self) -> $ty { Item { sku: String::new() } } };
+        }
+        impl Record {
+            getter!(skip, unused);
+            getter!(read, Item);
+        }
+        pub fn amount() -> u32 { record().read().price() }
         mod nested {
             use shop_cart::another as imported;
             impl super::Record { imported!(); }
@@ -664,7 +685,7 @@ def test_a_call_through_a_trait_may_run_each_impl(tmp_path: Path) -> None:
                         "src/lib.rs"], cwd=repo, check=True, capture_output=True, timeout=60)
     db = tmp_path / "out" / "graph.db"
     assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
-    with KuzuAdapter(db) as adapter:
+    with GraphStore(db) as adapter:
         adapter.init_db()
 
         def callers(method: str) -> dict[str, bool]:
@@ -879,6 +900,14 @@ def test_macro_calls_and_table_macros(built) -> None:
         line = calls[file_id, target].metadata["call_line"]
         assert invocation in lines[line - 1]
     assert (file_id, f"{calls_rs}:table_tests!:Function") not in calls
+    method = f"{calls_rs}:Record.apply:Method"
+    assert (f"{calls_rs}:proceed:Function", method) in calls
+    assert (method, f"{calls_rs}:step!:Function") in calls
+    assert _node(g, method).metadata["exported"]
+    assert f"{calls_rs}:Record.fast:Method" not in g.node_ids()
+    assert f"{calls_rs}:Record.unused:Method" not in g.node_ids()
+    assert (f"{calls_rs}:amount:Function", "crates/cart/src/item.rs:Item.price:Method") in calls
+    assert not _node(g, method).is_test
     for name in ("one", "two"):  # one fn per table row, spanning its row
         node = _node(g, f"{calls_rs}:{name}:Function")
         assert node.is_test and node.metadata["macro_generated"] == "table_tests"

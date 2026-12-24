@@ -10,7 +10,7 @@ code-intel explore --changes main...HEAD   # ...with that diff and its blast rad
 
 `code-intel serve` serves the same page at `/explorer/`, next to the MCP endpoint.
 
-The explorer reads the graph through the read-only `/api/mcp` bridge (cypher, plus the server's own search and
+The explorer reads the graph through the read-only `/api/mcp` bridge (questions by name, plus the server's own search and
 impact), so it sees exactly what an agent sees. It adds
 nothing to build time or to the MCP tools.
 
@@ -31,7 +31,7 @@ nothing to build time or to the MCP tools.
   first, coloured by degree: hubs burn blue-white, leaves glow ember-red. The left panel has a file tree, symbol
   search, and kind and edge-type filters.
 - **Node detail.** Click a node. The right panel lists its callers, callees, imports, type uses and subclasses
-  (click one to jump to it, even when it is outside the view). It also shows the file and line, the docstring, the
+  (click one to jump to it, even when it is outside the view), with the lines of the calls. It also shows the file and line, the docstring, the
   community and the dead-code status. Double-click a node to pull in its 1-hop neighbours.
 - **Blast radius.** With a node selected, press `i` (or "Show blast radius"). Everything that may break if it
   changes lights up in the `impact` tool's own tiers: will break, likely affected, may need testing, plus what the
@@ -68,15 +68,15 @@ nothing to build time or to the MCP tools.
 
 ## How it reads the graph
 
-- The page sends `tools/call` requests to `POST /api/mcp`. Most are `cypher` queries, which pass the same read-only
-  validator as the agent's `cypher` tool. The bridge caps each query at 1000 rows, so the page pages with `SKIP`.
+- The page sends `tools/call` requests to `POST /api/mcp`. Most name one of the questions in `code_intel/explorer/page.py`,
+  such as `communities` or `members`, with its values. The page sends no query text.
 - The search box uses the bridge's `query` branch: the same engine as the agent's `query` tool, 22-44 ms per
   search on django.
 - The blast radius uses the bridge's `impact` branch, which runs the `impact` tool's own traversal and returns it
   as JSON (ranked, at most 2000 symbols, counts always complete): 110-200 ms for a hub on django.
 - What stands beside the stars comes from the bridge's `outside_groups` branch, once for each build of the graph: the
   choice between names, files and folders needs all definitions at once.
-- The dead-code overlay is one cypher query for all flagged definitions, using the `dead_code` tool's own filter (Function /
+- The dead-code overlay is one question for all flagged definitions, using the `dead_code` tool's own filter (Function /
   Class / Method nodes with a `dead_reason` and a dead, suspected or deprecated status), so its number and its list are one. With
   6,000 of them (a made-up project) the list over the whole graph stands after 1.3 s and that of one community after 0.5 s; with
   the 345 of umami or fewer the time is not felt (one Mac, headless Chrome).

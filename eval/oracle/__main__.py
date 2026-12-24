@@ -4,7 +4,7 @@
                           [--targets-file list.json | --save-targets list.json] [--batch 10] [--out result.json]
 
 Build the repo first (``code-intel build --repo PATH --db PATH/.code-intel/graph.db``). ``--graph`` is the
-``graph.pickle`` or its directory; ``--via impact`` reads the Kuzu DB (``--db``, default ``<graph dir>/graph.db``)
+``graph.pickle`` or its directory; ``--via impact`` reads the stored graph (``--db``, default ``<graph dir>/graph.db``)
 the way the ``impact`` tool does at depth 1. Use the same ``--targets-file`` for a before/after comparison.
 """
 
@@ -43,10 +43,10 @@ def _graph_predictor(view: GraphView):
 
 
 def _impact_predictor(db_path: Path):
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.mcp.tools.impact import _batch_query_callers
 
-    adapter = KuzuAdapter(db_path)
+    adapter = GraphStore(db_path)
     adapter.init_db()
 
     def predict(ids: list[str]) -> dict[str, dict[str, str]]:
@@ -62,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m eval.oracle", description="Score impact depth-1 callers against a type checker.")
     ap.add_argument("--repo", required=True, type=Path, help="git repository the graph was built from")
     ap.add_argument("--graph", required=True, type=Path, help="graph.pickle or the directory holding it")
-    ap.add_argument("--db", type=Path, help="Kuzu DB for --via impact (default: <graph dir>/graph.db)")
+    ap.add_argument("--db", type=Path, help="stored graph for --via impact (default: <graph dir>/graph.db)")
     ap.add_argument("--via", choices=("graph", "impact"), default="graph")
     ap.add_argument("--checker", default="pyright")
     ap.add_argument("--python", help="interpreter with the repo's dependencies, for the checker (default: this one)")
