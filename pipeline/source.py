@@ -48,7 +48,8 @@ def read_source_text(path: Path, *, encoding: str | None = None, errors: str = "
 
 
 def python_tree(source: bytes | str) -> ast.Module:
-    """``ast.parse`` without a word on the terminal: an invalid escape is for the project to hear, not for who asks about its code."""
+    """``ast.parse`` without a word on the terminal: an invalid escape is for the project to hear, not for who asks about its code. Every
+    kind of warning, since Python 3.11 calls that one a DeprecationWarning; where warnings are errors it would hide the real fault."""
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", SyntaxWarning)
+        warnings.simplefilter("ignore")
         return ast.parse(source)
