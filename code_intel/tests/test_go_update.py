@@ -57,10 +57,18 @@ def built(root: Path, before: KnowledgeGraph | None = None, changed: ChangedFile
 
 def assert_equal(graph: KnowledgeGraph, fresh: KnowledgeGraph) -> None:
     """In every node, link, metadata and their order, and in what is kept for the next update; this may know of more packages that were
-    looked for outside than are needed now."""
+    looked for outside than are needed now, and of more names of one."""
     kept, wanted = (json.loads(json.dumps(each.kept["go"])) for each in (graph, fresh))
-    for outside in ("others", "outside"):
-        assert kept.pop(outside).items() >= wanted.pop(outside).items()
+    assert kept.pop("others").items() >= wanted.pop("others").items()
+    of_names, wanted_of_names = (
+        {
+            (path, name): (key, texts[at] if at >= 0 else "")
+            for path, (key, names, texts) in each.pop("outside").items()
+            for name, at in names.items()
+        }
+        for each in (kept, wanted)
+    )
+    assert of_names.items() >= wanted_of_names.items()
     assert [vars(n) for n in graph.iter_nodes()] == [vars(n) for n in fresh.iter_nodes()]
     assert [vars(e) for e in graph.iter_edges()] == [vars(e) for e in fresh.iter_edges()]
     assert kept == wanted

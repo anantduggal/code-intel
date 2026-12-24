@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from pipeline.languages.go import Given, GoFile, GoPackage, GoPlugin
 
 #: To be raised when the tables, or how they are spelled here, mean something else: then an update follows all files once.
-VERSION = 3
+VERSION = 4
 _ENTRIES = (
     "funcs",
     "tagged_funcs",
