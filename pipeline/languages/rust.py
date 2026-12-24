@@ -81,6 +81,8 @@ class Crate:
     root: str  # graph path of the crate root file
     manifest_dir: str  # graph path of the package directory ("" at the repository root)
     deps: dict[str, str] = field(default_factory=dict)  # extern name -> package name
+    macro_imports: list[tuple[str, set[str] | None]] = field(default_factory=list)  # #[macro_use] extern crate
+    macro_exports: dict[str, Item] = field(default_factory=dict)
 
 
 @dataclass
@@ -281,6 +283,7 @@ class _RepoState:
     # name -> (crate root, rules, generates a test, row separator of a table macro or None)
     fn_macros: dict[str, list[tuple[str, list, bool, str | None]]] = field(default_factory=dict)
     macro_defs: list[tuple[str, int]] = field(default_factory=list)  # (macro node id, start byte): bodies walked in L3
+    item_macros: dict[tuple[str, int], tuple[str, Module]] = field(default_factory=dict)
 
 
 class RustPlugin(BaseLanguagePlugin):
@@ -491,7 +494,7 @@ class RustPlugin(BaseLanguagePlugin):
                         body = child.child_by_field_name("body")
                         if body is None:
                             out.append((name, path_attr, inline, test, gates,
-                                        any(re.match(r"#\[\s*macro_use\b", a) for a in attrs)))
+                                        _any(_MACRO_USE.match, _macro_attrs(a[2:-1].strip() for a in attrs))))
                         else:
                             scan(body, (*inline, name), test, gates)
                 if child.type not in ("line_comment", "block_comment"):
@@ -715,6 +718,19 @@ def _args(s: str) -> list[str]:
     while parts and not parts[-1]:  # trailing comma
         parts.pop()
     return parts
+
+
+def _macro_attrs(attrs: Iterable[str]) -> Iterable[str]:
+    """Keep macro bindings under every build condition, including nested cfg_attr lists."""
+    pending = list(attrs)
+    pending.reverse()
+    while pending:
+        attr = pending.pop()
+        condition = re.fullmatch(r"cfg_attr\s*\((.*)\)", attr, re.S)
+        if condition:
+            pending.extend(reversed(_args(condition[1])[1:]))
+        else:
+            yield attr
 
 
 def _fn_template(mdef, source: bytes, generators: frozenset[str] = frozenset()
@@ -1068,7 +1084,7 @@ class _Emitter:
         if body is not None:
             attrs, _doc = self._leading(decl)
             inner = self.p._inline_module(module, (name,))
-            inner.macro_use = inner.macro_use or _any(_MACRO_USE.match, attrs)
+            inner.macro_use = inner.macro_use or _any(_MACRO_USE.match, _macro_attrs(attrs))
             test = is_test or _any(_CFG_TEST.search, attrs)
             self.items(body, inner, prefix=f"{prefix}{name}.", parent_id=parent_id, is_test=test)
         if name in module.children and self._vis(decl) == "pub":
@@ -1179,7 +1195,8 @@ class _Emitter:
                              parent_id=parent_id, is_test=is_test, meta={"macro": True}, item=item)
             self.st.macro_defs.append((node.id, child.start_byte))
             module.items[name + "!"].append(item)
-            if _any(_MACRO_EXPORT.match, node.decorators or []):  # lives at the crate root
+            if _any(_MACRO_EXPORT.match, _macro_attrs(node.decorators or [])):  # lives at the crate root
+                module.crate.macro_exports[name] = item
                 root = module
                 while root.parent is not None:
                     root = root.parent
@@ -1215,10 +1232,8 @@ class _Emitter:
                     self.st.fn_uses[parent_id].append(use)
                 else:
                     module.uses.append(use)
-        elif (t == "macro_invocation" or (t == "expression_statement" and child.named_child_count == 1
-              and child.named_children[0].type == "macro_invocation")) and not in_fn:
-            self._macro_fn(child, child if t == "macro_invocation" else child.named_children[0], module, prefix=prefix,
-                           parent_id=parent_id, is_test=is_test)
+        elif not in_fn and (inv := self._item_macro(child, module)) is not None:
+            self._macro_fn(child, inv, module, prefix=prefix, parent_id=parent_id, is_test=is_test)
         elif t == "foreign_mod_item":
             body = child.child_by_field_name("body")
             if body is None:
@@ -1240,6 +1255,14 @@ class _Emitter:
                               qual=self._q(module, prefix, f"{name}"), decl=sig, parent_id=parent_id,
                               is_test=is_test, meta={"extern": True, "static": True}, item=item)
                     module.items[name].append(item)
+
+    def _item_macro(self, decl, module: Module):
+        """Remember the expansion scope even when the invocation generates no known body."""
+        inv = decl.named_children[0] if decl.type == "expression_statement" and decl.named_child_count == 1 else decl
+        if inv.type != "macro_invocation":
+            return None
+        self.st.item_macros[self.rf.path, inv.start_byte] = (self.fnode.id, module)
+        return inv
 
     def _macro_fn(self, decl, inv, module: Module, *, prefix: str, parent_id: str, is_test: bool) -> None:
         """An item-position call of a crate macro that expands to ``fn <arg>`` (test generators): a Function."""
@@ -1331,6 +1354,12 @@ class _Emitter:
             alias = decl.child_by_field_name("alias")
             if name is None or self.t(name) == "self":
                 return []
+            for attr in _macro_attrs(self._leading(decl)[0]):
+                match = re.fullmatch(r"macro_use(?:\s*\((.*?)\))?", attr, re.S)
+                if match:
+                    names = match[1]
+                    selected = None if names is None else {s.strip() for s in names.split(",") if s.strip()}
+                    module.crate.macro_imports.append((self.t(name), selected))
             bindings = [(self.t(alias or name), ("", self.t(name)), False)]
         else:
             arg = decl.child_by_field_name("argument")
@@ -1445,6 +1474,7 @@ class _Emitter:
         for m in body.named_children:
             nn = m.child_by_field_name("name")
             if nn is None:
+                self._item_macro(m, module)
                 continue
             name = self.t(nn)
             if m.type in ("function_item", "function_signature_item"):

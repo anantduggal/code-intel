@@ -15,6 +15,7 @@ class TypeScriptPlugin(BaseLanguagePlugin):
     # v5.62.0: fn->fn recall 0.978 at precision 1.000 (decisions/0050).
     maturity = "L3"
     grammar_module = "tree_sitter_typescript"
+    quick_update = True
     import_statements = frozenset({"import_statement"})
     member_names = frozenset({"property_identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern"})
 

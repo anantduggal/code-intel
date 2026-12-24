@@ -10,12 +10,14 @@ Tools are wired in via ``register_tools(mcp, adapter, ...)``.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hmac
 import json
 import logging
 import os
-from collections.abc import AsyncIterator
+import tempfile
+from collections.abc import AsyncIterator, Callable
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -34,8 +36,10 @@ from code_intel.advanced.trace import trace as trace_paths
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.explorer.changes import changes_payload
+from code_intel.explorer.outside_groups import outside_groups
 from code_intel.extras import MissingExtraError, has_module
-from code_intel.freshness.revisions import graph_dir, is_a_copy, resolve_graph
+from code_intel.freshness.options import project_of
+from code_intel.freshness.revisions import graph_dir, is_a_copy, resolve_graph, state_of
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
     CONTEXT_DESCRIPTION,
@@ -49,7 +53,6 @@ from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphSta
 from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.resources import register_resources
 from code_intel.mcp.serving import ServingGraph, serving_graph
-from code_intel.mcp.staleness import check_staleness, format_staleness_header
 from code_intel.mcp.surface import REVIEW_TOOL, compact_tools, enabled_tools, prune_tools
 from code_intel.mcp.surface import instructions as surface_instructions
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
@@ -139,7 +142,7 @@ def register_tools(
     Args:
         mcp: The FastMCP server instance to register tools on.
         adapter: KuzuAdapter for Cypher graph queries.
-        repo_path: Path to the git repository root (for staleness detection).
+        repo_path: Path to the git repository root (for git).
         db_path: Path to the KuzuDB database directory (for index loading).
     """
     files = graph_dir(db_path) if db_path else None  # of this graph, which need not lie beside its database
@@ -150,12 +153,7 @@ def register_tools(
     # Each revision registers fresh closures, so an in-flight request keeps
     # its own graph and symbol index even when the next server is ready.
     graph = serving_graph(adapter)
-    # -- Compute staleness once (cached as closure variable) --
     staleness_header = ""
-    if repo_path and db_path:
-        is_stale, commits_behind = check_staleness(repo_path, db_path)
-        staleness_header = format_staleness_header(is_stale, commits_behind)
-
     # -- Load BM25 index (graceful degradation if not found) --
     bm25_index: BM25Index | None = None
     if files:
@@ -710,6 +708,17 @@ def trace_payload(adapter: KuzuAdapter, args: dict[str, Any]) -> dict[str, Any]:
     return result.as_dict()
 
 
+def _empty_graph(load: Callable[[Path, str | None], GraphState]) -> GraphState:
+    """A graph without a symbol, in a folder that goes with it."""
+    folder = tempfile.TemporaryDirectory(prefix="code-intel-", ignore_cleanup_errors=True)
+    path = Path(folder.name) / "graph.db"
+    with contextlib.closing(KuzuAdapter(path)) as adapter:
+        adapter.drop_and_recreate()
+    state = load(path, None)
+    state.cached("folder", lambda: folder)
+    return state
+
+
 def create_mcp_server(
     db_path: Path,
     verbose: bool = False,
@@ -739,7 +748,7 @@ def create_mcp_server(
     # in the published revision's build manifest, else the folder above the state directory.
     from pipeline.fingerprint import resolve_repo_root
 
-    repo_path = str(resolve_repo_root(Path(db_path), repo_path))
+    given, repo_path = repo_path, str(resolve_repo_root(Path(db_path), repo_path))
 
     transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -769,8 +778,11 @@ def create_mcp_server(
         register_tools(inner, revision_adapter, repo_path=repo_path, db_path=path)
         return GraphState(db_path=path, rev=rev, adapter=revision_adapter, mcp=inner)
 
-    follower = GraphFollower(db_path, load)
-    follower.get()  # load now, so a missing or broken graph fails at start
+    follower = GraphFollower(db_path, load, given)
+    if resolve_graph(db_path).exists() or project_of(db_path, given) is None:
+        follower.get()  # load now, so a missing or broken graph fails at start
+    else:  # a project without a graph: the tools are there at once, and the first question builds it
+        follower.start_with(_empty_graph(load))
     follower.watch()  # load each new revision when it is published, not on the first request after it
     return FollowingFastMCP(follower, **settings)
 
@@ -865,7 +877,7 @@ def create_serve_app(
     # into direct adapter calls so the frontend doesn't need MCP session setup.
     @app.post("/api/mcp")
     async def api_mcp_bridge(req: dict[str, Any]) -> dict[str, Any]:
-        state = follower.get()  # the current revision, the same read-only connection as the MCP tools
+        state = await asyncio.to_thread(follower.ask)  # of the code as it is now, as for the MCP tools
         _adapter = state.adapter
         _engine = _bridge_engine(state)
         body = req
@@ -916,6 +928,13 @@ def create_serve_app(
                 # The changes overlay: a diff's blast radius as lists (diff_impact's pieces; see changes.py).
                 payload = changes_payload(_adapter, str(repo_root), tool_args.get("ref"), tool_args.get("max_depth", 3))
                 content = [{"type": "text", "text": json.dumps(payload, default=str)}]
+            elif tool_name == "outside_groups":
+                wanted = int(tool_args.get("min_members", 3)), int(tool_args.get("room", 80))
+                inside = [str(path) for path in tool_args.get("inside") or ()]
+                payload = state.cached(
+                    f"outside_groups {wanted} {inside}", lambda: outside_groups(_adapter, Path(repo_root), state_of(follower.db), *wanted, inside)
+                )
+                content = [{"type": "text", "text": json.dumps(payload)}]
             elif tool_name == "trace":
                 content = [{"type": "text", "text": json.dumps(trace_payload(_adapter, tool_args), default=str)}]
             elif tool_name == "impact":

@@ -1021,6 +1021,45 @@ def test_a_variable_that_is_set_again_is_what_it_holds_where_it_is_read(tmp_path
     assert possible == {k: {"Shop.save", "Order.save"} for k in several}
 
 
+_FIELDS = """class Shop { save() {} }
+class Order { save() {} }
+const store = new Shop()
+class Swap { constructor() { this.store = new Shop() } turn() { this.store = new Order() } go() { this.store.save() } }
+class Branch { constructor(f) { if (f) this.store = new Shop(); else this.store = new Order() } go() { this.store.save() } }
+class Arrow { store = new Shop(); turn = () => { this.store = new Order() }; go() { this.store.save() } }
+class Late { constructor() { this.store = null } open() { this.store = new Order() } go() { this.store.save() } }
+class Init { open() { this.store = new Order() } go() { this.store.save() } }
+class Maybe { open() { this.store ??= new Order() } go() { this.store.save() } }
+class Named { constructor() { const store = new Order(); this.store = store } go() { this.store.save() } }
+class Given { constructor(store) { this.store = store } go() { this.store.save() } }
+class Same { store = new Shop(); reset() { this.store = new Shop() } go() { this.store.save() } }
+class Other { store = new Shop(); run() { return { set() { this.store = new Order() } } } go() { this.store.save() } }
+class Fixed { store = new Shop(); static turn() { this.store = new Order() } go() { this.store.save() } }
+class Sub extends Same { turn() { this.store = new Order() } own() { this.store.save() } }
+class Quoted { store = new Shop(); turn() { this["store"] = new Order() } go() { this.store.save() } }
+class Single { store = new Shop(); turn() { this['store'] = new Order() } go() { this.store.save() } }
+class Beside { store = new Shop(); turn() { this["other"] = new Order() } go() { this.store.save() } }
+"""
+
+
+@pytest.mark.parametrize("name", ["a.js", "a.ts"])
+def test_a_field_holds_each_value_that_its_class_puts_there(tmp_path: Path, name: str) -> None:
+    """Each expectation is what Node runs, for one order of the calls or another."""
+    sure, possible = (
+        {
+            user.split(".")[0]: {u for u in used if u.endswith(".save")}
+            for user, used in _calls(tmp_path / str(s), {name: _FIELDS}, name, sure=s).items()
+            if user.endswith((".go", ".own"))
+        }
+        for s in (True, False)
+    )
+    assert {k: v for k, v in sure.items() if v} == {
+        **{k: {"Order.save"} for k in ("Late", "Init", "Maybe", "Named")},
+        **{k: {"Shop.save"} for k in ("Same", "Other", "Fixed", "Beside")},
+    }
+    assert possible == {k: {"Shop.save", "Order.save"} for k in ("Swap", "Branch", "Arrow", "Sub", "Quoted", "Single")}
+
+
 def test_a_function_that_the_code_puts_in_place_of_another_may_run(tmp_path: Path) -> None:
     """``attach = other`` inside of ``attach`` itself, as Emscripten writes it: a call runs the first one or the other."""
     code = """const Module = (() => {

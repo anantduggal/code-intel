@@ -11,6 +11,7 @@ class PythonPlugin(BaseLanguagePlugin):
     extensions = frozenset({".py"})
     maturity = "L4"
     grammar_module = "tree_sitter_python"
+    quick_update = True
     import_statements = frozenset({"import_statement", "import_from_statement"})
 
     def runs_through_its_class(self, method: str) -> bool:

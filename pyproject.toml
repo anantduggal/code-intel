@@ -3,7 +3,7 @@ name = "code-intel"
 version = "0.1.0"
 description = "Code intelligence engine — builds a knowledge graph from source code and exposes it via MCP tools"
 requires-python = ">=3.11,<3.14"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 dependencies = [
     # CLI
