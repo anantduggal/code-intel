@@ -9,6 +9,7 @@ Build the graph once with `code-intel build`; after an edit in Python, TypeScrip
 | Command | Answers |
 |---|---|
 | `code-intel where format_price` | every definition of a name, with callers and dead/alive |
+| `code-intel explain task boards` | how it works: the functions a topic runs through, in order, with their code |
 | `code-intel callers Cart.add_item` | who calls it, and who only refers to it |
 | `code-intel impact shop/cart.py:42 --depth 2` | dependents by tier, and the tests that reach the symbol |
 | `code-intel dead shop/ --possibly` | confirmed and suspected dead code under a path |
