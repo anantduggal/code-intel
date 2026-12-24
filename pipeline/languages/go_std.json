@@ -596,5 +596,651 @@
   "weak": {
    "": "func (p Pointer[T]) Value() *T\nfunc Make[T any](ptr *T) Pointer[T]\ntype Pointer[T any] struct{}"
   }
+ },
+ "fields": {
+  "archive/tar": {
+   "Header": "AccessTime ChangeTime Devmajor Devminor Format Gid Gname Linkname ModTime Mode Name PAXRecords Size Typeflag Uid Uname Xattrs"
+  },
+  "archive/zip": {
+   "FileHeader": "CRC32 Comment CompressedSize CompressedSize64 CreatorVersion ExternalAttrs Extra Flags Method Modified ModifiedDate ModifiedTime Name NonUTF8 ReaderVersion UncompressedSize UncompressedSize64",
+   "Reader": "Comment File"
+  },
+  "compress/gzip": {
+   "Header": "Comment Extra ModTime Name OS"
+  },
+  "container/list": {
+   "Element": "Value"
+  },
+  "container/ring": {
+   "Ring": "Value"
+  },
+  "crypto/dsa": {
+   "Parameters": "G P Q",
+   "PrivateKey": "X",
+   "PublicKey": "Y"
+  },
+  "crypto/ecdsa": {
+   "PrivateKey": "D"
+  },
+  "crypto/ed25519": {
+   "Options": "Context Hash"
+  },
+  "crypto/elliptic": {
+   "CurveParams": "B BitSize Gx Gy N Name P"
+  },
+  "crypto/mldsa": {
+   "Options": "Context"
+  },
+  "crypto/rsa": {
+   "CRTValue": "Coeff Exp R",
+   "OAEPOptions": "Hash Label MGFHash",
+   "PKCS1v15DecryptOptions": "SessionKeyLen",
+   "PSSOptions": "Hash SaltLength",
+   "PrecomputedValues": "CRTValues Dp Dq Qinv",
+   "PrivateKey": "D Precomputed Primes",
+   "PublicKey": "E N"
+  },
+  "crypto/tls": {
+   "Certificate": "Certificate Leaf OCSPStaple PrivateKey SignedCertificateTimestamps SupportedSignatureAlgorithms",
+   "CertificateRequestInfo": "AcceptableCAs SignatureSchemes Version",
+   "CipherSuite": "ID Insecure Name SupportedVersions",
+   "ConnectionState": "CipherSuite CurveID DidResume ECHAccepted HandshakeComplete HelloRetryRequest LocalCertificate NegotiatedProtocol NegotiatedProtocolIsMutual OCSPResponse PeerCertificates ServerName SignedCertificateTimestamps TLSUnique VerifiedChains Version",
+   "Dialer": "Config NetDialer",
+   "ECHRejectionError": "RetryConfigList",
+   "EncryptedClientHelloKey": "Config PrivateKey SendAsRetry",
+   "QUICSessionTicketOptions": "EarlyData Extra",
+   "SessionState": "EarlyData Extra"
+  },
+  "crypto/x509": {
+   "Certificate": "AuthorityKeyId BasicConstraintsValid CRLDistributionPoints DNSNames EmailAddresses ExcludedDNSDomains ExcludedEmailAddresses ExcludedIPRanges ExcludedURIDomains ExtKeyUsage Extensions ExtraExtensions IPAddresses InhibitAnyPolicy InhibitAnyPolicyZero InhibitPolicyMapping InhibitPolicyMappingZero IsCA Issuer IssuingCertificateURL KeyUsage MaxPathLen MaxPathLenZero NotAfter NotBefore OCSPServer PermittedDNSDomains PermittedDNSDomainsCritical PermittedEmailAddresses PermittedIPRanges PermittedURIDomains Policies PolicyIdentifiers PolicyMappings PublicKey PublicKeyAlgorithm Raw RawIssuer RawSignatureAlgorithm RawSubject RawSubjectPublicKeyInfo RawTBSCertificate RequireExplicitPolicy RequireExplicitPolicyZero SerialNumber Signature SignatureAlgorithm Subject SubjectKeyId URIs UnhandledCriticalExtensions UnknownExtKeyUsage Version",
+   "CertificateInvalidError": "Cert Detail Reason",
+   "CertificateRequest": "Attributes DNSNames EmailAddresses Extensions ExtraExtensions IPAddresses PublicKey PublicKeyAlgorithm Raw RawSignatureAlgorithm RawSubject RawSubjectPublicKeyInfo RawTBSCertificateRequest Signature SignatureAlgorithm Subject URIs Version",
+   "HostnameError": "Certificate Host",
+   "PolicyMapping": "IssuerDomainPolicy SubjectDomainPolicy",
+   "RevocationList": "AuthorityKeyId Extensions ExtraExtensions Issuer NextUpdate Number Raw RawIssuer RawSignatureAlgorithm RawTBSRevocationList RevokedCertificateEntries RevokedCertificates Signature SignatureAlgorithm ThisUpdate",
+   "RevocationListEntry": "Extensions ExtraExtensions Raw ReasonCode RevocationTime SerialNumber",
+   "UnknownAuthorityError": "Cert",
+   "VerifyOptions": "CertificatePolicies CurrentTime DNSName Intermediates KeyUsages MaxConstraintComparisions Roots"
+  },
+  "crypto/x509/pkix": {
+   "AlgorithmIdentifier": "Algorithm Parameters",
+   "AttributeTypeAndValue": "Type Value",
+   "AttributeTypeAndValueSET": "Type Value",
+   "CertificateList": "SignatureAlgorithm SignatureValue TBSCertList",
+   "Extension": "Critical Id Value",
+   "Name": "CommonName Country ExtraNames Locality Names Organization OrganizationalUnit PostalCode Province SerialNumber StreetAddress",
+   "RevokedCertificate": "Extensions RevocationTime SerialNumber",
+   "TBSCertificateList": "Extensions Issuer NextUpdate Raw RevokedCertificates Signature ThisUpdate Version"
+  },
+  "database/sql": {
+   "DBStats": "Idle InUse MaxIdleClosed MaxIdleTimeClosed MaxLifetimeClosed MaxOpenConnections OpenConnections WaitCount WaitDuration",
+   "NamedArg": "Name Value",
+   "NullBool": "Bool Valid",
+   "NullByte": "Byte Valid",
+   "NullFloat64": "Float64 Valid",
+   "NullInt16": "Int16 Valid",
+   "NullInt32": "Int32 Valid",
+   "NullInt64": "Int64 Valid",
+   "NullString": "String Valid",
+   "NullTime": "Time Valid",
+   "Out": "Dest In",
+   "TxOptions": "Isolation ReadOnly"
+  },
+  "database/sql/driver": {
+   "NamedValue": "Name Ordinal Value",
+   "TxOptions": "Isolation ReadOnly"
+  },
+  "debug/dwarf": {
+   "BasicType": "BitOffset BitSize DataBitOffset",
+   "CommonType": "ByteSize Name",
+   "DecodeError": "Err Name Offset",
+   "Entry": "Children Field Offset Tag",
+   "EnumType": "EnumName Val",
+   "EnumValue": "Name Val",
+   "Field": "Attr Class Val",
+   "LineEntry": "Address BasicBlock Column Discriminator EndSequence EpilogueBegin File ISA IsStmt Line OpIndex PrologueEnd",
+   "LineFile": "Length Mtime Name",
+   "StructType": "Field Incomplete Kind StructName",
+   "UnsupportedType": "Tag"
+  },
+  "debug/elf": {
+   "Chdr32": "Addralign Size Type",
+   "Chdr64": "Addralign Size Type",
+   "Dyn32": "Tag Val",
+   "Dyn64": "Tag Val",
+   "DynamicVersion": "Deps Flags Index Name",
+   "DynamicVersionDep": "Dep Flags Index",
+   "DynamicVersionNeed": "Name Needs",
+   "File": "Progs Sections",
+   "Header32": "Ehsize Entry Flags Ident Machine Phentsize Phnum Phoff Shentsize Shnum Shoff Shstrndx Type Version",
+   "Header64": "Ehsize Entry Flags Ident Machine Phentsize Phnum Phoff Shentsize Shnum Shoff Shstrndx Type Version",
+   "ImportedSymbol": "Library Name Version",
+   "Prog32": "Align Filesz Flags Memsz Off Paddr Type Vaddr",
+   "Prog64": "Align Filesz Flags Memsz Off Paddr Type Vaddr",
+   "ProgHeader": "Align Filesz Flags Memsz Off Paddr Type Vaddr",
+   "Rel32": "Info Off",
+   "Rel64": "Info Off",
+   "Rela32": "Addend Info Off",
+   "Rela64": "Addend Info Off",
+   "Section32": "Addr Addralign Entsize Flags Info Link Name Off Size Type",
+   "Section64": "Addr Addralign Entsize Flags Info Link Name Off Size Type",
+   "SectionHeader": "Addr Addralign Entsize FileSize Flags Info Link Name Offset Size Type",
+   "Sym32": "Info Name Other Shndx Size Value",
+   "Sym64": "Info Name Other Shndx Size Value",
+   "Symbol": "HasVersion Info Library Name Other Section Size Value Version VersionIndex"
+  },
+  "debug/gosym": {
+   "Func": "End Entry FrameSize LineTable Locals Obj Params",
+   "LineTable": "Data Line PC",
+   "Obj": "Funcs Paths",
+   "Sym": "Func GoType Name Type Value",
+   "Table": "Files Funcs Objs Syms",
+   "UnknownLineError": "File Line"
+  },
+  "debug/macho": {
+   "Dylib": "CompatVersion CurrentVersion Name Time",
+   "DylibCmd": "Cmd CompatVersion CurrentVersion Len Name Time",
+   "Dysymtab": "IndirectSyms",
+   "DysymtabCmd": "Cmd Extrefsymoff Extreloff Iextdefsym Ilocalsym Indirectsymoff Iundefsym Len Locreloff Modtaboff Nextdefsym Nextrefsyms Nextrel Nindirectsyms Nlocalsym Nlocrel Nmodtab Ntoc Nundefsym Tocoffset",
+   "FatArchHeader": "Align Cpu Offset Size SubCpu",
+   "FatFile": "Arches Magic",
+   "FileHeader": "Cmdsz Cpu Flags Magic Ncmd SubCpu Type",
+   "Nlist32": "Desc Name Sect Type Value",
+   "Nlist64": "Desc Name Sect Type Value",
+   "Regs386": "AX BP BX CS CX DI DS DX ES FLAGS FS GS IP SI SP SS",
+   "RegsAMD64": "AX BP BX CS CX DI DX FLAGS FS GS IP R10 R11 R12 R13 R14 R15 R8 R9 SI SP",
+   "Reloc": "Addr Extern Len Pcrel Scattered Type Value",
+   "Rpath": "Path",
+   "RpathCmd": "Cmd Len Path",
+   "Section32": "Addr Align Flags Name Nreloc Offset Reloff Reserve1 Reserve2 Seg Size",
+   "Section64": "Addr Align Flags Name Nreloc Offset Reloff Reserve1 Reserve2 Reserve3 Seg Size",
+   "SectionHeader": "Addr Align Flags Name Nreloc Offset Reloff Seg Size",
+   "Segment32": "Addr Cmd Filesz Flag Len Maxprot Memsz Name Nsect Offset Prot",
+   "Segment64": "Addr Cmd Filesz Flag Len Maxprot Memsz Name Nsect Offset Prot",
+   "SegmentHeader": "Addr Cmd Filesz Flag Len Maxprot Memsz Name Nsect Offset Prot",
+   "Symbol": "Desc Name Sect Type Value",
+   "Symtab": "Syms",
+   "SymtabCmd": "Cmd Len Nsyms Stroff Strsize Symoff",
+   "Thread": "Cmd Data Len Type"
+  },
+  "debug/pe": {
+   "COFFSymbol": "Name NumberOfAuxSymbols SectionNumber StorageClass Type Value",
+   "COFFSymbolAuxFormat5": "Checksum NumLineNumbers NumRelocs SecNum Selection Size",
+   "DataDirectory": "Size VirtualAddress",
+   "File": "COFFSymbols OptionalHeader Sections StringTable Symbols",
+   "FileHeader": "Characteristics Machine NumberOfSections NumberOfSymbols PointerToSymbolTable SizeOfOptionalHeader TimeDateStamp",
+   "ImportDirectory": "FirstThunk ForwarderChain Name OriginalFirstThunk TimeDateStamp",
+   "OptionalHeader32": "AddressOfEntryPoint BaseOfCode BaseOfData CheckSum DataDirectory DllCharacteristics FileAlignment ImageBase LoaderFlags Magic MajorImageVersion MajorLinkerVersion MajorOperatingSystemVersion MajorSubsystemVersion MinorImageVersion MinorLinkerVersion MinorOperatingSystemVersion MinorSubsystemVersion NumberOfRvaAndSizes SectionAlignment SizeOfCode SizeOfHeaders SizeOfHeapCommit SizeOfHeapReserve SizeOfImage SizeOfInitializedData SizeOfStackCommit SizeOfStackReserve SizeOfUninitializedData Subsystem Win32VersionValue",
+   "OptionalHeader64": "AddressOfEntryPoint BaseOfCode CheckSum DataDirectory DllCharacteristics FileAlignment ImageBase LoaderFlags Magic MajorImageVersion MajorLinkerVersion MajorOperatingSystemVersion MajorSubsystemVersion MinorImageVersion MinorLinkerVersion MinorOperatingSystemVersion MinorSubsystemVersion NumberOfRvaAndSizes SectionAlignment SizeOfCode SizeOfHeaders SizeOfHeapCommit SizeOfHeapReserve SizeOfImage SizeOfInitializedData SizeOfStackCommit SizeOfStackReserve SizeOfUninitializedData Subsystem Win32VersionValue",
+   "Reloc": "SymbolTableIndex Type VirtualAddress",
+   "SectionHeader": "Characteristics Name NumberOfLineNumbers NumberOfRelocations Offset PointerToLineNumbers PointerToRelocations Size VirtualAddress VirtualSize",
+   "SectionHeader32": "Characteristics Name NumberOfLineNumbers NumberOfRelocations PointerToLineNumbers PointerToRawData PointerToRelocations SizeOfRawData VirtualAddress VirtualSize",
+   "Symbol": "Name SectionNumber StorageClass Type Value"
+  },
+  "debug/plan9obj": {
+   "File": "Sections",
+   "FileHeader": "Bss Entry HdrSize LoadAddress Magic PtrSize",
+   "SectionHeader": "Name Offset Size",
+   "Sym": "Name Type Value"
+  },
+  "encoding/asn1": {
+   "BitString": "BitLength Bytes",
+   "RawValue": "Bytes Class FullBytes IsCompound Tag",
+   "StructuralError": "Msg",
+   "SyntaxError": "Msg"
+  },
+  "encoding/csv": {
+   "Reader": "Comma Comment FieldsPerRecord LazyQuotes ReuseRecord TrailingComma TrimLeadingSpace",
+   "Writer": "Comma UseCRLF"
+  },
+  "encoding/gob": {
+   "CommonType": "Id Name"
+  },
+  "encoding/json": {
+   "InvalidUTF8Error": "S",
+   "SyntaxError": "Offset",
+   "UnsupportedValueError": "Str Value"
+  },
+  "encoding/pem": {
+   "Block": "Bytes Headers Type"
+  },
+  "encoding/xml": {
+   "Attr": "Name Value",
+   "EndElement": "Name",
+   "Name": "Local Space",
+   "ProcInst": "Inst Target",
+   "StartElement": "Attr Name",
+   "SyntaxError": "Line Msg"
+  },
+  "flag": {
+   "FlagSet": "Usage"
+  },
+  "go/ast": {
+   "BadDecl": "From To",
+   "BadExpr": "From To",
+   "BadStmt": "From To",
+   "BasicLit": "Kind Value ValueEnd ValuePos",
+   "BranchStmt": "Label Tok TokPos",
+   "Comment": "Slash Text",
+   "CommentGroup": "List",
+   "DeferStmt": "Call Defer",
+   "Directive": "Args ArgsPos Name Slash Tool",
+   "DirectiveArg": "Arg Pos",
+   "EmptyStmt": "Implicit Semicolon",
+   "FieldList": "Closing List Opening",
+   "FuncDecl": "Body Doc Name Recv Type",
+   "FuncLit": "Body Type",
+   "FuncType": "Func Params Results TypeParams",
+   "GoStmt": "Call Go",
+   "Ident": "Name NamePos Obj",
+   "ImportSpec": "Comment Doc EndPos Name Path",
+   "InterfaceType": "Incomplete Interface Methods",
+   "Object": "Data Decl Kind Name Type",
+   "Package": "Files Imports Name Scope",
+   "Scope": "Objects Outer",
+   "SelectStmt": "Body Select",
+   "StructType": "Fields Incomplete Struct"
+  },
+  "go/build": {
+   "Directive": "Pos Text",
+   "MultiplePackageError": "Dir Files Packages",
+   "NoGoError": "Dir",
+   "Package": "AllTags BinDir BinaryOnly CFiles CXXFiles CgoCFLAGS CgoCPPFLAGS CgoCXXFLAGS CgoFFLAGS CgoFiles CgoLDFLAGS CgoPkgConfig ConflictDir Dir Directives Doc EmbedPatternPos EmbedPatterns FFiles GoFiles Goroot HFiles IgnoredGoFiles IgnoredOtherFiles ImportComment ImportPath ImportPos Imports InvalidGoFiles MFiles Name PkgObj PkgRoot PkgTargetRoot Root SFiles SrcRoot SwigCXXFiles SwigFiles SysoFiles TestDirectives TestEmbedPatternPos TestEmbedPatterns TestGoFiles TestImportPos TestImports XTestDirectives XTestEmbedPatternPos XTestEmbedPatterns XTestGoFiles XTestImportPos XTestImports"
+  },
+  "go/build/constraint": {
+   "SyntaxError": "Err Offset",
+   "TagExpr": "Tag"
+  },
+  "go/doc": {
+   "Func": "Decl Doc Examples Level Name Orig Recv",
+   "Note": "Body End Pos UID",
+   "Package": "Bugs Consts Doc Examples Filenames Funcs ImportPath Imports Name Notes Types Vars",
+   "Type": "Consts Decl Doc Examples Funcs Methods Name Vars",
+   "Value": "Decl Doc Names"
+  },
+  "go/doc/comment": {
+   "Code": "Text",
+   "LinkDef": "Text URL Used",
+   "List": "ForceBlankBefore ForceBlankBetween Items",
+   "Parser": "LookupPackage LookupSym Words",
+   "Printer": "DocLinkBaseURL DocLinkURL HeadingID HeadingLevel TextCodePrefix TextPrefix TextWidth"
+  },
+  "go/printer": {
+   "CommentedNode": "Comments Node",
+   "Config": "Indent Mode Tabwidth"
+  },
+  "go/scanner": {
+   "Error": "Msg Pos",
+   "Scanner": "ErrorCount"
+  },
+  "go/token": {
+   "Position": "Column Filename Line Offset"
+  },
+  "go/types": {
+   "Error": "Fset Msg Pos Soft",
+   "StdSizes": "MaxAlign WordSize"
+  },
+  "html/template": {
+   "Template": "Tree"
+  },
+  "image": {
+   "Alpha": "Pix Rect Stride",
+   "Alpha16": "Pix Rect Stride",
+   "CMYK": "Pix Rect Stride",
+   "Gray": "Pix Rect Stride",
+   "Gray16": "Pix Rect Stride",
+   "NRGBA": "Pix Rect Stride",
+   "NRGBA64": "Pix Rect Stride",
+   "NYCbCrA": "A AStride",
+   "Paletted": "Palette Pix Rect Stride",
+   "Point": "X Y",
+   "RGBA": "Pix Rect Stride",
+   "RGBA64": "Pix Rect Stride",
+   "Rectangle": "Max Min",
+   "YCbCr": "CStride Cb Cr Rect SubsampleRatio Y YStride"
+  },
+  "image/color": {
+   "Alpha": "A",
+   "Alpha16": "A",
+   "CMYK": "C K M Y",
+   "Gray": "Y",
+   "Gray16": "Y",
+   "NRGBA": "A B G R",
+   "NRGBA64": "A B G R",
+   "NYCbCrA": "A",
+   "RGBA": "A B G R",
+   "RGBA64": "A B G R",
+   "YCbCr": "Cb Cr Y"
+  },
+  "image/gif": {
+   "GIF": "BackgroundIndex Config Delay Disposal Image LoopCount"
+  },
+  "image/jpeg": {
+   "Options": "Quality"
+  },
+  "log/slog": {
+   "Attr": "Key Value",
+   "Record": "Level Message PC Time",
+   "Source": "File Function Line"
+  },
+  "mime/multipart": {
+   "FileHeader": "Filename Header Size",
+   "Form": "File Value",
+   "Part": "Header"
+  },
+  "mime/quotedprintable": {
+   "Writer": "Binary"
+  },
+  "net": {
+   "AddrError": "Addr Err",
+   "IPAddr": "IP Zone",
+   "IPNet": "IP Mask",
+   "Interface": "Flags HardwareAddr Index MTU Name",
+   "KeepAliveConfig": "Count Enable Idle Interval",
+   "MX": "Host Pref",
+   "NS": "Host",
+   "ParseError": "Text Type",
+   "SRV": "Port Priority Target Weight",
+   "TCPAddr": "IP Port Zone",
+   "UDPAddr": "IP Port Zone",
+   "UnixAddr": "Name Net"
+  },
+  "net/http": {
+   "Cookie": "Domain Expires HttpOnly MaxAge Name Partitioned Path Quoted Raw RawExpires SameSite Secure Unparsed Value",
+   "HTTP2Config": "CountError MaxConcurrentStreams MaxDecoderHeaderTableSize MaxEncoderHeaderTableSize MaxReadFrameSize MaxReceiveBufferPerConnection MaxReceiveBufferPerStream PermitProhibitedCipherSuites PingTimeout SendPingTimeout StrictMaxConcurrentRequests WriteByteTimeout",
+   "MaxBytesError": "Limit",
+   "ProtocolError": "ErrorString",
+   "PushOptions": "Header Method"
+  },
+  "net/http/httptest": {
+   "ResponseRecorder": "Body Code Flushed HeaderMap"
+  },
+  "net/http/httptrace": {
+   "DNSStartInfo": "Host"
+  },
+  "net/http/httputil": {
+   "ProxyRequest": "In Out"
+  },
+  "net/mail": {
+   "Address": "Address Name",
+   "AddressParser": "WordDecoder"
+  },
+  "net/rpc": {
+   "Request": "Seq ServiceMethod",
+   "Response": "Error Seq ServiceMethod"
+  },
+  "net/smtp": {
+   "Client": "Text",
+   "ServerInfo": "Auth Name TLS"
+  },
+  "net/textproto": {
+   "Error": "Code Msg",
+   "Reader": "R",
+   "Writer": "W"
+  },
+  "net/url": {
+   "URL": "ForceQuery Fragment Host OmitHost Opaque Path RawFragment RawPath RawQuery Scheme User"
+  },
+  "os": {
+   "ProcAttr": "Dir Env Files Sys",
+   "Process": "Pid"
+  },
+  "os/exec": {
+   "ExitError": "Stderr"
+  },
+  "os/user": {
+   "Group": "Gid Name",
+   "User": "Gid HomeDir Name Uid Username"
+  },
+  "reflect": {
+   "SelectCase": "Chan Dir Send",
+   "SliceHeader": "Cap Data Len",
+   "StringHeader": "Data Len",
+   "ValueError": "Kind Method"
+  },
+  "regexp/syntax": {
+   "Error": "Code Expr",
+   "Inst": "Arg Op Out Rune",
+   "Prog": "Inst NumCap Start",
+   "Regexp": "Cap Flags Max Min Name Op Rune Rune0 Sub Sub0"
+  },
+  "runtime": {
+   "BlockProfileRecord": "Count Cycles",
+   "Frame": "Entry File Func Function Line PC",
+   "MemProfileRecord": "AllocBytes AllocObjects FreeBytes FreeObjects Stack0",
+   "MemStats": "Alloc BuckHashSys BySize DebugGC EnableGC Frees GCCPUFraction GCSys HeapAlloc HeapIdle HeapInuse HeapObjects HeapReleased HeapSys LastGC Lookups MCacheInuse MCacheSys MSpanInuse MSpanSys Mallocs NextGC NumForcedGC NumGC OtherSys PauseEnd PauseNs PauseTotalNs StackInuse StackSys Sys TotalAlloc",
+   "StackRecord": "Stack0"
+  },
+  "runtime/debug": {
+   "BuildInfo": "Deps GoVersion Main Path Settings",
+   "BuildSetting": "Key Value",
+   "GCStats": "LastGC NumGC Pause PauseEnd PauseQuantiles PauseTotal",
+   "Module": "Path Replace Sum Version"
+  },
+  "runtime/metrics": {
+   "Description": "Cumulative Description Kind Name",
+   "Float64Histogram": "Buckets Counts",
+   "Sample": "Name Value"
+  },
+  "runtime/trace": {
+   "FlightRecorderConfig": "MaxBytes MinAge"
+  },
+  "sync": {
+   "Pool": "New"
+  },
+  "syscall": {
+   "AddrinfoW": "Addr Addrlen Canonname Family Flags Next Protocol Socktype",
+   "BpfHdr": "Caplen Datalen Drops Flags Flowid Hdrlen Ifidx Pad_cgo_0 Tstamp",
+   "BpfInsn": "Code Jf Jt K",
+   "BpfProgram": "Insns Len Pad_cgo_0",
+   "BpfStat": "Capt Drop Padding Recv",
+   "BpfTimeval": "Sec Usec",
+   "BpfVersion": "Major Minor",
+   "BpfZbuf": "Bufa Bufb Buflen",
+   "BpfZbufHeader": "Kernel_gen Kernel_len User_gen X_bzh_pad",
+   "ByHandleFileInformation": "CreationTime FileAttributes FileIndexHigh FileIndexLow FileSizeHigh FileSizeLow LastAccessTime LastWriteTime NumberOfLinks VolumeSerialNumber",
+   "CertChainContext": "ChainCount Chains HasRevocationFreshnessTime LowerQualityChainCount LowerQualityChains RevocationFreshnessTime Size TrustStatus",
+   "CertChainElement": "ApplicationUsage CertContext ExtendedErrorInfo IssuanceUsage RevocationInfo Size TrustStatus",
+   "CertChainPara": "CacheResync CheckRevocationFreshnessTime RequestedUsage RequstedIssuancePolicy RevocationFreshnessTime Size URLRetrievalTimeout",
+   "CertChainPolicyPara": "ExtraPolicyPara Flags Size",
+   "CertChainPolicyStatus": "ChainIndex ElementIndex Error ExtraPolicyStatus Size",
+   "CertContext": "CertInfo EncodedCert EncodingType Length Store",
+   "CertEnhKeyUsage": "Length UsageIdentifiers",
+   "CertRevocationInfo": "CrlInfo FreshnessTime HasFreshnessTime OidSpecificInfo RevocationOid RevocationResult Size",
+   "CertSimpleChain": "Elements HasRevocationFreshnessTime NumElements RevocationFreshnessTime Size TrustListInfo TrustStatus",
+   "CertTrustStatus": "ErrorStatus InfoStatus",
+   "CertUsageMatch": "Type Usage",
+   "Cmsghdr": "Len Level Type",
+   "Credential": "Gid Groups NoSetGroups Uid",
+   "DLL": "Handle Name",
+   "DNSMXData": "NameExchange Pad Preference",
+   "DNSPTRData": "Host",
+   "DNSRecord": "Data Dw Length Name Next Reserved Ttl Type",
+   "DNSSRVData": "Pad Port Priority Target Weight",
+   "DNSTXTData": "StringArray StringCount",
+   "Dir": "Atime Dev Gid Length Mode Mtime Muid Name Qid Type Uid",
+   "Dirent": "Fileno Ino Name Namlen Next Off Offset Pad0 Pad1 Pad_cgo_0 Reclen Seekoff Type Unused1 Unused2 X__d_padding",
+   "EpollEvent": "Events Fd Pad PadFd X_padFd",
+   "Fbootstraptransfer_t": "Buffer Length Offset",
+   "FdSet": "Bits X__fds_bits",
+   "FileNotifyInformation": "Action FileName FileNameLength NextEntryOffset",
+   "Filetime": "HighDateTime LowDateTime",
+   "Flock_t": "Len Pad Pad_cgo_0 Pad_cgo_1 Pid Start Sysid Type Vfs Whence",
+   "Fsid": "Val X__fsid_val X__val",
+   "Fsid64_t": "Val",
+   "Fstore_t": "Bytesalloc Flags Length Offset Posmode",
+   "GUID": "Data1 Data2 Data3 Data4",
+   "Hostent": "AddrList AddrType Aliases Length Name",
+   "ICMPv6Filter": "Data Filt X__icmp6_filt",
+   "IPMreq": "Interface Multiaddr",
+   "IPMreqn": "Address Ifindex Multiaddr",
+   "IPv6MTUInfo": "Addr Mtu",
+   "IPv6Mreq": "Interface Multiaddr",
+   "IfAddrmsg": "Family Flags Index Prefixlen Scope",
+   "IfAnnounceMsghdr": "Hdrlen Index Msglen Name Type Version What",
+   "IfData": "Addrlen Baudrate Capabilities Collisions Datalen Epoch Hdrlen Hwassist Ibytes Ierrors Imcasts Ipackets Iqdrops Lastchange Link_state Mclpool Metric Mtu Noproto Obytes Oerrors Omcasts Opackets Oqdrops Pad Pad_cgo_0 Pad_cgo_1 Physical Rdomain Recvquota Recvtiming Reserved1 Reserved2 Spare_char1 Spare_char2 Type Typelen Unused Unused1 Unused2 Xmitquota Xmittiming",
+   "IfInfomsg": "Change Family Flags Index Type X__ifi_pad",
+   "IfMsgHdr": "Addrlen Addrs Flags Index Msglen Pad_cgo_0 Type Version",
+   "IfMsghdr": "Addrs Data Flags Hdrlen Index Msglen Pad1 Pad2 Pad_cgo_0 Pad_cgo_1 Tableid Type Version Xflags",
+   "IfaMsghdr": "Addrs Flags Hdrlen Index Metric Msglen Pad1 Pad2 Pad_cgo_0 Tableid Type Version",
+   "IfmaMsghdr": "Addrs Flags Index Msglen Pad_cgo_0 Type Version",
+   "IfmaMsghdr2": "Addrs Flags Index Msglen Pad_cgo_0 Refcount Type Version",
+   "Inet4Pktinfo": "Addr Ifindex Spec_dst",
+   "Inet6Pktinfo": "Addr Ifindex",
+   "InotifyEvent": "Cookie Len Mask Name Wd",
+   "InterfaceAddrMessage": "Data Header",
+   "InterfaceAnnounceMessage": "Header",
+   "InterfaceInfo": "Address BroadcastAddress Flags Netmask",
+   "InterfaceMessage": "Data Header",
+   "InterfaceMulticastAddrMessage": "Data Header",
+   "Iovec": "Base Len",
+   "IpAdapterInfo": "AdapterName Address AddressLength ComboIndex CurrentIpAddress Description DhcpEnabled DhcpServer GatewayList HaveWins Index IpAddressList LeaseExpires LeaseObtained Next PrimaryWinsServer SecondaryWinsServer Type",
+   "IpAddrString": "Context IpAddress IpMask Next",
+   "IpAddressString": "String",
+   "Kevent_t": "Data Fflags Filter Flags Ident Pad_cgo_0 Pad_cgo_1 Udata",
+   "LazyDLL": "Name",
+   "LazyProc": "Name",
+   "Linger": "Linger Onoff",
+   "Log2phys_t": "Contigbytes Devoffset Flags",
+   "Mclpool": "Alive Cwm Grown Hwm Lwm",
+   "MibIfRow": "AdminStatus Descr DescrLen InDiscards InErrors InNUcastPkts InOctets InUcastPkts InUnknownProtos Index LastChange Mtu Name OperStatus OutDiscards OutErrors OutNUcastPkts OutOctets OutQLen OutUcastPkts PhysAddr PhysAddrLen Speed Type",
+   "Msghdr": "Accrights Accrightslen Control Controllen Flags Iov Iovlen Name Namelen Pad_cgo_0 Pad_cgo_1 Pad_cgo_2",
+   "NetlinkMessage": "Data Header",
+   "NetlinkRouteAttr": "Attr Value",
+   "NetlinkRouteRequest": "Data Header",
+   "NlAttr": "Len Type",
+   "NlMsgerr": "Error Msg",
+   "NlMsghdr": "Flags Len Pid Seq Type",
+   "Overlapped": "HEvent Internal InternalHigh Offset OffsetHigh",
+   "Proc": "Dll Name",
+   "ProcAttr": "Dir Env Files Sys",
+   "ProcessEntry32": "DefaultHeapID ExeFile Flags ModuleID ParentProcessID PriClassBase ProcessID Size Threads Usage",
+   "ProcessInformation": "Process ProcessId Thread ThreadId",
+   "Protoent": "Aliases Name Proto",
+   "PtraceFpregs": "Fpc Fprs",
+   "PtracePer": "Access_id Address Control_regs Ending_addr Perc_atmid Starting_addr",
+   "PtracePsw": "Addr Mask",
+   "PtraceRegs": "A0 A1 A2 A3 A4 A5 A6 A7 Acrs Badv Ccr Cs Ctr Dar Ds Dsisr Eax Ebp Ebx Ecx Edi Edx Eflags Eip Era Es Esi Esp Fp_regs Fs Fs_base Gp Gpr Gprs Gs Gs_base Ieee_instruction_pointer Link Magic Msr Nip Orig_a0 Orig_eax Orig_gpr2 Orig_gpr3 Orig_rax Pc Per_info Pstate Psw R10 R11 R12 R13 R14 R15 R8 R9 Ra Rax Rbp Rbx Rcx Rdi Rdx Regs Reserved Result Rip Rsi Rsp S0 S1 S10 S11 S2 S3 S4 S5 S6 S7 S8 S9 Signal Softe Sp Ss Start_code Start_data Start_stack T0 T1 T2 T3 T4 T5 T6 Tp Trap U_ar0 U_comm U_dsize U_ssize U_tsize Uregs Xcs Xds Xer Xes Xfs Xgs Xss",
+   "Qid": "Path Type Vers",
+   "Radvisory_t": "Count Offset Pad_cgo_0",
+   "RawSockaddr": "Data Family Len",
+   "RawSockaddrAny": "Addr Pad",
+   "RawSockaddrDatalink": "Alen Data Family Index Len Nlen Rcf Route Slen Type",
+   "RawSockaddrInet4": "Addr Family Len Port Zero",
+   "RawSockaddrInet6": "Addr Family Flowinfo Len Port Scope_id X__sin6_src_id",
+   "RawSockaddrLinklayer": "Addr Family Halen Hatype Ifindex Pkttype Protocol",
+   "RawSockaddrNetlink": "Family Groups Pad Pid",
+   "RawSockaddrUnix": "Family Len Path",
+   "Rlimit": "Cur Max",
+   "RouteMessage": "Data Header",
+   "RtAttr": "Len Type",
+   "RtGenmsg": "Family",
+   "RtMetrics": "Expire Filler Hopcount Iwcapsegs Iwmaxsegs Locks Msl Mssopt Mtu Pad Pad_cgo_0 Pksent Recvpipe Refcnt Rtt Rttvar Sendpipe Ssthresh Weight",
+   "RtMsg": "Dst_len Family Flags Protocol Scope Src_len Table Tos Type",
+   "RtMsghdr": "Addrs Errno Flags Fmask Hdrlen Index Inits Mpls Msglen Pad_cgo_0 Pad_cgo_1 Pid Priority Rmx Seq Tableid Type Use Version",
+   "RtNexthop": "Flags Hops Ifindex Len",
+   "Rusage": "CreationTime ExitTime Idrss Inblock Isrss Ixrss KernelTime Majflt Maxrss Minflt Msgrcv Msgsnd Nivcsw Nsignals Nswap Nvcsw Oublock Stime UserTime Utime",
+   "SIDAndAttributes": "Attributes Sid",
+   "SSLExtraCertChainPolicyPara": "AuthType Checks ServerName Size",
+   "SecurityAttributes": "InheritHandle Length SecurityDescriptor",
+   "Servent": "Aliases Name Port Proto",
+   "SockFilter": "Code Jf Jt K",
+   "SockFprog": "Filter Len Pad_cgo_0",
+   "SockaddrDatalink": "Alen Data Family Index Len Nlen Rcf Route Slen Type",
+   "SockaddrInet4": "Addr Port",
+   "SockaddrInet6": "Addr Port ZoneId",
+   "SockaddrLinklayer": "Addr Halen Hatype Ifindex Pkttype Protocol",
+   "SockaddrNetlink": "Family Groups Pad Pid",
+   "SockaddrUnix": "Name",
+   "SocketControlMessage": "Data Header",
+   "StTimespec_t": "Nsec Pad_cgo_0 Sec",
+   "StartupInfo": "Cb Desktop FillAttribute Flags ShowWindow StdErr StdInput StdOutput Title X XCountChars XSize Y YCountChars YSize",
+   "Stat_t": "Atim Atim_ext Atime AtimeNsec Atimespec Birthtimespec Blksize Blocks Btim_ext Ctim Ctim_ext Ctime CtimeNsec Ctimespec Dev Filetype Flag Flags Fstype Gen Gid Ino Lspare Mode Mtim Mtim_ext Mtime MtimeNsec Mtimespec Nlink Pad1 Pad2 Pad4 Pad5 Pad_cgo_0 Pad_cgo_1 Pad_cgo_2 Padding0 Padding1 Padto_ll Qspare Qspare1 Qspare2 Rdev Reserved Size Spare Ssize Type Uid Vfs Vfstype X__glibc_reserved X__glibc_reserved4 X__glibc_reserved5 X__glibc_reserved6 X__pad0 X__pad1 X__pad2 X__st_birthtim X__st_ino X__unused X__unused4 X__unused5 X__unused6",
+   "Statfs_t": "Asyncreads Asyncwrites Bavail Bfree Blocks Bsize Charspare F_asyncreads F_asyncwrites F_bavail F_bfree F_blocks F_bsize F_ctime F_favail F_ffree F_files F_flags F_fsid F_fstypename F_iosize F_mntfromname F_mntfromspec F_mntonname F_namemax F_owner F_syncreads F_syncwrites Ffree Files Flags Fname Fpack Frsize Fsid Fsize Fssubtype Fstypename Iosize Mntfromname Mntonname Mount_info Name_max Namelen Namemax Owner Pad_cgo_0 Pad_cgo_1 Reserved Spare Spare2 Spares1 Spares2 Syncreads Syncwrites Type Version Vfslen Vfsnumber Vfsoff Vfstype Vfsvers",
+   "SysProcAttr": "AdditionalInheritedHandles AmbientCaps CgroupFD Chroot Cloneflags CmdLine CreationFlags Credential Ctty Foreground GidMappings GidMappingsEnableSetgroups HideWindow Jail NoInheritHandles Noctty ParentProcess Pdeathsig Pgid PidFD ProcessAttributes Ptrace Rfork Setctty Setpgid Setsid ThreadAttributes Token UidMappings Unshareflags UseCgroupFD",
+   "SysProcIDMap": "ContainerID HostID Size",
+   "Sysctlnode": "Flags Name Num Un Ver X__rsvd X_sysctl_desc X_sysctl_func X_sysctl_parent X_sysctl_size",
+   "Sysinfo_t": "Bufferram Freehigh Freeram Freeswap Loads Pad Pad_cgo_0 Pad_cgo_1 Procs Sharedram Totalhigh Totalram Totalswap Unit Uptime X_f",
+   "Systemtime": "Day DayOfWeek Hour Milliseconds Minute Month Second Year",
+   "TCPInfo": "Advmss Ato Backoff Ca_state Fackets Last_ack_recv Last_ack_sent Last_data_recv Last_data_sent Lost Options Pad_cgo_0 Pmtu Probes Rcv_mss Rcv_rtt Rcv_space Rcv_ssthresh Reordering Retrans Retransmits Rto Rtt Rttvar Sacked Snd_cwnd Snd_mss Snd_ssthresh State Total_retrans Unacked",
+   "TCPKeepalive": "Interval OnOff Time",
+   "Termios": "Cc Cflag Iflag Ispeed Lflag Line Oflag Ospeed Pad_cgo_0",
+   "Timespec": "Nsec Pad_cgo_0 Sec",
+   "Timeval": "Pad_cgo_0 Sec Usec",
+   "Timeval32": "Sec Usec",
+   "Timex": "Calcnt Constant Errcnt Esterror Freq Jitcnt Jitter Maxerror Modes Offset Pad_cgo_0 Pad_cgo_1 Pad_cgo_2 Pad_cgo_3 Ppsfreq Precision Shift Stabil Status Stbcnt Tai Tick Time Tolerance",
+   "Timezone": "Dsttime Minuteswest",
+   "Timezoneinformation": "Bias DaylightBias DaylightDate DaylightName StandardBias StandardDate StandardName",
+   "Tms": "Cstime Cutime Stime Utime",
+   "Tokenprimarygroup": "PrimaryGroup",
+   "Tokenuser": "User",
+   "TransmitFileBuffers": "Head HeadLength Tail TailLength",
+   "Ucred": "Gid Pid Uid",
+   "UserInfo10": "Comment FullName Name UsrComment",
+   "Ustat_t": "Fname Fpack Pad_cgo_0 Pad_cgo_1 Tfree Tinode",
+   "Utimbuf": "Actime Modtime",
+   "Utsname": "Domainname Machine Nodename Release Sysname Version",
+   "WSABuf": "Buf Len",
+   "WSAData": "Description HighVersion MaxSockets MaxUdpDg SystemStatus VendorInfo Version",
+   "WSAProtocolChain": "ChainEntries ChainLen",
+   "WSAProtocolInfo": "AddressFamily CatalogEntryId MaxSockAddr MessageSize MinSockAddr NetworkByteOrder Protocol ProtocolChain ProtocolMaxOffset ProtocolName ProviderFlags ProviderId ProviderReserved SecurityScheme ServiceFlags1 ServiceFlags2 ServiceFlags3 ServiceFlags4 SocketType Version",
+   "WaitStatus": "ExitCode",
+   "Waitmsg": "Msg Pid Time",
+   "Win32FileAttributeData": "CreationTime FileAttributes FileSizeHigh FileSizeLow LastAccessTime LastWriteTime",
+   "Win32finddata": "AlternateFileName CreationTime FileAttributes FileName FileSizeHigh FileSizeLow LastAccessTime LastWriteTime Reserved0 Reserved1"
+  },
+  "syscall/js": {
+   "ValueError": "Method Type"
+  },
+  "testing": {
+   "B": "N",
+   "BenchmarkResult": "Bytes Extra MemAllocs MemBytes N T",
+   "Cover": "Blocks Counters CoveredPackages Mode",
+   "CoverBlock": "Col0 Col1 Line0 Line1 Stmts",
+   "InternalBenchmark": "F Name",
+   "InternalExample": "F Name Output Unordered",
+   "InternalFuzzTarget": "Fn Name",
+   "InternalTest": "F Name"
+  },
+  "testing/fstest": {
+   "MapFile": "Data ModTime Mode Sys"
+  },
+  "testing/quick": {
+   "CheckEqualError": "Out1 Out2",
+   "CheckError": "Count In",
+   "Config": "MaxCount MaxCountScale Rand Values"
+  },
+  "text/scanner": {
+   "Position": "Column Filename Line Offset",
+   "Scanner": "Error ErrorCount IsIdentRune Mode Whitespace"
+  },
+  "text/template/parse": {
+   "ActionNode": "Line Pipe",
+   "BoolNode": "True",
+   "BranchNode": "ElseList Line List Pipe",
+   "BreakNode": "Line",
+   "CommentNode": "Text",
+   "ContinueNode": "Line",
+   "FieldNode": "Ident",
+   "IdentifierNode": "Ident",
+   "NumberNode": "Complex128 Float64 Int64 IsComplex IsFloat IsInt IsUint Text Uint64",
+   "PipeNode": "Cmds Decl IsAssign Line",
+   "StringNode": "Quoted Text",
+   "TemplateNode": "Line Name Pipe",
+   "TextNode": "Text",
+   "Tree": "Mode Name ParseName Root",
+   "VariableNode": "Ident"
+  },
+  "time": {
+   "ParseError": "Layout LayoutElem Message Value ValueElem",
+   "Ticker": "C",
+   "Timer": "C"
+  },
+  "unicode": {
+   "CaseRange": "Delta Hi Lo",
+   "Range16": "Hi Lo Stride",
+   "Range32": "Hi Lo Stride",
+   "RangeTable": "LatinOffset R16 R32"
+  }
  }
 }

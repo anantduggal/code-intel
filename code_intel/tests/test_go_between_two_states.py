@@ -115,6 +115,22 @@ def test_a_name_may_be_split_into_one_for_each_build(git_repo) -> None:
     assert _told(git_repo, before, after) == []
 
 
+@pytest.mark.parametrize("released", [False, True])
+def test_nothing_at_all_is_said_of_a_public_name_that_is_split(git_repo, released: bool) -> None:
+    cart = "package shop\n\ntype Cart struct{ n int }\n\nfunc (c Cart) Fee() int { return c.n }\n"
+    repo = git_repo("shop")
+    for path, text in (MOD | {"bill.go": cart, "use.go": "package shop\n\nfunc Total(c Cart) int { return c.Fee() }\n"}).items():
+        repo.write(path, text)
+    repo.commit("before")
+    if released:
+        repo.git("tag", "v1.0.0")
+    repo.write("bill.go", "package shop\n")
+    repo.write("bill_windows.go", cart)
+    repo.write("bill_other.go", "//go:build !windows\n\n" + cart)
+    repo.commit("after")
+    assert [f.title for f in review(repo.path, "HEAD~1..HEAD").findings if f.path.endswith(".go")] == []
+
+
 def test_a_name_that_only_the_tests_declare_now_is_lost_to_the_others(git_repo) -> None:
     before = {"bill.go": "package shop\n\ntype row struct{ n int }\n", "use.go": "package shop\n\nfunc use() int { return row{1}.n }\n"}
     [said] = _told(git_repo, before, {"bill.go": "package shop\n", "bill_test.go": "package shop\n\ntype row struct{ n int }\n"})

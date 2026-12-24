@@ -11,38 +11,32 @@ from __future__ import annotations
 import re
 import subprocess
 from collections.abc import Callable, Iterable
-from functools import cache, cached_property
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 
 from code_intel.review.snapshot import WORKTREE, git, read_blob, resolve_ref
-from pipeline.languages.engine import Grammar
-from pipeline.languages.go_build import build_condition, build_rank, head_of
-from pipeline.languages.go_modules import version_order
-from pipeline.languages.go_parse import parse_go, top_level
+from pipeline.languages.go_build import head_of
+from pipeline.languages.go_modules import is_unlisted, module_path, version_order
+from pipeline.languages.go_surface import Place, Surface
 
-_MODULE = re.compile(r"""^\s*module\s+["`]?([^\s"`]+)""", re.M)
 _GIT_ERRORS = (subprocess.TimeoutExpired, OSError, RuntimeError, ValueError, IndexError)
 _MAJOR = re.compile(r"(?:/|^gopkg\.in/.*\.)v(\d+)$")  # `example.com/shop/v2`, `gopkg.in/yaml.v3`
 _FETCHED = re.compile(r"(?!-)[a-z\d-]*\.[a-z\d.-]*(?:/|$)")  # "it must contain at least one dot" ("Module paths and versions")
 _RELEASE = re.compile(r"v(\d+)\.\d+\.\d+")  # neither a pre-release nor anything after a `+`
 
 
-@cache
-def _grammar() -> Grammar:
-    from pipeline.languages.go import SPEC  # not at the top: a review of another language does without the Go plug-in
-
-    return Grammar(SPEC)
+def in_words(names: Iterable[str]) -> str:
+    *first, last = dict.fromkeys(names)
+    return f"{', '.join(first)} and {last}" if first else last
 
 
-def declared(files: Iterable[tuple[str, bytes]]) -> frozenset[str]:
-    """The names that a package declares: from the files of its folder, without its tests, the programs beside it, and what only a
-    build with `-tags` compiles."""
-    names: set[str] = set()
-    for path, source in files:
-        head, package, cgo = head_of(source.decode(errors="replace"))
-        if not path.endswith("_test.go") and package != "main" and build_rank(build_condition(path, head, cgo)):
-            names |= top_level(parse_go(_grammar(), source).root_node, source)
-    return frozenset(names)
+def embeds(what: str, elsewhere: Iterable[str]) -> str:
+    """Why the source on this machine does not tell all that a type has, and what brings the answer."""
+    return f"{what} embeds {in_words(f'`{name}`' for name in elsewhere)}, and `go mod download` brings the source of that"
+
+
+def unread(place: Place) -> str:
+    return f"`{place.path}` has a syntax error"
 
 
 class GoReleases:
@@ -55,27 +49,38 @@ class GoReleases:
         self._modules: dict[str, tuple[str, str]] = {}
         self._releases: dict[tuple[str, str], list[str]] = {}
         self._importable: dict[str, bool] = {}
-        self._declared: dict[tuple[str, str], frozenset[str]] = {}
+        self._surfaces: dict[str, Surface] = {}
         self._unreadable = False
+        self._why = ""  # why the source of a release does not answer the last question
+        self.having: dict[tuple[str, str], str] = {}  # folder and name -> the release that promised it
 
     def promised(self, file_path: str, name: str) -> bool | None:
-        """Whether a release from v1 on promised others that ``name``, a function or type which the file exports,
-        stays; None where this clone cannot tell, see :attr:`unknown`."""
+        """Whether a release from v1 on promised others that ``name``, which the file exports, stays: a name of its package,
+        `Order.Total` for a field or method of a type, "" for the package itself. None where this clone cannot tell, see
+        :attr:`unknown`."""
         folder = str(PurePosixPath(file_path).parent)
         module, above = self._module_of(folder)
         if not self._can_be_imported(file_path) or not _FETCHED.match(module):
             return False
-        if self._after is not None and _module_in(self._after(f"{above}go.mod")) not in ("", module):
+        if self._after is not None and module_path(self._after(f"{above}go.mod")) not in ("", module):
             return False  # the next major version, say: others have the old path and its releases until they choose the new one
         releases = self.releases_of(folder)
         if self._unreadable:
             return None
         if not releases:
             return None if self._cut_off or not self._has_tags else False
+        self._why, inside = "", "" if folder == "." else folder
         for release in releases:
-            if (names := self._declared_in(release, folder)) is None or name in names:
-                return None if names is None else True
-        return None if self._cut_off else False  # a clone that is cut off may lack a later release
+            if self._had(release, inside, name):
+                self.having[inside, name] = release
+                return True
+        return None if self._why or self._unreadable or self._cut_off else False  # one that is cut off may lack a later release
+
+    def builds(self, file_path: str, name: str) -> tuple[str, ...]:
+        """The build_condition of each declaration of a promised name in its release; that of every build where a type has it from
+        another one."""
+        folder = file_path.rpartition("/")[0]
+        return tuple(self._surface_of(self.having[folder, name]).package(folder).builds.get(name, ("",)))
 
     def releases_of(self, folder: str) -> list[str]:
         """The tags of the stable releases that count, of the module that the folder belongs to: the highest before the change, and
@@ -89,7 +94,7 @@ class GoReleases:
                 mine = [
                     tag
                     for tag, said in zip(tags, named, strict=True)
-                    if (self._tags[tag] if said is None else _module_in(said.decode(errors="replace")) == module)
+                    if (self._tags[tag] if said is None else module_path(said.decode(errors="replace")) == module)
                 ]
                 self._releases[at] = [*[tag for tag in mine if tag not in self._inside][:1], *(tag for tag in mine if tag in self._inside)]
             except _GIT_ERRORS:
@@ -100,7 +105,7 @@ class GoReleases:
         """The path of the module that the folder belongs to, and what the folder of its go.mod puts before a file; "" for none."""
         if folder not in self._modules:
             above = "" if folder == "." else f"{folder}/"
-            if said := _module_in(self._at(f"{above}go.mod")):
+            if said := module_path(self._at(f"{above}go.mod")):
                 self._modules[folder] = said, above
             else:
                 self._modules[folder] = self._module_of(str(PurePosixPath(folder).parent)) if folder != "." else ("", "")
@@ -133,6 +138,8 @@ class GoReleases:
         """Why this clone cannot tell what was promised, and what brings the answer."""
         if self._unreadable:
             return "git could not read the files of a release"
+        if self._why:
+            return self._why
         if self._cut_off:
             return "this clone is cut off, and `git fetch --tags --unshallow` brings all its releases"
         return "this clone has no tags, and if the project has releases, `git fetch --tags` brings them"
@@ -148,36 +155,67 @@ class GoReleases:
 
     def _can_be_imported(self, file_path: str) -> bool:
         if file_path not in self._importable:
-            inside = any(folder.name == "internal" for folder in PurePosixPath(file_path).parents)
-            self._importable[file_path] = not inside and head_of(self._at(file_path))[1] != "main"
+            folder = PurePosixPath(file_path).parent  # what `./...` passes over is not offered to anybody, though it can be imported
+            closed = bool({"internal", "vendor"} & set(folder.parts)) or is_unlisted(str(folder) if folder.parts else "")
+            self._importable[file_path] = not closed and head_of(self._at(file_path))[1] != "main"
         return self._importable[file_path]
 
-    def _declared_in(self, release: str, folder: str) -> frozenset[str] | None:
-        """What the package of that folder declared as it was released; None where git cannot read it, as in a clone that left
-        out old files and does not reach its origin. Then nothing more is asked."""
-        if (release, folder) not in self._declared and not self._unreadable:
-            try:
-                sha = resolve_ref(self.repo, f"refs/tags/{release}")
-                listed = str(git(self.repo, "ls-tree", "-z", "--full-tree", sha, "--", *([f"{folder}/"] if folder != "." else [])))
-                files = {
-                    path: said.split()[2]
-                    for said, _, path in (entry.partition("\t") for entry in listed.split("\0"))
-                    if said.startswith("100") and path.endswith(".go")
-                }  # regular files
-                sources = zip(files, _blobs(self.repo, files.values()), strict=True)
-                self._declared[release, folder] = declared((path, said) for path, said in sources if said is not None)
-            except _GIT_ERRORS:
-                self._unreadable = True
-        return self._declared.get((release, folder)) if not self._unreadable else None
+    def _had(self, release: str, folder: str, name: str) -> bool:
+        """Whether the package of that folder had the name as it was released, as far as git can read it: a clone that left out old
+        files may not reach its origin. Then nothing more is asked."""
+        if self._unreadable:
+            return False
+        try:
+            package = self._surface_of(release).package(folder)
+            of, _, member = name.rpartition(".")
+            if not name or name in package.names:
+                return bool(package.names)
+            if not of or of.partition(".")[0] not in package.names:
+                return self._not_hidden(release, of or name, package.unreadable)
+            has = self._surface_of(release).members(package, of)
+        except (*_GIT_ERRORS, KeyError):
+            self._unreadable = True
+            return False
+        if member not in has.found and has.elsewhere:
+            self._why = embeds(f"`{of}` of {release}", has.elsewhere)
+        return member in has.found or self._not_hidden(release, member, has.unreadable)
+
+    def _not_hidden(self, release: str, word: str, unreadable: dict[str, Place]) -> bool:
+        """Never true; says so where a name that is not there may stand in what cannot be read."""
+        if word in unreadable:
+            self._why = f"{unread(unreadable[word])} in {release}"
+        return False
+
+    def _surface_of(self, release: str) -> Surface:
+        if release not in self._surfaces:
+            files = _Released(self.repo, resolve_ref(self.repo, f"refs/tags/{release}"))
+            self._surfaces[release] = Surface(None, files.names, files.read)
+        return self._surfaces[release]
 
     def _at(self, path: str) -> str:
         return (read_blob(self.repo, self.commit, path) or b"").decode(errors="replace")
 
 
-def _module_in(written: str) -> str:
-    """The path that a go.mod gives its module; "" for none."""
-    said = _MODULE.search(written)
-    return said[1] if said is not None else ""
+class _Released:
+    """The files of a release, those of a folder asked for at once."""
+
+    def __init__(self, repo: Path, sha: str) -> None:
+        listed = (entry.partition("\t") for entry in str(git(repo, "ls-tree", "-r", "-z", "--full-tree", sha)).split("\0"))
+        self.repo, self._read = repo, dict[str, bytes]()
+        self.names = {path: said.split()[2] for said, _, path in listed if said.startswith("100")}  # no link, no submodule
+
+    def read(self, path: str) -> bytes:
+        if path not in self._read:
+            beside = [each for each in self.names if _group(each) == _group(path)]
+            found = zip(beside, _blobs(self.repo, [self.names[each] for each in beside]), strict=True)
+            self._read.update((each, said) for each, said in found if said is not None)
+        return self._read[path]
+
+
+def _group(path: str) -> str:
+    """What is asked for together: the Go files of a folder, every go.mod."""
+    folder, _, name = path.rpartition("/")
+    return folder if name.endswith(".go") else f"/{name}"
 
 
 def _blobs(repo: Path, names: Iterable[str]) -> list[bytes | None]:

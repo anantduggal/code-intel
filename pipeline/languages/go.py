@@ -60,7 +60,7 @@ from pipeline.languages.go_build import (
 )
 from pipeline.languages.go_fields import Members, Uses
 from pipeline.languages.go_handover import Handover
-from pipeline.languages.go_modules import OtherModules
+from pipeline.languages.go_modules import OtherModules, is_unlisted, module_path, oldest_go
 from pipeline.languages.go_parse import declarations, imports_of, instantiated, not_declared, parse_go, part, top_level
 from pipeline.languages.go_roots import mark_roots
 from pipeline.languages.go_std import std_declarations, std_name
@@ -319,11 +319,6 @@ class Modules(dict[str, str]):
         return self.releases.get(rel_dir, 0)
 
 
-def _unlisted(rel_dir: str) -> bool:
-    """Whether ``./...`` leaves a directory's package out (it can still be imported)."""
-    return any(part == "testdata" or part.startswith((".", "_")) for part in PurePosixPath(rel_dir).parts)
-
-
 def _module_paths(root: Path) -> Modules:
     mods = Modules()
     gomods = list(root.rglob("go.mod"))
@@ -332,20 +327,19 @@ def _module_paths(root: Path) -> Modules:
         rel = gomod.parent.relative_to(root).as_posix()
         if "vendor" in PurePosixPath(rel).parts:
             continue
-        if _unlisted(rel):
+        if is_unlisted(rel):
             if gomod.is_file():  # a folder of that name makes no module (`modload`, `!info.IsDir()`)
                 mods.apart.add(rel)
             continue
         if not repo_files.is_file(root, gomod):
             continue
         written = repo_files.read_text(root, gomod, errors="replace")
-        m = re.search(r"^module\s+(\S+)", written, re.M)
-        if m:
+        if path := module_path(written):
             where = "" if rel == "." else rel
-            mods[where] = m.group(1).strip('"')
+            mods[where] = path
             mods.written[where] = written
-            if release := re.search(r"^go\s+1\.(\d+)", written, re.M):
-                mods.releases[where] = int(release.group(1))
+            if release := oldest_go(written):
+                mods.releases[where] = release
     if repo_files.is_file(root, root / "go.work"):
         mods.written["go.work"] = repo_files.read_text(root, root / "go.work", errors="replace")
     return mods
@@ -451,7 +445,7 @@ class GoPlugin(BaseLanguagePlugin):
             named = self._names.get(item[3]) or package
             if package.removesuffix("_test") != named.removesuffix("_test"):
                 item[3] += f" ({package})"  # a script beside the package: `go run gen.go`; nothing can import it
-            unlisted = _unlisted(item[0].file_path[len(mount):].rpartition("/")[0])
+            unlisted = is_unlisted(item[0].file_path[len(mount):].rpartition("/")[0])
             (waiting[item[3]] if unlisted else listed).append(tuple(item))
             if package.endswith("_test") and item[0].file_path.endswith("_test.go"):
                 beside.add(item[0].file_path)

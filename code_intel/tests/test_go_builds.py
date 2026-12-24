@@ -18,6 +18,7 @@ from pipeline.languages.go_build import (
     ARCH_SETTINGS,
     KNOWN_ARCH,
     KNOWN_OS,
+    PORTS,
     UNIX_OS,
     _Builds,
     build_condition,
@@ -266,6 +267,7 @@ def test_whether_a_file_is_compiled_beside_another(condition: str, others: tuple
 def test_the_platform_names_are_those_of_the_release() -> None:
     go = go_of_the_facts()
     ports = [port.split("/") for port in go("tool", "dist", "list").split()]
+    assert {(system, arch) for system, arch in ports} == {(system, arch) for system, archs in PORTS.items() for arch in archs}
     assert {system for system, _ in ports} <= KNOWN_OS and {arch for _, arch in ports} <= KNOWN_ARCH
     written = (Path(go("env", "GOROOT").strip()) / "src/internal/syslist/syslist.go").read_text()
     lists = {
