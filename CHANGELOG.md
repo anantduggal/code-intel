@@ -255,6 +255,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a function that imports a name itself uses that one.** With `from shop.b import price` at the top of the file and
+  `from shop.a import price` in the function, its call led to `shop.b`, with certainty; and two functions that imported one name from two
+  modules had no link. An object is followed out of such a function, too: what it returns and what it keeps in a field.
+  Existing graphs are rebuilt once.
 - **A review no longer calls a function gone that moved and that its old file still gives** (`export { price } from './prices'`,
   `export * from`, an index file, `module.exports`, an alias such as `@/`, and `pub use` in Rust). Each use of it was reported as an
   error, though nothing fails. A use that finds nothing any more is told as before.
