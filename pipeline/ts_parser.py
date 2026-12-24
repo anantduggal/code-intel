@@ -23,7 +23,7 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.references import NAMED, declares, is_script, names_read, places_of, shared_lines
 from pipeline.source import read_source
-from pipeline.symbol_names import by_turn
+from pipeline.symbol_names import DefinitionIds, by_turn
 from pipeline.symbol_table import SymbolTable
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.ts_files import frontend_files
@@ -611,12 +611,15 @@ def _build_class_node(
     # Extract methods from class body
     methods: list[Node] = []
     method_edges: list[Edge] = []
+    ids = DefinitionIds(file_path)
     body_node = cls_node.child_by_field_name("body")
     if body_node:
         for member in body_node.children:
             if member.type == "method_definition" or _field_function(member) is not None:
                 method = _build_method_node(member, source, file_path, cls_name, meta_base)
                 if method:
+                    symbol = method.id[len(file_path) + 1 :].removesuffix(f":{NodeKind.METHOD}")
+                    method.id, method.qualified_name = ids.add(symbol, NodeKind.METHOD, method.qualified_name)  # `get`, `set` and `static` share names
                     methods.append(method)
                     method_edges.append(
                         Edge(source_id=cls_node_obj.id, target_id=method.id, type=EdgeType.DEFINES)
@@ -660,6 +663,8 @@ def _build_method_node(
     method_meta["is_static"] = is_static
     if name_node.type == "private_property_identifier" or any(c.type == "accessibility_modifier" and c.text == b"private" for c in method_node.children):
         method_meta["private"] = True  # only the class itself can use it
+    if (accessor := next((c.type for c in method_node.children if c.type in ("get", "set")), None)) is not None:
+        method_meta["accessor"] = accessor  # reading or setting the member runs it
 
     return Node(
         id=f"{file_path}:{qualified_method_name}:{NodeKind.METHOD}",
