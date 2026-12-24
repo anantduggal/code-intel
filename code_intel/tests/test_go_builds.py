@@ -679,8 +679,8 @@ def test_a_variable_that_each_build_declares(tmp_path: Path, one: str, two: str,
 def test_what_each_build_hands_over_is_used(tmp_path: Path, one: str, two: str, use: str) -> None:
     files = {"a.go": MAPPER, "b_linux.go": f"package app\n{one}\n", "b_windows.go": f"package app\n{two}\n"}
     graph = link_module(tmp_path, {**files, "c.go": f"package app\ntype maps interface{{ Map() }}\nfunc take(maps) {{}}\n{use}\n"})
-    used = {e.target_id.split(":")[1]: e for e in graph.added if e.type == EdgeType.REFERENCES and e.source_id == "c.go:use:Function"}
-    assert used["maps.Map"].confidence == 0.8
+    used = {e.target_id.split(":")[1]: e for e in graph.added if "via_interface" in (e.metadata or {}) and e.source_id == "c.go:use:Function"}
+    assert used["maps.Map"].confidence == 1.0
     for method in ("mapper.Map", "other.Map"):  # each in its own build only
         assert used[method].confidence == 0.5 and (used[method].metadata or {})["build_twin"]
 
