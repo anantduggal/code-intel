@@ -33,7 +33,7 @@ def _uses(tmp_path: Path, source: str) -> dict[str, list[str]]:
     files = {"shop/shop.go": SHOP, "dot/dot.go": "package dot\ntype Dotted struct{}\n", "a.go": header + source}
     out: dict[str, list[str]] = {}
     for e in link_module(tmp_path, files).added:
-        if e.type == EdgeType.USES_TYPE and e.source_id.startswith("a.go:"):
+        if e.type == EdgeType.USES_TYPE and e.source_id.startswith("a.go:") and "via_interface" not in e.metadata:
             user = "File" if e.source_id.endswith(":File") else e.source_id.split(":")[1]
             out.setdefault(user, []).append(e.target_id.split(":")[1])
     return {user: sorted(types) for user, types in out.items()}

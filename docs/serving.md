@@ -38,5 +38,5 @@ code-intel serve --db .code-intel/graph.db --port 8765 --allowed-host <your-subd
 
 Restart the server after a full `code-intel build` to pick up the new graph.
 
-The HTTP server also serves the 3D [graph explorer](explorer.md) at `/explorer/`. `code-intel explore` opens it
+The HTTP server also serves the [graph explorer](explorer.md) at `/explorer/`. `code-intel explore` opens it
 on localhost in one step.

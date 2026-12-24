@@ -12,7 +12,6 @@ import pytest
 from click.testing import CliRunner
 from mcp.types import CallToolResult
 
-from code_intel import explorer
 from code_intel.agent.grep_hook import Index, hit_lines, ident_lines
 from code_intel.agent.grep_index import build_index
 from code_intel.cli import cli
@@ -20,8 +19,9 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore
 from code_intel.explorer.app import create_mcp_server, impact_payload, trace_payload
 from code_intel.explorer.changes import changes_payload
-from code_intel.explorer.page import answer
-from code_intel.graph import KnowledgeGraph, one_for_each_pair, places_of
+from code_intel.explorer.drawing import draw
+from code_intel.explorer.project import Project
+from code_intel.graph import KnowledgeGraph, Place, one_for_each_pair, places_of
 from code_intel.mcp.formatting import format_places
 from code_intel.models import Edge, Node
 from code_intel.pr.markdown import render_markdown
@@ -60,6 +60,12 @@ def repo(tmp_path: Path) -> Repo:
 
 def _db(repo: Repo) -> Path:
     return repo.path / ".code-intel" / "graph.db"
+
+
+def _drawn(store: GraphStore, repo: Repo, node_id: str) -> dict[str, tuple[str, str]]:
+    """Who stands above it on its page of the explorer: where, and what it is said to do."""
+    rows = draw(Project(store, repo.path, _db(repo).parent), {"at": node_id}, {})["rows"]
+    return {row["label"]: (row["sub"], row["names"][0]["why"]) for row in rows if row["names"]}
 
 
 def _asked(repo: Repo, *args: str) -> str:
@@ -318,10 +324,18 @@ def test_the_link_that_stays_is_the_surest_and_has_the_places_of_all() -> None:
     assert (link.confidence, link.metadata) == (1.0, {"call_line": 7, "places": [[2, 0, 0.8], [7], [9, 4, 0.8]]})
 
 
-def test_the_places_are_written_as_the_page_writes_them() -> None:
-    """``formatPlaces`` in the explorer's utils.ts is held to the same examples by lib.test.ts."""
-    examples = json.loads((Path(explorer.__file__).parent / "frontend/src/lib/places.examples.json").read_text())
-    assert [format_places(example["places"]) for example in examples] == [example["said"] for example in examples]
+def test_the_places_are_written_in_the_order_of_the_text() -> None:
+    examples: list[tuple[list[Place], str]] = [
+        ([], ""),
+        ([[5, 12]], "5"),
+        ([[5, 12], [8], [9, 19]], "5, 8, 9"),
+        ([[13, 11], [13, 25]], "13 (2 times)"),
+        ([[5, 4, 0.6], [6, 4], [7, 11]], "5 (uncertain), 6, 7"),
+        ([[5, 4], [8, 4, 0.5], [9, None, 0.5], [9, None, 0.5], [11, 0, 0.8]], "5, 8 (uncertain), 9 (2 times) (uncertain), 11"),
+        ([[5, 4], [5, 20, 0.6]], "5, 5 (uncertain)"),
+        ([*([line] for line in range(1, 12)), [11, 30]], "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, ... (12 places)"),
+    ]
+    assert [format_places(places) for places, _ in examples] == [said for _, said in examples]
 
 
 def test_a_change_names_every_place_that_calls_what_it_touches(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -363,9 +377,8 @@ def test_the_page_is_given_every_place(repo: Repo) -> None:
             (order,) = (row for row in given["affected"] if row["name"] == "order")
             assert [line for line, _ in order["called_at"]] == [5, 8, 9]
             assert "uses" not in order  # what the places were found with
-        linked: Any = answer(store, "connections", {"id": "lib.py:price:Function", "limit": 9})
-        callers = {row["name"]: row["called_at"] for row in linked if row["type"] == "CALLS"}
-        assert [line for line, _ in callers["order"]] == [5, 8, 9] and callers["once"] == [[17, 11]]
+        callers = _drawn(store, repo, "lib.py:price:Function")
+        assert callers["order"] == ("shop.py, line 5", "calls it in lines 5, 8, 9") and callers["once"] == ("shop.py, line 17", "calls it")
         (path,) = trace_payload(store, {"source": "order", "target": "price"})["paths"]
         assert [line for line, _ in path["steps"][1]["called_at"]] == [5, 8, 9]
 
@@ -472,7 +485,6 @@ def test_a_question_about_a_class_says_which_places_are_only_possible(repo: Repo
 
 
 def test_the_page_is_told_which_places_are_only_possible(repo: Repo) -> None:
-    """Its panels show the lines, and nothing else that would say so."""
     repo.write("jobs.py", JOBS + BOTH)
     repo.commit("jobs")
     build(repo.path, _db(repo), incremental=False)
@@ -482,10 +494,13 @@ def test_the_page_is_told_which_places_are_only_possible(repo: Repo) -> None:
     with GraphStore(_db(repo)) as store:
         store.init_db(read_only=True)
         changed = changes_payload(store, str(repo.path), "HEAD~1..HEAD")["affected"]
-        linked: Any = answer(store, "connections", {"id": "jobs.py:Mail.run:Method", "limit": 9})
+        callers = _drawn(store, repo, "jobs.py:Mail.run:Method")
     assert _places_of(changed, "use") == [(15, 0.6)] and _places_of(changed, "both") == [(27, 0.6), (28, None)]
-    callers = {row["name"]: row["called_at"] for row in linked if row["type"] == "CALLS"}
-    assert callers == {"use": [[15, 8, 0.6]], "each": [[22, 12, 0.6]], "both": [[27, 8, 0.6], [28, 16]]}
+    assert callers == {
+        "use": ("jobs.py, line 15", "may call it"),
+        "each": ("jobs.py, line 22", "may call it"),
+        "both": ("jobs.py, line 27", "calls it in lines 27 (uncertain), 28"),
+    }
 
 
 def test_a_call_is_no_surer_for_what_else_its_row_stands_for(repo: Repo) -> None:

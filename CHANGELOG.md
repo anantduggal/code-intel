@@ -92,6 +92,11 @@
   build again.
 
 ### Added
+- **The graph has a kind for fields, and links for who reads and who sets them.** `Field`, `READS` and `WRITES` will say who takes the value
+  of `order.total`, who sets it, and to what. Nothing changes in the answers yet: TypeScript, Go and Python fill them in, each with an item of
+  its own.
+- **Rust: who calls a method through its trait.** With `for flag in FLAGS.iter() { flag.name_long() }` over `&dyn Flag`,
+  `callers`, `impact` and `trace` of `<Threads as Flag>::name_long` show these calls, as possible ones. They showed none.
 - **"What is built on this class?" has an answer in TypeScript and JavaScript.** A class or interface is linked to each class, interface or type of the
   project that its head names with `extends` or `implements`, also through an import, another name or `export *`. So `impact` of a base class names the
   classes below it, and `context` shows what a class is built on. Before, no TypeScript class had these links. Existing graphs are rebuilt once.
@@ -255,6 +260,35 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`context` no longer shows the first half of a function as if it were all of it** when the file has a syntax error of three kinds: a
+  `}` too many in a TypeScript method whose next lines begin with `this.`, a line of Python left at the margin in the middle of a function,
+  such as `import pdb; pdb.set_trace()`, and a `{` of Go on a line of its own. It names the line with the fault, and that is the line
+  itself now, not the first one of the function around it. The signatures above a TypeScript function that has several are shown with it.
+- **Go: who depends on a method no longer lists the places that hand another type over.** `write(YAML{})`, where `write` takes a `Render`, was listed for
+  `JSON.Render` and every other type that fits, though only a `YAML` can be in there. `impact`, `callers` and `trace` name it now for `YAML.Render`,
+  and for the interface's own method, whose shape the place needs. A value that comes as an interface still leads to each type that fits.
+- **`query` shows the ranks and the processes of its results wherever they are asked for.** With `include=["all"]` the place in the
+  list and the rank in each index were missing beside the snippets. With `["process_groups"]` the processes were missing as soon as
+  the results lay in a backend and a `frontend/` folder; they are sections within each now, and a line says so when no result
+  belongs to one. "Results are grouped by process" stood above plain lists, too, and now only stands where they are grouped. A
+  result's number is its place in the whole list everywhere.
+- **Python: the files that pytest is told to read hold tests.** `python_files = ["testing/python/*.py"]` makes these files test code where
+  pytest collects something in them, inside `testpaths` where the project has any, as in a file named `test_*.py`. With `python_files = *.py`
+  the functions and classes are tests that have the names pytest looks for (`python_functions`, `python_classes`), and each `TestCase`.
+  Before, such tests were called dead code.
+- **Rust counts `_` and `..` in a tuple pattern.** After `let (_, b) = pair;` a call on `b` was linked to a method of the
+  first element's type. Behind `..`, and in `for (_, x) in items.iter().enumerate()`, such a call had no link.
+- **`code-intel dead` no longer calls your migrations, entities and jobs confirmed dead:** what a package loads from a
+  folder, a glob or a file that the project gives it is used, as `up` and `down` of a migration for Umzug, Kysely or
+  Knex, the entities of TypeORM, the routes of `@fastify/autoload` or the file of a BullMQ worker. No package is known by
+  its name: the project's own code says which files it gives away, and the reason names the place.
+- **An agent that asks the server who calls something hears of every use of it.** Of a class that is only used as a type, of a React hook and of a
+  component the tool `callers` said "0" and "No calls to it were found", while `code-intel callers` named their users. The tool gives both lists now.
+  - Who runs it: a component that renders it or uses the hook is a caller, too, and the callers of a class are those of its methods as well
+    (`ship [use.py:4] (Function) at 5, calls send`), after those that call the class itself.
+  - Who refers to it in other ways, each with its lines: `4 refer to it in other ways: 1 imports it, 2 use it as a type, 1 uses it as a value`.
+    This line stands there also when 50 callers fill the answer.
+  - The command names two more, as the tool does: a method that makes one of its own class, and in Go, Rust and C a function that calls itself.
 - **Python: a call on what another call gave back is linked in more places.** After `self.stream = env.open()`, where `env` is a parameter with a type, and
   after `reply = await client.get()`, calls on `self.stream` and `reply` had no link.
   **Fewer wrong links.** A method is looked up in the base classes in Python's own order, also through `super()`. A class method without a return
@@ -835,6 +869,16 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The tests of what `include` opens, and of the "Next Steps" that can be left out, read one graph.** 38 cases are 30, 701 lines
+  are 160, and each section has a row of its own. Nothing changes in how code-intel behaves.
+- The tests of the Python checker's updates, of a checker that was killed and of what an update stores build and ask much less
+  and check the same.
+- **`code-intel explore` shows at one look what a project is made of, what hangs on what, and what breaks if you change something.** In
+  place of a cloud of dots in space there is one drawing: every part with its name and size, users at the top, what they rest on at the
+  bottom, and in red what can break, by name. A click opens a folder, a file or a function; a function stands between what uses it, with
+  the line of code, and what it uses; a route stands between who sends a request to it and its handler. Red is only what is sure, what
+  only may be says so and is counted apart, for dead code in the grades of `code-intel dead`. Search, changes, paths and groups are
+  there as before, and old links still work. The page's script is a sixth of its size.
 - **The graph is stored in SQLite instead of Kuzu.** Kuzu is no longer maintained. An update after an edit of a Python or
   TypeScript file needs less time and memory, `impact` on a symbol with thousands of dependents answers sooner, and the file `graph.db`
   is less than half as big.

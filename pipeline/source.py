@@ -7,8 +7,10 @@ disk itself.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -75,3 +77,11 @@ def read_source_text(path: Path, *, encoding: str | None = None, errors: str = "
     """Read the same source with Path.read_text's decoding and universal newlines."""
     with io.TextIOWrapper(io.BytesIO(read_source(path)), encoding=encoding, errors=errors) as stream:
         return stream.read()
+
+
+def python_tree(source: bytes | str) -> ast.Module:
+    """``ast.parse`` without a word on the terminal: an invalid escape is for the project to hear, not for who asks about its code. Every
+    kind of warning, since Python 3.11 calls that one a DeprecationWarning; where warnings are errors it would hide the real fault."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return ast.parse(source)

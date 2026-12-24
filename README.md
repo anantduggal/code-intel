@@ -52,9 +52,9 @@ Then ask your agent "who calls `Context.invoke`?" or "what breaks if I change it
 - **Companion files:** before you commit, `code-intel companions` lists up to three tracked files that often change
   with your staged paths or have similar filenames, each shared change with the commit to inspect. Pass paths to ask
   before staging. It needs only local git, no graph ([Companion files](docs/companions.md)).
-- **See it:** `code-intel explore` opens a 3D map of the graph in the browser. You can drill into a community, search
-  a name, and overlay a symbol's blast radius, the dead code, or what a diff changes and may break: your uncommitted
-  work, or any ref such as `main...HEAD` ([Graph explorer](docs/explorer.md)).
+- **See it:** `code-intel explore` draws the project in the browser: what it is made of, what hangs on what, and in red what can
+  break if you change a function, what a diff touches (your uncommitted work, or any ref such as `main...HEAD`), or the dead
+  code ([Graph explorer](docs/explorer.md)).
 - **Semantic search on your machine:** with an open model, `search` also finds code from a description whose words
   are not in the code. No API key, and no network at build or query time:
   `pip install 'fastembed>=0.10,<0.11' && code-intel models pull`. On click, concept recall@10 goes from 0.800 to
@@ -126,7 +126,7 @@ Each core tool takes a symbol name or an id. Each answers in plain text, or fail
 | Tool | Description |
 |------|-------------|
 | `search` | Where is X defined or handled? Exact names first, then literal strings, then BM25 (and semantic, with [local embeddings](docs/local-embeddings.md)). A pasted issue, traceback or long question works too ([docs](docs/issue-search.md)) |
-| `callers` | Who calls X? Direct callers with file:line |
+| `callers` | Who calls X? Direct callers with file:line, then who uses it in other ways: as a type, as a value, by an import |
 | `context` | Tell me about X, or X, Y, Z: the code as the file is now, callers, callees (`include` for more) |
 | `impact` | What breaks if I change X? Ranked production callers by file, plus the tests to run |
 | `sql` | Any other question about the graph: one read-only SELECT |

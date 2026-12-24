@@ -30,7 +30,7 @@ _NAMES = ("identifier", "shorthand_property_identifier")  # the second one is bo
 _INNER = {"member_expression": "object", "call_expression": "function", "new_expression": "constructor"}
 _INNER |= dict.fromkeys(("parenthesized_expression", "non_null_expression"), "")
 _GLOBAL_NAMES = frozenset({"globalThis", "require", *(name.split(".")[0] for name in GLOBALS)})
-_Beyond = Callable[["Module", "Node", int], str]
+Beyond = Callable[["Module", "Node", int], str]
 _Base = tuple[str, bool]  # a base address, and whether an address is resolved against it
 _NO_BASE: _Base = ("", False)
 _UNREAD: _Base = (ANY, False)
@@ -222,7 +222,7 @@ class Requests:
         value = self.option(*held, _text(node.child_by_field_name("property"))) if held is not None else None
         return (held[0], value) if held is not None and value is not None else None
 
-    def text(self, m: Module, node: Node | None, steps: int = 0, beyond: _Beyond | None = None) -> str:
+    def text(self, m: Module, node: Node | None, steps: int = 0, beyond: Beyond | None = None) -> str:
         """The text an expression gives, with ANY for each part that is computed when the code runs. *beyond*: what else can be read."""
         node = _unwrap(node)
         if node is None or steps > _MAX_STEPS:
@@ -236,7 +236,7 @@ class Requests:
             return self.text(*value, steps + 1, beyond)
         return beyond(m, node, steps) if beyond is not None else ANY
 
-    def _piece(self, m: Module, piece: Node, steps: int, beyond: _Beyond | None) -> str:
+    def _piece(self, m: Module, piece: Node, steps: int, beyond: Beyond | None) -> str:
         if piece.type == "string_fragment":
             return _text(piece)
         inner = piece.named_children[0] if piece.type == "template_substitution" and piece.named_children else None

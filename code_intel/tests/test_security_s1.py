@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from pathlib import Path
 
@@ -161,9 +162,12 @@ def test_the_pages_server_runs_no_query_from_outside(db):
     with TestClient(create_serve_app(db), base_url=LOCAL) as client:
         for tool in ("cypher", "sql"):
             assert _bridge(client, tool, query="MATCH (n:CodeNode) RETURN n.name") == f"Unknown tool: {tool}"
-        assert "checkout" in _bridge(client, "page", question="named", text="checkout", limit=5)
+        assert "checkout" in _bridge(client, "find", text="checkout")
         for text in ("' OR 1 = 1 --", "'; UPDATE CodeNode SET docstring = 'pwned'; --"):
-            assert _bridge(client, "page", question="named", text=text, limit=5) == "[]"
+            assert _bridge(client, "find", text=text) == "[]"
+            said = json.loads(_bridge(client, "drawing", scope={"at": text}, question={"break": text}))
+            assert said.pop("gone") == text  # what was asked for and is not there is named, once
+            assert "pwned" not in json.dumps(said)
     assert _docstring(db) == "original docstring"
 
 

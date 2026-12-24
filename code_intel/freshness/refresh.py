@@ -22,7 +22,7 @@ from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
 from code_intel.freshness.current import graph_is_current, waited_for, without_what_is_left
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
 from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts
@@ -62,6 +62,7 @@ from pipeline.name_cascade import (
     files_mentioning,
     graph_definitions,
 )
+from pipeline.package_names import tests_say_the_same
 from pipeline.parse_cache import release_build_trees
 from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
@@ -372,6 +373,9 @@ def _find_changes(
     links, whole_graph = manifest.looked_for.links, manifest.looked_for.whole_graph
     if (decides := decides_links(changed, links) or asked(beside, links)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
+    moved = next((path for files in (changed, beside) for path in files.added + files.removed), None)
+    if moved is not None and not tests_say_the_same(repo_path, manifest.looked_for):
+        return Fallback(f"{moved} came or went, and the settings for pytest take other files for tests now")
     be, fe, other = by_language(changed)
     if other:
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
@@ -547,14 +551,14 @@ def _invalidate_routes(graph: KnowledgeGraph, removed: set[str], cascade: set[st
 
 
 def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]:
-    """Files whose imports, calls or value references targeted a removed symbol (one level, per D-03): they must be
+    """Files whose imports, calls, value references or uses of a field targeted a removed symbol (one level, per D-03): they must be
     re-resolved."""
     removed_symbol_ids = {nid for nid in removed_node_ids if not nid.endswith(":File")}
     if not removed_symbol_ids:
         return set()
     files: set[str] = set()
     for edge in graph.iter_edges():
-        if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES) and edge.target_id in removed_symbol_ids:
+        if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES, *ASIDE_EDGES) and edge.target_id in removed_symbol_ids:
             source = graph.get_node(edge.source_id)
             if source:
                 files.add(source.file_path)

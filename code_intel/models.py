@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import ASIDE_KINDS, EdgeType, NodeKind
 
 
 def is_nested_def(node_id: str, kind: str) -> bool:
@@ -42,6 +42,11 @@ class Node(metaclass=Sealed):
     is_test: bool | None = None
     source: str | None = None  # Signature+docstring always; full body only for <=10 lines
     metadata: dict[str, Any] | None = None  # Extensible: Pydantic fields, dataclass info, etc.
+
+
+def is_listed(node: Node) -> bool:
+    """Whether search, the list of names and the groups have the node: not what is there for one question only (`ASIDE_KINDS`)."""
+    return node.kind not in ASIDE_KINDS
 
 
 @dataclass

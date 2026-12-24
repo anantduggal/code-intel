@@ -1,0 +1,1 @@
+A TypeScript or JavaScript file keeps the paths of the project that it gives to packages (given), and what these paths mean is used.

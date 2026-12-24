@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import ast
 import re
-import warnings
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
+
+from pipeline.source import python_tree
 
 MAX_SIGNALS = 3  # changed lines quoted per class, so the model sees why the checklist is there
 
@@ -216,9 +217,7 @@ def _model_lines(snap, path: str, models: frozenset[str]) -> set[int]:
     if not path.endswith(".py"):
         return set()
     try:
-        with warnings.catch_warnings():  # old escape sequences in the file under review are not our concern
-            warnings.simplefilter("ignore", SyntaxWarning)
-            tree = ast.parse("\n".join(snap.lines(path)))
+        tree = python_tree("\n".join(snap.lines(path)))
     except (SyntaxError, ValueError):
         return set()
     return {line for c in ast.walk(tree) if isinstance(c, ast.ClassDef) and _is_model(c, models) for line in _field_lines(c)}
