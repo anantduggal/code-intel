@@ -33,7 +33,7 @@ import tree_sitter_python
 from tree_sitter import Language, Query, QueryCursor
 from tree_sitter import Node as SyntaxNode
 
-from code_intel.constants import MAY_RUN, USED_ON_VALUE, EdgeType, NodeKind
+from code_intel.constants import MAY_RUN, TYPING_ONLY, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.review.signatures import CallSite, Param, Signature, bind
@@ -381,8 +381,8 @@ def _who_has(graph: KnowledgeGraph, classes: _ClassResolver) -> dict[str, set[st
 def _takes(classes: _ClassResolver, class_id: str, method: str, by_place: int, names: list[str], star: bool, dstar: bool) -> bool:
     """Whether the call with these arguments (:func:`_shape`) can be one of the class's method."""
     found = classes.graph.get_node(classes.lookup(class_id, method) or "")
-    if found is None:
-        return False  # a field that holds a function is asked by nobody here
+    if found is None or TYPING_ONLY in (found.metadata or {}):
+        return False  # a field that holds a function is asked by nobody here; and no object is of a class that only a type checker sees
     if any("property" in decorator for decorator in found.decorators or ()):
         return True
     return _fits(Signature.parse(found.parameters), by_place + (not _is_static(found)), tuple(names), star, dstar)
