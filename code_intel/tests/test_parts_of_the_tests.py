@@ -108,13 +108,14 @@ def test_a_part_that_never_ended_a_new_file_and_one_that_is_gone_are_named(repo:
 
 
 def test_of_two_attempts_each_part_counts_by_its_last(repo: Path, capsys) -> None:
-    given = dict(enumerate(parts.divide(TOOK, 5), 1))
-    _run(repo, given, attempt=9)
-    _run(repo, {2: given[2], 4: given[4]}, attempt=10)  # "Re-run failed jobs"
+    given, again = (dict(enumerate(parts.divide({f: weight(s) for f, s in TOOK.items()}, 5), 1)) for weight in (float, lambda s: s % 7 + 1))
+    _run(repo, given, red=3, attempt=9)
+    _run(repo, {3: given[3]}, attempt=10)  # "Re-run failed jobs"
     assert _gather(repo, capsys) == (0, [])
-    again = dict(enumerate(parts.divide({f: s % 7 + 1 for f, s in TOOK.items()}, 5), 1))
-    _run(repo, again, attempt=11)  # "Re-run all jobs": other seconds, another division
-    assert again != given and _gather(repo, capsys) == (0, [])
+    _run(repo, {n: files for n, files in again.items() if n != 5}, attempt=11)  # "Re-run all jobs": other seconds, another division
+    assert again != given and _gather(repo, capsys)[0] == 1  # part 5 has only its old report, of the other division
+    _run(repo, {5: again[5]}, attempt=12)
+    assert _gather(repo, capsys) == (0, [])
 
 
 def test_the_files_are_those_that_pytest_finds(repo: Path) -> None:
