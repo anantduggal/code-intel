@@ -62,6 +62,7 @@ from pipeline.name_cascade import (
     files_mentioning,
     graph_definitions,
 )
+from pipeline.package_names import tests_say_the_same
 from pipeline.parse_cache import release_build_trees
 from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
@@ -372,6 +373,9 @@ def _find_changes(
     links, whole_graph = manifest.looked_for.links, manifest.looked_for.whole_graph
     if (decides := decides_links(changed, links) or asked(beside, links)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
+    moved = next((path for files in (changed, beside) for path in files.added + files.removed), None)
+    if moved is not None and not tests_say_the_same(repo_path, manifest.looked_for):
+        return Fallback(f"{moved} came or went, and the settings for pytest take other files for tests now")
     be, fe, other = by_language(changed)
     if other:
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
