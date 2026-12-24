@@ -15,6 +15,8 @@ from code_intel.review.linemap import parse_unified
 from code_intel.review.model import Report
 from eval.review import unit_misswalk as uw
 
+pytestmark = pytest.mark.measuring
+
 CART = "shop/cart.py"
 GOLD = {"id": "g", "path": CART, "start": 40, "end": 42}
 

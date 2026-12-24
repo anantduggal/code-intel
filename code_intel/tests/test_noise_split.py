@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
 from eval.review import noise_split
+
+pytestmark = pytest.mark.measuring
 
 CART = "def _add(items):\n    return sum(items)\n\n\ndef total(items):\n    return _add(items)\n"
 CART_HEAD = CART.replace("    return _add(items)\n", "    if not items:\n        return None\n    return _add(items)\n")

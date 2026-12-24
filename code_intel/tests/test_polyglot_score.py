@@ -6,6 +6,8 @@ from eval.dead.polyglot.declarations import Claim
 from eval.dead.polyglot.deletion import Verdict
 from eval.dead.polyglot.score import compare
 
+pytestmark = pytest.mark.measuring
+
 
 def test_shared_denominator_includes_other_tools_and_unsure_counts_against_precision() -> None:
     first, second, third, uncertain = [Claim(f"{name}.ts", 1, name) for name in "abcd"]

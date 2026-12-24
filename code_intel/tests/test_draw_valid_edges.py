@@ -13,6 +13,8 @@ import pytest
 
 from eval.review import draw_valid as dv
 
+pytestmark = pytest.mark.measuring
+
 TOTAL = "shop/api.py:12 in checkout: total(cart)\n"  # a reply about the code
 
 

@@ -9,6 +9,8 @@ import pytest
 from eval.oracle.checkers.tsc import TscChecker, add_required_parameter
 from eval.oracle.core import SENTINEL_PREFIX, Symbol
 
+pytestmark = pytest.mark.measuring
+
 TYPESCRIPT = os.environ.get("TS_ORACLE_TYPESCRIPT")
 NEW = "oracle_req_0: { oracle_req_0: never }"
 

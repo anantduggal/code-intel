@@ -5,8 +5,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from eval.dead.symbols import Index, inventory
 from eval.dead.tools import ALL_TOOLS, skylos_flags, skylos_rows
+
+pytestmark = pytest.mark.measuring
 
 SHOP = """\
 import json

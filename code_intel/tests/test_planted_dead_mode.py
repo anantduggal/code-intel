@@ -6,6 +6,8 @@ import pytest
 
 from eval.planted_dead import _public_api_mode, plant
 
+pytestmark = pytest.mark.measuring
+
 _LIBRARY = "[project]\nname = 'shop'\n"
 _APP = _LIBRARY + "[project.scripts]\nshop = 'shop.cli:main'\n"
 

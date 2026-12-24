@@ -14,6 +14,8 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 
+pytestmark = pytest.mark.measuring
+
 _SPEC = importlib.util.spec_from_file_location("review_places", Path(__file__).parents[2] / "tools" / "review_places.py")
 assert _SPEC is not None and _SPEC.loader is not None
 rp = importlib.util.module_from_spec(_SPEC)
