@@ -345,6 +345,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: code that assigns to a property is linked to it.** `app.debug = True` runs the setter of `debug`, and `del box.size` the deleter. Only code
+  that reads a property had a link, so `callers` and `impact` left out the code that sets it. **Fewer wrong links:** on a class (`k: type[Box]`, `k = Box`)
+  no getter runs, so `k.size` is linked as a use of the property and no longer as a call of it; so is `Box.size`, which had no link.
 - **A route whose function is written in place has a handler:** `app.get("/items", (req, res) => …)`, the usual way in Express, Hono and
   Fastify. `callers`, `impact` and `trace` of it show the frontend that calls it.
 - A Rust name that an answer prints with a mark behind it, `cart::size#2` (one more of that name in a file) or `cart::err!` (a
