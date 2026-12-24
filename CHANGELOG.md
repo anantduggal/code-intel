@@ -269,6 +269,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust callers show methods used on function values.** A visible trait implemented for callable
+  types can supply the method. A matching argument count gives a possible link because other bounds
+  may still exclude the function.
 - **Two questions at the same moment both get their answer.** After an edit, one question brings the graph up to date while another one may
   write its note beside it. The first could then end with `FileNotFoundError: .../seen.json...` and no answer.
 - **`code-intel dead` calls fewer functions dead that a decorator hands on: those under a decorator of your own project, and the methods of a
