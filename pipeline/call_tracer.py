@@ -59,6 +59,7 @@ from pipeline.py_declared_types import (
     read_at,
     scope_statements,
     type_statements,
+    types_of_variables,
 )
 from pipeline.py_declared_types import holds_class as _is_type_of
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
@@ -3363,6 +3364,7 @@ class _ClassResolver:
         self._steps: dict[tuple[Any, ...], _Kept] = {}  # of the chains in the file that is read now, see ``_step``
         self._scopes: dict[int, dict[str, tuple[str, str]] | None] = {}
         self._alias_cache: dict[str, dict[str, str]] = {}
+        self._variable_types: dict[str, dict[str, tuple[list[SyntaxNode], bool]]] = {}
         self._module_names: dict[str, dict[str, _Alias]] = {}
         self._behind_cache: dict[str, _Kept] = {}
         self._alias_values: dict[str, dict[str, tuple[list[RawCall], list[str]]]] = {}
@@ -3581,6 +3583,25 @@ class _ClassResolver:
     def imported_as(self, file_path: str, written: str) -> Iterator[tuple[str, str]]:
         """``imported_as`` by the file's imports."""
         return imported_as(records(self.graph.get_node(_file_id(file_path))), written)
+
+    def type_behind(self, file_path: str, name: str) -> tuple[str, str, list[SyntaxNode], bool] | None:
+        """The module and the name there of a variable that ``name`` (``Reply``, ``kinds.Reply``) means in ``file_path``, and the types that it
+        is set to, and whether it is set once; None when it is no variable of a module of the repository."""
+        origin = (file_path, name) if name in self._types_of_variables(file_path) else self._value_origin(file_path, name)
+        for module, there in self._origins(origin):
+            self._note(module)
+            if (types := self._types_of_variables(module).get(there)) is not None:
+                bound = self.same_file.get((module, there), "")  # by a class or a def in another branch
+                once = types[1] and not self.import_binds(module, there) and (not bound or bound.endswith(f":{NodeKind.CONSTANT}"))
+                return module, there, types[0], once
+        return None
+
+    def _types_of_variables(self, file_path: str) -> dict[str, tuple[list[SyntaxNode], bool]]:
+        if file_path not in self._variable_types:
+            tree = cached_parse(Parser(PY_LANGUAGE), self._source(file_path))
+            typing_name = functools.partial(self.typing_name, file_path)
+            self._variable_types[file_path] = {} if tree.root_node.has_error else types_of_variables(tree.root_node, typing_name)
+        return self._variable_types[file_path]
 
     def _uses_of_alias(self, file_path: str, name: str) -> list[RawCall]:
         if self.repo_path is None or (self.imports.get((file_path, name)) or "").endswith(f":{NodeKind.CLASS}"):

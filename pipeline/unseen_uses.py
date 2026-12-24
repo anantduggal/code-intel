@@ -33,7 +33,7 @@ from pipeline.call_tracer import _ClassResolver, class_resolver
 from pipeline.languages.of_file import is_python
 from pipeline.launchers import launched_modules
 from pipeline.py_imports import records
-from pipeline.source import read_source_text
+from pipeline.source import python_tree, read_source_text
 
 _Def = ast.FunctionDef | ast.AsyncFunctionDef
 # Python's own decorators that give back the def, or something around it that is called in its place, by the Library Reference. What any other
@@ -184,7 +184,7 @@ class _Files:
     def tree(self, file_path: str) -> ast.Module:
         if file_path not in self._trees:
             try:
-                self._trees[file_path] = ast.parse(self.text(file_path))
+                self._trees[file_path] = python_tree(self.text(file_path))
             except (SyntaxError, ValueError, RecursionError, MemoryError):
                 self.unread.add(file_path)
                 self._trees[file_path] = ast.Module([], [])

@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **Go: each link of a call knows its own call.** Beside the line of the whole call, a link says where the called name begins
+  (`call_at`: its line, and the characters before it there). So `goods.price(2) + shipping.price(2, 3)`, or the steps of a chain over several
+  lines, are told apart. A link whose name does not stand in the text has none.
 - **The explorer finds a field and shows who reads it and who sets it.** Search for `total` or `Till.total`: its page names each function
   that reads the field and each that sets it, with the lines and with what is written there. The page of a constant or of a Go package
   variable names who sets it, too. In Go and Python projects.
@@ -298,6 +301,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Python: a type that is written with a variable uses the classes behind it.** After `Reply = Order | Item` a function with
+  `x: Reply` used an outside module `Reply` that does not exist; now it uses `Order` and `Item`, so both know whom a change concerns. Also
+  for `type Reply = ...`, `NewType`, the bound of a `TypeVar`, and through imports. A file in the syntax of a
+  newer Python than the one that code-intel runs on (`type Reply = ...`, `def first[T](...)` on 3.11) is read in full, no longer only in part.
+  Existing graphs are rebuilt once.
 - **Rust: a call in the value of a `json!` map has its link.** `json!({"token": tokens.access(), "date": format_date(&day)})` had none,
   so `callers` and `impact` left the place out, and a function that is called only there could be told dead. It holds for every macro
   that is given `key: value` or `key => value`, also with a `match`, a closure or a map as a value.
