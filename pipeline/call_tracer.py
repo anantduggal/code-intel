@@ -5715,18 +5715,27 @@ def _earlier_guard(block: SyntaxNode, child: SyntaxNode, expr: bytes) -> tuple[s
             break
         before.append(stmt)
     excluded: list[str] = []
+    between: list[SyntaxNode] = []  # not looked at yet: a long statement is walked only where a test of expr stands before it
     rebound = False
+
+    def is_rebound() -> bool:
+        nonlocal rebound
+        while between and not rebound:
+            stmt = between.pop()
+            rebound = any(_rebinds(stmt, name) for name in (expr, expr.split(b".", 1)[0]))
+        return rebound
+
     for stmt in reversed(before):
-        rebound = rebound or any(_rebinds(stmt, name) for name in (expr, expr.split(b".", 1)[0]))
+        between.append(stmt)
         if stmt.type == "assert_statement" and (tested := _isinstance_classes(stmt.named_children[0], expr)):
-            return _NO_TYPE if rebound else _all_but(tested, excluded)
-        if stmt.type == "if_statement" and not rebound and _leaves(stmt):
+            return _NO_TYPE if is_rebound() else _all_but(tested, excluded)
+        if stmt.type == "if_statement" and _leaves(stmt):
             condition = _unparenthesized(stmt.child_by_field_name("condition"))
             if condition is not None and condition.type == "not_operator":
-                if tested := _isinstance_classes(condition.child_by_field_name("argument"), expr):
+                if (tested := _isinstance_classes(condition.child_by_field_name("argument"), expr)) and not is_rebound():
                     return _all_but(tested, excluded)
-            else:
-                excluded += _isinstance_classes(condition, expr)
+            elif (tested := _isinstance_classes(condition, expr)) and not is_rebound():
+                excluded += tested
     return _without(excluded) if excluded else None
 
 
