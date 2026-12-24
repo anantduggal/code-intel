@@ -144,9 +144,8 @@ _TYPE_SOURCE_CHARS = 1000
 
 
 def _repr_ts_function(node: Node) -> str:
-    """Component / Hook: like a function, plus the kind word ("component", "hook") and the layer."""
-    layer = (node.metadata or {}).get("layer", "")
-    return " ".join(p for p in (_repr_function(node), node.kind.value.lower(), layer) if p)
+    """Component / Hook: like a function, plus the kind word ("component", "hook")."""
+    return f"{_repr_function(node)} {node.kind.value.lower()}"
 
 
 def _repr_type_definition(node: Node) -> str:

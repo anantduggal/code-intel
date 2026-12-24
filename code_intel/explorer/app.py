@@ -34,8 +34,9 @@ from code_intel.advanced.trace import trace as trace_paths
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
 from code_intel.explorer.changes import changes_payload
+from code_intel.explorer.outside_groups import outside_groups
 from code_intel.extras import MissingExtraError, has_module
-from code_intel.freshness.revisions import graph_dir, is_a_copy, resolve_graph
+from code_intel.freshness.revisions import graph_dir, is_a_copy, resolve_graph, state_of
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
     CONTEXT_DESCRIPTION,
@@ -916,6 +917,13 @@ def create_serve_app(
                 # The changes overlay: a diff's blast radius as lists (diff_impact's pieces; see changes.py).
                 payload = changes_payload(_adapter, str(repo_root), tool_args.get("ref"), tool_args.get("max_depth", 3))
                 content = [{"type": "text", "text": json.dumps(payload, default=str)}]
+            elif tool_name == "outside_groups":
+                wanted = int(tool_args.get("min_members", 3)), int(tool_args.get("room", 80))
+                inside = [str(path) for path in tool_args.get("inside") or ()]
+                payload = state.cached(
+                    f"outside_groups {wanted} {inside}", lambda: outside_groups(_adapter, Path(repo_root), state_of(follower.db), *wanted, inside)
+                )
+                content = [{"type": "text", "text": json.dumps(payload)}]
             elif tool_name == "trace":
                 content = [{"type": "text", "text": json.dumps(trace_payload(_adapter, tool_args), default=str)}]
             elif tool_name == "impact":

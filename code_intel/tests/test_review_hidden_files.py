@@ -51,6 +51,7 @@ OUTSIDE |= {
 
 #: What an option that takes a value is given. A path: inside the project and outside of it.
 VALUES = {
+    "--base": ["HEAD"],
     "--repo": ["{repo}/shop"],
     "--format": ["json", "markdown"],
     "--min-severity": ["info"],

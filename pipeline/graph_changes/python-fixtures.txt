@@ -1,0 +1,1 @@
+A parameter of a test or a fixture has the type of what the pytest fixture of its name returns or yields, so a call on it has a link.

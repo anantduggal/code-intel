@@ -99,6 +99,8 @@ def block_names(block: Node) -> set[str]:
     """Names a block binds for itself: its ``let``, ``const``, function and class declarations."""
     out: set[str] = set()
     for c in block.named_children:
+        if c.type == "export_statement":  # in a namespace
+            c = c.child_by_field_name("declaration") or c
         if c.type in ("switch_case", "switch_default"):
             out |= block_names(c)
         elif c.type in DECLARATIONS:

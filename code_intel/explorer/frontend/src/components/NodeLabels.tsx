@@ -38,7 +38,7 @@ function shorten(s: string, n = 30): string {
   return s.length > n ? `${s.slice(0, n - 1)}…` : s;
 }
 
-/** Canvas-texture sprite labels for the highest-priority nodes, sized in world units. */
+/** Canvas-texture sprite labels for the highest-priority nodes and every `named` one, sized in world units. */
 export function NodeLabels({ nodes, highlighted, selectedId, max = 80 }: Props) {
   const cache = useRef(new Map<string, { texture: THREE.CanvasTexture; aspect: number }>());
   useEffect(() => {
@@ -53,7 +53,9 @@ export function NodeLabels({ nodes, highlighted, selectedId, max = 80 }: Props) 
     const score = (n: GraphNode) =>
       (n.id === selectedId ? 1e9 : 0) + (highlighted?.has(n.id) ? 1e6 : 0) + n.size * 100 + (n.degree ?? 0);
     const pool = highlighted ? nodes.filter((n) => highlighted.has(n.id) || n.id === selectedId) : nodes;
-    return [...pool].sort((a, b) => score(b) - score(a)).slice(0, max);
+    const sorted = [...pool].sort((a, b) => score(b) - score(a));
+    const top = new Set(sorted.slice(0, max));
+    return sorted.filter((n) => top.has(n) || n.named);
   }, [nodes, highlighted, selectedId, max]);
 
   return (

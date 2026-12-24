@@ -218,17 +218,19 @@ class NextPlugin(BaseFrameworkPlugin):
         for base, routers in self._apps(ctx).items():
             for fp in ctx.files(LANG):
                 stem = next((s for place in (fp, *sorted(copied.get(fp, ()))) if (s := self._called_by_place(place, base, routers))), None)
+                actions = fp.startswith(_join(base, "")) and self._use_server(ctx, fp)
+                if stem is None and not actions:
+                    continue  # nearly every file: its exports are not read
+                info = idx.module(fp)
                 if stem is not None:
                     dflt = self._default_export(ctx, fp)
                     if dflt is not None:
                         roots.setdefault(dflt.id, f"alive_framework: {self.id}: default export of {stem}")
-                    for exported, local in idx.module(fp).named_exports.items():
+                    for exported, local in info.named_exports.items():
                         if exported in _FRAMEWORK_EXPORTS or (stem == "route" and exported in _VERBS):
                             keep(fp, local, f"{exported} export of {stem}")
-                if not fp.startswith(_join(base, "")):
-                    continue
-                if self._use_server(ctx, fp):
-                    for local in idx.module(fp).named_exports.values():
+                if actions:
+                    for local in info.named_exports.values():
                         keep(fp, local, 'server action (exported from a "use server" module)')
         return roots
 
