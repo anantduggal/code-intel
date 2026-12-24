@@ -69,6 +69,8 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   `impact` and `trace` of an impl's method show it as possible, in one step, also when only one impl is known: a macro,
   an impl for a type parameter or another crate can add one. `metadata.dispatches` and `dispatches_open` mark the
   trait's method.
+- **What a method of a generic type gives** is read with the arguments of the type that has the method, at the end of the way through
+  pointers and `Deref`: `Arc<Registry<User>>`'s `first()` gives a `User`.
 - **Function items** can receive methods from blanket implementations constrained by a callable
   trait and from traits that extend those implementations. The receiver must resolve to a function
   and the argument count must match. A unique visible candidate stays possible (0.5) because
