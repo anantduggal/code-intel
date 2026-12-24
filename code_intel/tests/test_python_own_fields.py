@@ -6,7 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph import KnowledgeGraph, places_of
 from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph
 from code_intel.tests.test_python_fields import APP, MADE, MADE_APP, MADE_USES, USES
@@ -239,3 +239,103 @@ def test_what_a_constructor_keeps_as_it_gets_it(tmp_path: Path) -> None:
     writes = _links(build_python_graph(tmp_path, files, dead_code=False), EdgeType.WRITES)
     found = {body: {field.partition(".")[2] for user, field in writes if user == f"app{n}.py:use:Function"} for n, body in enumerate(KEEPS)}
     assert found == KEEPS
+
+
+PLACES = """from lib import Row, Till
+
+
+def use(t: Till, r: Row):
+    print("Größe", t.new, t.new, r.b)
+    t.count += r.a
+    (
+        t
+        .rate
+    ) = 3
+    del t.new
+    held = t.new
+    held()
+    match r:
+        case Row(1, b="Größe"):
+            return Row(4, b=r.b)
+
+
+class Less(Till):
+    ä, kind = 1, "z"
+"""
+
+
+def test_a_link_says_where_the_name_of_the_field_stands(tmp_path: Path) -> None:
+    """The column is that of the word itself, in characters. What gets in by its position has the line alone, and so has a call by another name."""
+    graph = build_python_graph(tmp_path, {"lib.py": LIB, "app.py": PLACES}, dead_code=False)
+    found = {
+        (e.type.value, e.target_id.split(":")[1]): places_of(e.metadata)
+        for kind in (EdgeType.READS, EdgeType.WRITES)
+        for e in graph.get_edges(edge_type=kind)
+        if e.source_id.startswith("app.py:")
+    }
+    assert found == {
+        ("READS", "Till.new"): [[5, 21], [5, 28], [12, 13], [13]],
+        ("READS", "Row.b"): [[5, 35], [15, 20], [16, 30]],
+        ("READS", "Base.count"): [[6, 6]],
+        ("WRITES", "Base.count"): [[6, 6]],
+        ("READS", "Row.a"): [[6, 17], [15]],
+        ("WRITES", "Base.rate"): [[9, 9]],
+        ("WRITES", "Till.new"): [[11, 10]],
+        ("WRITES", "Row.a"): [[16]],
+        ("WRITES", "Row.b"): [[16, 26]],
+        ("WRITES", "Till.kind"): [[20, 7]],
+    }
+
+
+def names_at_their_places(graph: KnowledgeGraph, files: dict[str, str]) -> int:
+    """Checks that each place of a link to a field that has a column has the name of the field there; returns how many there are."""
+    seen = 0
+    for kind in (EdgeType.READS, EdgeType.WRITES):
+        for e in graph.get_edges(edge_type=kind):
+            for line, *column in places_of(e.metadata):
+                if column:
+                    name = e.target_id.split(":")[1].rpartition(".")[2]
+                    assert files[e.source_id.split(":")[0]].splitlines()[line - 1][column[0] :].startswith(name), (
+                        e.source_id,
+                        name,
+                        line,
+                        column,
+                    )
+                    seen += 1
+    return seen
+
+
+def test_each_place_has_the_name_of_its_field(tmp_path: Path) -> None:
+    programs = {f"app{n}.py": HEAD + code + "\n" for n, code in enumerate(OWN)} | {"app.py": PLACES}
+    programs |= {f"checked{n}.py": APP.format(body=body) for n, (body, _) in enumerate(USES)}
+    for lib in (LIB, LIB_OF_THE_CHECKER):
+        files = {"lib.py": lib, **programs}
+        assert names_at_their_places(build_python_graph(tmp_path / str(len(lib)), files, dead_code=False), files) > 20
+
+
+BOTH_APP = """import lib
+from lib import Row, total
+from lib import total as other
+
+
+def use(row: Row):
+    row.total, lib.total = total, row.total + other
+"""
+
+
+def test_a_variable_and_a_field_of_one_name_each_have_their_own_places(tmp_path: Path) -> None:
+    """All on one line: ``total`` at the top of a file, and ``Row.total``."""
+    files = {"lib.py": "total = 1\n\n\nclass Row:\n    total: int = 0\n", "app.py": BOTH_APP}
+    graph = build_python_graph(tmp_path, files, dead_code=False)
+    found = {
+        (e.type.value, e.target_id.split(":", 1)[1]): places_of(e.metadata)
+        for kind in (EdgeType.READS, EdgeType.WRITES)
+        for e in graph.get_edges(edge_type=kind)
+        if e.source_id == "app.py:use:Function"
+    }
+    assert found == {
+        ("READS", "Row.total:Field"): [[7, 38]],
+        ("WRITES", "Row.total:Field"): [[7, 8]],
+        ("READS", "total:Variable"): [[7, 27], [7, 46]],
+        ("WRITES", "total:Variable"): [[7, 19]],
+    }
