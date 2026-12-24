@@ -255,6 +255,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review no longer calls a function gone that moved and that its old file still gives** (`export { price } from './prices'`,
+  `export * from`, an index file, `module.exports`, an alias such as `@/`, and `pub use` in Rust). Each use of it was reported as an
+  error, though nothing fails. A use that finds nothing any more is told as before.
 - **"Who calls this method?" names the callers through an interface or a base class in TypeScript and JavaScript.** With
   `class Fast implements Router`, `router.add(route)` on a `Router` may run `Fast.add`. `callers`, `impact` and `trace` of `Fast.add` name
   that caller now, as possible and with `Router.add` as the way there; before, they left it out. Existing graphs are rebuilt once.
