@@ -20,6 +20,7 @@ from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
 from code_intel.models import Edge, Node
+from code_intel.tests.differential import stored_db_diff
 from code_intel.workspace import Workspace
 from pipeline.invariants import check_invariants
 from pipeline.symbol_table import SymbolTable
@@ -214,6 +215,47 @@ def test_incremental_with_several_repos_runs_a_full_build(tmp_path: Path) -> Non
     output = _build("--repo", str(_workspace(tmp_path / "ws")), "--db", str(db), "--incremental")
     assert "several repositories" in output
     assert (graph_dir(db) / "workspace.json").is_file()
+
+
+def _callers(ws: Path, symbol: str) -> set[str]:
+    res = CliRunner().invoke(cli, ["callers", f"{symbol}:Function", "--json", "--db", str(ws / ".code-intel" / "graph.db")])
+    assert res.exit_code == 0, res.output
+    return {row["name"] for row in json.loads(res.stdout)["callers"]}
+
+
+@pytest.mark.parametrize("built", [False, True], ids=["by the first question", "by a build"])
+@pytest.mark.parametrize(
+    ("path", "old", "new", "symbol"),
+    [
+        ("api/shop/orders.py", "def total", "def sum_of", "api/shop/products.py:price"),
+        ("web/src/app.tsx", "function App", "function Page", "web/src/cart.ts:addToCart"),
+        ("mono/services/orders/orders/core.py", "def place", "def put", "svc/orders/orders/core.py:check"),
+    ],
+)
+def test_a_question_finds_an_edit_in_any_of_the_repositories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, old: str, new: str, symbol: str, built: bool
+) -> None:
+    """The folder that lists them is in no repository itself."""
+    ws = _workspace(tmp_path / "ws")
+    if built:
+        _build("--repo", str(ws), "--db", str(ws / ".code-intel" / "graph.db"))
+    assert _callers(ws, symbol) == {old.split()[1]}  # the first question builds the first graph
+    file = ws / path
+    file.write_text(file.read_text().replace(old, new))
+    assert _callers(ws, symbol) == {new.split()[1]}
+    subprocess.run([*_G, "commit", "-qam", "edit"], cwd=file.parent, check=True)
+    assert _callers(ws, symbol) == {new.split()[1]}
+    if built:
+        db, fresh = ws / ".code-intel" / "graph.db", tmp_path / "fresh" / "graph.db"
+        assert "nothing to build" in _build("--repo", str(ws), "--db", str(db), "--incremental")
+        _build("--repo", str(ws), "--db", str(fresh))
+        assert stored_db_diff(db, fresh) == ""
+
+    def refuse(*args: object) -> None:
+        raise AssertionError("nothing to build")
+
+    monkeypatch.setattr("code_intel.cli._build_into", refuse)
+    assert _callers(ws, symbol) == {new.split()[1]}
 
 
 def test_frontend_flag_with_several_repos_is_refused(tmp_path: Path) -> None:

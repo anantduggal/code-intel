@@ -17,7 +17,7 @@ code-intel keeps the graph current as the code changes, without blocking the age
 
 - `<rev>` is `<UTC timestamp>-<commit sha12>`. The 3 newest revisions are kept, and CURRENT is never removed.
 - A build that fails publishes nothing, and the previous revision stays current.
-- A second build while one is running exits with code **3** ("another build is running"). A post-merge hook or a watcher can treat that as "already catching up".
+- A second build while one is running exits with code **3** ("another build is running"), or waits for its end with `--wait`. A post-merge hook or a watcher can treat that as "already catching up".
 - Servers (`code-intel serve`, and the stdio server `python -P -m code_intel.mcp.server`) open the graph read-only, so builds never wait for them.
 - Any code that reads a graph goes through `resolve_graph()` / `graph_dir()` (`code_intel/freshness/revisions.py`), never `Path(db).parent`.
 
@@ -25,6 +25,29 @@ Why revisions and a pointer, and what lost: [decision 0040](decisions/0040-publi
 - Each server checks CURRENT on every request, and every 50 ms on a watcher thread; each check costs one `stat` (about 5 µs). When CURRENT has moved, the server loads the new revision and swaps it in. The watcher usually does this before any request asks, so the first answer after a build does not pay the load. A request that arrives while the load runs waits for it and gets the new revision's answer. Requests already running finish on the revision they started with. No restart is needed.
 - A state directory from before revisions (files directly in `.code-intel/`) is read as it is, and the first build migrates it.
 - `--db FOLDER/graph.db` keeps its state in that folder. Any other name has a state directory of its own beside it (`one.db.code-intel/` for `one.db`), so a folder can hold the graphs of several projects.
+
+## A question brings the graph up to date
+
+Every question of the command line (`callers`, `impact`, `where`, `dead`, `diff-impact`, `trace`, `why`, `tests-for`, `prepush`,
+`docs` and the others with `--db`) first compares the graph with the files. Nothing differs: it answers. Something does, a saved
+edit, another branch, a new commit: it updates the graph as `build --incremental` does, with the options of the last build, and
+then answers. A line on stderr says so.
+
+**It waits for edits in Python, TypeScript and JavaScript.** In Go, Rust, Java, Kotlin, C and C++ an update still takes long, so after
+an edit there it answers from the last build as before, and names the changed file on stderr. `code-intel build --incremental` brings
+it in. In a project that has such files, it also leaves everything else that needs a build of the whole graph to the next build: a
+change of `go.mod` or `pyproject.toml`, a commit in which no Python, TypeScript or JavaScript changed.
+
+- Another build runs: the question waits for it and compares again.
+- No graph yet: the first question builds one, in `~/.cache/code-intel/graphs/` (or under `$XDG_CACHE_HOME`), so nothing is
+  created in a project that has no `.code-intel/`. `code-intel build` makes the project's own, which is used from then on. The
+  graphs of projects that are gone, such as a removed worktree, are deleted there.
+- A graph beside which you may not write (a read-only folder, a link that several worktrees share) is brought up to date in that
+  same folder of yours, for the project you ask in. Where your home cannot be written either, it is a temporary folder.
+- A project that was moved or copied with its `.code-intel/` is asked for its own files.
+- A graph whose project is not on this machine has nothing to compare with, and answers as it was built; `--repo` says where the
+  project is now. The same holds where git gives no answer, and for a revision that `--db` names by its own path
+  (`graphs/<rev>/graph.db`).
 
 ## Incremental builds
 

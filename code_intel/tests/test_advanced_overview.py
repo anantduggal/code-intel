@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -175,13 +176,15 @@ def test_json_holds_every_section(adapter):
     assert data["entry_points"][0]["id"] == CART_TOTAL and data["tested_by"] == {"name": "tests", "uses": 7, "files": 1}
 
 
-def test_the_cli_and_the_mcp_tool_give_the_answer_the_function_gives(adapter, shop_db):
+def test_the_cli_and_the_mcp_tool_give_the_answer_the_function_gives(adapter, shop_db, tmp_path):
     from code_intel.advanced.cli import overview_cmd
 
+    db = shutil.copytree(shop_db.parent, tmp_path / "by-hand") / shop_db.name  # in the project's folder it would be built again
+
     text = format_overview(overview(adapter, "shop/core"))
-    cli = CliRunner().invoke(overview_cmd, ["shop/core", "--db", str(shop_db)])
+    cli = CliRunner().invoke(overview_cmd, ["shop/core", "--db", str(db)])
     assert (cli.exit_code, cli.output) == (0, text + "\n")
-    assert CliRunner().invoke(overview_cmd, ["carts", "--db", str(shop_db)]).exit_code == 2
+    assert CliRunner().invoke(overview_cmd, ["carts", "--db", str(db)]).exit_code == 2
 
     tools = {}
 
