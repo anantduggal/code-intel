@@ -1532,11 +1532,24 @@ class CallTracer:
                 return None  # the wrapper's own impl of a std trait
         return found
 
+    def _holder(self, ty: Ty | None, callee, depth: int = 0) -> Ty | None:
+        """The type that has the method ``callee``, from ``ty`` on along the pointers and `Deref` targets that `find_method` follows. Its
+        arguments are the ones that count: the T of a `Handle<T>` that derefs to a `Reg<User>` is not the T of `Reg<T>`."""
+        if ty is None or depth > 4:
+            return ty
+        if ty.kind == "ext" and ty.last in _DEREF and ty.args and callee.name not in _WRAPPER_OWN:
+            return self._holder(ty.args[0], callee, depth + 1) or ty
+        it = ty.item if ty.kind == "item" else None
+        if it is None or it.deref is None or _own_method(it, callee.name) or self._trait_method(it.traits, callee.name):
+            return ty
+        return self._holder(self.deref_target(ty), callee, depth + 1) or ty
+
     def ret(self, callee, recv: Ty | None) -> Ty | None:
         """The type a call of ``callee`` returns, read in its impl with ``Self`` and the type parameters the
         receiver gives; None when the callee declares none."""
         if not callee.ret:
             return None
+        recv = self._holder(recv, callee)
         owner = callee.owner_item
         on_item = recv is not None and recv.kind == "item"
         self_ty = recv if on_item or owner is None or owner.kind == "trait" else Ty("item", owner)
@@ -1909,7 +1922,7 @@ class CallTracer:
             return prefix
         if last in ("default", "with_capacity"):
             return prefix
-        return None
+        return self.infer(first, src, frame, cache, depth + 1) if last == "clone" else None  # `Arc::clone(&users)`: another one of the same
 
     def fill_collect(self, target: Ty, call, src: bytes, frame: Frame, cache) -> Ty:
         """``let v: io::Result<Vec<_>> = iter.collect();``: the ``_`` is the iterator's element type (unwrapped from
@@ -1945,6 +1958,7 @@ class CallTracer:
     def _signature_scope(self, callee, recv: Ty | None) -> Scope:
         """The scope a callee's parameter types are read in: ``Self`` is the receiver's type when it is known, else
         the callee's own type."""
+        recv = self._holder(recv, callee)
         self_ty = recv if recv is not None and recv.kind in ("item", "bound") else (
             Ty("item", callee.owner_item) if callee.owner_item is not None else None)
         return Scope(callee.module, callee.generics, self_ty, self.subst_of(self_ty) if self_ty is not None else {})
