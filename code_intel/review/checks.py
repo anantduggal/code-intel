@@ -580,6 +580,17 @@ def _resolves_in_head(
     return False
 
 
+def _led_elsewhere(ctx: Context, e: Edge, src_id: str, was: int, now: int, name: str) -> bool:
+    """Whether the uses of *name* on a line that nobody touched lead to new definitions of that name, as many as they lost: it moved, and
+    the old place still gives it. The links know the line and not the use, so one that found nothing is not covered by another beside it."""
+    def led(ix: Index, sid: str, line: int) -> set[str]:
+        links = (x for x in ix.outgoing.get(sid, []) if x.type == e.type and (x.metadata or {}).get("call_line") == line)
+        return {x.target_id for x in links if (tgt := ix.nodes.get(x.target_id)) is not None and tgt.name == name}
+
+    before, after = led(ctx.bix, e.source_id, was), led(ctx.hix, src_id, now)
+    return bool(before) and len(after - before) >= len(before - after)
+
+
 def _reachable_from(ctx: Context, src_path: str, tgt: Node, home: Node | None) -> bool:
     """*tgt* (a head symbol named like the removed *home*) is one the file *src_path* can mean.
 
@@ -771,13 +782,14 @@ def check_removed_overrides(ctx: Context) -> list[Finding]:
 
 
 def check_removed_references(ctx: Context) -> list[Finding]:
-    """What the head still names although it is gone. In Python a name is looked up where it is used: one that an import, a
-    re-export or an alias leads to a definition is not gone. Other languages go by the links of the graph, which know their line
-    and not which use on it is theirs: a link that stands there is no sign that this use has found something."""
+    """What the head still names although it is gone. A name is looked up where it is used, in Python, TypeScript and JavaScript: one
+    that an import, a re-export or an alias leads to a definition is not gone. Other languages go by the links of the graph, which know
+    their line and not which use on it is theirs (:func:`_led_elsewhere`)."""
     from code_intel.review.removed_uses import Verdict, uses_left  # here: that module reads this one
 
     findings: list[Finding] = []
-    left = uses_left(ctx.names, [ctx.bix.symbols[sid] for sid in sorted(ctx.removed_ids) if ctx.bix.symbols[sid].file_path.endswith(".py")])
+    looked_up = (".py", *ctx.names.ts.extensions)
+    left = uses_left(ctx.names, [ctx.bix.symbols[sid] for sid in sorted(ctx.removed_ids) if ctx.bix.symbols[sid].file_path.endswith(looked_up)])
     for sid in sorted(ctx.removed_ids):
         bn = ctx.bix.symbols[sid]
         if ctx.bix.is_test(bn) or (bn.name.startswith("__") and bn.name.endswith("__")):
@@ -791,7 +803,7 @@ def check_removed_references(ctx: Context) -> list[Finding]:
         said: dict[tuple[str, int], set[Verdict]] = defaultdict(set)
         for u in left.get(sid, []):
             said[u.path, u.line].add(u.verdict)
-        broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts}
+        broken = {at for at, verdicts in said.items() if Verdict.BROKEN in verdicts and at[0].endswith(".py")}
         found = {at for at, verdicts in said.items() if verdicts == {Verdict.FOUND}}  # not REBOUND: what takes the use over may not fit
         sites = [_broken_use(ctx, bn, path, line) for path, line in sorted(broken)]
         site_conf = [0.95] * len(sites)
@@ -828,6 +840,8 @@ def check_removed_references(ctx: Context) -> list[Finding]:
                 continue
             hline_owner = src_h_id
             if _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None, bn):
+                continue
+            if conf == 0.95 and not hpath.endswith(".py") and _led_elsewhere(ctx, e, src_h_id, bline, hline, bn.name):
                 continue
             tier = (e.metadata or {}).get("resolution_tier")
             if tier in _RECEIVER_TIERS:
