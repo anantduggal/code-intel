@@ -26,7 +26,7 @@ import sys
 import typing
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, NamedTuple, TypeVar
@@ -988,6 +988,10 @@ class _OwnImports:
     def every_name(self) -> set[str]:
         return {name for found in self._late.values() for _, name, *_ in found}
 
+    def has(self, path: str, name: str) -> bool:
+        """Whether a function or a class body of the file imports the name, one of Python's library too."""
+        return any(name == bound for _, bound, *_ in self._late.get(path, ()))
+
     def names(self, path: str) -> Collection[str]:
         """What the functions and class bodies of a file import themselves, but for names of Python's library."""
         return self._names.get(path, ())
@@ -1048,12 +1052,8 @@ class _Imports(Mapping[tuple[str, str], str]):
         ways: _Ways,
         met: Callable[[], None],
         again: Mapping[tuple[str, str], str],
-        last: frozenset[tuple[str, str]],
-        by_star: Callable[[str, str], bool],
     ) -> None:
         self._bound = bound
-        self._last = last  # of these, those that only a function's own import binds
-        self._by_star = by_star  # whether a star import of the file brings a name
         self._several = several
         self._ways = ways
         self._again = again  # the names that their module binds to something else, too, and their constants (``pipeline.parser``)
@@ -1090,9 +1090,8 @@ class _Imports(Mapping[tuple[str, str], str]):
 
     def imported(self, key: tuple[str, str]) -> str | None:
         """What the import alone binds the name to."""
-        if (choice := self.choice(key)) is not None:
-            return choice["target"]
-        return None if key in self._last and self._by_star(*key) else self._bound.get(key)
+        choice = self.choice(key)
+        return self._bound.get(key) if choice is None else choice["target"]
 
     def is_bound_again(self, key: tuple[str, str]) -> bool:
         return key in self._again
@@ -1146,8 +1145,8 @@ def _fixture_call(at: Node) -> dict[str, Any]:
 def class_resolver(graph: KnowledgeGraph, repo_path: Path | None) -> _ClassResolver:
     """The class resolver over ``graph``'s indexes, as call tracing builds it: heritage and type analysis name base
     classes and annotations with it too (pipeline.type_names), so all three resolve a name alike."""
-    imported, last = _build_import_name_index(graph)
-    return _ClassResolver(graph, imported, _build_same_file_index(graph), _build_class_method_index(graph), repo_path, last)
+    return _ClassResolver(
+        graph, _build_import_name_index(graph), _build_same_file_index(graph), _build_class_method_index(graph), repo_path)
 
 
 def _build_same_file_index(
@@ -1181,19 +1180,16 @@ def _build_same_file_index(
 
 def _build_import_name_index(
     graph: KnowledgeGraph,
-) -> tuple[dict[tuple[str, str], str], frozenset[tuple[str, str]]]:
-    """Build (file_path, local_name) -> target_node_id from IMPORTS edges, and which of them are the last resort (below).
+) -> dict[tuple[str, str], str]:
+    """Build (file_path, local_name) -> target_node_id from IMPORTS edges.
 
     For 'from X import Y': local_name is Y (or alias if aliased).
     For 'import X.Y.Z as W': local_name is W.
     For 'import X.Y.Z': X, X.Y and X.Y.Z, bound to their packages and the module (see ``_module_bindings``).
 
-    A function's own (``deferred``) imports count in that function (``_OwnImports``). Elsewhere one is the last resort, for a name that
-    nothing else binds, a star import neither (``_Imports.imported``): Python would not find it either, unless the function declares it
-    ``global``. Two that bind one name to different targets are dropped as ambiguous.
+    A function's own (``deferred``) imports count in that function alone (``_OwnImports``).
     """
     index: dict[tuple[str, str], str] = {}
-    deferred: dict[tuple[str, str], str | None] = {}
     bound_at: dict[tuple[str, str], tuple[int, str]] = {}
     file_nodes = [n for n in graph.iter_nodes() if n.kind == NodeKind.FILE]
     files = {n.file_path: n.id for n in file_nodes}
@@ -1205,16 +1201,11 @@ def _build_import_name_index(
         source_parts = edge.source_id.rsplit(":", 2)
         for local_name, target in import_bindings(edge, files) if len(source_parts) == 3 else ():
             key = (source_parts[0], local_name)
-            if edge.metadata.get("deferred"):
-                prev = deferred.get(key, target)
-                deferred[key] = target if prev == target else None
-            else:  # the later statement binds the name; between branches none is picked (see _Ways)
+            if not edge.metadata.get("deferred"):  # the later statement binds the name; between branches none is picked (see _Ways)
                 at = (_import_line(lines, key, edge), target)
                 if at >= bound_at.get(key, at):
                     index[key], bound_at[key] = target, at
-    # ``from rich import print`` in one function changes no other's
-    last = {k: target for k, target in deferred.items() if target is not None and k not in index and not hasattr(builtins, k[1])}
-    return index | last, frozenset(last)
+    return index
 
 
 def import_edges(graph: KnowledgeGraph) -> Iterator[Edge]:
@@ -3387,6 +3378,11 @@ def _tuple_item(ann: str, index: int) -> str | None:
 _ATTR_NESTING = 8  # attribute types typed through other attributes' types, at most this deep
 
 
+def _taken_from(imp: Mapping[str, Any]) -> str:
+    """What an import record takes its names from, as written: ``a.b``, ``..m``."""
+    return "." * (imp.get("dot_count") or 0) + (imp.get("module_path") or "")
+
+
 class _ClassResolver:
     """Resolve type text to class node ids and look methods up through base classes."""
 
@@ -3397,15 +3393,13 @@ class _ClassResolver:
         same_file_index: dict[tuple[str, str], str],
         class_method_index: dict[tuple[str, str], str],
         repo_path: Path | None = None,
-        last_resort: frozenset[tuple[str, str]] = frozenset(),
     ) -> None:
         self.graph = graph
         self.ways = _Ways()
         self.imports = _Imports(import_name_index, {
             (n.file_path, name): found for n in graph.iter_nodes() if n.kind == NodeKind.FILE
             for name, found in ((n.metadata or {}).get("import_choices") or {}).items()}, self.ways, self._undecided, {
-            (n.file_path, n.name): n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT and (n.metadata or {}).get("imported")},
-            last_resort, lambda path, name: self._star_source(path, name) is not None)
+            (n.file_path, n.name): n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT and (n.metadata or {}).get("imported")})
         self.own_imports = _OwnImports(graph)
         self.same_file = same_file_index
         self.methods = class_method_index
@@ -3558,10 +3552,13 @@ class _ClassResolver:
                 return self.type_classes(text, file_path)
         return self._memo(self._type_cache, (ann, file_path), frozenset(), self._type_classes, ann, file_path, 0)
 
-    @contextmanager
-    def _read_from(self, file_path: str, line: int) -> Iterator[None]:
+    def _read_from(self, file_path: str, line: int) -> AbstractContextManager[None]:
         """Names are read as the function or class body that begins at ``line`` reads them, 0 for the module, whoever asks."""
-        outer, self.imports.own = self.imports.own, self.own_imports.at(file_path, line)
+        return self._read_with(self.own_imports.at(file_path, line))
+
+    @contextmanager
+    def _read_with(self, own: _Own) -> Iterator[None]:
+        outer, self.imports.own = self.imports.own, own
         try:
             yield
         finally:
@@ -3743,7 +3740,7 @@ class _ClassResolver:
         while origin is not None and origin not in seen:
             seen.add(origin)
             yield origin
-            origin = self._name_origin(*origin)
+            origin = self._name_origin(*origin) or self._origin_when_asked(*origin)
 
     def called_module_value(self, file_path: str, receiver: str) -> _Called | None:
         """``called_value`` of the module-level value ``receiver`` names in ``file_path``, found as ``imported_value`` does."""
@@ -3837,14 +3834,26 @@ class _ClassResolver:
         node = self.graph.get_node(f"{file_path}:{PurePosixPath(file_path).name}:File")
         imports = ((node.metadata or {}).get("py_imports") if node is not None else None) or ()
         chosen = self.imports.choice((file_path, name))
-        for imp, original in ((imp, imported_name(imp, name)) for imp in imports):
-            if chosen is not None and chosen["module"] != "." * (imp.get("dot_count") or 0) + (imp.get("module_path") or ""):
-                continue
-            module = self._import_target(file_path, imp.get("module_path")) if original is not None else None
-            if module is not None and original is not None:
-                return module, original
+        for imp in imports:
+            if chosen is None and imp.get("deferred"):
+                continue  # another function's own
+            if (chosen is None or chosen["module"] == _taken_from(imp)) and (origin := self._origin_of(file_path, imp, name)) is not None:
+                return origin
         source = self._star_source(file_path, name)
         return (source, name) if source is not None else None
+
+    def _origin_of(self, file_path: str, imp: Mapping[str, Any], name: str) -> tuple[str, str] | None:
+        """(module file, name there) of what one import of the file binds the name to."""
+        original = imported_name(imp, name)
+        module = self._import_target(file_path, imp.get("module_path")) if original is not None else None
+        return (module, original) if module is not None and original is not None else None
+
+    def _origin_when_asked(self, module_file: str, name: str) -> tuple[str, str] | None:
+        """(module file, name there) of a value that the module gives for a name that it lacks (``_given_when_asked``)."""
+        modules = {choice["module"] for choice in self._asked_for(module_file, name)}
+        late = [imp for imp in records(self.graph.get_node(f"{module_file}:{PurePosixPath(module_file).name}:File")) if imp.get("deferred")]
+        given = [origin for imp in late if _taken_from(imp) in modules and (origin := self._origin_of(module_file, imp, name)) is not None]
+        return self.ways.take([*dict.fromkeys(given), None], unsure=True) if given else None
 
     def _import_target(self, file_path: str, module_path: str | None) -> str | None:
         """The repository file an import of ``module_path`` in ``file_path`` resolved to (its module File edge)."""
@@ -4476,7 +4485,23 @@ class _ClassResolver:
         module_file = module_id.rsplit(":", 2)[0]
         self._note(module_file)
         found = _module_member(module_id, name, self.same_file, self.imports) or self.star_member(module_file, name)
-        return found or (self.constant(module_file, name) if module_id.endswith(f":{NodeKind.FILE}") else None)
+        if found is None and module_id.endswith(f":{NodeKind.FILE}"):
+            found = self.constant(module_file, name) or self._given_when_asked(module_file, name)
+        return found
+
+    def _given_when_asked(self, module_file: str, name: str) -> str | None:
+        """What the module gives for a name that it lacks. Possible, never certain: the name that it is asked for decides there."""
+        given = list(dict.fromkeys(choice["target"] for choice in self._asked_for(module_file, name) if choice["target"] is not None))
+        return self.ways.take([*given, None], unsure=True) if given else None
+
+    def _asked_for(self, module_file: str, name: str) -> list[ImportChoice]:
+        """What the module's own ``__getattr__`` (PEP 562), or a function of the file that this one calls, imports under the name."""
+        asked = self.graph.get_node(f"{module_file}:__getattr__:{NodeKind.FUNCTION}")
+        body = self._defs(module_file).get(asked.start_line or 0) if asked is not None else None
+        called = [n.child_by_field_name("function") for n in _scope_nodes(body, ("call",))] if body is not None else []
+        names = ["__getattr__", *sorted({name_text(f) for f in called if f is not None and f.type == "identifier"})] if body is not None else []
+        seen = [self.own_imports.seen_from(f"{module_file}:{each}:{NodeKind.FUNCTION}").names.get(name, ()) for each in names]
+        return [choice for choices in seen for choice in choices]
 
     def at_path(self, path: str) -> str | None:
         """The definition at a path, found as ``pkgutil.resolve_name`` finds it: the modules as far as there are any, or exactly
@@ -5035,11 +5060,12 @@ class _ClassResolver:
         """The class a base written on ``cls`` names: the one its scope sees (pipeline.class_scope), as heritage reads
         it, else what its text names in the file (``mod.C``, a type alias)."""
         name = base.split("[", 1)[0].strip()
-        if name.isidentifier():
-            seen = self.in_scope(cls, name, runs_in_order=True)
-            if seen is not None and seen.endswith(f":{NodeKind.CLASS}"):
-                return seen if seen != cls.id else None
-        return self.class_ref(base, cls.file_path)
+        with self._read_with(self.own_imports.seen_from(cls.id, inside=False)):
+            if name.isidentifier():
+                seen = self.in_scope(cls, name, runs_in_order=True)
+                if seen is not None and seen.endswith(f":{NodeKind.CLASS}"):
+                    return seen if seen != cls.id else None
+            return self.class_ref(base, cls.file_path)
 
     def in_scope(self, user: Node, name: str, *, runs_in_order: bool) -> str | None:
         """The node a bare name means where ``user`` is defined (pipeline.class_scope)."""
@@ -6157,8 +6183,9 @@ def _resolve_call(
         stats.scope_bound += 1
         stats.skipped += 1
         return None
-    # ... nor a name the calling file defines itself in a scope the parser does not extract
-    if simple and call.call_name in call.file_defs:
+    # ... nor a name the calling file defines itself in a scope the parser does not extract, or imports in another function
+    own = classes is not None and classes.own_imports.has(call.caller_file, call.call_name)
+    if simple and (call.call_name in call.file_defs or own):
         stats.scope_bound += 1
         stats.skipped += 1
         return None

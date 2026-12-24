@@ -89,7 +89,7 @@ def analyze_types(
                 _dotted_name(type_node.parent.parent.child_by_field_name("function")), node.file_path
             ):
                 continue
-            for target_id, confidence, at in _named(names, node, type_node):
+            for target_id, confidence, at in _named(names, node, type_node, inside=context in _IN_A_BODY):
                 if target_id != node.id:
                     links[target_id, context, at] = max(confidence, links.get((target_id, context, at), 0.0))
         for (target_id, context, at), confidence in links.items():
@@ -103,17 +103,18 @@ def analyze_types(
     return graph
 
 
-def _named(names: TypeNames, user: Node, type_node: SyntaxNode) -> Iterator[tuple[str, float, _At]]:
+def _named(names: TypeNames, user: Node, type_node: SyntaxNode, *, inside: bool) -> Iterator[tuple[str, float, _At]]:
     """What a type names where ``user`` writes it, and what is behind each variable in it: ``Order`` and ``Item`` for ``Reply | None`` after
-    ``Reply = Order | Item``. Each with the place of the name that leads there."""
+    ``Reply = Order | Item``. Each with the place of the name that leads there. ``inside``: its body writes it, no header."""
     for written, at in _names_written(type_node, functools.partial(names.wrapper, file_path=user.file_path)):
         followed: set[tuple[str, str]] = set()
         todo = [(user, written, True)]
         while todo:
             reader, name, sure = todo.pop(0)
-            found = names.resolve(name, reader)
+            here = inside and reader is user
+            found = names.resolve(name, reader, inside=here)
             if not found and "." in name:  # ``*args: P.args`` is written with ``P``
-                found = names.resolve(name.rpartition(".")[0], reader)
+                found = names.resolve(name.rpartition(".")[0], reader, inside=here)
             for target, confidence in found.items():
                 yield target, confidence if sure else min(confidence, MAY_RUN), at
             module, there, types, once = names.behind(name, reader.file_path) or ("", "", [], True)
@@ -132,6 +133,7 @@ _WRITE_TYPES = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, No
 #: A definition's names from the outside in, ``Order.send``, and whether it is a class: those of one name (``@overload``, one in each branch of
 #: an ``if``, a property and its setter) are one symbol of the graph. None for the file itself.
 _Place = tuple[str, bool] | None
+_IN_A_BODY = ("variable", "field", "cast")  # what is written there; a parameter and a result stand in a header
 _TYPED = (
     "(assignment type: (type) @variable) (function_definition return_type: (type) @return)"
     " (parameters [(typed_parameter type: (type) @param) (typed_default_parameter type: (type) @param)])"
