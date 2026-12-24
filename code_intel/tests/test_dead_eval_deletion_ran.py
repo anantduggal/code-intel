@@ -8,6 +8,8 @@ import pytest
 
 from eval.dead.deletion import ran_no_tests
 
+pytestmark = pytest.mark.measuring
+
 
 @pytest.mark.parametrize(
     "tail",

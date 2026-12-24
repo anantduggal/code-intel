@@ -16,6 +16,8 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.tests.shop_fixture import build_shop_repo
 
+pytestmark = pytest.mark.measuring
+
 _EVAL_DIR = Path(__file__).resolve().parents[2] / "eval" / "retrieval"
 
 

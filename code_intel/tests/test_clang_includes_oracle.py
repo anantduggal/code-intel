@@ -3,7 +3,11 @@ extra or missed. No compiler is needed."""
 
 from __future__ import annotations
 
+import pytest
+
 from eval.oracle.clang_includes import Grading, syntax_only
+
+pytestmark = pytest.mark.measuring
 
 
 def test_a_compile_command_checks_only_with_no_object_or_dependency_file() -> None:
