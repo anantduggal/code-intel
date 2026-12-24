@@ -43,6 +43,11 @@ def ref_error(repo_path: str, ref: str | None) -> CallToolResult | None:
     return None
 
 
+def text_of(reply: str | CallToolResult) -> str:
+    """The words of a reply, an error's too."""
+    return reply if isinstance(reply, str) else "\n".join(block.text for block in reply.content if isinstance(block, TextContent))
+
+
 def tool_error(status: Status, text: str, **data: Any) -> CallToolResult:
     """An error reply: ``text`` as its content, ``{"status": status.value, **data}`` as its structured content, ``isError``
     set."""

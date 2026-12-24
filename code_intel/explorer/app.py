@@ -40,6 +40,7 @@ from code_intel.explorer.outside_groups import outside_groups
 from code_intel.extras import MissingExtraError, has_module
 from code_intel.freshness.options import project_of
 from code_intel.freshness.revisions import graph_dir, is_a_copy, resolve_graph, state_of
+from code_intel.mcp.code import Source
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
     CONTEXT_DESCRIPTION,
@@ -47,7 +48,7 @@ from code_intel.mcp.descriptions import (
     IMPACT_DESCRIPTION,
     SEARCH_DESCRIPTION,
 )
-from code_intel.mcp.envelope import Status, ref_error, tool_error
+from code_intel.mcp.envelope import Status, ref_error, text_of, tool_error
 from code_intel.mcp.flagged import REVIEW_CONTEXT_DESCRIPTION, Flagged, load_review_context, review_context_reply
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphState
 from code_intel.mcp.resolve import Resolution, resolve_symbol
@@ -57,7 +58,7 @@ from code_intel.mcp.surface import REVIEW_TOOL, compact_tools, enabled_tools, pr
 from code_intel.mcp.surface import instructions as surface_instructions
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
 from code_intel.mcp.tools.callers import format_callers
-from code_intel.mcp.tools.context import format_context
+from code_intel.mcp.tools.context import about_each, format_context
 from code_intel.mcp.tools.coupling import format_coupling
 from code_intel.mcp.tools.cypher import _inject_limit, format_cypher, validate_read_query
 from code_intel.mcp.tools.dead_code import forbid_unknown_arguments, format_dead_code
@@ -215,6 +216,7 @@ def register_tools(
     embeddings_available = (embedding_index is not None and genai_client is not None) or local is not None
     search_engine: SearchEngine | None = None
     roots = load_source_roots(files, repo_path) if files else {}
+    source = Source(roots, files) if files else None
     if bm25_index is not None:
         semantic = local[0] if local is not None else None
         if embeddings_available and embedding_index is not None and cached_embed is not None:
@@ -371,12 +373,20 @@ def register_tools(
 
     @mcp.tool(description=CONTEXT_DESCRIPTION, structured_output=False)
     async def context(symbol: str, include: list[str] | None = None) -> str | CallToolResult:
-        r = _resolve(symbol)
+        whole, names = _resolve(symbol), [name for name in map(str.strip, symbol.split(",")) if name]
+        if whole.node_id is not None or whole.candidates or len(names) < 2:
+            return _about(whole, include)
+        found = {name: _resolve(name) for name in names}
+        if all(r.node_id is None for r in found.values()):
+            return tool_error(Status.NOT_FOUND, "\n\n".join(r.message for r in found.values()))
+        return about_each(list(found), lambda name, room: text_of(_about(found[name], include, room)), alone=include == ["code"])
+
+    def _about(r: Resolution, include: list[str] | None, code_room: int | None = None) -> str | CallToolResult:
         if r.node_id is None:
             return _unresolved(r)
         return marked(r.message + format_context(
-            r.node_id, graph, staleness_header, include_hints=False, include=include or ["callers", "callees"],
-            source_roots=roots,
+            r.node_id, graph, staleness_header, include_hints=False, include=include or ["code", "callers", "callees"], source=source,
+            code_room=code_room,
         ))
 
     @mcp.tool(description=IMPACT_DESCRIPTION, structured_output=False)
