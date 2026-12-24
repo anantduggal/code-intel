@@ -339,6 +339,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a type written in a function belongs to that function.** Where two functions each write a `struct Wr;` with an impl, as tests do, the second one's
+  methods were told dead, and a trait that it implements was credited to the first one's `Wr`. Names of types and traits written in a function, in an impl, a
+  signature or a field, are now looked up in the function, in those around it, then in the module.
 - **Rust: a type that a glob inside a function brings in is the one Rust means.** In `fn total() { use model::*; let p: Pt = load(); p.show() }`
   the call of `show` had no link, and where the module has a `Pt` of its own, it led to that one's `show`, which never runs there. A `use` in a
   function now holds in the block it is written in.
