@@ -1204,6 +1204,7 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A build and an update start sooner.** `code-intel build` loaded the libraries of the server and of the feature docs, too.
 - **Each part of the tests goes through the test folder once.** It is told by name which files are its own; pytest went through the
   whole folder again for each of them. Nothing changes in how code-intel behaves.
 - **An update looks at each file less often.** It compared the files with every graph that is kept, up to three, and then once more, and read
