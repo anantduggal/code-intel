@@ -339,12 +339,12 @@ def _add_nested_class(
 
 
 def _extract_decorators(decorated_node: Any) -> list[str]:
-    """Extract decorator strings from a decorated_definition node."""
+    """The text of each decorator of a decorated_definition node, without a comment behind it, which the parser takes to it."""
     decorators = []
     for child in decorated_node.children:
         if child.type == "decorator":
-            text = child.text.decode("utf-8", errors="replace")
-            decorators.append(text)
+            end = next((part.start_byte for part in child.children if part.type == "comment"), child.end_byte)
+            decorators.append(child.text[: end - child.start_byte].decode("utf-8", errors="replace").rstrip())
     return decorators
 
 
