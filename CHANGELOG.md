@@ -339,6 +339,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **After an edit in Python every line of a call is still there.** A function that makes an `Item` itself, and may make one through a
+  subclass (`self.item()`), has one link for both. After an edit elsewhere that link lost the first line, or kept the second when the
+  subclass no longer held an `Item`. It is what a fresh build says now.
 - **In a project with C++ and Python, the callers of a C++ override stay after an edit in Python.** Until now any edit of a Python file took
   them out of the graph, until the next full build: `code-intel callers` said that nobody calls the override.
   - Your next build builds the graph once in full, so what is missing today comes back.
