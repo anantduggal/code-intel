@@ -32,7 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.mcp.tools import impact
 
 logger = logging.getLogger(__name__)
@@ -76,7 +76,7 @@ def _truth(src: Path, symbols: list[tuple[str, str, str, int]]) -> dict[str, set
     return out
 
 
-def _predict(adapter: KuzuAdapter, nid: str, file_path: str, depth: int, arm: str) -> list[str]:
+def _predict(adapter: GraphStore, nid: str, file_path: str, depth: int, arm: str) -> list[str]:
     if arm == "calls_only":
         weights, members = impact.DEPENDENT_EDGE_WEIGHTS, impact._seed_members
         impact.DEPENDENT_EDGE_WEIGHTS, impact._seed_members = {"CALLS": 1.0}, (lambda *_a: [])
@@ -108,11 +108,11 @@ def main() -> None:
     args = ap.parse_args()
     src = Path(args.src).resolve()
 
-    adapter = KuzuAdapter(args.db)
+    adapter = GraphStore(args.db)
     adapter.init_db(read_only=True)
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.kind IN ['Class', 'Function'] AND n.is_test = false "
-        "RETURN n.id, n.name, n.file_path, n.start_line, n.kind ORDER BY n.id"
+        "SELECT n.id, n.name, n.file_path, n.start_line, n.kind FROM CodeNode n WHERE n.kind IN ('Class', 'Function') "
+        "AND n.is_test = false ORDER BY n.id"
     )
     symbols = [(r[0], r[1], r[2], r[3] or 1) for r in rows
                if not impact._is_test_path(r[2]) and r[2].endswith(".py")]

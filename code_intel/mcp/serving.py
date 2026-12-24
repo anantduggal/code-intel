@@ -2,7 +2,7 @@
 
 Scan the stored rows once per server, after the writer has deduplicated edges.
 This works with old revisions, adds no build step and never unpickles a checkout.
-Keep Cypher on the original connection. The revision owner retires the entire
+Other questions go to the store. The revision owner retires the entire
 server (including its indexes and any in-flight calls) on a swap.
 """
 
@@ -13,8 +13,8 @@ import math
 from collections.abc import Callable, Container, Iterable, Iterator
 from typing import Any, NamedTuple, TypeVar
 
-from code_intel.constants import CONSTRUCTOR_INIT
-from code_intel.db import KuzuAdapter
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT
+from code_intel.db import GraphStore
 from code_intel.dispatch import Dependent, HeldFits, StoredFits, called_through
 from code_intel.graph import places_at
 from code_intel.mcp.scope import SCOPE_VALUES, ScopeType
@@ -86,12 +86,12 @@ class _Adjacency:
 class ServingGraph:
     """Resolve IDs once and walk compact integer adjacency lists in either direction."""
 
-    def __init__(self, db: KuzuAdapter):
+    def __init__(self, db: GraphStore):
         import pyarrow.compute as pc
 
         self.impact_hubs = getattr(db, "impact_hubs", None)
         self.process_names = getattr(db, "process_names", None)
-        nodes = db.read_columns("MATCH (n:CodeNode) RETURN offset(id(n)), n.*")
+        nodes = db.symbol_table()
         offsets = nodes.column(0)
         self.columns = [_contiguous(col) for col in nodes.columns[1:]]
         # String to_numpy imports pandas on a cold server. Decode IDs directly.
@@ -99,10 +99,8 @@ class ServingGraph:
         self.index = {sid: i for i, sid in enumerate(self.ids)}
         self.rows: list[Row | _ImpactSymbol | None] = [None] * len(nodes)
         del nodes
-        edges = db.read_columns(
-            "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) RETURN offset(id(a)), offset(id(b)), r.type, r.confidence, r.metadata"
-        )
-        # Database offsets can have holes after deletes. Densify both endpoints
+        edges = db.link_table()
+        # The symbols' numbers can have holes after deletes. Densify both endpoints
         # against this scan rather than assuming scan order or allocating max(id).
         sources, targets = (pc.index_in(edges.column(i), value_set=offsets) for i in (0, 1))
         if sources.null_count or targets.null_count:
@@ -116,13 +114,16 @@ class ServingGraph:
         self.outgoing = _Adjacency(starts, ends, kinds, confidence, len(self.ids))
         self.incoming = _Adjacency(ends, starts, kinds, confidence, len(self.ids))
         built = db.query(
-            "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE a.kind = 'Class' AND r.type = 'CALLS' "
-            f"AND r.metadata CONTAINS '{CONSTRUCTOR_INIT}' RETURN a.id, b.id"
+            # CROSS JOIN: classes first, few of them; SQLite by itself reads every CALLS link of the graph
+            "SELECT a.id, b.id FROM CodeNode a CROSS JOIN Link r ON r.source = a.num JOIN CodeNode b ON b.num = r.target "
+            f"WHERE a.kind = 'Class' AND r.type = 'CALLS' AND instr(r.metadata, '{CONSTRUCTOR_INIT}') > 0"
         )
         self.constructs = {(a, b) for a, b in built}
-        links = db.query("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'IMPLEMENTS' RETURN a.id, b.id, r.confidence")
-        ends = sorted({i for link in links for i in link[:2]})
-        self.fits = HeldFits(StoredFits(db).marks(ends) if ends else {}, [(a, b, sure) for a, b, sure in links])
+        fits = (kinds == self.types.index("IMPLEMENTS")).nonzero()[0] if "IMPLEMENTS" in self.types else ()
+        links = [(self.ids[starts[i]], self.ids[ends[i]], None if math.isnan(confidence[i]) else float(confidence[i])) for i in fits]
+        methods = sorted({i for link in links for i in link[:2]})
+        marks, others = StoredFits(db).marked(methods) if methods else ({}, frozenset())
+        self.fits = HeldFits(marks, links, others)
 
     def _row(self, index: int) -> Row:
         # The starting symbol of a query may have been reached as a neighbour
@@ -181,19 +182,19 @@ class ServingGraph:
         ]
 
     def find_node(self, node_id: str):
-        """The node's row (``n.*``, as :meth:`KuzuAdapter.find_node` returns it), or None for an id the graph does not
+        """The node's row (``n.*``, as :meth:`GraphStore.find_node` returns it), or None for an id the graph does not
         have."""
         index = self.index.get(node_id)
         return self._row(index) if index is not None else None
 
     def named(self, name: str):
-        """The ids of the nodes named exactly ``name``, Files left out, sorted. Name resolution uses this
+        """The ids of the nodes named exactly ``name``, Files and `ASIDE_KINDS` left out, sorted. Name resolution uses this
         only when it has no symbol index: no search index was loaded, or neither symbols.json nor graph.pickle could be
         read."""
         import pyarrow.compute as pc
 
         matches = pc.indices_nonzero(pc.equal(self.columns[_NAME], name)).to_pylist()
-        return sorted(self.ids[i] for i in matches if self._row(i)[_KIND] != "File")
+        return sorted(self.ids[i] for i in matches if self._row(i)[_KIND] not in {"File", *ASIDE_KINDS})
 
     def processes(self, ids):
         """For each of ``ids`` that is a step of a process, the names of its processes: from the stored process-name map
@@ -238,12 +239,12 @@ class ServingGraph:
         return callers, callees, n_callers, n_callees
 
     def relations(self, sid, scope):
-        """The node's outgoing edges other than CALLS, grouped by edge type, the types in alphabetical order; scope as
+        """The node's outgoing edges other than CALLS and `ASIDE_EDGES`, grouped by edge type, the types in alphabetical order; scope as
         in :meth:`calls`. Each target is ``{id, name, kind, file_path, rel_type, metadata}``, with the target node's
         metadata; within a type, by path, known lines before unknown, line, then id."""
         result: dict[str, list] = {}
         for n, kind, *_ in sorted(self._edges(sid, self.outgoing, project=self._row), key=lambda x: (x[1], *_location(x[0]))):
-            if kind != "CALLS" and (scope not in SCOPE_VALUES or n[_REPO] == scope):
+            if kind != "CALLS" and kind not in ASIDE_EDGES and (scope not in SCOPE_VALUES or n[_REPO] == scope):
                 result.setdefault(kind, []).append(
                     {"id": n[0], "name": n[1], "kind": n[2], "file_path": n[3], "rel_type": kind, "metadata": n[METADATA]}
                 )
@@ -323,11 +324,11 @@ class ServingGraph:
         )
 
 
-def serving_graph(db: KuzuAdapter) -> ServingGraph | KuzuAdapter:
+def serving_graph(db: GraphStore) -> ServingGraph | GraphStore:
     """A :class:`ServingGraph` over a read-only database; else ``db`` itself. Embedded users may pass a writer and change
     it between calls. A projection that fails with RuntimeError, ValueError, KeyError or IndexError is logged, and
     ``db`` is returned."""
-    if not isinstance(db, KuzuAdapter) or db.read_only is not True:
+    if not isinstance(db, GraphStore) or db.read_only is not True:
         return db
     try:
         return ServingGraph(db)

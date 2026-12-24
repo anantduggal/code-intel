@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import subprocess
 import textwrap
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 import pytest
 from click.testing import CliRunner
@@ -16,7 +18,9 @@ from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph_diff import load_graph
 from code_intel.tests.graph_fixture import build_graph
-from pipeline.languages.ts_calls import TsCallTracer, _Walker
+from pipeline.languages.ts_calls import Module, TsCallTracer, _Walker
+from pipeline.ts_parser import replaces_require
+from pipeline.ts_scopes import var_names
 from pipeline.tsconfig import read_tsconfig, strip_jsonc
 
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
@@ -922,6 +926,75 @@ export function builtIn() { const xs: Array<A> = []; return xs[0].go() }
     assert {c: t for c, t in _calls(tmp_path, files, "two.ts").items() if "A.go" in t} == {"builtIn": {"A.go"}}
 
 
+def test_what_a_name_of_a_module_is_is_worked_out_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each use of a name asks."""
+    asked: Counter[tuple[str, str]] = Counter()
+    bound_by = TsCallTracer._bound_by
+
+    def counted(self: TsCallTracer, m: Module, name: str) -> tuple | None:
+        if m.path == "frontend/use.ts":
+            asked[m.path, name] += 1
+        return bound_by(self, m, name)
+
+    monkeypatch.setattr(TsCallTracer, "_bound_by", counted)
+    uses = "\n".join(f"export function f{n}(b: Box) {{ const x = new Box(); x.go(); b.go(); load().go() }}" for n in range(20))
+    found = _calls(
+        tmp_path,
+        {
+            "box.ts": "export class Box { go() {} }\nexport function load() { return new Box() }\n",
+            "all.ts": "export * from './box'\n",
+            "use.ts": f"import {{ Box, load }} from './all'\n{uses}\n",
+        },
+        "box.ts",
+    )
+    assert found["f7"] == {"Box", "Box.go", "load"}
+    assert asked and max(asked.values()) == 1, asked.most_common(3)
+
+
+@pytest.mark.parametrize(("search", "none"), [(var_names, set()), (replaces_require, False)])
+def test_a_file_without_the_word_is_not_searched_for_it(search: Callable[[Node], object], none: object) -> None:
+    class Unread:
+        text = b"let total = 1"
+
+        @property
+        def named_children(self) -> list[Node]:
+            raise AssertionError("searched")
+
+        children = named_children
+
+    assert search(cast("Node", Unread())) == none
+
+
+def test_a_loop_with_a_variable_of_the_same_name_assigns_nothing_to_that_of_the_file(tmp_path: Path) -> None:
+    files = {
+        "one.ts": "export function real() {}\nexport const go = real\nexport function all(xs: number[]) { for (const go of xs) { String(go) } }\n",
+        "use.ts": "import { go } from './one'\nexport function f() { go() }\n",
+    }
+    assert _calls(tmp_path / "a", files, "one.ts")["f"] == {"real"}
+    files["one.ts"] = files["one.ts"].replace("const go = real", "let go = real").replace("for (const go of", "for (go of")
+    assert "f" not in _calls(tmp_path / "b", files, "one.ts")
+
+
+@pytest.mark.parametrize(
+    ("again", "sure"),
+    [
+        ("x = new B()", False),
+        ("x ??= new B()", False),
+        ("[x] = [new B()]", False),
+        ("({ y: x } = { y: new B() })", False),
+        ("for (x of [new B()]) {}", False),
+        ("(() => { x = new B() })()", False),
+        ("for (const x of [new B()]) {}", True),
+        ("{ let x = new B(); x.go() }", True),
+        ("const o = { x: new B() }", True),
+    ],
+)
+def test_a_variable_keeps_its_first_type_only_while_nothing_else_is_assigned(tmp_path: Path, again: str, sure: bool) -> None:
+    text = f"{_TWO}export function f() {{ let x: A | B = new A(); {again}; return () => x.go() }}\n"
+    certain = _calls(tmp_path, {"one.ts": text}, "one.ts").get("f", set())
+    assert ("A.go" in certain) == sure, certain
+
+
 def test_a_file_with_its_own_require_loads_nothing_through_it(tmp_path: Path) -> None:
     own = {
         "declared.ts": "function require(name: string) { return { read: () => name } }",
@@ -1521,8 +1594,8 @@ export const written: Taker = { take(bill) { bill.send() } }
         ("part", "Box.pay"), ("part", "Box.run"), ("Part.run", "Box.run"),
     } <= calls  # fmt: skip
     assert [e for e in graph.iter_edges() if e.source_id.startswith("take.ts:") and e.target_id == "a.ts:Bill.send:Method"]
-    declared = {n.name: n for n in graph.iter_nodes() if n.id.split(":")[1] in ("Box.pay", "Box.make")}
-    assert declared["pay"].start_line == 2 and graph.get_node("a.ts:Box.size:Method") is None
+    declared = {n.name: n for n in graph.iter_nodes() if n.id.split(":")[1] in ("Box.pay", "Box.make", "Box.size")}
+    assert declared["pay"].start_line == 2 and (declared["size"].metadata or {})["accessor"] == "get"
     assert not [n.id for n in declared.values() if (n.metadata or {}).get("dead_status") == "dead"]
 
 
@@ -2205,3 +2278,73 @@ export function call() { return book.seal() }
     second["far.ts"] = 'import { f } from "./use"\nexport function far() { return f() }\n'
     calls = _calls(tmp_path / "second", second, "lib.ts")
     assert (calls["call"], calls["far"]) == ({"book.seal"}, {"book.seal"})
+
+
+def test_a_getter_runs_where_it_is_read_and_a_setter_where_it_is_written(tmp_path: Path) -> None:
+    files = {
+        "box.ts": """export function on_read() { return 1 }
+export function on_write() { return 2 }
+export function on_static() { return 3 }
+export class Box {
+  get size() { return on_read() }
+  set size(x: number) { on_write() }
+  static get size() { return on_static() }
+  own() { return this.size }
+  make() { return 1 }
+  static make() { return 2 }
+}
+export abstract class Shape { abstract get area(): number }
+""",
+        "use.ts": """import { Box, type Shape } from "./box"
+export function reads(b: Box) { return b.size ? [b.size] : 0 }
+export function writes(b: Box) { b.size = 1 }
+export function both(b: Box) { b.size += 1 }
+export function counts(b: Box) { b.size++ }
+export function by_list(b: Box) { [b.size] = [3] }
+export function by_key(b: Box) { ({ a: b.size } = { a: 4 }) }
+export function by_loop(b: Box) { for (b.size of [1, 2]) { } }
+export function of_class() { return Box.size }
+export function made(b: Box) { b.make() }
+export function made_by_class() { Box.make() }
+export function apart(b: Box) { const { size } = b; return size }
+export function apart_by_name({ size: n }: Box) { return n }
+export function apart_in_a_loop(all: Box[]) { for (const { size = 1 } of all) size }
+export function apart_in_a_callback(all: Box[]) { return all.map(({ size }) => size) }
+export function apart_again(b: Box, n: number) { ({ size: n } = b); return n }
+export function apart_by_a_text(b: Box) { const { "size": n } = b; return n }
+export function in_brackets(b: Box) { (b.size) = 3 }
+export function as_any(b: Box) { (b.size as any)++ }
+export function by_a_text(b: Box) { return b["size"] }
+export function by_a_text_written(b: Box) { b["size"] = 5 }
+export function by_any_name(b: Box, name: "size") { return b[name] }
+export function in_another({ first: { size } }: { first: Box }) { return size }
+export function in_another_with_less(s: { first?: Box }) { const { first: { size } = new Box() } = s; return size }
+export function in_a_list([{ size }]: Box[]) { return size }
+export function of_a_shape(s: Shape) { return s.area }
+""",
+    }
+    calls = _calls(tmp_path, files, "box.ts")
+    read, written, static = "Box.size", "Box.size#2", "Box.size#3"
+    assert calls == {
+        read: {"on_read"}, written: {"on_write"}, static: {"on_static"}, "Box.own": {read}, "reads": {read}, "writes": {written},
+        "both": {read, written}, "counts": {read, written}, "by_list": {written}, "by_key": {written}, "by_loop": {written},
+        "of_class": {static}, "made": {"Box.make"}, "made_by_class": {"Box.make#2"}, "of_a_shape": {"Shape.area"},
+        "apart": {read}, "apart_by_name": {read}, "apart_in_a_loop": {read}, "apart_in_a_callback": {read}, "apart_again": {read},
+        "apart_by_a_text": {read}, "in_brackets": {written}, "as_any": {read, written}, "by_a_text": {read}, "by_a_text_written": {written},
+        "in_another": {read}, "in_another_with_less": {"Box", read}, "in_a_list": {read},
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize("asks", ["interface HasTotal { total: number }", "interface HasTotal { readonly total: number }", "abstract class HasTotal { total = 0 }"])
+def test_a_getter_that_stands_for_a_declared_field_is_as_alive_as_its_class(tmp_path: Path, asks: str) -> None:
+    kind = "extends" if "class" in asks else "implements"
+    code = f"""{asks}
+class Bill {kind} HasTotal {{ get total() {{ return 1 }} get other() {{ return 2 }} }}
+class Unused {kind} HasTotal {{ get total() {{ return 3 }} }}
+function show(h: HasTotal) {{ return h.total }}
+show(new Bill())
+"""
+    graph = build_graph(tmp_path, {"a.ts": code})
+    assert {n.id.split(":")[1] for n in graph.iter_nodes() if (n.metadata or {}).get("dead_status") in ("dead", "suspected")} == {
+        "Bill.other", "Unused", "Unused.total",
+    }  # fmt: skip

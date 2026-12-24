@@ -60,7 +60,12 @@ class TypeNames:
                 return self._external(text)
             return None if found.endswith(f":{NodeKind.FILE}") else found
 
-        found, unsure = self._classes.ways.answers(target)
+        imports = self._classes.imports
+        outer, imports.own = imports.own, self._classes.own_imports.seen_from(user.id, inside=False)
+        try:
+            found, unsure = self._classes.ways.answers(target)
+        finally:
+            imports.own = outer
         return {node_id: MAY_RUN if unsure else 1.0 for node_id in found if node_id is not None}
 
     def wrapper(self, text: str, file_path: str) -> str | None:

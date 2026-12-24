@@ -155,7 +155,10 @@ def _fact(tool: str, section: str, subject: str, who: str, row: str) -> str:
     if section == "definition":
         return f"{who} is where {s} is defined."
     if section == "callers":
-        return f"{who} calls {s}."
+        method = re.search(r", calls (`.+)$", row)  # of a class one of its methods
+        return f"{who} calls {method[1] if method else s}."
+    if section == "references":
+        return f"{who} refers to {s} without a call."
     if section == "callees":
         if tool == "impact" or depth:
             return f"{s} reaches {who} through its calls" + (f", {depth[1]} call(s) away" if depth else "") + "."
@@ -231,6 +234,9 @@ def reply_places(call: Call) -> list[Place]:
             m = _BRACKET.search(line) or _PAREN.search(line)
             if m:  # a heading that names the symbol asked about: its own place
                 add(m["path"], int(m["line"]), _end(m), _who(subject, "", m["path"], int(m["line"])), line, "definition")
+            continue
+        if tool == "callers" and re.match(r"\d+ refers? to it in other ways", line):
+            section = "references"
             continue
         label = _RELAY_LABEL.match(line.strip())
         if label:

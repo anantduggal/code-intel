@@ -2,7 +2,7 @@
 
 A review compares two graphs: the code before the change and the code after it. Each side is built in memory
 from the files of one tree, with the stages a review reads (symbols, imports, calls, heritage, types, entry
-points, dead code) and without the slow, repo-global ones (communities, processes, coupling, KuzuDB, search
+points, dead code) and without the slow, repo-global ones (communities, processes, coupling, the database, search
 indexes). A ref is read with ``git archive`` into a scratch folder, so the working tree is never touched; the
 folder goes when the review ends, also when it is stopped (:mod:`code_intel.review.scratch`).
 
@@ -77,7 +77,8 @@ def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin:
     plain = ["-c", "core.hooksPath=/dev/null", *PLAIN_SETTINGS.get(args[0], ()), args[0], *PLAIN_GIT.get(args[0], ())]
     try:
         res = subprocess.run(["git", *plain, *args[1:]], cwd=repo, capture_output=True, check=False, text=not binary,
-                             errors=None if binary else "replace", input=stdin, timeout=timeout, env=os.environ | dict(env) if env else None)
+                             errors=None if binary else "replace", input=stdin.encode() if binary and stdin is not None else stdin, timeout=timeout,
+                             env=os.environ | dict(env) if env else None)
     except subprocess.TimeoutExpired:
         raise GitTooSlow(args[0], timeout) from None
     if check and res.returncode not in ok:

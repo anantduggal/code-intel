@@ -11,31 +11,16 @@
     "replay": "node scripts/replay.mjs"
   },
   "dependencies": {
-    "@fontsource/inter": "^5.2.5",
     "@fontsource/jetbrains-mono": "^5.2.5",
-    "@react-three/drei": "^10.7.0",
-    "@react-three/fiber": "^9.5.0",
-    "@react-three/postprocessing": "^3.0.4",
-    "class-variance-authority": "^0.7.1",
-    "clsx": "^2.1.1",
-    "d3-force-3d": "^3.0.5",
-    "lucide-react": "^0.511.0",
-    "postprocessing": "^6.38.0",
-    "radix-ui": "^1.4.2",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0",
-    "tailwind-merge": "^3.3.0",
-    "three": "~0.183.0"
+    "react-dom": "^19.1.0"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.2.0",
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
-    "@types/three": "~0.183.0",
     "@vitejs/plugin-react": "^4.5.0",
     "esbuild": "0.25.12",
-    "tailwindcss": "^4.1.0",
     "typescript": "~5.8.3",
     "vite": "^6.4.0"
   }

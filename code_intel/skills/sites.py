@@ -23,9 +23,11 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
+from code_intel.constants import ASIDE_KINDS
+from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import places_at
 from code_intel.mcp.formatting import doubtful_lines
@@ -34,9 +36,6 @@ from code_intel.skills.source import Match, Shape, SourceView, Span, innermost, 
 from pipeline.dead_code import is_test_path
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import all_extensions
-
-if TYPE_CHECKING:
-    from code_intel.db import KuzuAdapter
 
 #: Edge types that make the source depend on the target, as ``callers`` reads them.
 DEPENDENT_EDGES = tuple(DEPENDENT_EDGE_WEIGHTS)
@@ -121,7 +120,7 @@ class Target:
     qualified_name: str = ""
 
     @classmethod
-    def lookup(cls, adapter: KuzuAdapter, node_id: str) -> Target:
+    def lookup(cls, adapter: GraphStore, node_id: str) -> Target:
         """The graph node ``node_id``, or for ``name:<word>`` a bare word to search for."""
         if node_id.startswith(NAME_MODE_PREFIX):
             return cls(id="", name=node_id.removeprefix(NAME_MODE_PREFIX), kind="name")
@@ -219,7 +218,7 @@ class Sites:
 
 
 def find_sites(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     node_id: str,
     root: Path,
     aliases: Sequence[str] = (),
@@ -306,12 +305,12 @@ class _Edges:
     certain: set[tuple[str, int]]  # (file, call line) where a call surely reaches the target
 
     @classmethod
-    def load(cls, adapter: KuzuAdapter, target: Target, names: list[str], mounts: Mounts) -> _Edges:
+    def load(cls, adapter: GraphStore, target: Target, names: list[str], mounts: Mounts) -> _Edges:
         """One query: every dependent edge into the target or into a symbol named like it, keyed by the caller's file
         under the searched root."""
         rows = adapter.query(
-            "MATCH (c:CodeNode)-[r:CodeRelation]->(t:CodeNode) WHERE (t.name IN $names OR t.id = $id) AND r.type IN $types "
-            "RETURN c.id, c.file_path, r.metadata, r.confidence, r.type, t.id, c.is_test",
+            f"SELECT a.id, a.file_path, r.metadata, r.confidence, r.type, b.id, a.is_test FROM {LINKS} "
+            f"WHERE (b.name {among('names')} OR b.id = :id) AND r.type {among('types')} ORDER BY a.id, r.type",
             {"names": names or [target.name], "id": target.id, "types": list(DEPENDENT_EDGES)},
         )
         edges = cls(target.id, defaultdict(set), defaultdict(lambda: defaultdict(set)), {}, set())
@@ -378,7 +377,7 @@ class _File:
     graph_spans: list[Span]  # the graph's defs in this file
 
     @classmethod
-    def open(cls, adapter: KuzuAdapter, root: Path, path: str, graph_path: str | None) -> _File:
+    def open(cls, adapter: GraphStore, root: Path, path: str, graph_path: str | None) -> _File:
         """Read the file and, when the graph parsed it (as ``graph_path``), the graph's defs in it."""
         spans = _graph_spans(adapter, graph_path) if graph_path else []
         def_starts: dict[int, set[str]] = defaultdict(set)
@@ -465,18 +464,18 @@ def _is_code(path: str) -> bool:
     return os.path.splitext(path)[1] in _parsed_extensions()
 
 
-def _graph_files(adapter: KuzuAdapter, mounts: Mounts) -> dict[str, str]:
+def _graph_files(adapter: GraphStore, mounts: Mounts) -> dict[str, str]:
     """Source files the graph parsed, path under the searched root -> path in the graph: a File node in a parsed
     language (a YAML or Markdown file can have a File node too, but no symbols or edges, so its hits are text)."""
-    rows = adapter.query("MATCH (n:CodeNode) WHERE n.kind = 'File' RETURN n.file_path")
+    rows = adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")
     return {mounts.to_text(r[0]): r[0] for r in rows if r[0] and _is_code(r[0])}
 
 
-def _graph_spans(adapter: KuzuAdapter, path: str) -> list[Span]:
+def _graph_spans(adapter: GraphStore, path: str) -> list[Span]:
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.file_path = $f AND n.start_line IS NOT NULL AND n.end_line IS NOT NULL "
-        "AND n.kind <> 'File' RETURN n.start_line, n.end_line, n.id",
-        {"f": path},
+        "SELECT start_line, end_line, id FROM CodeNode WHERE file_path = :f AND start_line IS NOT NULL AND end_line IS NOT NULL "
+        f"AND kind NOT {among('left_out')} ORDER BY id",
+        {"f": path, "left_out": ["File", *(kind.value for kind in ASIDE_KINDS)]},
     )
     return [Span(int(r[0]), int(r[1]), r[2]) for r in rows]
 

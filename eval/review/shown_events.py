@@ -110,7 +110,20 @@ LINE_BYTES = 160
 TO_END = 10**9
 #: The tools of code-intel's MCP server and of the review's graph tools (a Codex ``tool_call`` of one of these is one).
 CODE_INTEL_TOOLS = frozenset(
-    {"search", "query", "callers", "context", "impact", "review_context", "detect_changes", "diff_impact", "coupling", "why", "cypher"}
+    {
+        "search",
+        "query",
+        "callers",
+        "context",
+        "impact",
+        "review_context",
+        "detect_changes",
+        "diff_impact",
+        "coupling",
+        "why",
+        "cypher",
+        "sql",
+    }
 )
 #: The event types that put something in front of the model.
 TOOL_EVENTS = frozenset({"command_execution", "mcp_tool_call", "tool_call"})

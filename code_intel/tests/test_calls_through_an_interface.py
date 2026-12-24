@@ -6,11 +6,12 @@ fits. The two together answer "who may run this" (``code_intel/dispatch.py``).""
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
 from code_intel.advanced import trace as trace_module
-from code_intel.advanced.graphview import KuzuView, MemoryView
+from code_intel.advanced.graphview import MemoryView, StoreView
 from code_intel.advanced.resolve import node_infos
 from code_intel.advanced.tests_for import dependents
 from code_intel.advanced.trace import find_paths, format_trace, trace
@@ -18,8 +19,8 @@ from code_intel.cli_graph.queries import callers_data, impact_data, where_data
 from code_intel.cli_graph.render import Out, render_callers, render_impact
 from code_intel.cli_graph.resolve import caller_counts
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
-from code_intel.dispatch import HeldFits, called_through, may_run
+from code_intel.db import GraphStore
+from code_intel.dispatch import HeldFits, StoredFits, called_through, may_run
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.hubs import load_hubs, save_hubs
 from code_intel.mcp.serving import ServingGraph
@@ -71,19 +72,19 @@ def _graph(marks: dict[str, str] = MARKS) -> KnowledgeGraph:
 
 
 @pytest.fixture(scope="module")
-def db(tmp_path_factory: pytest.TempPathFactory) -> Iterator[KuzuAdapter]:
-    with KuzuAdapter(tmp_path_factory.mktemp("graph") / "graph.db") as adapter:
+def db(tmp_path_factory: pytest.TempPathFactory) -> Iterator[GraphStore]:
+    with GraphStore(tmp_path_factory.mktemp("graph") / "graph.db") as adapter:
         adapter.init_db()
         adapter.bulk_load(_graph())
         yield adapter
 
 
 @pytest.fixture(scope="module", params=["database", "server"])
-def store(db: KuzuAdapter, request: pytest.FixtureRequest) -> KuzuAdapter | ServingGraph:
+def store(db: GraphStore, request: pytest.FixtureRequest) -> GraphStore | ServingGraph:
     return db if request.param == "database" else ServingGraph(db)
 
 
-def _callers(store: KuzuAdapter | ServingGraph, *ids: str) -> dict[tuple[str, str], tuple[float, str | None]]:
+def _callers(store: GraphStore | ServingGraph, *ids: str) -> dict[tuple[str, str], tuple[float, str | None]]:
     found: dict[tuple[str, str], tuple[float, str | None]] = {}
     for row in _batch_query_callers(store, list(ids)):
         key, new = (row["id"], row["target_id"]), (row["confidence"], row.get("through"))
@@ -181,7 +182,7 @@ def test_what_only_a_possible_callee_calls_is_only_possible(tmp_path):
         graph.add_node(Node(f"d.go:{name}:Function", name, NodeKind.FUNCTION, "d.go", start_line=1))
         graph.add_edge(Edge(DISK, f"d.go:{name}:Function", EdgeType.CALLS, 0.9))
     graph.add_edge(Edge(LOAD, "d.go:turn:Function", EdgeType.CALLS, 0.9))
-    with KuzuAdapter(tmp_path / "graph.db") as adapter:
+    with GraphStore(tmp_path / "graph.db") as adapter:
         adapter.init_db()
         adapter.bulk_load(graph)
         found = {c["name"]: c["possible"] for c in callees_by_depth(adapter, NAMED, 2) if c["depth"] == 2}
@@ -229,7 +230,7 @@ def test_of_equally_sure_calls_a_path_names_the_first_in_the_file(tmp_path, firs
     graph.add_node(Node(twice, "Twice", NodeKind.FUNCTION, "c.go", start_line=1))
     for asked, line in ((first, 3), (later, 9)):
         graph.add_edge(Edge(twice, asked, EdgeType.CALLS, 0.8, {"call_line": line}))
-    with KuzuAdapter(tmp_path / "graph.db") as adapter:
+    with GraphStore(tmp_path / "graph.db") as adapter:
         adapter.init_db()
         adapter.bulk_load(graph)
         paths, _, _ = find_paths(adapter, {twice}, {DISK})
@@ -239,7 +240,7 @@ def test_of_equally_sure_calls_a_path_names_the_first_in_the_file(tmp_path, firs
 
 def test_test_selection_reads_the_same_links_from_a_graph_in_memory(db):
     ids, kinds = [DISK, TAPE, LOG, LOAD], {}
-    views = KuzuView(db), MemoryView(_graph())
+    views = StoreView(db), MemoryView(_graph())
     direct = [set(view.reverse_edges(ids, ("CALLS",), kinds)) for view in views]
     assert direct[0] == direct[1] and not any(info.through for _, _, info in direct[0])
     (steps, run), (in_memory, run_in_memory) = (view.calls_through(ids, kinds) for view in views)
@@ -262,7 +263,7 @@ def test_a_stored_answer_is_the_live_one(db, tmp_path):
 
 
 def test_an_implements_link_without_the_mark_is_only_what_it_says(tmp_path):
-    with KuzuAdapter(tmp_path / "graph.db") as adapter:
+    with GraphStore(tmp_path / "graph.db") as adapter:
         adapter.init_db()
         adapter.bulk_load(_graph(marks={}))
         assert _callers(adapter, TAPE) == {} == _callers(ServingGraph(adapter), TAPE)
@@ -271,8 +272,8 @@ def test_an_implements_link_without_the_mark_is_only_what_it_says(tmp_path):
 
 def test_many_calls_and_many_types_cost_one_query_each(db, monkeypatch):
     asked: list[str] = []
-    query = KuzuAdapter.query
-    monkeypatch.setattr(KuzuAdapter, "query", lambda self, text, *rest: asked.append(text) or query(self, text, *rest))
+    query = GraphStore.query
+    monkeypatch.setattr(GraphStore, "query", lambda self, text, *rest: asked.append(text) or query(self, text, *rest))
     _batch_query_callers(db, [TAPE])
     several = len(asked)
     _batch_query_callers(db, [TAPE, DISK, LOG, NAMED])
@@ -304,8 +305,8 @@ def generated() -> KnowledgeGraph:
 
 
 @pytest.fixture(scope="module")
-def generated_db(generated, tmp_path_factory) -> Iterator[KuzuAdapter]:
-    with KuzuAdapter(tmp_path_factory.mktemp("generated") / "graph.db") as adapter:
+def generated_db(generated, tmp_path_factory) -> Iterator[GraphStore]:
+    with GraphStore(tmp_path_factory.mktemp("generated") / "graph.db") as adapter:
         adapter.init_db()
         adapter.bulk_load(generated)
         yield adapter
@@ -326,7 +327,7 @@ def test_impact_makes_no_row_for_each_caller_of_each_method(generated, generated
 def test_searches_make_no_step_for_each_caller_of_each_method(generated, generated_db, monkeypatch):
     steps = []
     monkeypatch.setattr(trace_module, "EdgeInfo", lambda *a, make=trace_module.EdgeInfo: steps.append(a) or make(*a))
-    for view in (KuzuView(generated_db), MemoryView(generated)):
+    for view in (StoreView(generated_db), MemoryView(generated)):
         assert set(dependents(view, {_fits(0)}, 3)) == {_fits(i) for i in range(1, MANY)}
     paths, _, _ = find_paths(generated_db, {_fits(1)}, {_fits(2)}, max_paths=3)
     assert paths[0][0] == [_fits(1), _fits(2)] and len(paths) == 3
@@ -351,11 +352,15 @@ def test_a_repository_of_a_workspace_keeps_its_interfaces():
 # two fit, of which each link says that it is the only one (``Pair``).
 KEEP, SHIP, SEND = "s.go:Vault.keep:Method", "s.go:Port.Ship:Method", "s.go:Pair.send:Method"
 BOX, BOAT, FAX, WIRE = "s.go:Box.keep:Method", "s.go:Boat.Ship:Method", "s.go:Fax.send:Method", "s.go:Wire.send:Method"
+# A Rust trait: the link of its one known impl is sure, for a changed trait breaks it, and yet others can fit.
+FLAG, THREADS = "s.rs:Flag.name:Method", "s.rs:Threads.name:Method"
 SURE_LINKS = [
     (BOX, KEEP, EdgeType.IMPLEMENTS, 1.0),
     (BOAT, SHIP, EdgeType.IMPLEMENTS, 0.6),
     (FAX, SEND, EdgeType.IMPLEMENTS, 1.0),
     (WIRE, SEND, EdgeType.IMPLEMENTS, 1.0),
+    (THREADS, FLAG, EdgeType.IMPLEMENTS, 1.0),
+    ("s.rs:list:Function", FLAG, EdgeType.CALLS, 1.0),
     ("s.go:Close:Function", KEEP, EdgeType.CALLS, 1.0),
     ("s.go:Guess:Function", KEEP, EdgeType.CALLS, 0.5),
     ("s.go:Sail:Function", SHIP, EdgeType.CALLS, 1.0),
@@ -368,7 +373,13 @@ def _sure_graph() -> KnowledgeGraph:
     graph = KnowledgeGraph()
     for line, node_id in enumerate(dict.fromkeys(i for link in SURE_LINKS for i in link[:2]), 1):
         path, name, kind = node_id.split(":")
-        mark = {"dispatches": node_id} if node_id in (KEEP, SHIP, SEND) else None
+        mark = (
+            {"dispatches": node_id}
+            if node_id in (KEEP, SHIP, SEND)
+            else {"dispatches": node_id, "dispatches_open": True}
+            if node_id == FLAG
+            else None
+        )
         graph.add_node(Node(node_id, name.rsplit(".", 1)[-1], NodeKind(kind), path, start_line=line, metadata=mark))
     for link in SURE_LINKS:
         graph.add_edge(Edge(*link))
@@ -376,16 +387,35 @@ def _sure_graph() -> KnowledgeGraph:
 
 
 @pytest.fixture(scope="module")
-def sure_db(tmp_path_factory: pytest.TempPathFactory) -> Iterator[KuzuAdapter]:
-    with KuzuAdapter(tmp_path_factory.mktemp("sure") / "graph.db") as adapter:
+def sure_db(tmp_path_factory: pytest.TempPathFactory) -> Iterator[GraphStore]:
+    with GraphStore(tmp_path_factory.mktemp("sure") / "graph.db") as adapter:
         adapter.init_db()
         adapter.bulk_load(_sure_graph())
         yield adapter
 
 
 @pytest.fixture(params=["database", "server"])
-def sure(sure_db: KuzuAdapter, request: pytest.FixtureRequest) -> KuzuAdapter | ServingGraph:
+def sure(sure_db: GraphStore, request: pytest.FixtureRequest) -> GraphStore | ServingGraph:
     return sure_db if request.param == "database" else ServingGraph(sure_db)
+
+
+def test_a_method_that_is_replaced_itself_still_runs(tmp_path: Path) -> None:
+    """``class Late extends Send``, ``class Send implements Job``, each with the method: a call of the interface's runs either."""
+    job, send, late = (f"a.ts:{name}.run:Method" for name in ("Job", "Send", "Late"))
+    graph = KnowledgeGraph()
+    for line, node_id in enumerate((job, send, late), 1):
+        mark = {"dispatches": node_id} if node_id != late else None
+        graph.add_node(Node(node_id, "run", NodeKind.METHOD, "a.ts", start_line=line, metadata=mark))
+    for link in ((send, job), (late, job), (late, send)):
+        graph.add_edge(Edge(*link, EdgeType.IMPLEMENTS, 0.9))
+    with GraphStore(tmp_path / "graph.db") as db:
+        db.init_db()
+        db.bulk_load(graph)
+        for fits in (StoredFits(db), HeldFits.of(graph)):
+            run, sure = may_run([job, send, late], fits)
+            assert {method: sorted(found) for method, found in run.items()} == {job: [late, send], send: [late]}
+            assert set(sure.values()) == {MAY_RUN}
+            assert called_through([send], fits) == {job: [send]}
 
 
 def test_the_only_one_that_can_fit_is_run_for_sure(sure):
@@ -396,10 +426,26 @@ def test_the_only_one_that_can_fit_is_run_for_sure(sure):
     assert [line for line in format_callers(BOX, sure).splitlines() if "Close" in line and "possible" in line] == []
 
 
-@pytest.mark.parametrize(("method", "caller"), [(BOAT, "s.go:Sail:Function"), (FAX, "s.go:Call:Function"), (WIRE, "s.go:Call:Function")])
+@pytest.mark.parametrize(
+    ("method", "caller"),
+    [(BOAT, "s.go:Sail:Function"), (FAX, "s.go:Call:Function"), (WIRE, "s.go:Call:Function"), (THREADS, "s.rs:list:Function")],
+)
 def test_one_that_need_not_be_the_only_one_is_possible(sure, method, caller):
     assert [found[0] for (who, _), found in _callers(sure, method).items() if who == caller] == [MAY_RUN]
     assert "(possible, through " in format_callers(method, sure)
+
+
+def test_a_changed_trait_breaks_its_one_impl_for_sure(sure):
+    assert _callers(sure, FLAG)[THREADS, FLAG] == (1.0, None)
+
+
+def test_each_store_of_one_graph_is_as_sure(sure_db):
+    marked = [FLAG, KEEP, SHIP, SEND]
+    stores = {"database": StoredFits(sure_db), "server": ServingGraph(sure_db).fits, "memory": HeldFits.of(_sure_graph())}
+    for name, fits in stores.items():
+        run, sure = may_run(marked, fits)
+        assert run == {FLAG: [THREADS], KEEP: [BOX], SHIP: [BOAT], SEND: [FAX, WIRE]}, name
+        assert sure == {FLAG: MAY_RUN, KEEP: 1.0, SHIP: MAY_RUN, SEND: MAY_RUN}, name
 
 
 def test_what_a_call_runs_for_sure_is_a_callee(sure):
@@ -414,6 +460,6 @@ def test_a_path_through_the_only_one_is_sure(sure_db):
     for source, target, confidence in (("Close", BOX, 1.0), ("Sail", BOAT, MAY_RUN), ("Call", FAX, MAY_RUN)):
         paths, _, _ = find_paths(sure_db, {f"s.go:{source}:Function"}, {target})
         assert [edge.confidence for edge in paths[0][1]] == [confidence]
-    for view in (KuzuView(sure_db), MemoryView(_sure_graph())):
+    for view in (StoreView(sure_db), MemoryView(_sure_graph())):
         links, _run = view.calls_through([BOX], {})
         assert sorted(info.confidence for _, _, info in links) == [0.5, 1.0]

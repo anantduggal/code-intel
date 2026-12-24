@@ -14,7 +14,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.pr.diff import DiffError
 from code_intel.pr.markdown import MARKER
 from code_intel.pr.report import build_report
@@ -164,7 +164,7 @@ def test_prepush_compares_the_branch_with_main(shop):
 def _report(tmp_path, base: dict[str, str], head: Mapping[str, str | None], *, pickled: bytes | bool = False) -> dict:
     """The report for one commit that turns *base* into *head* (None: the file is deleted), from a graph built at the
     head. ``pickled``: also write the graph's ``graph.pickle`` beside the database (True), or these bytes there."""
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.graph import KnowledgeGraph
     from code_intel.pr.report import build_report
     from code_intel.tests.graph_fixture import build_python_graph, write_repo
@@ -180,7 +180,7 @@ def _report(tmp_path, base: dict[str, str], head: Mapping[str, str | None], *, p
     g(root, "commit", "-q", "-am", "head")
     store = tmp_path / "graph"
     store.mkdir(parents=True)
-    a = KuzuAdapter(store / "graph.db")
+    a = GraphStore(store / "graph.db")
     a.init_db()
     a.bulk_load(graph)
     if pickled is True:
@@ -226,7 +226,7 @@ def test_a_caller_edited_only_in_a_comment_is_not_outside_the_diff(tmp_path):
 
 def test_the_diff_of_one_commit_can_be_named_as_git_names_it(tmp_path):
     report = _report(tmp_path, PRICING, {**PRICING, **PRICE_CHANGED})
-    adapter = KuzuAdapter(tmp_path / "graph" / "graph.db")
+    adapter = GraphStore(tmp_path / "graph" / "graph.db")
     adapter.init_db(read_only=True)
     for spec in ("HEAD^!", "HEAD^-"):
         same = build_report(adapter, str(tmp_path / "repo"), spec)
@@ -235,7 +235,7 @@ def test_the_diff_of_one_commit_can_be_named_as_git_names_it(tmp_path):
 
 def test_a_spec_that_names_no_two_sides_is_refused_with_a_message(tmp_path):
     _report(tmp_path, PRICING, {**PRICING, **PRICE_CHANGED})
-    adapter = KuzuAdapter(tmp_path / "graph" / "graph.db")
+    adapter = GraphStore(tmp_path / "graph" / "graph.db")
     adapter.init_db(read_only=True)
     with pytest.raises(DiffError, match="unknown git ref"):
         build_report(adapter, str(tmp_path / "repo"), "HEAD^@")

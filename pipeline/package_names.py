@@ -15,14 +15,18 @@ from __future__ import annotations
 
 import ast
 import configparser
+import fnmatch
 import functools
+import glob
+import posixpath
 import re
 import shlex
 import stat
 import tomllib
 from collections.abc import Iterable, Iterator
+from itertools import chain
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 from pipeline import repo_files
 
@@ -47,6 +51,13 @@ def _project_dirs(repo_path: Path, paths: list[str]) -> list[Path]:
     return [repo_path / d if d else repo_path for d in sorted(dirs)]
 
 
+def tests_say_the_same(repo_path: Path, reads: repo_files.RepoReads) -> bool:
+    """Whether the settings for pytest name the same tests as when *reads* was noted. A file that comes or goes can change that with
+    no edit of them: the first one, or the last, in a place of ``testpaths``."""
+    folders = ProjectFolders(repo_path)
+    return all(folders.read_tests(project) == found for project, found in reads.python_tests.items())
+
+
 class ProjectFolders:
     """The folders that the repository's projects install their packages from."""
 
@@ -57,6 +68,7 @@ class ProjectFolders:
         self._repo = repo_path
         self._around: dict[str, str] = {}
         self._named = functools.cache(self._read_named)
+        self._tests = functools.cache(self._note_tests)
 
     def around(self, path: str) -> str:
         """The nearest folder above ``path`` that is a project; the top of the repository is one."""
@@ -103,7 +115,7 @@ class ProjectFolders:
             _str(table(tools, "uv", "build-backend").get("module-root")),
             _str(table(tools, "maturin").get("python-source")),
             _SEPARATORS.split(cfg.get("options.packages.find", "where", fallback="").strip())[0],
-            *self._pytest_folders(at, tools, cfg),
+            *(self._pytest_setting(at, tools, cfg, "pythonpath") or ()),
         ]
         placed = [
             *table(setuptools, "package-dir").items(),
@@ -122,21 +134,115 @@ class ProjectFolders:
         found = {_placed("", folder) for folder in folders} | {_placed(_str(name), _str(folder)) for name, folder in placed}
         return frozenset(found - {""})
 
-    def _pytest_folders(self, at: Path, tools: dict[str, Any], cfg: configparser.ConfigParser) -> list[str]:
-        """What pytest's ``pythonpath`` holds, from the first file that has settings for pytest: it reads no other."""
-        for name in ("pytest.toml", ".pytest.toml"):
-            if repo_files.is_file(self._repo, at / name):
-                return _strs(table(_toml(read_small(self._repo, at / name)), "pytest").get("pythonpath"))
-        for name in ("pytest.ini", ".pytest.ini"):
-            if repo_files.is_file(self._repo, at / name):
-                return _words(_ini(read_small(self._repo, at / name)).get("pytest", "pythonpath", fallback=""))
+    def _pytest_setting(self, at: Path, tools: dict[str, Any], cfg: configparser.ConfigParser, name: str) -> list[str] | None:
+        """What a setting of pytest holds, from the first file that has settings for pytest: it reads no other. None: no file has any."""
+        for file in ("pytest.toml", ".pytest.toml"):
+            if repo_files.is_file(self._repo, at / file):
+                return _strs(table(_toml(read_small(self._repo, at / file)), "pytest").get(name))
+        for file in ("pytest.ini", ".pytest.ini"):
+            if repo_files.is_file(self._repo, at / file):
+                return _words(_ini(read_small(self._repo, at / file)).get("pytest", name, fallback=""))
         if "pytest" in tools:
             native = table(tools, "pytest")
-            given = table(native, "ini_options").get("pythonpath", native.get("pythonpath"))
+            given = table(native, "ini_options").get(name, native.get(name))
             return _strs(given) or _words(_str(given))
         tox = _ini(read_small(self._repo, at / "tox.ini"))
         parser, section = (tox, "pytest") if tox.has_section("pytest") else (cfg, "tool:pytest")
-        return _words(parser.get(section, "pythonpath", fallback=""))
+        return _words(parser.get(section, name, fallback="")) if parser.has_section(section) else None
+
+    def tests_of(self, path: str) -> TestNames | None:
+        """What pytest collects from a file by the project's own ``python_files``, inside its ``testpaths`` where it has any; None: it does
+        not read the file. A pattern that names some files says of these that they are test code, as soon as pytest collects anything there.
+        One that takes each file (``*.py``) says nothing of a file, and neither does a place in ``testpaths`` that is the file itself and
+        not also a folder around it, which pytest reads whatever its name: there only what it collects is a test."""
+        project = self.around(path)
+        while not (told := self._tests(project)):
+            if not project:
+                return None
+            project = self.around(project)
+        inside = path.removeprefix(f"{project}/") if project else path
+        places = _said(told, "testpaths")
+        below = {parts for place in places for parts in _found_by(PurePosixPath(place).parts, PurePosixPath(inside).parts)}
+        if places and not below:
+            return None
+        files = [pattern for pattern in _said(told, "python_files") if _matches(path, pattern)]
+        if not files and below != {0}:
+            return None
+        whole = not all(_matches(_ANY_FILE, pattern) for pattern in files)
+        return TestNames(_said(told, "python_functions") or ("test",), _said(told, "python_classes") or ("Test",), whole)
+
+    def _note_tests(self, project: str) -> frozenset[str]:
+        found = repo_files.noted().python_tests[project] = self.read_tests(project)
+        return found
+
+    def read_tests(self, project: str) -> frozenset[str]:
+        """The project's settings for pytest that say what a test is, each with one of its words; empty when it has none for pytest."""
+        at = self._repo / project
+        tools, cfg = table(pyproject(self._repo, at), "tool"), _ini(read_small(self._repo, at / "setup.cfg"))
+        said = {name: self._pytest_setting(at, tools, cfg, name) for name in _TEST_SETTINGS}
+        said["testpaths"] = _places(at, said["testpaths"])
+        return frozenset(f"{name}={word}" for name, words in said.items() if words is not None for word in (words or ("",)))
+
+
+def _places(project: Path, written: list[str] | None) -> list[str] | None:
+    """What ``testpaths`` names, from the project's folder. Where nothing at all is there, pytest looks in the whole project, as
+    without the setting."""
+    places = [posixpath.normpath(each) for each in written or ()]
+    outside = [each for each in places if each.startswith(("/", "../")) or each == ".."]
+    there = (glob.iglob(each, root_dir=project, recursive=True) for each in places if each not in outside)
+    return places if outside or any(True for _ in chain.from_iterable(there)) else written and []
+
+
+def _found_by(pattern: tuple[str, ...], path: tuple[str, ...]) -> set[int]:
+    """How many parts of ``path`` stand below what ``pattern`` finds, for each way in which it finds the file (0) or a folder around
+    it: as Python's ``glob`` does, for which ``**`` is any folders, and no wildcard stands for a dot at the start of a name."""
+    ends = {0}  # how many parts of the path the pattern has taken so far
+    for part in pattern:
+        if part == "**":
+            dots = [n for n, name in enumerate(path) if name.startswith(".")]
+            ends = {n for end in ends for n in range(end, min((dot for dot in dots if dot >= end), default=len(path)) + 1)}
+        else:
+            ends = {
+                n + 1
+                for n in ends
+                if n < len(path) and fnmatch.fnmatch(path[n], part) and (part.startswith(".") or not path[n].startswith("."))
+            }
+    return {len(path) - n for n in ends}
+
+
+class TestNames(NamedTuple):
+    """The names by which pytest knows a test in a file: ``python_functions`` and ``python_classes``."""
+
+    __test__ = False  # pytest: no test itself
+    functions: tuple[str, ...]
+    classes: tuple[str, ...]
+    whole_file: bool  # with one test in it, all of the file is test code
+
+    def function(self, name: str) -> bool:
+        return _is_named(name, self.functions)
+
+    def class_(self, name: str, bases: Iterable[str]) -> bool:
+        """A ``TestCase``, unittest's or one that a framework made of it, is a test whatever its name."""
+        return _is_named(name, self.classes) or any(base.endswith("TestCase") for base in bases)
+
+
+_TEST_SETTINGS = ("python_files", "testpaths", "python_functions", "python_classes")
+#: No project has such a file: a pattern that takes it takes each file
+_ANY_FILE = "\0/\0.py"
+
+
+def _said(told: frozenset[str], setting: str) -> tuple[str, ...]:
+    return tuple(sorted(word for each in told for name, _, word in [each.partition("=")] if name == setting and word))
+
+
+def _is_named(name: str, patterns: Iterable[str]) -> bool:
+    """As pytest does: each is a beginning of the name, or a pattern for all of it."""
+    return any(name.startswith(pattern) or fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+
+
+def _matches(path: str, pattern: str) -> bool:
+    """As pytest does: a pattern with a folder in it against the end of the path, any other against the name."""
+    return fnmatch.fnmatch(f"/{path}", f"*/{pattern}") if "/" in pattern else fnmatch.fnmatch(path.rsplit("/", 1)[-1], pattern)
 
 
 def _placed(name: str, folder: str) -> str:

@@ -1,14 +1,14 @@
 """Tests for schema enrichment and context trimming.
 
 Verifies that schema_resource produces a comprehensive graph README with edge
-semantics, live node/edge counts, and example Cypher queries, and that
+semantics, live node/edge counts, and example queries, and that
 context_resource no longer includes count sections.
 """
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
-from code_intel.mcp.resources import _build_context_markdown, _build_schema_markdown
+from code_intel.mcp.resources import _EXAMPLE_QUERIES, _build_context_markdown, _build_schema_markdown
 from code_intel.models import Edge, Node
 
 
@@ -56,7 +56,7 @@ def _build_fixture_graph(db_path):
         type=EdgeType.DEFINES, confidence=1.0,
     ))
 
-    adapter = KuzuAdapter(db_path)
+    adapter = GraphStore(db_path)
     adapter.init_db()
     adapter.bulk_load(graph)
     return adapter
@@ -65,20 +65,13 @@ def _build_fixture_graph(db_path):
 class TestSchemaResource:
     """Tests for the enriched schema_resource output."""
 
-    def test_example_queries_present(self, tmp_path):
-        """Schema output contains all 8 example Cypher queries."""
-        adapter = _build_fixture_graph(tmp_path / "db_queries")
-        output = _build_schema_markdown(adapter)
-
-        # Key fragments from each of the 8 examples
-        assert "WHERE n.name =" in output
-        assert "WHERE n.kind =" in output
-        assert "r.type = 'CALLS'" in output
-        assert "r1.type = 'CALLS' AND r2.type = 'CALLS'" in output
-        assert "r.metadata CONTAINS" in output
-        assert "r.type = 'ROUTES_TO'" in output
-        assert "dead_reason" in output
-        assert "r.type = 'EXTENDS'" in output
+    def test_every_example_query_runs_as_it_stands(self, tmp_path):
+        store = _build_fixture_graph(tmp_path / "db_queries")
+        output = _build_schema_markdown(store)
+        assert len(_EXAMPLE_QUERIES) == 9
+        for title, sql in _EXAMPLE_QUERIES:
+            assert title in output and f"```sql\n{sql}\n```" in output
+            store.ask(sql, 5)
 
     def test_edge_semantics_present(self, tmp_path):
         """Schema output contains all 11 edge type names with semantic descriptions."""
@@ -113,7 +106,7 @@ class TestSchemaResource:
 
     def test_empty_graph_shows_schema(self, tmp_path):
         """Schema output with empty graph still shows full static structure with 0 counts."""
-        adapter = KuzuAdapter(tmp_path / "db_empty")
+        adapter = GraphStore(tmp_path / "db_empty")
         adapter.init_db()
         # No bulk_load -- empty graph
         output = _build_schema_markdown(adapter)

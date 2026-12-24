@@ -60,7 +60,7 @@ from pipeline.languages.go_build import (
 )
 from pipeline.languages.go_handover import Handover
 from pipeline.languages.go_modules import OtherModules
-from pipeline.languages.go_parse import declarations, imports_of, instantiated, not_declared, parse_go, part
+from pipeline.languages.go_parse import declarations, imports_of, instantiated, not_declared, parse_go, part, top_level
 from pipeline.languages.go_roots import mark_roots
 from pipeline.languages.go_std import std_declarations, std_name
 from pipeline.languages.go_types import (
@@ -368,6 +368,7 @@ class GoPlugin(BaseLanguagePlugin):
     extensions = SPEC.extensions
     maturity = "L3"
     grammar_module = SPEC.grammar_module
+    import_statements = frozenset({"import_declaration"})
 
     dispatch = "wrappers"  # interface calls: "wrappers" (see dispatch_targets) or "off"
 
@@ -495,14 +496,7 @@ class GoPlugin(BaseLanguagePlugin):
 
     def _top_level(self, source: bytes, *, types_only: bool = False) -> set[str]:
         """The names a file declares at package level."""
-        out: set[str] = set()
-        for decl in parse_go(self._grammar, source).root_node.named_children:
-            if decl.type == "type_declaration" or (not types_only and decl.type in ("var_declaration", "const_declaration")):
-                specs = [s for c in decl.named_children for s in (c.named_children if c.type == "var_spec_list" else [c])]
-                out.update(text(name, source) for spec in specs for name in spec.children_by_field_name("name"))
-            elif decl.type == "function_declaration" and not types_only:
-                out.add(text(decl.child_by_field_name("name"), source))
-        return out
+        return top_level(parse_go(self._grammar, source).root_node, source, types_only=types_only)
 
     def _add_dot_import(self, gf: GoFile, path: str, source: bytes) -> None:
         """Learn what the names of ``import . "path"`` mean in a file. Where its package declares one of them as well, the
@@ -1851,11 +1845,11 @@ class _CallWalker:
             self._refer(user, target)
             self._edge(user, target, tier, conf, n.start_point[0] + 1, kind=EdgeType.REFERENCES, **extra)
 
-    def method_reference(self, user: str, method: str, conf: float, n, **extra: str | bool) -> None:
+    def method_reference(self, user: str, method: str, conf: float, n, *, kind: EdgeType, **extra: str | bool) -> None:
         """To a method as `meant` tells it."""
         if method != user:
             self._refer(user, method)
-            self._link(user, method, "receiver_method", conf, n.start_point[0] + 1, kind=EdgeType.REFERENCES, **extra)
+            self._link(user, method, "receiver_method", conf, n.start_point[0] + 1, kind=kind, **extra)
 
     def _refer(self, user: str, target: str) -> None:
         """Dead code: ``user`` keeps ``target`` alive while it is alive itself."""
@@ -2373,7 +2367,7 @@ class _CallWalker:
             if kind == EdgeType.CALLS:
                 self._link(user, method, "receiver_method", conf, n.start_point[0] + 1, kind=kind, **twin)
             else:
-                self.method_reference(user, method, conf, n, **twin)
+                self.method_reference(user, method, conf, n, kind=kind, **twin)
 
     def meant(self, recv: GoType | None, name: str, *, outside: bool = False) -> list[tuple[str, bool, dict[str, bool]]]:
         """The methods that ``recv.name`` may be in the builds of this file, each with whether it is certain; those of an

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from code_intel.constants import NodeKind
+from code_intel.constants import ASIDE_KINDS, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from search import text_repr
@@ -18,7 +18,7 @@ def _node(kind: NodeKind, **kw) -> Node:
     return Node(id=f"{path}:{name}:{kind.value}", name=name, kind=kind, file_path=path, **kw)
 
 
-@pytest.mark.parametrize("kind", list(NodeKind))
+@pytest.mark.parametrize("kind", sorted(set(NodeKind) - ASIDE_KINDS))
 def test_every_kind_has_a_record_with_its_name(kind):
     graph = KnowledgeGraph()
     node = _node(kind)

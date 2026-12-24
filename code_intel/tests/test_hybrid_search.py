@@ -208,10 +208,10 @@ class TestQueryToolWiring:
 
     def test_fallback_warning_contains_expected_text(self) -> None:
         """Verify the fallback warning message matches CONTEXT.md spec."""
-        from code_intel.explorer.app import _HYBRID_FALLBACK_WARNING
+        from code_intel.explorer.app import _hybrid_fallback_warning
 
-        assert "Hybrid unavailable" in _HYBRID_FALLBACK_WARNING
-        assert "GCP_CREDENTIALS_JSON" in _HYBRID_FALLBACK_WARNING
+        assert "Hybrid unavailable" in _hybrid_fallback_warning()
+        assert "GCP_CREDENTIALS_JSON" in _hybrid_fallback_warning()
 
     def test_format_with_mode_passes_through(self) -> None:
         """Verify format_query_results receives mode correctly from wiring."""

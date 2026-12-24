@@ -10,7 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.mcp.hubs import load_hubs, save_hubs
 from code_intel.mcp.serving import ServingGraph
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs
@@ -123,7 +123,7 @@ def test_a_circle_of_calls_ends_and_all_readers_agree(tmp_path: Path) -> None:
 def test_the_shortcuts_answer_only_the_whole_search(tmp_path: Path) -> None:
     adapter, graph = _graph(tmp_path, [("a", "seed", 1.0), ("b", "seed", 1.0), ("c", "a", 1.0), ("d", "c", 1.0), ("e", "d", 1.0)])
     save_hubs(graph, tmp_path)
-    reader: KuzuAdapter = adapter
+    reader: GraphStore = adapter
     reader.impact_hubs, reader.process_names = load_hubs(tmp_path)  # type: ignore[attr-defined]
     assert set(_rows(_batch_bfs(reader, "a.py:seed:Function"))) == {"a", "b", "c", "d", "e"}
     assert set(_rows(_batch_bfs(reader, "a.py:seed:Function", 3))) == {"a", "b", "c", "d"}

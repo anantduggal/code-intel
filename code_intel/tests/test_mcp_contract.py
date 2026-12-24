@@ -9,9 +9,7 @@ from pathlib import Path
 import pytest
 from mcp.types import CallToolResult
 
-from code_intel.tests.mcp_fixture import build_mcp_db, release_databases  # noqa: F401
-
-pytestmark = pytest.mark.usefixtures("release_databases")
+from code_intel.tests.mcp_fixture import build_mcp_db
 
 
 @pytest.fixture()
@@ -37,7 +35,7 @@ VALID = [
     ("callers", {"symbol": "checkout"}),
     ("context", {"symbol": "shop/cart.py:apply_discount:Function"}),
     ("impact", {"symbol": "apply_discount"}),
-    ("cypher", {"query": "MATCH (n:CodeNode) RETURN n.name ORDER BY n.name LIMIT 3"}),
+    ("sql", {"query": "SELECT name FROM CodeNode ORDER BY name LIMIT 3"}),
 ]
 
 
@@ -62,13 +60,13 @@ def test_an_ambiguous_name_returns_its_candidates(mcp, tool):
 
 
 def test_a_write_or_file_query_is_rejected(mcp):
-    for q in ("MATCH (n:CodeNode) SET n.name = 'x'", "LOAD FROM '/etc/hosts' RETURN *"):
-        is_error, data, _ = _call(mcp, "cypher", query=q)
+    for q in ("UPDATE CodeNode SET name = 'x'", "ATTACH '/etc/hosts' AS hosts"):
+        is_error, data, _ = _call(mcp, "sql", query=q)
         assert is_error and data["status"] == "rejected" and data["reason"]
 
 
 def test_a_broken_query_is_bad_input(mcp):
-    is_error, data, _ = _call(mcp, "cypher", query="MATCH (n:NoSuchTable) RETURN n")
+    is_error, data, _ = _call(mcp, "sql", query="SELECT 1 FROM NoSuchTable")
     assert is_error and data["status"] == "bad_input"
 
 

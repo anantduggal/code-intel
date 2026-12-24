@@ -1,0 +1,1 @@
+The symbols of a file that pytest reads by the project's own python_files are marked as tests (is_test); where it reads each file, those that have the names pytest looks for.

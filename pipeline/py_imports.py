@@ -25,6 +25,10 @@ class ImportChoice(TypedDict):
     module: str  # what the import takes it from, as written: ``a.b``, ``..m``
 
 
+#: File node metadata: what the imports in its functions and class bodies bind (``_ImportChoices.record_own``).
+OWN_IMPORTS = "own_imports"
+
+
 class PyImport(TypedDict, total=False):
     """One import statement's record, as pipeline/parser.py writes it (``import a.b as c`` / ``from .m import x``)."""
 

@@ -8,7 +8,7 @@ import code_intel.advanced.changes as changes_module
 from code_intel.advanced.changes import changes
 from code_intel.advanced.tests_for import tests_for as select_for  # not collected as a test
 from code_intel.constants import NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.models import Node
 from code_intel.tests.graph_fixture import build_python_graph
 from eval.changes import check, mutant
@@ -47,7 +47,7 @@ def _constants(text: str) -> list[Node]:
 
 @pytest.fixture
 def edited(git_repo, tmp_path):
-    def edit(before: str, after: str, was: str = "shop.py") -> tuple[KuzuAdapter, object]:
+    def edit(before: str, after: str, was: str = "shop.py") -> tuple[GraphStore, object]:
         repo = git_repo("repo")
         repo.write(was, before)
         repo.commit("before")
@@ -58,7 +58,7 @@ def edited(git_repo, tmp_path):
         graph = build_python_graph(repo.path, {"shop.py": after})
         for node in _constants(after):
             graph.add_node(node)
-        adapter = KuzuAdapter(tmp_path / "graph.db")
+        adapter = GraphStore(tmp_path / "graph.db")
         adapter.init_db()
         adapter.bulk_load(graph)
         return adapter, repo.path

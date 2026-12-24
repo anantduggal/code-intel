@@ -18,6 +18,8 @@ PROMISES = frozenset({"Promise", "PromiseLike"})
 ARRAY_CALLBACKS = frozenset({
     "every", "filter", "find", "findIndex", "findLast", "findLastIndex", "flatMap", "forEach", "map", "some", "sort", "toSorted",
 })  # fmt: skip
+#: The methods that read an array and leave it as it is, or only in another order.
+ARRAY_READS = ARRAY_CALLBACKS | {"at", "concat", "entries", "includes", "indexOf", "join", "keys", "slice", "values"}
 ARRAY_ELEMENT = frozenset({"at", "find", "findLast", "pop", "shift"})
 ARRAY_SAME = frozenset({
     "concat", "copyWithin", "fill", "filter", "reverse", "slice", "sort", "splice", "toReversed", "toSorted", "toSpliced", "with",
