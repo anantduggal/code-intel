@@ -280,7 +280,7 @@ def test_a_field_is_found_behind_the_functions_and_its_page_says_who_reads_and_w
         drawn, field = draw(project, {}, {}), "till.go:Till.total:Field"
         [way] = trace_payload(project.store, {"source": "till.go:setMode:Function", "target": field})["paths"]
         back = trace_payload(project.store, {"source": field, "target": "till.go:setMode:Function"})
-    assert [step["how"] for step in way["steps"]] == ["", "sets it in line 31"] and not back["paths"] and back["reverse"]
+    assert [step["how"] for step in way["steps"]] == ["", "sets it in lines 31, 33, 34"] and not back["paths"] and back["reverse"]
     assert found == [*sorted((f"f{n}_total" for n in range(13)), key=lambda name: (len(name), name))[:12], "Till.total"]
     assert whole[0] == {"name": "Till.total", "kind": "field", "where": "till.go, line 21", "at": "till.go:Till.total:Field"}
     assert {row["label"]: (row["sub"], row["names"][0]["why"]) for row in page["rows"] if row["names"]} == {

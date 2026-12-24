@@ -21,7 +21,7 @@ from code_intel.db import LINKS, GraphStore, among, by_place
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import Place, places_at
 from code_intel.mcp.serving import ServingGraph
-from code_intel.mcp.tools.impact import _CUMULATIVE_WILL_BREAK_THRESHOLD, _is_test_path
+from code_intel.mcp.tools.impact import _CUMULATIVE_WILL_BREAK_THRESHOLD, _is_test_path, places_between, values_set
 from search.build import load_source_roots
 from search.engine import SearchEngine
 from search.text_repr import resolve_source_paths
@@ -203,14 +203,13 @@ class Project:
         if self.thing(symbol).kind not in (*ASIDE_KINDS, NodeKind.CONSTANT):
             return {}
         found: dict[str, list[Touch]] = defaultdict(list)
-        for user, kind, sure, metadata in self.store.query(
-            f"SELECT a.id, r.type, r.confidence, r.metadata FROM {LINKS} WHERE b.id = :id AND r.type {among('types')} ORDER BY a.id, r.type DESC",
-            {"id": symbol, "types": list(ASIDE_EDGES)},
-        ):
-            if self.knows(user):
-                said = json.loads(metadata or "{}")
-                values = [(line, value) for line, value in said.get("values", ())]
-                found[user].append(Touch(kind, 1.0 if sure is None else sure, said.get("lines", []), values))
+        values = values_set(self.graph, symbol)
+        for (user, _, kind), places in sorted(places_between(self.graph, [symbol]).items(), reverse=True):
+            if kind in ASIDE_EDGES and self.knows(user):
+                sure = max((confidence for *_, confidence in places), default=1.0)
+                found[user].append(
+                    Touch(kind, sure, [line for line, *_ in places], values.get(user, []) if kind == EdgeType.WRITES else [])
+                )
         return found
 
     def beside(self, thing: Symbol) -> dict[str, list[str]]:

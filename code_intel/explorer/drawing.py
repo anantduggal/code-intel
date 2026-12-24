@@ -25,7 +25,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from code_intel.advanced.trace import _CONSTRUCTS, _DISPATCH, _INTERFACE, _NESTED, _OVERRIDE
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, RUNS, SCOPE_KINDS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, RUNS, SCOPE_KINDS, EdgeType, NodeKind
 from code_intel.explorer.changes import changes_payload
 from code_intel.explorer.looked_at import looked_at
 from code_intel.explorer.project import ENTRIES, GROUPS_OF, NO_GROUP, SURE, USES, Mark, Project, Source, Symbol, Touch
@@ -515,21 +515,10 @@ def _reached(project: Project, subject: str) -> dict[str, Reached]:
     """Who uses *subject*, one step away, and who uses those: the ``impact`` tool's answer, followed to the end. Of a route it is who sends
     a request to it and what hangs on them, of something from outside the project who uses it. What a page says of the users, their number
     and what can break comes from here alone."""
-    touched: dict[str, Reached] = {
-        user: (
-            1,
-            touches[0].kind,
-            max(each.sure for each in touches),
-            [[line] for line in sorted({n for each in touches for n in each.lines})],
-        )
-        for user, touches in project.touched(subject).items()
-    }
-    if project.thing(subject).kind in ASIDE_KINDS:
-        return touched
     if project.thing(subject).kind not in ENTRIES and subject not in project.outside:
         tiers = _batch_bfs(project.graph, subject)
         name_places(project.graph, tiers)
-        found: dict[str, Reached] = {
+        return {
             row["id"]: (
                 row["depth"],
                 _link(project, row, subject),
@@ -538,8 +527,7 @@ def _reached(project: Project, subject: str) -> dict[str, Reached]:
             )
             for row in _without_imports(project, [row for tier in tiers.values() for row in tier], {subject})
         }
-        return found | {user: way for user, way in touched.items() if user not in found or found[user][0] > 1}
-    found = {}
+    found: dict[str, Reached] = {}
     for a, b, kind, sure in [*project.links, *project.links_out]:
         if b == subject and (a not in found or _nearer((1, kind, sure, ()), found[a])):
             line = project.request_line.get((a, b))
@@ -841,6 +829,8 @@ def _one(project: Project, at: str, keep: dict[str, str], names: int) -> dict[st
     own = _own(project, one)
     reached, touched = _reached(project, at), project.touched(at)
     users = {i: way for i, way in reached.items() if way[0] == 1}  # a function inside it that calls it is one, too
+    for i, touches in touched.items():  # who sets a constant is named, though nothing breaks there when it changes: no `impact` has it
+        users.setdefault(i, (1, touches[0].kind, max(each.sure for each in touches), [[n] for each in touches for n in each.lines]))
     entries, uses = _leads(project, own), dict[str, Reached]()
     for a, b, kind, sure in project.links:
         if a in own and b not in own and b in project.symbols and (b not in uses or _nearer((1, kind, sure, ()), uses[b])):
