@@ -335,6 +335,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel sites --name price` prints the lines that name it without a call again.** Where the graph knows whose name it is, as in `key=price`, such
+  a line was only counted, without its file and its number.
 - **Python: "who uses this?" names every place that reads a class, a constant or a function.** `except BadParameter`,
   `pytest.raises(BadParameter)`, `isinstance(x, Order)`, `ParameterSource.DEFAULT`, `if size > LIMIT`, `f"{LIMIT}"`, a table at the top of a
   file, a decorator's arguments and `case kinds.LIMIT` had no link, so a text search found users that `impact` and `callers` left out. Now
