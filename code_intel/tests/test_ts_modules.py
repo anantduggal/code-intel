@@ -3,7 +3,7 @@
 import json
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -500,6 +500,34 @@ def test_the_nearest_package_file_says_what_its_own_names_mean(tmp_path: Path) -
         "map/deep/entry.js": None,
     }
     assert _answers(_resolver(tmp_path, files), "map/deep/entry.js", ["#util"]) == ["map/util.js"]
+
+
+class _Counted(set[str]):
+    """Folders that count how many of them somebody goes through."""
+
+    seen = 0
+
+    def __iter__(self) -> Iterator[str]:
+        for folder in super().__iter__():
+            self.seen += 1
+            yield folder
+
+
+def test_the_source_of_an_entry_is_not_looked_for_in_all_folders_of_the_project(tmp_path: Path) -> None:
+    """300 packages, and none says from where its ``dist`` is built. A package may have hundreds of entries, and each is asked for by itself."""
+    files: dict[str, object] = {
+        "package.json": {"workspaces": ["packages/*", "app"], "name": "root"},
+        "app/package.json": {"name": "app", "dependencies": {f"p{n}": "*" for n in range(300)}},
+        "app/use.ts": None,
+    }
+    for n in range(300):
+        files[f"packages/p{n}/package.json"] = {"name": f"p{n}", "main": "./dist/index.js"}
+        files[f"packages/p{n}/code/index.ts"] = files[f"packages/p{n}/code/deep/other.ts"] = None
+    modules = _resolver(tmp_path, files)
+    assert _answers(modules, "app/use.ts", ["p0"]) == ["packages/p0/code/index.ts"]  # reads the workspace, once for all
+    modules.folders = counted = _Counted(modules.folders)
+    assert _answers(modules, "app/use.ts", ["p7", "p250"]) == ["packages/p7/code/index.ts", "packages/p250/code/index.ts"]
+    assert counted.seen == 0
 
 
 @pytest.mark.parametrize("covers", [{}, {"baseUrl": "."}, {"paths": {"*": ["./types/*"]}}], ids=["nothing", "baseUrl", "alias"])
