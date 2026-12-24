@@ -28,6 +28,7 @@ from mcp.types import CallToolResult
 from code_intel.db import GraphStore, among
 from code_intel.mcp.envelope import Status, tool_error
 from code_intel.mcp.hints import dead_code_hints
+from pipeline import test_paths
 from pipeline.unused_imports import DeadImport
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,8 @@ def _languages_of(path: str) -> frozenset[str]:
 def is_test_path(path: str) -> bool:
     """Whether *path* is a test file by its directory or file name, in any of the languages dead code covers."""
     p = PurePosixPath(path)
+    if p.suffix in test_paths.BY_LANGUAGE:
+        return test_paths.is_test_path(path)
     name = p.name
     return (bool(_TEST_PARTS & set(p.parts[:-1])) or name.startswith("test_") or name == "conftest.py"
             or name.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".spec.ts", ".test.js")))
