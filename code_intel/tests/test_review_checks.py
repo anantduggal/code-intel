@@ -7,6 +7,7 @@ import os
 import shutil
 import sys
 import time
+from collections import Counter
 
 import pytest
 from click.testing import CliRunner
@@ -14,6 +15,7 @@ from click.testing import CliRunner
 from code_intel.review.engine import parse_range, review, review_snapshots
 from code_intel.review.linemap import diff_texts, parse_unified
 from code_intel.review.model import ISSUES_SCHEMA, SCHEMA
+from code_intel.review.py_names import own_nodes
 from code_intel.review.render import render_text
 from code_intel.review.signatures import CallSite, Signature, bind, breaking_changes
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, extract
@@ -1971,6 +1973,30 @@ try:
 except BrokenPipeError:
     sys.exit(141)
 """
+
+
+def test_a_long_decorator_is_walked_once_however_often_it_names_its_class(git_repo, monkeypatch):
+    """Each mention of a name asks what gives it; and so does each use of the class."""
+    repo = git_repo("shop")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("shop/__init__.py", "")
+    repo.write("shop/deco.py", "def keep(cls):\n" + "".join(f"    if cls is {n}:\n        return cls\n" for n in range(150)) + "    return cls\n")
+    cart = "from shop.deco import keep\n\n\n@keep\nclass Cart:\n    def total(self, x):\n        return x\n"
+    repo.write("shop/cart.py", cart)
+    uses = "".join(f"\n\ndef use{n}(c):\n    return Cart.total(c, 1)\n" for n in range(5))
+    repo.write("shop/desk.py", f"from shop.cart import Cart\n{uses}")
+    repo.commit("shop")
+    repo.write("shop/cart.py", cart.replace("self, x", "self, x, y"))
+    repo.commit("a second argument")
+    walked: Counter[str] = Counter()
+
+    def counted(scope):
+        walked[getattr(scope, "name", "")] += 1
+        return own_nodes(scope)
+
+    monkeypatch.setattr("code_intel.review.decorated.own_nodes", counted)
+    [broken] = _by_rule(review(repo.path, "HEAD~1..HEAD"), "broken-call")
+    assert len(broken.evidence) >= 5 and walked["keep"] <= 7  # once for its names, and for its returns at each use
 
 
 def test_extract_reads_the_archive_to_its_end(tmp_path, monkeypatch):

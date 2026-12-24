@@ -356,6 +356,10 @@ class _Head:
         return self.side.files()
 
     @cached_property
+    def _decorators(self) -> Decorators:
+        return Decorators(self)
+
+    @cached_property
     def _lazy(self) -> bool:
         """The project runs on Python 3.14 and later alone, which reads an annotation only when something asks for it."""
         try:
@@ -728,7 +732,7 @@ class _Head:
         if said is None:
             return True
         there, node = said
-        stands = Decorators(self).stands(there, node, there.place[id(node)])
+        stands = self._decorators.stands(there, node, there.place[id(node)])
         return None if stands is None else stands is Stands.CLASS
 
     def is_library(self, module: Module, node: ast.expr, at: Place) -> bool:
