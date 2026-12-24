@@ -3380,7 +3380,7 @@ class _ClassResolver:
             if "=" in base:  # metaclass=..., keyword arguments
                 continue
             found, unsure = self.ways.answers(lambda base=base: self._base(node, base) if node is not None else None)
-            out.append((tuple(found), unsure))
+            out.append((tuple(found), unsure and any(cls is not None for cls in found)))  # whichever it is, it is outside
         return tuple(out)
 
     def possible_bases(self, class_id: str) -> list[str]:

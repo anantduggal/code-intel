@@ -251,3 +251,14 @@ def test_an_update_gives_the_links_a_full_build_does(tmp_path):
     done = run_replay(tmp_path, [(name, edit) for name, edit, _ in steps], initial_files=files)
     assert [_links(step.full, "app.py:use").keys() for step in done] == [links for *_, links in steps]
     assert [(step.name, step.db_diff[:300]) for step in done if step.db_diff] == []
+
+
+def test_a_base_that_is_outside_whichever_it_is_leaves_the_class_s_own_certain(tmp_path):
+    """As pytest writes ``logging.StreamHandler[StringIO]`` for type checkers alone."""
+    app = (
+        "import logging\nfrom io import StringIO\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    Handler = logging.StreamHandler[StringIO]\n"
+        "else:\n    Handler = logging.StreamHandler\n\n\nclass Out:\n    def write(self): ...\n\n\n"
+        "class Live(Handler):\n    def __init__(self, out: Out): self.out = out\n    def emit(self): self.out.write()\n"
+    )
+    graph = build_python_graph(tmp_path, {"app.py": app}, dead_code=False)
+    assert _links(graph, "app.py:Live.emit") == {"Out.write": 0.8}
