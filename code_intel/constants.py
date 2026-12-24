@@ -62,6 +62,9 @@ MAY_RUN = 0.6
 #: ``resolution_tier`` of the CALLS edge to a method of each class that has everything the code uses on a value without a type.
 USED_ON_VALUE = "used_on_value"
 
+#: In the metadata of a Python method that each of its definitions keeps for type checkers alone (``if TYPE_CHECKING:``).
+TYPING_ONLY = "typing_only"
+
 #: ``resolution_tier`` of the CALLS edge from a class to the constructor that building it runs.
 CONSTRUCTOR_INIT = "constructor_init"
 

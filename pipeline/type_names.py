@@ -8,7 +8,8 @@ named an ExternalModule ``click`` instead, inside click's own repository.
 
 - ``Name``: the class of the file that Python sees from there (``pipeline.class_scope``), else what the file's imports
   bind to it (a class, function, constant or external module), else an ExternalModule placeholder of that name (a
-  builtin, or a name defined nowhere).
+  builtin, or a name defined nowhere). A type can be written with a variable of a module (``Reply = Order | Item``): ``behind`` has the
+  types that it stands for.
 - ``mod.Name`` (or deeper): the class call tracing resolves it to; else, ``mod`` being an external module, that module;
   else, ``mod`` unbound, a placeholder named after it.
 - None when the name is first-party but no class (``pkg.missing``, a module named as a type): unknown, not a wrong
@@ -23,6 +24,8 @@ from __future__ import annotations
 import functools
 from collections.abc import Mapping
 from pathlib import Path
+
+from tree_sitter import Node as SyntaxNode
 
 from code_intel.constants import BUILTIN_TYPE_SKIP, MAY_RUN, TYPE_WRAPPERS, NodeKind
 from code_intel.graph import KnowledgeGraph
@@ -59,7 +62,7 @@ class TypeNames:
                 return self._dotted(text, user.file_path)
             found = self._classes.in_scope(user, text, runs_in_order=runs_in_order)
             if found is None:
-                return self._external(text)
+                return self._external(text) if runs_in_order or self.behind(text, user.file_path) is None else None
             return None if found.endswith(f":{NodeKind.FILE}") else found
 
         imports = self._classes.imports
@@ -81,6 +84,15 @@ class TypeNames:
             self._classes.reads = None
             imports.own = outer
         return links
+
+    def behind(self, text: str, file_path: str) -> tuple[str, str, list[SyntaxNode], bool] | None:
+        """The types that a variable of the repository stands for, where a type is written with its name, with its module and its name there, and whether
+        one statement sets it."""
+        self._classes.reads = self._read.setdefault(file_path, set())
+        try:
+            return self._classes.type_behind(file_path, text)
+        finally:
+            self._classes.reads = None
 
     def wrapper(self, text: str, file_path: str) -> str | None:
         """The name that ``text`` is in Python's own language of types by the imports of the file: ``Optional`` for ``t.Optional``, and for

@@ -92,6 +92,17 @@
   build again.
 
 ### Added
+- **A Go call that a changed signature breaks is told.** `Price(x int)` becomes `Price(x int64)` or gets another parameter, and a call that
+  the change did not touch no longer compiles. The review said nothing where the function stayed in its file. It now names the calls
+  that Go surely refuses, with the old signature and the new one: by the number of values and results, and by their types.
+  `Price(1)` is none of them, for a constant takes the type that is asked for. A call that hands on a whole list, `Price(all...)`, is
+  judged as well, and one that writes its type arguments, `Price[int](x)`. Two types are compared as Go does (Go spec, "Type identity"):
+  a `Bag[int]`, declared as `type Bag[T any] []T`, fits `[]int`. Not told: what a type parameter stands for where the call does not
+  write it, and whether a type has the methods that an interface asks for, but for one that is an interface itself.
+  A field's tag that is written with escapes counts by its bytes, as in Go: a struct with `\xc3\xa9` in one was held for another type.
+- **Go: each link of a call knows its own call.** Beside the line of the whole call, a link says where the called name begins
+  (`call_at`: its line, and the characters before it there). So `goods.price(2) + shipping.price(2, 3)`, or the steps of a chain over several
+  lines, are told apart. A link whose name does not stand in the text has none.
 - **The explorer finds a field and shows who reads it and who sets it.** Search for `total` or `Till.total`: its page names each function
   that reads the field and each that sets it, with the lines and with what is written there. The page of a constant or of a Go package
   variable names who sets it, too. In Go and Python projects.
@@ -298,6 +309,23 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Go 1.27: a method with type parameters of its own is read.** `func (s *Shelf) Find[K comparable, V any](key K, or V) V` was
+  left out with everything the parser took for a part of it. The method, its calls and what it gives back have their links now,
+  so `s.Find("a", Item{}).Sell()` leads to `Item.Sell`, as does `s.One[Item](x).Sell()`, where the type is written. A local function named `make` no longer spoils its file either.
+- **Python: a call of an object is linked to its `__call__`.** After `fail = Fail()`, `fail("...")` had no link, and neither had `self.check(x)` where
+  `check` holds such an object or `make()(x)`, so `impact` on `Fail.__call__` named no caller. A call of a parameter or attribute declared
+  `type[Cart]` is linked to `Cart`, and `self.Item()` to a class `Item` nested in the class. After `add = Cart().add`, `add(1)` is linked to `Cart.add`.
+  A method that only a type checker sees (`if TYPE_CHECKING:`) is not what a call leads to: the method that Python runs is, where a base class has it.
+- **A review no longer calls a variable a use of a method that you removed.** `untracked = files() | seen` was reported as "still uses
+  `untracked`" when a method of that name went in the same change. A name that is only set or declared there is no use of it now, in every
+  language that code-intel reads. All else is told as before.
+- **Python: a field stands where its class names it first.** When several methods set `self.total`, its line and its default were by chance
+  those of any of them, and could be others after each build. Existing graphs are rebuilt once.
+- **Python: a type that is written with a variable uses the classes behind it.** After `Reply = Order | Item` a function with
+  `x: Reply` used an outside module `Reply` that does not exist; now it uses `Order` and `Item`, so both know whom a change concerns. Also
+  for `type Reply = ...`, `NewType`, the bound of a `TypeVar`, and through imports. A file in the syntax of a
+  newer Python than the one that code-intel runs on (`type Reply = ...`, `def first[T](...)` on 3.11) is read in full, no longer only in part.
+  Existing graphs are rebuilt once.
 - **Rust: a call in the value of a `json!` map has its link.** `json!({"token": tokens.access(), "date": format_date(&day)})` had none,
   so `callers` and `impact` left the place out, and a function that is called only there could be told dead. It holds for every macro
   that is given `key: value` or `key => value`, also with a `match`, a closure or a map as a value.

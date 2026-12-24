@@ -47,7 +47,7 @@ from code_intel.models import Node
 from pipeline.call_tracer import import_bound_names
 from pipeline.parser import extract_file_symbols
 from pipeline.py_imports import PyImport, imported_module, module_keys, records
-from pipeline.source import read_source_text
+from pipeline.source import python_tree, read_source_text
 
 _DEF_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.CLASS, NodeKind.CONSTANT})  # what an import or a bare call binds
 
@@ -462,7 +462,7 @@ def _called_in_syntax(text: str, names: AbstractSet[str]) -> bool:
     """Whether the file's syntax holds a bare call or decorator of one of ``names``: the call tracer's name-only tier
     sees no other. A file Python cannot parse keeps the text's verdict, a superset."""
     try:
-        tree = ast.parse(text)
+        tree = python_tree(text)
     except (SyntaxError, ValueError, RecursionError):
         return True
     return any(_calls_one_of(node, names) for node in ast.walk(tree))
