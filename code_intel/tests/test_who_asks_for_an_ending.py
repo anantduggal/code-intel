@@ -124,7 +124,6 @@ WHY = {
     "pipeline/unused_imports.py:_python_files": IS_ASKED,
     "pipeline/unseen_uses.py:_stands_in": BY_NAME,
     "code_intel/skills/source.py:parse": "view_of, which asks it, has asked the text",
-    "pipeline/call_tracer.py:is_derived_again": IS_ASKED,
 }
 
 

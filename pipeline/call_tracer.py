@@ -42,17 +42,16 @@ from code_intel.constants import (
     MAY_RUN,
     PYTHON_EXTENSIONS,
     TYPING_ONLY,
-    USED_ON_VALUE,
     EdgeType,
     NodeKind,
 )
-from code_intel.graph import KnowledgeGraph, dispatched_calls, outranks
+from code_intel.graph import KnowledgeGraph, dispatched_calls, is_derived, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.checker import TIER as CHECKER
 from pipeline.checker import Answers, Declaration, Span, symbol_at
 from pipeline.class_scope import class_in_scope, names_in_full
 from pipeline.import_resolver import ModuleFiles, loaders, waits_for
-from pipeline.languages.of_file import is_python, is_written_in
+from pipeline.languages.of_file import is_python
 from pipeline.loads_by_path import link_loads
 from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
@@ -316,7 +315,7 @@ def trace_calls(
         logger.warning("Call tracing: %d file(s) nested too deeply to walk were left without calls", too_deep)
 
     # Both before either is derived again: what one of them finds linked already is no link of the last build that the other drops.
-    graph.remove_edges([e for e in graph.get_edges(edge_type=EdgeType.CALLS) if (e.metadata or {}).get("resolution_tier") in _DERIVED_TIERS])
+    graph.remove_edges([e for e in graph.get_edges(edge_type=EdgeType.CALLS) if is_derived(e)])
     link_loads(graph, repo_path, changed_files, classes.fixture)
     link_used_values(graph, classes)
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
@@ -569,8 +568,6 @@ def _has_option(arguments: SyntaxNode | None, name: str, value: str) -> bool:
 
 
 _DISPATCH_TIER = "override_dispatch"
-#: Links that every run derives again for the whole graph, from what the files keep.
-_DERIVED_TIERS = (_DISPATCH_TIER, USED_ON_VALUE)
 _INIT_TIER = CONSTRUCTOR_INIT
 _FUZZY_TIER = "global_fuzzy"
 #: On a link until it goes into the graph: [class, [[class, member], ...]], see ``_MADE_UNLESS``.
@@ -829,7 +826,7 @@ def _add_override_dispatch(
                 continue
             seen_edges.add(key)
             extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places", "dispatch_places", "dispatched")}
-            extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target)
+            extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target, derived=True)
             if len(places := meta.get("dispatch_places") or meta.get("places") or ()) > 1:  # a stored link: several calls
                 extra["places"] = [at[:2] for at in places]
             added.append(Edge(source_id=caller, target_id=override, type=EdgeType.CALLS, confidence=MAY_RUN, metadata=extra))
@@ -855,20 +852,19 @@ def _add_override_dispatch(
                     continue
                 seen_edges.add(key)
                 added.append(Edge(source_id=caller, target_id=target, type=EdgeType.CALLS, confidence=MAY_RUN, metadata={
-                    "call_line": line, "resolution_tier": _DISPATCH_TIER, "call_type": "self_method", "arg_count": args,
+                    "call_line": line, "resolution_tier": _DISPATCH_TIER, "derived": True, "call_type": "self_method", "arg_count": args,
                     "is_method": True, "source_line": line, **({"call_at": list(at)} if at else {})}))
     for edge in added:
         graph.add_edge(edge)
     return len(added)
 
 
-def is_derived_again(edge: Edge, source: Node) -> bool:
+def is_derived_again(edge: Edge) -> bool:
     """Whether every update drops the link and derives it again for the whole graph (:func:`_add_override_dispatch`,
-    :func:`link_used_values`), so that the file of its ``source`` need not be read for it. Only a link to a method: a function can also name a
+    :func:`link_used_values`), so that the file it starts in need not be read for it. Only a link to a method: a function can also name a
     class or a function bare (:func:`_resolve_tier4`), storage keeps the stronger of the two links, and only reading the file brings the
     weaker one back."""
-    ours = is_written_in(source, "python", PYTHON_EXTENSIONS)
-    return ours and (edge.metadata or {}).get("resolution_tier") in _DERIVED_TIERS and edge.target_id.endswith(f":{NodeKind.METHOD}")
+    return is_derived(edge) and edge.target_id.endswith(f":{NodeKind.METHOD}")
 
 
 def _open_targets(owner: str, below: list[str], name: str, classes: _ClassResolver, held: bool) -> Iterator[str]:

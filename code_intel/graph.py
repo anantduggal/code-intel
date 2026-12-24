@@ -38,6 +38,12 @@ def outranks(edge: Edge, kept: Edge) -> bool:
     return "dispatch_from" in edge.metadata and "dispatch_from" not in kept.metadata
 
 
+def is_derived(edge: Edge) -> bool:
+    """Whether every update of Python drops the link and derives it again for the whole graph (``call_tracer._add_override_dispatch``,
+    ``used_values.link_used_values``), which marks it. One of the same tier that another language made is made again with its calls."""
+    return bool((edge.metadata or {}).get("derived"))
+
+
 #: A call that is less sure than this is only possible, and every answer says so.
 CONFIDENT = 0.8
 
