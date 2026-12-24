@@ -247,6 +247,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **git no longer shows `.code-intel/` as a new folder of your repository.** After a build it stood in `git status`, and
+  `git add -A` took the graph along. Now the folder has a `.gitignore` of its own, as `.venv` has. One that you put there stays
+  as it is, and a folder that you name with `--db` gets none, unless it is called `.code-intel`. A folder from before gets it
+  with the next build that has something to do.
 - **A test that a pull request's text names is looked for as pytest reads its name.** In `tests/test_cart.py::TestCart::test_total` the file, the
   class and the test are each looked for in what stands before them, and `*` and `**/` stand for any letters and folders. Before, any test
   of the last name in any file was enough, and for `test_go_*.py` the report said that a test `test_go_` is not in the repository.
