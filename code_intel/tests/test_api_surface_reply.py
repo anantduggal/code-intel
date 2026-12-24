@@ -21,11 +21,11 @@ ENDPOINTS, CALLERS, PATH_CALLS, MODULE_CALLS, TARGETS = "endpoints", "callers", 
 UNLISTED = "unlisted"
 QUERY_OF = (  # a text only that query contains -> the query
     ("LIMIT", ENDPOINTS),
-    ("ep.id IN $ep_ids", CALLERS),
-    ("CONTAINS $api_path_match", PATH_CALLS),
-    ("api.file_path CONTAINS $module", MODULE_CALLS),
-    ("api.id IN $api_ids", TARGETS),
-    ("f.metadata CONTAINS", UNLISTED),
+    ("json_each(:ep_ids)", CALLERS),
+    (":api_path_match", PATH_CALLS),
+    ("instr(file_path, :module)", MODULE_CALLS),
+    ("json_each(:api_ids)", TARGETS),
+    ("instr(metadata", UNLISTED),
 )
 MODULE_FILE = "frontend/packages/app/src/api/modules/invoice.ts"
 
@@ -34,12 +34,12 @@ class Graph:
     def __init__(self, **answers: list[tuple[Any, ...]] | Exception) -> None:
         self.answers = answers
         self.asked: list[tuple[str, dict[str, Any]]] = []
-        self.cypher: dict[str, str] = {}
+        self.sql: dict[str, str] = {}
 
-    def query(self, cypher: str, params: dict[str, Any]) -> list[tuple[Any, ...]]:
-        name = next(query for text, query in QUERY_OF if text in cypher)
+    def query(self, sql: str, params: dict[str, Any]) -> list[tuple[Any, ...]]:
+        name = next(query for text, query in QUERY_OF if text in sql)
         self.asked.append((name, params))
-        self.cypher[name] = cypher
+        self.sql[name] = sql
         answer = self.answers.get(name.replace(" ", "_"), [])
         if isinstance(answer, Exception):
             raise answer
@@ -95,24 +95,24 @@ def test_a_path_pairs_each_endpoint_with_its_fe_callers_and_lists_both_kinds_of_
 def test_the_queries_ask_for_endpoints_api_calls_and_the_edges_between_them() -> None:
     graph = Graph(endpoints=[("ep1", "GET /v1/x", "be/api.py", 10)])
     ask(graph, path="/v1/x")
-    assert f"ep.kind = '{NodeKind.ENDPOINT.value}'" in graph.cypher[ENDPOINTS]
-    assert graph.cypher[ENDPOINTS].endswith("LIMIT 50")  # at most 50 endpoints
-    assert f"r.type = '{EdgeType.CALLS_ENDPOINT.value}'" in graph.cypher[CALLERS]
-    assert f"api.kind = '{NodeKind.API_CALL.value}'" in graph.cypher[PATH_CALLS]
+    assert f"kind = '{NodeKind.ENDPOINT.value}'" in graph.sql[ENDPOINTS]
+    assert graph.sql[ENDPOINTS].endswith("LIMIT 50")  # at most 50 endpoints
+    assert f"r.type = '{EdgeType.CALLS_ENDPOINT.value}'" in graph.sql[CALLERS]
+    assert f"kind = '{NodeKind.API_CALL.value}'" in graph.sql[PATH_CALLS]
     graph = Graph(module_calls=[("c1", "getX", MODULE_FILE, 4)])
     ask(graph, module="invoice", scope="be")
     assert [name for name, _ in graph.asked] == [MODULE_CALLS, TARGETS, UNLISTED]
-    assert f"api.kind = '{NodeKind.API_CALL.value}'" in graph.cypher[MODULE_CALLS]
-    assert "repo" not in graph.cypher[MODULE_CALLS]  # the scope filters the endpoints, not the module's calls
-    assert f"r.type = '{EdgeType.CALLS_ENDPOINT.value}'" in graph.cypher[TARGETS]
+    assert f"kind = '{NodeKind.API_CALL.value}'" in graph.sql[MODULE_CALLS]
+    assert "repo" not in graph.sql[MODULE_CALLS]  # the scope filters the endpoints, not the module's calls
+    assert f"r.type = '{EdgeType.CALLS_ENDPOINT.value}'" in graph.sql[TARGETS]
 
 
 def test_trailing_stars_add_nothing_and_the_scope_filters_only_the_endpoints() -> None:
     graph = Graph()
-    ask(graph, path="/v1/invoice*", scope="be")  # CONTAINS already matches anywhere in the name
+    ask(graph, path="/v1/invoice*", scope="be")  # it already matches anywhere in the name
     assert graph.params(ENDPOINTS) == {"path_match": "/v1/invoice", "scope_ep": "be"}
     assert graph.params(PATH_CALLS) == {"api_path_match": "/v1/invoice"}
-    assert "repo" not in graph.cypher[PATH_CALLS]  # FE calls are looked for in every repo
+    assert "repo" not in graph.sql[PATH_CALLS]  # FE calls are looked for in every repo
     graph = Graph()
     ask(graph, path="**")
     assert graph.params(ENDPOINTS) == {"path_match": ""}  # matches every endpoint name, in every repo
@@ -130,7 +130,7 @@ def test_with_nothing_found_both_orphan_sections_say_none_and_the_hints_suggest_
     assert reply.startswith("(graph built 2 days ago)\n\n## API Surface: /v1/nothing\n\n### Unmatched FE calls\n- None\n")
     assert "### Matched endpoints" not in reply
     assert section(reply, "Uncalled BE endpoints") == ["- None"]
-    assert reply.endswith("- Use cypher for direct graph queries if you know the endpoint structure")
+    assert reply.endswith("- Use sql for direct graph queries if you know the endpoint structure")
     assert ask(Graph(), path="/v1/nothing", include_hints=False).endswith("### Uncalled BE endpoints\n- None")
 
 

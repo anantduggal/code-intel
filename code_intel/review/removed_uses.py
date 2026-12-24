@@ -29,6 +29,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, TypeAlias
 
 from code_intel.constants import NodeKind
+from code_intel.db import LINKS
 from code_intel.models import Node
 from code_intel.review.checks import Index, class_id_of, code_uses, module_file, qual_of
 from code_intel.review.decorated import Decorators, Home, Stands
@@ -78,7 +79,7 @@ class Use:
 
 
 class Queryable(Protocol):
-    def query(self, cypher: str, params: dict[str, Any] | None = None) -> list[Any]: ...
+    def query(self, sql: str, params: dict[str, Any] | None = None) -> list[Any]: ...
 
 
 class _Side(Protocol):
@@ -110,12 +111,11 @@ class _Stored:
     diff: Diff
 
     def files(self) -> set[str]:
-        return {r[0] for r in self.adapter.query("MATCH (f:CodeNode) WHERE f.kind = 'File' RETURN f.file_path")}
+        return {r[0] for r in self.adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")}
 
     def bases(self) -> Iterable[tuple[str, str]]:
         return self.adapter.query(
-            "MATCH (c:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type IN ['EXTENDS', 'IMPLEMENTS'] "
-            "AND c.kind = 'Class' AND b.kind = 'Class' RETURN c.id, b.id"
+            f"SELECT a.id, b.id FROM {LINKS} WHERE r.type IN ('EXTENDS', 'IMPLEMENTS') AND a.kind = 'Class' AND b.kind = 'Class'"
         )
 
     def text(self, path: str) -> str:
@@ -186,7 +186,7 @@ def is_dunder(name: str) -> bool:
 
 def named_in_code(adapter: Queryable, repo: Path, head: str, names: set[str]) -> set[str]:
     """Those of *names* that a file of the graph still has as a word (in a comment or a string too)."""
-    files = {r[0] for r in adapter.query("MATCH (f:CodeNode) WHERE f.kind = 'File' RETURN f.file_path")}
+    files = {r[0] for r in adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'")}
     return {name for name, by_path in lines_naming(repo, head, sorted(names)).items() if files & by_path.keys()}
 
 

@@ -849,24 +849,26 @@ def _write_graph_and_database(
     log: Log,
 ) -> tuple[str, StorageDelta]:
     """Persist the graph: the pickle and the database hold the same, normalised graph. Return (checksum, delta)."""
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
 
     dangling, duplicates, externals = work.graph.normalize_for_storage()
     log(f"Not stored: {dangling} dangling and {duplicates} duplicate edges, {externals} unreferenced externals")
     log("Serializing pickle...")
     stage("serialize")
     checksum = KnowledgeGraph.serialize(work.graph, work.symbols, db_path.parent / "graph.pickle")
-    stage("delta")  # which rows changed: for the search indexes
+    stage("delta")  # which rows changed: for the database and the search indexes
     delta = consume_normalized_delta(work.base_rows, work.graph, files_changed=changed)
     work.base_rows = StorageFingerprint()  # its memory is free before the database is written
     log(f"Storage delta: {delta.summary()}")
     stage("database")
-    log("Writing KuzuDB...")
-    # Always a new file. Rows changed in a copy of the last one made it grow with each update, to 2.2 GB where a new file
-    # has 66 MB, and in some of these files Kuzu 0.11.3 crashed when it deleted links.
-    with closing(KuzuAdapter(db_path)) as adapter:
-        adapter.drop_and_recreate()
-        adapter.bulk_load(work.graph)
+    log("Writing the database...")
+    with closing(GraphStore(db_path)) as adapter:
+        patch = delta if adapter.is_readable() else None  # the copy can be missing or damaged
+        if patch is None:
+            db_path.unlink(missing_ok=True)  # our own copy, in the staging folder
+        adapter.init_db()
+        patched = adapter.apply_delta(work.graph, patch)
+    log(f"Database: {'patched' if patched else 'rewritten'}")  # which path it took
     return checksum, delta
 
 

@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,11 +10,15 @@ from pathlib import Path
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import SYMBOL_COLUMNS, GraphStore
 from code_intel.graph_diff import main as compare
 from eval.perf.bench import git
-from eval.perf.storage import digest
 from search.bm25 import BM25Index
+
+
+def digest(rows):
+    hashes = sorted(hashlib.sha256(json.dumps(r).encode()).digest() for r in rows)
+    return len(rows), hashlib.sha256(b"".join(hashes)).hexdigest()
 
 
 def run_cli(log, *args):
@@ -25,17 +30,17 @@ def run_cli(log, *args):
 
 
 def rows(path):
-    reader = KuzuAdapter(path)
+    reader = GraphStore(path)
     reader.init_db(read_only=True)
     try:
-        nodes = digest(reader.query("MATCH (n:CodeNode) RETURN n.*"))
-        edges = digest(reader.query("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) RETURN a.id,b.id,r.*"))
-        if reader.query("MATCH ()-[r:CodeRelation]->() RETURN count(r)") != [[edges[0]]]:
+        nodes = digest(reader.query(f"SELECT {SYMBOL_COLUMNS} FROM CodeNode"))
+        edges = digest(reader.query("SELECT a.id,b.id,r.type, r.confidence, r.metadata FROM Link r JOIN CodeNode a ON "
+                                    "a.num = r.source JOIN CodeNode b ON b.num = r.target"))
+        if reader.query("SELECT count(*) FROM Link") != [(edges[0],)]:
             raise ValueError(f"Stored relationship count disagrees with the rows in {path}")
         return nodes, edges
     finally:
-        reader._conn.close()
-        reader._db.close()
+        reader.close()
 
 
 def scores(db):

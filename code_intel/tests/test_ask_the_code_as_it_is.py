@@ -22,9 +22,11 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import CallToolResult, TextContent
 
 from code_intel.cli import cli
+from code_intel.db import UnreadableDatabase
+from code_intel.explorer import app
 from code_intel.explorer.app import create_mcp_server, create_serve_app
 from code_intel.freshness.ask import ASKS, up_to_date
-from code_intel.freshness.revisions import RevisionStore, graph_dir
+from code_intel.freshness.revisions import DEFAULT_KEEP, RevisionStore, graph_dir
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphState
 from code_intel.mcp.server import cli as stdio
 from code_intel.tests.differential import Repo, as_it_was, build, load_search, stored_db_diff
@@ -371,7 +373,7 @@ def test_two_projects_with_graphs_in_one_folder_are_asked_at_once(tmp_path: Path
 
 @pytest.mark.parametrize("own", [True, False], ids=["its own last build is there", "only a copy is there"])
 def test_graphs_from_when_all_names_in_a_folder_shared_one_state(tmp_path: Path, own: bool) -> None:
-    """Nothing says of which project a mere copy is, so the user does. Until then it is read as it was."""
+    """Nothing says of which project a mere copy is, so the user does. Until then the command says to build."""
     projects, folder = _two(tmp_path), tmp_path / "graphs"
     for name, project in projects.items():
         build(project.path, folder / f"{name}.db", incremental=False)
@@ -382,7 +384,8 @@ def test_graphs_from_when_all_names_in_a_folder_shared_one_state(tmp_path: Path,
         _calls_more(project, "more")
     told = [] if own else ["--repo", str(projects["one"].path)]
     if not own:
-        assert _callers("lib.py:base", "--db", str(folder / "one.db")) == {"one_a"}
+        alone = CliRunner().invoke(cli, ["callers", "lib.py:base:Function", "--db", str(folder / "one.db")])
+        assert alone.exit_code == 1 and "Run `code-intel build`" in alone.output
     for name in projects:
         assert _callers("lib.py:base", "--db", str(folder / f"{name}.db"), *(told if name == "one" else [])) == {f"{name}_a", "more"}
     assert list((folder / "graphs").iterdir()) == []
@@ -737,16 +740,164 @@ def test_a_server_says_which_edit_its_answer_lacks(repo: Repo) -> None:
 
 def test_the_explorer_answers_for_the_code_as_it_is(repo: Repo) -> None:
     build(repo.path, _db(repo), incremental=False)
-    query = {"name": "cypher", "arguments": {"query": "MATCH (n:CodeNode) WHERE n.file_path = 'shop/order.py' RETURN n.name AS name"}}
+    query = {"name": "query", "arguments": {"query": "quote"}}
     with TestClient(create_serve_app(_db(repo)), base_url="http://localhost") as client:
         _saved(repo)
         said = client.post("/api/mcp", json={"method": "tools/call", "params": query}).text
     assert "quote" in said
 
 
-def test_a_graph_that_is_published_while_a_server_starts(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
-    from code_intel.explorer import app
+def _from_an_older_version(project: Path, db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with monkeypatch.context() as before:
+        before.setattr("code_intel.__version__", "0.0.1")
+        build(project, db, incremental=False)
+    (graph_dir(db) / "graph.db").write_bytes(b"KUZU and more")
 
+
+def test_a_server_starts_with_the_graph_of_an_older_version(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whoever installs a new version has one. The first question builds it again, also for a project that the user has to name."""
+    _from_an_older_version(repo.path, _db(repo), monkeypatch)
+    server = create_mcp_server(_db(repo))
+    assert "callers" in {tool.name for tool in asyncio.run(server.list_tools())}
+    assert "order" in _ask(server, "shop/cart.py:total")
+
+    kept = tmp_path / "kept" / "graph.db"
+    _from_an_older_version(repo.path, kept, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    shutil.move(repo.path, tmp_path / "there")
+    assert "order" in _ask(create_mcp_server(kept, repo_path=tmp_path / "there"), "shop/cart.py:total")
+
+
+@pytest.mark.parametrize("why", ["its project is not here", "its project is no repository any more", "a revision is named by its path"])
+def test_a_graph_of_an_older_version_that_nothing_can_build_again(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """A server in a container has the graph of its project and not the project. After an upgrade it answers from that graph."""
+    kept = tmp_path / "kept" / "graph.db"
+    _from_an_older_version(repo.path, kept, monkeypatch)
+    asked = graph_dir(kept) / "graph.db" if "revision" in why else kept
+    if "here" in why:
+        shutil.move(repo.path, tmp_path / "gone")
+        monkeypatch.chdir(tmp_path)
+    elif "repository" in why:
+        shutil.move(repo.path / ".git", tmp_path / "gone")
+    before = {file: file.read_bytes() for file in kept.parent.rglob("*") if file.is_file()}
+    for _ in range(2):
+        assert _callers("shop/cart.py:total", "--db", str(asked)) == {"order"}
+    server = create_mcp_server(asked)
+    assert "order" in _ask(server, "shop/cart.py:total")
+    found = asyncio.run(server.call_tool("search", {"query": "old_rate"}))  # its search index comes along
+    assert "shop/tax.py" in str(found)
+    with TestClient(create_serve_app(asked), base_url="http://localhost") as page:
+        said = page.post("/api/mcp", json={"method": "tools/call", "params": {"name": "page", "arguments": {"question": "totals"}}}).json()
+    assert json.loads(said["result"]["content"][0]["text"])["nodes"] > 10
+    assert {file: file.read_bytes() for file in kept.parent.rglob("*") if file.is_file()} == before
+
+
+def _exports(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, most: int = 5) -> list[Path]:
+    """The graph's own folders of up to five commits, each with another caller: three from an older version, two of this one. The
+    project is gone then."""
+    exports = []
+    for number in range(most):
+        repo.write("shop/order.py", SHOP["shop/order.py"].replace("def order", f"def order{number}"))
+        repo.commit(str(number))
+        db = tmp_path / str(number) / "graph.db"
+        if number < 3:
+            _from_an_older_version(repo.path, db, monkeypatch)
+        else:
+            build(repo.path, db, incremental=False)
+        exports.append(graph_dir(db))
+    shutil.move(repo.path, tmp_path / "gone")
+    monkeypatch.chdir(tmp_path)
+    return exports
+
+
+def test_graphs_that_replace_each_other_in_one_place(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Who serves a graph replaces it by the next one: the same names, and from an archive also the same times. A command and the
+    server that runs answer from the one that is there, and of what was read from the older ones the last stay, as after a build."""
+    exports, served, graphs, server = _exports(repo, tmp_path, monkeypatch), tmp_path / "served", tmp_path / "cache/code-intel/graphs", None
+    for number in (0, 1, 2, 0, 1, 3, 4, 3, 0):
+        shutil.rmtree(served, ignore_errors=True)
+        shutil.copytree(exports[number], served)
+        for file in served.rglob("*"):
+            os.utime(file, (0, 0))
+        server = server or create_mcp_server(served / "graph.db")
+        assert _callers("shop/cart.py:total", "--db", str(served / "graph.db")) == {f"order{number}"}
+        assert re.findall(r"order\d", _ask(server, "shop/cart.py:total")) == [f"order{number}"]
+        [folder] = graphs.iterdir()
+        assert len(RevisionStore(folder).revisions()) <= DEFAULT_KEEP
+    (exports[0] / "graph.pickle").write_bytes(b"damaged")
+    shutil.rmtree(served)
+    shutil.copytree(exports[0], served)
+    asked = CliRunner().invoke(cli, ["callers", "total", "--db", str(served / "graph.db")])
+    assert asked.exit_code == 1 and "holds no graph that this version of code-intel can read" in asked.output
+
+
+def test_of_a_folder_only_what_a_build_wrote_is_read_over(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A graph can lie in a folder of the user's, with other things in it."""
+    [export], served, graphs = _exports(repo, tmp_path, monkeypatch, 1), tmp_path / "served", tmp_path / "cache/code-intel/graphs"
+    shutil.copytree(export, served)
+    (served / "drawings.parts").mkdir()
+    for name in ("sketches.json", "drawings.parts/sketch.txt", "letter.txt"):
+        (served / name).write_text("mine")
+    for _ in range(2):
+        assert _callers("shop/cart.py:total", "--db", str(served / "graph.db")) == {"order0"}
+        (served / "sketches.json").write_text("changed")
+    [folder] = graphs.iterdir()
+    [revision] = RevisionStore(folder).revisions()
+    there = {str(path.relative_to(export)) for path in export.rglob("*")}
+    assert {str(path.relative_to(folder / "graphs" / revision)) for path in (folder / "graphs" / revision).rglob("*")} == there
+
+
+def test_what_was_read_from_an_older_version_goes_when_that_graph_does(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    held = []
+    for name in ("one", "two"):
+        kept = tmp_path / name / "graph.db"
+        _from_an_older_version(repo.path, kept, monkeypatch)
+        shutil.move(repo.path, tmp_path / "away")
+        assert _callers("shop/cart.py:total", "--db", str(kept)) == {"order"}
+        shutil.move(tmp_path / "away", repo.path)
+        held.append({folder.name for folder in (tmp_path / "cache" / "code-intel" / "graphs").iterdir()})
+        shutil.rmtree(kept.parent)
+    assert [len(names) for names in held] == [1, 1] and held[0] != held[1]
+
+
+def test_a_database_of_an_older_version_alone_is_named(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the database that it no longer has could read that file: what else a build writes is not there."""
+    kept = tmp_path / "kept" / "graph.db"
+    _from_an_older_version(repo.path, kept, monkeypatch)
+    (graph_dir(kept) / "graph.pickle").unlink()
+    shutil.move(repo.path, tmp_path / "gone")
+    monkeypatch.chdir(tmp_path)
+    asked = CliRunner().invoke(cli, ["callers", "total", "--db", str(kept)])
+    assert asked.exit_code == 1 and "holds no graph that this version of code-intel can read" in asked.output
+    with pytest.raises(UnreadableDatabase):
+        create_mcp_server(kept)
+
+
+@pytest.mark.parametrize("pages", [0, 1], ids=["from its start", "behind its first page"])
+def test_a_server_starts_with_a_damaged_graph(repo: Repo, pages: int) -> None:
+    """Only a build by hand puts it right, and nobody takes it for a graph without symbols."""
+    build(repo.path, _db(repo), incremental=False)
+    file = graph_dir(_db(repo)) / "graph.db"
+    whole = file.read_bytes()
+    keep = pages * int.from_bytes(whole[16:18], "big")
+    file.write_bytes(whole[:keep] + bytes(len(whole) - keep))
+    server = create_mcp_server(_db(repo))
+    with pytest.raises(RuntimeError, match="Run `code-intel build`"):
+        _ask(server, "shop/cart.py:total")
+    with TestClient(create_serve_app(_db(repo)), base_url="http://localhost") as page:
+        said = page.post("/api/mcp", json={"method": "tools/call", "params": {"name": "query", "arguments": {"query": "total"}}}).json()
+    assert "Run `code-intel build`" in said["error"]["message"]
+    build(repo.path, _db(repo), incremental=False)
+    assert "order" in _ask(server, "shop/cart.py:total")
+
+
+@pytest.mark.parametrize("older", [True, False], ids=["over an older one", "the first one"])
+def test_a_graph_that_is_published_while_a_server_starts(repo: Repo, monkeypatch: pytest.MonkeyPatch, older: bool) -> None:
+    if older:
+        _from_an_older_version(repo.path, _db(repo), monkeypatch)
     make = app._empty_graph
 
     def while_a_build_ends(load: Callable[[Path, str | None], GraphState]) -> GraphState:

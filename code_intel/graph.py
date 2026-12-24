@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.models import Edge, GraphDelta, Node
+from code_intel.models import Edge, Node
 from pipeline.symbol_table import SymbolTable
 
 # Language plug-ins write these during tracing (decision 0060). They are inputs to global analysis.
@@ -457,96 +457,6 @@ class KnowledgeGraph:
             e for e in self._edges
             if not (e.target_id == community_id and e.type == EdgeType.MEMBER_OF)
         ]
-
-    # ------------------------------------------------------------------
-    # Delta computation (Phase 45)
-    # ------------------------------------------------------------------
-
-    def diff(self, old: KnowledgeGraph, changed_files: set[str] | None = None) -> GraphDelta:
-        """Compute structural diff between this (new) graph and an old graph.
-
-        Args:
-            old: Previous graph snapshot.
-            changed_files: Files that changed between builds. Nodes in these files
-                are treated as remove+add (D-11: no field-level comparison).
-
-        Returns:
-            GraphDelta with all classification lists populated.
-        """
-        old_ids = old.node_ids()
-        new_ids = self.node_ids()
-        changed_files = changed_files or set()
-
-        # Pure additions and removals
-        added_ids = new_ids - old_ids
-        removed_ids = old_ids - new_ids
-
-        # Changed-file nodes (D-11): nodes in both graphs whose file changed
-        # are treated as delete + reinsert
-        changed_file_ids: set[str] = set()
-        common_ids = old_ids & new_ids
-        for nid in common_ids:
-            old_node = old.get_node(nid)
-            if old_node and old_node.file_path in changed_files:
-                changed_file_ids.add(nid)
-
-        # Merge changed-file nodes into added/removed sets
-        effective_removed_ids = removed_ids | changed_file_ids
-        effective_added_ids = added_ids | changed_file_ids
-
-        # Modified metadata (D-12, D-13): same file, different metadata
-        modified_nodes: list[Node] = []
-        stable_ids = common_ids - changed_file_ids
-        for nid in stable_ids:
-            old_node = old.get_node(nid)
-            new_node = self.get_node(nid)
-            if old_node and new_node:
-                old_meta = json.dumps(old_node.metadata, sort_keys=True)
-                new_meta = json.dumps(new_node.metadata, sort_keys=True)
-                if old_meta != new_meta:
-                    modified_nodes.append(new_node)
-
-        # Build added_nodes list
-        added_nodes = [self.get_node(nid) for nid in effective_added_ids]
-        added_nodes = [n for n in added_nodes if n is not None]
-
-        # Edge delta (D-15)
-        old_edge_keys = {(e.source_id, e.target_id, e.type.value) for e in old.iter_edges()}
-
-        # Removed edges: old edges where source or target is in removed set
-        removed_edge_keys = [k for k in old_edge_keys if k[0] in effective_removed_ids or k[1] in effective_removed_ids]
-
-        # Added edges: new edges whose key is not in old OR whose source/target is in added set
-        added_edges: list[Edge] = []
-        for edge in self.iter_edges():
-            key = (edge.source_id, edge.target_id, edge.type.value)
-            if key not in old_edge_keys or edge.source_id in effective_added_ids or edge.target_id in effective_added_ids:
-                added_edges.append(edge)
-
-        edge_delta_count = len(added_edges) + len(removed_edge_keys)
-
-        # Entry point detection
-        entry_point_changed = False
-        for node in added_nodes:
-            if node.kind == NodeKind.ENDPOINT:
-                entry_point_changed = True
-                break
-        if not entry_point_changed:
-            for nid in effective_removed_ids:
-                old_node = old.get_node(nid)
-                if old_node and old_node.kind == NodeKind.ENDPOINT:
-                    entry_point_changed = True
-                    break
-
-        return GraphDelta(
-            added_nodes=added_nodes,
-            removed_node_ids=list(effective_removed_ids),
-            modified_nodes=modified_nodes,
-            added_edges=added_edges,
-            removed_edge_keys=removed_edge_keys,
-            edge_delta_count=edge_delta_count,
-            entry_point_changed=entry_point_changed,
-        )
 
     # ------------------------------------------------------------------
     # Pickle persistence (Phase 45)

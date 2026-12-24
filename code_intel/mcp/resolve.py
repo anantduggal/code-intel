@@ -88,7 +88,7 @@ def _named(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
         return [i for i in symbols.exact(q) if symbols.entries[i].kind != "File"]
     if isinstance(adapter, ServingGraph):
         return adapter.named(q)
-    rows = adapter.query("MATCH (n:CodeNode) WHERE n.name = $q AND n.kind <> 'File' RETURN n.id ORDER BY n.id", {"q": q})
+    rows = adapter.query("SELECT id FROM CodeNode WHERE name = :q AND kind <> 'File' ORDER BY id", {"q": q})
     return [r[0] for r in rows]
 
 

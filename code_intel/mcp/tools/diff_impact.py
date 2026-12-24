@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.gitref import BadRef, bad_ref_message
 from code_intel.mcp.formatting import format_places, format_symbol_ref
 from code_intel.mcp.hints import diff_impact_hints
@@ -41,7 +41,7 @@ _MAX_PLACES = 5
 
 
 def format_diff_impact(
-    adapter: KuzuAdapter,
+    adapter: GraphStore,
     repo_path: str,
     ref: str | None,
     max_depth: int,
@@ -53,7 +53,7 @@ def format_diff_impact(
     """Analyse blast radius for all changed symbols in a git diff.
 
     Args:
-        adapter: KuzuAdapter for Cypher queries.
+        adapter: The stored graph.
         repo_path: Path to the git repository root.
         ref: Git ref to diff against (e.g. "HEAD~3", "main..HEAD").
             If None, diffs working tree against HEAD.
@@ -102,7 +102,7 @@ class _BlastRadius:
     processes: dict[str, list[str]]
 
 
-def _blast_radius(adapter: KuzuAdapter, change: Change, max_depth: int, scope: ScopeType) -> _BlastRadius:
+def _blast_radius(adapter: GraphStore, change: Change, max_depth: int, scope: ScopeType) -> _BlastRadius:
     """Traverse from every changed symbol across all repositories. The scope then filters the merged tiers, and so the
     summary and the tier lists; each changed symbol's own tiers, in the per-symbol section, stay unfiltered."""
     found = dependents(adapter, change.code, change.removed, max_depth)

@@ -19,7 +19,7 @@ from code_intel.advanced.overview import format_overview, overview
 from code_intel.agent.augmentation import enrich_symbols
 from code_intel.cli_graph.queries import callers_data, impact_data
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.explorer.app import create_serve_app
 from code_intel.graph import KnowledgeGraph
 from code_intel.intent.comment_extractor import _find_enclosing_symbol
@@ -85,7 +85,7 @@ def _shop() -> tuple[list[Node], list[Edge]]:
     return nodes, edges
 
 
-def _build(tmp: Path, seed: int) -> KuzuAdapter:
+def _build(tmp: Path, seed: int) -> GraphStore:
     nodes, edges = _shop()
     rng = random.Random(seed)
     rng.shuffle(nodes)
@@ -95,7 +95,7 @@ def _build(tmp: Path, seed: int) -> KuzuAdapter:
         g.add_node(n)
     for e in edges:
         g.add_edge(e)
-    with KuzuAdapter(tmp / f"g{seed}.db") as writer:
+    with GraphStore(tmp / f"g{seed}.db") as writer:
         writer.init_db()
         writer.bulk_load(g)
     reader = _AnyOrder(tmp / f"g{seed}.db")
@@ -104,24 +104,24 @@ def _build(tmp: Path, seed: int) -> KuzuAdapter:
     return reader
 
 
-class _AnyOrder(KuzuAdapter):
+class _AnyOrder(GraphStore):
     """A database is free to return the rows of a query without ORDER BY in any order. This one does."""
 
     rng: random.Random
 
-    def query(self, cypher, parameters=None):
-        rows = super().query(cypher, parameters)
-        return rows if "ORDER BY" in cypher else self.rng.sample(rows, len(rows))
+    def query(self, sql, parameters=None):
+        rows = super().query(sql, parameters)
+        return rows if "ORDER BY" in sql else self.rng.sample(rows, len(rows))
 
-    def read_columns(self, cypher):
-        table = super().read_columns(cypher)
+    def _table(self, sql, kinds):
+        table = super()._table(sql, kinds)
         return table.take(self.rng.sample(range(len(table)), len(table)))
 
 
 CLASS = "shop/pricing.py:Discount:Class"
 
 
-def _resources(adapter: KuzuAdapter) -> str:
+def _resources(adapter: GraphStore) -> str:
     mcp = FastMCP("test")
     register_resources(mcp, adapter, "", None)
 
@@ -131,7 +131,7 @@ def _resources(adapter: KuzuAdapter) -> str:
     return "\n".join(asyncio.run(read()))
 
 
-def _of_a_change(adapter: KuzuAdapter, include: list[str]) -> str:
+def _of_a_change(adapter: GraphStore, include: list[str]) -> str:
     """diff_impact's reply for a change of the whole of pricing.py, git replaced."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(diff_impact, "_get_changed_files", lambda repo, ref: ["shop/pricing.py"])
@@ -145,7 +145,7 @@ def _dead_in_the_explorer(db: Path) -> str:
         return client.post("/api/mcp", json=call).json()["result"]["content"][0]["text"]
 
 
-def _answers(adapter: KuzuAdapter) -> dict[str, str]:
+def _answers(adapter: GraphStore) -> dict[str, str]:
     users = [{"id": f"shop/users.py:use_{i}:Function"} for i in range(6)]
     served = serving_graph(adapter)
     assert served is not adapter
@@ -201,7 +201,7 @@ def test_tests_to_run_are_nearest_first(tmp_path):
 
 def test_callees_that_tie_on_file_and_line_keep_one_order():
     """Two callees on the same line (or both without a line) tie on (score, file, line): the id decides, not the row
-    order Kuzu returns them in, so the same one survives the limit in every build."""
+    order the store returns them in, so the same one survives the limit in every build."""
     from code_intel.mcp.tools.impact import _batch_callees
 
     rows = [("shop/a.py:f:Function", "f", "Function", "shop/a.py", 3, 1.0),
@@ -212,8 +212,8 @@ def test_callees_that_tie_on_file_and_line_keep_one_order():
         def __init__(self, order):
             self.order = order
 
-        def query(self, cypher, params=None):
-            return [] if "DEFINES" in cypher or "metadata" in cypher else list(self.order)  # no member, no interface
+        def query(self, sql, params=None):
+            return [] if "DEFINES" in sql or "metadata" in sql else list(self.order)  # no member, no interface
 
     import code_intel.mcp.tools.impact as impact
 

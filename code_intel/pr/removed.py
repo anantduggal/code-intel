@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from code_intel.constants import SCOPE_KINDS
+from code_intel.db import among
 from code_intel.graph import joined_places, sure_places
 from code_intel.models import Node
 from code_intel.pr.diff import symbols_in_files
@@ -55,7 +56,7 @@ def removed_impact(adapter: Any, repo: str, diff: Diff, removed: list[Node]) -> 
 
 def _defined_nowhere(adapter: Any, names: list[str]) -> set[str]:
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.name IN $names AND n.kind IN $kinds RETURN DISTINCT n.name",
+        f"SELECT DISTINCT name FROM CodeNode WHERE name {among('names')} AND kind {among('kinds')}",
         {"names": names, "kinds": sorted(SCOPE_KINDS)},
     )
     return set(names) - {r[0] for r in rows}

@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from code_intel.advanced import why as W
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 
 
 def pct(xs: list[float], q: float) -> float:
@@ -25,7 +25,7 @@ def pct(xs: list[float], q: float) -> float:
 
 def main() -> None:
     db, gd, sample_path, out = sys.argv[1:5]
-    a = KuzuAdapter(Path(db))
+    a = GraphStore(Path(db))
     a.init_db(read_only=True)
     sample = json.loads(Path(sample_path).read_text())
     passes = {}

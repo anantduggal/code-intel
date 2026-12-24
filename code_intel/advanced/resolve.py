@@ -16,12 +16,12 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from code_intel.constants import NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import LINKS, GraphStore, among
 from code_intel.graph import places_of
 from code_intel.models import is_nested_def
 
@@ -45,7 +45,7 @@ _KIND_RANK = {k: i for i, k in enumerate(SYMBOL_KINDS)}
 _KINDS = frozenset(k.value for k in NodeKind)
 #: The node fields a NodeInfo is read from, in order.
 _FIELDS = ("id", "name", "kind", "file_path", "start_line", "end_line", "is_test")
-_NODE_COLUMNS = ", ".join(f"n.{f}" for f in _FIELDS)
+_NODE_COLUMNS = ", ".join(_FIELDS)
 #: Most candidates kept for one name.
 MAX_CANDIDATES = 8
 
@@ -108,11 +108,11 @@ def qualified_name(node_id: str, file_path: str | None, name: str) -> str:
 
 
 def _line(value: Any) -> int | None:
-    """A line number from a Kuzu INT64 column (None, or NaN from a pandas load, mean no line)."""
+    """A line number (None, or NaN from a pandas load, mean no line)."""
     return int(value) if isinstance(value, (int, float)) and not math.isnan(value) else None
 
 
-def _row_to_info(row: list[Any]) -> NodeInfo:
+def _row_to_info(row: Sequence[Any]) -> NodeInfo:
     start, end = row[4], row[5]
     return NodeInfo(
         id=row[0],
@@ -125,18 +125,18 @@ def _row_to_info(row: list[Any]) -> NodeInfo:
     )
 
 
-def node_infos(adapter: KuzuAdapter, ids: list[str]) -> dict[str, NodeInfo]:
+def node_infos(adapter: GraphStore, ids: list[str]) -> dict[str, NodeInfo]:
     """Node rows for ``ids`` in one query."""
     if not ids:
         return {}
-    rows = adapter.query(f"MATCH (n:CodeNode) WHERE n.id IN $ids RETURN {_NODE_COLUMNS}", {"ids": list(ids)})
+    rows = adapter.query(f"SELECT {_NODE_COLUMNS} FROM CodeNode WHERE id {among('ids')}", {"ids": list(ids)})
     return {r[0]: _row_to_info(r) for r in rows}
 
 
-def matching_nodes(adapter: KuzuAdapter, match: str, params: dict[str, Any], alias: str = "n") -> list[NodeInfo]:
-    """The nodes a query binds to ``alias``, as NodeInfo; ``match`` is the query up to its RETURN."""
+def matching_nodes(adapter: GraphStore, source: str, params: dict[str, Any], alias: str) -> list[NodeInfo]:
+    """The symbols that a query calls ``alias``, as NodeInfo; ``source`` is the query from its FROM on."""
     columns = ", ".join(f"{alias}.{f}" for f in _FIELDS)
-    return [_row_to_info(r) for r in adapter.query(f"{match} RETURN {columns}", params)]
+    return [_row_to_info(r) for r in adapter.query(f"SELECT {columns} {source}", params)]
 
 
 def _rank(info: NodeInfo) -> tuple[Any, ...]:
@@ -146,25 +146,25 @@ def _rank(info: NodeInfo) -> tuple[Any, ...]:
     return (info.is_test, kind, len(info.file_path), info.file_path, info.start_line or 0)
 
 
-def _ranked(query: str, rows: list[list[Any]], how: str) -> Resolution:
+def _ranked(query: str, rows: list[tuple[Any, ...]], how: str) -> Resolution:
     infos = sorted({r[0]: _row_to_info(r) for r in rows}.values(), key=_rank)
     return Resolution(query=query, candidates=infos[:MAX_CANDIDATES], total=len(infos), how=how)
 
 
-def _match(adapter: KuzuAdapter, where: str, params: dict[str, Any]) -> list[list[Any]]:
+def _match(adapter: GraphStore, where: str, params: dict[str, Any]) -> list[tuple[Any, ...]]:
     return adapter.query(
-        f"MATCH (n:CodeNode) WHERE ({where}) AND n.kind IN $kinds RETURN {_NODE_COLUMNS}",
+        f"SELECT {_NODE_COLUMNS} FROM CodeNode WHERE ({where}) AND kind {among('kinds')}",
         {**params, "kinds": list(SYMBOL_KINDS)},
     )
 
 
-def resolve(adapter: KuzuAdapter, query: str) -> Resolution:
+def resolve(adapter: GraphStore, query: str) -> Resolution:
     """Resolve ``query`` to ranked graph nodes (see the module docstring for the accepted forms)."""
     q = query.strip()
     if not q:
         return Resolution(query=query)
 
-    rows = adapter.query(f"MATCH (n:CodeNode) WHERE n.id = $id RETURN {_NODE_COLUMNS}", {"id": q})
+    rows = adapter.query(f"SELECT {_NODE_COLUMNS} FROM CodeNode WHERE id = :id", {"id": q})
     if rows:
         return _ranked(query, rows, "id")
 
@@ -175,8 +175,7 @@ def resolve(adapter: KuzuAdapter, query: str) -> Resolution:
             path = path.rstrip(":")
             rows = _match(
                 adapter,
-                "(n.file_path = $path OR ends_with(n.file_path, $slash_path)) AND "
-                "(n.name = $name OR n.id CONTAINS $qual)",
+                "(file_path = :path OR ends_with(file_path, :slash_path)) AND (name = :name OR instr(id, :qual) > 0)",
                 {"path": path, "slash_path": "/" + path, "name": name, "qual": f":{name}:"},
             )
             if rows:
@@ -185,8 +184,7 @@ def resolve(adapter: KuzuAdapter, query: str) -> Resolution:
     # a file path
     if "/" in q or "." in q.rsplit("/", 1)[-1]:
         rows = adapter.query(
-            f"MATCH (n:CodeNode) WHERE n.kind = 'File' AND (n.file_path = $path OR ends_with(n.file_path, $slash)) "
-            f"RETURN {_NODE_COLUMNS}",
+            f"SELECT {_NODE_COLUMNS} FROM CodeNode WHERE kind = 'File' AND (file_path = :path OR ends_with(file_path, :slash))",
             {"path": q.rstrip("/"), "slash": "/" + q.rstrip("/")},
         )
         if rows:
@@ -197,20 +195,20 @@ def resolve(adapter: KuzuAdapter, query: str) -> Resolution:
     if "::" in q and "/" not in q:
         parts = [p for p in q.split("::") if p]
         for i in range(max(len(parts) - 1, 1)):
-            rows = _match(adapter, "n.id CONTAINS $qual", {"qual": ":" + ".".join(parts[i:]) + ":"})
+            rows = _match(adapter, "instr(id, :qual) > 0", {"qual": ":" + ".".join(parts[i:]) + ":"})
             if rows:
                 return _ranked(query, rows, "qualified")
 
     # Class.method (or any dotted qualified name)
     if "." in q:
-        rows = _match(adapter, "n.id CONTAINS $qual", {"qual": f":{q}:"})
+        rows = _match(adapter, "instr(id, :qual) > 0", {"qual": f":{q}:"})
         if rows:
             return _ranked(query, rows, "qualified")
 
-    rows = _match(adapter, "n.name = $name", {"name": q})
+    rows = _match(adapter, "name = :name", {"name": q})
     if rows:
         return _ranked(query, rows, "name")
-    rows = _match(adapter, "lower(n.name) = $name", {"name": q.lower()})
+    rows = _match(adapter, "lower(name) = :name", {"name": q.lower()})
     if rows:
         return _ranked(query, rows, "name (case-insensitive)")
 
@@ -218,19 +216,19 @@ def resolve(adapter: KuzuAdapter, query: str) -> Resolution:
     # only ``BaseCommand.main`` exists); anything else gets suggestions, never a guess.
     tail = q.rsplit(".", 1)[-1].rsplit(":", 1)[-1]
     if "." in q and tail:
-        rows = _match(adapter, "n.name = $name AND n.kind = 'Method'", {"name": tail})
+        rows = _match(adapter, "name = :name AND kind = 'Method'", {"name": tail})
         if len(rows) == 1:
             res = _ranked(query, rows, f"nearest: the only method named {tail}")
             return res
         if rows:
             return Resolution(query=query, suggestions=sorted({r[0] for r in rows})[:5])
     if len(tail) >= 3:
-        rows = _match(adapter, "lower(n.name) CONTAINS $part", {"part": tail.lower()})
+        rows = _match(adapter, "instr(lower(name), :part) > 0", {"part": tail.lower()})
         return Resolution(query=query, suggestions=[c.id for c in _ranked(query, rows, "").candidates[:5]])
     return Resolution(query=query)
 
 
-def members(adapter: KuzuAdapter, node: NodeInfo) -> list[str]:
+def members(adapter: GraphStore, node: NodeInfo) -> list[str]:
     """What a class or file stands for in a path: a class's methods; a file's symbols and their methods."""
     if node.kind not in (NodeKind.CLASS.value, NodeKind.INTERFACE.value, NodeKind.FILE.value):
         return []
@@ -238,8 +236,7 @@ def members(adapter: KuzuAdapter, node: NodeInfo) -> list[str]:
     frontier = [node.id]
     for _ in range(2 if node.kind == NodeKind.FILE.value else 1):
         rows = adapter.query(
-            "MATCH (a:CodeNode)-[r:CodeRelation]->(m:CodeNode) WHERE a.id IN $ids AND r.type = 'DEFINES' "
-            "RETURN m.id, m.kind",
+            f"SELECT b.id, b.kind FROM {LINKS} WHERE a.id {among('ids')} AND r.type = 'DEFINES'",
             {"ids": frontier},
         )
         out.extend(r[0] for r in rows)

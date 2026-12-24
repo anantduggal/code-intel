@@ -36,7 +36,7 @@ from pathlib import Path
 from code_intel.advanced.changes import changes, read_since
 from code_intel.advanced.resolve import SYMBOL_KINDS
 from code_intel.advanced.tests_for import is_test_file
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.review import touched
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -96,17 +96,20 @@ def _git(repo: Path, *args: str) -> str:
 class Graph:
     """Every symbol with a span (id -> file, start, end, is a test), every file, and every CALLS edge, loaded once."""
 
-    def __init__(self, adapter: KuzuAdapter) -> None:
+    def __init__(self, adapter: GraphStore) -> None:
         rows = adapter.query(
-            "MATCH (n:CodeNode) WHERE n.kind IN $kinds AND n.start_line > 0 RETURN n.id, n.file_path, n.start_line, n.end_line, n.is_test",
+            "SELECT n.id, n.file_path, n.start_line, n.end_line, n.is_test FROM CodeNode n WHERE n.kind IN (SELECT "
+            "value FROM json_each(:kinds)) AND n.start_line > 0",
             {"kinds": list(SYMBOL_KINDS)},
         )
         self.symbols = {r[0]: (r[1], r[2], r[3] or r[2], bool(r[4]) or is_test_file(r[1])) for r in rows}
         self.in_file: defaultdict[str, list[str]] = defaultdict(list)
         for i, (path, *_) in self.symbols.items():
             self.in_file[path].append(i)
-        self.files = {r[0] for r in adapter.query("MATCH (n:CodeNode) WHERE n.kind = 'File' RETURN n.file_path")}
-        rows = adapter.query("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'CALLS' RETURN a.id, b.id")
+        self.files = {r[0] for r in adapter.query("SELECT n.file_path FROM CodeNode n WHERE n.kind = 'File'")}
+        rows = adapter.query(
+            "SELECT a.id, b.id FROM Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON b.num = r.target WHERE r.type = 'CALLS'"
+        )
         self.calls = [(a, b) for a, b in rows if a != b]
 
     def innermost(self, path: str, line: int) -> str | None:
@@ -208,7 +211,7 @@ def _row(window: Window, i: str) -> tuple[str, int, int, bool]:
     return (i, added, removed, i in window.new)
 
 
-def answered(adapter: KuzuAdapter, repo: Path, target: str, since: str, window: Window) -> dict[str, object]:
+def answered(adapter: GraphStore, repo: Path, target: str, since: str, window: Window) -> dict[str, object]:
     r = changes(adapter, target, since, repo=repo)
     if r.error:
         return {"error": r.error}
@@ -250,7 +253,7 @@ def moved(graph: Graph, window: Window, every: list[str]) -> set[str]:
 def main(argv: list[str]) -> int:
     db, repo, since = argv[1], Path(argv[2]), argv[3]
     limit = int(argv[4]) if len(argv) > 4 else _EVERYTHING
-    adapter = KuzuAdapter(Path(db))
+    adapter = GraphStore(Path(db))
     adapter.init_db(read_only=True)
     graph = Graph(adapter)
     base = read_since(repo, since).sha
@@ -266,7 +269,7 @@ def main(argv: list[str]) -> int:
     return 1 if failed else 0
 
 
-def compare(adapter: KuzuAdapter, repo: Path, since: str, graph: Graph, window: Window, chosen: list[str]) -> tuple[int, int]:
+def compare(adapter: GraphStore, repo: Path, since: str, graph: Graph, window: Window, chosen: list[str]) -> tuple[int, int]:
     """Each target's expected answer against ``changes``': how many differ (each printed), and how many entries."""
     failed = entries = 0
     for target in chosen:

@@ -196,7 +196,7 @@ def test_build_and_core_mcp_tools_without_vendor_sdks(tmp_path: Path) -> None:
                 "query_hybrid_fallback": {{"query": "cart total", "mode": "hybrid"}},
                 "context": {{"symbol": fn}},
                 "impact": {{"symbol": f"shop/cart.py:price_of:{{NodeKind.FUNCTION}}", "include": ["all"]}},
-                "cypher": {{"query": "MATCH (n:CodeNode) RETURN count(n)"}},
+                "sql": {{"query": "SELECT count(*) FROM CodeNode"}},
                 "dead_code": {{"include": ["all"]}},
                 "detect_changes": {{}},
             }}
@@ -222,7 +222,7 @@ def test_build_and_core_mcp_tools_without_vendor_sdks(tmp_path: Path) -> None:
     assert out["loaded"] == []
 
     tools = set(out["tools"])
-    assert {"query", "context", "impact", "detect_changes", "diff_impact", "dead_code", "coupling", "cypher"} <= tools
+    assert {"query", "context", "impact", "detect_changes", "diff_impact", "dead_code", "coupling", "sql"} <= tools
     assert not tools & {"query_intent", "link_doc", "query_feature"}
     assert "query_intent" not in out["instructions"] and "query_feature" not in out["instructions"]
 
@@ -231,7 +231,7 @@ def test_build_and_core_mcp_tools_without_vendor_sdks(tmp_path: Path) -> None:
     assert "Hybrid unavailable" in outputs["query_hybrid_fallback"]
     assert "place_order" in outputs["context"]
     assert "total" in outputs["impact"], outputs["impact"]  # Cart.total calls price_of
-    assert outputs["cypher"].strip()
+    assert outputs["sql"].strip()
     assert "unused_helper" in outputs["dead_code"]
     assert outputs["detect_changes"].strip()
 
@@ -261,6 +261,6 @@ def test_instructions_list_intent_tools_only_when_registered() -> None:
     assert "query_intent" not in instructions(without_intent)
     assert "query_intent" in instructions(everything)
     assert "GCP_CREDENTIALS_JSON" not in instructions(everything)
-    # core tools (cypher among them) are named by their own descriptions, not the instructions
+    # core tools (sql among them) are named by their own descriptions, not the instructions
     for always in ("list_features", "feature_context", "api_surface"):
         assert always in instructions(without_intent)

@@ -1,6 +1,7 @@
 # 0014. The explorer reads the graph through the read-only bridge, lays it out in the browser, and ships built
 
-**Status:** Accepted (`d482d41`, `b2e0146`, `1ba469c`, `6931986`).
+**Status:** Accepted (`d482d41`, `b2e0146`, `1ba469c`, `6931986`). Since [0155](0155-the-graph-is-stored-in-sqlite.md) the page
+names its questions and sends no queries.
 
 ## Context
 

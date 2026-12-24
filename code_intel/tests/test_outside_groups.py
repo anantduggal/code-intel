@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.explorer.app import create_serve_app
 from code_intel.explorer.outside_groups import REST, folders_that_fit, outside_groups
 from code_intel.graph import KnowledgeGraph
@@ -48,20 +48,20 @@ def _graph(
 
 
 @contextmanager
-def _stored(tmp_path: Path, graph: KnowledgeGraph) -> Iterator[KuzuAdapter]:
+def _stored(tmp_path: Path, graph: KnowledgeGraph) -> Iterator[GraphStore]:
     (tmp_path / ".code-intel").mkdir()
-    adapter = KuzuAdapter(tmp_path / ".code-intel" / "graph.db")
-    adapter.init_db()
-    adapter.bulk_load(graph)
+    store = GraphStore(tmp_path / ".code-intel" / "graph.db")
+    store.init_db()
+    store.bulk_load(graph)
     try:
-        yield adapter
+        yield store
     finally:
-        adapter.close()
+        store.close()
 
 
 def _ask(tmp_path: Path, graph: KnowledgeGraph, room: int = 80, min_members: int = 3) -> dict:
-    with _stored(tmp_path, graph) as adapter:
-        return outside_groups(adapter, tmp_path, tmp_path / ".code-intel", min_members, room)
+    with _stored(tmp_path, graph) as store:
+        return outside_groups(store, tmp_path, tmp_path / ".code-intel", min_members, room)
 
 
 def _links(view: dict) -> set[tuple[str, str, str]]:
@@ -145,12 +145,12 @@ def test_every_part_opens_to_the_names(tmp_path: Path) -> None:
     files = {f"{'deep/down/' if i % 3 else ''}m{i}.py": [f"f{i}", f"g{i}"] for i in range(60)}
 
     def names(inside: list[str]) -> list[str]:
-        nodes = outside_groups(adapter, tmp_path, tmp_path / ".code-intel", 3, 7, inside)["nodes"]
+        nodes = outside_groups(store, tmp_path, tmp_path / ".code-intel", 3, 7, inside)["nodes"]
         here = [node["name"] for node in nodes if node["kind"] == NodeKind.FUNCTION]
         assert here or 1 < len(nodes) <= 7
         return here or [name for node in nodes for name in names(node["files"] or [node["file_path"]])]
 
-    with _stored(tmp_path, _graph(files)) as adapter:
+    with _stored(tmp_path, _graph(files)) as store:
         assert sorted(names([])) == sorted(name for defined in files.values() for name in defined)
 
 
@@ -170,10 +170,10 @@ def test_a_graph_without_a_definition_says_what_the_build_looked_at(tmp_path: Pa
 
 
 def test_the_page_gets_it_through_the_bridge(tmp_path: Path) -> None:
-    adapter = KuzuAdapter(tmp_path / "graph.db")
-    adapter.init_db()
-    adapter.bulk_load(_graph({"hello.py": ["hello"]}))
-    adapter.close()
+    store = GraphStore(tmp_path / "graph.db")
+    store.init_db()
+    store.bulk_load(_graph({"hello.py": ["hello"]}))
+    store.close()
     with TestClient(create_serve_app(tmp_path / "graph.db"), base_url="http://127.0.0.1:8000") as client:
         call = {
             "jsonrpc": "2.0",

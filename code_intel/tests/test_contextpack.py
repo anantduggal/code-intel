@@ -7,7 +7,7 @@ from click.testing import CliRunner, Result
 
 from code_intel.advanced.budget import estimate_tokens
 from code_intel.cli import cli
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.tests.graph_fixture import build_python_graph
 
 
@@ -33,7 +33,7 @@ def database(tmp_path_factory: pytest.TempPathFactory) -> Path:
     }
     graph = build_python_graph(root / "repo", files)
     db = root / "graph.db"
-    with KuzuAdapter(db) as adapter:
+    with GraphStore(db) as adapter:
         adapter.init_db()
         adapter.bulk_load(graph)
     return db
@@ -94,7 +94,7 @@ def test_oracle_scores_only_visible_rows(database: Path):
     from eval.contextpack.benchmark import compare
 
     question = "If `create` (defined in `orders.py`) changed, which functions call it within two levels?"
-    with KuzuAdapter(database) as adapter:
+    with GraphStore(database) as adapter:
         adapter.init_db(read_only=True)
         record = compare(adapter, question, ["orders.py:submit_59"], 60)
     assert record["impact"]["tp"] == 1

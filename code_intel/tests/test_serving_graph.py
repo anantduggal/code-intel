@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.explorer.app import create_mcp_server
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.serving import ServingGraph
@@ -50,7 +50,7 @@ def test_projected_tools_match_database(tmp_path):
         graph.add_edge(Edge(caller, method, EdgeType.CALLS, 0.9))
         graph.add_edge(Edge(caller, group, EdgeType.MEMBER_OF, 1.0))
 
-    with KuzuAdapter(tmp_path / "graph.db") as db:
+    with GraphStore(tmp_path / "graph.db") as db:
         db.init_db()
         db.bulk_load(graph)
         snap = ServingGraph(db)
@@ -66,21 +66,21 @@ def test_projected_tools_match_database(tmp_path):
 
 def test_mcp_graph_reads_are_revision_local(tmp_path, monkeypatch):
     path = build_mcp_db(tmp_path)
-    with KuzuAdapter(path) as db:
+    with GraphStore(path) as db:
         db.init_db(read_only=True)
         server = create_mcp_server(path, adapter=db)
+        result = asyncio.run(server.call_tool("sql", {"query": "SELECT count(*) FROM CodeNode"}))
+        assert "7" in str(result)
         monkeypatch.setattr(db, "query", lambda *args: pytest.fail("per-request database read"))
         for name in ("context", "impact", "callers"):
             result = asyncio.run(server.call_tool(name, {"symbol": "apply_discount"}))
             assert "checkout" in str(result)
-        result = asyncio.run(server.call_tool("cypher", {"query": "MATCH (n:CodeNode) RETURN count(n)"}))
-        assert "7" in str(result)
 
 
 def test_sparse_offsets_after_deletion_and_empty_revisions(tmp_path):
     from code_intel.mcp.serving import serving_graph
 
-    with KuzuAdapter(tmp_path / "graph.db") as db:
+    with GraphStore(tmp_path / "graph.db") as db:
         db.init_db()
         assert serving_graph(db) is db  # a writer may change in place
         assert ServingGraph(db).find_node("missing") is None
@@ -89,12 +89,12 @@ def test_sparse_offsets_after_deletion_and_empty_revisions(tmp_path):
             graph.add_node(Node(name, name, NodeKind.FUNCTION, "a.py"))
         graph.add_edge(Edge("a", "c", EdgeType.CALLS, 0.75))
         db.bulk_load(graph)
-        db.query("MATCH (n:CodeNode) WHERE n.id = 'deleted' DELETE n")
+        db.query("DELETE FROM CodeNode WHERE id = 'deleted'")
         snap = ServingGraph(db)
         assert snap.named("a") == ["a"]
         assert snap.find_node("deleted") is None
         assert format_callers("c", snap) == format_callers("c", db)
-        db.query("MATCH (n:CodeNode) WHERE n.id = 'a' SET n.name = 'changed'")
+        db.query("UPDATE CodeNode SET name = 'changed' WHERE id = 'a'")
         assert ServingGraph(db).find_node("a")[1] == "changed"
         assert snap.find_node("a")[1] == "a"
 
@@ -102,13 +102,13 @@ def test_sparse_offsets_after_deletion_and_empty_revisions(tmp_path):
 def test_projection_failure_keeps_database_reads(tmp_path, monkeypatch):
     from code_intel.mcp.serving import serving_graph
 
-    with KuzuAdapter(build_mcp_db(tmp_path)) as db:
+    with GraphStore(build_mcp_db(tmp_path)) as db:
         db.init_db(read_only=True)
 
-        def unavailable(_query):
+        def unavailable():
             raise RuntimeError("column scan unavailable")
 
-        monkeypatch.setattr(db, "read_columns", unavailable)
+        monkeypatch.setattr(db, "symbol_table", unavailable)
         assert serving_graph(db) is db
 
 
@@ -117,7 +117,7 @@ def test_impact_visits_skip_large_fields_until_explicit_lookup(tmp_path):
     graph.add_node(Node("seed", "seed", NodeKind.FUNCTION, "a.py"))
     graph.add_node(Node("test", "test", NodeKind.FUNCTION, "test.py", 19, is_test=True, source="large body", docstring="large docs"))
     graph.add_edge(Edge("test", "seed", EdgeType.CALLS, 0.75))
-    with KuzuAdapter(tmp_path / "graph.db") as db:
+    with GraphStore(tmp_path / "graph.db") as db:
         db.init_db()
         db.bulk_load(graph)
         snap = ServingGraph(db)
@@ -138,6 +138,6 @@ def test_impact_visits_skip_large_fields_until_explicit_lookup(tmp_path):
                 }
             ]
             assert snap.callees(["test"]) == [("seed", "seed", "Function", "a.py", None, 0.75)]
-        assert snap.find_node("test") == db.find_node("test")
-        assert snap.find_node("seed") == db.find_node("seed")
+        assert tuple(snap.find_node("test") or ()) == db.find_node("test")
+        assert tuple(snap.find_node("seed") or ()) == db.find_node("seed")
         assert snap.dependents(["seed"], {"CALLS": 1.0})[0]["is_test"] is True

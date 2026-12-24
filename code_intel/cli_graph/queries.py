@@ -11,6 +11,7 @@ from typing import Any
 
 from code_intel.cli_graph.resolve import caller_counts
 from code_intel.constants import DEFINITION_KINDS, RUNS
+from code_intel.db import LINKS, among
 from code_intel.mcp.tools.impact import (
     _TIER_ORDER,
     _batch_bfs,
@@ -30,8 +31,7 @@ TIER_KEYS = {"WILL BREAK": "will_break", "LIKELY AFFECTED": "likely_affected", "
 
 def node_info(adapter: Any, node_id: str) -> dict[str, Any]:
     rows = adapter.query(
-        "MATCH (n:CodeNode) WHERE n.id = $id RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, "
-        "n.is_test, n.qualified_name, n.metadata",
+        "SELECT id, name, kind, file_path, start_line, end_line, is_test, qualified_name, metadata FROM CodeNode WHERE id = :id",
         {"id": node_id},
     )
     if not rows:
@@ -101,7 +101,7 @@ def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
     places = places_of_users(adapter, rows)
     target_names = {node_id: seed.get("name", "")}
     if len(targets) > 1:
-        for r in adapter.query("MATCH (n:CodeNode) WHERE n.id IN $ids RETURN n.id, n.name", {"ids": targets}):
+        for r in adapter.query(f"SELECT id, name FROM CodeNode WHERE id {among('ids')}", {"ids": targets}):
             target_names[r[0]] = r[1]
     for r in rows:
         if r["id"] in targets:
@@ -124,23 +124,23 @@ def where_data(adapter: Any, name: str, limit: int = 25) -> dict[str, Any]:
     cands, how = find_by_name(adapter, name)
     callers = None
     if not cands:
-        holds, params = "n.kind IN $kinds AND contains(lower(n.name), $q)", {"q": name.lower(), "kinds": sorted(DEFINITION_KINDS)}
+        holds, params = f"b.kind {among('kinds')} AND instr(lower(b.name), :q) > 0", {"q": name.lower(), "kinds": sorted(DEFINITION_KINDS)}
         rows = adapter.query(
-            f"MATCH (n:CodeNode) WHERE {holds} "
-            "RETURN n.id, n.name, n.kind, n.file_path, n.start_line, n.end_line, n.is_test, n.qualified_name",
+            "SELECT b.id, b.name, b.kind, b.file_path, b.start_line, b.end_line, b.is_test, b.qualified_name "
+            f"FROM CodeNode b WHERE {holds}",
             params,
         )
         # A part of a name can match thousands: for them a list of ids takes the database a second, the condition 20 ms.
         callers = dict(
             adapter.query(
-                f"MATCH (c:CodeNode)-[r:CodeRelation]->(n:CodeNode) WHERE {holds} AND r.type IN $types RETURN n.id, count(c)",
+                f"SELECT b.id, count(*) FROM {LINKS} WHERE {holds} AND r.type {among('types')} GROUP BY b.id",
                 {**params, "types": list(RUNS)},
             )
         )
         # The few that an interface's method may run have more callers than those that name them.
         may_run = adapter.query(
-            f"MATCH (n:CodeNode)-[r:CodeRelation]->(:CodeNode) WHERE {holds} AND n.kind = 'Method' AND r.type = 'IMPLEMENTS' "
-            "RETURN DISTINCT n.id",
+            f"SELECT DISTINCT b.id FROM CodeNode b JOIN Link r ON r.source = b.num WHERE {holds} AND b.kind = 'Method' "
+            "AND r.type = 'IMPLEMENTS'",
             params,
         )
         callers |= caller_counts(adapter, [r[0] for r in may_run])
@@ -162,7 +162,7 @@ def where_data(adapter: Any, name: str, limit: int = 25) -> dict[str, Any]:
 def _dead_status(adapter: Any, ids: list[str]) -> dict[str, str]:
     if not ids:
         return {}
-    rows = adapter.query("MATCH (n:CodeNode) WHERE n.id IN $ids RETURN n.id, n.metadata", {"ids": ids})
+    rows = adapter.query(f"SELECT id, metadata FROM CodeNode WHERE id {among('ids')}", {"ids": ids})
     out: dict[str, str] = {}
     for nid, meta in rows:
         try:

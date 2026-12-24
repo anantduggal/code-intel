@@ -74,7 +74,7 @@ def test_an_instance_of_it_calls_its_methods_and_its_bases(tmp_path: Path) -> No
 
 
 def test_its_owner_keeps_it_alive_and_impact_on_it_names_the_owner(tmp_path: Path) -> None:
-    from code_intel.db import KuzuAdapter
+    from code_intel.db import GraphStore
     from code_intel.mcp.tools.impact import _batch_bfs
 
     flow = "def make_formatter():\n    class Plain:\n        def heading(self, text):\n            return text\n\n    return 1\n"
@@ -84,7 +84,7 @@ def test_its_owner_keeps_it_alive_and_impact_on_it_names_the_owner(tmp_path: Pat
     # as alive as its owner, as before it was a node (a nested def its owner never reads is judged on its own:
     # test_dead_code_unused_nested.py)
     assert plain is not None and (plain.metadata or {}).get("dead_status") == "alive", plain
-    adapter = KuzuAdapter(tmp_path / "impact.db")
+    adapter = GraphStore(tmp_path / "impact.db")
     adapter.init_db()
     adapter.bulk_load(graph)
     affected = {s["id"]: s for syms in _batch_bfs(adapter, plain.id, max_depth=2).values() for s in syms}

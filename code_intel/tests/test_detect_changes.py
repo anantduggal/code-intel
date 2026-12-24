@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.db import KuzuAdapter
+from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.scope import ScopeType
 from code_intel.mcp.tools import detect_changes
@@ -21,7 +21,7 @@ CHANGED = ["a.py", "frontend/src/x.ts", "README.md", "b.py"]
 
 
 @pytest.fixture
-def adapter(tmp_path: Path) -> KuzuAdapter:
+def adapter(tmp_path: Path) -> GraphStore:
     graph = KnowledgeGraph()
     for name, kind, path, line in [
         ("load", NodeKind.FUNCTION, "a.py", 3),
@@ -29,13 +29,13 @@ def adapter(tmp_path: Path) -> KuzuAdapter:
         ("useStore", NodeKind.FUNCTION, "frontend/src/x.ts", 1),
     ]:
         graph.add_node(Node(id=f"{path}:{name}:{kind.value}", name=name, kind=kind, file_path=path, start_line=line))
-    db = KuzuAdapter(tmp_path / "db")
+    db = GraphStore(tmp_path / "db")
     db.init_db()
     db.bulk_load(graph)
     return db
 
 
-def reply(adapter: KuzuAdapter, monkeypatch: pytest.MonkeyPatch, changed: list[str], scope: ScopeType = None) -> str:
+def reply(adapter: GraphStore, monkeypatch: pytest.MonkeyPatch, changed: list[str], scope: ScopeType = None) -> str:
     monkeypatch.setattr(detect_changes, "_get_changed_files", lambda repo, ref: list(changed))
     return format_detect_changes(adapter, "/repo", "HEAD~1", "", include_hints=False, scope=scope)
 

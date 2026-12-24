@@ -19,6 +19,7 @@ from typing import ParamSpec, TypeVar
 import click
 from click.core import ParameterSource
 
+from code_intel.db import GraphStore
 from code_intel.freshness.current import git_answers, has_same_inputs, matching_revision
 from code_intel.freshness.options import BuildOptions, project_of
 from code_intel.freshness.revisions import (
@@ -28,11 +29,14 @@ from code_intel.freshness.revisions import (
     RevisionStore,
     clone_or_copy,
     graph_dir,
+    is_a_copy,
     refuse_links,
     resolve_graph,
     state_dir_of,
     state_of,
 )
+from code_intel.graph import KnowledgeGraph, UnreadableGraph
+from pipeline.file_state import stamp
 from pipeline.fingerprint import BuildManifest
 from pipeline.git_head import worktree_status
 
@@ -41,7 +45,14 @@ R = TypeVar("R")
 
 #: Marks a command that answers from a graph (:func:`from_the_code_as_it_is`).
 ASKS = "asks_the_code_as_it_is"
-#: In the folder of a private graph: the path of its project.
+#: What a build writes beside the database, by name: the graph's content, its search indexes (a folder each for their parts) and
+#: what it was built from.
+_BESIDE = (
+    "graph.pickle", "manifest.json", "build_options.json", "hot_graph.json", "symbols.json", "names.json", "neighbours.npz",
+    "text_representations.json", "search_manifest.json", "bm25_index.json", "bm25_index.parts", "bm25_body.json", "bm25_body.parts",
+    "embedding_index.npy", "embedding_index_doc_ids.json", "embedding_local.npy", "embedding_local_doc_ids.json", "embedding_manifest.json",
+)  # fmt: skip
+#: In the folder of a private graph: the path of its project, or of the graph that it was read from.
 _PROJECT_FILE = "PROJECT"
 
 
@@ -74,18 +85,19 @@ def up_to_date(db: str | Path, repo: str | Path | None = None, *, apart: bool = 
     the user says that the project is, for a graph whose own project is not found.
 
     Read as it is, for there is nothing to compare it with: a graph whose project is not on this machine, or one where git gives
-    no answer. So is a revision that is named by its own path. A project without a graph gets its first one here, in a folder of
+    no answer. So is a revision that is named by its own path. Nothing builds these again, so of one that an earlier version wrote
+    the content is read (:func:`_in_this_version`). A project without a graph gets its first one here, in a folder of
     the user's own, as nobody asked for one in the project. So does a graph that nothing may be written beside.
     ``apart``: an update runs in a process of its own, for a server, which holds the graph open and lives on. ``tell`` gets a line
     for who asks when a changed file is not in the graph (:func:`~code_intel.freshness.current.waited_for`).
     """
     db = Path(db).absolute()
     if state_dir_of(db) != state_of(db):
-        return db
+        return _in_this_version(db)
     root, options = _origin(db, repo)
     there = resolve_graph(db).exists()
     if root is None or (there and not git_answers(root, *_given(options))):
-        return resolve_graph(db)
+        return _in_this_version(resolve_graph(db))
     home, left = db, set[str]()
     while True:
         store = RevisionStore(state_of(home))
@@ -113,20 +125,74 @@ def _origin(db: Path, repo: str | Path | None) -> tuple[Path | None, BuildOption
 
 def _private(db: Path, root: Path) -> Path:
     """A file for the graph of ``root`` in the user's own cache, which starts from the one at ``db`` where there is one."""
-    graphs = _cache() / "graphs"
     named = b"" if db.name == DATABASE else os.fsencode(state_of(db))  # one of several of a project, maybe with other options
-    folder = graphs / f"{root.name}-{hashlib.sha256(os.fsencode(root.resolve()) + named).hexdigest()[:16]}"
-    before, own = RevisionStore(state_of(db)), RevisionStore(folder)
-    if own.current() is None:
+    before = RevisionStore(state_of(db))
+
+    def start(own: RevisionStore) -> None:
+        published, database = before.input_dir(), before.database()
+        if published is not None and database is not None and database.exists():
+            staging = own.stage(seed_from=published)
+            clone_or_copy(database, staging / DATABASE)
+            own.publish(staging, current.sha if (current := before.current()) else "")
+
+    return _kept(root, named, start)
+
+
+def _in_this_version(database: Path) -> Path:
+    """``database``, or where an earlier version of code-intel wrote it in a way of its own, the same graph as this one writes it:
+    from the content that lies beside it, once, in the user's own cache. A published graph is never changed."""
+    folder = database.parent
+    content = folder / "graph.pickle"
+    if not (database.is_file() and content.is_file()) or is_a_copy(database) or GraphStore(database).is_readable():
+        return database
+    ours = [path for name in _BESIDE if (folder / name).exists() for path in (folder / name, *sorted((folder / name).rglob("*")))]
+    # Another graph can come to the same place, from an archive also with the same names and times.
+    stamps = [(str(path.relative_to(folder)), stamp(path)) for path in (database, *ours)]
+    state = hashlib.sha256(repr(stamps).encode()).hexdigest()
+
+    def start(own: RevisionStore) -> None:
+        with contextlib.suppress(UnreadableGraph):  # then who opens the database says so
+            graph, _ = KnowledgeGraph.deserialize(content)
+            staging = own.stage()
+            for path in ours:
+                if path.is_dir():
+                    (staging / path.relative_to(folder)).mkdir()
+                else:
+                    clone_or_copy(path, staging / path.relative_to(folder))
+            with GraphStore(staging / DATABASE) as store:
+                store.init_db()
+                store.bulk_load(graph)
+            own.publish(staging, state)
+
+    kept = RevisionStore(state_of(_kept(folder, database.name.encode(), start, state))).current()
+    return kept.path / DATABASE if kept is not None and kept.sha == state else database
+
+
+def _kept(of: Path, named: bytes, start: Callable[[RevisionStore], None], state: str = "") -> Path:
+    """A graph in the user's own cache for ``of``, a project or a graph, and what else tells it from others (``named``). The first
+    to need it calls ``start``, and so does who needs the one of another ``state``: then the last ones stay, as after a build. All
+    of it goes when ``of`` is gone."""
+    graphs = _cache() / "graphs"
+    folder = graphs / f"{of.name}-{hashlib.sha256(os.fsencode(of.resolve()) + named).hexdigest()[:16]}"
+    own = RevisionStore(folder)
+
+    def is_there() -> bool:
+        return (current := own.current()) is not None and state in ("", current.sha)
+
+    if not is_there():
         _forget_projects_that_are_gone(graphs)
         with own.lock(wait=True):
-            (folder / _PROJECT_FILE).write_text(str(root.resolve()))
-            published, database = before.input_dir(), before.database()
-            if published is not None and database is not None and database.exists() and own.current() is None:
-                staging = own.stage(seed_from=published)
-                clone_or_copy(database, staging / DATABASE)
-                own.publish(staging, current.sha if (current := before.current()) else "")
+            (folder / _PROJECT_FILE).write_text(str(of.resolve()))
+            if not is_there():
+                start(own)
+                own.gc()
     return folder / DATABASE
+
+
+def is_read_over(db: Path) -> bool:
+    """Whether the graph is one that :func:`_in_this_version` made. It stays as it is; another one can come where it was read from."""
+    note = state_dir_of(db) / _PROJECT_FILE
+    return note.is_file() and (Path(note.read_text()) / "graph.pickle").is_file()
 
 
 def _cache() -> Path:
@@ -145,7 +211,7 @@ def _cache() -> Path:
 
 
 def _forget_projects_that_are_gone(graphs: Path) -> None:
-    """Remove the private graphs of projects that are no longer on this machine, such as a worktree that was removed."""
+    """Remove the private graphs of what is no longer on this machine, such as a worktree that was removed."""
     for note in graphs.glob(f"*/{_PROJECT_FILE}"):
         with contextlib.suppress(OSError):
             if not note.parent.is_symlink() and not Path(note.read_text()).exists():

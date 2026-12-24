@@ -10,14 +10,14 @@ import pytest
 from mcp.types import CallToolResult
 
 from code_intel.advanced import ADVANCED_TOOLS
+from code_intel.db import SYMBOL_COLUMNS
 from code_intel.mcp.surface import CORE_TOOLS, OPTIONAL_TOOLS, compact_schema, enabled_tools
-from code_intel.tests.mcp_fixture import build_mcp_db, release_databases  # noqa: F401
+from code_intel.tests.mcp_fixture import build_mcp_db
 
 #: Bytes of tools/list + instructions the default surface may use: about 360 tokens at the ~4.7 bytes/token
 #: measured by eval/agent_ab (the 12-tool base surface was 16.8 KB, 3,581 tokens).
 SURFACE_BUDGET_BYTES = 1700
 
-pytestmark = pytest.mark.usefixtures("release_databases")
 
 
 def _content(out):
@@ -148,14 +148,14 @@ def test_default_surface_fits_its_budget(db, monkeypatch):
         ("callers", "Who calls X?"),
         ("impact", "What breaks if I change X?"),
         ("context", "Tell me about X"),
-        ("cypher", "Any other question about the code graph"),
+        ("sql", "Any other question about the code graph"),
     ],
 )
 def test_descriptions_open_with_the_question_they_answer(db, monkeypatch, tool, opening):
     tools = {t.name: t for t in asyncio.run(_server(db, monkeypatch).list_tools())}
     desc = tools[tool].description or ""
     assert desc.startswith(opening)
-    assert len(desc) <= (1200 if tool == "cypher" else 450)  # cypher carries the schema
+    assert len(desc) <= (1200 if tool == "sql" else 450)  # sql carries the schema
 
 
 # -- names resolve -------------------------------------------------------------------------------------------
@@ -313,8 +313,9 @@ def test_compacted_tools_still_take_null_and_omitted_optionals(db, monkeypatch):
         assert "checkout" in _call(mcp, "search", **args)
 
 
-def test_a_failed_cypher_query_gets_the_full_schema(db, monkeypatch):
+def test_a_failed_query_gets_the_full_schema(db, monkeypatch):
     monkeypatch.delenv("CODE_INTEL_TOOLS", raising=False)
-    out = asyncio.run(_server(db, monkeypatch).call_tool("cypher", {"query": "MATCH (n:Nope) RETURN n"}))
+    out = asyncio.run(_server(db, monkeypatch).call_tool("sql", {"query": "SELECT 1 FROM Nope"}))
     text = "".join(c.text for c in out.content)
-    assert out.isError and "Node kinds:" in text and "Edge types:" in text and "USES_TYPE" in text
+    assert out.isError and "kind: " in text and "type: " in text and "USES_TYPE" in text
+    assert f"CodeNode({SYMBOL_COLUMNS})" in text

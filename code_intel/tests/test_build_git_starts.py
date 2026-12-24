@@ -47,7 +47,7 @@ def test_one_committed_edit_starts_git_at_most_seven_times(tmp_path: Path, monke
     with monkeypatch.context() as patch:
         patch.setattr(subprocess, "Popen", observe)
         said = build(repo.path, db, incremental=True)
-        assert "Writing KuzuDB..." in said and "Incremental build complete" in said, said
+        assert "Writing the database..." in said and "Incremental build complete" in said, said
         assert len(started) <= 7, started
         started.clear()
         assert "Nothing changed" in build(repo.path, db, incremental=True)
