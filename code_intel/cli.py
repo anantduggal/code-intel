@@ -734,6 +734,7 @@ def _build_into(
     manifest_out.inputs_digest = digest
     manifest_out.looked_for = noted()
     manifest_out.read_files = as_noted(source_states(scan, repo_path, frontend_root, ts.real_paths, noted()), {"": repo_path})
+    manifest_out.as_before = sorted(noted().as_before)
     keep_texts(output_dir, manifest_out.read_files, {"": repo_path})
     manifest_out.ts_at_real_paths = ts.real_paths
     manifest_out.excluded = scan.excluded()

@@ -930,6 +930,7 @@ def _write_search_and_manifest(
     if changes.waits is not None:
         manifest.read_files = without_what_is_left(work.manifest, manifest.read_files, changes.waits, {})
     manifest.read_files = as_noted(manifest.read_files, {"": repo_path})
+    manifest.as_before = sorted(noted().as_before)
     keep_texts(output_dir, manifest.read_files, {"": repo_path}, changes.be_paths)
     manifest.ts_at_real_paths = ts_real_paths
     manifest.excluded = work.manifest.excluded
