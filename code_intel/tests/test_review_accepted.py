@@ -75,11 +75,13 @@ def shop(git_repo, monkeypatch, tmp_path):
     monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
 
     def ask_gh(_folder, said) -> subprocess.Popen[bytes]:
-        """``gh`` as a program of its own: it prints what the test has it print, or hangs."""
+        """``gh`` as a program of its own: it prints what the test has it print, or hangs. It reads that from a file: Linux takes no
+        argument of more than 128 KiB."""
         answer = repo.gh()
         hangs = isinstance(answer, float)
         out, code = ("", 0) if hangs else (answer.stdout, answer.returncode)
-        script = f"import sys, time; time.sleep({answer if hangs else 0}); sys.stdout.write({out!r}); sys.exit({code})"
+        (prints := tmp_path / "gh.out").write_text(out)
+        script = f"import sys, time; time.sleep({answer if hangs else 0}); sys.stdout.write(open({str(prints)!r}).read()); sys.exit({code})"
         repo.gh_asked.append(subprocess.Popen([sys.executable, "-I", "-c", script], stdout=said))
         return repo.gh_asked[-1]
 
