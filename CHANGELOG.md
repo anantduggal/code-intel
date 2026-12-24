@@ -335,6 +335,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead PATH` says when the graph holds nothing there.** A mistyped path was answered with "0 confirmed, 0 possibly dead", as if
+  all were well. Now it is an error with the nearest paths, in the terminal and for the agents' `dead_code` tool.
 - **A call behind `instanceof` is linked in TypeScript and JavaScript.** In `if (c instanceof Box) c.open()`, and behind
   `if (!(c instanceof Box)) return`, `c` has the class that the code has asked for, so `callers` and `impact` of `Box.open` name this call.
   Before, it was left out where the declared type of `c` says less. Where a type is written that code-intel does not read, the call is a possible one.
