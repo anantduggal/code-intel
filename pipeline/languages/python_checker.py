@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -49,6 +49,7 @@ class PythonAnswers(Answers):
 
     calls: Mapping[tuple[str, Span], Sequence[Declaration]] = field(default_factory=dict)
     digests: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+    project: frozenset[str] = frozenset()  # all files of the project, where it was asked of all
 
     def called(self, file: str, span: Span) -> Sequence[Declaration] | None:
         return self.calls.get((file, span))
@@ -125,9 +126,18 @@ def _toml(texts: list[str]) -> str:
     return json.dumps(texts, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def ask_project(graph: KnowledgeGraph, root: Path) -> PythonAnswers | None:
-    """For a full build: what pyrefly says of every Python file."""
-    answers = ask(root, _python_files(graph))
+def ask_ahead(graph: KnowledgeGraph, root: Path, there: set[str], gone: set[str]) -> PythonAnswers | None:
+    """For an update of a graph that has no answers, as pyrefly gave none when it was made: what it says now of every Python file, with those
+    that have come or changed since (``there``), without those that are ``gone``. None again: a full build would get no more."""
+    project = frozenset((_python_files(graph) | {path for path in there if path.endswith(".py")}) - gone)
+    answers = ask(root, project)
+    return None if answers is None else replace(answers, project=project)
+
+
+def ask_project(graph: KnowledgeGraph, root: Path, said: Answers | None = None) -> PythonAnswers | None:
+    """For a full build: what pyrefly says of every Python file, or has ``said`` of these files a moment ago (:func:`ask_ahead`)."""
+    files = _python_files(graph)
+    answers = said if isinstance(said, PythonAnswers) and said.project == files else ask(root, files)
     if answers is not None:
         for path, digests in answers.digests.items():
             graph.set_checked(path, digests)
