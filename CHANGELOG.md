@@ -92,6 +92,10 @@
   build again.
 
 ### Added
+- **`code-intel review` reads the text of your open pull request by itself.** An issue that its author names and accepts is left out, as with
+  `--description`. The text comes from the event of the GitHub run or through `gh`, wherever a review takes in the pull request's
+  commits, as the plain command on its branch does; a review of open edits alone (`code-intel review HEAD`) does not ask. What is left out
+  that way still counts for `--fail-on`. `--no-description` turns it off.
 - **Python: `callers` of a pytest fixture names the tests that use it.** A test calls each fixture that pytest runs for it: by a parameter
   of its name, by `@pytest.mark.usefixtures` or by `request.getfixturevalue("name")`. One with `autouse=True` is called by the `conftest.py`,
   the test file or the class that holds it. Before, a fixture had no callers. Existing graphs are rebuilt once.
