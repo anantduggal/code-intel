@@ -1,0 +1,2 @@
+In SvelteKit and Nuxt projects, imports by the names that the framework gives (`$lib`, `~`, `@`, `~~`, `#shared`, `#server`, its `alias`) lead to the files, also where the
+tsconfig that the framework generates is not there.

@@ -21,6 +21,7 @@ from typing import Any, NamedTuple
 import yaml
 
 from pipeline import repo_files
+from pipeline.ts_framework_paths import options_of
 from pipeline.tsconfig import config_at, read_tsconfig, source_layout
 
 # What an import without an extension may mean, in TypeScript's order; a bundler also tries the last four.
@@ -79,6 +80,8 @@ class ModuleResolver:
         self.folders = {folder for f in self.files for folder in _parents(f)}
         self._packages: dict[str, dict[str, Any] | None] = {}
         self._configs: dict[str, list[dict[str, Any]]] = {}
+        self._governed: dict[str, list[dict[str, Any]]] = {}  # the same, with what a framework gives
+        self._generated: dict[str, dict[str, Any] | None] = {}  # folder of a package -> what its framework would write into a tsconfig
         self._members: dict[str, dict[str, list[str]]] = {}
         self._workspaces: dict[str, list[str] | None] = {}
         self._found: dict[tuple[str, str, str | None], Resolved | None] = {}
@@ -190,13 +193,30 @@ class ModuleResolver:
     # -- tsconfig --------------------------------------------------------------------------------------------------
 
     def _by_config(self, specifier: str, folder: str) -> str | None:
-        configs = self._governing(folder)
+        configs = self._written(folder)
         found = [hit for c in configs if (hit := self._mapped(specifier, c)) is not None]
+        if not found and (given := self._by_framework(folder)) is not None:
+            return self._mapped(specifier, given)
         # the nearest config decides; of the projects it only refers to, all that know the name have to agree
         return found[0] if found and (len(set(found)) == 1 or self._mapped(specifier, configs[0]) is not None) else None
 
     def _governing(self, folder: str) -> list[dict[str, Any]]:
-        """The options of the nearest tsconfig.json or jsconfig.json, then those of the projects it refers to."""
+        """The options of the nearest tsconfig.json or jsconfig.json, then those of the projects it refers to, and at last those that the
+        framework of the package gives it."""
+        if folder not in self._governed:
+            given = self._by_framework(folder)
+            self._governed[folder] = [*self._written(folder), *([given] if given is not None else [])]
+        return self._governed[folder]
+
+    def _by_framework(self, folder: str) -> dict[str, Any] | None:
+        """The options that a framework would write for the package of a folder."""
+        home, package = next(self._around(folder), ("", None))
+        if package is not None and home not in self._generated:
+            self._generated[home] = options_of(self.root, home, package, self.files)
+        return self._generated[home] if package is not None else None
+
+    def _written(self, folder: str) -> list[dict[str, Any]]:
+        """The options that a file says."""
         if folder not in self._configs:
             found: list[dict[str, Any]] = []
             here = self.root / folder
@@ -208,7 +228,7 @@ class ModuleResolver:
                     path = nearest.parent / str(reference.get("path", "")) if isinstance(reference, dict) else nearest
                     found.append(_options(read_tsconfig(self.root, config_at(path)) or {}))
             elif folder:
-                found = self._governing(posixpath.dirname(folder))
+                found = self._written(posixpath.dirname(folder))
             self._configs[folder] = found
         return self._configs[folder]
 
