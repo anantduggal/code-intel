@@ -2,8 +2,8 @@
 
 ``x: Union[str, Label]`` (also ``Optional[...]``, ``str | Label``, and a module type alias such as
 ``LabelType = Union[str, "Label"]``, defined in the file, imported, or re-exported by a package) calls ``Label``'s
-methods: ``str`` has no methods in the repository. A union of two project classes is not typed, unless a guard
-leaves one: in the else side of ``isinstance(x, C)`` (an ``else``, the else of an ``elif`` chain, the false side of
+methods: ``str`` has no methods in the repository. A union of two project classes may call the method of each, unless a
+guard leaves one: in the else side of ``isinstance(x, C)`` (an ``else``, the else of an ``elif`` chain, the false side of
 ``a if isinstance(x, C) else b``) ``x`` is not a ``C``, as a type checker narrows it.
 """
 
@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from code_intel.constants import EdgeType
-from code_intel.tests.graph_fixture import build_python_graph
+from code_intel.constants import MAY_RUN, EdgeType
+from code_intel.tests.graph_fixture import build_python_graph, called_by
 
 SHOP = {
     "shop/__init__.py": "from .text import LabelType\n",
@@ -103,12 +103,28 @@ def test_the_else_side_of_an_isinstance_guard_removes_the_class(tmp_path: Path, 
         ("value: LabelType", "    if isinstance(value, Label):\n        pass\n    else:\n        return value.split()\n"),
         ("value: LabelType", "    return value.lower() if isinstance(value, Label) else value.split()\n"),
         ("value: LabelType", "    if isinstance(value, str):\n        return value.split()\n"),
-        ("value: Union[Label, Money]", "    return value.copy()\n"),  # two project classes, no guard
         ("value: Union[Label, Money]", "    if isinstance(value, Label):\n        pass\n    else:\n        return value.copy()\n"),
     ],
 )
 def test_a_class_the_guard_or_the_union_rules_out_is_not_called(tmp_path: Path, params: str, body: str) -> None:
     assert not {COPY, SPLIT} & _callees(tmp_path, params, body)
+
+
+@pytest.mark.parametrize(
+    ("params", "body", "called"),
+    [
+        ("value: Union[Label, Money]", "    return value.copy()\n", {"text.py:Label", "money.py:Money"}),
+        (
+            "value: Union[Label, Money, Price]",
+            "    if isinstance(value, Money):\n        pass\n    else:\n        return value.copy()\n",
+            {"text.py:Label", "money.py:Price"},
+        ),
+    ],
+)
+def test_each_class_that_is_left_may_be_called(tmp_path: Path, params: str, body: str, called: set[str]) -> None:
+    app = f"from typing import Union\n\nfrom shop.money import Money, Price\nfrom shop.text import Label\n\n\ndef use({params}):\n{body}"
+    graph = build_python_graph(tmp_path, {**SHOP, "app.py": app}, dead_code=False)
+    assert called_by(graph, "app.py:use:Function") == {f"shop/{name}.copy:Method": [MAY_RUN] for name in called}
 
 
 @pytest.mark.parametrize(

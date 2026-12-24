@@ -220,8 +220,8 @@ def scope_statements(scope: Any) -> list[tuple[Any, bool]]:
     return out
 
 
-def class_attr_types(cls_node: Any, qualified: str) -> dict[str, list[str]]:
-    """Attribute name -> hint for one class (its own body and methods; bases are the tracer's job). ``qualified`` is
+def class_attr_types(cls_node: Any, qualified: str, *, methods: bool = True) -> dict[str, list[str]]:
+    """Attribute name -> hint for one class (its own body and ``methods``; bases are the tracer's job). ``qualified`` is
     the class's name in full."""
     found: dict[str, list[list[str]]] = {}
     own: dict[str, list[list[str]]] = {}  # the attribute's own annotations: ``x: T`` in the body, ``self.x: T = ...``
@@ -267,7 +267,7 @@ def class_attr_types(cls_node: Any, qualified: str) -> dict[str, list[str]]:
                             add(name_text(left), seen([["annotation", f"type[{name_text(right)}]"]], line))  # ``x = Cls``: holds the class
                         else:
                             add(name_text(left), seen(_value_hints(right, {}, None), line))
-        elif inner.type == "function_definition":
+        elif methods and inner.type == "function_definition":
             decorators = [name_text(c) for c in stmt.children if c.type == "decorator"] if stmt.type == "decorated_definition" else []
             if any(d.startswith(("@staticmethod", "@classmethod")) for d in decorators):
                 continue
