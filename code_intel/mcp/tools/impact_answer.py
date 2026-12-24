@@ -218,13 +218,16 @@ def impact_of_each(
     source: Source | None = None,
     store: GraphStore | None = None,
 ) -> str | None:
-    """One answer for a name of several symbols, each under a heading of its own. None where all of them have no room in it."""
-    told, room = [f"`{asked}` names {len(ids)} symbols, each under a heading of its own."], Room().left
-    for node_id in ids:
-        told.append(format_impact_answer(node_id, adapter, max_depth, symbols=symbols, include=include, source=source, store=store))
-        room -= len(told[-1])
-        if room < 0:
-            return None
+    """One answer for a name of several symbols, each under a heading of its own. None where all of them have no room in it: that is asked first
+    of the graph alone, for the lines that no link explains take a search of the files and only make an answer longer."""
+    told = list[str]()
+    for files, graph in ((None, None), (source, store)):
+        told, room = [f"`{asked}` names {len(ids)} symbols, each under a heading of its own."], Room().left
+        for node_id in ids:
+            told.append(format_impact_answer(node_id, adapter, max_depth, symbols=symbols, include=include, source=files, store=graph))
+            room -= len(told[-1])
+            if room < 0:
+                return None
     return staleness_header + "\n\n".join(told)
 
 
