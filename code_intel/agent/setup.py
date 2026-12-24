@@ -364,6 +364,7 @@ def _setup_hook(repo: Path, db: str, python: str, dry_run: bool, remove: bool) -
         if index.exists():
             if not dry_run and not linked:
                 index.unlink()
+                index.with_suffix(".refreshing").unlink(missing_ok=True)
             out.append(Change(index, "unchanged", linked) if linked else Change(index, "removed", "grep-hook index"))
         return out
     if not graph_pickle(db_abs).exists():  # in graphs/<CURRENT rev>/ once builds publish revisions

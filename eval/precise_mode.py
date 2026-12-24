@@ -299,8 +299,7 @@ class _EdgeChanges:
         return n.kind.name if n is not None else "?"
 
     def cause(self, e: Edge) -> str:
-        """Why the plug-in did not have an added edge: the pair was linked at another line (a plug-in that writes one
-        edge per caller and callee), the call was linked from another caller (a caller convention), or the pair is new
+        """Why the plug-in did not have an added edge: it linked the pair at another line, the call was linked from another caller (a caller convention), or the pair is new
         (by caller and callee kind)."""
         if (e.source_id, e.target_id) in self._pairs:
             return "pair linked at another line"
@@ -308,18 +307,6 @@ class _EdgeChanges:
         if other is not None and other != e.source_id:
             return f"call linked from another caller ({self._kind(other)} in the plug-in)"
         return f"new pair {self._kind(e.source_id)} -> {self._kind(e.target_id)}"
-
-    def pairs_with_more_than_one_edge(self) -> dict[str, int]:
-        """Where a plug-in writes one edge per caller and callee (Java, TS), the overlay must not add a second: pairs
-        with more than one edge, before and after (other stages may have made some before)."""
-        from code_intel.scip.overlay import writes_one_edge_per_pair
-
-        def count(edges: list[Edge]) -> int:
-            """Pairs with more than one edge, in files of such plug-ins."""
-            pairs = Counter((e.source_id, e.target_id) for e in edges if writes_one_edge_per_pair(self._file(e.source_id) or ""))
-            return sum(1 for c in pairs.values() if c > 1)
-
-        return {"plain": count(self.plain), "precise": count(self.after)}
 
     def where(self, e: Edge) -> dict:
         """An edge as a row to check by hand: caller, callee, file:line, and that line's source."""
@@ -376,13 +363,11 @@ def run_index(args: argparse.Namespace) -> dict:
         "coverage": {"covered": stats.covered, "expected": stats.files_expected, "stale": len(stats.stale)},
         "calls_edges": {"plain": len(plain), "precise": len(changes.after), "added": len(changes.added), "replaced": len(changes.replaced)},
         "added_by_cause": dict(Counter(cause for _e, cause in causes).most_common()),
-        "pairs_with_more_than_one_edge": changes.pairs_with_more_than_one_edge(),
         "replaced_edges": [changes.where(e) for e in changes.replaced],
         "sample_of_new_pairs": sorted((changes.where(e) for e in sample), key=lambda w: w["at"]),
     }
     print(stats.summary())
     print("seconds:", report["seconds"], "| added by cause:", report["added_by_cause"])
-    print("pairs with more than one edge (one-edge-per-pair plug-ins):", report["pairs_with_more_than_one_edge"])
     return report
 
 

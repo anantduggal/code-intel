@@ -1,6 +1,7 @@
 // Run with `npm test` (node --test; Node strips the TypeScript types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { decodeHash, encodeHash, nameFromId, overlayKey } from "./hash.ts";
 import { computeLayout, extendLayout, fibonacciShell, targetRadius } from "./layout.ts";
 import { deadByStar } from "./dead.ts";
@@ -8,8 +9,9 @@ import { whyEmpty } from "./empty.ts";
 import { lightenTowardWhite, regionsFor, stellarColor } from "./colors.ts";
 import { cypherForIds, cypherString, ID_CHUNK } from "../api/rpc.ts";
 import { firstShown, pathEdgeKeys, pathHops, pathTint, pickPath } from "./path.ts";
+import { formatPlaces, linesOf } from "./utils.ts";
 import { PATH_COLORS } from "./colors.ts";
-import type { DeadSymbol, GraphData, GraphNode, TracePath, TraceResult, TraceStep } from "./types";
+import type { DeadSymbol, GraphData, GraphNode, Place, TracePath, TraceResult, TraceStep } from "./types";
 
 test("hash routing round-trips galaxy, community and selected node", () => {
   assert.deepEqual(decodeHash(""), { view: { kind: "galaxy" }, nodeId: null, overlay: null });
@@ -122,8 +124,16 @@ test("cypherString builds quote-safe literals", () => {
 });
 
 function step(id: string, via: string | null = "CALLS"): TraceStep {
-  return { id, name: id, kind: "Function", file: "a.py", line: 1, end_line: 2, is_test: false, via, call_line: null, edge_confidence: 1 };
+  return { id, name: id, kind: "Function", file: "a.py", line: 1, end_line: 2, is_test: false, via, called_at: [], edge_confidence: 1 };
 }
+
+// The same examples as test_the_places_are_written_as_the_page_writes_them (code_intel/tests/test_every_call_place.py) reads.
+test("places are written as the text answers write them", () => {
+  const examples = JSON.parse(readFileSync(new URL("./places.examples.json", import.meta.url), "utf8")) as { places: Place[]; said: string }[];
+  for (const { places, said } of examples) assert.equal(formatPlaces(places), said);
+  assert.deepEqual([linesOf([[5, 12]]), linesOf([[13, 11], [13, 25]]), linesOf([[5], [8]])], ["line 5", "line 13 (2 times)", "lines 5, 8"]);
+  assert.equal(linesOf([]) + linesOf(undefined), "");
+});
 
 test("path overlay: hops follow the tool's edges, tints mark start / end / between and the stars crossed", () => {
   const path: TracePath = { hops: 3, confidence: 0.54, steps: [step("a", null), step("b"), step("C", "constructs"), step("d")] };

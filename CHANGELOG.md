@@ -247,6 +247,31 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **"Who calls this, and where?" names every place in TypeScript and JavaScript.** The graph held one link from a function to another, with the line on
+  which its first call starts. Each call, JSX tag and hook has a link of its own now, and the uses of a constant have one that holds them all, each with
+  the line and column of the name that is written there. So `goods.price(2) + shipping.price(2, 3)` are two places on one line, and in a chain over
+  several lines each call has the line of its name. A component that is both written as a tag and called keeps both, and a constant that is called and
+  handed on (`run(); show(run)`) is named at both places. A constant says where its value uses another symbol (`const TOP = LIMIT + 1`). Existing
+  graphs are rebuilt once.
+  - **A constant that comes through a package entry whose source is only a guess is shown as possibly used,** as a call on that way already was.
+- **"Who calls this, and where?" names every place in Java.** Where a method calls another one several times, the graph held one link with the line of the
+  first call and a count. Each call has a link of its own now, with line and column. Existing graphs are rebuilt once.
+  - **Precise mode tells apart two calls on one line.** In `add(1); add(2L)` each call leads to its own overload now. Before, a wrong link of one of them
+    stayed when the other call on that line was right. This holds for every language whose links say the column, Python too.
+- **"Who calls this?" names every line of the calls, not only the function they are in.** A function that calls `price` in three
+  lines is one caller with three places: `order [shop.py:4] (Function) at 5, 8, 9`. The graph kept one place of them and threw the others
+  away, and `callers`, `impact` and `context` showed none.
+  - `callers`, `impact` and `context` name them, as commands and as tools, and `trace`, `pack`, `sites` and the Grep hook know them all.
+    With `--json`: `called_at`, a list of `[line, column]`, or `[line]` where the column is not known.
+  - What a change breaks comes with them, too: `diff-impact`, the pull request comment and the tool `diff_impact` say at which lines a
+    caller outside the diff calls what changed, and a removed name comes with the lines that still use it, not only the first of each file.
+    The explorer page shows them for a path, an impact and a change.
+  - `callers` in the terminal also lists what refers to a function in other ways. A Python function that calls it and hands it on
+    (`price(1); show(price)`) stands in both lists now, each with its lines. Before, the second use was left out.
+  - Of more than ten lines the first ten are shown, and how many places there are. A place that is only possible says `(uncertain)`.
+  - A call through a Go interface has its lines, too, for each method that it may run: `at 16, 17 (possible, through Store.Load)`.
+  - This change does it for calls in Python, Go, Rust and C.
+  - Your next build or question reads the repository anew once.
 - **`code-intel dead` no longer calls the exports of a TypeScript or JavaScript module dead when other code takes the
   module as a whole:** `import * as schema from "./schema"` and `drizzle(db, { schema })`, `Object.values(all)`,
   `all[key]`, `{ ...all }`, `Object.values(await import("./x"))`, also through an index with `export * from`. And a
@@ -684,6 +709,10 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A build of a TypeScript or JavaScript project looks through each file once for its imports, inner functions and the
+  names that it reads**, where it went through the file three times. The graph is the same, line by line.
+- **The Grep hook (`setup --grep-hook`) answers for the code as it is now.** The first Grep after an edit waits until the graph is up to
+  date. Callers in its answer came from the last build before. It waits for edits in Python, TypeScript and JavaScript.
 - **`code-intel review --description FILE` leaves out what the author names and accepts.** Once the review has found its issues, the model
   is asked for each whether the pull request's text names this very consequence and accepts it. Such an issue stands under "Left out", with
   its grade and the author's words, and the first line counts it. The search itself never reads the text, so it finds the same with and

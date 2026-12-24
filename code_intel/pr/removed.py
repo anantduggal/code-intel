@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from code_intel.constants import SCOPE_KINDS
+from code_intel.graph import joined_places, sure_places
 from code_intel.models import Node
 from code_intel.pr.diff import symbols_in_files
 from code_intel.review.linemap import Diff
@@ -19,7 +20,7 @@ _PROVEN, _REBOUND = 1.0, 0.5
 @dataclass
 class RemovedImpact:
     listed: list[dict[str, Any]]  # the report's ``removed`` section
-    users: dict[str, dict[str, Any]]  # symbol id -> its row, with ``path_confidence`` and the ids it ``uses``
+    users: dict[str, dict[str, Any]]  # symbol id -> its row, with ``path_confidence``, the ids it ``uses`` and ``called_at``
     names: dict[str, str]  # id -> name of each removed definition
 
 
@@ -79,9 +80,10 @@ def _users(adapter: Any, uses: dict[str, list[Use]]) -> dict[str, dict[str, Any]
         if at is None or at["id"] == nid:
             continue
         confidence = _REBOUND if use.verdict is Verdict.REBOUND else _PROVEN
-        row = out.setdefault(at["id"], {**at, "depth": 1, "via": "REMOVED", "path_confidence": confidence, "uses": set()})
+        row = out.setdefault(at["id"], {**at, "depth": 1, "via": "REMOVED", "path_confidence": confidence, "uses": set(), "called_at": []})
         row["path_confidence"] = max(row["path_confidence"], confidence)
         row["uses"].add(nid)
+        row["called_at"] = joined_places([*sure_places(1.0, row["called_at"]), (use.line, None, confidence)])
     return out
 
 

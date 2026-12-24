@@ -6,8 +6,11 @@ count headers used across all three tools (query, context, impact).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
+
+from code_intel.graph import CONFIDENT, Place
 
 #: A field's key, and how a reply shows its value.
 ShownField = tuple[str, Callable[[Any], str]]
@@ -25,6 +28,22 @@ def format_symbol_ref(name: str, file_path: str, start_line: int | None) -> str:
     if start_line is not None:
         return f"{name} [{file_path}:{start_line}]"
     return f"{name} [{file_path}]"
+
+
+def format_places(places: Sequence[Place], most: int = 10) -> str:
+    """The lines of the calls that a link stands for: ``5, 8 (2 times), 11 (uncertain)``. Of many the first *most*, and how
+    many places there are."""
+    lines = Counter((line, len(more) > 1 and more[1] < CONFIDENT) for line, *more in places)
+    shown = [f"{line}{f' ({n} times)' if n > 1 else ''}{' (uncertain)' if unsure else ''}" for (line, unsure), n in lines.items()]
+    return ", ".join(shown[:most]) + (f", ... ({len(places)} places)" if len(shown) > most else "")
+
+
+def doubtful_lines(places: Sequence[Place]) -> dict[int, bool]:
+    """Each line of these calls, and whether what is called there is only possible."""
+    doubtful: dict[int, bool] = {}
+    for line, *more in places:
+        doubtful[line] = doubtful.get(line, True) and len(more) > 1 and more[1] < CONFIDENT
+    return doubtful
 
 
 def format_symbol_table(rows: list[list[Any]], headers: list[str]) -> str:

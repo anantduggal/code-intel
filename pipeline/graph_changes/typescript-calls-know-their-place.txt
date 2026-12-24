@@ -1,0 +1,2 @@
+In TypeScript and JavaScript, each call or use has a link of its own, and says where the name is written ("call_at": line, and column in
+characters).

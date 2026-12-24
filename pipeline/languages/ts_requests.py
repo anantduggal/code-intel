@@ -18,6 +18,7 @@ from pipeline.frameworks.route_match import ANY
 from pipeline.languages.http_clients import GLOBALS, PACKAGES, VERBS, Client
 from pipeline.languages.ts_changed import Changes
 from pipeline.ts_modules import is_node_module
+from pipeline.ts_parser import unwrap_expression
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -46,8 +47,6 @@ def _unwrap(node: Node) -> Node: ...
 @overload
 def _unwrap(node: None) -> None: ...
 def _unwrap(node: Node | None) -> Node | None:
-    from pipeline.ts_parser import unwrap_expression
-
     return unwrap_expression(node)
 
 

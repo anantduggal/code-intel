@@ -49,6 +49,9 @@ conditional imports, an import shadowed by a later `def`) is called through its 
 follows the file's bindings in that order, while scip-python follows the first one. Other languages have no such case:
 Java names are not rebound, and scip-java is javac, so there the index's choice of overload replaces the plug-in's.
 
+A call is found by the line and column of the name it calls. So of two calls on one line, `add(1); add(2L)`, each is settled for
+itself. Go, C and Kotlin edges say the line alone, and are settled by it.
+
 Calls the index does not resolve, and files it has no document for, keep the plug-in's edges. The caller follows the
 graph's conventions: a call in a function body comes from that function, a call in a nested function from the
 function around it, a call at module level from the file, a call in a class body (decorators of its methods too) from
@@ -60,12 +63,8 @@ plug-ins leave them out.
 
 ### Java
 
-Four rules follow the Java plug-in's graph, which differs from Python's in each:
+Three rules follow the Java plug-in's graph, which differs from Python's in each:
 
-- **One edge per caller and callee.** The Java plug-in writes one `CALLS` edge per pair, at its first call, with a
-  `sites` count. Any call of the pair confirms that edge, and an added pair gets one edge with its own `sites` count.
-  The plug-in's edge to another overload of the same name is removed only when the index links none of that caller's
-  calls to it: if `run()` calls `add(1)` and `add(2L)`, its edge to `add(long)` is right for the second call.
 - **Constructors.** scip-java names a constructor `<init>`; the graph names it after its class. `new Cart(3)` and
   `this(0)` reach the matching constructor node, never the class. A class that declares no constructor has none in
   the graph, so `new Receipt()` links nothing, as in the plug-in.
@@ -80,11 +79,10 @@ Four rules follow the Java plug-in's graph, which differs from Python's in each:
 
 The TS plug-in writes its graph differently again (decision 0057):
 
-- **One edge per caller and callee, of three types.** The TS plug-in links a call with `CALLS`, a JSX tag with
-  `RENDERS` and a hook with `USES_HOOK`, one edge per pair across the three, at the line where the first call's
-  expression starts. So any call of a pair confirms the pair's edge, of whichever type, even when a chained call
-  (`client` on one line, `.getQueryCache()` on the next) puts the index's name a line below the plug-in's. An added
-  pair gets one `CALLS` edge, without a `sites` count, which the TS plug-in does not write.
+- **Edges of three types.** The TS plug-in links a call with `CALLS`, a JSX tag with `RENDERS` and a hook with `USES_HOOK`.
+  The index confirms the edge, of whichever type, where the name of the callee is written (`call_at`), also in a chained
+  call (`client` on one line, `.getQueryCache()` on the next), which starts on another line. A call that the plug-in missed
+  gets a `CALLS` edge.
 - **Constructors.** `new Cart(1)` reaches the class, where the plug-in links it, though scip-typescript names Cart's
   constructor when Cart declares one. Calls in a constructor's body belong to the graph's `Cart.constructor`.
 - **Components, hooks and arrow functions.** Components and hooks are callers and callees like functions, and
