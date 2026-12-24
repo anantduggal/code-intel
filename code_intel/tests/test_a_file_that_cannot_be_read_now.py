@@ -165,7 +165,7 @@ def test_a_half_written_line_takes_nothing_else_of_its_file(web: Repo, tmp_path:
     committed."""
     web.write("web/a.ts", NEAR + "\nexport function added() {\n  return near(2)\n}\n")
     assert _callers("web/a.ts:near:Function")[0] == {"user", "added"}
-    _above(web, "web/a.ts", "const broken = {", "export function near")
+    _above(web, "web/a.ts", "if (a) {", "export function near")
     _above(web, "web/odd.ts", "function broken( {", "export function nearby")
     web.write("shop/b.py", B + "\n\ndef more():\n    return 1\n")
     for name, callers in {"web/a.ts:near:Function": {"user", "added"}, "web/b.ts:far:Function": {"near", "nearby"}}.items():

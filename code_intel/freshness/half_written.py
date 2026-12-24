@@ -15,13 +15,21 @@ _Statement = tuple[tuple[str, ...], str, bytes]
 
 
 def first_line_of_loss(before: tuple[Tree, bytes], now: tuple[Tree, bytes]) -> int | None:
-    """The line of the first new error in the text ``now``, where a statement or a call is missing which still stands in it."""
+    """The half-written line in the text ``now``: there is a new error, and a statement or a call is missing which still stands there."""
     known = Counter(text for _, text in _errors(*before))
     for line, text in _errors(*now):
         if known[text] == 0:
-            return line if _misses_a_statement(before, now) or _misses_a_call(before, now) else None
+            return _new_line(before[1], now[1], line) if _misses_a_statement(before, now) or _misses_a_call(before, now) else None
         known[text] -= 1
     return None
+
+
+def _new_line(before: bytes, now: bytes, error: int) -> int:
+    """The line of the ``error`` where that is new, else the first one that is: a parser often gives up far from the line that lacks a
+    bracket."""
+    there, lines = {line.strip() for line in before.splitlines()}, now.splitlines()
+    new = [at for at, line in enumerate(lines, 1) if line.strip() not in there]
+    return error if error in new or not new else new[0]
 
 
 def _misses_a_statement(before: tuple[Tree, bytes], now: tuple[Tree, bytes]) -> bool:
