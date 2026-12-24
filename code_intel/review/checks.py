@@ -400,6 +400,13 @@ class Context:
 
         return head_of(self.hix, self.bix, self.diff, self.removed_ids)
 
+    @cached_property
+    def names_before(self) -> _Head:
+        """What the names in the base's code lead to, in the base."""
+        from code_intel.review.removed_uses import head_of  # here: that module reads this one
+
+        return head_of(self.bix, self.hix, self.diff, set())
+
     def in_diff(self, path: str, line: int | None, side: str = "RIGHT") -> bool:
         lines = self.added_by_file.get(path) if side == "RIGHT" else self.removed_by_file.get(path)
         return bool(lines) and line in lines

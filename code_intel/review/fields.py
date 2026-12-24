@@ -16,15 +16,28 @@ uses for text matches), and alone they make a warning, not an error.
 from __future__ import annotations
 
 import ast
+import builtins
 import re
-from collections.abc import Iterator
+import sys
+import typing
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import cached_property, partial
 from itertools import chain
+from typing import TYPE_CHECKING
 
 from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
+from code_intel.review.async_contracts import _bindings, _qualified, _scope
 from code_intel.review.checks import _COMMON_NAMES, Context, Index, is_test_path, qual_of
+from code_intel.review.libraries import own_names
 from code_intel.review.model import Evidence, Finding
+from code_intel.review.py_names import Module, Place
 from code_intel.review.snapshot import Snapshot
+from pipeline.module_roots import ANY_NAME, repo_tops
+from pipeline.package_names import names_declared
+
+if TYPE_CHECKING:
+    from code_intel.review.removed_uses import _Head
 
 # How a class becomes a data model, by kind. Decorators match as written (dotted); bases by their last name, so
 # ``pydantic.BaseModel`` and ``BaseModel`` are one. A subclass of a data model in the repository is one of its kind.
@@ -69,6 +82,9 @@ class Field:
     name: str
     annotation: str  # as written; an Enum member's value
     line: int
+    type: str  # the type it stands for in its own module, each class by its own name (:func:`_type_name`); an Enum member's value
+    whole: str = ""  # ... each class by the whole name that the module's imports give it
+    written: ast.expr | None = None  # the annotation
 
 
 @dataclass
@@ -102,6 +118,14 @@ class FieldChange:
             return "removed"
         return "retyped" if self.after.name == self.before.name else "renamed"
 
+    @property
+    def types(self) -> tuple[str, str | None]:
+        """Both types as written; by their whole names where a retyped field's are written alike or differ in nothing else."""
+        before, after = self.before, self.after
+        if after is not None and self.what == "retyped" and (before.annotation == after.annotation or before.type == after.type):
+            return before.whole, after.whole
+        return before.annotation, after.annotation if after is not None else None
+
 
 @dataclass(frozen=True)
 class Read:
@@ -120,6 +144,7 @@ class _ClassDef:
     node: ast.ClassDef
     bases: tuple[str, ...]
     own_kind: str | None  # from a decorator or a library base class
+    names: dict[str, str]  # what its module's names stand for (:func:`_module_names`)
 
 
 class _Side:
@@ -132,6 +157,7 @@ class _Side:
         self.trees: dict[str, ast.Module | None] = {}
         self._classes: dict[str, dict[str, _ClassDef]] = {}
         self._models: dict[tuple[str, str], Model | None] = {}
+        self._modules: dict[str, Module] = {}
 
     def tree(self, path: str) -> ast.Module | None:
         if path not in self.trees:
@@ -144,8 +170,31 @@ class _Side:
     def classes(self, path: str) -> dict[str, _ClassDef]:
         if path not in self._classes:
             tree = self.tree(path)
-            self._classes[path] = {c.qual: c for c in _class_defs(tree.body, path)} if tree else {}
+            self._classes[path] = {c.qual: c for c in _class_defs(tree.body, path, _module_names(tree))} if tree else {}
         return self._classes[path]
+
+    def class_at(self, model: Model) -> tuple[_ClassDef, Module, Place]:
+        """The class as its file defines it, the file, and the place of what stands in the class."""
+        c, tree = self.classes(model.path)[model.qual], self.tree(model.path)
+        assert tree is not None  # the class was read from it
+        if model.path not in self._modules:
+            self._modules[model.path] = Module(model.path, tree)
+        module = self._modules[model.path]
+        return c, module, Place((*module.place[id(c.node)].scopes, c.node))
+
+    @cached_property
+    def _tops(self) -> frozenset[str]:
+        """The top-level names by which code of the project can be imported: from its folders, and from its settings, which can
+        install one under another name."""
+        return repo_tops(self.ix.walked) | names_declared(lambda path: "\n".join(self.snap.lines(path)), self.ix.walked)
+
+    def of_a_library(self, module: str) -> bool:
+        """What is imported from the *module* is not the project's. A module of Python's own is found by its name before any
+        file ``shop/http.py``; of any other, the project may have the file and not hold it in git."""
+        top = module.partition(".")[0]
+        if top in sys.stdlib_module_names:
+            return top not in own_names(self.ix.walked)
+        return top not in self._tops and ANY_NAME not in self._tops
 
     def models(self, path: str) -> dict[str, Model]:
         return {qual: m for qual in self.classes(path) if (m := self.model(path, qual)) is not None}
@@ -200,13 +249,13 @@ def _dotted(node: ast.expr) -> str:
     return ast.unparse(node) if isinstance(node, (ast.Name, ast.Attribute)) else ""
 
 
-def _class_defs(body: list[ast.stmt], path: str, prefix: str = "") -> Iterator[_ClassDef]:
+def _class_defs(body: list[ast.stmt], path: str, names: dict[str, str], prefix: str = "") -> Iterator[_ClassDef]:
     """The classes a module (or a class body) defines, outer before inner, in source order."""
     for node in body:
         if isinstance(node, ast.ClassDef):
             bases = tuple(d for d in map(_dotted, node.bases) if d)
-            yield _ClassDef(path, prefix + node.name, node, bases, _own_kind(node, bases))
-            yield from _class_defs(node.body, path, prefix + node.name + ".")
+            yield _ClassDef(path, prefix + node.name, node, bases, _own_kind(node, bases), names)
+            yield from _class_defs(node.body, path, names, prefix + node.name + ".")
 
 
 def _own_kind(node: ast.ClassDef, bases: tuple[str, ...]) -> str | None:
@@ -217,16 +266,16 @@ def _own_kind(node: ast.ClassDef, bases: tuple[str, ...]) -> str | None:
 
 def _model(c: _ClassDef, kind: str) -> Model:
     model = Model(kind, c.path, c.qual, c.node.lineno, c.node.end_lineno or c.node.lineno, list(c.bases))
-    _read_body(model, c.node)
+    _read_body(model, c)
     return model
 
 
-def _read_body(model: Model, cls: ast.ClassDef) -> None:
+def _read_body(model: Model, c: _ClassDef) -> None:
     enum = model.kind == "Enum"
-    for stmt in cls.body:
+    for stmt in c.node.body:
         for name in _bound_names(stmt):
             model.names.add(name)
-        found = _enum_member(stmt) if enum else _field(stmt)
+        found = _enum_member(stmt) if enum else _field(stmt, c.names)
         if found is not None:
             model.fields[found.name] = found
 
@@ -238,12 +287,12 @@ def _bound_names(stmt: ast.stmt) -> list[str]:
     return [t.id for t in targets if isinstance(t, ast.Name)]
 
 
-def _field(stmt: ast.stmt) -> Field | None:
+def _field(stmt: ast.stmt, names: dict[str, str]) -> Field | None:
     if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-        annotation = ast.unparse(stmt.annotation)
-        if "ClassVar" in annotation:
-            return None
-        return Field(stmt.target.id, annotation, stmt.lineno)
+        kind, whole = _type_of(stmt.annotation, names), _canonical(stmt.annotation, partial(_whole_name, names=names))
+        return (
+            None if _CLASS_VAR in kind else Field(stmt.target.id, ast.unparse(stmt.annotation), stmt.lineno, kind, whole, stmt.annotation)
+        )
     if (
         isinstance(stmt, ast.Assign)
         and len(stmt.targets) == 1
@@ -251,15 +300,15 @@ def _field(stmt: ast.stmt) -> Field | None:
         and isinstance(stmt.value, ast.Call)
         and _dotted(stmt.value.func) in _ATTRS_FIELD_CALLS
     ):
-        return Field(stmt.targets[0].id, "", stmt.lineno)
+        return Field(stmt.targets[0].id, "", stmt.lineno, "")
     return None
 
 
 def _enum_member(stmt: ast.stmt) -> Field | None:
     if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)):
         return None
-    name = stmt.targets[0].id
-    return None if name.startswith("_") else Field(name, ast.unparse(stmt.value), stmt.lineno)
+    name, value = stmt.targets[0].id, ast.unparse(stmt.value)
+    return None if name.startswith("_") else Field(name, value, stmt.lineno, value)
 
 
 def field_changes(ctx: Context, base: _Side, head: _Side) -> list[FieldChange]:
@@ -271,92 +320,155 @@ def field_changes(ctx: Context, base: _Side, head: _Side) -> list[FieldChange]:
         for qual, before in base.models(path).items():
             after = head.models(new_path).get(qual) if new_path else None
             if after is not None and after.kind == before.kind:
-                out += _compare(before, after, head)
+                same = partial(_same_type, ctx, (base, before), (head, after))
+                out += _retyped(before, after, same) + _gone(before, after, head, same)
     return out
 
 
-def _compare(before: Model, after: Model, head: _Side) -> list[FieldChange]:
-    return _retyped(before, after) + _gone(before, after, head)
+#: Whether a field of the base and one of the head have the same type.
+_Same = Callable[[Field, Field], bool]
 
 
-def _retyped(before: Model, after: Model) -> list[FieldChange]:
+def _retyped(before: Model, after: Model, same: _Same) -> list[FieldChange]:
     if after.kind == "Enum":
         return []  # an Enum member's "annotation" is its value: a new value leaves every `Model.MEMBER` use working
     pairs = ((b, after.fields.get(name)) for name, b in before.fields.items())
-    return [
-        FieldChange(after, before.path, b, a) for b, a in pairs if a is not None and _canonical(a.annotation) != _canonical(b.annotation)
-    ]
+    return [FieldChange(after, before.path, b, a) for b, a in pairs if a is not None and not same(b, a)]
 
 
-def _gone(before: Model, after: Model, head: _Side) -> list[FieldChange]:
+def _gone(before: Model, after: Model, head: _Side, same: _Same) -> list[FieldChange]:
     """Fields the head no longer binds, each paired with the field it was renamed to when that is clear: a rename
-    keeps the type, so one field gone and one added with the same annotation pair up. Two gone of one type cannot be
+    keeps the type, so one field gone and one added with the same type pair up. Two gone of one type cannot be
     paired with any certainty, so they stay removals."""
     gone = [f for name, f in before.fields.items() if name not in after.fields and not head.provides(after, name)]
     new = [f for name, f in after.fields.items() if name not in before.fields]
-    return [FieldChange(after, before.path, f, _renamed_to(f, gone, new)) for f in gone]
+    return [FieldChange(after, before.path, f, _renamed_to(f, gone, new, same)) for f in gone]
 
 
-def _renamed_to(f: Field, gone: list[Field], new: list[Field]) -> Field | None:
-    same = [n for n in new if _canonical(n.annotation) == _canonical(f.annotation)]
-    twins = [g for g in gone if _canonical(g.annotation) == _canonical(f.annotation)]
-    return same[0] if len(same) == len(twins) == 1 else None
+def _renamed_to(f: Field, gone: list[Field], new: list[Field], same: _Same) -> Field | None:
+    of_its_type = [n for n in new if same(f, n)]
+    return of_its_type[0] if len(of_its_type) == 1 and sum(same(g, of_its_type[0]) for g in gone) == 1 else None
 
 
-# typing's aliases of builtin generics, and the module prefixes a typing name is written with
-_TYPING_ALIASES = {"List": "list", "Dict": "dict", "Set": "set", "FrozenSet": "frozenset", "Tuple": "tuple", "Type": "type"}
-_TYPING_MODULES = ("typing.", "typing_extensions.", "t.", "te.")
-# the parameters that say no more than the bare generic: `list[Any]` is `list`, `tuple[Any, ...]` is `tuple`
-# (but `tuple[Any]` is a 1-tuple), `Callable[..., Any]` is `Callable`
-_ANY_PARAMS = {
-    "list": "Any",
-    "set": "Any",
-    "frozenset": "Any",
-    "type": "Any",
-    "dict": "Any,Any",
-    "tuple": "Any,Ellipsis",
-    "Callable": "Ellipsis,Any",
-}
+def _same_type(ctx: Context, was: tuple[_Side, Model], now: tuple[_Side, Model], before: Field, after: Field) -> bool:
+    """Types that differ in nothing but where a class comes from are one: it can have moved, another module can hand it on, and
+    how a library is built nobody here knows. They are two when the names lead to different classes of the project, or one of
+    them to a class of the project and the other to a library."""
+    if before.type != after.type or before.whole == after.whole or before.written is None or after.written is None:
+        return before.type == after.type
+    here = _classes(ctx.names_before, *was, before.written)
+    there = _classes(ctx.names, *now, after.written)
+    unknown = {own for own, class_id in chain(here.values(), there.values()) if class_id is None}
+    gone = {own for own, class_id in here.values() if class_id and class_id not in ctx.hix.symbols}
+    unknown |= gone & {own for own, class_id in there.values() if class_id and class_id not in ctx.bix.symbols}  # it has moved
+
+    def by_class(written: ast.expr, found: dict[str, tuple[str, str | None]]) -> str:
+        def named(node: ast.expr) -> str:
+            own, class_id = found[ast.unparse(node)]
+            return own if not class_id or own in unknown else class_id
+
+        return _canonical(written, named)
+
+    return by_class(before.written, here) == by_class(after.written, there)
 
 
-def _canonical(annotation: str) -> str:
+def _classes(names: _Head, side: _Side, model: Model, written: ast.expr) -> dict[str, tuple[str, str | None]]:
+    """Each name in an annotation of the model, as written: what it is called, and the id of the class of the project that it
+    leads to on that side; "" for what is a library's, None where the code does not say."""
+    c, module, at = side.class_at(model)
+    found: dict[str, tuple[str, str | None]] = {}
+
+    def look(node: ast.expr) -> str:
+        own, origin = _type_name(node, c.names), module.origin(node, at)
+        class_id = "" if origin is not None and side.of_a_library(origin) else names.class_named(module, node, at)
+        found[ast.unparse(node)] = own, class_id if not class_id or class_id in side.ix.symbols else None
+        return own
+
+    _canonical(written, look)
+    return found
+
+
+_BUILTINS = {name: f"builtins.{name}" for name in dir(builtins)}  # what these names stand for until a module binds them
+_ANY, _CLASS_VAR = "typing.Any", "typing.ClassVar"
+# Parameters that say no more than the bare generic: `list[Any]` is `list` (PEP 484). Two are written another way:
+# `tuple[Any]` is a 1-tuple, `tuple[Any, ...]` is `tuple`; `Callable[..., Any]` is `Callable`.
+_BARE = {"builtins.tuple": [_ANY, "Ellipsis"], "Callable": ["Ellipsis", _ANY]}
+
+
+def _module_names(tree: ast.Module) -> dict[str, str]:
+    """What the names of a module stand for at its top level: the import that binds them, or a builtin. A name the
+    module binds itself (a class, an assignment) is left out, also when it is spelled like a builtin."""
+    nodes = [node for node, _ in _scope(tree)]
+    star = any(isinstance(n, ast.ImportFrom) and n.module == "typing" and n.names[0].name == "*" for n in nodes)
+    return _bindings(nodes, _BUILTINS | ({name: f"typing.{name}" for name in typing.__all__} if star else {}))
+
+
+def _type(annotation: str, module: ast.Module) -> str:
+    """The type an annotation written in *module* stands for."""
+    return _type_of(ast.Constant(annotation), _module_names(module))
+
+
+def _type_of(annotation: ast.expr, names: dict[str, str]) -> str:
+    return _canonical(annotation, partial(_type_name, names=names))
+
+
+def _canonical(node: ast.expr, named: Callable[[ast.expr], str]) -> str:
     """One spelling per type, so that a new spelling is no retype: ``Optional[X]``, ``Union[X, None]`` and
     ``X | None`` are one; so are ``List[str]`` and ``list[str]``, ``list`` and ``list[Any]``, and a quoted
     annotation and the same unquoted. Typing modernisations rewrite annotations this way without changing a type.
-    An annotation that does not parse compares as written, less its spaces."""
-    try:
-        return _canon(ast.parse(annotation.strip(), mode="eval").body)
-    except SyntaxError:
-        return "".join(annotation.split())
-
-
-def _canon(node: ast.expr) -> str:
+    *named* gives each name in it, which must tell typing's from others; a quoted text that does not parse compares as written."""
     if isinstance(node, ast.Constant):
-        return _canonical(node.value) if isinstance(node.value, str) else repr(node.value)
-    members = _union_members(node)
+        return _quoted(node.value, named) if isinstance(node.value, str) else repr(node.value)
+    members = _union_members(node, named)
     if members is not None:
-        return "|".join(sorted({_canon(m) for m in members}))
+        return "|".join(sorted({_canonical(m, named) for m in members}))
     if isinstance(node, ast.Subscript):
-        origin, params = _canon(node.value), ",".join(_canon(a) for a in _args(node))
-        return origin if _ANY_PARAMS.get(origin) == params else f"{origin}[{params}]"
-    if isinstance(node, (ast.Name, ast.Attribute)):
-        name = ast.unparse(node)
-        for prefix in _TYPING_MODULES:
-            name = name.removeprefix(prefix)
-        return _TYPING_ALIASES.get(name, name)
-    return ast.unparse(node)
+        origin, args = _canonical(node.value, named), _args(node)
+        if origin == "typing.Literal":  # its arguments are values, not types
+            return f"{origin}[{','.join(map(ast.unparse, args))}]"
+        params = [_canonical(a, named) for a in args]
+        return origin if params == _BARE.get(origin, [_ANY] * len(params)) else f"{origin}[{','.join(params)}]"
+    if isinstance(node, ast.List):  # the parameters of a Callable
+        return f"[{','.join(_canonical(e, named) for e in node.elts)}]"
+    return named(node) if isinstance(node, (ast.Name, ast.Attribute)) else ast.unparse(node)
+
+
+def _quoted(text: str, named: Callable[[ast.expr], str]) -> str:
+    try:
+        return _canonical(ast.parse(text.strip(), mode="eval").body, named)
+    except SyntaxError:
+        return "".join(text.split())
+
+
+def _type_name(node: ast.expr, names: dict[str, str]) -> str:
+    """The type a name stands for. Python says which: ``typing.List.__origin__`` is ``list``. A builtin and a name of
+    typing keep their module, so that a project's own ``List`` is another type. Every other type goes by its own name,
+    without the module it is imported from: that changes when a class moves, and the type does not (:func:`_same_type`)."""
+    module, _, name = _qualified(node, names).rpartition(".")
+    if module in ("typing", "typing_extensions"):
+        alias = getattr(typing, name, None)
+        real = getattr(alias, "__origin__", None) or alias
+        module, name = (real.__module__, real.__qualname__) if isinstance(real, type) else ("typing", name)
+    return f"{module}.{name}" if module in ("builtins", "typing") else name or _last(node)
+
+
+def _whole_name(node: ast.expr, names: dict[str, str]) -> str:
+    """The name with the module that the imports give it; as written where its own module defines it."""
+    first, dot, rest = ast.unparse(node).partition(".")
+    return f"{names.get(first, first)}{dot}{rest}".removeprefix("builtins.")
 
 
 def _args(node: ast.Subscript) -> list[ast.expr]:
     return list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
 
 
-def _union_members(node: ast.expr) -> list[ast.expr] | None:
+def _union_members(node: ast.expr, named: Callable[[ast.expr], str]) -> list[ast.expr] | None:
     """The members of a union however it is written, or None when *node* is no union."""
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return [*(_union_members(node.left) or [node.left]), *(_union_members(node.right) or [node.right])]
-    if isinstance(node, ast.Subscript) and _canon(node.value) in ("Optional", "Union"):
-        return [*_args(node), ast.Constant(None)] if _canon(node.value) == "Optional" else _args(node)
+        return [*(_union_members(node.left, named) or [node.left]), *(_union_members(node.right, named) or [node.right])]
+    kind = named(node.value) if isinstance(node, ast.Subscript) and isinstance(node.value, (ast.Name, ast.Attribute)) else ""
+    if isinstance(node, ast.Subscript) and kind in ("typing.Optional", "typing.Union"):
+        return [*_args(node), ast.Constant(None)] if kind == "typing.Optional" else _args(node)
     return None
 
 
@@ -504,7 +616,8 @@ def _what(change: FieldChange) -> str:
         return "removed"
     if change.what == "renamed":
         return f"renamed to `{after.name}`"
-    return f"retyped `{change.before.annotation}` → `{after.annotation}`"
+    was, now = change.types
+    return f"retyped `{was}` → `{now}`"
 
 
 def _title(changes: list[tuple[FieldChange, list[Read]]]) -> str:
@@ -600,8 +713,8 @@ def _field_facts(change: FieldChange, sites: list[Read]) -> dict[str, object]:
     return {
         "field": change.before.name,
         "change": change.what,
-        "before": change.before.annotation,
-        "after": after.annotation if after else None,
+        "before": change.types[0],
+        "after": change.types[1],
         **renamed,
         "uses": len(sites),
         "certain_uses": sum(r.certain for r in sites),

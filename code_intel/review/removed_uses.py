@@ -939,8 +939,13 @@ class _Head:
         written = module.origin(annotation, at) or ""
         if _builtin_class(written) or written == _OPTIONS:
             return _Thing("external", _OPTIONS) if written == _OPTIONS else _EXTERNAL
-        named = self.type_of(module, _read_later(annotation), at)
-        return _Thing("instance", named.id) if named is not None and named.what == "class" else None
+        named = self.class_named(module, annotation, at)
+        return _Thing("instance", named) if named is not None else None
+
+    def class_named(self, module: Module, name: ast.expr, at: Place) -> str | None:
+        """The id of the class of the project that a name in an annotation stands for."""
+        named = self.type_of(module, _read_later(name), at)
+        return named.id if named is not None and named.what == "class" else None
 
     # -- classes
 
