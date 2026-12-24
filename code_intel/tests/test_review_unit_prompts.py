@@ -14,7 +14,6 @@ UNIT = {
     "unit": "shop.cart.total (shop/cart.py:1-4)",
     "diff": "@@ -1,2 +1,4 @@\n def total(items):\n+    if not items:\n+        return None\n     return sum(items)",
     "body": "1 | def total(items):\n2 |     if not items:\n3 |         return None\n4 |     return sum(items)",
-    "description": "An empty cart has no total.",
 }
 BASE_BODY = "    1 | def total(items):\n    2 |     return sum(items)"  # the unit before the change
 GRAPH = {"callers": "shop/api.py:5 in checkout:  return total(items) + 1", "callees": "", "tests": "", "linked": ""}
@@ -47,10 +46,8 @@ def test_with_the_graph_an_empty_part_reads_none_found_and_without_it_the_contex
     assert without.split(up.NO_CONTEXT)[0] == with_graph.split("What code-intel shows")[0]
 
 
-def test_code_with_braces_is_shown_as_it_is_and_an_empty_description_says_so():
-    prompt = up.unit_prompt(**{**UNIT, "body": "1 | x = {'a': f'{y}'}", "description": " "}, **GRAPH)
-
-    assert "1 | x = {'a': f'{y}'}" in prompt and "(none given)" in prompt
+def test_code_with_braces_is_shown_as_it_is():
+    assert "1 | x = {'a': f'{y}'}" in up.unit_prompt(**{**UNIT, "body": "1 | x = {'a': f'{y}'}"}, **GRAPH)
 
 
 def test_the_verify_prompt_asks_if_the_finding_is_wrong_at_the_head_and_at_the_base_with_code_intels_evidence():
