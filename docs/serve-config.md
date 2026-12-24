@@ -8,7 +8,7 @@ it was built from as follows.
 | How | Example |
 |---|---|
 | flag | `code-intel serve --db /data/shop/.code-intel/graph.db` |
-| environment | `CODE_INTEL_DB=/data/shop/.code-intel/graph.db python -P -m code_intel.mcp.server` |
+| environment | `CODE_INTEL_DB=/data/shop/.code-intel/graph.db code-intel serve` |
 | default | the graph of `--repo` or `CODE_INTEL_REPO`, else the one of the repository you stand in |
 
 The flag wins over the environment variable. The commands find their graph the same way, but for the two variables: only `serve`,
