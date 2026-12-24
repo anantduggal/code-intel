@@ -236,7 +236,7 @@ store.go
 MAY_USE = {
     "Python": (
         {"cart.py": "class Cart:\n    def price(self):\n        return 1\n\n\ndef total(cart: Cart):\n    return cart.price()\n"},
-        ("later.py", "def show(thing):\n    return thing.price()\n"),
+        ("later.py", "def show(thing):\n    return getattr(thing, 'price')()\n"),
         "from cart import Cart\n\n\ndef show(thing: Cart):\n    return thing.price()\n",
         ("cart.py:Cart.price:Method", "`price`: later.py: 2"),
     ),
@@ -287,11 +287,23 @@ def test_impact_is_whole_only_where_every_line_of_code_is_explained(
     assert json.loads(_printed(repo.path, "impact", asked[0], "--json"))["whole"]
 
 
+def test_who_only_may_use_it_is_in_a_whole_answer_and_counted(tmp_path: Path) -> None:
+    """Nobody can say what ``thing`` is, and the only class with a price is this one: it is in the list, so nobody is missing."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("cart.py", "class Cart:\n    def price(self):\n        return 1\n\n\ndef total(cart: Cart):\n    return cart.price()\n")
+    repo.write("later.py", "def show(thing):\n    return thing.price()\n\n\ndef page(thing):\n    return show(thing)\n")
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    said, printed = _told(repo.path, "cart.py:Cart.price:Method", "impact"), _printed(repo.path, "impact", "cart.py:Cart.price:Method")
+    assert "Whole to the end, tests among it, 2 of them only possible: " in said and "\nWhole, 2 of them only possible: " in printed
+    assert "- `show`:1 -- " in said and "possible" in said.partition("- `show`:1 -- ")[2].partition("\n")[0]
+
+
 def test_what_nobody_uses_by_the_graph_may_be_used_all_the_same(tmp_path: Path) -> None:
     """There such a line counts most: all that the answer said was to look for it with another program."""
     repo = Repo(tmp_path / "repo")
     repo.write("cart.py", "class Cart:\n    def price(self):\n        return 1\n\n    def spare(self):\n        return 2\n")
-    repo.write("later.py", "def show(thing):\n    return thing.price()\n")
+    repo.write("later.py", "def show(thing):\n    return getattr(thing, 'price')()\n")
     repo.commit("shop")
     build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
     open_line = "1 line of code names one of these, and no link says what is meant there:\n- `price`: later.py: 2"
@@ -388,8 +400,38 @@ class Stone:
         return 2
 
 
+def far_right():
+    return 3
+
+
+def renamed():
+    return 4
+
+
 def ask(thing: Costs):
     return thing.cost()
+""",
+    "kept.py": """from lib import far_right, renamed as other
+
+KEPT = {}
+
+
+def register(work):
+    KEPT[work.__name__] = work
+    return work
+
+
+@register
+def nightly():
+    return 1
+
+
+LONG = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "far": far_right}
+OTHER = {"cheap": other}
+
+
+def run(name):
+    return KEPT[name]() + LONG["far"]() + OTHER["cheap"]()
 """,
     "hooks.toml": '[hooks]\non_pay = "lib:duty"\n',
     "run.sh": 'python -c "import lib; print(lib.tax(3))"\n',
@@ -405,6 +447,12 @@ class Disk { fetch() { return 1 } }
 class Tape { fetch() { return 2 } rewind() {} }
 export function read(from: Fetches) { return from.fetch() }
 export function wind(tape: Tape) { return tape.fetch() }
+function keep(target: any, name?: any): any { return target }
+@keep
+export class Kept {
+  @keep
+  jump() { return 3 }
+}
 """,
     "go.mod": "module shop\n\ngo 1.22\n",
     "shop.go": """package shop
@@ -459,10 +507,14 @@ def test_who_makes_one_is_a_step_from_its_constructor_and_who_calls_that_two(hol
         ("shop.ts:Box.$price:Method", {"$price": [["shop.ts", 6]]}, {}, {}),
         ("shop.ts:Box.price:Method", {}, {}, {}),
         ("lib.py:spare:Function", {}, {}, {}),
-        ("lib.py:Apple.cost:Method", {"cost": [["lib.py", 59]]}, {}, {}),
+        ("lib.py:Apple.cost:Method", {"cost": [["lib.py", 67]]}, {}, {}),
         ("shop.ts:Disk.fetch:Method", {"fetch": [["shop.ts", 10]]}, {}, {}),
         ("shop.ts:Tape.fetch:Method", {"fetch": [["shop.ts", 10]]}, {}, {}),
         ("shop.go:Lone.Weight:Method", {"Weight": [["shop.go", 11]]}, {}, {}),
+        ("lib.py:far_right:Function", {}, {}, {"far_right": [["kept.py", 16]]}),
+        ("lib.py:renamed:Function", {}, {}, {"renamed": [["kept.py", 17]]}),
+        ("kept.py:nightly:Function", {}, {}, {"nightly": [["kept.py", 11]]}),
+        ("shop.ts:Kept.jump:Method", {}, {}, {"jump": [["shop.ts", 15]]}),
     ],
     ids=[
         "a script",
@@ -475,6 +527,10 @@ def test_who_makes_one_is_a_step_from_its_constructor_and_who_calls_that_two(hol
         "an interface that it fits, and no class that it does not",
         "an interface beside its own caller",
         "two of the name on one line",
+        "a table, far to the right",
+        "a table, under another name",
+        "a decorator",
+        "a decorator in TypeScript",
     ],
 )
 def test_impact_names_each_line_that_may_use_it_and_is_whole_without_any(

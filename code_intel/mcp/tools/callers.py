@@ -3,23 +3,25 @@ that nobody has to run one."""
 
 from __future__ import annotations
 
+import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Self
 
 from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, MAY_RUN, RUNS, EdgeType, NodeKind
-from code_intel.db import GraphStore, among
+from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import ByShape
-from code_intel.graph import CONFIDENT
+from code_intel.graph import CONFIDENT, places_at
 from code_intel.mcp.code import Source, cut
 from code_intel.mcp.formatting import doubtful_lines, format_symbol_ref, qualified_name_of, stable_key
 from code_intel.mcp.room import Place, Room
-from code_intel.mcp.tools.impact import Steps, _seed_members, how_called, only_shape
+from code_intel.mcp.tools.impact import _seed_members, how_called, only_shape
 from code_intel.mcp.tools.users import users_of
 from code_intel.skills.sites import AT_LINE, OPEN_CLASSES, Mounts, Sites, find_sites_of_each
 from code_intel.skills.source import hands_it_on, has_a_name, is_a_name
 from pipeline.doc_paths import is_docs
+from pipeline.languages.of_file import suffix
 from search.symbols import GROUP_KINDS
 
 _ROOM_BESIDE_MANY = 4_000  # of each, for the other lines of the text where the answer is of several symbols
@@ -27,6 +29,8 @@ _ROOM_NO_CODE = 1_500  # for the lines that are no code
 _IDS = 60  # symbols of one name in a list to choose from
 #: What can be run from where it was handed to; a type is only named there.
 _CAN_BE_RUN = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS})
+_TYPESCRIPT = frozenset({".ts", ".tsx", ".mts", ".cts"})
+_DECORATOR = re.compile(r"\s*@(?:[\w$]+\.)*([\w$]+)")
 #: What a user does with the symbol, by the type of its link.
 _DOES = {
     "RENDERS": "renders it",
@@ -140,31 +144,63 @@ def open_lines(ids: Iterable[str], adapter: Any, source: Source, store: GraphSto
         of_name.setdefault(node[1], []).append(i)
     found, beside, too_many, unknown = dict[str, list[Place]](), dict[str, list[Place]](), list[str](), len(nodes) < len(ids)
     texts = _InText.of_each([(same, [nodes[i] for i in same]) for same in of_name.values()], source, store, most)
-    as_a_value, on_lines = Steps(), dict[tuple[str, str], set[Place]]()  # who hands which one on, and where
+    as_a_value, names = (
+        dict[str, dict[str, Any]](),
+        dict[tuple[str, str], list[str]](),
+    )  # who has which one as a value; and by file, what it is called there
     for (name, same), text in zip(of_name.items(), texts, strict=True):
         if text.too_many:
             too_many.append(name)
             continue
         unknown |= text.unknown
         explained = set(text.its_imports)
+        names |= {(name, path): [name, *others] for path, others in text.aliases.items()}
         for i in same:
             running, others = users_of(adapter, i, _seed_members(adapter, i))
             explained.update((row["file_path"], line) for row in [*running, *others] for line, *_ in row["places"])
             for row in others if nodes[i][2] in _CAN_BE_RUN else ():
-                if row["via"] != EdgeType.REFERENCES or i not in row["targets"]:
-                    continue
-                at = {(row["file_path"], line) for line, *_ in row["targets"][i]["places"]}
-                if on := {place for place in at if hands_it_on(text.code.get(place, ("", name))[1], name, place[0])}:
-                    as_a_value.setdefault(row["id"], {})[i], on_lines[row["id"], i] = row["targets"][i], on
+                if row["via"] == EdgeType.REFERENCES and i in row["targets"]:
+                    as_a_value.setdefault(row["id"], {})[i] = row["targets"][i]
         if left := sorted(text.code.keys() - explained):
             found[name] = left
         if text.in_settings:
             beside[name] = sorted(text.in_settings)
     shape, handed_on = only_shape(adapter, as_a_value), dict[str, set[Place]]()
-    for who, on in on_lines.items():
-        if who not in shape:
-            handed_on.setdefault(nodes[who[1]][1], set()).update(on)
+    lines = source.lines_of({row["file_path"] for on in as_a_value.values() for row in on.values()})
+    for i, row in ((i, row) for user, on in as_a_value.items() for i, row in on.items() if (user, i) not in shape):
+        name, path = nodes[i][1], row["file_path"]
+        for line, *_ in row["places"]:
+            text_there = lines[path][line - 1] if line <= len(lines.get(path, ())) else ""
+            if hands_it_on(text_there, names.get((name, path), [name]), path):
+                handed_on.setdefault(name, set()).add((path, line))
+    for i, place in _decorated({i: node for i, node in nodes.items() if node[2] in _CAN_BE_RUN}, source, store):
+        handed_on.setdefault(nodes[i][1], set()).add(place)
     return Open(found, beside, {name: sorted(places) for name, places in handed_on.items()}, too_many, unknown)
+
+
+def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> Iterator[tuple[str, Place]]:
+    """Those of these symbols that a decorator of the project gets, with its line: it can keep what it gets. Who uses the decorator is the
+    symbol, so there is no link to the symbol."""
+    rows = store.query(
+        f"SELECT a.id, r.metadata, r.confidence FROM {LINKS} WHERE a.id {among('ids')} AND r.type IN ('CALLS', 'REFERENCES') "
+        f"AND b.kind {among('can_be_run')}",
+        {"ids": list(nodes), "can_be_run": [kind.value for kind in _CAN_BE_RUN]},
+    )
+    for i, metadata, confidence in rows:
+        path, start = nodes[i][3], nodes[i][4]
+        yield from ((i, (path, line)) for line, *_ in places_at(confidence, metadata) if start is not None and line < start)
+    # In TypeScript a decorator has no link at all.
+    above = {i: (node[3], node[4]) for i, node in nodes.items() if node[4] is not None and suffix(node[3]) in _TYPESCRIPT}
+    lines, named = source.lines_of({path for path, _ in above.values()}), dict[str, list[tuple[str, Place]]]()
+    for i, (path, start) in above.items():
+        for number in range(min(start, len(lines.get(path, ()))), 0, -1):
+            words = _DECORATOR.match(lines[path][number - 1])
+            if words is not None:
+                named.setdefault(words[1], []).append((i, (path, number)))
+            elif number < start:
+                break
+    ours = store.query(f"SELECT DISTINCT name FROM CodeNode WHERE name {among('names')} AND kind = 'Function'", {"names": list(named)})
+    yield from (found for (name,) in ours for found in named[name])
 
 
 def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, room: Room) -> tuple[list[str], set[Place]]:

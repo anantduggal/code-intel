@@ -143,10 +143,11 @@ def has_a_name(line: str, names: Iterable[str], path: str) -> bool:
     return any(True for name in names for _ in _words(line, name, _also_in_a_name(path)))
 
 
-def hands_it_on(line: str, name: str, path: str) -> bool:
-    """Whether the line names it as a value (``{"a": price}``, ``key=price``), and neither calls it nor looks something up on it."""
-    at = [Match(path, 0, col, line, name) for col in _words(line, name, _also_in_a_name(path))]
-    return any(use_shape(m) is Shape.OTHER and not line[m.col + len(name) :].lstrip().startswith(".") for m in at)
+def hands_it_on(line: str, names: Iterable[str], path: str) -> bool:
+    """Whether a line with a link to something of these names takes it as a value (``{"a": price}``, ``key=price``): each line does that does
+    not show every one of the names called, or something looked up on it."""
+    at = [Match(path, 0, col, line, name) for name in names for col in _words(line, name, _also_in_a_name(path))]
+    return not at or any(use_shape(m) is Shape.OTHER and not line[m.col + len(m.name) :].lstrip().startswith(".") for m in at)
 
 
 def _also_in_a_name(path: str) -> str:
