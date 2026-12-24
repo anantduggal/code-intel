@@ -38,6 +38,7 @@ from pipeline.api_client_mapper import place_requests
 from pipeline.languages import ts_builtins as builtin
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch
 from pipeline.languages.ts_given import Given
+from pipeline.languages.ts_kept import given_to, is_svelte, kept, opened
 from pipeline.languages.ts_loads import Loads
 from pipeline.languages.ts_requests import Requests
 from pipeline.overrides import OUTSIDE_BASES
@@ -230,6 +231,7 @@ class TsCallTracer:
         self._exported: dict[tuple[str, str], tuple | None] = {}
         self._field_cache: dict[tuple[int, str], Any] = {}
         self._var_cache: dict[tuple[str, str], Any] = {}
+        self._given: dict[str, Any] = {}  # path of a component -> the type of what it is given
         self.namesakes: dict[str, list[str]] = {}  # method -> all of its name in the same class, where it is not the only one
         self._set_on_this: dict[int, dict[str, list[Any]]] = {}
         self._marks: dict[str, Marks] = {}
@@ -1236,7 +1238,8 @@ class TsCallTracer:
             elif name in m.taken:
                 pattern, value = m.taken[name]
                 walker = _Walker(self, m)
-                ty = walker.destructured(pattern, walker.infer(value)).get(name)
+                written = self.ty_from_annotation(m, pattern.parent.child_by_field_name("type"))
+                ty = walker.destructured(pattern, written or walker.infer(value)).get(name)
             self._var_cache[key] = ty
             self._busy.discard(key)
         return self._var_cache[key]
@@ -1514,6 +1517,13 @@ class TsCallTracer:
                 metadata = {"resolution_tier": "constructor_init", "call_kind": "constructor", "language": "typescript"}
                 self.graph.add_edge(Edge(source_id=class_id, target_id=found[1], type=EdgeType.CALLS, metadata=metadata))
 
+    def given_to(self, m: Module) -> Any:
+        """The type of what a component gets, by ``defineProps`` in its script."""
+        if m.path not in self._given:
+            self._given[m.path] = None  # one that needs itself is not known
+            self._given[m.path] = given_to(_Walker(self, m))
+        return self._given[m.path]
+
     def class_of(self, node_id: str) -> ClassInfo | None:
         """The class a graph node stands for, also one inside a function."""
         node = self.graph.get_node(node_id)
@@ -1631,6 +1641,21 @@ def _is_called(name: Any) -> bool:
         return True
     field = {"call_expression": "function", "new_expression": "constructor"}.get(around.type)
     return field is not None and around.child_by_field_name(field) == whole
+
+
+def _returned(function: Any) -> list[Any]:
+    """The values a function returns."""
+    body = function.child_by_field_name("body")
+    if body is None or body.type != "statement_block":
+        return [body] if body is not None else []
+    returned, stack = [], [body]
+    while stack:
+        for c in stack.pop().named_children:
+            if c.type == "return_statement":
+                returned += [r for r in c.named_children if r.type != "comment"][:1]
+            elif c.type not in _FUNCTIONS and c.type not in _CLASSES:
+                stack.append(c)
+    return returned
 
 
 def _taken(node: Node) -> tuple[Node | None, str] | None:
@@ -2016,6 +2041,23 @@ class _Walker:
             if child.type not in ("ERROR", "import_statement"):
                 self.walk(child, 0)
 
+    def store_of(self, name: Any) -> tuple | None:
+        """Svelte: ``$items`` is what the store ``items`` holds."""
+        text = _text(name)
+        if not text.startswith("$") or len(text) < 2 or not is_svelte(self.m.path) or self.tr.bind_module_name(self.m, text) is not None:
+            return None
+        return self.tr.bind_module_name(self.m, text[1:])
+
+    def given_back(self, function: Any) -> Any:
+        """The type of what a function gives back: the written one, or that of each value that it returns."""
+        if function.child_by_field_name("return_type") is not None:
+            return self.tr.returned([(self.m, function)], [])
+        return _agreed([self.infer_there(value) for value in map(_unwrap, _returned(function)) if value is not None])
+
+    def in_markup(self, node: Any) -> bool:
+        return self.m.code is not None and self.m.code.markup[0] <= node.start_byte < self.m.code.markup[1]
+
+
     def link_bases(self, declaration: Any, node_id: str | None, methods: dict[str, str]) -> None:
         """EXTENDS and IMPLEMENTS from a class or interface to each one of the project that its head names, and IMPLEMENTS from each of
         its *methods* to the one of theirs that it takes the place of. A base that is none of the project's is noted on the class:
@@ -2365,7 +2407,7 @@ class _Walker:
         if self.lookup(name) is not None:
             return
         if (name, "") not in self._bound:
-            self._bound[name, ""] = self.tr.bind_module_name(self.m, name)
+            self._bound[name, ""] = self.tr.bind_module_name(self.m, name) or self.store_of(node)
         b, whole = self._bound[name, ""], node
         if b is not None and b[0] == "ns" and parent.type == "member_expression":
             node, whole = parent.child_by_field_name("property"), parent
@@ -2697,7 +2739,11 @@ class _Walker:
             local = self.here(expr)
             if local is not None:
                 return None if local is _UNKNOWN else local
+            if (store := self.store_of(expr)) is not None:
+                return opened(self.tr.value_ty(store), "store")
             ty = self.of_file(expr)
+            if self.in_markup(expr):
+                return self.member_ty(self.tr.given_to(self.m), _text(expr)) if ty is None else opened(ty)
             return self.tr.after_writes(self.m, self.m.tree.root_node, _text(expr), ty)  # this file may put another function there
         if t == "new_expression":
             ctor = expr.child_by_field_name("constructor")
@@ -2809,6 +2855,8 @@ class _Walker:
             module = self.tr.target(self.m, specifier, "import")
             loaded = ("ns", module) if module is not None else self.tr.of_package(self.m, specifier, "*")
             return ("promise", loaded) if loaded is not None else None
+        if (ty := kept(self, call, fn, args)) is not None:
+            return ty
         if fn.type == "identifier":
             local = self.here(fn)
             if local is not None:
