@@ -432,6 +432,11 @@ OTHER = {"cheap": other}
 
 def run(name):
     return KEPT[name]() + LONG["far"]() + OTHER["cheap"]()
+
+
+class Shelf:
+    def copy(self):
+        return Shelf()
 """,
     "hooks.toml": '[hooks]\non_pay = "lib:duty"\n',
     "run.sh": 'python -c "import lib; print(lib.tax(3))"\n',
@@ -453,6 +458,9 @@ export class Kept {
   @keep
   jump() { return 3 }
 }
+export class Pair {
+  twin() { return new Pair() }
+}
 """,
     "go.mod": "module shop\n\ngo 1.22\n",
     "shop.go": """package shop
@@ -466,6 +474,12 @@ func (Lone) Weight() int { return 1 }
 type Bag struct{ Weight int }
 
 func Both(v any, b Bag) int { return outside.Made(v).Weight() + b.Weight }
+
+type Duo struct{}
+
+func (Duo) Copy() Duo {
+	return Duo{}
+}
 """,
 }
 
@@ -547,6 +561,23 @@ def test_impact_names_each_line_that_may_use_it_and_is_whole_without_any(
         n = "1 line" if len(beside) == 1 else f"{len(beside)} lines"
         head = f"\n{n} in settings, scripts or pages name{'s' if len(beside) == 1 else ''} one of these, and only reading tells whether"
         assert head in said and head in printed
+
+
+@pytest.mark.parametrize(
+    ("asked", "lines"),
+    [
+        ("kept.py:Shelf:Class", [["kept.py", 26]]),
+        ("shop.ts:Pair:Class", [["shop.ts", 19]]),
+        ("shop.go:Duo:Class", [["shop.go", 15], ["shop.go", 16]]),
+    ],
+    ids=["Python", "TypeScript", "Go"],
+)
+def test_where_it_uses_itself_is_told(holes: Path, asked: str, lines: list[list[str | int]]) -> None:
+    """Such a line breaks with it, and its link leads from the symbol to itself: it was neither among the users nor among the open lines."""
+    data = json.loads(_printed(holes, "impact", asked, "--json"))
+    assert (data["inside_itself"], data["lines_without_a_link"], data["whole"]) == (lines, {}, True)
+    told = f"\nInside itself: {lines[0][0]}: {', '.join(str(line) for _, line in lines)}"
+    assert told in _told(holes, asked, "impact") and told in _printed(holes, "impact", asked)
 
 
 def test_who_uses_a_constructor_is_who_makes_one(shop: Path) -> None:

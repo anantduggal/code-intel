@@ -11,6 +11,7 @@ from code_intel.mcp.formatting import counted
 from code_intel.mcp.room import Place, Room
 from code_intel.mcp.tools.callers import open_lines
 from code_intel.mcp.tools.impact import _seed_members
+from code_intel.mcp.tools.users import users_of
 
 #: What a whole answer says of the text, for the tool and the command.
 NO_OTHER_LINE = "no other line of code, settings or scripts names one of these, but for imports in these files"
@@ -26,12 +27,15 @@ class Unexplained(NamedTuple):
     lines_without_a_link: dict[str, list[Place]]  # by the name that stands there
     lines_beside_the_code: dict[str, list[Place]]  # the same in files that are no code and no docs
     handed_on: dict[str, list[Place]]  # the lines that hand one on as a value: who runs it from there need not name it
+    inside_itself: list[Place]  # where the symbol asked for uses itself, a class in its own methods: that is no user, and breaks with it
     not_looked_at: list[str]  # the names for which too many files would have to be read
     whole: bool  # nothing was left out, and there is no such line: the answer has all users, though some can be only possible
 
     def told(self) -> list[str]:
         """The same words for the tool and the command."""
         told = list[str]()
+        if self.inside_itself:
+            told.append(f"\nInside itself: {Room(by_line=_ROOM_OF_A_NAME).by_file(self.inside_itself, 'callers')}")
         if self.not_looked_at:
             more = len(self.not_looked_at) - _NOT_LOOKED_AT
             named = ", ".join(f"`{name}`" for name in self.not_looked_at[:_NOT_LOOKED_AT]) + (f" and {more} more" if more > 0 else "")
@@ -68,13 +72,16 @@ def unexplained(
 ) -> Unexplained:
     """Of the symbol and of all whose users the answer ``affected`` lists, the nearest first."""
     if source is None or store is None or not source.roots:
-        return Unexplained({}, {}, {}, [], False)
+        return Unexplained({}, {}, {}, [], [], False)
     listed = sorted((s for s in affected if s["kind"] != "File" and s["depth"] != max_depth), key=lambda s: s["depth"])
-    ids = [*dict.fromkeys([node_id, *_seed_members(adapter, node_id), *(s["id"] for s in listed)])]
+    own = [node_id, *_seed_members(adapter, node_id)]
+    by_itself = [row for rows in users_of(adapter, node_id, own[1:]) for row in rows if row["id"] in own and node_id in row["targets"]]
+    inside = {(row["file_path"], line) for row in by_itself for line, *_ in row["targets"][node_id]["places"]}
+    ids = [*dict.fromkeys([*own, *(s["id"] for s in listed)])]
     found = open_lines(ids[:_MOST_SYMBOLS], adapter, source, store, _MOST_FILES)
     names = [str(node[1]) for i in ids if (node := adapter.find_node(i))]
     left_out = [*dict.fromkeys([*found.too_many, *names[_MOST_SYMBOLS:]])]
     settled = not (found.code or found.beside or found.handed_on or left_out or found.unknown) and not source.edited(
         {i.split(":")[0] for i in ids}
     )
-    return Unexplained(found.code, found.beside, found.handed_on, left_out, settled)
+    return Unexplained(found.code, found.beside, found.handed_on, sorted(inside), left_out, settled)

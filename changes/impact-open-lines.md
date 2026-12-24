@@ -7,6 +7,6 @@ Changed
   agent need not ask `callers` for each name again. The answer says "Whole up to 3 steps" only where there is no such line and no file is missing in the
   graph, and how many users are only possible. A name that very many files have is not looked at, and the answer names it. `code-intel impact` and
   `code-intel callers` print the same as the server's tools, and `--json` has it as `lines_without_a_link`; `impact --json` has `lines_beside_the_code`,
-  `handed_on`, `not_looked_at` and `whole` besides. Cured with it: with a depth, who calls the code that makes one is no longer left out of the `impact` of
+  `handed_on`, `inside_itself`, `not_looked_at` and `whole` besides. Cured with it: with a depth, who calls the code that makes one is no longer left out of the `impact` of
   a constructor; names with a `$` in JavaScript, TypeScript and Java are searched for, too, and `$price` is no longer taken for `price`; and `callers`
   calls a line "not it" only where that is known.
