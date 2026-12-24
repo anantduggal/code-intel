@@ -327,6 +327,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A function that a TypeScript or JavaScript file hands out in `export default { rawQuery, parse }` has its callers.** After `import db from "./db"`, `db.rawQuery(...)` and
+  `const { rawQuery } = db; rawQuery(...)` are linked to it, also through another file that passes `db` on. Before, "who calls `rawQuery`?" named none of them, where the same
+  object behind `export const db = { ... }` had its callers. Existing graphs are rebuilt once.
 - **A test no longer fails for what an earlier test left open.** It takes for an error only the warning that it is about. Nothing changes in
   how code-intel behaves.
 - **Rust: `callers` of a type names the macros whose body builds it or takes it apart.** Add a field to a struct that a `macro_rules!`
