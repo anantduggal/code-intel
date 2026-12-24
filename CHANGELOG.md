@@ -260,6 +260,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`query` shows the ranks and the processes of its results wherever they are asked for.** With `include=["all"]` the place in the
+  list and the rank in each index were missing beside the snippets. With `["process_groups"]` the processes were missing as soon as
+  the results lay in a backend and a `frontend/` folder; they are sections within each now, and a line says so when no result
+  belongs to one. "Results are grouped by process" stood above plain lists, too, and now only stands where they are grouped. A
+  result's number is its place in the whole list everywhere.
 - **Python: the files that pytest is told to read hold tests.** `python_files = ["testing/python/*.py"]` makes these files test code where
   pytest collects something in them, inside `testpaths` where the project has any, as in a file named `test_*.py`. With `python_files = *.py`
   the functions and classes are tests that have the names pytest looks for (`python_functions`, `python_classes`), and each `TestCase`.
