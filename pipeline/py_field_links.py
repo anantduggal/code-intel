@@ -239,7 +239,8 @@ def declared_in(path: str, classes: Mapping[int, str], definitions: Mapping[int,
                     note(owner, name, in_body=True)
                 stored = stored.child_by_field_name("right")
     for line, owner in classes.items():
-        for target in QueryCursor(_STORES).captures(definitions[line]).get("target", ()) if line in definitions else ():
+        stores = QueryCursor(_STORES).captures(definitions[line]).get("target", ()) if line in definitions else ()
+        for target in sorted(stores, key=lambda node: node.start_byte):  # the search gives them in no fixed order
             for attribute in _attributes_in(target):
                 held, name = attribute.child_by_field_name("object"), attribute.child_by_field_name("attribute")
                 if (
