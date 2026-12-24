@@ -265,7 +265,7 @@ def refresh(
         changes = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
         if isinstance(changes, Fallback):
             return changes
-        _recompute_global(work, changes, repo_path, log, history, coupled)
+        _recompute_global(work, changes, repo_path, frontend_root, log, history, coupled)
         rows = _write_graph(work, log)
         renew(work.store, Mounts.by_root(default_source_roots(repo_path, frontend_root)))
     _write_search_and_manifest(
@@ -1086,7 +1086,9 @@ def _forget_routes(graph: KnowledgeGraph) -> None:
     graph.remove_edges_of_type(EdgeType.ROUTES_TO)
 
 
-def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log, history: BuildHistory | None, coupled: list[Edge]) -> None:
+def _recompute_global(
+    work: _Work, changes: _Changes, repo_path: Path, frontend_root: Path | None, log: Log, history: BuildHistory | None, coupled: list[Edge]
+) -> None:
     """Coupling and Layer 2, recomputed over the whole graph exactly as a full build computes them. ``coupled``: what the stored graph says
     of files that change together, which stays where git has not got the history (``NO_NET``)."""
     # Co-change coupling reads a sliding window of git history: any new commit, even one that touches no source
@@ -1115,7 +1117,7 @@ def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log,
         stage("processes")
         work.graph = detect_processes(work.graph, repo_path)
         stage("dead_code")
-        work.graph = detect_dead_code(work.graph, repo_path)
+        work.graph = detect_dead_code(work.graph, repo_path, frontend_root=frontend_root)
     # Removing changed symbols' MEMBER_OF / STEP_IN_PROCESS edges can leave empty Community / Process nodes
     # whichever branch ran above.
     stage("storage_prep")
