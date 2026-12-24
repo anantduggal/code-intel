@@ -92,6 +92,10 @@
   build again.
 
 ### Added
+- **Rust: the graph knows who reads and who sets each field.** `order.paid`, `order.total += 1`, `Order { paid: true }`, `order.lines[0] = line`,
+  patterns, tuple and variant fields count, each with its line and with what is put in, also inside `assert!`, `println!` and `matches!`.
+  `Order { total, .. } => *total = 1` sets it, too. `&mut order.total`, which others may set, counts as possible. Asked for `Price.rate`, where `rate` is a
+  field and a method, `callers` and `impact` answer for both.
 - **Rust: a call of a project's own trait on another crate's value has a possible link.** With `use crate::RequestPartsExt;` the call
   `request.into_parts().0.extract()` had none, for nobody here can say what type `into_parts()` gives. Where one trait in scope has the
   method and no type of the project has one of that name, the call may be it.
