@@ -269,6 +269,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Two questions at the same moment both get their answer.** After an edit, one question brings the graph up to date while another one may
+  write its note beside it. The first could then end with `FileNotFoundError: .../seen.json...` and no answer.
 - **`code-intel dead` calls fewer functions dead that a decorator hands on: those under a decorator of your own project, and the methods of a
   class that a decorator has.** `@task` that marks the function, makes an object of it or gives it to a helper: such a function was listed as
   dead unless the decorator stored it itself in a list or a dict. So was each method that nobody calls in a class under `@ray.remote` or
