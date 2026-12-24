@@ -115,9 +115,7 @@ def test_each_place_that_hands_a_type_over_is_told(tmp_path: Path) -> None:
     graph = link_module(tmp_path, {"lib.go": LIB, "f.go": code})
     handed = [e for e in _given(graph) if e.source_id == "f.go:f:Function"]
     links, _dangling, _double = one_for_each_pair(handed, graph.node_ids())
-    places = {
-        target.split(":")[1]: places_of(link.metadata) for (_user, target, _kind), link in links.items()
-    }
+    places = {target.split(":")[1]: places_of(link.metadata) for (_user, target, _kind), link in links.items()}
     assert places == {method: [[3], [4], [5], [6]] for method in DISK}
 
 
