@@ -47,9 +47,10 @@ from code_intel.skills.source import (
     use_shape,
     view_of,
 )
+from code_intel.skills.words import files_that_can_hold
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import all_extensions
-from pipeline.languages.of_file import LANGUAGE, with_ending
+from pipeline.languages.of_file import LANGUAGE, suffix, with_ending
 from pipeline.test_paths import is_test_path
 
 #: Edge types that make the source depend on the target, as ``callers`` reads them.
@@ -294,16 +295,17 @@ def find_sites_of_each(
         each.append(_Question(Sites(target, names, notes=notes, mounts=mounts), _Edges(target.id, target.kind == "Method")))
     _Edges.load(adapter, [(q.edges, {*q.sites.names, q.sites.target.name}) for q in each], mounts)
     files = _Files(adapter, root, mounts)
-    found = files.search({name for q in each for name in q.sites.names})
+    holding, unknown = files_that_can_hold(adapter, root, mounts, {name for q in each for name in q.sites.names})
+    if most is not None:  # before a file is opened, as far as that is known
+        _leave_out(each, holding, most)
+    names = {name for q in each if not q.sites.too_many for name in q.sites.names}
+    found = files.search(names, unknown.union(*(holding[name] for name in names)))
     if most is not None:
         files_of: dict[str, set[str]] = defaultdict(set)
         for path, by_name in found.items():
             for name in by_name:
                 files_of[name].add(path)
-        taken = set[str]()
-        for q in each:
-            wanted = taken.union(*(files_of[name] for name in q.sites.names))
-            taken, q.sites.too_many = (wanted, False) if len(wanted) <= most else (taken, True)
+        _leave_out(each, files_of, most)
     looked_for = [q for q in each if not q.sites.too_many]
     for file, matches in files.each(found, {name for q in looked_for for name in q.sites.names}):
         for q in looked_for:
@@ -320,6 +322,17 @@ def find_sites_of_each(
     return [q.answer(files.indexed) for q in each]
 
 
+def _leave_out(each: list[_Question], files_of: Mapping[str, Collection[str]], most: int) -> None:
+    """Marks the questions whose files do not fit into ``most`` any more, beside those of the ones before."""
+    taken = set[str]()
+    for q in each:
+        wanted = taken.union(*(files_of.get(name, ()) for name in q.sites.names))
+        if q.sites.too_many or len(wanted) > most:
+            q.sites.too_many = True
+        else:
+            taken = wanted
+
+
 _Found = dict[str, dict[str, list[Match]]]  # by file and name
 
 
@@ -330,10 +343,10 @@ class _Files:
         self._adapter, self._root = adapter, root
         self.indexed = _graph_files(adapter, mounts)
 
-    def search(self, names: Collection[str], where: Collection[str] | None = None) -> _Found:
-        """The places of the names in the text of all files, or of these."""
+    def search(self, names: Collection[str], where: Collection[str]) -> _Found:
+        """The places of the names in the text of these files."""
         found: _Found = {}
-        for m in search(self._root, sorted(names), sorted(where) if where is not None else None) if names else ():
+        for m in search(self._root, sorted(names), sorted(where)) if names else ():
             found.setdefault(m.path, {}).setdefault(m.name, []).append(m)
         return found
 
@@ -651,8 +664,12 @@ def _is_code(path: str) -> bool:
 def _graph_files(adapter: GraphStore, mounts: Mounts) -> dict[str, str]:
     """Source files the graph parsed, path under the searched root -> path in the graph: a File node in a parsed
     language (a YAML or Markdown file can have a File node too, but no symbols or edges, so its hits are text)."""
-    rows = adapter.query("SELECT file_path, metadata FROM CodeNode WHERE kind = 'File'")
-    return {mounts.to_text(r[0]): r[0] for r in rows if r[0] and _is_code(with_ending(r[0], json.loads(r[1] or "{}").get(LANGUAGE)))}
+    paths = [path for (path,) in adapter.query("SELECT file_path FROM CodeNode WHERE kind = 'File'") if path]
+    # What a file has beside its path can be long, all its imports: it is read only where the path does not say the language.
+    programs = [path for path in paths if not suffix(path)]
+    beside = f"SELECT file_path, metadata FROM CodeNode WHERE kind = 'File' AND file_path {among('programs')}"
+    named = {path: json.loads(more or "{}").get(LANGUAGE) for path, more in adapter.query(beside, {"programs": programs})}
+    return {mounts.to_text(path): path for path in paths if _is_code(with_ending(path, named.get(path)))}
 
 
 def _graph_spans(adapter: GraphStore, paths: Collection[str]) -> dict[str, list[Span]]:

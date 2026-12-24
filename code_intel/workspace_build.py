@@ -198,6 +198,8 @@ def _write_outputs(
     """What a single build writes, with the same calls and options, plus ``workspace.json``, which maps each mount back
     to its repository. code_intel/tests/test_workspace_build.py checks the file list against a single build's."""
     from code_intel.db import GraphStore
+    from code_intel.skills.sites import Mounts
+    from code_intel.skills.words import renew
     from search.bm25 import build_bm25_index
     from search.build import write_search_indexes
     from search.text_repr import generate_text_representations
@@ -209,9 +211,10 @@ def _write_outputs(
     adapter = GraphStore(db_path)
     adapter.init_db()
     adapter.bulk_load(graph)
+    roots = {r.mount: r.root for r in workspace.repos}
+    renew(adapter, Mounts.by_root(roots))
     log("Building search indexes...")
     text = generate_text_representations(graph)
-    roots = {r.mount: r.root for r in workspace.repos}
     write_search_indexes(graph, output_dir, text, build_bm25=build_bm25_index, source_roots=roots, embedder="auto")
     _write_embeddings(text, output_dir)
     workspace.save_sidecar(output_dir)

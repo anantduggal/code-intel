@@ -30,6 +30,7 @@ from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge
 from code_intel.profiling import no_op, stage
+from code_intel.skills.words import Directory, renew
 from pipeline import checker
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
 from pipeline.call_tracer import is_derived_again, trace_calls
@@ -116,6 +117,7 @@ class SourceState:
     graph: KnowledgeGraph
     symbols: SymbolTable
     replay_routes: bool = field(default=False, kw_only=True)
+    words: Directory = field(default_factory=Directory, kw_only=True)  # of the stored graph: which of its files hold a word
     route_files: set[str] = field(default_factory=set, init=False)
 
 
@@ -225,7 +227,10 @@ def refresh(
     work = _load_stored_graph(db_path, manifest)
     if isinstance(work, Fallback):
         return work
+    from code_intel.skills.sites import Mounts  # here: a review updates without a store, and needs no search
+
     with closing(work.store):
+        work.words = Directory(db_path)
         changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths, history, seen.now, for_a_question=for_a_question)
         if isinstance(changes, Fallback):
             return changes
@@ -242,6 +247,7 @@ def refresh(
             return changes
         _recompute_global(work, changes, repo_path, log, history, coupled)
         rows = _write_graph(work, log)
+        renew(work.store, Mounts.by_root(default_source_roots(repo_path, frontend_root)))
     _write_search_and_manifest(
         work,
         stale_records(work.graph, rows, changes.paths),
@@ -555,8 +561,8 @@ def _invalidate(work: SourceState, changes: _Changes, ts_importers: set[str], re
     log(f"Removed {len(removed_ids)} nodes for changed files")
     removed = set(removed_ids)
     cascade = cascade_files(graph, removed)
-    cascade |= _name_cascade(graph, changes, old_defs, tracked, tracked_py - cascade, repo_path, log)
-    cascade |= _field_cascade(changes, old_fields, tracked_py - cascade, repo_path)
+    cascade |= _name_cascade(graph, changes, old_defs, tracked, tracked_py - cascade, repo_path, work.words, log)
+    cascade |= _field_cascade(changes, old_fields, tracked_py - cascade, repo_path, work.words)
     # Source cascade: unchanged files that read a changed file they need no edge into. Their imports were looked up
     # in a changed package (``from pkg import Cart`` follows pkg's re-export), or their calls were typed there
     # (``make().cart.total()`` reads ``cart: Cart`` in box.py) or through the imports of a file redone.
@@ -628,6 +634,7 @@ def _name_cascade(
     old_files: set[str],
     candidates: set[str],
     repo_path: Path,
+    words: Directory,
     log: Log,
 ) -> set[str]:
     """Unchanged files that mention a name whose definitions changed.
@@ -642,13 +649,15 @@ def _name_cascade(
     if not changed_names:
         return set()
     bindings = GraphBindings.of(graph, changed_names, changes.be_paths)
-    named = files_mentioning(repo_path, changed_names, candidates - changes.be_paths, bindings)
+    names = changed_names.definitions | changed_names.modules | bindings.aliases
+    can_say = words.that_can_say(names, candidates - changes.be_paths - bindings.importers, repo_path)
+    named = files_mentioning(repo_path, changed_names, can_say | (candidates & bindings.importers) - changes.be_paths, bindings)
     if named:
         log(f"Name cascade: {len(named)} files mention {len(changed_names)} changed names")
     return named
 
 
-def _field_cascade(changes: _Changes, old_fields: set[str], candidates: set[str], repo_path: Path) -> set[str]:
+def _field_cascade(changes: _Changes, old_fields: set[str], candidates: set[str], repo_path: Path, words: Directory) -> set[str]:
     """Unchanged files that read or set an attribute by a name that no field had so far: nobody asked whose it is."""
     names: set[str] = set()
     for path in changes.be_paths - changes.be_gone:
@@ -660,7 +669,7 @@ def _field_cascade(changes: _Changes, old_fields: set[str], candidates: set[str]
         return set()
     use = re.compile(rf"\.\s*(?:{'|'.join(sorted(map(re.escape, fresh)))})\b")
     found = set()
-    for path in candidates - changes.be_paths:
+    for path in words.that_can_say(fresh, candidates - changes.be_paths, repo_path):
         try:
             if use.search(read_source_text(repo_path / path)):
                 found.add(path)
