@@ -99,9 +99,10 @@ A Rust function is alive when an alive function calls it, or when it is a root
 | A function that an attribute macro hands out of the crate, on the function, its `impl` or a `mod` around it: `#[pyfunction]`, `#[pymethods]`, `#[napi]`, `#[wasm_bindgen]`, `#[tauri::command]`, `#[uniffi::export]`, `#[cxx::bridge]`, `#[program]`, `#[Object]`, `#[interface]`, `#[OpenApi]`, `#[ctor]` and more | `alive_exported` |
 | A function an attribute names (`#[arg(value_parser = parse_millis)]`, `#[serde(default = "port")]`) | `alive_reference` |
 
-Some uses are not calls: a function passed as a value (`.map(Error::regex)`) and a call written in a
-`macro_rules!` body. These keep a function alive only while the function using it is alive. They are in
-`metadata.dead_code_refs` of the user, and are not CALLS edges.
+Some uses are not calls: a function named wherever an expression may stand (`.map(Error::regex)`, `0 => stop`,
+`done as *const ()`) or in the tokens of a macro call, and a call written in a `macro_rules!` body. These keep a
+function alive only while the function using it is alive. They are in `metadata.dead_code_refs` of the user, and are not
+CALLS edges.
 
 **Attribute macros.** A macro is known by the crate it comes from (the `use` lines, a glob import, `#[macro_use] extern crate`, a renamed
 dependency), and what it hands out by its own source: `#[napi] impl` only the methods marked `#[napi]`, `#[wasm_bindgen] impl` only the `pub` ones.
