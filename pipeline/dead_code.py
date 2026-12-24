@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import logging
 import re
+import textwrap
 import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping
@@ -40,7 +41,7 @@ from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
-from pipeline.source import read_source_text
+from pipeline.source import read_source, read_source_text
 from pipeline.test_paths import is_test_path
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.unseen_uses import unseen_uses
@@ -1426,6 +1427,30 @@ def _stores_a_parameter(fn: ast.AST) -> bool:
     return False
 
 
+#: What :func:`_stores_a_parameter` looks for has one of these in its text.
+_STORING = ("[", "setattr", *sorted(_REGISTER_CALLS))
+
+
+def _function_of(own_text: str, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """The function whose lines these are; None where they do not stand alone (a string in it begins further left)."""
+    try:
+        body = ast.parse(textwrap.dedent(own_text)).body
+    except (SyntaxError, ValueError):
+        return None
+    alone = body[0] if len(body) == 1 else None
+    return alone if isinstance(alone, (ast.FunctionDef, ast.AsyncFunctionDef)) and alone.name == name else None
+
+
+def _function_at(text: str, name: str, first: int) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """The function in a file's text that starts at the line *first*, or whose first decorator does."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    found = [d for d in ast.walk(tree) if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef)) and d.name == name]
+    return min((d for d in found if first <= d.lineno < first + 20), key=lambda d: d.lineno, default=None)
+
+
 def _registry_decorator_roots(symbol_by_id: dict[str, Node], repo_path: Path) -> dict[str, str]:
     """Symbols decorated by an in-repo decorator (or decorator factory) that stores what it decorates in a registry.
 
@@ -1450,18 +1475,16 @@ def _registry_decorator_roots(symbol_by_id: dict[str, Node], repo_path: Path) ->
     registrars: dict[str, str] = {}
     for file_path, nodes in candidates.items():
         try:
-            tree = ast.parse(read_source_text(repo_path / file_path, encoding="utf-8", errors="replace"))
-        except (OSError, SyntaxError, ValueError):
+            text = read_source_text(repo_path / file_path, encoding="utf-8", errors="replace")
+        except OSError:
             continue
-        defs = {
-            (d.name, d.lineno): d
-            for d in ast.walk(tree)
-            if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
+        lines = text.split("\n")
         for node in nodes:
             bare, first = node.name.rsplit(".", 1)[-1], node.start_line or 0
-            # the node's start line may be its first decorator's line; the def is within a few lines of it
-            fn = next((defs[(bare, ln)] for ln in range(first, first + 20) if (bare, ln) in defs), None)
+            own = "\n".join(lines[first - 1 : node.end_line])
+            if not any(word in own for word in _STORING):  # nearly all
+                continue
+            fn = _function_of(own, bare) or _function_at(text, bare, first)
             if fn is not None and _stores_a_parameter(fn):
                 registrars.setdefault(bare, f"{file_path}:{node.start_line}")
     roots: dict[str, str] = {}
@@ -1487,13 +1510,13 @@ def _marker_decorator_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]
         if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
             continue
         try:
-            text = read_source_text(repo_path / node.file_path, encoding="utf-8", errors="replace")
+            source = read_source(repo_path / node.file_path)
         except OSError:
             continue
-        if "Marker(" not in text:
+        if b"Marker(" not in source:
             continue
         try:
-            tree = ast.parse(text)
+            tree = ast.parse(source.decode("utf-8", "replace"))
         except (SyntaxError, ValueError):
             continue
         for stmt in tree.body:
@@ -1652,10 +1675,12 @@ def _public_api_roots(
         str(Path(n.file_path).parent) for n in graph.iter_nodes()
         if n.kind == NodeKind.FILE and n.file_path.endswith("__init__.py")
     }
-    launched = launched_modules(repo_path, {node.file_path for node in symbol_by_id.values()})
+    files = {node.file_path for node in symbol_by_id.values()}
+    launched = launched_modules(repo_path, files)
+    modules = {f: _api_module(f, library_dirs, package_dirs) for f in files - launched}
     roots: dict[str, str] = {}
     for nid, node in symbol_by_id.items():
-        module = _api_module(node, library_dirs, package_dirs, launched)
+        module = modules.get(node.file_path) if not node.is_test else None
         qual = nid.rsplit(":", 2)[1]  # "Cls.method" for methods; Node.name is the bare name
         if module is not None and not any(p.startswith("_") for p in qual.split(".")):
             roots[nid] = f"alive_public_api: public API of a library, in {module}"
@@ -1701,11 +1726,11 @@ def _reexport_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node], public
     return roots
 
 
-def _api_module(node: Node, library_dirs: list[str], package_dirs: set[str], launched: set[str]) -> str | None:
-    """The dotted public module *node* is defined in, or None: a test, outside every library's packages, in a
-    private module or package, or in a module a launcher runs."""
-    path = Path(node.file_path)
-    if node.is_test or path.suffix != ".py" or node.file_path in launched or not any(str(p) in package_dirs for p in path.parents):
+def _api_module(file_path: str, library_dirs: list[str], package_dirs: set[str]) -> str | None:
+    """The dotted public module that a file is, or None: outside every library's packages, or a private module or in a
+    private package."""
+    path = Path(file_path)
+    if path.suffix != ".py" or not any(str(p) in package_dirs for p in path.parents):
         return None  # a folder in a package needs no __init__.py of its own to be imported
     parts = _project_parts(path.parts, library_dirs, package_dirs)
     if not parts or parts[0] in _NON_PACKAGE_DIRS or _is_private_module(parts[:-1], path.stem):
