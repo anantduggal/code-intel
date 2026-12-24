@@ -6,6 +6,7 @@ fits. The two together answer "who may run this" (``code_intel/dispatch.py``).""
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -19,7 +20,7 @@ from code_intel.cli_graph.render import Out, render_callers, render_impact
 from code_intel.cli_graph.resolve import caller_counts
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.db import KuzuAdapter
-from code_intel.dispatch import HeldFits, called_through, may_run
+from code_intel.dispatch import HeldFits, StoredFits, called_through, may_run
 from code_intel.graph import KnowledgeGraph
 from code_intel.mcp.hubs import load_hubs, save_hubs
 from code_intel.mcp.serving import ServingGraph
@@ -386,6 +387,25 @@ def sure_db(tmp_path_factory: pytest.TempPathFactory) -> Iterator[KuzuAdapter]:
 @pytest.fixture(params=["database", "server"])
 def sure(sure_db: KuzuAdapter, request: pytest.FixtureRequest) -> KuzuAdapter | ServingGraph:
     return sure_db if request.param == "database" else ServingGraph(sure_db)
+
+
+def test_a_method_that_is_replaced_itself_still_runs(tmp_path: Path) -> None:
+    """``class Late extends Send``, ``class Send implements Job``, each with the method: a call of the interface's runs either."""
+    job, send, late = (f"a.ts:{name}.run:Method" for name in ("Job", "Send", "Late"))
+    graph = KnowledgeGraph()
+    for line, node_id in enumerate((job, send, late), 1):
+        mark = {"dispatches": node_id} if node_id != late else None
+        graph.add_node(Node(node_id, "run", NodeKind.METHOD, "a.ts", start_line=line, metadata=mark))
+    for link in ((send, job), (late, job), (late, send)):
+        graph.add_edge(Edge(*link, EdgeType.IMPLEMENTS, 0.9))
+    with KuzuAdapter(tmp_path / "graph.db") as db:
+        db.init_db()
+        db.bulk_load(graph)
+        for fits in (StoredFits(db), HeldFits.of(graph)):
+            run, sure = may_run([job, send, late], fits)
+            assert {method: sorted(found) for method, found in run.items()} == {job: [late, send], send: [late]}
+            assert set(sure.values()) == {MAY_RUN}
+            assert called_through([send], fits) == {job: [send]}
 
 
 def test_the_only_one_that_can_fit_is_run_for_sure(sure):

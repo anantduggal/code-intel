@@ -35,6 +35,7 @@ from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
 from pipeline.api_client_mapper import place_requests
 from pipeline.languages import ts_builtins as builtin
+from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch
 from pipeline.languages.ts_requests import Requests
 from pipeline.source import read_source
 from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS
@@ -1331,6 +1332,7 @@ class TsCallTracer:
             added += len(w.edges)
         added += self._link_module_values()
         self._link_constructors()
+        link_dispatch(self.graph)
         place_requests(self.graph, files, self.requests.found, self.requests.notes())
         return added
 
@@ -1414,6 +1416,11 @@ class TsCallTracer:
                 self.behind[used] = self._made_with(used, set())
             return self.behind[used]
         return self._made_with(used, seen) if used not in seen else {}
+
+    def is_static(self, method: str) -> bool:
+        """Whether a method is called on its class and not on an object of it."""
+        node = self.graph.get_node(method)
+        return node is not None and bool((node.metadata or {}).get("is_static"))
 
     def _link_constructors(self) -> None:
         """A class that is constructed runs its own constructor or the nearest base's: one ``constructor_init`` link
@@ -1913,10 +1920,10 @@ class _Walker:
                 self.edges.append(Edge(source_id=node_id, target_id=used.id, type=kind, metadata=metadata))
                 for method, own in methods.items() if c is not None else ():
                     replaced = self.tr.method_of(c, method) if c is not None and method != "constructor" else None
-                    if replaced is not None:
+                    if replaced is not None and self.tr.is_static(own) == self.tr.is_static(replaced[1]):
                         has_code = any(f.child_by_field_name("body") is not None for f in replaced[0].functions.get(method, ()))
                         more = {**metadata, **({"replaces_code": True} if has_code else {})}
-                        self.edges.append(Edge(source_id=own, target_id=replaced[1], type=EdgeType.IMPLEMENTS, metadata=more))
+                        self.edges.append(Edge(own, replaced[1], EdgeType.IMPLEMENTS, confidence=TAKES_PLACE, metadata=more))
 
     def lookup(self, name: str) -> Any:
         for scope in reversed(self.scopes):
