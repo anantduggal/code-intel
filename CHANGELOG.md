@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **Python: who reads a field, and who sets it, to what.** Each field of a class is in the graph with its type and default, and each function
+  that reads or sets it is linked, with the lines and the written values: `order.total = 4`, `order.total += 1`, `Order(4)`, `case Order(total)`.
+  No type checker is needed for it.
 - **`callers` of a Rust type names who builds it and who takes it apart.** `Twig { x: 1 }`, `Leaf(1)`, `.map(Leaf)`,
   `Kind::Named { .. }` and the patterns in `let`, `match`, `if let`, parameters and `matches!` count, with their lines,
   also inside `tokio::select!` or `json!`. Add a field, and the compiler stops at these places, unless they say `..`.
