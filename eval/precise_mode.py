@@ -310,7 +310,7 @@ class _EdgeChanges:
         return f"new pair {self._kind(e.source_id)} -> {self._kind(e.target_id)}"
 
     def pairs_with_more_than_one_edge(self) -> dict[str, int]:
-        """Where a plug-in writes one edge per caller and callee (Java, TS), the overlay must not add a second: pairs
+        """Where a plug-in writes one edge per caller and callee (TS), the overlay must not add a second: pairs
         with more than one edge, before and after (other stages may have made some before)."""
         from code_intel.scip.overlay import writes_one_edge_per_pair
 

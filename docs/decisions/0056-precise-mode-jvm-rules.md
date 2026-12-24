@@ -2,6 +2,10 @@
 
 **Status:** Accepted (Java). Refines [0055](0055-precise-mode-scip-overlay.md) for JVM languages.
 
+Its first rule is gone since 2026-12-23: the Java plug-in writes one edge for each call, as Python's does, and the overlay
+settles each call at the line and column of its name. A `sites` count could not say which of `add(1)` and `add(2L)` goes to
+which overload. The other three rules hold.
+
 ## Context
 
 The overlay of [0055](0055-precise-mode-scip-overlay.md) was shaped on Python graphs, where the plug-in writes one

@@ -26,6 +26,7 @@ from code_intel.mcp.formatting import format_places
 from code_intel.models import Edge, Node
 from code_intel.pr.markdown import render_markdown
 from code_intel.tests.differential import Repo, build
+from code_intel.tests.test_java_plugin import needs_grammar
 
 SHOP = """from lib import price
 
@@ -222,8 +223,13 @@ def test_the_grep_hook_knows_every_place(repo: Repo) -> None:
             "shop.c:price:Function",
             [4, 5, 6],
         ),
+        (
+            {"src/Shop.java": "class Shop {\n    int price(int x) { return x; }\n\n    int order(int x) {\n        int a = price(x);\n        int b = price(a);\n        return b + price(b);\n    }\n}\n"},
+            "src/Shop.java:Shop.price:Method",
+            [5, 6, 7],
+        ),
     ],
-    ids=["Go", "Rust", "C"],
+    ids=["Go", "Rust", "C", "Java"],
 )  # fmt: skip
 def test_other_languages_name_every_line(tmp_path: Path, files: dict[str, str], target: str, lines: list[int]) -> None:
     repo = Repo(tmp_path / "repo")
@@ -233,6 +239,53 @@ def test_other_languages_name_every_line(tmp_path: Path, files: dict[str, str], 
     build(repo.path, _db(repo), incremental=False)
     (row,) = json.loads(_asked(repo, "callers", target, "--json"))["callers"]
     assert (row["name"], [line for line, *_ in row["called_at"]]) == ("order", lines)
+
+
+JAVA = """class Shop {
+    static int tax(int n) { return n; }
+    static int tax(long n) { return 0; }
+
+    void run(java.util.List<Integer> all, Shop shop) {
+        shop.tax(1); /* é */ shop.tax(2);
+        shop.tax(3L);
+        all.forEach(Shop::tax);
+    }
+
+    void each(java.util.List<Integer> all, Shop shop) {
+        new java.util.ArrayList<Integer>(); new Shop.Till<Integer>(1);
+        shop.one(1);
+        all.forEach(Shop::one);
+    }
+
+    static int one(int n) { return n; }
+
+    static class Till<T> {
+        Till(int n) { }
+    }
+}
+"""
+
+
+@needs_grammar
+def test_java_stores_line_and_column_of_each_call_and_each_reference(tmp_path: Path) -> None:
+    """A reference through the class is surer than a call on a variable: whichever link stays, it has the places of both."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("Shop.java", JAVA)
+    repo.commit("shop")
+    build(repo.path, _db(repo), incremental=False)
+    lines = JAVA.splitlines()
+    found = {}
+    for source, target, kind, _, metadata in _links(_db(repo)):
+        if kind == "CALLS":
+            called = target.split(":")[1].rsplit(".", 1)[1]
+            places = places_of(json.loads(metadata))
+            found[source.split(":")[1].split("(")[0], called] = [(at[0], lines[at[0] - 1][at[1] :][:4]) for at in places]
+    assert found == {
+        ("Shop.run", "tax(int)"): [(6, "tax("), (6, "tax(")],
+        ("Shop.run", "tax(long)"): [(7, "tax(")],
+        ("Shop.each", "Till"): [(12, "Till")],
+        ("Shop.each", "one"): [(13, "one("), (14, "one)")],
+    }
 
 
 def test_trace_sites_the_pack_and_the_plan_name_every_place(repo: Repo) -> None:
