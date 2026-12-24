@@ -269,6 +269,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Claude Code knows from the start what code-intel is for.** It showed the model only the names of our tools until it searched for them, so a
+  question about the code began with `grep` and `sed`. `search`, `callers`, `impact` and `context` are there from the start now, with what
+  each is for. Nothing has to be set up again. To have them deferred as before, set `"alwaysLoad": false` for the server in
+  `.mcp.json` (Claude Code 2.1.287 or later).
 - **A question that builds the whole graph again brings every edit in.** In a project with Go, Rust or another language whose update takes
   longer than a question should wait, an edit there is told and left out. It was left out, too, where the question built the graph anew
   anyway: after a new version of code-intel, or after an edit of `.code-intel.toml`. And from then on each answer said that these files
