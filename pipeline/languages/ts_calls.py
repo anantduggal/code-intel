@@ -2031,7 +2031,9 @@ class _Walker:
         return self.entered_scopes[scope.id]
 
     def _enter(self, scope: Any) -> dict[str, Any]:
-        names = self.parameter_scope(scope) if scope.type in _FUNCTIONS else self.entered(scope)
+        if scope.type == "class":
+            return self.own_name(scope, self.tr.class_info(self.m, scope))
+        names = {**self.own_name(scope), **self.parameter_scope(scope)} if scope.type in _FUNCTIONS else self.entered(scope)
         if scope.type == "for_in_statement" and (element := self.element(scope)) is not None:
             names[_text(scope.child_by_field_name("left"))] = element
         return names
@@ -2098,16 +2100,22 @@ class _Walker:
         if t in _CLASSES:
             info = None
             local = self.lookup(_text(node.child_by_field_name("name")))
-            if not self.scopes:
+            if t == "class":  # its name is known in it alone
+                info = self.tr.class_info(self.m, node)
+            elif not self.scopes:
                 info = self.m.classes.get(_text(node.child_by_field_name("name")))
             elif local is not None and local[0] == "static":
                 info = local[1]
             if info is None:
                 info = self.tr.class_info(self.m, node)
             self.classes.append(info)
+            if own := self.own_name(node, info):
+                self.scopes.append(own)
             for c in node.named_children:
                 if (c.named_child_count or c.type in _READS) and c.type not in _NO_CALLS:
                     self.walk(c, depth + 1)
+            if own:
+                self.scopes.pop()
             self.classes.pop()
             return
         if t in _FUNCTIONS:
@@ -2175,6 +2183,16 @@ class _Walker:
             if holder is not None:
                 self.holders.pop()
 
+    def own_name(self, node: Any, info: ClassInfo | None = None) -> dict[str, Any]:
+        """The name that a function or class which is written as a value has inside itself: ``const fold = function f() { f() }``."""
+        name = _text(node.child_by_field_name("name")) if node.type in ("function_expression", "class") else ""
+        if not name:
+            return {}
+        if node.type == "class":
+            return {name: ("static", info) if info is not None else _UNKNOWN}
+        held = self.symbol_of(node)
+        return {name: ("function", held, node) if held is not None else _UNKNOWN}
+
     def parameter_scope(self, node: Any) -> dict[str, Any]:
         """The names a function binds, with the types of its parameters: written, given by the call around it, or expected of it."""
         scope: dict[str, Any] = {}
@@ -2209,7 +2227,7 @@ class _Walker:
 
     def _function(self, node: Any, depth: int) -> None:
         body = node.child_by_field_name("body")
-        self.scopes.append(self.parameter_scope(node))
+        self.scopes += [self.own_name(node), self.parameter_scope(node)]
         self.functions += 1
         try:
             for p in _parameters(node):  # default values may call
@@ -2220,7 +2238,7 @@ class _Walker:
                 self.walk(body, depth + 1)
         finally:
             self.functions -= 1
-            self.scopes.pop()
+            del self.scopes[-2:]
 
     def destructured(self, pattern: Any, ty: Any) -> dict[str, Any]:
         """``{ a, b: c }`` of a value of type ``ty``: each name's field type (when known)."""
