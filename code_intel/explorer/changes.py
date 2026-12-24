@@ -13,6 +13,7 @@ from typing import Any
 
 from code_intel.db import GraphStore
 from code_intel.gitref import BadRef, bad_ref_message
+from code_intel.mcp.formatting import format_changed_field
 from code_intel.mcp.tools.detect_changes import (
     _get_changed_files,
     _is_graph_file,
@@ -25,6 +26,8 @@ from code_intel.pr.change_impact import dependents, read_change
 CHANGES_MAX_SYMBOLS = 2000
 # Changed symbols named per affected symbol ("reached from"): enough to explain it without bloating the payload.
 ROOTS_PER_SYMBOL = 3
+# Places listed for a changed field; "fields" holds every one.
+PLACES_PER_FIELD = 5
 
 
 def changes_payload(
@@ -43,7 +46,7 @@ def changes_payload(
         return {"status": "bad_ref", "error": bad_ref_message(exc).strip().replace("**", "")}
     change = read_change(adapter, repo_path, ref)
     changed = change.changed
-    found = dependents(adapter, change.code, change.removed, depth).merged
+    found = dependents(adapter, change, depth).merged
     merged = tiers_of(found)
     affected = _affected_rows(merged, {sid: e["roots"] for sid, e in found.items()}, {s["id"] for s in changed})
     return {
@@ -60,7 +63,8 @@ def changes_payload(
         "truncated": most is not None and len(affected) > most,
         "affected": affected[:most],
         "removed": [x for x in change.removed.listed if x["referenced_by"] or x["rebound"] or x["unclear"]],
-        "notes": change.notes,
+        "fields": change.fields,
+        "notes": [*change.notes, *(format_changed_field(f, PLACES_PER_FIELD) for f in change.fields)],
     }
 
 

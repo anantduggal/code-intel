@@ -41,7 +41,7 @@ from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
-from pipeline.source import read_source, read_source_text
+from pipeline.source import python_tree, read_source, read_source_text
 from pipeline.test_paths import is_test_path, is_test_place
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.unseen_uses import unseen_uses
@@ -1434,7 +1434,7 @@ _STORING = ("[", "setattr", *sorted(_REGISTER_CALLS))
 def _function_of(own_text: str, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
     """The function whose lines these are; None where they do not stand alone (a string in it begins further left)."""
     try:
-        body = ast.parse(textwrap.dedent(own_text)).body
+        body = python_tree(textwrap.dedent(own_text)).body
     except (SyntaxError, ValueError):
         return None
     alone = body[0] if len(body) == 1 else None
@@ -1444,7 +1444,7 @@ def _function_of(own_text: str, name: str) -> ast.FunctionDef | ast.AsyncFunctio
 def _function_at(text: str, name: str, first: int) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
     """The function in a file's text that starts at the line *first*, or whose first decorator does."""
     try:
-        tree = ast.parse(text)
+        tree = python_tree(text)
     except (SyntaxError, ValueError):
         return None
     found = [d for d in ast.walk(tree) if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef)) and d.name == name]
@@ -1516,7 +1516,7 @@ def _marker_decorator_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]
         if b"Marker(" not in source:
             continue
         try:
-            tree = ast.parse(source.decode("utf-8", "replace"))
+            tree = python_tree(source.decode("utf-8", "replace"))
         except (SyntaxError, ValueError):
             continue
         for stmt in tree.body:
@@ -1621,7 +1621,7 @@ def _exports_names(repo_path: Path, project_dir: Path, inits: Iterable[Path]) ->
         if package.parent not in folders or package.name in _NON_PACKAGE_DIRS or _private_or_vendored((package.name,)):
             continue
         try:
-            tree = ast.parse(repo_files.read_text(repo_path, repo_path / init))
+            tree = python_tree(repo_files.read_text(repo_path, repo_path / init))
         except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
             continue
         for statement in tree.body:

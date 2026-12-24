@@ -12,6 +12,7 @@ from code_intel.review.price import price_line
 
 if TYPE_CHECKING:
     from code_intel.review.accepted import Accepted
+    from code_intel.review.after import After
     from code_intel.review.design import DesignNote
     from code_intel.review.issues import Answer, Cite, Issue
 
@@ -20,6 +21,11 @@ _ICON = {"error": "✖", "warning": "▲", "info": "·"}
 
 def _loc(path: str, line: int | None) -> str:
     return f"{path}:{line}" if line else path
+
+
+def _at(i: Issue) -> str:
+    """Where an issue stands; a line that the change removed says so, since the file has another line of that number now."""
+    return _loc(i.path, i.line) + (" (before)" if i.side == "LEFT" else "")
 
 
 def _short(sha: str) -> str:
@@ -180,6 +186,18 @@ def _with_the_quote(f: Finding) -> str:
     return " ".join([_flat(f.title), *(f"({_flat(e.note)})" for e in f.evidence if e.path == "(description)")])
 
 
+def render_fixes(issues: list[Issue], after: After) -> str:
+    """What is printed below a review in a terminal when it comes: how each problem comes about, and its fix."""
+    if after.missing:
+        return f"\nNo fixes are suggested: {after.missing}\n"
+    out = ["", "HOW EACH COMES ABOUT, AND ITS FIX"]
+    for n, i in enumerate(issues, 1):
+        same = f"the same as {after.same[n]}" if n in after.same else ""
+        said = [f"   {name:10} {_flat(text)}" for name, text in (("how", i.how), ("fix", i.fix), ("is", same)) if text]
+        out += ["", f"{n}  {_at(i)}", *(said or ["   (nothing was said of this one)"])]
+    return "\n".join(out) + "\n"
+
+
 def _proof(issue: Issue) -> str:
     """How well the issue is shown, and by what; for one that nobody looked at, only what is known of it."""
     why = _flat(issue.why)
@@ -193,9 +211,10 @@ def _also(issue: Issue, before: str, md: bool = False) -> list[str]:
 
 def _issue_text(n: int, issue: Issue) -> list[str]:
     grade = f"{issue.severity.upper():10} "
-    out = ["", f"{n}  {grade}{_loc(issue.path, issue.line)}" + _sym(issue.symbol), f"   {_flat(issue.what)}"]
+    out = ["", f"{n}  {grade}{_at(issue)}" + _sym(issue.symbol), f"   {_flat(issue.what)}"]
     out += _also(issue, f"   {'also':10} ")
     out += [f"   {'evidence' if k == 0 else '':9} {c.kind:6}  {_cite(c)}" for k, c in enumerate(issue.evidence[:4])]
+    out += [f"   {'how':10} {_flat(issue.how)}"] if issue.how else []
     out += [f"   fix        {_inert(issue.fix)}"] if issue.fix else []
     out += [f"   {'severity':10} {_flat(issue.severity_why)}"] if issue.severity_why else []
     return out + ([f"   {'note' if issue.proof == UNRANKED else 'proof':10} {proof}"] if (proof := _proof(issue)) else [])
@@ -209,9 +228,9 @@ def render_answer_markdown(report: Report, answer: Answer) -> str:
              *_prefixed("> **Not in the graph:** ", report.not_in_graph, end="\n")]
     if answer.issues:
         lines += ["| # | severity | where | what |", "|---|---|---|---|"]
-        lines += [f"| {n} | {i.severity} | `{_loc(i.path, i.line)}` | {_cell(i.what)} |" for n, i in enumerate(answer.issues, 1)]
+        lines += [f"| {n} | {i.severity} | `{_at(i)}` | {_cell(i.what)} |" for n, i in enumerate(answer.issues, 1)]
     for n, issue in enumerate(answer.issues, 1):
-        lines += ["", f"#### {n}. {issue.severity.upper()} · `{_loc(issue.path, issue.line)}`", "", issue_comment(issue)]
+        lines += ["", f"#### {n}. {issue.severity.upper()} · `{_at(issue)}`", "", issue_comment(issue)]
     if answer.pre_existing:
         lines += ["", "**Bugs already there** (not from this change; real, and worth fixing)"]
         lines += [part for i in answer.pre_existing for part in ("", f"- `{_loc(i.path, i.line)}` {issue_comment(i)}")]
@@ -258,9 +277,11 @@ def _design_markdown(answer: Answer) -> list[str]:
 def issue_comment(issue: Issue) -> str:
     """One issue as a PR comment, inline at its line: severity and sentence, the evidence, the fix."""
     what, fix, bad = _shown(_inert(issue.what)), _shown(_inert(issue.fix)), _shown(_flat(issue.severity_why))
+    how = _shown(_flat(issue.how))
     lines = [f"**{issue.severity.upper()}** · {what}", *_also(issue, "\nAlso: ", md=True)]
     if issue.evidence:
         lines += ["", "Evidence" if issue.proof == UNRANKED else "Evidence (code-intel)", *(f"- {c.kind} {_cite(c, md=True)}" for c in issue.evidence)]
+    lines += [f"\n**How it comes about:** {how}"] if how else []
     lines += [f"\n**Fix:** {fix}"] if fix else []
     said = [f"Severity: {bad}." if bad else "", "" if not (proof := _shown(_proof(issue))) else f"Proof: {proof}."]
     why = " ".join(filter(None, said)) if issue.proof != UNRANKED else " ".join(filter(None, [said[0], _shown(_flat(issue.why))]))
@@ -324,7 +345,9 @@ def _price(report: Report) -> list[str]:
 def _summary(report: Report, answer: Answer) -> str:
     parts = [answer.headline()]
     if UNRANKED in answer.proof_counts():
-        parts.append("one model, asked once: another run can say other things; --checker claude has Claude check it")
+        twice = report.stats.get("model_prompt", {}).get("draws") == 2
+        parts.append(f"one model, asked {'twice' if twice else 'once'}: another run can say other things; {'without --quick, ' if twice else ''}"
+                     "--checker claude has Claude check it")
     elif answer.model:
         drops = ", ".join(f"{why}: {n}" for why, n in answer.dropped.most_common())
         parts.append(f"the model made {answer.claims} claim(s); {sum(answer.dropped.values())} moved to NOTES as not grounded"

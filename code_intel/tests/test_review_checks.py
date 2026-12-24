@@ -2282,3 +2282,182 @@ def test_a_file_that_imports_the_other_module_has_its_name_from_there(git_repo):
     basic = "from ext.configobj import any\n\n\ndef ok(rows):\n    return any(rows)\n"
     found = _by_rule(_shim_repo(git_repo, basic), "removed-still-referenced")
     assert not any(e.path == "pkg/basic.py" for f in found for e in f.evidence)  # its `any` comes from ext.configobj
+
+
+#: A method goes with its last call, and the line that called it sets a variable of its own by that name. By language: the file of the class
+#: with the method and without it, and the file that used it: as it was, with the variable alone, and with the variable and a call left over.
+NAMED_ALIKE = {
+    "py": (
+        "class Scanner:\n    def files(self):\n        return []\n\n    def untracked(self):\n        return []\n",
+        "class Scanner:\n    def files(self):\n        return []\n",
+        "from shop.scan import Scanner\n\n\ndef states(scanner: Scanner):\n    seen = scanner.untracked()\n    return seen\n",
+        "    untracked = scanner.files() + [1]\n    untracked += [2]\n    return untracked",
+        "    untracked = scanner.files() + [1]\n    return untracked + scanner.untracked()",
+    ),
+    "ts": (
+        "export class Scanner {\n  files() { return [0]; }\n  untracked() { return [1]; }\n}\n",
+        "export class Scanner {\n  files() { return [0]; }\n}\n",
+        "import { Scanner } from './scan';\n\nexport function states(scanner: Scanner) {\n  const seen = scanner.untracked();\n  return seen;\n}\n",
+        "  const untracked = scanner.files();\n  return untracked;",
+        "  const untracked = scanner.files();\n  return untracked.concat(scanner.untracked());",
+    ),
+    "go": (
+        "package shop\n\ntype Scanner struct{}\n\nfunc (s Scanner) Files() int { return 0 }\n\nfunc (s Scanner) untracked() int { return 1 }\n",
+        "package shop\n\ntype Scanner struct{}\n\nfunc (s Scanner) Files() int { return 0 }\n",
+        "package shop\n\nfunc states(scanner Scanner) int {\n\tseen := scanner.untracked()\n\treturn seen\n}\n",
+        "\tuntracked := scanner.Files()\n\treturn untracked",
+        "\tuntracked := scanner.Files()\n\treturn untracked + scanner.untracked()",
+    ),
+    "rs": (
+        "pub struct Scanner;\n\nimpl Scanner {\n    pub fn files(&self) -> i32 { 0 }\n    pub fn untracked(&self) -> i32 { 1 }\n}\n",
+        "pub struct Scanner;\n\nimpl Scanner {\n    pub fn files(&self) -> i32 { 0 }\n}\n",
+        "use crate::scan::Scanner;\n\npub fn states(scanner: &Scanner) -> i32 {\n    let seen = scanner.untracked();\n    return seen;\n}\n",
+        "    let untracked = scanner.files();\n    return untracked;",
+        "    let untracked = scanner.files();\n    return untracked + scanner.untracked();",
+    ),
+}
+SEEN = {"py": "    seen = scanner.untracked()\n    return seen", "ts": "  const seen = scanner.untracked();\n  return seen;",
+        "go": "\tseen := scanner.untracked()\n\treturn seen", "rs": "    let seen = scanner.untracked();\n    return seen;"}  # fmt: skip
+
+
+@pytest.mark.parametrize("language", NAMED_ALIKE)
+def test_a_variable_that_is_named_like_a_removed_method_is_no_use_of_it(git_repo, language):
+    had, lost, used, variable, left_over = NAMED_ALIKE[language]
+    folder, at = ("src", "src/lib.rs") if language == "rs" else ("shop", "")
+    repo = git_repo("shop")
+    if at:
+        repo.write("Cargo.toml", '[package]\nname = "shop"\nversion = "0.1.0"\n')
+        repo.write(at, "pub mod scan;\npub mod states;\n")
+    if language == "go":
+        repo.write("go.mod", "module example.com/shop\n\ngo 1.22\n")
+    if language == "ts":
+        repo.write("package.json", '{"name": "shop"}\n')
+    repo.write(f"{folder}/scan.{language}", had)
+    repo.write(f"{folder}/states.{language}", used)
+    repo.commit("start")
+    told = []
+    for now in (variable, left_over):
+        repo.write(f"{folder}/scan.{language}", lost)
+        repo.write(f"{folder}/states.{language}", used.replace(SEEN[language], now))
+        findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+        told.append([(e.path, e.snippet.strip()) for f in findings for e in f.evidence])
+    last = left_over.splitlines()[-1].strip()
+    assert told == [[], [(f"{folder}/states.{language}", last)]]
+
+
+SCAN = (
+    "class Scanner:\n    def ignored(self, root):\n        return set()\n\n    def untracked(self, root):\n        return []\n\n\nscanner = Scanner()\n"
+)
+#: What stands where ``scan.scanner.untracked(root)`` was called, and the lines of it that still use the removed method.
+LEFT = {
+    "set, and added to": ("    untracked = scan.scanner.ignored(root) | {1}\n    untracked |= {2}\n    return untracked\n", []),
+    "a parameter and an argument": ("    def inner(untracked=None):\n        return untracked\n\n    return inner(untracked=1)\n", []),
+    "a field of another class": (
+        "    class State:\n        untracked = 1\n\n        def all(self):\n            return self.untracked\n\n    return State().all()\n",
+        [],
+    ),
+    "set, and called later": ("    untracked = 1\n    return untracked, scan.scanner.untracked(root)\n", ["return untracked, scan.scanner.untracked(root)"]),
+    "asked for by a function that is made": (
+        "    from operator import methodcaller\n\n    return methodcaller('untracked', root)(scan.scanner)\n",
+        ["return methodcaller('untracked', root)(scan.scanner)"],
+    ),
+    "asked for by a pattern": (
+        "    match scan.scanner:\n        case scan.Scanner(untracked=found):\n            return found(root)\n",
+        ["case scan.Scanner(untracked=found):"],
+    ),
+    "asked for by its name": ("    return getattr(scan.scanner, 'untracked')(root)\n", ["return getattr(scan.scanner, 'untracked')(root)"]),
+}
+
+
+@pytest.mark.parametrize("left", LEFT)
+def test_what_stays_where_a_removed_method_was_called(git_repo, left):
+    now, told = LEFT[left]
+    repo = git_repo("shop")
+    repo.write("scan.py", SCAN)
+    repo.write("states.py", "import scan\n\n\ndef states(root):\n    return scan.scanner.untracked(root)\n")
+    repo.commit("start")
+    repo.write("scan.py", SCAN.replace("    def untracked(self, root):\n        return []\n\n", ""))
+    repo.write("states.py", f"import scan\n\n\ndef states(root):\n{now}")
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert [e.snippet.strip() for f in findings for e in f.evidence] == told
+
+
+CLASS = "export class Scanner {\n  files() { return [0]; }\n  untracked() { return [1]; }\n}\n"
+KEPT = "import { Scanner } from './scan';\n\nexport function states(scanner: Scanner) {\n  return scanner.untracked();\n}\n"
+#: What stands there afterwards, and the lines that still use the method, which it takes out of its object.
+TAKEN_OUT = {
+    "by its name": (
+        "scanner: Scanner",
+        "const { untracked } = scanner;\n  return untracked();",
+        "const { untracked } = scanner;\nreturn untracked();",
+    ),
+    "by another name": ("scanner: Scanner", "const { untracked: read } = scanner;\n  return read();", "const { untracked: read } = scanner;"),
+    "in the parameter": (
+        "{ untracked }: Scanner",
+        "return untracked();",
+        "export function states({ untracked }: Scanner) {\nreturn untracked();",
+    ),
+    "by a text in brackets": (
+        "scanner: Scanner",
+        'const { ["untracked"]: read } = scanner;\n  return read();',
+        'const { ["untracked"]: read } = scanner;',
+    ),
+    "by a text that says it is one": ("scanner: Scanner", 'return scanner["untracked" as const]();', 'return scanner["untracked" as const]();'),
+    "in brackets": ("scanner: Scanner", 'return scanner[("untracked")]();', 'return scanner[("untracked")]();'),
+    "in a way that nobody taught it": ("scanner: Scanner", 'return call(scanner, ["untracked"][0]);', 'return call(scanner, ["untracked"][0]);'),
+    "another one, for this name": ("scanner: Scanner", "const { files: untracked } = scanner;\n  return untracked();", ""),
+}
+
+
+@pytest.mark.parametrize("way", TAKEN_OUT)
+def test_a_removed_method_that_is_taken_out_of_its_object_is_told(git_repo, way):
+    given, now, told = TAKEN_OUT[way]
+    repo = git_repo("shop")
+    repo.write("package.json", '{"name": "shop"}\n')
+    repo.write("shop/scan.ts", CLASS)
+    repo.write("shop/states.ts", KEPT)
+    repo.commit("start")
+    repo.write("shop/scan.ts", CLASS.replace("  untracked() { return [1]; }\n", ""))
+    repo.write("shop/states.ts", KEPT.replace("scanner: Scanner", given).replace("return scanner.untracked();", now))
+    findings = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert [e.snippet.strip() for f in findings for e in f.evidence] == told.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("given", "body"),
+    [("scanner: Scanner", "const { untracked } = scanner;\n  return untracked();"), ("{ untracked }: Scanner", "return untracked();")],
+    ids=["in a line of its own", "in the parameter"],
+)
+def test_a_removed_method_that_a_file_took_out_of_its_object_before_is_told(git_repo, given, body):
+    """The change does not touch that file."""
+    repo = git_repo("shop")
+    repo.write("package.json", '{"name": "shop"}\n')
+    repo.write("shop/scan.ts", CLASS)
+    repo.write("shop/states.ts", KEPT.replace("scanner: Scanner", given).replace("return scanner.untracked();", body))
+    repo.commit("start")
+    repo.write("shop/scan.ts", CLASS.replace("  untracked() { return [1]; }\n", ""))
+    [found] = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert "return untracked();" in [e.snippet.strip() for e in found.evidence]
+
+
+def test_a_removed_method_that_another_file_has_from_a_pattern_is_told(git_repo):
+    repo = git_repo("shop")
+    repo.write("package.json", '{"name": "shop"}\n')
+    repo.write("shop/scan.ts", f"{CLASS}export const {{ files, untracked }} = new Scanner();\n")
+    repo.write("shop/states.ts", "import { untracked } from './scan';\n\nexport function states() {\n  return untracked();\n}\n")
+    repo.commit("start")
+    repo.write("shop/scan.ts", f"{CLASS.replace('  untracked() { return [1]; }', '')}export const {{ files }} = new Scanner();\n")
+    [found] = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert "shop/states.ts" in {e.path for e in found.evidence}
+
+
+def test_a_removed_function_that_is_required_and_handed_on_is_told(git_repo):
+    repo = git_repo("shop")
+    repo.write("package.json", '{"name": "shop"}\n')
+    files = "function files() { return 2; }\n"
+    repo.write("shop/scan.js", f"{files}function untracked() {{ return 1; }}\nmodule.exports = {{ files, untracked }};\n")
+    repo.write("shop/index.js", "const { untracked } = require('./scan');\nmodule.exports = { untracked };\n")
+    repo.commit("start")
+    repo.write("shop/scan.js", f"{files}module.exports = {{ files }};\n")
+    [found] = [f for f in review(repo.path).findings if f.rule == "removed-still-referenced"]
+    assert "const { untracked } = require('./scan');" in [e.snippet.strip() for e in found.evidence]

@@ -47,9 +47,11 @@ build looked at and why nothing came of it.
   takes the name that every tool and command understands. "Show where in the project" (`i`)
   draws in the whole project what can break. Code that stands outside of functions, such as the `main()` at the end of a script,
   is a user, too: it is shown as its file.
-- **Open a route, a constant or a package.** Search for `/members`, `MAX_SIZE` or `requests`. A route stands between the functions
-  that send a request to it, each with its line, and its handler. For
-  TypeScript and JavaScript the build records no packages from outside.
+- **Open a route, a field, a constant or a package.** Search for `/members`, `Till.total`, `MAX_SIZE` or `requests`. A route stands
+  between the functions that send a request to it, each with its line, and its handler. Above a field stands who reads it and who sets
+  it, each time with the line and with what is written there. Above a constant stands who refers to it in Go, TypeScript and JavaScript,
+  and the files that import it in Python; above a package variable of Go who sets it, too. For TypeScript and JavaScript the build
+  records no packages from outside.
 - **Changes** (`c`): what a diff changes and what that can break, your uncommitted work or any ref that `diff_impact` takes
   (`HEAD~1`, `main...HEAD`). It is the `diff_impact` tool's answer, drawn.
 - **Dead code** (`d`): the answer of `code-intel dead` with its three grades: what nothing uses, what only dead code uses, and, apart from
@@ -61,7 +63,8 @@ build looked at and why nothing came of it.
 - **Folders or groups.** Groups are the communities that the build finds: what calls each other, wherever it lies.
 - **Only functions, classes or types; only calls.** The words under the first sentence.
 - **Search.** `/` or Cmd/Ctrl+K. It finds functions through the server's search engine (exact names first), constants, routes, files,
-  folders and packages from outside the project.
+  folders and packages from outside the project, and after these up to four fields of classes and structs. A field whose whole name you
+  type, `Till.total`, stands first. Fields are known in Go and Python projects.
 - **Links.** The address holds what you are looking at, so a link opens the same thing, and Back goes back:
   - `#/?in=src/shop/`: a folder, or a file.
   - `#/?at=src/shop/cart.py:Cart.pay:Method`: a function or class.

@@ -9,6 +9,7 @@ is all this needs: no import is resolved and no call traced, so a usual change t
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -17,6 +18,7 @@ from code_intel.constants import SCOPE_KINDS, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from code_intel.review.checks import Index, class_id_of, lines_outside, own_span, qual_of
+from code_intel.review.class_fields import ChangedField, Field, FieldLines, changed_fields, field_lines
 from code_intel.review.coverage import coverage
 from code_intel.review.engine import parse_range
 from code_intel.review.linemap import Diff, LineIndex, git_diff
@@ -30,6 +32,8 @@ from pipeline.languages.base import LanguagePlugin
 from pipeline.parse_cache import with_parse_session
 from pipeline.scan import leads_out, read_file
 
+_RUNS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.COMPONENT, NodeKind.HOOK})  # what has code, not fields
+
 
 @dataclass(frozen=True)
 class TouchedSymbol:
@@ -41,6 +45,9 @@ class TouchedSymbol:
     change: str
     lines: int
     dropped: frozenset[str] = frozenset()  # a class: all that changed is that these attributes are gone
+    fields: tuple[ChangedField, ...] = ()  # a class, a struct, an interface or an enum: which of its fields changed
+    only_fields: bool = False  # nothing else of it did, so its methods are what they were
+    field_lines: dict[str, list[int]] = field(default_factory=dict)  # where the new side declares each of them
 
 
 @dataclass(frozen=True)
@@ -95,6 +102,17 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
         scratch.remove()
 
 
+def symbols_in(repo: Path, sha: str, paths: Collection[str], read: Callable[[str], bytes | None] | None = None) -> dict[str, list[Node]]:
+    """The symbols of these files alone, at one commit or in the working tree, as their parsers read them. *read* gives a file of a tree
+    that the repository does not hold."""
+    scratch = ScratchDir.create()
+    try:
+        side = _side(repo, sha, sorted(paths), scratch.path / "side", read)
+        return {path: [n for n in side.by_file.get(path, []) if n.kind in SCOPE_KINDS and n.start_line] for path in paths}
+    finally:
+        scratch.remove()
+
+
 @dataclass(frozen=True)
 class OldFile:
     """A changed file as it was. ``places``: what names each symbol within it (see ``_place``). ``around``: each line it
@@ -140,9 +158,33 @@ def _compare(was: _File, now: _File, was_unread: bool, out: Touched) -> None:
         implicit = _place(n) in lost_dunders
         if modified or added or removed or implicit:
             dropped = dropped_attributes(was.defined(before), now.defined(n)) if modified and before is not None else frozenset()
-            change = "modified" if modified or implicit else "text"
-            out.symbols.append(TouchedSymbol(n, change, len(added) or len(removed), dropped if not implicit else frozenset()))
+            fields, only = _fields_of(was, before, removed, now, n, added) if modified and before is not None else ((), False)
+            only = only and not implicit
+            text = only and not fields and code is None  # a comment in a language that is judged by line
+            change = "modified" if (modified and not text) or implicit else "text"
+            out.symbols.append(
+                TouchedSymbol(
+                    n,
+                    change,
+                    len(added) or len(removed),
+                    dropped if not implicit else frozenset(),
+                    fields,
+                    only and bool(fields),
+                    now.declared(n, fields),
+                )
+            )
     out.removed.extend(old.values())
+
+
+def _fields_of(
+    was: _File, before: Node, removed: list[int], now: _File, n: Node, added: list[int]
+) -> tuple[tuple[ChangedField, ...], bool]:
+    """The fields of a class that the changed lines are about, and whether they are about nothing else."""
+    if n.kind in _RUNS or was.lines is None or now.lines is None:
+        return (), False
+    lost, gained = ({name for ln in lines for name in side.at(ln)} for side, lines in ((was.lines, removed), (now.lines, added)))
+    only = not was.lines.other.intersection(removed) and not now.lines.other.intersection(added)
+    return tuple(changed_fields(was.fields(before), now.fields(n), lost, gained)), only
 
 
 class _File:
@@ -155,6 +197,7 @@ class _File:
         self.changed = changed
         self.path = path or ""
         self.quiet: set[int] = set()
+        self.lines: FieldLines | None = None
         self.definitions: dict[str, list[Definition]] = {}
         self.members: defaultdict[str, list[Node]] = defaultdict(list)  # qualified name -> the symbols in it, at any depth
         for n in self.symbols:
@@ -168,6 +211,7 @@ class _File:
                 self.definitions = python_code(source, {qual_of(n.id) for n in self.symbols}) or {}
             else:
                 self.quiet = quiet_lines(path, source)
+            self.lines = field_lines(path, source)
 
     def outside_symbols(self) -> set[int]:
         """The changed lines that are code and in no symbol (Python: an import is not counted)."""
@@ -196,6 +240,19 @@ class _File:
         """The symbol's lines: a property's setter is not in its node's span."""
         return [(d.first, d.last) for d in self.defined(n)] or [own_span(n, self.snap)]
 
+    def fields(self, n: Node) -> list[Field]:
+        members = [s for m in self.members[qual_of(n.id)] for s in self.spans(m)]
+        found = self.lines.within(self.spans(n)) if self.lines is not None else []
+        return [f for f in found if not any(a <= f.first and f.last <= b for a, b in members)]
+
+    def declared(self, n: Node, changed: tuple[ChangedField, ...]) -> dict[str, list[int]]:
+        names = {f.name for f in changed}
+        out: dict[str, list[int]] = {}
+        for f in self.fields(n) if names else ():
+            if f.name in names:
+                out.setdefault(f.name, []).extend(range(f.first, f.last + 1))
+        return out
+
     def changed_in(self, n: Node) -> list[int]:
         """The changed lines of the symbol outside its members; a blank line between members is nobody's."""
         spans = self.spans(n)
@@ -211,7 +268,7 @@ def _place(n: Node) -> str:
     return f":{qual_of(n.id)}:{kind}"
 
 
-def _side(repo: Path, sha: str, paths: list[str], root: Path) -> Index:
+def _side(repo: Path, sha: str, paths: list[str], root: Path, read: Callable[[str], bytes | None] | None = None) -> Index:
     """One side of the changed files, parsed: the working tree where it is, and copied under *root* a commit's files, or those of a
     working tree where the user hides changes from git."""
     listed = WorkingFiles(())
@@ -224,7 +281,7 @@ def _side(repo: Path, sha: str, paths: list[str], root: Path) -> Index:
     files = []
     root.mkdir()
     for path in paths:
-        source = read_listed(repo, path, listed) if sha == WORKTREE else read_blob(repo, sha, path)
+        source = read(path) if read else read_listed(repo, path, listed) if sha == WORKTREE else read_blob(repo, sha, path)
         if source is not None:  # None: a submodule
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)

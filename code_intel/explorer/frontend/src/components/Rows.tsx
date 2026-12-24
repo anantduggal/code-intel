@@ -83,7 +83,7 @@ function Code({ row, call }: { row: Row; call?: string }) {
 
 function Via({ row }: { row: Row }) {
   if (row.end) return null;
-  return row.via ? <span className="grey">{`it ${row.via.replace(" it", " this")}`}</span> : <span className={row.hits ? "red" : "grey"}>{row.names[0]?.why}</span>;
+  return row.via ? <span className="grey">{`it ${row.via.replace(" it", " this")}`}</span> : <span className={row.hits ? "red" : "grey"} title={row.names[0]?.why}>{row.names[0]?.why}</span>;
 }
 
 /** What is marked in a row: how many, and the first by name. */

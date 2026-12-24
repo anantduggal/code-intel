@@ -395,6 +395,23 @@ def test_the_review_model_runs_isolated_with_no_tools_no_mcp_and_no_instructions
     assert "--restricted" in argv and "--setting-sources" not in argv
 
 
+def test_only_a_model_that_answers_in_many_turns_writes_a_prompt_cache_and_for_minutes(monkeypatch, tmp_path):
+    """A one-turn answer never reads its own cache. Turns follow each other in seconds, and a cache for an hour is
+    written at twice the price of the prompt."""
+    envs = []
+
+    def fake_run(argv, **kw):
+        envs.append(kw["env"])
+        return type("Proc", (), {"stdout": json.dumps({"result": "ok"}), "stderr": "", "returncode": 0})()
+
+    for name in ("DISABLE_PROMPT_CACHING", "FORCE_PROMPT_CACHING_5M"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(backend.subprocess, "run", fake_run)
+    backend.claude_complete("prompt", "m")
+    backend.agent_complete(tmp_path)("prompt", "m")
+    assert [(e.get("DISABLE_PROMPT_CACHING"), e.get("FORCE_PROMPT_CACHING_5M")) for e in envs] == [("1", None), (None, "1")]
+
+
 def test_a_finding_that_cites_only_the_projects_docs_stays_minor_and_says_so(shop, model, monkeypatch):
     from code_intel.review import engine
     from code_intel.review.facts import Fact
@@ -607,7 +624,7 @@ def test_the_question_for_codex_alone_is_word_for_word_the_one_that_was_measured
     """It was held against the question before it on 48 changes that nobody had seen, every remark judged blind: more real problems
     in long changes, the same share of wrong ones. A question with another word has no such result behind it. So whoever changes
     it measures it again, and then puts the new sum here."""
-    asked = llm.issues_prompt(None, facts=False, short=True)
+    asked = llm.issues_prompt(None, facts=False, form="places")
     assert hashlib.sha256(asked.encode()).hexdigest() == "f0f0df284d59db2ad901cb55e9514ac24384ab38554a36f0dc52e66714ed011a"
     calls: list[dict[str, Any]] = []
     _codex_and_claude(monkeypatch, calls)

@@ -16,16 +16,17 @@ from __future__ import annotations
 import functools
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import tree_sitter_python
 from tree_sitter import Language, Parser, Query, QueryCursor
+from tree_sitter import Node as SyntaxNode
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Edge
+from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
 from pipeline.source import Places, read_source
 from pipeline.symbol_table import SymbolTable
@@ -80,20 +81,38 @@ def analyze_types(
             if written[node.file_path]:
                 places[node.file_path] = Places(read_source(repo_path / node.file_path))
         place = None if node.kind == NodeKind.FILE else (node.name, node.start_line, node.end_line)
-        wrapper = functools.partial(names.wrapper, file_path=node.file_path)
+        links: dict[tuple[str, str, _At], float] = {}  # (target_id, context, its place) -> the surest of the ways there
         for context, type_node in written[node.file_path].get(place, ()):
-            for type_name, (row, column) in _names_written(type_node, wrapper):
-                for target_id, confidence in names.resolve(type_name, node).items():
-                    if target_id == node.id:
-                        continue
-                    where = {"context": context, "call_at": places[node.file_path].at(row, column)}
-                    graph.add_edge(Edge(node.id, target_id, EdgeType.USES_TYPE, confidence, where))
-                    uses_type_count += 1
+            for target_id, confidence, at in _named(names, node, type_node):
+                if target_id != node.id:
+                    links[target_id, context, at] = max(confidence, links.get((target_id, context, at), 0.0))
+        for (target_id, context, at), confidence in links.items():
+            where = {"context": context, "call_at": places[node.file_path].at(*at)}
+            graph.add_edge(Edge(node.id, target_id, EdgeType.USES_TYPE, confidence, where))
+        uses_type_count += len(links)
 
     names.record_sources()
     logger.info("Type analysis complete: %d USES_TYPE edges created", uses_type_count)
 
     return graph
+
+
+def _named(names: TypeNames, user: Node, type_node: SyntaxNode) -> Iterator[tuple[str, float, _At]]:
+    """What a type names where ``user`` writes it, and what is behind each variable in it: ``Order`` and ``Item`` for ``Reply | None`` after
+    ``Reply = Order | Item``. Each with the place of the name that leads there."""
+    for written, at in _names_written(type_node, functools.partial(names.wrapper, file_path=user.file_path)):
+        followed: set[tuple[str, str]] = set()
+        todo = [(user, written, True)]
+        while todo:
+            reader, name, sure = todo.pop(0)
+            for target, confidence in names.resolve(name, reader).items():
+                yield target, confidence if sure else min(confidence, MAY_RUN), at
+            module, there, types, once = names.behind(name, reader.file_path) or ("", "", [], True)
+            if types and (module, there) not in followed:
+                followed.add((module, there))
+                module_scope = Node(id=f"{module}:{there}:{NodeKind.CONSTANT}", name=there, kind=NodeKind.CONSTANT, file_path=module)
+                wrapper = functools.partial(names.wrapper, file_path=module)
+                todo += [(module_scope, inner, sure and once) for each in types for inner, _ in _names_written(each, wrapper)]
 
 
 # ---------------------------------------------------------------------------

@@ -41,6 +41,12 @@ another. What is compared is said before a graph is built or a model is asked, a
 with each default branch that this branch has another number of commits against, as with a second remote, and the
 `--base` that takes it. Where git knows no such branch, that line says so, and the uncommitted work alone is reviewed.
 
+**`code-intel review --pr 123` reviews a pull request on GitHub**, yours or somebody else's, as it was last pushed. It is
+read through the `gh` CLI. What its title and text name and accept is left out and still counts for `--fail-on`
+([below](#the-model-review-the-default)), and a review with the graph also checks them against the change. Commits that
+your clone does not hold are fetched from the remote it belongs to; your branch, your files and what is not committed stay
+as they are and are not part of the review.
+
 Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, or `A` (the working tree against A,
 untracked files included). Files of the project that git
 ignores are not read, and of a file whose changes you hide from git (`git update-index --skip-worktree` or `--assume-unchanged`) a review
@@ -220,6 +226,17 @@ issues only.
   this change." code-intel has not looked at how well it is proven, so in the JSON each issue has `"proof": "unranked"`. A cited line of the old file is
   marked "(before)", in the JSON with `"side": "LEFT"`. A review is a sample: two runs differ.
 
+  `--quick` shows the problems sooner. Codex is asked twice at the same time. Each walks the same functions in its head, and writes of
+  each problem only the place, one sentence, how severe it is, and the one other place that decides; code-intel puts the code and the
+  function's name beside them, and shows what both say of one place as one problem, with the words of both, when they agree on whether it
+  is older than the change and both grade it or neither does. The problems are printed at once. How each comes about, from the input to
+  the wrong result, and its fix are asked for after that, by a question without tools, and are printed below them; it also names the
+  problems that are the same failure at two places. When that question fails, the problems stand and a line says so; what a gate counts
+  does not change. `--format json|markdown` wait for it; the file of `--out` holds the problems before it, and all of it at the end.
+  `--max-issues` counts for each of the two answers. What you edit while it runs is not part of it: all of it is about the files as they
+  were when it began. On 36 changes, 30 of them known from other tests, it found about as many serious problems as the longer form,
+  usually in about 60 % of the time and for about one and a half times the price: a tie, no proof that it is as good.
+
   An option that needs the graph gives codex the facts and says how well its issues are proven, as for Claude: `--reach`,
   `--fail-on major`, `--draws 2` (asks twice) and others; `--fail-on high|medium|low` does not need it. `--checker claude` has Claude check its issues. `--checker auto` does
   so too when Claude is there; without it codex checks its own issues, which is weaker, and the review says so.
@@ -383,7 +400,7 @@ union of two families' findings can be passed as one file, and each side is then
 
 | Rule | Catches | Graph facts used |
 |------|---------|------------------|
-| `broken-call` | a call that no longer binds to the signature it calls (missing, extra or unknown arguments; constructors too) | CALLS edges with call lines, stored parameter lists, Python's binding rules |
+| `broken-call` | a call that no longer binds to the signature it calls (missing, extra or unknown arguments; constructors too). In Go: a call that the new signature of a function or method surely refuses, by the number of values and results and by their types; a constant takes the type that is asked for, and where the text alone cannot say, as whether a type has the methods that an interface asks for, nothing is told | CALLS edges with call lines, stored parameter lists, Python's binding rules; in Go the source of both sides and the language's rules for assigning a value |
 | `removed-still-referenced` | a removed, renamed or moved symbol that imports, calls or subclasses still use | base-graph references mapped through the exact diff line map, re-checked against the head graph |
 | `contract-change` | a changed function's contract, checked where each caller uses it, in any file: it now returns None on a path (a caller uses the result with no None check), it became a generator (a caller indexes it, takes its `len` or tests its truth), it raises other exceptions (a caller's `except` around the call no longer matches), or a returned dict lost a key (a caller reads it). A warning when a call site is at risk, info listing the callers otherwise; no finding when nothing calls it | CALLS edges with call lines; Python's `ast` of the function at both sides and of each caller; class bases for exception matching |
 | `public-api-break` | a public symbol removed or changed incompatibly (lost default, new required parameter, reordered parameters). In Go: a function, type, constant or variable that is gone from its package, and a field or method that a value of a type no longer has, also one that came from an embedded type; one comment per type, group of constants or file that moved, with the systems where not every build loses it | dead-code public-API and `__all__` roots; in Go the source of both sides, and the highest release of the module from v1 on that is no later than the change, by its tags on any branch |

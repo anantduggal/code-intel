@@ -81,7 +81,16 @@ def read_source_text(path: Path, *, encoding: str | None = None, errors: str = "
 
 def python_tree(source: bytes | str) -> ast.Module:
     """``ast.parse`` without a word on the terminal: an invalid escape is for the project to hear, not for who asks about its code. Every
-    kind of warning, since Python 3.11 calls that one a DeprecationWarning; where warnings are errors it would hide the real fault."""
+    kind of warning, since Python 3.11 calls that one a DeprecationWarning; where warnings are errors it would hide the real fault. A file in
+    the syntax of a newer Python than this one is read, too (``type Reply = Order | Item``)."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return ast.parse(source)
+        try:
+            return ast.parse(source)
+        except SyntaxError:
+            from pipeline.py_newer_syntax import in_older_syntax  # here: a question that needs no parser loads none
+
+            older = in_older_syntax(source.encode() if isinstance(source, str) else source)
+            if older is None:
+                raise
+            return ast.parse(older)

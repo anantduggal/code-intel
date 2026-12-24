@@ -9,6 +9,7 @@ Build the graph once with `code-intel build`; after an edit in Python, TypeScrip
 | Command | Answers |
 |---|---|
 | `code-intel where format_price` | every definition of a name, with callers and dead/alive |
+| `code-intel explain task boards` | how it works: the functions a topic runs through, in order, with their code |
 | `code-intel callers Cart.add_item` | who calls it, and who only refers to it |
 | `code-intel impact shop/cart.py:42 --depth 2` | dependents by tier, and the tests that reach the symbol |
 | `code-intel dead shop/ --possibly` | confirmed and suspected dead code under a path |
@@ -192,6 +193,10 @@ changed), the touched files hold 659 symbols; the report lists 54 as changed, 4 
 It reports:
 
 - the changed symbols (a symbol the diff adds is marked `added`);
+- **changed fields**: when only a field of a class, struct, interface or enum changed, its name, who sets it and who reads it
+  by the links of the graph (Python and Go), and the other places in the code that name it. Those are unproven: another class
+  may have a field of that name. None of them is in a tier. Who uses the class
+  is likely affected; who builds a Python dataclass or `NamedTuple` will break where its new constructor refuses the old call;
 - every dependent by tier;
 - **callers outside the diff**: code that depends on the change but that the diff does not touch, which is the part
   a reviewer has not seen, with every line that calls or uses what changed;
