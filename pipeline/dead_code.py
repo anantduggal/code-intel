@@ -721,9 +721,9 @@ def _name_read_demotions(
                     capped.add((node.file_path, name))
     for name, places in by_modules.items():
         reads[name].extend(places)
-    not_collected = "name reads not collected for this language"
+    resolved = "0 uses outside its definition (each use is resolved, not searched by its name)"
     if not reads and not in_text:
-        return {}, {nid: not_collected for nid in dead_candidates if symbol_by_id[nid].file_path not in files_with_reads}, set(), set()
+        return {}, {nid: resolved for nid in dead_candidates if symbol_by_id[nid].file_path not in files_with_reads}, set(), set()
 
     # A read inside dead code keeps nothing alive. The read is charged to its innermost enclosing function, method or
     # class, and that reader is dead when it is a dead candidate, or a method of a dead class: nothing can run a
@@ -846,7 +846,7 @@ def _name_read_demotions(
         cls = class_of.get(nid)
         dead_class = f"its class {symbol_by_id[cls].name} is dead, so it cannot run" if cls and is_dead(cls) else ""
         if node.file_path not in files_with_reads:
-            notes[nid] = dead_class or not_collected
+            notes[nid] = dead_class or resolved
             continue
         others = _reads_outside(node, sites(nid, node.name.rsplit(".", 1)[-1]))
         if others:
@@ -1854,6 +1854,9 @@ def detect_dead_code(
     # 1. Collect symbol nodes
     symbol_by_id: dict[str, Node] = {}
     symbol_ids: set[str] = set()
+    # nobody looked for the uses in these files: neither were the names collected that they read, nor did their plug-in resolve each use
+    files = [n for n in graph.iter_nodes() if n.kind == NodeKind.FILE]
+    unproven = {n.file_path for n in files if (n.metadata or {}).keys().isdisjoint(("name_reads", "dead_code_uses"))}
     for node in graph.iter_nodes():
         # a language plug-in below L3 marks its symbols calls_traced=False: with no CALLS edges, every one of
         # them would look dead, so they are left out (no dead_status, reported as alive). A plug-in whose calls are
@@ -1861,7 +1864,7 @@ def detect_dead_code(
         # (docs/decisions/0012-dead-code-roots-before-dead-code.md)
         meta = node.metadata or {}
         skipped = meta.get("calls_traced") is False or meta.get("dead_code_roots") is False
-        if node.kind in _SYMBOL_KINDS and not skipped:
+        if node.kind in _SYMBOL_KINDS and not skipped and node.file_path not in unproven:
             symbol_by_id[node.id] = node
             symbol_ids.add(node.id)
 

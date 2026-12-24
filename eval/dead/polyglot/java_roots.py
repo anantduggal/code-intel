@@ -10,6 +10,7 @@ from tree_sitter import Node as SyntaxNode
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
+from pipeline.languages.base import uses_are_resolved
 from pipeline.languages.engine import Grammar, text
 from pipeline.languages.java import SPEC, annotation_name
 from pipeline.languages.java_calls import JavaIndex
@@ -139,3 +140,4 @@ def apply_roots(graph: KnowledgeGraph, root: Path, files: Iterable[str], *, inde
         if reason := _reason(method, method.id in targets or method.name in names, services):
             meta["dead_code_root"] = reason
         method.metadata = meta
+    uses_are_resolved(graph, index.files)  # calls by the tracer; method references and reflection above

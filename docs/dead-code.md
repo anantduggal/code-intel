@@ -31,6 +31,8 @@ A symbol is confirmed dead only when every gate came back empty:
   - as the module's default, under any name;
   - with the whole module, when code does more with it than name one export after the other:
     `import * as schema from "./schema"` and `drizzle(db, { schema })`, `Object.values(await import("./x"))`;
+- no use of it in live code, in Go, Rust, C and C++: there each use is resolved to the definition that it means, so a
+  name is not only compared;
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
   decorators, protocol and dunder methods, configured whitelists.
 
@@ -42,8 +44,12 @@ code. Three cases:
   shop/legacy.py:6)", or "its class SegmentSuite is dead, so it cannot run (its name is read at ...)".
 
 Deleted alone, an unreachable symbol would leave a dangling name in that code. Delete the confirmed tier first, and
-the next run lists what the deletion orphaned. For the other languages, whose name reads are not collected
-yet, the evidence says so instead of claiming zero reads.
+the next run lists what the deletion orphaned.
+
+The evidence says which of the two proofs was made: "0 name reads outside its definition", or "0 uses outside its
+definition (each use is resolved, not searched by its name)". Where neither was made, nothing is judged: Java and
+Kotlin, whose entry points are not known yet, and a language plug-in from outside that does not say that it resolves
+the uses ([ADR 0060](decisions/0060-plugin-dead-code-roots.md)).
 
 **Unused imports** (Python) are listed with kind `Import`. An import is unused when both hold:
 - the file never reads the name it binds;
