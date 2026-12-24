@@ -162,7 +162,8 @@ def _link_in(place: Path) -> Path | None:
         return place
     folders = [place] if place.is_dir() else []
     while folders:
-        with os.scandir(folders.pop()) as entries:
+        # another build may move its folder into place, or take it away, while this one looks: what is gone leads nowhere
+        with contextlib.suppress(FileNotFoundError), os.scandir(folders.pop()) as entries:
             for entry in entries:
                 if entry.is_symlink():
                     return Path(entry.path)

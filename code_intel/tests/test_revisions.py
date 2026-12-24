@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -229,6 +231,23 @@ def test_a_folder_that_the_user_names_may_be_a_link_and_hold_links(tmp_path: Pat
             refuse_links(db.parent)
         (folder / link).unlink()
     refuse_links(db.parent)
+
+
+def test_a_folder_that_another_build_takes_away_ends_no_question(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state, look = tmp_path / ".code-intel", os.scandir
+    staging, kept = RevisionStore(state).stage(), _publish(RevisionStore(state), "a" * 40, "kept")
+
+    def just_gone(folder: Path) -> Iterator[os.DirEntry[str]]:
+        if folder == staging:  # it was there when the folder above it was listed
+            staging.rmdir()
+        return look(folder)
+
+    monkeypatch.setattr(os, "scandir", just_gone)
+    refuse_links(state)
+    assert not staging.exists()
+    (kept / "graph.db").symlink_to(tmp_path)
+    with pytest.raises(LinkedState, match=r"graph\.db"):
+        refuse_links(state)
 
 
 @pytest.mark.parametrize("place", ["../../outside", "../../outside/charts", "/", "..", ".", "", "charts"])
