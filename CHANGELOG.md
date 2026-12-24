@@ -274,6 +274,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust files that an inline module with `#[path]` brings in belong to their crate.** With
+  `#[path = "."] mod with_ring { #[path = "api/crypto.rs"] mod crypto; }` in a test file, calls of the tested
+  library's functions in `crypto.rs` had no link.
 - **A file that is not there is named at once.** `code-intel review --description FILE`, `review --verify FILE` and
   `prepush --description FILE` first did all their work and then ended with a Python traceback when the file did not exist or was a
   folder. They say so now before they start, with exit code 2.
