@@ -252,6 +252,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust follows calls through functions and methods created by local macros.** A macro that
+  writes a getter returning `Item` now lets `getter().price()` reach `Item::price`.
 - **A removed Go function is called a break for others only where a release promised it.** Go lets any module import a
   package outside `internal`, so the review took every exported function for public API, also in a program that nobody
   imports. It now asks the module's stable releases, by Go's own rule: a tag from v1 on that is no
