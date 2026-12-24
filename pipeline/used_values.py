@@ -25,7 +25,7 @@ import json
 import sys
 import types
 import warnings
-from collections.abc import Iterator, Mapping
+from collections.abc import Container, Iterator, Mapping
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -339,6 +339,26 @@ def link_used_values(graph: KnowledgeGraph, classes: _ClassResolver) -> int:
 
 
 _SHOWN = 3
+
+
+def drop_known(graph: KnowledgeGraph, known: Container[tuple[str, int, str]]) -> None:
+    """Of each value that an index knows, by one of its uses (file, line, name), nothing is left to guess: its links go, and no later build
+    asks about it, until its file is read again."""
+    gone: set[tuple[str, int, tuple[int, ...]]] = set()
+    for node in graph.iter_nodes():
+        values = (node.metadata or {}).get(OPEN_VALUES) if node.kind == NodeKind.FILE else None
+        if not values:
+            continue
+        left = []
+        for names, calls in values:
+            if any((node.file_path, at[0] if at else line, method) in known for _, method, line, at, *_ in calls):
+                gone |= {(caller, line, tuple(at)) for caller, _, line, at, *_ in calls}
+            else:
+                left.append([names, calls])
+        others = {k: v for k, v in (node.metadata or {}).items() if k != OPEN_VALUES}
+        node.metadata = others | ({OPEN_VALUES: left} if left else {})
+    guessed = (e for e in graph.get_edges(edge_type=EdgeType.CALLS) if (e.metadata or {}).get("resolution_tier") == TIER)
+    graph.remove_edges([e for e in guessed if (e.source_id, e.metadata["call_line"], tuple(e.metadata.get("call_at") or ())) in gone])
 
 
 def _who_has(graph: KnowledgeGraph, classes: _ClassResolver) -> dict[str, set[str]]:

@@ -15,7 +15,7 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
 from code_intel.models import Edge, Node
@@ -230,9 +230,11 @@ def shop(git_repo) -> _Overlaid:
 
 
 def test_a_call_the_plugin_could_not_type_is_added(shop: _Overlaid) -> None:
-    assert (CHECKOUT, CART_TOTAL) not in shop.before  # `def checkout(cart)`: nothing says what `cart` is
+    """`def checkout(cart)`: nothing says what `cart` is, so each class with a `total` was possible. The index knows it."""
+    assert shop.before[(CHECKOUT, CART_TOTAL)].metadata["resolution_tier"] == USED_ON_VALUE
     added = shop.after[(CHECKOUT, CART_TOTAL)]
     assert added.metadata["resolution_tier"] == "scip" and added.confidence == 1.0 and added.metadata["call_line"] == 10
+    assert "why" not in added.metadata and (CHECKOUT, INVOICE_TOTAL) not in shop.after
 
 
 def test_a_receiver_guess_the_index_contradicts_is_replaced(shop: _Overlaid) -> None:
@@ -698,13 +700,13 @@ def test_an_incremental_build_keeps_the_precise_edges_of_unchanged_files(git_rep
     repo.write("shop/pricing.py", "def price():\n    return 3\n")
     repo.commit("pricing")
     assert CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--incremental"]).exit_code == 0
-    assert tiers() == precise and precise[(CHECKOUT, CART_TOTAL)] == "scip"
+    assert tiers() == precise and precise[(CHECKOUT, CART_TOTAL)] == "scip" and (CHECKOUT, INVOICE_TOTAL) not in precise
 
     repo.write(CO, SOURCES[CO] + "\n\ndef refund():\n    return receipt()\n")
     repo.commit("refund")
     assert CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--incremental"]).exit_code == 0
     after = tiers()
-    assert (CHECKOUT, CART_TOTAL) not in after  # only the index knew `cart`'s type
+    assert after[(CHECKOUT, CART_TOTAL)] == after[(CHECKOUT, INVOICE_TOTAL)] == USED_ON_VALUE  # only the index knew `cart`'s type
     assert after[(RECEIPT, CART_TOTAL)] == "receiver_method"
 
 
