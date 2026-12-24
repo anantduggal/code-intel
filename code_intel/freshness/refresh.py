@@ -200,6 +200,8 @@ def refresh(
     manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan, disabled, history)
     if isinstance(manifest, Fallback):
         return manifest
+    if manifest.inputs_digest != digest:
+        for_a_question = False  # it waits for a graph of other settings, which is to have every edit
     left: dict[str, str] | None = {} if for_a_question else None
     if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None, left=left):
         log("Nothing changed since the last build (same commit, inputs and files) -- graph kept")
