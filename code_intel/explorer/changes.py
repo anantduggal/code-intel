@@ -20,11 +20,14 @@ from code_intel.mcp.tools.detect_changes import (
 from code_intel.mcp.tools.diff_impact import tiers_of
 from code_intel.mcp.tools.impact import _TIER_ORDER
 from code_intel.pr.change_impact import dependents, read_change
+from code_intel.pr.fields import told
 
 # The page draws at most this many of each list; counts stay complete. Same cap as the impact overlay.
 CHANGES_MAX_SYMBOLS = 2000
 # Changed symbols named per affected symbol ("reached from"): enough to explain it without bloating the payload.
 ROOTS_PER_SYMBOL = 3
+# Places listed for a changed field; "fields" holds every one.
+PLACES_PER_FIELD = 5
 
 
 def changes_payload(adapter: GraphStore, repo_path: str, ref: str | None, max_depth: int = 3) -> dict[str, Any]:
@@ -41,7 +44,7 @@ def changes_payload(adapter: GraphStore, repo_path: str, ref: str | None, max_de
         return {"status": "bad_ref", "error": bad_ref_message(exc).strip().replace("**", "")}
     change = read_change(adapter, repo_path, ref)
     changed = change.changed
-    found = dependents(adapter, change.code, change.removed, depth).merged
+    found = dependents(adapter, change, depth).merged
     merged = tiers_of(found)
     affected = _affected_rows(merged, {sid: e["roots"] for sid, e in found.items()}, {s["id"] for s in changed})
     return {
@@ -58,7 +61,8 @@ def changes_payload(adapter: GraphStore, repo_path: str, ref: str | None, max_de
         "truncated": len(affected) > CHANGES_MAX_SYMBOLS,
         "affected": affected[:CHANGES_MAX_SYMBOLS],
         "removed": [x for x in change.removed.listed if x["referenced_by"] or x["rebound"] or x["unclear"]],
-        "notes": change.notes,
+        "fields": change.fields,
+        "notes": [*change.notes, *(told(f, PLACES_PER_FIELD) for f in change.fields)],
     }
 
 

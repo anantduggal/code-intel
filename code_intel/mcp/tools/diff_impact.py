@@ -27,6 +27,7 @@ from code_intel.mcp.tools.impact import (
     surest_first,
 )
 from code_intel.pr.change_impact import Change, dependents, read_change
+from code_intel.pr.fields import places, told
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +87,7 @@ def format_diff_impact(
     logger.info(f"diff_impact completed in {time.perf_counter() - start:.3f}s")
     parts += _report_lines(radius, include)
     if include_hints:
-        found = _tier_total(radius.merged) + sum(len(_places(x)) for x in change.removed.listed)
+        found = _tier_total(radius.merged) + sum(len(_places(x)) for x in change.removed.listed) + sum(len(places(f)) for f in change.fields)
         parts.append(diff_impact_hints(found, len(radius.merged["WILL BREAK"]), bool(change.notes)))
     return "\n".join(parts)
 
@@ -105,7 +106,7 @@ class _BlastRadius:
 def _blast_radius(adapter: GraphStore, change: Change, max_depth: int, scope: ScopeType) -> _BlastRadius:
     """Traverse from every changed symbol across all repositories. The scope then filters the merged tiers, and so the
     summary and the tier lists; each changed symbol's own tiers, in the per-symbol section, stay unfiltered."""
-    found = dependents(adapter, change.code, change.removed, max_depth)
+    found = dependents(adapter, change, max_depth)
     merged = tiers_of(found.merged)
     if scope is not None:
         merged = _filter_tiers_by_scope(merged, scope)
@@ -124,7 +125,7 @@ def _report_lines(radius: _BlastRadius, include: list[str] | None) -> list[str]:
     """The title, the one-line summary, then the sections ``include`` expands, in a fixed order."""
     sections, everything = _expanded(include)
     process_names = _process_names(radius.processes)
-    lines = [*_header_lines(radius), *_note_lines(radius.change), _summary_line(radius.merged, process_names), "", *_removed_lines(radius.change.removed.listed, everything)]
+    lines = [*_header_lines(radius), *_note_lines(radius.change), _summary_line(radius.merged, process_names), "", *_removed_lines(radius.change.removed.listed, everything), *_field_lines(radius.change.fields, everything)]
     if "summary" in sections:
         lines += _tier_lists(radius.merged)
     if "processes" in sections:
@@ -159,6 +160,19 @@ def _header_lines(radius: _BlastRadius) -> list[str]:
 def _places(removed: dict[str, Any]) -> list[str]:
     """Every ``file:line`` that still uses a removed definition, those that break first."""
     return [f"{ref['file_path']}:{line}" for key in ("referenced_by", "rebound", "unclear") for ref in removed[key] for line in ref["lines"]]
+
+
+def _field_lines(fields: list[dict[str, Any]], everything: bool) -> list[str]:
+    """The changed fields, each with the places that name it. They are in no tier: the graph has no link to a field."""
+    if not fields:
+        return []
+    most, at = (len(fields), None) if everything else (_MAX_REMOVED, _MAX_PLACES)
+    lines = [f"## Changed fields ({len(fields)})\n", *(f"- {told(f, at)}" for f in fields[:most])]
+    if len(fields) > most:
+        lines.append(f"- … and {len(fields) - most} more fields")
+    if len(fields) > most or (at is not None and any(len(places(f)) > at for f in fields)):
+        lines += ["", '… every field and place: `include=["all"]`']
+    return [*lines, ""]
 
 
 def _removed_lines(removed: list[dict[str, Any]], everything: bool) -> list[str]:

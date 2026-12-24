@@ -192,6 +192,18 @@ def _outside_callers(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     return _list(intro, ["caller", "where", "at", "tier", "depends on", "via"], rows, len(oc) - limit)
 
 
+def _changed_fields(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
+    fields = r.get("fields") or []
+    if not fields:
+        return []
+    rows = [
+        [f"`{x['class']}.{x['name']}`", x["change"], sum(len(ref["lines"]) for ref in x["named_at"]), _still_named_in(x["named_at"], links)]
+        for x in fields[:limit]
+    ]
+    intro = ["#### Changed fields", "", "Who reads a field is not known from the graph. These places name it, which proves nothing:", ""]
+    return _list(intro, ["field", "change", "places", "named in"], rows, len(fields) - limit)
+
+
 def _changed_symbols(r: dict[str, Any], links: _Links, limit: int) -> list[str]:
     changed = sorted(r["changed"], key=lambda s: (-(s.get("callers") or 0), s["file_path"], s["start_line"] or 0))
     rows = [
@@ -249,6 +261,7 @@ _SECTIONS: tuple[Callable[[dict[str, Any], _Links, int], list[str]], ...] = (
     _rebound,
     _unclear,
     _outside_callers,
+    _changed_fields,
     _changed_symbols,
     _dead_code,
     _hubs,
