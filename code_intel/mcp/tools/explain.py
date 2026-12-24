@@ -247,7 +247,7 @@ class _Links:
                     at[line, column].add(target)
         return lambda method: [
             *self.instead.get(method, ()),
-            *(each for those in at.values() if method in those for each in sorted(those) if each != method),
+            *(each for _, those in sorted(at.items()) if method in those for each in sorted(those) if each != method),
         ]
 
     def among(self, chosen: Collection[str]) -> dict[str, dict[str, tuple[float, ...]]]:
@@ -480,7 +480,8 @@ def _core(
 
     def called(user: str) -> Iterator[str]:
         """Of what the function runs that which is near, too. What may run in the place of a method that others implement or override
-        stands beside it, near or not: it seldom says the words of the topic, and it is what decides."""
+        stands beside it, near or not, and first beside the function itself: it seldom says the words of the topic, and it is what decides."""
+        yield from sorted(links.instead.get(user, ()), key=lambda each: place.get(each, len(place)))
         beside = links.beside(user)
         for method in sorted((each for each in links.runs.get(user, ()) if each in place), key=place.__getitem__):
             yield method
@@ -527,9 +528,9 @@ def _fill(
     for _ in range(_STEPS):
         links.learn(each for user in at for each in links.around(user))
         users = {target: user for user in reversed(at) for target in links.uses.get(user, ())}
-        for method in sorted(users.keys() & links.instead.keys()):
+        for method in sorted((users.keys() | set(at)) & links.instead.keys()):
             for each in links.instead[method]:
-                users.setdefault(each, users[method])
+                users.setdefault(each, users.get(method, method))
         at = sorted((i for i in users if i not in core and i not in found), key=lambda i: (-near.get(i, 0.0), i))
         found |= dict.fromkeys(at)
         for node_id in at:
@@ -597,12 +598,16 @@ def _entries_first(
 
 def _in_order(chosen: list[str], runs: Mapping[str, Mapping[str, tuple[float, ...]]]) -> tuple[list[str], list[str]]:
     """From where the way begins down the calls, in the order of their lines; each function once. And where it begins."""
-    called = {target for user in chosen for target in runs[user]}
+    users: dict[str, list[str]] = defaultdict(list)
+    for user in chosen:
+        for target in runs[user]:
+            users[target].append(user)
     order: dict[str, None] = {}
     begins: list[str] = []
-    for start in [*(i for i in chosen if i not in called), *chosen]:  # those of a circle, which nobody begins, last
-        if start in order:
+    for one in [*(i for i in chosen if i not in users), *chosen]:
+        if one in order:
             continue
+        start = _first_of_circle(one, chosen, runs, users) if one in users else one  # nobody begins those of a circle: they come last
         begins.append(start)
         todo = [start]
         while todo:
@@ -611,6 +616,25 @@ def _in_order(chosen: list[str], runs: Mapping[str, Mapping[str, tuple[float, ..
                 below = runs[node_id]
                 todo += [t for t in sorted(below, key=lambda t: (below[t], t), reverse=True) if t not in order]
     return list(order), begins
+
+
+def _first_of_circle(node_id: str, chosen: list[str], runs: Mapping[str, Iterable[str]], users: Mapping[str, Iterable[str]]) -> str:
+    """The first of *chosen* in the circle that leads to a function which is called, but by nobody from whom the way begins."""
+
+    def reached(links: Mapping[str, Iterable[str]]) -> dict[str, None]:
+        found, todo = {node_id: None}, [node_id]
+        while todo:
+            new = [each for each in links.get(todo.pop(), ()) if each not in found]
+            found.update(dict.fromkeys(new))
+            todo += new
+        return found
+
+    while True:
+        above, below = reached(users), reached(runs)
+        higher = [each for each in above if each not in below]
+        if not higher:
+            return next(each for each in chosen if each in above)
+        node_id = higher[-1]
 
 
 # -- what stands around them -------------------------------------------------------------------------------------------
