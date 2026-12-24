@@ -107,8 +107,30 @@ class ModuleResolver:
         based = any(isinstance(options.get("baseUrl"), str) for options in configs)
         if is_node_module(specifier) or not (based or any(_matches(alias, specifier) for alias in aliases)):
             return True
+        return self._depends_on(name[0], folder)
+
+    def is_dependency(self, specifier: str, importing: str) -> bool:
+        """Whether a package.json around a file names the package of a specifier, or it is a module of Node."""
+        name = _PACKAGE.match(specifier)
+        return is_node_module(specifier) or (name is not None and self._depends_on(name[0], posixpath.dirname(importing)))
+
+    def _depends_on(self, name: str, folder: str) -> bool:
         named = (package.get(field) for _, package in self._around(folder) for field in _DEPENDENCIES)
-        return any(isinstance(packages, dict) and name[0] in packages for packages in named)
+        return any(isinstance(packages, dict) and name in packages for packages in named)
+
+    def places(self, specifier: str, importing: str) -> list[str]:
+        """The paths that the project's own names for its folders give a specifier, whether or not a file is there: ``paths`` and
+        ``baseUrl`` of the tsconfig, ``imports`` of the package.json, a package of the repository."""
+        folder = posixpath.dirname(importing)
+        if specifier.startswith("#"):
+            home, package = self._scope(folder)
+            return [found for target in _export((package or {}).get("imports"), specifier) if (found := _join(home, target)) is not None]
+        for options in self._governing(folder):
+            if found := [path for target in self._targets(specifier, options) if (path := self._inside(target)) is not None]:
+                return found
+        name = _PACKAGE.match(specifier)
+        home = self._home(name[0], folder) if name is not None else None
+        return [posixpath.join(home, specifier[name.end() :].lstrip("/"))] if name is not None and home is not None else []
 
     def _resolve(self, specifier: str, folder: str, loaded_by: str | None) -> Resolved | None:
         if specifier.startswith("."):
@@ -181,6 +203,9 @@ class ModuleResolver:
         return self._configs[folder]
 
     def _mapped(self, specifier: str, options: dict[str, Any]) -> str | None:
+        return next((hit for target in self._targets(specifier, options) if (hit := self.file(self._inside(target))) is not None), None)
+
+    def _targets(self, specifier: str, options: dict[str, Any]) -> Iterator[Path]:
         base = options["baseUrl"] if isinstance(options.get("baseUrl"), str) else None
         paths = options["paths"] if isinstance(options.get("paths"), dict) else {}
         patterns = [p for p in paths if _matches(p, specifier)]
@@ -189,10 +214,9 @@ class ModuleResolver:
             before, _, after = pattern.partition("*")
             star = specifier[len(before) : len(specifier) - len(after)] if "*" in pattern else ""
             for target in paths[pattern] if isinstance(paths[pattern], list) else ():
-                hit = self.file(self._inside(Path(base or options["pathsBase"]) / str(target).replace("*", star, 1)))
-                if hit is not None:
-                    return hit
-        return self.file(self._inside(Path(base) / specifier)) if base else None
+                yield Path(base or options["pathsBase"]) / str(target).replace("*", star, 1)
+        if base:
+            yield Path(base) / specifier
 
     def _inside(self, path: Path) -> str | None:
         full = posixpath.normpath(str(path))

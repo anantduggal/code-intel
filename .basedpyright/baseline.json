@@ -3088,14 +3088,6 @@
         ],
         "./pipeline/languages/ts_calls.py": [
             {
-                "code": "reportAssignmentType",
-                "range": {
-                    "startColumn": 16,
-                    "endColumn": 31,
-                    "lineCount": 1
-                }
-            },
-            {
                 "code": "reportArgumentType",
                 "range": {
                     "startColumn": 39,

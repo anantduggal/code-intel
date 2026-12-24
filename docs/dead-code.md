@@ -31,6 +31,10 @@ A symbol is confirmed dead only when every gate came back empty:
   - as the module's default, under any name;
   - with the whole module, when code does more with it than name one export after the other:
     `import * as schema from "./schema"` and `drizzle(db, { schema })`, `Object.values(await import("./x"))`;
+  - by a path with a computed part, ``import(`./plugins/${name}.ts`)``, by `import.meta.glob` or `require.context`:
+    each file that fits is used. Where the path says too little, as in `import(file)` or ``import(`./${name}`)``, or
+    where an import leads to no file (`~/plugins/one`, an alias that only the bundler knows), a default export that
+    nothing else uses is "possibly dead", and the reason names the load;
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
   decorators, protocol and dunder methods, configured whitelists.
 
@@ -60,7 +64,8 @@ Not listed:
 A function's own unused import is listed even when the module imports the same name and reads it elsewhere.
 
 **Possibly dead** symbols are counted but not listed by default. These are symbols whose only callers are tests, that
-have a single low-confidence caller, or that are deprecated. `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
+have a single low-confidence caller, that only a load by an unknown path may mean (`perhaps_loaded`), or that are
+deprecated. `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
 lists them. The tier is hidden by default until it measures ≥ 0.60 precision on the deletion oracle
 ([ADR 0007](decisions/0007-dead-code-bars-and-the-deletion-oracle.md)).
 
