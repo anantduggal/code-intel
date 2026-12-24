@@ -426,6 +426,8 @@ class GoPlugin(BaseLanguagePlugin):
         self._declared_twice: list[tuple[str, ...]] = []  # the nodes of each such name, and of each such method
         self._dispatch_by_name: dict[str, list[tuple[TypeRef, str]]] = defaultdict(list)
         self._selected: dict[tuple[str, str, str, str | None, int], tuple[Selected, ...]] = {}  # see select
+        self._made_of: dict[tuple[str, str, str | None, int], GoType | None] = {}  # see underlying
+        self._from_outside: dict[str, GoPackage | None] = {}  # see package
 
     # -- ownership ---------------------------------------------------------------------------------------------
     def owns(self, rel_path: str) -> bool:
@@ -439,6 +441,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._keeps_members = True  # another module's are no symbols, so those who read its packages make none
         mods = _module_paths(ctx.root)
         self._others = OtherModules(ctx.root, mods.written)
+        self._from_outside.clear()
         mount = ctx.mount
         files = [n for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path.startswith(mount)
                  and self.owns(n.file_path[len(mount):])]
@@ -895,6 +898,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._unalias_signatures()
         self._unalias_receivers()
         self._selected.clear()  # from here on the types of the packages stay as they are
+        self._made_of.clear()
         self._link_twins(graph)
         declared: dict[str, list[tuple[TypeRef, str]]] = defaultdict(list)  # as _dispatch_by_name, test files included
         for pkg in self._packages.values():
@@ -1167,7 +1171,12 @@ class GoPlugin(BaseLanguagePlugin):
 
     def package(self, ipath: str) -> GoPackage | None:
         """A package of the module, or what is known of one from outside: the standard library's, or another module's."""
-        return self._packages.get(ipath) or self._outside_package(ipath)
+        found = self._packages.get(ipath)
+        if found is None:
+            if ipath not in self._from_outside:
+                self._from_outside[ipath] = self._outside_package(ipath)
+            found = self._from_outside[ipath]
+        return found
 
     def _outside_package(self, ipath: str) -> GoPackage | None:
         return _std_package(ipath) or self._other_package(ipath)
@@ -1253,7 +1262,17 @@ class GoPlugin(BaseLanguagePlugin):
 
     def underlying(self, t: GoType | None, seen_from: GoFile | None = None) -> GoType | None:
         """What a type is made of, through the names it is declared as. An interface, or a type of another module, is
-        itself."""
+        itself. The answer is kept as that of ``select``."""
+        if not isinstance(t, TypeRef):
+            return t
+        if not _is_of_package(t):
+            return self._underlying(t, seen_from)
+        asked = (t.pkg, t.name, seen_from.condition, seen_from.release) if seen_from is not None else (t.pkg, t.name, None, 0)
+        if asked not in self._made_of:
+            self._made_of[asked] = self._underlying(t, seen_from)
+        return self._made_of[asked]
+
+    def _underlying(self, t: GoType | None, seen_from: GoFile | None) -> GoType | None:
         seen: set[TypeRef] = set()  # `type A B; type B A` does not compile, but may be on disk
         while isinstance(t, TypeRef) and t not in seen and (info := self._info(t)) is not None and info.underlying is not None:
             seen.add(t)
@@ -1270,7 +1289,7 @@ class GoPlugin(BaseLanguagePlugin):
         if isinstance(t, EitherOf):
             return tuple(s for x in t.types for s in self.select(x, name, seen_from))
         condition, release = (seen_from.condition, seen_from.release) if seen_from is not None else (None, 0)
-        if not isinstance(t, TypeRef) or t.args or t.keys or t.pkg == TYPE_PARAMETER or "#" in t.name:
+        if not isinstance(t, TypeRef) or not _is_of_package(t):
             return self._select(t, name, condition, release)
         asked = t.pkg, t.name, name, condition, release
         known = self._selected.get(asked)
@@ -1586,7 +1605,8 @@ class GoPlugin(BaseLanguagePlugin):
 
     def type_node(self, ipath: str, name: str) -> str | None:
         """The node of a package's type."""
-        info = self._info(TypeRef(ipath, name)) if ipath in self._packages else None
+        pkg = self._packages.get(ipath)
+        info = pkg.types.get(name) if pkg is not None else None
         return info.node_id or None if info is not None else None
 
     def is_type(self, ref: TypeRef) -> bool:
@@ -1599,8 +1619,16 @@ class GoPlugin(BaseLanguagePlugin):
         return info.bounds if info is not None else ()
 
     def is_interface(self, t: GoType | None) -> bool:
-        info = self._info(t := self.underlying(t))
-        return isinstance(t, InterfaceOf) or (info is not None and info.kind == NodeKind.INTERFACE)
+        t = self.underlying(t)
+        if not isinstance(t, TypeRef):
+            return isinstance(t, InterfaceOf)
+        info = self._info(t)
+        return info is not None and info.kind == NodeKind.INTERFACE
+
+
+def _is_of_package(t: TypeRef) -> bool:
+    """Whether a type is one that a package declares, without type arguments: it means the same wherever it stands."""
+    return not t.args and not t.keys and t.pkg != TYPE_PARAMETER and "#" not in t.name
 
 
 def _instance(key: Signature, args: Sequence[str] | None) -> Signature:
@@ -1693,7 +1721,10 @@ class _Scopes:
 
     def get(self, name: str) -> Local | None:
         """The name as the code at this point sees it; None when it is not a local."""
-        return next((b[name] for b in reversed(self._blocks) if name in b), None)
+        for block in reversed(self._blocks):
+            if name in block:
+                return block[name]
+        return None
 
 
 _Gives = tuple[GoType | None, ...]  # the types of what an expression gives
@@ -1714,6 +1745,7 @@ class _CallWalker:
         self.scopes = _Scopes()
         self.used: dict[tuple[str, str], tuple[list[Edge], set[int]]] = {}  # (user, type) -> the links made, and the lines
         self._known: dict[tuple[int, int], tuple[object, _Gives]] = {}  # place of an expression -> the names as they were, and what it gives
+        self._of_package: dict[tuple[int, int], tuple[object, tuple[str, str]]] = {}  # the same for `pkg.Name`, see _qualified
         self.handover, self.uses = Handover(self), Uses(self)
 
     def run(self, root) -> None:
@@ -1932,7 +1964,10 @@ class _CallWalker:
         stack: list[SyntaxNode | Callable[[], list | None]] = list(reversed(nodes))
         while stack:
             item = stack.pop()
-            more = item() if callable(item) else self._visit(item, caller)
+            if callable(item):
+                more = item()
+            else:
+                more = self._visit(item, caller) if item.type in self._MEANT else item.named_children
             if more:
                 stack.extend(reversed(more))
 
@@ -1961,6 +1996,8 @@ class _CallWalker:
                 self._use_function(n, caller)
             return []
         elif t in ("identifier", "selector_expression"):
+            if t == "identifier" and (local := self.scopes.get(text(n, self.src))) is not None and local.type_id is None:
+                return []  # a variable of the function, or a type parameter
             self._use_type(n, caller)
             self._use_function(n, caller)
         elif t in ("parameter_declaration", "variadic_parameter_declaration"):  # of a function type: its names mean nothing
@@ -2100,6 +2137,11 @@ class _CallWalker:
         "short_var_declaration": _bind_short, "var_spec": _bind_var, "const_spec": _bind_var, "assignment_statement": _bind_assigned,
         "range_clause": _bind_range, "receive_statement": _bind_received,
     }
+    #: The nodes that ``_visit`` does something with; it only walks on through the others.
+    _MEANT: ClassVar[Set[str]] = frozenset({
+        *Handover.PLACES, *_BLOCKS, *_BINDERS, *_SELECTED, "call_expression", "type_conversion_expression", "type_identifier", "identifier",
+        "parameter_declaration", "variadic_parameter_declaration", "keyed_element", "type_spec", "type_alias", "func_literal",
+    })
 
     def conversion(self, fn) -> tuple[GoType | None] | None:
         """The type a call converts to, when what is called names a type: `T(x)`, `(*pkg.T)(x)`."""
@@ -2149,14 +2191,22 @@ class _CallWalker:
         return name in GO_BUILTINS and name not in self.pkg.funcs and self.scopes.get(name) is None
 
     def _qualified(self, expr) -> tuple[str, str]:
-        """The import path and the name of ``pkg.Name``; empty when the expression is something else."""
-        if expr.type in _SELECTED:
-            operand, fld = (expr.child_by_field_name(f) for f in _SELECTED[expr.type])
+        """The import path and the name of ``pkg.Name``; empty when the expression is something else. Known as long as no name is
+        declared, as in ``_once``."""
+        fields = _SELECTED.get(expr.type)
+        if fields is None:
+            return "", ""
+        place = expr.start_byte, expr.end_byte
+        at, known = self._of_package.get(place, (None, ("", "")))
+        if at is not self.scopes.at:
+            operand, fld = expr.child_by_field_name(fields[0]), expr.child_by_field_name(fields[1])
+            known = "", ""
             if operand is not None and fld is not None and operand.type in _NAMES:
                 alias = text(operand, self.src)
                 if alias in self.gf.imports and self.scopes.get(alias) is None:
-                    return self.gf.imports[alias], text(fld, self.src)
-        return "", ""
+                    known = self.gf.imports[alias], text(fld, self.src)
+            self._of_package[place] = self.scopes.at, known
+        return known
 
     def declared(self, ipath: str, name: str) -> GoType | None:
         """The type of a package's function or variable."""
