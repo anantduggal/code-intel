@@ -339,6 +339,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `code-intel review` lost every issue of a model's answer that quotes a pattern such as `\d` or `\x1b` with a single
+  backslash, which JSON does not allow, and stopped at one that quotes half of an emoji. Both are read now, also in the
+  answer of the model that checks the issues.
 - **An agent window keeps code-intel when its old server dies right after an upgrade.** The window looked for the new program only when the next question came: a
   server that died before that took the connection with it. Now the installed version is looked at once more, also in the middle of an installation, and
   a new one gets the questions that were open.
