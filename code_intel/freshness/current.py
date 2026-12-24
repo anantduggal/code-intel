@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from code_intel.freshness.revisions import DATABASE
+from code_intel.freshness.unreadable import without_what_cannot_be_read
 from code_intel.profiling import stage
 from code_intel.repo_config import ConfigError
 from code_intel.workspace import Workspace
@@ -69,7 +70,9 @@ def waits_for(path: str, endings: frozenset[str], looked_for: RepoReads) -> bool
     return suffix(path) in endings and not looked_for.links.reads(path)
 
 
-def without_what_is_left(manifest: BuildManifest, now: dict[str, FileState], waits: frozenset[str], left: set[str]) -> dict[str, FileState]:
+def without_what_is_left(
+    manifest: BuildManifest, now: dict[str, FileState], waits: frozenset[str], left: dict[str, str]
+) -> dict[str, FileState]:
     """``now`` with every file that a question does not wait for as the stored build read it, so that the next build still sees
     what it has to do. ``left`` gets the changed ones of them that the graph's links depend on."""
     stored, looked_for = manifest.read_files or {}, manifest.looked_for
@@ -82,9 +85,9 @@ def without_what_is_left(manifest: BuildManifest, now: dict[str, FileState], wai
     for path in (path for files in changed for path in (*files.added, *files.modified, *files.removed)):
         state = now.get(path) or stored[path]
         if not waited(path, state) and (suffix(path) in sources or looked_for.includes(path)):
-            left.add(path)
+            left[path] = ""
     if (folder := looked_for.changed_folder()) is not None:
-        left.add(folder)
+        left[folder] = ""
     kept = {path: state for path, state in stored.items() if not waited(path, state)}
     return kept | {path: state for path, state in now.items() if waited(path, state)}
 
@@ -98,11 +101,11 @@ def graph_is_current(
     scan: ScanContext,
     head: str | None = None,
     *,
-    left: set[str] | None = None,
+    left: dict[str, str] | None = None,
 ) -> bool:
     """True when the stored graph already is what a build would produce: same commit(s), same inputs, same files.
     ``left``: for a question, which has not to wait for all that a build does. It gets the files that changed and are left to the next
-    build (:func:`without_what_is_left`). Nor does a question wait again for a type checker that gave no answer twice in a row, until
+    build (:func:`without_what_is_left`), and the Python files that cannot be read now, with what the answer says of each. Nor does a question wait again for a type checker that gave no answer twice in a row, until
     something changes.
 
     Every file that the graph was made from is compared with what the stored build read of it (``source_states``), so
@@ -123,6 +126,8 @@ def graph_is_current(
     if manifest.read_files is None or (waits is None and manifest.looked_for.changed_folder() is not None):
         return False
     now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
+    if left is not None:
+        now = without_what_cannot_be_read(manifest.read_files, now, {"": repo_path}, left)
     if waits is not None and left is not None:
         now = without_what_is_left(manifest, now, waits, left)
     if not changed_sources(manifest.read_files, now).is_empty or not changed_beside(manifest.read_files, now).is_empty:
@@ -137,6 +142,14 @@ def _same_commits(repo_path: Path, frontend_root: Path | None, manifest: BuildMa
     if frontend_root and frontend_root.exists():
         return bool(manifest.fe_commit_sha) and _git_rev_parse(frontend_root) == manifest.fe_commit_sha
     return not manifest.fe_commit_sha
+
+
+def mounts(scan: ScanContext, repo_path: Path) -> dict[str, Path]:
+    """Each repository of the build, by the beginning that its files have in the graph."""
+    if not _lists_several(scan):
+        return {"": repo_path}
+    assert scan.config is not None
+    return {repo.mount: repo.root for repo in Workspace.from_config(scan.config).repos}
 
 
 def workspace_scans(workspace: Workspace, scan: ScanContext) -> dict[str, ScanContext]:
@@ -179,7 +192,7 @@ def workspace_fingerprint(workspace: Workspace, scans: Mapping[str, ScanContext]
     return "repos:" + hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
-def _matching_workspace(root: Path, scan: ScanContext, candidates: Sequence[Path], digest: str, left: set[str] | None) -> Path | None:
+def _matching_workspace(root: Path, scan: ScanContext, candidates: Sequence[Path], digest: str, left: dict[str, str] | None) -> Path | None:
     """:func:`matching_revision` for several ``[[repos]]``. Any change builds all of them, so where one of their languages has no quick
     update a question waits for none."""
     assert scan.config is not None
@@ -201,6 +214,8 @@ def _matching_workspace(root: Path, scan: ScanContext, candidates: Sequence[Path
         if waits is None and manifest.commits != commits:
             continue
         now = workspace_states(workspace, scans, manifest.looked_for, manifest.read_files)
+        if left is not None and path == candidates[0]:
+            now = without_what_cannot_be_read(manifest.read_files, now, {repo.mount: repo.root for repo in workspace.repos}, left)
         if waits is not None and left is not None:
             without_what_is_left(manifest, now, frozenset(), left)
             return path
@@ -267,7 +282,7 @@ def matching_revision(
     no_language: tuple[str, ...],
     status: WorktreeStatus | None,
     *,
-    left: set[str] | None = None,
+    left: dict[str, str] | None = None,
 ) -> Path | None:
     """The first of ``candidates`` (stored graph directories) that already is what this build would produce, if any.
     ``left``: see :func:`graph_is_current`; for the first of them, the published one. An older one has to fit as a whole.

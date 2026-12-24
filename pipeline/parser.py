@@ -19,6 +19,7 @@ from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import class_attr_types, name_text, return_annotation, scope_statements
 from pipeline.py_recover import Gap, recovered
+from pipeline.repo_files import noted
 from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
 
@@ -67,6 +68,8 @@ def parse_repo(
         file_path = node.file_path
         extracted = extract_file_symbols(repo_path, file_path, parser)
         if extracted is None:
+            if _is_unparsable(repo_path, file_path):
+                noted().unparsed.add(repo_path / file_path)
             continue
         symbol_nodes, defines_edges, tree, gaps = extracted
 
@@ -108,6 +111,13 @@ def skip_reason(file_path: str, tree: Tree | None = None) -> str | None:
     if tree is not None and tree.root_node.has_error:
         return UNPARSABLE
     return None
+
+
+def _is_unparsable(repo_path: Path, file_path: str) -> bool:
+    try:
+        return skip_reason(file_path, parse_tree(read_source(repo_path / file_path))) == UNPARSABLE
+    except OSError:
+        return False
 
 
 def parse_tree(source: bytes) -> Tree:
