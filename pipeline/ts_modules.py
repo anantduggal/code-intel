@@ -82,6 +82,7 @@ class ModuleResolver:
         self._members: dict[str, dict[str, list[str]]] = {}
         self._workspaces: dict[str, list[str] | None] = {}
         self._found: dict[tuple[str, str, str | None], Resolved | None] = {}
+        self._outside: dict[tuple[str, str], bool] = {}  # (specifier, folder) -> whether it is a package
         self._layouts: dict[str, tuple[list[tuple[str, str]], list[str]]] = {}
 
     def resolve(self, specifier: str, importing: str, loaded_by: str | None = None) -> Resolved | None:
@@ -98,7 +99,12 @@ class ModuleResolver:
         """Whether a specifier that leads to no file here means a package from outside, or a module of Node.
         A package of this repository of which the entry is not found does not. What an alias or a ``baseUrl`` of the tsconfig
         covers may be a file that another program writes, so there a package.json has to name the package."""
-        folder = posixpath.dirname(importing)
+        key = (specifier, posixpath.dirname(importing))
+        if key not in self._outside:
+            self._outside[key] = self._is_package(*key)
+        return self._outside[key]
+
+    def _is_package(self, specifier: str, folder: str) -> bool:
         configs = self._governing(folder)
         aliases = (alias for options in configs if isinstance(paths := options.get("paths"), dict) for alias in paths)
         name = _PACKAGE.match(specifier)
@@ -511,6 +517,12 @@ class ModuleResolver:
                         outputs.append((folder[len(home) + 1 if home else 0 :], inside))
             self._layouts[home] = outputs, sorted(sources)
         return self._layouts[home]
+
+    def sources_of(self, path: str) -> list[str]:
+        """The path among the sources of one into a folder that a tsconfig writes to: src/shop/*.js for dist/shop/*.js. It may be a glob."""
+        home = next(self._around(posixpath.dirname(path)), ("", {}))[0]
+        inside = path[len(home) + 1 :] if home else path
+        return [posixpath.join(source, inside[len(out) + 1 :]) for out, source in self._layout(home)[0] if inside.startswith(f"{out}/")]
 
     def package_around(self, path: str) -> str:
         """The folder of the package that a file belongs to."""

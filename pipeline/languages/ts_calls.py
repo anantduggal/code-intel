@@ -30,12 +30,13 @@ from typing import Any, NotRequired, TypedDict
 
 from tree_sitter import Node, Parser
 
-from code_intel.constants import LOADS, EdgeType, NodeKind
+from code_intel.constants import GIVEN, LOADS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
 from pipeline.api_client_mapper import place_requests
 from pipeline.languages import ts_builtins as builtin
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch
+from pipeline.languages.ts_given import Given
 from pipeline.languages.ts_loads import Loads
 from pipeline.languages.ts_requests import Requests
 from pipeline.source import read_source
@@ -248,6 +249,7 @@ class TsCallTracer:
         self.stats: Counter = Counter()
         self.requests = Requests(self)
         self.loads = Loads(self)
+        self.given = Given(self)
 
     # -- modules ---------------------------------------------------------------------------------------------------
 
@@ -1329,6 +1331,7 @@ class TsCallTracer:
             self.requests.file(path)
             self.loads.file(path, next(((n.metadata or {}).get("imports", ()) for n in self.nodes_by_file[path] if n.kind == NodeKind.FILE), ()))
             w = self._walk(m)
+            self.given.exported(w)
             w.link_possible()
             for e in w.edges:
                 self.graph.add_edge(e)
@@ -1336,7 +1339,8 @@ class TsCallTracer:
         added += self._link_module_values()
         self._link_constructors()
         link_dispatch(self.graph)
-        place_requests(self.graph, files, self.requests.found, {**self.requests.notes(), LOADS: self.loads.found})
+        self.given.finish()
+        place_requests(self.graph, files, self.requests.found, {**self.requests.notes(), LOADS: self.loads.found, GIVEN: self.given.found})
         return added
 
     def _walk(self, m: Module) -> _Walker:
@@ -2752,6 +2756,7 @@ class _Walker:
         if target is not None:
             hook = fn.type == "identifier" and is_hook_name(_text(fn)) and self.kinds.get(self.owner(self.line_of(node))) in _REACT
             self.edge(node, fn, target, tier, "call", EdgeType.USES_HOOK if hook else EdgeType.CALLS)
+            self.tr.given.inside(self, node, target)
             if target in self.tr.constants:  # a constant may hold a client of a package: ``const api = ofetch.create()``
                 self.tr.requests.call(self, node, _arguments(node))
             return
@@ -2759,6 +2764,7 @@ class _Walker:
         arguments = _arguments(node)
         self.tr.requests.call(self, node, arguments)
         self.tr.loads.call(self, node, arguments)
+        self.tr.given.outside(self, node, arguments)
         found: list[str | None] = []
         if fn.type == "identifier" and (held := self.here(fn)) is not None and held[0] == "one of":
             found = [option[1] if option[0] == "held" else None for option in held[1]]
@@ -2786,6 +2792,7 @@ class _Walker:
             self.edge(node, made, c.node_id, self._tier(c.module), "new")
         elif c is None:
             self.tr.requests.new(self, node, _arguments(node))
+            self.tr.given.outside(self, node, _arguments(node))
 
     def link_possible(self) -> None:
         """One uncertain link to each method a call may run."""
