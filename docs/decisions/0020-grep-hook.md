@@ -26,7 +26,7 @@ calls `ParamType.fail`, while `ctx.fail(` calls `Context.fail`, and grep shows b
   - per hit line, the symbol the hit is in and the callee the graph resolves for a call on that line;
   - per identifier in the pattern, its definitions and their resolved callers.
   Output is capped at 3,000 characters.
-- **How it reads the graph.** It reads `grep_hook.sqlite`, a sidecar index that `setup` builds from `graph.pickle`.
+- **How it reads the graph.** It reads `grep_hook.sqlite`, a sidecar index that `setup` builds from the stored graph.
   The index holds defs with their line spans, CALLS edges with their call lines, and each file's size, mtime and
   sha1. The hook itself uses the standard library only (`python -I -S`).
 - **Freshness.** A hit gets graph data only when its file still matches the index: same size and mtime, or else

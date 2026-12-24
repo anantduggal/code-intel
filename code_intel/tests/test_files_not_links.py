@@ -120,8 +120,7 @@ def test_the_search_index_is_not_made_where_a_link_leads(tmp_path, monkeypatch, 
     started = _updates_started(monkeypatch)
     repo, db = _repo(tmp_path)
     index = Path(grep_index.build_index(db, repo)["index"])
-    pickle = db.parent / "graph.pickle"
-    os.utime(pickle, (1, 1))  # another graph than the one the index was made from
+    os.utime(db, (1, 1))  # another graph than the one the index was made from
     link = _link(repo, where, tmp_path / "away")
     before = _all(tmp_path / "away")
 
@@ -147,7 +146,7 @@ def test_in_a_folder_that_the_user_named_the_hook_asks_its_own_files_only(tmp_pa
     (tmp_path / "graphs-of-mine").symlink_to(mine, target_is_directory=True)
     (mine / "notes").symlink_to(tmp_path)
     index = Path(grep_index.build_index(mine / "graph.db", repo)["index"])
-    os.utime(mine / "graph.pickle", (1, 1))
+    os.utime(mine / "graph.db", (1, 1))
     named = str(tmp_path / "graphs-of-mine" / index.name)
     lock = mine / "grep_hook.refreshing"
     lock.symlink_to(tmp_path / "away")

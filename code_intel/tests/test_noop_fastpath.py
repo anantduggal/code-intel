@@ -13,7 +13,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.freshness.revisions import graph_dir
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import INITIAL_FILES, Repo
 
 FAST = "Nothing changed since the last build"
@@ -59,7 +59,7 @@ def test_noop_returns_fast_and_leaves_the_graph_byte_identical(built, monkeypatc
     def no_load(*args, **kwargs):
         raise AssertionError("the no-op path must not load the graph")
 
-    monkeypatch.setattr("code_intel.cli.KnowledgeGraph.deserialize", no_load)
+    monkeypatch.setattr("code_intel.db.GraphStore.read", no_load)
     t = time.process_time()  # what it works, not how long the machine lets it wait
     res = _build(repo, db, "--incremental")
     worked = time.process_time() - t
@@ -126,7 +126,7 @@ def test_a_small_update_indexes_only_what_it_changed(built, monkeypatch: pytest.
     monkeypatch.setattr(search.build, "write_segments", spy)
     repo.write("shop/cart/discount.py", "def apply_discount(total):\n    return total\n")
     repo.commit("add discount")
-    assert "Storage delta:" in _assert_rebuilds(repo, db)
+    assert "Rows changed:" in _assert_rebuilds(repo, db)
     assert [name for name, *_ in asked] == ["bm25_index.json", "bm25_body.json"]
     assert all(incremental and 0 < changed < total / 2 for _, incremental, changed, total in asked), asked
 
@@ -191,7 +191,7 @@ def test_a_new_file_is_seen_once_whether_git_holds_it_or_not(built) -> None:
     for command in (("add", "shop/new.py"), ("rm", "-q", "--cached", "shop/new.py")):  # every file on disk as it was
         subprocess.run(["git", *command], cwd=repo.path, check=True)
         assert FAST in _build(repo, db, "--incremental").output
-    graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+    graph = load_graph(graph_dir(db))
     assert graph.get_node("shop/new.py:new:Function") is not None
     new.unlink()
     _assert_rebuilds(repo, db)
@@ -208,12 +208,12 @@ def test_an_uncommitted_edit_of_a_file_that_only_has_its_lines_counted(tmp_path:
     repo.write(name, "one\ntwo\n")
     out = _assert_rebuilds(repo, db)
     assert "falling back to full build" not in out
-    graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+    graph = load_graph(graph_dir(db))
     node = graph.get_node(f"{name}:{Path(name).name}:File")
     assert node is not None and node.line_count == 2
     (repo.path / name).unlink()
     _assert_rebuilds(repo, db)
-    graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+    graph = load_graph(graph_dir(db))
     assert graph.get_node(f"{name}:{Path(name).name}:File") is None
 
 

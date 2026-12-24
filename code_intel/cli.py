@@ -38,6 +38,7 @@ import uvicorn
 from click.core import ParameterSource
 
 from code_intel.commands import cli
+from code_intel.db import UnreadableDatabase
 from code_intel.extras import EXTRA_PACKAGES, LOCAL_SEARCH, has_extra, how_to_add
 from code_intel.freshness.ask import up_to_date
 from code_intel.freshness.current import inputs_digest, matching_revision, mounts
@@ -46,7 +47,8 @@ from code_intel.freshness.refresh import refresh
 from code_intel.freshness.revisions import DATABASE, BuildLocked, LinkedState, Revision, RevisionStore, graph_dir, resolve_graph, state_of
 from code_intel.freshness.status import record_update
 from code_intel.freshness.unreadable import as_noted, keep_texts, read_as_before
-from code_intel.graph import KnowledgeGraph, UnreadableGraph
+from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.profiling import full_fallback, no_op, profile_build, reused, stage
 from code_intel.repo_config import find_config
 from code_intel.repo_top import CODE_OR_FOLDER, how_to_build, repository_of
@@ -332,7 +334,7 @@ def _publish_build(
         with store.lock(wait):
             before = store.input_dir()  # None: nothing was queryable before this build
             queryable = BuildManifest.load(before) if before else None
-            # An incremental build patches a private copy of the current database (StorageDelta + apply_delta).
+            # An incremental build patches a private copy of the current database (GraphStore.update).
             staging = store.stage(seed_from=before, seed_db=incremental)
             try:
                 went_incremental, history = _build_into(
@@ -561,7 +563,7 @@ def _build_into(
     stage("coupling")
     graph = detect_coupling(graph, repo_path, history=history)
 
-    # The summary, the pickle and the DB all describe the stored graph: drop what the
+    # The summary and the DB both describe the stored graph: drop what the
     # DB would not store (dangling and duplicate edges) before counting.
     stage("storage_prep")
     dangling, duplicates, externals = graph.normalize_for_storage()
@@ -580,12 +582,6 @@ def _build_into(
     adapter.bulk_load(graph)
     if not enrich:  # only enrichment asks the database again
         adapter.close()
-
-    # ── Serialize pickle for incremental builds (Phase 46) ──
-    pickle_path = output_dir / "graph.pickle"
-    _log("Serializing graph pickle...")
-    stage("serialize")
-    pickle_checksum = KnowledgeGraph.serialize(graph, symbol_table, pickle_path)
 
     # ── Search indexes (Phase 11) ──
     _log("Building text representations...")
@@ -727,10 +723,8 @@ def _build_into(
         fe_repo=frontend_root,
         graph_node_count=graph.node_count,
         graph_edge_count=graph.edge_count,
-        symbol_table=symbol_table,
         be_head=history.head,
     )
-    manifest_out.pickle_checksum = pickle_checksum
     manifest_out.path_filter = scan.fingerprint()
     manifest_out.languages_off = sorted(disabled)
     manifest_out.checkers, manifest_out.unanswered = checker.answered(graph), checker.unanswered(graph)
@@ -944,7 +938,7 @@ def backfill_features(docs_dir: str) -> None:
 
 
 @click.command()
-@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Graph to check (its graph.pickle is read)")
+@click.option("--db", default=DEFAULT_DB_PATH, show_default=True, help="Graph to check")
 @click.option("--baseline", default=None, help="Optional reference graph of the same commit (e.g. a full build)")
 @click.option("--repo", default=None, help="Optional repo root: File nodes must be tracked at its HEAD")
 @click.option("--tolerance", default=0.10, show_default=True, help="Count-band tolerance against --baseline")
@@ -969,14 +963,12 @@ def check(
         _fail("--strict needs --baseline.", "pass --baseline <graph.db of a full build of the same commit>", code=2)
 
     def _load(path: str) -> KnowledgeGraph:
-        pickle_path = graph_dir(path) / "graph.pickle"
-        if not pickle_path.exists():
-            _fail(f"{pickle_path} not found.", f"build the graph first: {how_to_build(path)}", code=2)
         try:
-            graph, _ = KnowledgeGraph.deserialize(pickle_path)
-        except UnreadableGraph as exc:
-            _fail(f"{pickle_path} cannot be read: {exc}.", f"build the graph again: {how_to_build(path)}", code=2)
-        return graph
+            return load_graph(resolve_graph(path))
+        except FileNotFoundError:
+            _fail(f"no graph at {resolve_graph(path)}.", f"build the graph first: {how_to_build(path)}", code=2)
+        except UnreadableDatabase as exc:
+            _fail(str(exc), code=2)
 
     graph = _load(db)
     base = _load(baseline) if baseline else None
@@ -1041,7 +1033,7 @@ def docs(
     writes nothing. `--dry-run` lists what would change; `--check` also exits 1 when something would.
     """
     from code_intel.agent.setup import leads_out
-    from code_intel.synthesis.module_docs import DocsOptions, LinkedFolder, generate_docs, load_graph
+    from code_intel.synthesis.module_docs import DocsOptions, LinkedFolder, generate_docs
 
     repo_path = Path(repo).resolve()
     # the graph that is typed can be of another repository: it is read there, and what is written goes where one stands
@@ -1053,16 +1045,13 @@ def docs(
         _fail(f"{out} is a link that leads out of the repository, to {out_dir}.", f"{again} --out {out_dir}, if you want the pages there")
     asked = Path(db) if db else repo_path / DEFAULT_DB_PATH
     db_path = up_to_date(asked)
-    if not (graph_dir(db_path) / "graph.pickle").exists():
-        _fail(f"no graph at {graph_dir(db_path) / 'graph.pickle'}.", f"build it first: {how_to_build(asked, repo_path)}")
+    if not db_path.exists():
+        _fail(f"no graph at {db_path}.", f"build it first: {how_to_build(asked, repo_path)}")
     opts = DocsOptions(
         include_tests=include_tests, git=not no_git, only=modules, frontend_root=Path(frontend).resolve() if frontend else None,
         dry_run=dry_run or check,
     )
-    try:
-        graph = load_graph(db_path)
-    except UnreadableGraph as exc:
-        _fail(f"{graph_dir(db_path) / 'graph.pickle'} cannot be read: {exc}.", f"build it again: {how_to_build(asked, repo_path)}")
+    graph = load_graph(db_path)
     try:
         result = generate_docs(graph, repo_path, out_dir, opts)
     except LinkedFolder as exc:

@@ -13,17 +13,18 @@ xfail: any drift that no known class explains fails immediately.
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 from code_intel.constants import EdgeType
-from code_intel.freshness.delta import StorageDelta, _stored_edges, compute_storage_delta, consume_normalized_delta, storage_fingerprint
-from code_intel.graph import KnowledgeGraph
+from code_intel.db import GraphStore
+from code_intel.freshness.delta import stale_records
+from code_intel.graph_diff import diff_graphs, load_graph
 from code_intel.tests.differential import Repo, StepResult, build, load, run_replay
+from code_intel.tests.graph_fixture import store
 from pipeline.invariants import check_invariants
 from search.text_repr import generate_body_representations, generate_text_representations
 
@@ -301,38 +302,12 @@ def test_search_index_layer2_matches_full(replay) -> None:
 
 
 # ---------------------------------------------------------------------------
-# The delta that is written in place of the whole graph, over the same builds
+# What an update writes in place of the whole graph, over the same builds
 # ---------------------------------------------------------------------------
 
 
-def _stored(graph: KnowledgeGraph) -> tuple[dict, dict]:
-    nodes = {n.id: copy.deepcopy(n) for n in graph.iter_nodes()}
-    edges = {k: copy.deepcopy(e) for k, e in _stored_edges(graph).items()}
-    return nodes, edges
-
-
-def _apply(base: tuple[dict, dict], delta: StorageDelta) -> tuple[dict, dict]:
-    """What a delta writer does to the base revision's rows."""
-    nodes, edges = dict(base[0]), dict(base[1])
-    for node_id in delta.nodes_delete:
-        del nodes[node_id]
-    for n in delta.nodes_upsert:
-        nodes[n.id] = n
-    for key in delta.edges_delete:
-        del edges[key]
-    for e in delta.edges_upsert:
-        edges[(e.source_id, e.target_id, e.type.value)] = e
-    return nodes, edges
-
-
-def _rows(stored: tuple[dict, dict]) -> tuple[dict, dict]:
-    nodes = {i: repr(n) for i, n in stored[0].items()}
-    edges = {k: (e.confidence, repr(e.metadata)) for k, e in stored[1].items()}
-    return nodes, edges
-
-
-def test_base_plus_delta_is_the_new_stored_graph_and_dirty_docs_are_exact(folder: Path, replay: list[StepResult]) -> None:
-    """From each commit's full build to the next one's. The graphs are read anew, as the delta may change them."""
+def test_the_rows_are_the_new_graph_and_the_stale_records_are_all_that_differ(folder: Path, replay: list[StepResult]) -> None:
+    """From each commit's full build to the next one's, written into a database that holds the earlier one."""
     git = Repo(folder / "repo").git
     git("checkout", "-q", f"{replay[0].sha}~1")
     build(folder / "repo", folder / "full_0" / "graph.db", incremental=False)
@@ -341,21 +316,18 @@ def test_base_plus_delta_is_the_new_stored_graph_and_dirty_docs_are_exact(folder
         name = replay[number - 1].name
         git("checkout", "-q", replay[number - 1].sha)
         base, new = (load(folder / f"full_{n}" / "graph.db") for n in (earlier, number))
-        changed = set(git("diff", "--name-only", "--no-renames", "HEAD~1", "HEAD").splitlines())
-        before = storage_fingerprint(base)
-        delta, after = compute_storage_delta(before, new, files_changed=changed, base_rev="r")
-        # A refresh owns the base fingerprint. Compare every field including row order
-        # and the search invalidation set before checking the patched rows below.
-        private = storage_fingerprint(base, normalized=True)
-        assert private == before, name
-        assert consume_normalized_delta(private, new, changed) == replace(delta, base_rev=None), name
-        assert not delta.full
-        assert _rows(_apply(_stored(base), delta)) == _rows(_stored(new)), name
-        assert after.nodes == storage_fingerprint(new).nodes and after.edges == storage_fingerprint(new).edges
-
-        # Search documents: regenerating only search_dirty (others kept from the base) == regenerating everything.
+        store(base, own := folder / f"rows_{number}" / "graph.db")
+        with GraphStore(own) as held:
+            held.init_db()
+            held.read()
+            rows = held.update(new)
+        stale = stale_records(new, rows, git("diff", "--name-only", "--no-renames", "HEAD~1", "HEAD").splitlines())
+        assert diff_graphs(load_graph(own), new, all_columns=True).identical, name
+        assert {n.id for n in rows.nodes} >= new.node_ids() - base.node_ids(), name
+        assert set(rows.nodes_gone) == base.node_ids() - new.node_ids(), name
+        # making only the stale records again (others kept from the base) == making all again
         for gen in (generate_text_representations, lambda g: generate_body_representations(g, {"": folder / "repo"})):
             old_docs, new_docs = gen(base), gen(new)
-            patched = {k: v for k, v in old_docs.items() if k not in delta.search_delete}
-            patched.update({k: new_docs[k] for k in delta.search_dirty if k in new_docs})
+            patched = {k: v for k, v in old_docs.items() if k not in rows.nodes_gone}
+            patched.update({k: new_docs[k] for k in stale if k in new_docs})
             assert patched == new_docs, (name, sorted(k for k in new_docs if patched.get(k) != new_docs[k])[:5])

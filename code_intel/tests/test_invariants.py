@@ -7,8 +7,8 @@ from click.testing import CliRunner
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from code_intel.tests.graph_fixture import store
 from pipeline.invariants import check_invariants, diff_layer1, layer2_report, search_ghosts, strict_violations
-from pipeline.symbol_table import SymbolTable
 
 
 def _get(graph: KnowledgeGraph, node_id: str) -> Node:
@@ -111,7 +111,7 @@ def test_check_command_exit_codes(tmp_path) -> None:
 
     good = tmp_path / "good"
     good.mkdir()
-    KnowledgeGraph.serialize(_shop_graph(), SymbolTable(), good / "graph.pickle")
+    store(_shop_graph(), good / "graph.db")
     res = CliRunner().invoke(cli, ["check", "--db", str(good / "graph.db")])
     assert res.exit_code == 0, res.output
     assert "0 violations" in res.output
@@ -120,7 +120,7 @@ def test_check_command_exit_codes(tmp_path) -> None:
     bad.mkdir()
     g = _shop_graph()
     g.add_node(Node(id="community:9:Community", name="empty", kind=NodeKind.COMMUNITY, file_path=""))
-    KnowledgeGraph.serialize(g, SymbolTable(), bad / "graph.pickle")
+    store(g, bad / "graph.db")
     res = CliRunner().invoke(cli, ["check", "--db", str(bad / "graph.db"), "--baseline", str(good / "graph.db")])
     assert res.exit_code == 1
     assert "community_has_member" in res.output
@@ -227,10 +227,10 @@ def test_check_strict_command(tmp_path) -> None:
     base, cand = tmp_path / "full", tmp_path / "inc"
     base.mkdir()
     cand.mkdir()
-    KnowledgeGraph.serialize(_shop_graph(), SymbolTable(), base / "graph.pickle")
+    store(_shop_graph(), base / "graph.db")
     g = _shop_graph()
     _get(g, "shop/cart.py:total:Function").parameters = "(cart)"
-    KnowledgeGraph.serialize(g, SymbolTable(), cand / "graph.pickle")
+    store(g, cand / "graph.db")
 
     lenient = CliRunner().invoke(cli, ["check", "--db", str(cand / "graph.db"), "--baseline", str(base / "graph.db")])
     assert lenient.exit_code == 0, lenient.output
