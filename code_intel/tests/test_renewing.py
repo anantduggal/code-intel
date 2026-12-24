@@ -60,7 +60,7 @@ def answer(m):
     given = params["arguments"]
     if name == "slow": time.sleep(given["s"])
     if name == "end" and given.get("who", WHO) == WHO:
-        time.sleep(given.get("s", 0))
+        while "when" in given and not os.path.exists(given["when"]): time.sleep(0.01)
         if given.get("half"): os.write(1, b'{{"jsonrpc": "2.0", "id": ')
         os._exit(7)
     say(id=m["id"], result={{"who": WHO, "pid": os.getpid(), "ready": ready, "name": name, "long": "x" * given.get("long", 0)}})
@@ -298,7 +298,7 @@ def test_a_new_program_that_has_answered_no_call_yet_can_still_give_way(installa
 @pytest.mark.parametrize("how", ["starts slowly", "hangs"])
 def test_the_old_server_dies_while_the_new_one_starts(installation: Installation, window: Window, how: str) -> None:
     before = len(installation.started())
-    asked = [window.call("end", who="A", s=60)]
+    asked = [window.call("end", who="A", when="never")]
     old = window.answer(window.ask("ping"))["pid"]
     installation.install("B", how)
     asked.append(window.call())
@@ -319,10 +319,14 @@ def test_a_program_that_is_installed_in_two_parts_gets_its_questions_when_it_is_
 
 
 @pytest.mark.parametrize("half", [False, True], ids=["before it answers", "in the middle of its answer"])
-def test_a_question_whose_server_dies_after_an_upgrade_goes_to_the_new_one(installation: Installation, window: Window, half: bool) -> None:
-    asked = window.call("end", who="A", s=1, half=half)
+def test_a_question_whose_server_dies_after_an_upgrade_goes_to_the_new_one(
+    installation: Installation, window: Window, tmp_path: Path, half: bool
+) -> None:
+    now = tmp_path / "now"
+    asked = window.call("end", who="A", when=str(now), half=half)
     installation.install("B")
     assert window.who() == "B" and asked not in window.answers
+    now.touch()
     assert window.answer(asked)["who"] == "B" and window.who() == "B"
 
 
