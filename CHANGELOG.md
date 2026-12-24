@@ -1223,6 +1223,10 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **An edit of `package.json`, `tsconfig.json` or `pnpm-workspace.yaml` no longer builds the whole graph.** An update looks up
+  where each TypeScript and JavaScript import leads by the new settings, and reads only the files again of which an import leads
+  elsewhere, and those that import them. A new version or a new dependency from outside moves none. Reviews do the same.
+  - Your next build builds the graph once in full.
 - **`impact` names the lines that may use it and that no link explains, and says "whole" only where nobody can be missing.** In the same call it
   searches your files for the name that you ask about and for the names whose users it lists. It names by file and line: a call like `thing.price()`,
   where nobody can say what `thing` is, or where it is an interface or a `Protocol` that your class fits; a line in settings, scripts or pages, such as
