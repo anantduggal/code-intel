@@ -23,7 +23,8 @@ from dataclasses import dataclass
 from code_intel.models import NodeKind
 from code_intel.review.checks import Context, is_test_path
 from code_intel.review.model import Evidence, Finding
-from code_intel.review.snapshot import Snapshot, git, tracked_at
+from code_intel.review.snapshot import Snapshot, tracked_at
+from code_intel.review.sources import read_text
 from pipeline.doc_paths import is_docs
 
 RULE = "repo-rule-unmet"
@@ -80,7 +81,7 @@ def rule_files(snap: Snapshot) -> list[RuleFile]:
     paths = tracked_at(repo, snap.sha) if repo is not None else snap.files
     out = []
     for path in sorted(p for p in paths if any(fnmatch.fnmatch(p.lower(), g) for g in RULE_FILES)):
-        text = str(git(repo, "show", f"{snap.sha}:{path}")) if repo is not None else "\n".join(snap.lines(path))
+        text = (read_text(repo, snap.sha, path) or "") if repo is not None else "\n".join(snap.lines(path))
         out.append(RuleFile(path, hashlib.sha256(text.encode()).hexdigest(), text))
     return out
 

@@ -68,10 +68,10 @@ def recent_fix_findings(ctx: Context, window_days: int = WINDOW_DAYS) -> list[Fi
     out: list[Finding] = []
     seen: set[str] = set()
     for sid, node, lines in rewritten_lines(ctx):
-        for r in why_of_lines(repo, ctx.base.sha, node.file_path, lines, unknown=ctx.unknown_authors):
+        for r in why_of_lines(ctx.ancestry(repo), node.file_path, lines, unknown=ctx.unknown_authors):
             if r.sha in seen or not is_code_fix(r):
                 continue
-            age_days = (now - _commit_time(repo, r.sha)) / 86400
+            age_days = (now - r.time) / 86400
             if age_days > window_days:
                 continue
             seen.add(r.sha)
