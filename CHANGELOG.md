@@ -638,6 +638,11 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **`code-intel review` without a range reviews all that a pull request of your branch would hold**: its commits since it left
+  the branch it goes to, and the staged, unstaged and new work. It used to see the uncommitted work alone, so after a commit
+  there was nothing to review; `code-intel review HEAD` still does that. It finds the other branch in git (what `gh pr create`
+  was told, the branch yours follows, the default branch of the remote), or you name it with `--base`; `prepush` finds it the
+  same way. What is compared is said before a model is asked, and in the first line of the output.
 - **A review by Claude shows two remarks as one when they report the same failure, and only then.** It asks twice, and showed two remarks as
   one that stood within two lines of each other, two different problems, too. Now the model that checks the remarks says which report the
   same failure with the same cause. The graver one keeps its words, and what the other says stands under it (`also`). On 24 reviews of open
