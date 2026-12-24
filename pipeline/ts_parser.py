@@ -592,9 +592,10 @@ def _given(call: Any) -> list[Any]:
 
 def _call_around(function: Any) -> Any:
     """The call that a function is written in, through those that wrap it: ``app.get`` for ``app.get("/x", checked((c) => ...))``. A method
-    wraps nothing, it runs what it gets on its object: ``log("rows", rows.map((row) => ...))``."""
+    wraps nothing, it runs what it gets on its object: ``log("rows", rows.map((row) => ...))``. Nor does a class that is made with it:
+    ``log("rows", new Set(map(rows, (row) => ...)))``."""
     call = function.parent.parent
-    while (around := call.parent).type == "arguments" and call.child_by_field_name("function").type == "identifier":
+    while (around := call.parent).type == "arguments" and call.type != "new_expression" and call.child_by_field_name("function").type == "identifier":
         call = around.parent
     return call
 
