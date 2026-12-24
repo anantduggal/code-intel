@@ -126,10 +126,10 @@ def graph_is_current(
     if manifest.read_files is None or (waits is None and manifest.looked_for.changed_folder() is not None):
         return False
     now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
-    if left is not None:
-        now = without_what_cannot_be_read(manifest.read_files, now, {"": repo_path}, left)
     if waits is not None and left is not None:
         now = without_what_is_left(manifest, now, waits, left)
+    if left is not None:
+        now = without_what_cannot_be_read(manifest, db_path.parent, now, {"": repo_path}, left)
     if not changed_sources(manifest.read_files, now).is_empty or not changed_beside(manifest.read_files, now).is_empty:
         return False
     # HEAD may have moved during the comparison, and a hit skips staging, where it would be noticed.
@@ -225,7 +225,7 @@ def _matching_workspace(root: Path, scan: ScanContext, candidates: Sequence[Path
             continue
         now = workspace_states(workspace, scans, manifest.looked_for, manifest.read_files)
         if left is not None and path == candidates[0]:
-            now = without_what_cannot_be_read(manifest.read_files, now, {repo.mount: repo.root for repo in workspace.repos}, left)
+            now = without_what_cannot_be_read(manifest, path, now, {repo.mount: repo.root for repo in workspace.repos}, left)
         if waits is not None and left is not None:
             without_what_is_left(manifest, now, frozenset(), left)
             return path
