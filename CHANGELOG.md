@@ -247,6 +247,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A test that a pull request's text names is looked for as pytest reads its name.** In `tests/test_cart.py::TestCart::test_total` the file, the
+  class and the test are each looked for in what stands before them, and `*` and `**/` stand for any letters and folders. Before, any test
+  of the last name in any file was enough, and for `test_go_*.py` the report said that a test `test_go_` is not in the repository.
 - **`code-intel review` and `code-intel pr` read two kinds of import as Python does.** A function that moved and is imported back only
   under `if TYPE_CHECKING:` is not there when the program runs: whoever imports it from the old file is reported now. And where
   a library's function takes the place of a project's own (`from json import dumps`), that import line is no longer reported as a
