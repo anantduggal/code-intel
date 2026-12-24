@@ -47,7 +47,7 @@ def node_info(adapter: Any, node_id: str) -> dict[str, Any]:
 
 def _slim(sym: dict[str, Any]) -> dict[str, Any]:
     out = {k: sym.get(k) for k in ("id", "name", "kind", "file_path", "start_line")}
-    for k in ("depth", "via"):
+    for k in ("depth", "via", "through"):
         if k in sym:
             out[k] = sym[k]
     # A test file's File node carries is_test=False; the path convention catches it.
@@ -132,6 +132,13 @@ def where_data(adapter: Any, name: str, limit: int = 25) -> dict[str, Any]:
                 {**params, "types": list(RUNS)},
             )
         )
+        # The few that an interface's method may run have more callers than those that name them.
+        may_run = adapter.query(
+            f"MATCH (n:CodeNode)-[r:CodeRelation]->(:CodeNode) WHERE {holds} AND n.kind = 'Method' AND r.type = 'IMPLEMENTS' "
+            "RETURN DISTINCT n.id",
+            params,
+        )
+        callers |= caller_counts(adapter, [r[0] for r in may_run])
         cands = [
             {"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4], "end_line": r[5],
              "is_test": bool(r[6]), "qualified_name": r[7] or ""}

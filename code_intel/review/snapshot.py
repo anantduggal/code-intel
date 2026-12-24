@@ -35,6 +35,7 @@ from code_intel.review.scratch import ScratchDir, stop_waits
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_listed, stored
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
+from pipeline import checker
 from pipeline.build_memory import build_collection_interval
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.repo_files import LookedFor, noted, noting_reads
@@ -72,8 +73,8 @@ def git(repo: Path, *args: str, check: bool = True, binary: bool = False, stdin:
         timeout: float = 120, ok: tuple[int, ...] = (0,), env: Mapping[str, str] | None = None) -> str | bytes:
     """Run git in *repo*; ``--`` guards are the caller's job for paths, refs are validated by rev-parse first. Text
     output replaces the bytes it cannot decode, as worktree reads do: a file in another encoding must not stop a
-    review. *ok*: the exit codes that are no failure."""
-    plain = [*PLAIN_SETTINGS.get(args[0], ()), args[0], *PLAIN_GIT.get(args[0], ())]
+    review. No hook of the repository runs: a diff of the open folder can start one. *ok*: the exit codes that are no failure."""
+    plain = ["-c", "core.hooksPath=/dev/null", *PLAIN_SETTINGS.get(args[0], ()), args[0], *PLAIN_GIT.get(args[0], ())]
     try:
         res = subprocess.run(["git", *plain, *args[1:]], cwd=repo, capture_output=True, check=False, text=not binary,
                              errors=None if binary else "replace", input=stdin, timeout=timeout, env=os.environ | dict(env) if env else None)
@@ -111,6 +112,39 @@ def tracked_at(repo: Path, sha: str) -> list[str]:
 #: ``git archive`` applies a repository's smudge filters. Git LFS's fetches each large file, and fails without the
 #: network or a login; a review reads source, so it takes LFS pointer files as they are stored.
 LFS_AS_STORED = ("-c", "filter.lfs.required=false", "-c", "filter.lfs.smudge=cat", "-c", "filter.lfs.process=")
+
+
+def open_tree(repo: Path, into: Path) -> str:
+    """The open folder as a tree of git's: every file as it stands, tracked or new, none that git ignores, and a link as a link. Of
+    a file whose changes the user hides from git (``git update-index --skip-worktree``, ``--assume-unchanged``), or that cannot be
+    read, it is what git holds. Nothing is written into the repository: git works on a copy of the index, and what it does not hold
+    yet goes to the folder *into*."""
+    into.mkdir(parents=True, exist_ok=True)
+    index, mine, held = (into.parent / f"{into.name}.index", *(_git_path(repo, name) for name in ("index", "objects")))
+    if mine.exists():
+        shutil.copy2(mine, index)  # with its time: git looks again at a file that changed in the same moment as the index
+    env = {"GIT_INDEX_FILE": str(index), "GIT_OBJECT_DIRECTORY": str(into), "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(held)}
+    # Git LFS keeps a copy of each file that it is given in the repository, and so does git the second file of a split index; a
+    # warning about line ends would end it
+    plain = ("-c", "filter.lfs.clean=cat", *LFS_AS_STORED, "-c", "core.safecrlf=false", "-c", "core.fsmonitor=false",
+             "-c", "core.splitIndex=false")
+
+    def ask(*args: str, stdin: str | None = None) -> str:
+        return str(git(repo, *plain, *args, stdin=stdin, env=env))
+
+    named = ask("diff-files", "--name-only", "--relative", "-z") + ask("ls-files", "--others", "--exclude-standard", "-z")
+    take = [f for f in dict.fromkeys(named.split("\0")) if f and not f.startswith(OWN_DIR) and _can_be_taken(repo / f)]
+    ask("update-index", "--add", "--remove", "--replace", "-z", "--stdin", stdin="".join(f"{f}\0" for f in take))
+    return ask("write-tree", "--missing-ok").strip()
+
+
+def _git_path(repo: Path, name: str) -> Path:
+    return (repo / str(git(repo, "rev-parse", "--git-path", name)).removesuffix("\n")).resolve()
+
+
+def _can_be_taken(file: Path) -> bool:
+    """A link, a file that can be read, or one that is gone. No folder: that is a repository of its own."""
+    return file.is_symlink() or not file.exists() or (file.is_file() and os.access(file, os.R_OK))
 
 
 def _inside(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
@@ -232,6 +266,8 @@ def _code_version() -> str:
         root = pkg / sub
         for p in sorted(root.rglob("*.py")) if root.is_dir() else [root] if root.is_file() else []:
             h.update(f"{p.relative_to(pkg).as_posix()}:".encode() + hashlib.sha256(p.read_bytes()).digest())
+    for said in checker.asked():  # what they say is in the graph
+        h.update(said.encode() + b"\0")
     return h.hexdigest()[:12]
 
 
@@ -439,6 +475,8 @@ def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path 
         return built
     source = seed or _nearest(repo, sha, cache_dir, version)
     graph, asked = _derive(repo, sha, root, files, source, log)
+    if graph.unanswered:  # the next review asks again
+        return graph, asked
     try:
         refuse_links(cache_dir.parent)
         cache_dir.mkdir(parents=True, exist_ok=True)

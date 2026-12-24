@@ -185,4 +185,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Run the tests with `uv run --extra dev p
 
 ## License
 
-MIT
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE): free for everyone except Anthropic. You can use code-intel with any agent you
+like, Claude Code included. What was published before this change stays under MIT.

@@ -1,11 +1,10 @@
 // The single data brain: the only module that talks to cypher(). Every view is laid out before it is returned.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { callTool, cypher, cypherAll, cypherForIds, cypherString } from "@/api/rpc";
-import { getRepoColor, lightenTowardWhite, regionsFor, stellarColor } from "@/lib/colors";
+import { colorForLabel, getRepoColor, lightenTowardWhite, regionsFor, stellarColor } from "@/lib/colors";
 import { computeLayout } from "@/lib/layout";
 import type {
   ChangesResult,
-  CommunityDeadCount,
   CommunitySummary,
   DeadStatus,
   DeadSymbol,
@@ -14,8 +13,10 @@ import type {
   GraphNode,
   GraphTotals,
   ImpactResult,
+  LookedAt,
   NodeConnection,
   NodeInfo,
+  OutsideGroups,
   SearchHit,
   TraceResult,
   View,
@@ -26,9 +27,11 @@ export const GALAXY_LIMIT = 6000;
 /**
  * Communities under 3 members are not drawn as stars: on django 9,287 of the 9,541 are singletons or pairs
  * (27% of members). As stars they would be 37x the 254 that carry structure, a speckle that hides it. Their
- * members stay reachable through search and the detail panel.
+ * members are drawn beside the stars (fetchOutside).
  */
 export const GALAXY_MIN_MEMBERS = 3;
+/** Nodes beside the stars, files among them: as many as get a name each. */
+export const OUTSIDE_ROOM = 80;
 export const GALAXY_EDGE_LIMIT = 5000;
 /**
  * A drill shows the hubs first and streams the rest: the first 300 (degree order) arrive in 0.7-1.2 s on django
@@ -146,8 +149,25 @@ export function communitySize(members: number): number {
   return 1.5 + 0.9 * Math.cbrt(members);
 }
 
+/**
+ * What no star holds, so that the first view shows all of the graph: each definition by name while they fit in
+ * OUTSIDE_ROOM, else their files, else folders. The server chooses (its `outside_groups` branch). With `inside`, the files
+ * of such a folder: what it opens to.
+ */
+export async function fetchOutside(inside: string[] = []): Promise<{ nodes: GraphNode[]; edges: GraphEdge[]; count: number; lookedAt?: LookedAt }> {
+  const found = await callTool<OutsideGroups>("outside_groups", { min_members: GALAXY_MIN_MEMBERS, room: OUTSIDE_ROOM, inside });
+  const degree = new Map<string, number>();
+  for (const e of found.edges) for (const id of [e.source, e.target]) degree.set(id, (degree.get(id) ?? 0) + (e.weight ?? 1));
+  const nodes = found.nodes.map((n): GraphNode => {
+    const holds = n.kind === "File" || n.kind === "Folder";
+    const node = { ...memberNode({ ...n, start_line: n.start_line ?? 0, degree: degree.get(n.id) ?? 0 }), named: true };
+    return holds ? { ...node, size: communitySize(n.count), color: colorForLabel(n.kind), memberCount: n.count, files: n.files.length ? n.files : undefined } : node;
+  });
+  return { nodes, edges: found.edges, count: found.count, lookedAt: found.looked_at ?? undefined };
+}
+
 export async function fetchGalaxy(): Promise<GraphData> {
-  const communities = await fetchCommunities();
+  const [communities, outside] = await Promise.all([fetchCommunities(), fetchOutside()]);
   const ids = new Set(communities.map((c) => c.id));
   const maxMembers = Math.max(2, ...communities.map((c) => c.memberCount));
   const nodes: GraphNode[] = communities.map((c) => ({
@@ -179,7 +199,9 @@ export async function fetchGalaxy(): Promise<GraphData> {
     if (e) e.weight = (e.weight ?? 0) + num(r.weight);
     else merged.set(key, { source: s, target: t, type: "LINKS", weight: num(r.weight) });
   }
-  return computeLayout({ nodes, edges: [...merged.values()], total_nodes: nodes.length });
+  const all = [...nodes, ...outside.nodes];
+  const data = computeLayout({ nodes: all, edges: [...merged.values(), ...outside.edges], total_nodes: all.length });
+  return { ...data, outside: { nodes: data.nodes.slice(nodes.length), count: outside.count }, lookedAt: outside.lookedAt };
 }
 
 export interface MemberPage {
@@ -415,45 +437,37 @@ const DEAD_FILTER =
   "n.kind IN ['Function', 'Class', 'Method'] AND n.metadata CONTAINS '\"dead_reason\"' AND (" +
   ["dead", "suspected", "deprecated"].map((s) => `n.metadata CONTAINS '"dead_status": "${s}"'`).join(" OR ") +
   ")";
-const IS_DEAD = `n.metadata CONTAINS '"dead_status": "dead"'`;
 
-let deadCountsPromise: Promise<CommunityDeadCount[]> | null = null;
+let deadPromise: Promise<DeadSymbol[]> | null = null;
 
-/** Confirmed / possibly dead members per community (for tinting the galaxy). */
-export function fetchDeadCounts(): Promise<CommunityDeadCount[]> {
-  if (!deadCountsPromise) {
-    deadCountsPromise = cypherAll<{ id: string; dead: number; flagged: number }>(
-      `MATCH (n:CodeNode)-${MEMBER_OF}->(c:CodeNode) WHERE ${DEAD_FILTER} ` +
-        `RETURN c.id AS id, sum(CASE WHEN ${IS_DEAD} THEN 1 ELSE 0 END) AS dead, count(n) AS flagged ORDER BY flagged DESC, id`,
-      GALAXY_LIMIT,
-    ).then((rows) => rows.map((r) => ({ id: r.id, dead: num(r.dead), possibly: num(r.flagged) - num(r.dead) })));
-    deadCountsPromise.catch(() => {
-      deadCountsPromise = null;
+/** Every definition that the build flagged as dead or possibly dead, whatever community it is in, or in none, with the reason. */
+export function fetchDead(): Promise<DeadSymbol[]> {
+  if (!deadPromise) {
+    deadPromise = cypherAll<{ id: string; name: string; kind: string; file_path: string; start_line: number | null; metadata: unknown; cid: string | null }>(
+      `MATCH (n:CodeNode) WHERE ${DEAD_FILTER} OPTIONAL MATCH (n)-${MEMBER_OF}->(c:CodeNode) ` +
+        "RETURN n.id AS id, n.name AS name, n.kind AS kind, n.file_path AS file_path, n.start_line AS start_line, " +
+        "n.metadata AS metadata, c.id AS cid ORDER BY file_path, start_line, id",
+      Infinity,
+    ).then((rows) =>
+      rows.map((r) => {
+        const m = parseMeta(r.metadata);
+        return {
+          id: r.id,
+          name: r.name,
+          kind: r.kind,
+          file_path: r.file_path,
+          start_line: r.start_line,
+          status: (m.dead_status as DeadStatus) ?? "suspected",
+          reason: String(m.dead_reason ?? ""),
+          communityId: r.cid,
+        };
+      }),
+    );
+    deadPromise.catch(() => {
+      deadPromise = null;
     });
   }
-  return deadCountsPromise;
-}
-
-/** Dead and possibly-dead members of one community, with the reason the build gave. */
-export async function fetchDeadMembers(communityId: string, limit = 1000): Promise<DeadSymbol[]> {
-  if (!COMMUNITY_ID_RE.test(communityId)) throw new Error(`Not a community id: ${communityId}`);
-  const rows = await cypher<{ id: string; name: string; kind: string; file_path: string; start_line: number | null; metadata: unknown }>(
-    `MATCH (n:CodeNode)-${MEMBER_OF}->(c:CodeNode {id: ${cypherString(communityId)}}) WHERE ${DEAD_FILTER} ` +
-      "RETURN n.id AS id, n.name AS name, n.kind AS kind, n.file_path AS file_path, n.start_line AS start_line, " +
-      `n.metadata AS metadata ORDER BY file_path, start_line LIMIT ${limit}`,
-  );
-  return rows.map((r) => {
-    const m = parseMeta(r.metadata);
-    return {
-      id: r.id,
-      name: r.name,
-      kind: r.kind,
-      file_path: r.file_path,
-      start_line: r.start_line,
-      status: (m.dead_status as DeadStatus) ?? "suspected",
-      reason: String(m.dead_reason ?? ""),
-    };
-  });
+  return deadPromise;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -512,7 +526,7 @@ export function useGraphData(view: View): GraphDataState {
 
   const reload = useCallback(() => {
     communitiesPromise = null;
-    deadCountsPromise = null;
+    deadPromise = null;
     totalsPromise = null;
     setNonce((n) => n + 1);
   }, []);

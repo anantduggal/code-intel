@@ -54,7 +54,7 @@ DEFINITION_KINDS = frozenset(
 SCOPE_KINDS = DEFINITION_KINDS - {NodeKind.CONSTANT}
 
 
-#: The confidence of a link that only may be: an override, one of several imports.
+#: The confidence of a link that only may be: an override, one of several imports or definitions of a name.
 MAY_RUN = 0.6
 
 #: ``resolution_tier`` of the CALLS edge from a class to the constructor that building it runs.
