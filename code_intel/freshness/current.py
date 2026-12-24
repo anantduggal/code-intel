@@ -5,6 +5,7 @@ undone) only needs CURRENT pointed at it again. Every question asks this first, 
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -16,12 +17,12 @@ from code_intel.repo_config import ConfigError
 from code_intel.workspace import Workspace
 from pipeline import checker
 from pipeline.file_state import FileState, is_source
-from pipeline.file_walker import suffix
 from pipeline.fingerprint import BuildManifest, _git_rev_parse, changed_beside, changed_sources, listed, source_states
 from pipeline.git_head import WorktreeStatus, worktree_status
 from pipeline.languages import load_plugins
+from pipeline.languages.of_file import suffix, with_ending
 from pipeline.repo_files import RepoReads
-from pipeline.scan import ScanContext, build_scan_context, repo_scan_context
+from pipeline.scan import ScanContext, Scanner, build_scan_context, repo_scan_context
 
 
 def inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tuple[str, ...] = ()) -> str:
@@ -57,17 +58,18 @@ def inputs_digest(scan: ScanContext, frontend_root: Path | None, no_language: tu
 def waited_for(manifest: BuildManifest) -> frozenset[str] | None:
     """What a question on this graph waits for: None for every change, where each language of the project says that its update is
     quick (``quick_update``). Else the endings of the files of those that say so."""
-    built = {suffix(path) for path, state in (manifest.read_files or {}).items() if is_source(state)}
+    built = {suffix(with_ending(path, state.language)) for path, state in (manifest.read_files or {}).items() if is_source(state)}
     plugins = load_plugins()
     if all(plugin.quick_update or built.isdisjoint(plugin.extensions) for plugin in plugins):
         return None
     return frozenset().union(*(plugin.extensions for plugin in plugins if plugin.quick_update))
 
 
-def waits_for(path: str, endings: frozenset[str], looked_for: RepoReads) -> bool:
-    """Whether a question waits for an edit of this source file, by :func:`waited_for`. A ``setup.py`` that decides links needs a build
+def waits_for(path: str, language: str, endings: frozenset[str], looked_for: RepoReads) -> bool:
+    """Whether a question waits for an edit of this source file, by :func:`waited_for`. ``language``: what the first line of one without
+    an ending names. A ``setup.py`` that decides links needs a build
     of the whole graph."""
-    return suffix(path) in endings and not looked_for.links.reads(path)
+    return suffix(with_ending(path, language)) in endings and not looked_for.links.reads(path)
 
 
 def without_what_is_left(
@@ -78,13 +80,13 @@ def without_what_is_left(
     stored, looked_for = manifest.read_files or {}, manifest.looked_for
 
     def waited(path: str, state: FileState) -> bool:
-        return is_source(state) and waits_for(path, waits, looked_for)
+        return is_source(state) and waits_for(path, state.language, waits, looked_for)
 
     sources = {ending for plugin in load_plugins() for ending in plugin.extensions}
     changed = changed_sources(stored, now), changed_beside(stored, now)
     for path in (path for files in changed for path in (*files.added, *files.modified, *files.removed)):
         state = now.get(path) or stored[path]
-        if not waited(path, state) and (suffix(path) in sources or looked_for.includes(path)):
+        if not waited(path, state) and (suffix(with_ending(path, state.language)) in sources or looked_for.includes(path)):
             left[path] = ""
     if (folder := looked_for.changed_folder()) is not None:
         left[folder] = ""
@@ -317,6 +319,13 @@ def read_of(manifest: BuildManifest, mounted: Mapping[str, Path]) -> dict[Path, 
     if manifest.read_files is None or sorted([*manifest.checkers, *manifest.silent]) != checker.asked():
         return None
     return {place(path, mounted): state for path, state in manifest.read_files.items()}
+
+
+def not_read(manifest: BuildManifest, mounted: Mapping[str, Path]) -> list[str]:
+    """The files without an ending that no build read: the first line of one can name a language after an edit."""
+    scanner, read = Scanner(), manifest.read_files or {}
+    names = ((mount, root, name) for mount, root in mounted.items() for name in scanner.files(root) if not suffix(name))
+    return [os.path.join(os.path.abspath(root), name) for mount, root, name in names if mount + name not in read]
 
 
 def matching_revision(

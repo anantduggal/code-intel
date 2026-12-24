@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 MAX_NOTES = 3  # design notes shown: the decisions that matter, not a second list of issues
 NEAR = 2  # lines: notes this close in one file are about one decision
-QUOTE_MIN = 8  # characters: a shorter quote would be found in almost any code
+QUOTE_MIN = 8  # characters: a shorter quote would be found in almost any code, so it must be the whole line cited
 QUOTE_WINDOW = 3  # lines either side of the cited line where the quote may sit
 _IN_CHANGE = ("changed line", "inside changed")  # the verifier's reasons for a place in the change itself
 _ID = re.compile(r"\[?((?:doc|caller|callee|test|result|history|fix):[^\]\s]+)\]?")
@@ -126,13 +126,14 @@ def _ungrounded(note: DesignNote, verifier: Verifier, ctx: Any) -> str:
 
 
 def _quoted(note: DesignNote, ctx: Any) -> bool:
-    """The note's quote is code within ``QUOTE_WINDOW`` lines of its line, at the head or at the base."""
+    """The note's quote is code within ``QUOTE_WINDOW`` lines of its line, at the head or at the base; one shorter than
+    ``QUOTE_MIN`` only as the whole line itself."""
     quote = _flat(note.text.strip().strip("`'\"").removeprefix("+").removeprefix("-"))
-    if len(quote) < QUOTE_MIN or note.line is None:
+    if not quote or note.line is None:
         return False
     for lines in (ctx.head.lines(note.path), ctx.base.lines(note.path)):
-        lo, hi = max(0, note.line - 1 - QUOTE_WINDOW), note.line + QUOTE_WINDOW
-        if quote in _flat(" ".join(lines[lo:hi])):
+        cited, near = lines[note.line - 1 : note.line], lines[max(0, note.line - 1 - QUOTE_WINDOW) : note.line + QUOTE_WINDOW]
+        if quote == _flat(" ".join(cited)) or (len(quote) >= QUOTE_MIN and quote in _flat(" ".join(near))):
             return True
     return False
 

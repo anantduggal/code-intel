@@ -1,0 +1,1 @@
+A file without an ending is read as the language of the program that its first line names (``#!/usr/bin/env python3``). It was left out.

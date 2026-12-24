@@ -139,6 +139,16 @@ def test_the_list_beside_the_quick_question_is_the_one_it_was_measured_with(shop
     assert "## something new" in codex.asked[-1] and said not in codex.asked[-1]
 
 
+def test_a_program_without_an_ending_that_calls_it_stands_in_that_list(shop, codex):
+    shop.write("bin/ship", "#!/usr/bin/env python3\nfrom shop.cart import total\n\nprint(total([]))\n")
+    shop.write("bin/count", "#!/bin/sh\necho total\n")
+    shop.commit("two programs")
+    shop.write("shop/cart.py", CART)
+    shop.commit("changed")
+    _run(shop, *QUICK)
+    assert "- bin/ship:4: print(total([]))" in codex.asked[0] and "- bin/count" not in codex.asked[0]
+
+
 def test_the_problems_stand_there_before_the_fixes_are_asked_for_and_the_fixes_below_them(shop, codex, monkeypatch):
     printed, emit = threading.Event(), command._emit
     monkeypatch.setattr(command, "_emit", lambda *a: (emit(*a), printed.set()))

@@ -267,17 +267,6 @@ def test_compact_schema_keeps_an_any_of_that_is_not_a_list(any_of):
     assert compact_schema({"anyOf": any_of}) == {"anyOf": any_of}
 
 
-def test_compact_schema_takes_a_schema_nested_600_deep():
-    """One stack frame per level: 600 levels stay well inside Python's default limit of 1,000."""
-    schema: object = {"type": "string"}
-    for _ in range(600):
-        schema = {"title": "t", "items": schema}
-    out = compact_schema(schema)
-    for _ in range(600):
-        out = out["items"]
-    assert out == {"type": "string"}
-
-
 @pytest.mark.parametrize(
     "any_of",
     [

@@ -161,7 +161,7 @@ def _candidates(snap: Snapshot, lowered: set[str]) -> list[tuple[str, str, list[
     matching only runs on the few files that can hold a site."""
     out = []
     for path in snap.files:
-        kind = file_type(path)
+        kind = "python" if snap.is_python(path) else file_type(path)
         lines = _text(snap, path) if kind else []
         low = "\n".join(lines).lower()
         if kind and any(k in low for k in lowered):
@@ -304,7 +304,7 @@ def _configured(uses: list[_Use], sites: dict[str, list[Site]]) -> list[_Use]:
 def _uses(snap: Snapshot, changed: dict[str, set[int]]) -> list[_Use]:
     out = []
     for path, lines in sorted(changed.items()):
-        if not path.endswith(".py"):
+        if not snap.is_python(path):
             continue
         for n in sorted(lines):
             text = snap.line(path, n)

@@ -92,6 +92,10 @@
   build again.
 
 ### Added
+- **A Python program without a file ending is in the graph.** A command such as `bin/ship` that begins with `#!/usr/bin/env python3` was left out: nobody called
+  its functions, and a review did not see an edit of it. Its first line now says what it is written in, also with `uv run --script`, `python3.12` or `pypy3`.
+  - A Python file that is loaded by its path is linked, with or without an ending: `runpy.run_path`, `SourceFileLoader` and
+    `spec_from_file_location`, where the text says the path. Tests of such a program are its callers now. Existing graphs are rebuilt once.
 - **`code-intel review --quick`: a review by Codex that shows the problems sooner.** The model wrote down every function that it
   walked through and a fix for each problem, and that was most of the wait. With `--quick` it walks them in its head and writes of
   each problem the place, one sentence, how severe it is, and the one other place that decides. It is asked twice at the same time,
@@ -323,6 +327,51 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: `callers` of a type names the macros whose body builds it or takes it apart.** Add a field to a struct that a `macro_rules!`
+  builds, and the compiler stops in the macro's body: that line is in the answer now. The name is looked up where the macro is used, as
+  rustc does, so of two types of one name the right one is meant.
+- **Rust: a name that both sides of a `|` in a pattern bind has its type.** In `Self::Default(route) | Self::Service(route) => route.call(req)`
+  the call had no link, so `callers` left it out.
+- **Rust: a call on what a generic type gives leads to the right type, also behind an `Arc` or a `Box`.** A `Handle<Order>` that derefs to a
+  `Registry<User>` was shown to give an `Order`, where it gives a `User`. And with `users: Arc<Registry<User>>` the call in
+  `users.first().unwrap().rename()` had no link, nor had one on `Arc::clone(&users)`.
+- **What a project sets and nobody can read is no longer taken for the default, in Vue, Svelte, SvelteKit and Nuxt.** `ref<Shop | Cart>(new Shop())` and `writable<any>(...)`
+  have the type that is written, not surely that of the first value, and in JavaScript a `ref` or a store may hold something else later. `$basket` of a store made by hand is what it
+  holds, not the store. Where `srcDir`, `kit.files` or an `alias` comes from the environment or another file, `~/shop` leads nowhere instead of to the default folder;
+  `resolve(__dirname, "src")` and constants of the file are read now. In a layer of Nuxt, `~` is the layer's own folder. Existing graphs are rebuilt once.
+- **In a fresh clone of a SvelteKit or Nuxt project, `$lib/shop` and `~/shop` lead to the file.** Both frameworks write what these names stand for into a
+  tsconfig that is not in git, so before the first start of the project such an import led nowhere, and what it calls was reported as dead. The rules of
+  the two are known now: `kit.files.lib` and `kit.alias`, `srcDir` and `alias`, and the layouts of Nuxt 3 and 4. Existing graphs are rebuilt once.
+- **A value that Vue or Svelte keeps for a component has its type.** After `const shop = ref(new Shop())` or `let shop = $state(new Shop())`, `shop.value.save()` in the script
+  and `@click="shop.save()"` in the markup lead to `Shop.save`. The same goes for `reactive`, `computed`, `defineProps`, `$derived` and the stores of Svelte
+  (`$items`). Existing graphs are rebuilt once.
+- **`code-intel dead` no longer names the functions of a MkDocs hook file.** MkDocs calls `on_config`, `on_page_markdown` and the
+  other events of the files that `hooks:` in `mkdocs.yml` lists; no code does, so they were listed as confirmed dead, and a site whose
+  hooks are deleted builds without what they add. A function there that is no event is still listed, and so is one in a file that no
+  settings name.
+- **An agent window that is open goes on with the new code-intel after an upgrade**, on macOS and Linux. Until now its server kept the old program: each
+  question was answered with "The graph ... cannot be loaded", or took longer, or knew nothing of what the upgrade brought, until `/mcp` or a new window.
+  The process that the client starts now keeps only the connection, and starts the new server behind it. A window that is open while this version is installed
+  still needs `/mcp` once.
+- **What the build noted of a test file is read once to say which tests to run**, not anew for each of its tests that has a decorator.
+- **`code-intel dead` no longer names the function that starts a Python extension module, nor a native method of a Java class.** Python
+  finds `PyInit_fast` by its name in the built module, and Java finds `Java_shop_Cart_total` and `JNI_OnLoad` in the library, so no
+  C or C++ code calls them, and they were listed as confirmed dead. Without them the import fails, or the call from Java. A `static` function
+  with such a name is still listed: nothing outside its file can find it.
+- **Files of other languages are not read as Python any more to find pytest fixtures.** In a project with Python and Rust, each Rust file with an
+  attribute such as `#[inline]` whose name also stands in front of a `=` was given to Python's parser.
+- **The graphs that `code-intel review` keeps in a project no longer pile up.** Each commit that it looked at left one in `.code-intel/review-cache`, 30 MB for
+  code-intel itself and up to 280 MB in a large project, and nothing ever deleted one. The six that were used last stay now, whatever version of code-intel
+  wrote them, and what a review left that was killed while it wrote goes as well.
+- `code-intel review --docs-context` dropped a design note whose quoted line has fewer than 8 characters, such as `raise`,
+  also when it was the whole line that the note cites.
+- **`callers` and `sites` answer at once in a project that holds a bundle.** A minified library or a data table is one line of up to 2 MB. For each
+  place of the name on it the line was read again: in a project with a copy of `html2canvas.min.js`, one line of 196,623 characters, a question for
+  a short name took seconds, and before this release `sites` did not come back. Now a line is read once. The answers are the same as before.
+- **A build with a Python file that no Python can read is as fast as before.** Such a file, a template or a linter's test data, was parsed about
+  125 times instead of once; a project with many of them took seven times as long to build.
+- For contributors: a test of clones made without their files or trees no longer fails now and then on a fast machine. Its second form could be
+  answered from the graph of the first.
 - **The docs say for which languages a constant's page shows who sets it: Go.** They said it of Python, too, where the page of a constant
   shows the files that import it.
 - **`callers` and `impact` of a Go package variable name who sets it.** Asked about `Default`, both left out a function that only does
@@ -1100,6 +1149,18 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The tests of a pull request run on five machines at once.** One job divides the test files by the seconds that they took in an
+  earlier run, and the check that a merge asks for is green only when every file ran in one part, once. Nothing changes in how
+  code-intel behaves.
+- 46 tests of an update of TypeScript, each with a repository of its own, are six: the cases stand side by side, each in a folder
+  of its own.
+- A build of a Go project does less work to read the modules that it uses: a file of theirs was parsed again when any file of its package
+  might name a type as Go names one of its own, and finding the bodies of functions, which are left out, tried each letter by itself.
+- A build of a Go project works out what a type is made of, which package a name belongs to and whether a type is an interface once, not
+  at every place that asks. The graph is the same.
+- **A Python project builds faster.** For each call on a name the build walked every statement above it to see whether the name was bound again,
+  also where no `isinstance` test stood there. It now looks for the test first. Whole builds took about a quarter less processor time in a
+  project of 1,379 files; the graph is the same.
 - A review through the `claude` CLI no longer pays extra to keep its prompts in a cache. Each call wrote its prompt to one, though most calls
   have one turn and no later call has the same prompt: with an API key at 1.25 times the input price, with a claude.ai login at twice.
 - **A question never goes to the net.** In a clone made without its files or trees (`git clone --filter`), git fetches what it has not

@@ -17,6 +17,7 @@ from tree_sitter import Language, Parser
 
 from pipeline.languages import go, rust
 from pipeline.languages.engine import Grammar
+from pipeline.languages.of_file import as_text_says
 from pipeline.ts_parser import _TS_EXTENSIONS, _TS_GRAMMAR_EXTENSIONS, TS_LANGUAGE, TSX_LANGUAGE
 
 _PYTHON = Language(tree_sitter_python.language())
@@ -60,7 +61,7 @@ class FieldLines:
 
 def field_lines(path: str, source: bytes) -> FieldLines | None:
     """The fields of every class of the file; None for a language not read here, or a file its grammar cannot read whole."""
-    language = _language(PurePosixPath(path).suffix)
+    language = _language(PurePosixPath(as_text_says(path, source)).suffix)
     if language is None:
         return None
     root = Parser(language).parse(source).root_node

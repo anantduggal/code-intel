@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import subprocess
 import sys
 from collections.abc import Callable
@@ -11,7 +12,7 @@ import pytest
 from code_intel.constants import EdgeType
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, run_replay
-from code_intel.tests.graph_fixture import build_python_graph
+from code_intel.tests.graph_fixture import build_graph, build_python_graph
 from pipeline import py_fixtures
 from pipeline.py_fixtures import FIXTURE
 
@@ -140,6 +141,22 @@ def test_a_file_is_not_parsed_for_a_decorator_that_it_does_not_set(tmp_path, mon
     graph = build_python_graph(tmp_path, {"shop.py": SHOP, "box.py": size, "test_it.py": code})
     assert _calls(graph) == ONE
     assert size.encode() not in parsed and code.encode() in parsed
+
+
+def test_no_file_of_another_language_is_read_for_a_fixture(tmp_path, monkeypatch):
+    """An attribute of Rust is a decorator in the graph, and a file with ``#[inline]`` and ``inline = 1`` was parsed as Python."""
+    pytest.importorskip("tree_sitter_rust")
+    read: list[str] = []
+    real = ast.parse
+    monkeypatch.setattr(ast, "parse", lambda source, *more, **options: read.append(str(source)) or real(source, *more, **options))
+    others = {
+        "Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": "#[inline]\npub fn size() -> i32 {\n    let inline = 1;\n    inline\n}\n",
+        "web/cart.ts": "const logged = make()\n\nexport class Cart {\n  @logged()\n  total(): number {\n    return 1\n  }\n}\n",
+    }
+    graph = build_graph(tmp_path, {"shop.py": SHOP, "test_shop.py": CART + TEST, **others})
+    assert any(node.decorators for node in graph.iter_nodes() if node.file_path.endswith(".rs"))
+    assert not [text for text in read if "pub fn" in text or "export class" in text]
 
 
 def test_a_build_says_nothing_of_the_escapes_in_a_test(tmp_path, recwarn):

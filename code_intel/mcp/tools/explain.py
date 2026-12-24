@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from code_intel.constants import RUNS, EdgeType, NodeKind
+from code_intel.constants import DEFINITION_KINDS, RUNS, EdgeType, NodeKind
 from code_intel.mcp.code import cut
 from code_intel.mcp.surface import in_json
 from code_intel.mcp.tools.impact import places_between
@@ -115,6 +115,12 @@ class _Topic:
     more: list[str] = field(default_factory=list)  # functions that speak of them, too, after the first ones
 
 
+def _is_of_code(entry: SymbolEntry, parsed: frozenset[str]) -> bool:
+    """A file without an ending that defines something is a program: no other one is read for what it defines."""
+    ending = suffix(entry.file_path)
+    return ending in parsed or (not ending and entry.kind in DEFINITION_KINDS)
+
+
 @dataclass(frozen=True)
 class _Files:
     """The files as an answer may show them. The text of a line stands in it when the build reads the file as code or the project tells of
@@ -142,7 +148,7 @@ class _Files:
         parsed = all_extensions()
         return cls(
             source,
-            frozenset(entry.file_path for entry in symbols.entries.values() if suffix(entry.file_path) in parsed),
+            frozenset(entry.file_path for entry in symbols.entries.values() if _is_of_code(entry, parsed)),
             docs,
             frozenset(hidden),
             frozenset(untold),

@@ -192,7 +192,7 @@ def _spreads(call: ast.Call) -> bool:
 
 def required_changes(ctx: Context, base: _Side, head: _Side) -> Iterator[RequiredChange]:
     """Each data model, in a file the change edits, whose ``__init__`` requires a parameter it did not before."""
-    for path in sorted(p for p in ctx.added_by_file if p.endswith(".py")):
+    for path in sorted(p for p in ctx.added_by_file if ctx.head.is_python(p)):
         old = _base_path(ctx, path)
         for qual, after in head.models(path).items():
             before = base.model(old, qual) if old else None
@@ -417,7 +417,7 @@ def django_findings(ctx: Context, base: _Side, head: _Side) -> list[Finding]:
     """A NOT NULL column with no default that a change adds to an existing model (or a column that stops allowing
     null, or loses its default), in an app that keeps migrations, with no migration in the change naming it."""
     bd, hd = _Django(base), _Django(head)
-    paths = sorted(p for p in ctx.added_by_file if p.endswith(".py") and _keeps_migrations(ctx, p))
+    paths = sorted(p for p in ctx.added_by_file if ctx.head.is_python(p) and _keeps_migrations(ctx, p))
     return [f for path in paths for f in _django_file(ctx, bd, hd, path)]
 
 

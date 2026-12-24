@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 from code_intel.review.contract_changes import own_nodes
 from code_intel.review.model import Evidence, Finding
 from code_intel.review.python_sites import Function, Sources
+from pipeline.languages.of_file import is_python
 
 if TYPE_CHECKING:
     from code_intel.review.checks import Context
@@ -569,7 +570,7 @@ def check_read_write_race(ctx: Context) -> list[Finding]:
     out: list[Finding] = []
     for sid in sorted(ctx.modified_ids | ctx.added_ids):
         node = ctx.hix.symbols.get(sid)
-        if not node or not node.file_path.endswith(".py") or ctx.hix.is_test(node):
+        if not node or not is_python(node) or ctx.hix.is_test(node):
             continue
         src = sources.get(node.file_path)
         fn = src.function(node) if src else None

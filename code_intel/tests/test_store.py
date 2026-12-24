@@ -20,8 +20,8 @@ from code_intel.db import SYMBOL_COLUMNS, GraphStore, UnreadableDatabase, among,
 from code_intel.freshness.delta import compute_storage_delta, storage_fingerprint
 from code_intel.freshness.revisions import RevisionStore, resolve_graph
 from code_intel.graph import KnowledgeGraph
-from code_intel.mcp.server import cli as stdio_server
 from code_intel.mcp.serving import ServingGraph
+from code_intel.mcp.stdio_server import cli as stdio_server
 from code_intel.models import Edge, Node
 from code_intel.tests.graph_fixture import write_repo
 

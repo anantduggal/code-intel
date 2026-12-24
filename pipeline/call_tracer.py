@@ -43,6 +43,8 @@ from pipeline.checker import TIER as CHECKER
 from pipeline.checker import Answers, Declaration, Span, symbol_at
 from pipeline.class_scope import class_in_scope, names_in_full
 from pipeline.import_resolver import ModuleFiles, loaders, waits_for
+from pipeline.languages.of_file import is_python, is_written_in
+from pipeline.loads_by_path import link_loads
 from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
@@ -186,7 +188,7 @@ def trace_calls(
     symbol = symbol_at(graph, classes._source) if answers is not None else None
     for file_node in graph.iter_nodes():
         path = file_node.file_path
-        if file_node.kind != NodeKind.FILE or not path.endswith(".py"):
+        if file_node.kind != NodeKind.FILE or not is_python(file_node):
             continue
         if changed_files is not None and path not in changed_files:
             continue
@@ -288,6 +290,7 @@ def trace_calls(
     if too_deep:
         logger.warning("Call tracing: %d file(s) nested too deeply to walk were left without calls", too_deep)
 
+    link_loads(graph, repo_path, changed_files, classes.fixture)
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
     inits = _add_constructor_inits(graph, classes)
 
@@ -324,7 +327,7 @@ class _FieldUses:
         self._graph, self._classes = graph, classes
         held = defaultdict[str, dict[int, str]](dict)
         for node in graph.iter_nodes():
-            if node.kind == NodeKind.CLASS and node.file_path.endswith(".py") and node.start_line and (files is None or node.file_path in files):
+            if node.kind == NodeKind.CLASS and is_python(node) and node.start_line and (files is None or node.file_path in files):
                 held[node.file_path][node.start_line] = node.id
         asked = files if files is not None else held.keys()
         named = (each for path in sorted(held) for each in declared_in(path, held[path], classes._defs(path)))
@@ -333,7 +336,7 @@ class _FieldUses:
         Fields(graph, classes._lineage, asked).declare(declared, self._links)
         self._links.into(graph)
         for node in graph.iter_nodes():
-            if node.kind == NodeKind.FIELD and node.file_path.endswith(".py"):
+            if node.kind == NodeKind.FIELD and is_python(node):
                 classes.fields[(node.metadata or {})["owner"], node.name] = node.id
         self._names = {name for _, name in classes.fields}
         self._links, self._seen = FieldLinks(), dict[tuple[object, ...], list[tuple[str, bool]]]()
@@ -821,11 +824,11 @@ def _add_override_dispatch(
     return len(added)
 
 
-def is_derived_again(edge: Edge) -> bool:
-    """Whether every update drops the link and derives it again for the whole graph (:func:`_add_override_dispatch`), so that the file it
-    starts in need not be read for it. Only a link to a method: a function can also name a class or a function bare (:func:`_resolve_tier4`),
+def is_derived_again(edge: Edge, source: Node) -> bool:
+    """Whether every update drops the link and derives it again for the whole graph (:func:`_add_override_dispatch`), so that the file of its
+    ``source`` need not be read for it. Only a link to a method: a function can also name a class or a function bare (:func:`_resolve_tier4`),
     storage keeps the stronger of the two links, and only reading the file brings the weaker one back."""
-    ours = edge.source_id.split(":", 1)[0].endswith(tuple(PYTHON_EXTENSIONS))
+    ours = is_written_in(source, "python", PYTHON_EXTENSIONS)
     return ours and (edge.metadata or {}).get("resolution_tier") == _DISPATCH_TIER and edge.target_id.endswith(f":{NodeKind.METHOD}")
 
 
@@ -1272,7 +1275,8 @@ def _build_name_to_nodes_index(
     another def from outside it: click's termui ``_getchar(echo)`` (a module
     global) was name-matched to ``CliRunner.isolation._getchar``, the repo's only
     *def* of that name, once nested defs became nodes (Jedi: DISAGREE). Nor can a Python call reach another
-    language's definition: a builtin ``TimeoutError(...)`` is not the TS ``class TimeoutError``.
+    language's definition: a builtin ``TimeoutError(...)`` is not the TS ``class TimeoutError``. Nor one in a program without an
+    ending, which no import can name.
     """
     index: dict[str, list[Node]] = {}
     for node in graph.iter_nodes():
@@ -4005,6 +4009,10 @@ class _ClassResolver:
                     if fixture is not None:
                         yield Edge(node.id, fixture.id, EdgeType.CALLS, 1.0 if always and not unsure else MAY_RUN, _fixture_call(node))
 
+    def fixture(self, function: str, name: str) -> Node | None:
+        """The fixture that pytest gives a function, by its id, as the parameter of that name."""
+        return self._fixture(("fixture", f"{name}|{function}"))
+
     def _fixture(self, hint: tuple[str, str]) -> Node | None:
         name, _, asking = hint[1].partition("|")
         node = self.graph.get_node(asking)
@@ -5715,18 +5723,27 @@ def _earlier_guard(block: SyntaxNode, child: SyntaxNode, expr: bytes) -> tuple[s
             break
         before.append(stmt)
     excluded: list[str] = []
+    between: list[SyntaxNode] = []  # not looked at yet: a long statement is walked only where a test of expr stands before it
     rebound = False
+
+    def is_rebound() -> bool:
+        nonlocal rebound
+        while between and not rebound:
+            stmt = between.pop()
+            rebound = any(_rebinds(stmt, name) for name in (expr, expr.split(b".", 1)[0]))
+        return rebound
+
     for stmt in reversed(before):
-        rebound = rebound or any(_rebinds(stmt, name) for name in (expr, expr.split(b".", 1)[0]))
+        between.append(stmt)
         if stmt.type == "assert_statement" and (tested := _isinstance_classes(stmt.named_children[0], expr)):
-            return _NO_TYPE if rebound else _all_but(tested, excluded)
-        if stmt.type == "if_statement" and not rebound and _leaves(stmt):
+            return _NO_TYPE if is_rebound() else _all_but(tested, excluded)
+        if stmt.type == "if_statement" and _leaves(stmt):
             condition = _unparenthesized(stmt.child_by_field_name("condition"))
             if condition is not None and condition.type == "not_operator":
-                if tested := _isinstance_classes(condition.child_by_field_name("argument"), expr):
+                if (tested := _isinstance_classes(condition.child_by_field_name("argument"), expr)) and not is_rebound():
                     return _all_but(tested, excluded)
-            else:
-                excluded += _isinstance_classes(condition, expr)
+            elif (tested := _isinstance_classes(condition, expr)) and not is_rebound():
+                excluded += tested
     return _without(excluded) if excluded else None
 
 

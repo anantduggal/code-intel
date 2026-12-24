@@ -9,6 +9,7 @@ from code_intel.constants import NodeKind
 from pipeline.frameworks.base import AliveBase, AliveFunctions, BaseFrameworkPlugin
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.pyindex import py_index
+from pipeline.languages.of_file import is_python
 
 
 class PythonCorePlugin(BaseFrameworkPlugin):
@@ -179,7 +180,7 @@ class TestRunnerPlugin(BaseFrameworkPlugin):
     def alive(self, ctx: FrameworkCtx) -> dict[str, str]:
         roots = super().alive(ctx)
         for node in ctx.symbols():
-            if not node.file_path.endswith(".py"):
+            if not is_python(node):
                 continue
             base = node.file_path.rsplit("/", 1)[-1]
             if not (base.startswith("test_") or base.endswith("_test.py") or base == "conftest.py"):

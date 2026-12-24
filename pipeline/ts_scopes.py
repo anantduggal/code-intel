@@ -66,6 +66,7 @@ NO_CALLS = frozenset(
     }
 )
 
+_IN_A_PATH = re.compile(r"[^\s:#.\\]+\Z")  # a name that can stand in ``Outer.inner``
 # The parts of a statement or expression that run whenever it does; its other parts may not. (``do`` runs its body at least once.)
 _RUNS_ANYWAY = {
     "if_statement": ("condition",),
@@ -81,9 +82,6 @@ _MAY_STOP = frozenset({"&&", "||", "??", "&&=", "||=", "??="})  # the right side
 
 def _text(node: Node | None) -> str:
     return (node.text or b"").decode("utf-8", errors="replace") if node is not None else ""
-
-
-_IN_A_PATH = re.compile(r"[^\s:#.\\]+\Z")  # a name that can stand in ``Outer.inner``
 
 
 def member_key(name: Node | None) -> str:
