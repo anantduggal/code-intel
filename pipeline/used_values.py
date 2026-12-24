@@ -54,16 +54,16 @@ TIER = USED_ON_VALUE
 # -- what a file says
 
 
-def open_values(calls: list[RawCall], linked: list[RawCall], unlinked: list[RawCall], classes: _ClassResolver) -> list[list[Any]]:
+#: ``x.colour``, whatever is done with it.
+_ON_A_VALUE = Query(PY_LANGUAGE, "(attribute object: [(identifier) (attribute)] @value attribute: (identifier) @name)")
+
+
+def open_values(linked: list[RawCall], unlinked: list[RawCall], classes: _ClassResolver) -> list[list[Any]]:
     """The values of one file on which a call has no link, and that a parameter without a type brings, for :data:`OPEN_VALUES`. Where
     another call on the same value is linked, or known to lead outside, somebody knows what the value is: nothing is left to guess."""
-    asked = [call for call in unlinked if _value(call) is not None and not call.as_value and not call.as_read]
+    asked = [call for call in unlinked if _value(call) is not None and not call.as_value]
     if not asked:
         return []
-    used: dict[tuple[str, str], set[str]] = {}
-    for call in calls:
-        if (value := _value(call)) is not None:
-            used.setdefault(value, set()).add(call.call_name)
     held: dict[tuple[str, str], list[RawCall]] = {}
     origins = _Origins(classes)
     for call in asked:
@@ -77,11 +77,12 @@ def open_values(calls: list[RawCall], linked: list[RawCall], unlinked: list[RawC
         return any(_is_in(where, owner) for owner in owners.get(name, ()))
 
     known = {origins.of(call) for call in linked if (value := _value(call)) is not None and can_be_held(*value)}
+    used_in = functools.cache(lambda owner: _used_in(owner, classes))
     found = []
     for (owner, name), open_calls in held.items():
         if (owner, name) in known:
             continue
-        names = {n for (where, value), all_ in used.items() if value == name and _is_in(where, owner) for n in all_}
+        names = used_in(owner).get(name, set()) | {call.call_name for call in open_calls}
         shapes = [_shape(call, classes) for call in open_calls]
         if all(shape is not None for shape in shapes):
             rows = [
@@ -90,6 +91,17 @@ def open_values(calls: list[RawCall], linked: list[RawCall], unlinked: list[RawC
                 if shape is not None
             ]
             found.append([sorted(names), rows])
+    return found
+
+
+def _used_in(owner: str, classes: _ClassResolver) -> dict[str, set[str]]:
+    """What the source of a function or a class reads, sets or calls on each name, and on each ``self.x``. The call tracer does not say it: it
+    leaves out what nothing of the repository is called."""
+    node = classes.graph.get_node(owner)
+    statement = classes.statement(node) if node is not None else None
+    found: dict[str, set[str]] = {}
+    for _, parts in QueryCursor(_ON_A_VALUE).matches(statement) if statement is not None else ():
+        found.setdefault(_text(parts["value"][0]), set()).add(_text(parts["name"][0]))
     return found
 
 

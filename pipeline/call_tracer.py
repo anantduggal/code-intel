@@ -289,7 +289,7 @@ def trace_calls(
             kept[_OPEN_SELF_CALLS] = [[*who, made] for who, made in open_calls.items()]
         if made_unless:
             kept[_MADE_UNLESS] = made_unless
-        if values := open_values(calls, linked, unlinked, classes):
+        if values := open_values(linked, unlinked, classes):
             kept[OPEN_VALUES] = values
         if file_node.metadata or kept:
             file_node.metadata = kept

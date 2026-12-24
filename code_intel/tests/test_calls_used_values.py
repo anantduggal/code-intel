@@ -390,3 +390,32 @@ def test_a_reviewer_is_told_that_such_a_call_only_may_be_one(git_repo):
     text = pack_context(report, report.context)
     assert "caller: pay.py:2 in pay, which may call it" in text and "caller: sure.py:5 in sure" in text
     assert [c.callers for c in report.changed if c.name == "total"] == [1]
+
+
+#: ``colour`` is a name that nothing of the repository has.
+OTHERS = {
+    "read": "print(x.colour)",
+    "read alone": "x.colour",
+    "called": "x.colour()",
+    "set": "x.colour = 3",
+    "set and read": "x.colour += 3",
+    "deleted": "del x.colour",
+    "read through": "x.colour.red.dark()",
+    "in a text": "print(f'{x.colour}')",
+    "in a comprehension": "print([x.colour for _ in 'ab'])",
+    "in an annotation": "y: x.colour = 1",
+    "entered": "with x.colour as c: ...",
+    "set by a loop": "for x.colour in 'ab': ...",
+    "in a function inside": "def inner(): return x.colour",
+}
+
+
+def test_what_no_class_has_rules_each_class_out_however_it_is_used(tmp_path) -> None:
+    """No class of the repository has a ``colour``, so none can stand there, and what the tracer keeps of the uses makes no difference."""
+    ways = {how: f"def pay(x):\n    {code}\n    return x.total(1)\n" for how, code in OTHERS.items()}
+    ways["on a field"] = (
+        "class Desk:\n    def __init__(self, x):\n        self.x = x\n\n    def pay(self):\n        return self.x.total(1)\n\n    def see(self):\n        return self.x.colour\n"
+    )
+    ways["not used"] = "def pay(x):\n    return x.total(1)\n"
+    found = _built(tmp_path, ways)
+    assert {how for how, links in found.items() if links} == {"not used"}
