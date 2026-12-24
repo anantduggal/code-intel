@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
 from code_intel.db import GraphStore, UnreadableDatabase
-from code_intel.freshness.current import graph_is_current, waited_for, without_what_is_left
+from code_intel.freshness.current import compare, waited_for, without_what_is_left
 from code_intel.freshness.delta import RowChanges, stale_records
 from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts
 from code_intel.graph import KnowledgeGraph
@@ -37,7 +37,7 @@ from pipeline.community import detect_communities
 from pipeline.coupling import BuildHistory, detect_coupling
 from pipeline.dead_code import detect_dead_code
 from pipeline.entry_points import ROUTE_NODE_KINDS, detect_entry_points
-from pipeline.file_state import MIXED, is_source
+from pipeline.file_state import MIXED, FileState, is_source
 from pipeline.file_walker import walk_repo
 from pipeline.fingerprint import (
     BuildManifest,
@@ -211,7 +211,8 @@ def refresh(
     if manifest.inputs_digest != digest:
         for_a_question = False  # it waits for a graph of other settings, which is to have every edit
     left: dict[str, str] | None = {} if for_a_question else None
-    if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None, left=left):
+    seen = compare(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None, left=left)
+    if seen.current:
         log("Nothing changed since the last build (same commit, inputs and files) -- graph kept")
         no_op()  # --profile reports mode "noop": no stage after read_cache ran
         log("Incremental build complete")
@@ -224,7 +225,7 @@ def refresh(
     if isinstance(work, Fallback):
         return work
     with closing(work.store):
-        changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths, history, for_a_question=for_a_question)
+        changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths, history, seen.now, for_a_question=for_a_question)
         if isinstance(changes, Fallback):
             return changes
         if work.graph.unanswered:
@@ -356,10 +357,11 @@ def _find_changes(
     log: Log,
     ts_real_paths: bool = False,
     history: BuildHistory | None = None,
+    now: Mapping[str, FileState] | None = None,
     *,
     for_a_question: bool = False,
 ) -> _Changes | Fallback:
-    """Source files that differ from what the stored build read, committed or not."""
+    """Source files that differ from what the stored build read, committed or not. ``now``: what is on the disk, where it is known."""
     stage("find_changes")
     manifest = work.manifest
     if manifest.read_files is None:
@@ -367,7 +369,9 @@ def _find_changes(
     waits, left = waited_for(manifest) if for_a_question else None, dict[str, str]()
     if waits is None and (folder := manifest.looked_for.changed_folder()):
         return Fallback(f"{folder} came, went or changed, and types are read there")
-    now = noted().at_start = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
+    if now is None:
+        now = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
+    noted().at_start = now
     if waits is not None:
         now = without_what_is_left(manifest, now, waits, left)
     now = as_read_here(now)

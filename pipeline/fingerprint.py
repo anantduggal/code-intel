@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pipeline
-from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, FileState, as_known, as_read, aside, file_state, is_source, was_read
+from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, FileState, as_known, as_read, aside, file_state, is_source, stamp, was_read
 from pipeline.file_walker import DEFAULT_EXTENSIONS, is_walked
 from pipeline.git_head import damaged_branch
 from pipeline.languages import all_extensions, load_plugins
@@ -92,20 +92,30 @@ class BuildManifest:
     def save(self, output_dir: Path) -> Path:
         """Write manifest to ``output_dir/manifest.json``. Returns the path."""
         path = output_dir / "manifest.json"
-        with open(path, "w") as f:
-            json.dump({**asdict(replace(self, looked_for=RepoReads())), "looked_for": self.looked_for.to_json()}, f)
+        path.write_text(json.dumps({**asdict(replace(self, looked_for=RepoReads())), "looked_for": self.looked_for.to_json()}))
+        (output_dir / _SOURCES).write_text(sources_digest(self.read_files) if self.read_files is not None else "")
         return path
 
     @classmethod
     def load(cls, output_dir: Path) -> BuildManifest | None:
-        """Load manifest from ``output_dir/manifest.json``.
+        """The manifest in ``output_dir/manifest.json``, not to be changed: whoever asks for the same file next gets the same one.
 
         Returns None if the file is missing, unreadable, or contains invalid JSON.
         Graceful degradation: the caller should fall through to a full build.
         """
+        global _loaded
         path = output_dir / "manifest.json"
-        if not path.exists():
+        seen = stamp(path)
+        if seen is None:
             return None
+        if _loaded is not None and _loaded[0] == seen:
+            return _loaded[1]
+        manifest = cls._read(path)
+        _loaded = (seen, manifest) if manifest is not None else None
+        return manifest
+
+    @classmethod
+    def _read(cls, path: Path) -> BuildManifest | None:
         try:
             with open(path) as f:
                 data = json.load(f)
@@ -117,6 +127,15 @@ class BuildManifest:
             return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
         except (json.JSONDecodeError, TypeError, KeyError):
             return None
+
+    @staticmethod
+    def can_be_of(output_dir: Path, sources: str) -> bool:
+        """Whether the build there can have read the files that *sources* (:func:`sources_digest`) stands for. Its manifest, with
+        thousands of files, need not be read for a no."""
+        try:
+            return (output_dir / _SOURCES).read_text() == sources
+        except OSError:
+            return True  # from before builds noted it
 
     def changed_since_build(self, graph_path: str, path: Path | None = None) -> bool | None:
         """Whether a source file was edited or deleted after this build read it; None when the build did not record it.
@@ -130,6 +149,19 @@ class BuildManifest:
                 path = Path(self.frontend_root, graph_path.removeprefix("frontend/"))
         now = file_state(path, stored)
         return now is None or now.sha256 != stored.sha256
+
+
+#: The last manifest that was read, by its file's stamp: a question asks for the same one several times, a server at each question.
+_loaded: tuple[tuple[int, int, int, int], BuildManifest] | None = None
+_SOURCES = "sources.sha256"  # beside the manifest
+
+
+def sources_digest(states: Mapping[str, FileState]) -> str:
+    """One value for all that a build read of git's files. Where two differ, :func:`changed_sources` finds what does."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p, state in states.items() if is_source(state)):
+        digest.update(f"{path}\0{states[path].sha256}\n".encode("utf-8", "surrogateescape"))
+    return digest.hexdigest()
 
 
 # ---------------------------------------------------------------------------

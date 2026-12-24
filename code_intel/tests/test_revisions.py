@@ -475,16 +475,6 @@ def test_legacy_layout_is_read_then_migrated(tmp_path: Path) -> None:
     assert resolve_graph(db) != db and "apply_discount" in _symbols(resolve_graph(db))
 
 
-def test_current_carries_the_layer2_state(tmp_path: Path) -> None:
-    store = RevisionStore(tmp_path / ".code-intel")
-    staging = store.stage()
-    (staging / "manifest.json").write_text(json.dumps({"layer2": "pending"}))
-    store.publish(staging, "b" * 40)
-    assert json.loads((store.state_dir / CURRENT_FILE).read_text())["layer2"] == "pending"
-    _publish(store, "c" * 40, "no layer2 key")
-    assert "layer2" not in json.loads((store.state_dir / CURRENT_FILE).read_text())
-
-
 def _rev(db: Path) -> str:
     return json.loads((db.parent / CURRENT_FILE).read_text())["rev"]
 

@@ -8,6 +8,7 @@ import hashlib
 import os
 import subprocess
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from code_intel.freshness.revisions import DATABASE
@@ -17,7 +18,7 @@ from code_intel.repo_config import ConfigError
 from code_intel.workspace import Workspace
 from pipeline import checker
 from pipeline.file_state import FileState, is_source
-from pipeline.fingerprint import BuildManifest, _git_rev_parse, changed_beside, changed_sources, listed, source_states
+from pipeline.fingerprint import BuildManifest, _git_rev_parse, changed_beside, changed_sources, listed, source_states, sources_digest
 from pipeline.git_head import WorktreeStatus, worktree_status
 from pipeline.languages import load_plugins
 from pipeline.languages.of_file import suffix, with_ending
@@ -73,7 +74,7 @@ def waits_for(path: str, language: str, endings: frozenset[str], looked_for: Rep
 
 
 def without_what_is_left(
-    manifest: BuildManifest, now: dict[str, FileState], waits: frozenset[str], left: dict[str, str]
+    manifest: BuildManifest, now: Mapping[str, FileState], waits: frozenset[str], left: dict[str, str]
 ) -> dict[str, FileState]:
     """``now`` with every file that a question does not wait for as the stored build read it, so that the next build still sees
     what it has to do. ``left`` gets the changed ones of them that the graph's links depend on."""
@@ -94,7 +95,15 @@ def without_what_is_left(
     return kept | {path: state for path, state in now.items() if waited(path, state)}
 
 
-def graph_is_current(
+@dataclass(frozen=True)
+class Compared:
+    """A stored graph beside what a build would read now."""
+
+    current: bool  # the graph is what a build would produce: same commit(s), same inputs, same files
+    now: Mapping[str, FileState] | None = None  # by graph path; None where something else settled it
+
+
+def compare(
     repo_path: Path,
     db_path: Path,
     frontend_root: Path | None,
@@ -104,8 +113,8 @@ def graph_is_current(
     head: str | None = None,
     *,
     left: dict[str, str] | None = None,
-) -> bool:
-    """True when the stored graph already is what a build would produce: same commit(s), same inputs, same files.
+) -> Compared:
+    """Whether the stored graph already is what a build would produce: same commit(s), same inputs, same files.
     ``left``: for a question, which has not to wait for all that a build does. It gets the files that changed and are left to the next
     build (:func:`without_what_is_left`), and the Python files that cannot be read now, with what the answer says of each. Nor does a question wait again for a type checker that gave no answer twice in a row, until
     something changes.
@@ -113,29 +122,31 @@ def graph_is_current(
     Every file that the graph was made from is compared with what the stored build read of it (``source_states``), so
     whether the edits are committed makes no difference. The commit counts for the history: what changed together.
     """
+    other = Compared(current=False)
     if not digest or manifest.inputs_digest != digest:
-        return False
+        return other
     silent = manifest.silent if left is not None else []
     if sorted([*manifest.checkers, *silent]) != checker.asked():  # one was asked and gave no answer: its links are missing
-        return False
+        return other
     if manifest.repo_root != str(repo_path.resolve()):  # the project was moved or copied, and the graph with it
-        return False
+        return other
     if not db_path.exists():
-        return False
+        return other
     waits = waited_for(manifest) if left is not None else None
     if waits is None and not _same_commits(repo_path, frontend_root, manifest, head):
-        return False
+        return other
     if manifest.read_files is None or (waits is None and manifest.looked_for.changed_folder() is not None):
-        return False
+        return other
     now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
+    counts: Mapping[str, FileState] = now
     if waits is not None and left is not None:
-        now = without_what_is_left(manifest, now, waits, left)
+        counts = without_what_is_left(manifest, counts, waits, left)
     if left is not None:
-        now = without_what_cannot_be_read(manifest, db_path.parent, now, mounts(scan, repo_path, frontend_root), left)
-    if not changed_sources(manifest.read_files, now).is_empty or not changed_beside(manifest.read_files, now).is_empty:
-        return False
+        counts = without_what_cannot_be_read(manifest, db_path.parent, counts, mounts(scan, repo_path, frontend_root), left)
+    if not changed_sources(manifest.read_files, counts).is_empty or not changed_beside(manifest.read_files, counts).is_empty:
+        return Compared(current=False, now=now)
     # HEAD may have moved during the comparison, and a hit skips staging, where it would be noticed.
-    return head is None or waits is not None or _git_rev_parse(repo_path) == head
+    return Compared(head is None or waits is not None or _git_rev_parse(repo_path) == head, now)
 
 
 def _same_commits(repo_path: Path, frontend_root: Path | None, manifest: BuildManifest, head: str | None) -> bool:
@@ -342,7 +353,7 @@ def matching_revision(
     names: list[str] | None = None,
 ) -> Path | None:
     """The first of ``candidates`` (stored graph directories) that already is what this build would produce, if any.
-    ``left``: see :func:`graph_is_current`; for the first of them, the published one. An older one has to fit as a whole.
+    ``left``: see :func:`compare`; for the first of them, the published one. An older one has to fit as a whole.
     ``names`` gets what git listed for the comparison (:func:`~pipeline.fingerprint.listed`), when one of them fits.
 
     It runs before anything is locked, staged or copied. refresh() would find the published graph current too, but
@@ -363,13 +374,18 @@ def matching_revision(
     if status is None:  # git gives no answer: nothing is known, and the build says so
         return None
     frontend_root = Path(frontend) if frontend else None
+    sources: str | None = None
     for path in candidates:
+        if sources is not None and not BuildManifest.can_be_of(path, sources):
+            continue
         manifest = BuildManifest.load(path)
         if manifest is None or manifest.path_filter != scan.fingerprint():
             continue
         for_a_question = left if path == candidates[0] else None
-        if graph_is_current(repo_path, path / DATABASE, frontend_root, manifest, digest, scan, status.head, left=for_a_question):
+        seen = compare(repo_path, path / DATABASE, frontend_root, manifest, digest, scan, status.head, left=for_a_question)
+        if seen.current:
             if names is not None:
                 names.append(listed(scan.scanner, mounts(scan, repo_path, frontend).values()))
             return path
+        sources = sources_digest(seen.now) if seen.now is not None else sources
     return None

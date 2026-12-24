@@ -121,25 +121,22 @@ def _quantile(values: list[float], q: float) -> float | None:
 
 
 def freshness_status(repo: Path, state_dir: Path, window: int = 20) -> dict[str, Any]:
-    """The graph's revision against the repo's HEAD, its lag, Layer-2 state, build activity and recent update times."""
+    """The graph's revision against the repo's HEAD, its lag, build activity and recent update times."""
     repo, state_dir = Path(repo), Path(state_dir)
     store = RevisionStore(state_dir)
     cur = store.current()
     status: dict[str, Any] = {"state_dir": str(state_dir), "revision": None, "graph_sha": None, "published_at": None}
     graph_sha = ""
-    layer2: str | None = None
     if cur is not None:
         record = {}
         with contextlib.suppress(OSError, ValueError):
             record = json.loads((state_dir / "CURRENT").read_text())
         graph_sha = cur.sha
-        layer2 = record.get("layer2")
         status.update(revision=cur.rev, graph_sha=cur.sha, published_at=record.get("published_at"))
     else:  # legacy layout or nothing built
         with contextlib.suppress(OSError, ValueError):
             manifest = json.loads(((store.input_dir() or state_dir) / "manifest.json").read_text())
             graph_sha = manifest.get("be_commit_sha", "")
-            layer2 = manifest.get("layer2")
             status.update(revision="legacy", graph_sha=graph_sha)
     status["built"] = status["revision"] is not None
 
@@ -158,7 +155,6 @@ def freshness_status(repo: Path, state_dir: Path, window: int = 20) -> dict[str,
             lag_s = round(time.time() - float(oldest), 1) if oldest.isdigit() else None
     status["commits_behind"] = behind  # None: the graph's commit is not an ancestor of HEAD (rewritten or other branch)
     status["lag_s"] = lag_s  # how long the oldest commit not in the graph has waited
-    status["layer2"] = layer2 or "complete"
 
     status["building"] = False
     try:
@@ -208,7 +204,6 @@ def format_status(s: dict[str, Any]) -> str:
         lines.append(f"repo     HEAD {head}: the graph's commit is not an ancestor of HEAD (rebuild)")
     else:
         lines.append(f"repo     HEAD {head}: {s['commits_behind']} commit(s) behind, oldest waiting {secs(s['lag_s'])}")
-    lines.append(f"layer2   {s['layer2']}")
     lines.append("build    " + {True: "running", False: "idle", None: "unknown"}[s["building"]])
     u = s["updates"]
     if u["count"]:

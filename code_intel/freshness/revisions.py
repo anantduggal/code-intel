@@ -308,12 +308,7 @@ class RevisionStore:
         return staging
 
     def publish(self, staging: Path, sha: str = "") -> Revision:
-        """Move a finished staging directory into place and point CURRENT at it.
-
-        A top-level ``layer2`` key in the revision's manifest.json (complete / pending,
-        written by the Layer-2 stage) is copied into CURRENT, so readers and the watcher
-        see it without opening the revision.
-        """
+        """Move a finished staging directory into place and point CURRENT at it."""
         now = datetime.now(UTC)
         target = self.graphs / f"{now:%Y%m%dT%H%M%S%fZ}-{(sha or 'nogit')[:12]}"
         os.replace(staging, target)
@@ -325,18 +320,14 @@ class RevisionStore:
         return self._point_current(revision, sha, datetime.now(UTC))
 
     def _point_current(self, target: Path, sha: str, now: datetime) -> Revision:
-        record: dict[str, object] = {"rev": target.name, "sha": sha, "published_at": now.isoformat()}
-        with contextlib.suppress(OSError, ValueError, AttributeError):
-            layer2 = json.loads((target / "manifest.json").read_text()).get("layer2")
-            if layer2 is not None:
-                record["layer2"] = layer2
+        record = {"rev": target.name, "sha": sha, "published_at": now.isoformat()}
         tmp = self.state_dir / f".{CURRENT_FILE}.{os.getpid()}.tmp"
         with open(tmp, "w") as f:
             json.dump(record, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.state_dir / CURRENT_FILE)
-        return Revision(rev=target.name, path=target, sha=sha, published_at=str(record["published_at"]))
+        return Revision(rev=target.name, path=target, sha=sha, published_at=record["published_at"])
 
     @staticmethod
     def discard(staging: Path) -> None:
