@@ -30,12 +30,13 @@ from typing import Any, NotRequired, TypedDict
 
 from tree_sitter import Node, Parser
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import LOADS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
 from pipeline.api_client_mapper import place_requests
 from pipeline.languages import ts_builtins as builtin
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch
+from pipeline.languages.ts_loads import Loads
 from pipeline.languages.ts_requests import Requests
 from pipeline.source import read_source
 from pipeline.ts_file_walker import TS_ONLY_EXTENSIONS
@@ -246,6 +247,7 @@ class TsCallTracer:
         self.guessed_ways = self._guessed_ways()
         self.stats: Counter = Counter()
         self.requests = Requests(self)
+        self.loads = Loads(self)
 
     # -- modules ---------------------------------------------------------------------------------------------------
 
@@ -1325,6 +1327,7 @@ class TsCallTracer:
             if m is None:
                 continue
             self.requests.file(path)
+            self.loads.file(path, next(((n.metadata or {}).get("imports", ()) for n in self.nodes_by_file[path] if n.kind == NodeKind.FILE), ()))
             w = self._walk(m)
             w.link_possible()
             for e in w.edges:
@@ -1333,7 +1336,7 @@ class TsCallTracer:
         added += self._link_module_values()
         self._link_constructors()
         link_dispatch(self.graph)
-        place_requests(self.graph, files, self.requests.found, self.requests.notes())
+        place_requests(self.graph, files, self.requests.found, {**self.requests.notes(), LOADS: self.loads.found})
         return added
 
     def _walk(self, m: Module) -> _Walker:
@@ -2753,7 +2756,9 @@ class _Walker:
                 self.tr.requests.call(self, node, _arguments(node))
             return
         self.tr.stats["unresolved"] += 1
-        self.tr.requests.call(self, node, _arguments(node))
+        arguments = _arguments(node)
+        self.tr.requests.call(self, node, arguments)
+        self.tr.loads.call(self, node, arguments)
         found: list[str | None] = []
         if fn.type == "identifier" and (held := self.here(fn)) is not None and held[0] == "one of":
             found = [option[1] if option[0] == "held" else None for option in held[1]]

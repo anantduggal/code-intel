@@ -67,6 +67,8 @@ UNLISTED_CLIENTS = "unlisted_clients"
 SET_BASES = "set_bases"
 #: Its path inside the package it belongs to, for a TypeScript file of a package that is not the root's.
 INSIDE = "inside"
+#: What the file loads by a path that is not written out, or imports without that it leads to a file (pipeline/languages/ts_loads.py).
+LOADS = "loads"
 
 
 class EdgeType(_Stored):

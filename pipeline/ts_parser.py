@@ -1093,7 +1093,7 @@ def _names_every_key(pattern: SyntaxNode | None) -> bool:
     return not any(key.type in ("rest_pattern", "computed_property_name") for key in keys)
 
 
-def _loads_a_whole(load: SyntaxNode, is_require: bool, root: SyntaxNode, source: bytes) -> bool:
+def loads_a_whole(load: SyntaxNode, is_require: bool, root: SyntaxNode, source: bytes) -> bool:
     """The same for ``require("./x")`` and for ``import("./x")``, which gives a promise of the module."""
     value, is_module = load, is_require
     while value.parent is not None and value.parent.type in ("await_expression", *_TRANSPARENT_EXPRESSIONS):
@@ -1163,19 +1163,20 @@ def _extract_loads(loads: Iterable[SyntaxNode], root: SyntaxNode, own_require: b
         module = next((a for a in arguments.named_children if a.type != "comment"), None)
         if module is None or module.type not in ("string", "template_string") or any(c.type == "template_substitution" for c in module.children):
             continue
-        record = {"source": _node_text(module).strip("'\"`"), "specifiers": _taken_from(node, is_require), "type_only": False}
+        record = {"source": _node_text(module).strip("'\"`"), "specifiers": taken_from(node, is_require), "type_only": False}
         record["loaded_by"] = "require" if is_require else "import"
         if not is_require or _runs_later(node):
             record["deferred"] = True
-        out.append({**record, **_whole(_loads_a_whole(node, is_require, root, source))})
+        out.append({**record, **_whole(loads_a_whole(node, is_require, root, source))})
     return out
 
 
-def _taken_from(load: SyntaxNode, is_require: bool) -> list[dict[str, Any]]:
-    holder = load.parent
+def taken_from(load: SyntaxNode, is_require: bool) -> list[dict[str, Any]]:
+    holder, is_module = load.parent, is_require
     while holder is not None and holder.type in ("await_expression", *_TRANSPARENT_EXPRESSIONS):
+        is_module |= holder.type == "await_expression"
         holder = holder.parent
-    if holder is None:
+    if holder is None or not is_module:  # ``import("./x").then`` is a member of the promise
         return []
     if holder.type == "member_expression":
         return [{"name": _node_text(holder.child_by_field_name("property")), "type_only": False}]

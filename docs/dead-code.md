@@ -31,6 +31,10 @@ A symbol is confirmed dead only when every gate came back empty:
   - as the module's default, under any name;
   - with the whole module, when code does more with it than name one export after the other:
     `import * as schema from "./schema"` and `drizzle(db, { schema })`, `Object.values(await import("./x"))`;
+  - by a path with a computed part, ``import(`./plugins/${name}.ts`)``, by `import.meta.glob` or `require.context`:
+    each file that fits is used. Where the path says too little, as in `import(file)` or ``import(`./${name}`)``, or
+    where an import leads to no file (`~/plugins/one`, an alias that only the bundler knows), a default export that
+    nothing else uses is "possibly dead", and the reason names the load;
 - no use of it in live code, in Go, Rust, C and C++: there each use is resolved to the definition that it means, so a
   name is not only compared;
 - none of the liveness roots: exports and `__all__`, a library's public API, declared entry points, framework
@@ -67,8 +71,9 @@ Not listed:
 A function's own unused import is listed even when the module imports the same name and reads it elsewhere.
 
 **Possibly dead** symbols are counted but not listed by default. These are symbols whose only callers are tests, that
-have a single low-confidence caller, that are deprecated, that a Rust macro gets of which code-intel does not know what it does with
-them, or that may have a use which the repository does not show
+have a single low-confidence caller, that are deprecated, that only a load by an unknown path may mean
+(`perhaps_loaded`), that a Rust macro gets of which code-intel does not know what it does with them, or that may have a
+use which the repository does not show
 ([ADR 0166](decisions/0166-dead-is-said-only-where-no-use-can-be-hidden.md)). The reason says which: "not seen in use, but handed to
 @nox.session, whose code is not in this repository". `include=["possibly_dead"]` (MCP) or `--possibly` (CLI)
 lists them. The tier is hidden by default until it measures ≥ 0.60 precision on the deletion oracle
