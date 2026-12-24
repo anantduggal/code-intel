@@ -247,6 +247,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust callers now name the file that invokes a macro in a module, trait or impl.**
+  The file appears once per macro, however many times it invokes that macro. An export
+  from another crate needs an import before an unqualified call can reach it.
 - **The explorer's dead-code list names everything that it counts.** Over the whole graph it listed only communities of three and more,
   so in a small project it said "2 confirmed dead" above an empty list, and it stopped at 200 communities. What is in no such community
   is listed by name now, with its file, line and reason, and a click selects it.
