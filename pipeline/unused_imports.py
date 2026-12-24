@@ -168,6 +168,7 @@ class _Scopes:
 
     def __init__(self, bindings: list[_Binding], uses: Mapping[str, list[int]]) -> None:
         self._uses = uses
+        self._owned: dict[str, dict[tuple[int, int] | None, set[int]]] = {}
         self._local: dict[str, list[tuple[int, int]]] = defaultdict(list)  # name -> spans of defs importing it
         for b in bindings:
             if b.scope is not None:
@@ -193,12 +194,25 @@ class _Scopes:
 
     def _lines(self, name: str, scope: tuple[int, int] | None) -> set[int]:
         """The lines that use *name* where its first part resolves to the import made in *scope*."""
-        key = name.split(".", 1)[0]
-        return {line for line in self._uses.get(name, ()) if self._owner(key, line) == scope}
+        if name not in self._owned:
+            self._owned[name] = self._by_owner(name)
+        return self._owned[name].get(scope, set())
 
-    def _owner(self, name: str, line: int) -> tuple[int, int] | None:
-        spans = [s for s in self._local.get(name, ()) if s[0] <= line <= s[1]]
-        return max(spans, key=lambda s: s[0], default=None)
+    def _by_owner(self, name: str) -> dict[tuple[int, int] | None, set[int]]:
+        """The lines that use *name*, by the innermost function around each that imports it. In one pass, since functions nest: with one
+        search for each line and each import, a file of 1,000 functions that import one name took 15 s."""
+        spans = sorted(set(self._local.get(name.split(".", 1)[0], ())))
+        found: dict[tuple[int, int] | None, set[int]] = defaultdict(set)
+        around: list[tuple[int, int]] = []
+        begun = 0
+        for line in sorted(self._uses.get(name, ())):
+            while begun < len(spans) and spans[begun][0] <= line:
+                around.append(spans[begun])
+                begun += 1
+            while around and around[-1][1] < line:
+                around.pop()
+            found[around[-1] if around else None].add(line)
+        return found
 
 
 def _import_statements(tree: Any) -> list[Any]:
