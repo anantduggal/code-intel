@@ -20,6 +20,7 @@ from tree_sitter_typescript import language_tsx, language_typescript
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.references import is_script, names_read, shared_lines
 from pipeline.source import read_source
 from pipeline.symbol_names import by_turn
 from pipeline.symbol_table import SymbolTable
@@ -227,12 +228,18 @@ def parse_ts_repo(
         except OSError:
             continue
 
-        parser = ts_parser_obj if real_path.suffix in _TS_GRAMMAR_EXTENSIONS else tsx_parser
+        grammar, parser = (TS_LANGUAGE, ts_parser_obj) if real_path.suffix in _TS_GRAMMAR_EXTENSIONS else (TSX_LANGUAGE, tsx_parser)
         tree = parse_ts(parser, source)
         PARSED[file_path] = (source, tree)
 
         _update_file_metadata(node, tree, source)
         symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path)
+        own: dict[str, bool] = {}
+        for sym_node in symbol_nodes:
+            own[sym_node.name] = own.get(sym_node.name, False) or sym_node.id != f"{file_path}:{sym_node.name}:{sym_node.kind}"
+        facts = {"name_reads": names_read(tree, grammar, source, own), "shared_lines": shared_lines(tree.root_node), "script": is_script(tree.root_node)}
+        kept = {key: held for key, held in (node.metadata or {}).items() if key not in facts}
+        node.metadata = {**kept, **{key: held for key, held in facts.items() if held or key == "name_reads"}}
 
         for sym_node in symbol_nodes:
             if node.is_test:  # a test file's definitions are tests: dead code keeps them, impact lists them apart
@@ -975,6 +982,7 @@ def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
                         specifiers.append({
                             "name": spec_name,
                             "type_only": stmt_type_only,
+                            "default": True,
                         })
                     elif clause_child.type == "namespace_import":
                         # Star import: import * as Foo from '...'
