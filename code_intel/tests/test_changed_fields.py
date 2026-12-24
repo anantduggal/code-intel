@@ -174,7 +174,7 @@ LANGUAGES: dict[str, tuple[dict[str, str], str, tuple[str, str], tuple[str, str]
 
 
 #: Those whose fields are symbols of the graph, linked from who sets and who reads them
-LINKED = ("python", "go")
+LINKED = ("python", "typescript", "go")
 
 
 def _changed(tmp_path: Path, files: dict[str, str], path: str, *edits: tuple[str, str]) -> tuple[GraphStore, dict[str, Any]]:

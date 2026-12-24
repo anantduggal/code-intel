@@ -194,7 +194,7 @@ It reports:
 
 - the changed symbols (a symbol the diff adds is marked `added`);
 - **changed fields**: when only a field of a class, struct, interface or enum changed, its name, who sets it and who reads it
-  by the links of the graph (Python and Go), and the other places in the code that name it. Those are unproven: another class
+  by the links of the graph (Python, TypeScript, JavaScript and Go), and the other places in the code that name it. Those are unproven: another class
   may have a field of that name. None of them is in a tier. Who uses the class
   is likely affected; who builds a Python dataclass or `NamedTuple` will break where its new constructor refuses the old call;
 - every dependent by tier;

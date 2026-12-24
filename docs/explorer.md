@@ -64,7 +64,8 @@ build looked at and why nothing came of it.
 - **Only functions, classes or types; only calls.** The words under the first sentence.
 - **Search.** `/` or Cmd/Ctrl+K. It finds functions through the server's search engine (exact names first), constants, routes, files,
   folders and packages from outside the project, and after these up to four fields of classes and structs. A field whose whole name you
-  type, `Till.total`, stands first. Fields are known in Go and Python projects.
+  type, `Till.total`, stands first. Fields are known in Go, Python, TypeScript and JavaScript
+  projects.
 - **Links.** The address holds what you are looking at, so a link opens the same thing, and Back goes back:
   - `#/?in=src/shop/`: a folder, or a file.
   - `#/?at=src/shop/cart.py:Cart.pay:Method`: a function or class.
