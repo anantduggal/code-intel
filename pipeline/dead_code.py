@@ -1822,21 +1822,19 @@ def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
 def _wanted_methods(graph: KnowledgeGraph, implementing: list[Edge]) -> set[str]:
     """The methods with code of their own that a call may reach through another one: those that something names, but for the methods
     that take their place (``super.save()``), and those that stand for one that is wanted themselves."""
-    above: dict[str, list[Edge]] = defaultdict(list)
     below: dict[str, set[str]] = defaultdict(set)
     for e in implementing:
-        above[e.source_id].append(e)
         below[e.target_id].add(e.source_id)
-    todo = {e.target_id for e in implementing if e.metadata.get("replaces_code")}
-    if not todo:
+    if not any(e.metadata.get("replaces_code") for e in implementing):
         return set()
     named = {e.target_id for e in (*_direct_calls(graph), *graph.get_edges(edge_type=EdgeType.REFERENCES)) if e.source_id not in below[e.target_id]}
-
-    def wanted(method: str, seen: frozenset[str]) -> bool:
-        uppers = [e for e in above[method] if e.target_id not in seen]
-        return method in named or any(not e.metadata.get("replaces_code") or wanted(e.target_id, seen | {method}) for e in uppers)
-
-    return {method for method in todo if wanted(method, frozenset())}
+    wanted: set[str] = set()
+    todo = [*named, *(e.source_id for e in implementing if not e.metadata.get("replaces_code"))]
+    while todo:
+        if (method := todo.pop()) not in wanted:
+            wanted.add(method)
+            todo += below[method]
+    return wanted
 
 
 def _method_classes(graph: KnowledgeGraph) -> dict[str, str]:
