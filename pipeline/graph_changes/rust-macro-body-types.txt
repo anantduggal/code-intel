@@ -1,0 +1,1 @@
+The body of a Rust `macro_rules!` that builds a type or takes one apart has a USES_TYPE link to it, from the macro, looked up where the macro is used.

@@ -1,0 +1,2 @@
+The graph says of each symbol whether it is dead, and said so of the C and C++ functions that Python and Java look up by name in a
+library that they load.

@@ -1,0 +1,2 @@
+In Python, whoever sets a constant has a WRITES link to it, with the value (conf.MODE = "off"; MODE = "off" after global MODE); it was a REFERENCES link, or none.
+What the value of a constant names is used by the constant, no longer by the file.

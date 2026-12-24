@@ -35,6 +35,7 @@ from code_intel.review.libraries import (
     own_names,
 )
 from code_intel.review.model import Evidence, Finding
+from pipeline.languages.of_file import is_python
 
 _SESSION_PARAMS = frozenset({"session", "db", "conn", "connection", "cursor"})
 _WEAK_COMMENT = re.compile(r"#\s*(TODO|FIXME|XXX|HACK|BUG)\b[:\s]*(.*)", re.IGNORECASE)
@@ -380,7 +381,7 @@ def _call_line(e) -> int:
 
 def _relied_on(ctx: Context, callee: Node, new: bool, path: str, line: int | None) -> bool:
     """A Python function of the repository that the change newly calls, or calls on a line it added."""
-    return callee.file_path.endswith(".py") and (new or ctx.in_diff(path, line))
+    return is_python(callee) and (new or ctx.in_diff(path, line))
 
 
 def contract_lines(ctx: Context, sid: str) -> list[str]:
@@ -405,7 +406,7 @@ def contract_lines(ctx: Context, sid: str) -> list[str]:
 def _parsed(ctx: Context, sid: str) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, int] | None:
     """The changed function's own code at HEAD (its def and its line offset), or None."""
     node = ctx.hix.symbols.get(sid)
-    return parse_function(ctx.head.lines(node.file_path), node) if node is not None and node.file_path.endswith(".py") else None
+    return parse_function(ctx.head.lines(node.file_path), node) if node is not None and is_python(node) else None
 
 
 def _at_site(contract: Contract, caller: tuple[ast.AST, int] | None, name: str, line: int | None) -> Contract:

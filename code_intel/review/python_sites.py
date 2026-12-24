@@ -59,7 +59,7 @@ class Sources:
         return self.cache[path]
 
     def _parse(self, path: str) -> Source | None:
-        if not path.endswith(".py"):
+        if not self.head.is_python(path):
             return None
         try:
             tree = ast.parse("\n".join(self.head.lines(path)))

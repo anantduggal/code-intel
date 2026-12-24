@@ -25,9 +25,11 @@ from typing import Any, NamedTuple
 
 from mcp.types import CallToolResult
 
+from code_intel.advanced.overview import suggestions
 from code_intel.db import GraphStore, among
 from code_intel.mcp.envelope import Status, tool_error
 from code_intel.mcp.hints import dead_code_hints
+from pipeline.languages.of_file import LANGUAGE
 from pipeline.unused_imports import DeadImport
 
 logger = logging.getLogger(__name__)
@@ -80,8 +82,14 @@ def is_test_path(path: str) -> bool:
             or name.endswith(("_test.py", "_test.go", ".test.ts", ".test.tsx", ".spec.ts", ".test.js")))
 
 
+def _is_in(langs: frozenset[str] | None, path: str | None, metadata: dict[str, Any]) -> bool:
+    """Whether a symbol is of one of the languages: by its file's ending, or by what the first line of the file names."""
+    return langs is None or bool(langs & (_languages_of(path or "") | {metadata.get(LANGUAGE)}))
+
+
 def _query_dead_symbols(
     adapter: GraphStore, path: str | None, scope: str | None = None, kinds: tuple[str, ...] | None = None,
+    langs: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Every symbol with a dead / suspected / deprecated status, optionally under a path prefix.
 
@@ -105,7 +113,7 @@ def _query_dead_symbols(
     for row in rows:
         metadata = json.loads(row[6]) if row[6] else {}
         status = metadata.get("dead_status", "alive")
-        if status in ("dead", "suspected", "deprecated"):
+        if status in ("dead", "suspected", "deprecated") and _is_in(langs, row[3], metadata):
             results.append({
                 "id": row[0], "name": row[1], "kind": row[2], "file_path": row[3], "start_line": row[4],
                 "end_line": row[5], "dead_status": status, "dead_reason": metadata.get("dead_reason", ""),
@@ -114,7 +122,7 @@ def _query_dead_symbols(
     return results
 
 
-def _query_dead_imports(adapter: GraphStore, path: str | None) -> list[dict[str, Any]]:
+def _query_dead_imports(adapter: GraphStore, path: str | None, langs: frozenset[str] | None = None) -> list[dict[str, Any]]:
     """Imports nothing reads, as symbol-shaped rows (kind ``Import``). They are stored on their File node
     (``dead_imports``, pipeline/unused_imports.py); an import is not a graph node."""
     where = "WHERE kind = 'File' AND instr(metadata, '\"dead_imports\"') > 0"
@@ -125,13 +133,20 @@ def _query_dead_imports(adapter: GraphStore, path: str | None) -> list[dict[str,
     rows = adapter.query(f"SELECT file_path, metadata FROM CodeNode {where}", params)
     results: list[dict[str, Any]] = []
     for file_path, raw in rows:
-        for d in (DeadImport(*row) for row in (json.loads(raw) if raw else {}).get("dead_imports") or []):
+        metadata = json.loads(raw) if raw else {}
+        if not _is_in(langs, file_path, metadata):
+            continue
+        for d in (DeadImport(*row) for row in metadata.get("dead_imports") or []):
             results.append({
                 "id": f"{file_path}:{d.bound}@{d.line}:Import", "name": d.symbol, "kind": "Import",
                 "file_path": file_path, "start_line": d.line, "end_line": d.line, "dead_status": "dead",
                 "dead_reason": "unused import", "dead_detail": "", "dead_evidence": d.evidence,
             })
     return results
+
+
+class NothingThere(LookupError):
+    """No file of the graph lies under the path that was asked for."""
 
 
 class BadArgument(ValueError):
@@ -165,11 +180,15 @@ def dead_code_data(
 ) -> dict[str, Any]:
     """The dead-code answer as data: confirmed and possibly-dead symbols after the path / language / kind filters.
 
-    Raises BadArgument for a language, kind or legacy scope value the tool does not know.
+    Raises BadArgument for a language, kind or legacy scope value the tool does not know, and NothingThere for a path that the
+    graph does not hold: "0 confirmed" would say that all is well there.
     """
     langs = _languages(language, scope)
     kinds = _kinds(kind)
     syms = _dead_symbols(adapter, path, kinds, langs)
+    if path and not syms and not adapter.query("SELECT 1 FROM CodeNode WHERE starts_with(file_path, :path) LIMIT 1", {"path": path}):
+        near = [name for name in suggestions(adapter, path) if not name.startswith("community ")]
+        raise NothingThere(f"no file of the graph lies under {path!r}" + (f"; did you mean {', '.join(near)}?" if near else ""))
     syms, hidden_tests = (syms, 0) if include_tests else _without_tests(syms)
     confirmed, unreachable, possibly = _tiers(syms)
     return {
@@ -184,10 +203,10 @@ def _dead_symbols(
     adapter: GraphStore, path: str | None, kinds: tuple[str, ...] | None, langs: frozenset[str] | None
 ) -> list[dict[str, Any]]:
     """Dead and possibly-dead symbols and unused imports under *path*, of *kinds* in *langs* (None: any)."""
-    syms = _query_dead_symbols(adapter, path, kinds=kinds)
+    syms = _query_dead_symbols(adapter, path, kinds=kinds, langs=langs)
     if kinds is None or "Import" in kinds:
-        syms += _query_dead_imports(adapter, path)
-    return syms if langs is None else [s for s in syms if langs & _languages_of(s["file_path"] or "")]
+        syms += _query_dead_imports(adapter, path, langs)
+    return syms
 
 
 def _kinds(kind: str | list[str] | None) -> tuple[str, ...] | None:
@@ -313,6 +332,8 @@ def format_dead_code(
         data = dead_code_data(adapter, path, language=language, kind=kind, include_tests=include_tests, scope=scope)
     except BadArgument as exc:
         return tool_error(Status.BAD_INPUT, str(exc) + ".", reason=str(exc))
+    except NothingThere as exc:
+        return tool_error(Status.NOT_FOUND, str(exc), path=path)
     parts: list[str] = [staleness_header] if staleness_header else []
     parts.append(_title(data, path, kind))
     if scope is not None:

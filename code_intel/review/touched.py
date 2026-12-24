@@ -9,8 +9,9 @@ is all this needs: no import is resolved and no call traced, so a usual change t
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from code_intel.constants import SCOPE_KINDS, NodeKind
@@ -28,6 +29,7 @@ from code_intel.review.snapshot import _plans, git, hidden_files, resolve_ref
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_blob, read_listed
 from pipeline.languages import all_extensions
 from pipeline.languages.base import LanguagePlugin
+from pipeline.languages.of_file import suffix
 from pipeline.parse_cache import with_parse_session
 from pipeline.scan import leads_out, read_file
 
@@ -97,6 +99,17 @@ def touched_symbols(repo: Path, diff: Diff) -> Touched:
             shown = ", ".join(loose[:3]) + (f" and {len(loose) - 3} more files" if len(loose) > 3 else "")
             out.notes.append(f"code outside every function and class changed in {shown}; what reads it is not followed")
         return out
+    finally:
+        scratch.remove()
+
+
+def symbols_in(repo: Path, sha: str, paths: Collection[str], read: Callable[[str], bytes | None] | None = None) -> dict[str, list[Node]]:
+    """The symbols of these files alone, at one commit or in the working tree, as their parsers read them. *read* gives a file of a tree
+    that the repository does not hold."""
+    scratch = ScratchDir.create()
+    try:
+        side = _side(repo, sha, sorted(paths), scratch.path / "side", read)
+        return {path: [n for n in side.by_file.get(path, []) if n.kind in SCOPE_KINDS and n.start_line] for path in paths}
     finally:
         scratch.remove()
 
@@ -195,7 +208,7 @@ class _File:
                 around = around.rpartition(".")[0]
         if path and self.symbols:
             source = (self.snap.root / path).read_bytes()
-            if path.endswith(".py"):
+            if self.snap.is_python(path):
                 self.definitions = python_code(source, {qual_of(n.id) for n in self.symbols}) or {}
             else:
                 self.quiet = quiet_lines(path, source)
@@ -206,7 +219,7 @@ class _File:
         source = self.source()
         if source is None or not self.changed:
             return set()
-        if self.path.endswith(".py"):
+        if self.snap.is_python(self.path):
             return self.changed & module_level_lines(source)
         own = {ln for n in self.symbols for a, b in self.spans(n) for ln in range(a, b + 1)}
         lines = source.decode("utf-8", "replace").splitlines()
@@ -215,7 +228,7 @@ class _File:
 
     def source(self) -> bytes | None:
         """None for no file, or one in no language that a plug-in reads."""
-        return read_file(self.snap.root, self.path) if PurePosixPath(self.path).suffix in all_extensions() else None
+        return read_file(self.snap.root, self.path) if suffix(self.path) in all_extensions() or self.snap.language(self.path) else None
 
     def defined(self, n: Node) -> list[Definition]:
         return self.definitions.get(qual_of(n.id), [])
@@ -256,7 +269,7 @@ def _place(n: Node) -> str:
     return f":{qual_of(n.id)}:{kind}"
 
 
-def _side(repo: Path, sha: str, paths: list[str], root: Path) -> Index:
+def _side(repo: Path, sha: str, paths: list[str], root: Path, read: Callable[[str], bytes | None] | None = None) -> Index:
     """One side of the changed files, parsed: the working tree where it is, and copied under *root* a commit's files, or those of a
     working tree where the user hides changes from git."""
     listed = WorkingFiles(())
@@ -269,7 +282,7 @@ def _side(repo: Path, sha: str, paths: list[str], root: Path) -> Index:
     files = []
     root.mkdir()
     for path in paths:
-        source = read_listed(repo, path, listed) if sha == WORKTREE else read_blob(repo, sha, path)
+        source = read(path) if read else read_listed(repo, path, listed) if sha == WORKTREE else read_blob(repo, sha, path)
         if source is not None:  # None: a submodule
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)

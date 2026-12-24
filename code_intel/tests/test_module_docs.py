@@ -17,8 +17,7 @@ from code_intel.cli import cli
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.synthesis.module_docs import DocsOptions, generate_docs, is_test_path
-from code_intel.tests.graph_fixture import build_python_graph, write_repo
-from pipeline.symbol_table import SymbolTable
+from code_intel.tests.graph_fixture import build_python_graph, store, write_repo
 
 _EVAL_DIR = Path(__file__).resolve().parents[2] / "eval"
 
@@ -340,7 +339,7 @@ def test_the_docs_folder_of_a_repository_does_not_lead_out_of_it(shop, tmp_path)
     root, graph = shop
     db = root / ".code-intel" / "graph.db"
     db.parent.mkdir(parents=True)
-    KnowledgeGraph.serialize(graph, SymbolTable(), db.parent / "graph.pickle")
+    store(graph, db.parent / "graph.db")
     away = tmp_path / "away"
     away.mkdir()
     (root / "docs").mkdir(exist_ok=True)
@@ -372,7 +371,7 @@ def test_cli_docs_json_and_missing_graph(shop, tmp_path):
     root, graph = shop
     db = tmp_path / "by-hand" / "graph.db"  # in the project's own folder it would be built again, from the files
     db.parent.mkdir(parents=True)
-    KnowledgeGraph.serialize(graph, SymbolTable(), db.parent / "graph.pickle")
+    store(graph, db.parent / "graph.db")
     out = tmp_path / "cli-docs"
     res = CliRunner().invoke(cli, ["docs", "--repo", str(root), "--db", str(db), "--out", str(out), "--json"])
     assert res.exit_code == 0, res.output
@@ -472,7 +471,7 @@ def test_cli_check_exits_1_only_when_stale(shop, tmp_path):
     root, graph = shop
     db = root / ".code-intel" / "graph.db"
     db.parent.mkdir(parents=True)
-    KnowledgeGraph.serialize(graph, SymbolTable(), db.parent / "graph.pickle")
+    store(graph, db.parent / "graph.db")
     out = tmp_path / "cli-docs"
     stale = CliRunner().invoke(cli, ["docs", "--repo", str(root), "--out", str(out), "--check"])
     assert stale.exit_code == 1 and "3 would be added" in stale.output and not out.exists()

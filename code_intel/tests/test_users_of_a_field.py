@@ -87,6 +87,17 @@ func fresh() Cart { return Cart{Total: Total(), Price: 2} }
 
 func lend(c *Cart) *int { return &c.Total }
 """,
+    "rate.go": """\
+package shop
+
+var Rate = 1
+
+func setRate() { Rate = 2 }
+
+func raise() { Rate += 1 }
+
+func rated() int { return Rate }
+""",
     "go.mod": "module shop\n\ngo 1.21\n",
 }
 CART_PY = {("Cart.pay", "WRITES", (6, 8), ("4", "+= 1")), ("Cart.pay", "READS", (7, 8, 9), ()), ("check", "READS", (23,), ())}
@@ -186,6 +197,18 @@ def test_the_terminal_says_what_it_is(built: Path) -> None:
     assert "Nobody in the graph sets or reads it" in _command(built, "callers", "Bill.nobody")[0]
 
 
+def test_who_sets_a_variable_uses_it_too(built: Path) -> None:
+    refer = {
+        (r["name"], r["via"], *(v for _, v in r.get("values", ())))
+        for r in json.loads(_command(built, "callers", "Rate", "--json")[0])["references"]
+    }
+    assert refer == {("setRate", "WRITES", "2"), ("raise", "WRITES", "Rate += 1"), ("raise", "REFERENCES"), ("rated", "REFERENCES")}
+    told = _tool(built, "Rate")
+    assert "## Callers of Rate [rate.go:3]: 0\n" in told and "3 refer to it in other ways: 2 set it, 2 use it as a value\n" in told
+    assert "- setRate [rate.go:5] (Function), sets it\n   5 | func setRate() { Rate = 2 }\n" in told
+    assert all(user in _tool(built, "Rate", "impact") for user in ("setRate", "raise", "rated"))
+
+
 def test_a_name_of_two_fields_names_both(built: Path) -> None:
     asked = json.loads(_command(built, "callers", "Cart.cost", "--json")[0])
     assert [(c["id"], c["callers"]) for c in asked["candidates"]] == [("shop.py:Cart.cost:Field", 2), ("desk.py:Cart.cost:Field", 0)]
@@ -215,3 +238,31 @@ def test_a_method_of_the_type_hides_the_field_of_its_base(built: Path, name: str
         for graph in (store, ServingGraph(store)):
             assert resolve_symbol(name, graph, None).node_id is None
             assert resolve_symbol("Late.total", graph, None).node_id == "shop.py:Cart.total:Field"
+
+
+def test_where_a_field_begins_only_its_own_word_is_settled(tmp_path: Path) -> None:
+    """The line can have the name once more, and hand on the function that is asked for: by its name in Python, as a value in Go."""
+    files = {
+        "till.py": (
+            "import shop\n\n\nclass Till:\n    def __init__(self, fee):\n"
+            '        self.price = getattr(shop, "price")\n        self.fee = fee\n        self.rate = 3\n'
+        ),
+        "shop.py": "def price(n):\n    return n\n\n\ndef fee(n):\n    return n\n\n\ndef rate(n):\n    return n\n",
+        # A file that gives it another name is read twice.
+        "desk.py": "from shop import fee as cost\n\n\nclass Desk:\n    def __init__(self, fee):\n        self.fee = fee\n        self.first = cost(1)\n",
+        "go.mod": "module shop\n\ngo 1.22\n",
+        "till.go": (
+            "package shop\n\nfunc cost(n int) int { return n }\n\nfunc tax(n int) int { return n }\n\n"
+            'type till struct { cost func(int) int }; var tills = byName("cost")\n\ntype bill struct {\n\ttax func(int) int\n}\n'
+        ),
+    }
+    repo = Repo(tmp_path / "repo")
+    for path, text in files.items():
+        repo.write(path, text)
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    asked = {name: _tool(repo.path, name) for name in ("price", "fee", "rate", "cost", "tax")}
+    left = {name: said.partition("no link says what is meant there")[2].partition("Not it")[0] for name, said in asked.items()}
+    assert 'till.py:6 in Till.__init__ | self.price = getattr(shop, "price")' in left["price"]
+    assert "till.go:7" in left["cost"]
+    assert (left["fee"], left["rate"], left["tax"]) == ("", "", "")  # `fee` on the right is the parameter

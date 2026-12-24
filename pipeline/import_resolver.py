@@ -22,6 +22,7 @@ from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, add_places
 from code_intel.models import Edge, Node
 from pipeline import repo_files
+from pipeline.languages.of_file import is_python
 from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.package_names import ProjectFolders
 from pipeline.parse_cache import cached_parse
@@ -129,7 +130,7 @@ def resolve_imports(
     sources: dict[str, set[str]] = {}
     cache_hits = 0
     for node in graph.iter_nodes():
-        if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
+        if node.kind != NodeKind.FILE or not is_python(node):
             continue
         if changed_files is not None and node.file_path not in changed_files:
             continue
@@ -778,7 +779,7 @@ def loaders(graph: KnowledgeGraph, files: Collection[str] | None = None) -> dict
     found: dict[str, str] = {}
     for edge in graph.get_edges(EdgeType.IMPORTS):
         reader, module = edge.source_id.rsplit(":", 2)[0], graph.get_node(edge.target_id)
-        if module is None or not module.file_path.endswith(".py") or (files is not None and reader not in files):
+        if module is None or not is_python(module) or (files is not None and reader not in files):
             continue
         folder = module.file_path.rpartition("/")[0]
         above = [f"{folder}/__init__.py"] if folder else []

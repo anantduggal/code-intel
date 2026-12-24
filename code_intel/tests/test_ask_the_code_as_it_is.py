@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import pickle
 import re
 import shutil
 import subprocess
@@ -29,11 +30,12 @@ from code_intel.explorer.app import create_mcp_server, create_serve_app
 from code_intel.freshness.ask import ASKS, up_to_date
 from code_intel.freshness.revisions import DEFAULT_KEEP, RevisionStore, graph_dir
 from code_intel.mcp.graph_state import FollowingFastMCP, GraphState
-from code_intel.mcp.server import cli as stdio
-from code_intel.tests.differential import Repo, as_it_was, build, load_search, stored_db_diff
+from code_intel.mcp.stdio_server import cli as stdio
+from code_intel.tests.differential import Repo, as_it_was, build, load, load_search, stored_db_diff
 from pipeline.checker import native_program
 from pipeline.fingerprint import resolve_repo_root
 from pipeline.languages import load_plugins
+from pipeline.symbol_table import SymbolTable
 
 SHOP = {
     "shop/cart.py": "from shop.tax import rate\n\n\ndef total(x):\n    return x + rate()\n",
@@ -227,26 +229,28 @@ def test_no_question_waits_for_a_language_whose_update_takes_long(
 
 
 @pytest.mark.parametrize("why", ["a setting", "another version"])
-@pytest.mark.parametrize("edit", ["in Go", "what a tsconfig extends"])
-def test_a_question_that_builds_the_whole_graph_leaves_no_edit_out(
-    repo: Repo, monkeypatch: pytest.MonkeyPatch, edit: str, why: str
-) -> None:
-    repo.write("web/tsconfig.json", '{"extends": "../out/base.json"}\n')
-    repo.write("web/more.ts", "import { total } from '@/cart'\n\nexport function more() {\n  return total()\n}\n")
-    repo.write(".gitignore", ".code-intel/\nout/\n")
+def test_a_question_that_builds_the_whole_graph_leaves_no_edit_out(repo: Repo, monkeypatch: pytest.MonkeyPatch, why: str) -> None:
     _with_go_and_rust(repo)
-    if edit == "in Go":
-        repo.write("more.go", "package shop\n\nfunc More() int { return Total() }\n")
-    else:
-        repo.write("out/base.json", '{"compilerOptions": {"baseUrl": "../web", "paths": {"@/*": ["./*"]}}}\n')
-    symbol, more = ("cart.go:Total", "More") if edit == "in Go" else ("web/cart.ts:total", "more")
-    assert more not in _callers(symbol) and "the answer has it as before" in _stderr(symbol)
+    repo.write("more.go", "package shop\n\nfunc More() int { return Total() }\n")
+    symbol = "cart.go:Total"
+    assert "More" not in _callers(symbol) and "the answer has it as before" in _stderr(symbol)
     if why == "a setting":
         repo.write(".code-intel.toml", '[dead_code]\nroots = ["shop.cart.total"]\n')
     else:
         monkeypatch.setattr(code_intel, "__version__", "the next one")
-    assert more in _callers(symbol)
+    assert "More" in _callers(symbol)
     assert _stderr(symbol) == ""
+
+
+def test_a_question_waits_for_what_a_tsconfig_extends_also_where_git_ignores_it(repo: Repo) -> None:
+    repo.write("web/tsconfig.json", '{"extends": "../out/base.json"}\n')
+    repo.write("web/more.ts", "import { total } from '@/cart'\n\nexport function more() {\n  return total()\n}\n")
+    repo.write(".gitignore", ".code-intel/\nout/\n")
+    _with_go_and_rust(repo)
+    assert "more" not in _callers("web/cart.ts:total")
+    repo.write("out/base.json", '{"compilerOptions": {"baseUrl": "../web", "paths": {"@/*": ["./*"]}}}\n')
+    assert "more" in _callers("web/cart.ts:total")
+    assert _stderr("web/cart.ts:total") == ""
 
 
 def test_no_question_waits_for_a_module_of_go_that_was_downloaded(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -263,7 +267,7 @@ def test_no_question_waits_for_a_module_of_go_that_was_downloaded(repo: Repo, tm
     assert _callers("shop/cart.py:total") == {"order", "gift"}
 
 
-@pytest.mark.parametrize("change", ["a commit alone", "a workflow", "a setting of Python", "most files of Python"])
+@pytest.mark.parametrize("change", ["a commit alone", "a workflow", "a setting of Python", "a setup.py", "most files of Python"])
 def test_no_question_builds_the_whole_graph_where_that_takes_long(repo: Repo, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     repo.write("pyproject.toml", '[project]\nname = "shop"\nversion = "1"\n')
     for n in range(30):
@@ -279,11 +283,24 @@ def test_no_question_builds_the_whole_graph_where_that_takes_long(repo: Repo, mo
         repo.write("notes.txt", "of no language\n")
     if change == "a workflow":
         _workflow(repo)
+    if change == "a setup.py":
+        repo.write("setup.py", "from setuptools import setup\n\nsetup(name='shop', package_dir={'': 'shop'})\n")
     if change == "a setting of Python":
         repo.write("pyproject.toml", '[project]\nname = "shop"\nversion = "2"\n')
     repo.commit("change")
     _no_build(monkeypatch)
     assert _callers("shop/cart.py:total") == {"order"}
+
+
+def test_a_question_waits_for_a_setting_that_moves_an_import_of_typescript(repo: Repo) -> None:
+    leads_to = '{"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["%s/*"]}}}\n'
+    repo.write("tsconfig.json", leads_to % "web")
+    repo.write("web/sheet.ts", "import { total } from '@/cart'\n\nexport function sheet() {\n  return total()\n}\n")
+    _with_go_and_rust(repo)
+    assert _callers("web/cart.ts:total") == {"page", "sheet"}
+    repo.write("tsconfig.json", leads_to % "other")
+    assert _callers("web/cart.ts:total") == {"page"}
+    assert json.loads((_db(repo).parent / "freshness.jsonl").read_text().splitlines()[-1])["incremental"]
 
 
 def test_nothing_is_built_while_nothing_changes(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -794,6 +811,8 @@ def _from_an_older_version(project: Path, db: Path, monkeypatch: pytest.MonkeyPa
     with monkeypatch.context() as before:
         before.setattr("code_intel.__version__", "0.0.1")
         build(project, db, incremental=False)
+    kept = pickle.dumps((load(db), SymbolTable()))  # beside the database, as those versions did
+    (graph_dir(db) / "graph.pickle").write_bytes(kept)
     (graph_dir(db) / "graph.db").write_bytes(b"KUZU and more")
 
 

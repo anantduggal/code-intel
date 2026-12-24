@@ -13,6 +13,7 @@ dead code, coupling) run afterwards: in ``code_intel.cli.build`` for one reposit
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -22,7 +23,9 @@ from typing import TYPE_CHECKING
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import stage
 from pipeline import checker
-from pipeline.languages import PHASES, LanguagePlugin, RepoCtx, all_extensions
+from pipeline.languages import PHASES, UPDATED_BY_FILE, LanguagePlugin, RepoCtx, all_extensions
+from pipeline.languages.of_file import language_of
+from pipeline.repo_files import noting_for
 from pipeline.symbol_table import SymbolTable
 
 if TYPE_CHECKING:
@@ -113,7 +116,7 @@ def language_phases(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], Kn
     def _walk_root(plan: RepoPlan) -> KnowledgeGraph:
         ctx = plan.ctx
         ctx.log("Walking repository...")
-        walked = walk_repo(ctx.root, extensions=plan.walk_extensions, **ctx.walk_kwargs())
+        walked = walk_repo(ctx.root, extensions=plan.walk_extensions, language=language_of(ctx.root, plan.plugins), **ctx.walk_kwargs())
         ctx.log(f"Found {walked.node_count} files/folders")
         return walked
 
@@ -139,7 +142,8 @@ def language_phases(plans: list[RepoPlan], *, walk_root: Callable[[RepoPlan], Kn
                     plan.ctx.answers = plugin.ask_checker(graph, plan.ctx)
                     checker.note_answer(graph, plugin.id, plan.ctx.answers)
                     stage(phase)
-                graph = getattr(plugin, phase)(graph, symtab, plan.ctx)
+                with contextlib.nullcontext() if plugin.id in UPDATED_BY_FILE else noting_for(plugin.id):
+                    graph = getattr(plugin, phase)(graph, symtab, plan.ctx)
                 plan.ctx.answers = None  # one language's own, and large
                 result.ran.append((plan.ctx.name, plugin.id, phase))
     result.graph = graph

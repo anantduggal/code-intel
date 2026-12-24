@@ -44,6 +44,8 @@ from code_intel.advanced.resolve import (
     resolution_note,
     resolve,
 )
+from pipeline.doc_paths import DOC_SUFFIXES
+from pipeline.languages.of_file import as_text_says
 from pipeline.scan import leads_out
 from search.text_repr import resolve_source_path
 
@@ -106,7 +108,7 @@ _NOTE = re.compile(
 _HASH_COMMENT = frozenset({".py", ".pyi", ".rb", ".sh", ".bash", ".zsh", ".yaml", ".yml", ".toml", ".r", ".pl", ".ex",
                            ".exs", ".cmake", ".mk"})
 _DASH_COMMENT = frozenset({".sql", ".lua", ".hs", ".elm"})
-_DOC_GLOBS = ("*.md", "*.rst", "*.txt", "*.adoc")
+_DOC_GLOBS = tuple(f"*{suffix}" for suffix in DOC_SUFFIXES)
 _DOC_RANK = (("adr", 0), ("decision", 0), ("design", 1), ("rfc", 1), ("change", 2), ("release", 2), ("news", 2),
              ("history", 2), ("docs/", 3))
 
@@ -504,7 +506,7 @@ def code_notes(lines: list[str], path: str, start: int, end: int) -> list[CodeNo
 
     Consecutive whole-line comments are read as one note (up to 4 lines), because a reason is often wrapped.
     """
-    ext = Path(path).suffix.lower()
+    ext = Path(as_text_says(path, "\n".join(lines[:1]))).suffix.lower()
     lo = start
     while lo > 1 and start - lo < _ABOVE and (c := _comment(lines[lo - 2], ext)) and c[1]:
         lo -= 1

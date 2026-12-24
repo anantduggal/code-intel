@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import shutil
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import pytest
+from click.testing import CliRunner
 from mcp.types import CallToolResult
 
+from code_intel.commands import cli
 from code_intel.db import GraphStore
 from code_intel.explorer.app import create_mcp_server
 from code_intel.freshness.revisions import graph_dir, resolve_graph
 from code_intel.mcp import room
 from code_intel.mcp.code import Source
 from code_intel.mcp.serving import ServingGraph
-from code_intel.mcp.tools import callers
+from code_intel.mcp.tools import callers, unexplained
 from code_intel.tests.differential import Repo, build
 
 FILES = {
@@ -101,6 +105,14 @@ def _told(repo: Path, symbol: str, tool: str = "callers", **more: int) -> str:
     return "".join(getattr(block, "text", "") for block in blocks)
 
 
+def _printed(repo: Path, *asked: str) -> str:
+    """What the command prints."""
+    given = [*asked, "--db", str(repo / ".code-intel" / "graph.db"), "--repo", str(repo)]
+    done = CliRunner().invoke(cli, given, catch_exceptions=False, env={"COLUMNS": "300"})
+    assert done.exit_code == 0, done.output
+    return done.stdout
+
+
 def _said(repo: Path, symbol: str = PRICE) -> str:
     """The answer from the graph as it is stored: nothing is built for the question."""
     db = repo / ".code-intel" / "graph.db"
@@ -142,7 +154,7 @@ A use under another name is not in the text."""
 
 def test_the_line_that_defines_it_is_no_open_question(shop: Path) -> None:
     said = _said(shop, "conf.py:RATE:Constant")
-    assert "\n1 more line of code names `RATE`, and no link says what is meant there:\n- conf.py:6 in rated | return RATE\n\nEvery" in said
+    assert "- rated [conf.py:5] (Function), uses it as a value\n   6 | return RATE\n" in said and "no link says" not in said
 
 
 def test_a_file_that_uses_it_at_its_top_has_each_line(shop: Path) -> None:
@@ -192,6 +204,33 @@ def test_impact_of_a_name_of_several_symbols_is_of_all_of_them(shop: Path) -> No
     assert "\n\n## Changing `price` [other.py:1] affects " in said and "- `sum_up`:5 -- will break (direct caller at 6)" in said
 
 
+def test_impact_of_more_symbols_than_have_room_searches_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Such an answer is the list of them. The lines that no link explains were looked for one symbol after the other, and thrown away."""
+    repo = Repo(tmp_path / "repo")
+    for name in ("Cart", "Row"):
+        text = f"class {name}:\n    def price(self):\n        return 1\n\n\ndef of_{name.lower()}(one: {name}):\n    return one.price()\n"
+        repo.write(f"{name.lower()}.py", text)
+    repo.write("later.py", "def show(thing):\n    return getattr(thing, 'price')()\n")
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    searched, search = list[str](), unexplained.open_lines
+
+    def counted(ids: list[str], *more: Any) -> callers.Open:
+        searched.append(ids[0])
+        return search(ids, *more)
+
+    monkeypatch.setattr(unexplained, "open_lines", counted)
+    each = _told(repo.path, "price", "impact")
+    assert each.startswith("`price` names 2 symbols, each under a heading") and each.count("- `price`: later.py: 2") == 2
+    assert sorted(searched) == ["cart.py:Cart.price:Method", "row.py:Row.price:Method"]
+    for has_room in (300, len(each) - 150):  # for neither of them, and for both without these lines
+        searched.clear()
+        monkeypatch.setattr(room, "ROOM", has_room)
+        said = _told(repo.path, "price", "impact")
+        assert "Call again with one of these ids" in said and "later.py" not in said
+        assert (len(searched) == 0) == (has_room == 300)
+
+
 def test_who_runs_a_method_and_who_needs_its_shape_are_told_apart(shop: Path) -> None:
     """Of three steps the answer names whom each one uses on the way, and that it is whole: an agent asked once more for each row."""
     said = _told(shop, "store.go:Disk.Fetch:Method", "impact", max_depth=3)
@@ -199,7 +238,7 @@ def test_who_runs_a_method_and_who_needs_its_shape_are_told_apart(shop: Path) ->
         said
         == """## Changing `Disk.Fetch` [store.go:7] affects 5 symbols in 1 file, 3 of them only possible, and no tests
 
-All that the graph has up to 3 steps, tests among it. Each row beyond the first step names whom it uses on the way (via).
+Whole up to 3 steps, tests among it, 3 of them only possible: no other line of code, settings or scripts names one of these, but for imports in these files. Each row beyond the first step names whom it uses on the way (via).
 
 store.go
 - `direct`:17 -- will break (direct caller at 17)
@@ -219,6 +258,419 @@ store.go
     assert "- open [store.go:11] (Function), needs its shape alone, a value is taken as an interface there\n   11 | " in _said(
         shop, "store.go:Disk.Fetch:Method"
     )
+
+
+#: By language: a class with a caller, a line that may use it, which nobody can say, and the same line where it is known.
+MAY_USE = {
+    "Python": (
+        {"cart.py": "class Cart:\n    def price(self):\n        return 1\n\n\ndef total(cart: Cart):\n    return cart.price()\n"},
+        ("later.py", "def show(thing):\n    return getattr(thing, 'price')()\n"),
+        "from cart import Cart\n\n\ndef show(thing: Cart):\n    return thing.price()\n",
+        ("cart.py:Cart.price:Method", "`price`: later.py: 2"),
+    ),
+    "TypeScript": (
+        {"cart.ts": "export class Cart {\n  price() { return 1 }\n}\nexport function total(cart: Cart) { return cart.price() }\n"},
+        ("later.ts", "export function show(thing: any) {\n  return thing.price()\n}\n"),
+        "import { Cart } from './cart'\nexport function show(thing: Cart) {\n  return thing.price()\n}\n",
+        ("cart.ts:Cart.price:Method", "`price`: later.ts: 2"),
+    ),
+    "Go": (
+        {
+            "go.mod": "module shop\n\ngo 1.22\n",
+            "cart.go": "package shop\n\ntype Cart struct{}\n\nfunc (Cart) Price() int { return 1 }\n\nfunc total(c Cart) int { return c.Price() }\n",
+        },
+        ("later.go", 'package shop\n\nimport "reflect"\n\nfunc show(v any) { reflect.ValueOf(v).MethodByName("Price").Call(nil) }\n'),
+        "package shop\n\nfunc show(c Cart) int { return c.Price() }\n",
+        ("cart.go:Cart.Price:Method", "`Price`: later.go: 5"),
+    ),
+}
+
+
+@pytest.mark.parametrize(("files", "later", "known", "asked"), MAY_USE.values(), ids=MAY_USE)
+def test_impact_is_whole_only_where_every_line_of_code_is_explained(
+    tmp_path: Path, files: dict[str, str], later: tuple[str, str], known: str, asked: tuple[str, str]
+) -> None:
+    repo = Repo(tmp_path / "repo")
+    for path, text in [*files.items(), later]:
+        repo.write(path, text)
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    open_line = f"1 line of code names one of these, and no link says what is meant there:\n- {asked[1]}"
+    said, printed = _told(repo.path, asked[0], "impact"), _printed(repo.path, "impact", asked[0])
+    assert open_line in said and open_line in printed
+    assert "Whole" not in said + printed and "All that the graph has to the end" in said
+    name, path, line = re.findall(r"[\w.]+", asked[1])
+    data = json.loads(_printed(repo.path, "impact", asked[0], "--json"))
+    assert (data["lines_without_a_link"], data["not_looked_at"], data["whole"]) == ({name: [[path, int(line)]]}, [], False)
+    assert [
+        (at["file_path"], at["line"]) for at in json.loads(_printed(repo.path, "callers", asked[0], "--json"))["lines_without_a_link"]
+    ] == [(path, int(line))]
+    in_callers = f"1 more line of code names `{name}`, and no link says what is meant there:\n- {path}:{line} in show | "
+    assert in_callers in _told(repo.path, asked[0]) and in_callers in _printed(repo.path, "callers", asked[0])
+    repo.write(later[0], known)
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    said, printed = _told(repo.path, asked[0], "impact"), _printed(repo.path, "impact", asked[0])
+    whole = "no other line of code, settings or scripts names one of these, but for imports in these files."
+    assert f"Whole to the end, tests among it: {whole}" in said and f"Whole: {whole}" in printed and "no link says" not in said + printed
+    assert json.loads(_printed(repo.path, "impact", asked[0], "--json"))["whole"]
+
+
+def test_who_only_may_use_it_is_in_a_whole_answer_and_counted(tmp_path: Path) -> None:
+    """Nobody can say what ``thing`` is, and the only class with a price is this one: it is in the list, so nobody is missing."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("cart.py", "class Cart:\n    def price(self):\n        return 1\n\n\ndef total(cart: Cart):\n    return cart.price()\n")
+    repo.write("later.py", "def show(thing):\n    return thing.price()\n\n\ndef page(thing):\n    return show(thing)\n")
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    said, printed = _told(repo.path, "cart.py:Cart.price:Method", "impact"), _printed(repo.path, "impact", "cart.py:Cart.price:Method")
+    assert "Whole to the end, tests among it, 2 of them only possible: " in said and "\nWhole, 2 of them only possible: " in printed
+    assert "- `show`:1 -- " in said and "possible" in said.partition("- `show`:1 -- ")[2].partition("\n")[0]
+
+
+def test_what_nobody_uses_by_the_graph_may_be_used_all_the_same(tmp_path: Path) -> None:
+    """There such a line counts most: all that the answer said was to look for it with another program."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("cart.py", "class Cart:\n    def price(self):\n        return 1\n\n    def spare(self):\n        return 2\n")
+    repo.write("later.py", "def show(thing):\n    return getattr(thing, 'price')()\n")
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    open_line = "1 line of code names one of these, and no link says what is meant there:\n- `price`: later.py: 2"
+    said = _told(repo.path, "cart.py:Cart.price:Method", "impact")
+    assert "no callers found" in said and open_line in said and "grep" not in said
+    assert open_line in _printed(repo.path, "impact", "cart.py:Cart.price:Method")
+    said = _told(repo.path, "cart.py:Cart.spare:Method", "impact")
+    assert "No line of code, settings or scripts in the project names it, but for imports." in said and "grep" not in said
+
+
+@pytest.mark.parametrize("limit", ["_MOST_FILES", "_MOST_SYMBOLS"])
+def test_impact_names_what_it_did_not_look_at_and_is_not_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
+    """A name that stands in very many files would make the question take seconds. What was asked for comes first."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("lib.py", "def price():\n    return 1\n\n\ndef total():\n    return price()\n")
+    repo.write("use.py", "from lib import total\n\n\ndef pay():\n    return total()\n")
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    assert "Whole to the end" in _told(repo.path, "price", "impact")
+    monkeypatch.setattr(unexplained, limit, 1)
+    said = _told(repo.path, "price", "impact")
+    assert "\nNot looked at for lines without a link: `total`, `pay`. `callers` has them for each." in said and "Whole" not in said
+
+
+def test_the_names_whose_lines_have_no_room_are_told(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nobody can ask `callers` for a name that the answer only counts."""
+    repo = Repo(tmp_path / "repo")
+    repo.write("lib.py", "def price():\n    return 1\n\n\ndef total():\n    return price()\n\n\ndef pay():\n    return total()\n")
+    repo.write(
+        "later.py", "import lib\n\n\ndef show(name):\n    getattr(lib, 'price')()\n    getattr(lib, 'total')()\n    getattr(lib, 'pay')()\n"
+    )
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    monkeypatch.setattr(unexplained, "_ROOM_OPEN", 1)
+    assert "- `price`: later.py: 5\n- and 2 lines for 2 more names, `callers` has them: `total`, `pay`" in _told(
+        repo.path, "price", "impact"
+    )
+
+
+def test_impact_names_what_it_did_not_look_at_though_another_has_the_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = Repo(tmp_path / "repo")
+    repo.write("lib.py", "def price():\n    return 1\n")
+    repo.write("use.py", "import lib\n\n\ndef price():\n    return lib.price()\n")
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    asked = "lib.py:price:Function"
+    assert "Whole to the end" in _told(repo.path, asked, "impact")
+    monkeypatch.setattr(unexplained, "_MOST_SYMBOLS", 1)
+    said = _told(repo.path, asked, "impact")
+    assert "\nNot looked at for lines without a link: `price`." in said and "Whole" not in said
+
+
+#: Users that no call in the code leads to, or that stand in no code at all, beside `spare`, of which only its docs speak.
+HOLES = {
+    "lib.py": """from typing import Protocol
+
+
+class Cart:
+    def __init__(self, n):
+        self.n = n
+
+
+def makes():
+    return Cart(3)
+
+
+def makes_user():
+    return makes()
+
+
+def tax(n):
+    return n * 2
+
+
+def duty():
+    return tax(4)
+
+
+def table(n):
+    return n
+
+
+TABLE = {"a": table}
+
+
+def table_user(k):
+    return TABLE[k](1)
+
+
+def spare():
+    return 1  # as spare as it gets
+
+
+if __name__ == "__main__":
+    spare()
+
+
+class Costs(Protocol):
+    def cost(self): ...
+
+
+class Apple:
+    def cost(self):
+        return 1
+
+
+class Stone:
+    def weight(self):
+        return 2
+
+
+def far_right():
+    return 3
+
+
+def renamed():
+    return 4
+
+
+def ask(thing: Costs):
+    return thing.cost()
+""",
+    "kept.py": """from lib import far_right, renamed as other
+
+KEPT = {}
+
+
+def register(work):
+    KEPT[work.__name__] = work
+    return work
+
+
+@register
+def nightly():
+    return 1
+
+
+LONG = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "far": far_right}
+OTHER = {"cheap": other}
+
+
+def run(name):
+    return KEPT[name]() + LONG["far"]() + OTHER["cheap"]()
+
+
+class Shelf:
+    def copy(self):
+        return Shelf()
+""",
+    "hooks.toml": '[hooks]\non_pay = "lib:duty"\n',
+    "run.sh": 'python -c "import lib; print(lib.tax(3))"\n',
+    "README.md": "`spare` gives one.\n",
+    "shop.ts": """export class Box {
+  $price(n: number) { return n }
+  price(n: number) { return n }
+}
+export function sure(b: Box) { return b.$price(1) }
+export function open(box: any) { return box.$price(2) }
+interface Fetches { fetch(): number }
+class Disk { fetch() { return 1 } }
+class Tape { fetch() { return 2 } rewind() {} }
+export function read(from: Fetches) { return from.fetch() }
+export function wind(tape: Tape) { return tape.fetch() }
+function keep(target: any, name?: any): any { return target }
+@keep
+export class Kept {
+  @keep
+  jump() { return 3 }
+}
+export class Pair {
+  twin() { return new Pair() }
+}
+@keep({
+  path: 'routed',
+})
+// what comes first
+export class Routed {}
+""",
+    "pages.tsx": """export function Home() { return <p>home</p> }
+export function Aside() { return <p>aside</p> }
+export function Shown() { return <main><Aside /></main> }
+export function useCart() { return 1 }
+export function useAny(hook: any) { return hook() }
+const PAGES = [{ page: Home }]
+export function App() { const Page = PAGES[0].page; useAny(useCart); return <Page /> }
+""",
+    "text.py": """import subprocess
+import sys
+
+
+def paid(n):
+    return n
+
+
+def taxed(n):
+    return n
+
+
+def named(n):
+    "Never call text.named(1) twice."
+    return n
+
+
+def start():
+    subprocess.run([sys.executable, "-c", "import text; text.paid(4)"])
+    print("named in a sentence, not in code")
+    return eval("taxed(3)")
+""",
+    "go.mod": "module shop\n\ngo 1.22\n",
+    "shop.go": """package shop
+
+import "example.com/outside"
+
+type Lone struct{}
+
+func (Lone) Weight() int { return 1 }
+
+type Bag struct{ Weight int }
+
+func Both(v any, b Bag) int { return outside.Made(v).Weight() + b.Weight }
+
+type Duo struct{}
+
+func (Duo) Copy() Duo {
+	return Duo{}
+}
+""",
+}
+
+
+@pytest.fixture(scope="module")
+def holes(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    repo = Repo(tmp_path_factory.mktemp("holes") / "repo")
+    for path, text in HOLES.items():
+        repo.write(path, text)
+    repo.commit("holes")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    return repo.path
+
+
+_Lines = dict[str, list[list[str | int]]]  # by name, each with its file
+
+
+def test_who_makes_one_is_a_step_from_its_constructor_and_who_calls_that_two(holes: Path) -> None:
+    """The class runs its constructor, but nobody asks for that step: with two steps the answer had one, and called itself whole."""
+    asked = "lib.py:Cart.__init__:Method"
+    data = json.loads(_printed(holes, "impact", asked, "--depth", "2", "--json"))
+    steps = {row["name"]: (row["depth"], row["possible"]) for rows in data["tiers"].values() for row in rows}
+    assert steps == {"Cart": (1, False), "makes": (1, False), "makes_user": (2, False)} and data["whole"]
+    assert "- `makes_user`:13 -- likely affected (2 hops via `makes` [lib.py:9] at 14)" in _told(holes, asked, "impact", max_depth=2)
+    [one] = [
+        row
+        for row in json.loads(_printed(holes, "impact", asked, "--depth", "1", "--json"))["tiers"]["will_break"]
+        if row["name"] == "makes"
+    ]
+    assert one["depth"] == 1
+
+
+@pytest.mark.parametrize(
+    ("asked", "code", "beside", "handed_on"),
+    [
+        ("lib.py:tax:Function", {}, {"duty": [["hooks.toml", 2]], "tax": [["run.sh", 1]]}, {}),
+        ("lib.py:duty:Function", {}, {"duty": [["hooks.toml", 2]]}, {}),
+        ("lib.py:table:Function", {}, {}, {"table": [["lib.py", 29]]}),
+        ("shop.ts:Box.$price:Method", {"$price": [["shop.ts", 6]]}, {}, {}),
+        ("shop.ts:Box.price:Method", {}, {}, {}),
+        ("lib.py:spare:Function", {}, {}, {}),
+        ("lib.py:Apple.cost:Method", {"cost": [["lib.py", 67]]}, {}, {}),
+        ("shop.ts:Disk.fetch:Method", {"fetch": [["shop.ts", 10]]}, {}, {}),
+        ("shop.ts:Tape.fetch:Method", {"fetch": [["shop.ts", 10]]}, {}, {}),
+        ("shop.go:Lone.Weight:Method", {"Weight": [["shop.go", 11]]}, {}, {}),
+        # ``run`` calls what stands in the table, so it is among the users, and another line has its name: ``subprocess.run``
+        ("lib.py:far_right:Function", {"run": [["text.py", 19]]}, {}, {"far_right": [["kept.py", 16]]}),
+        ("lib.py:renamed:Function", {"run": [["text.py", 19]]}, {}, {"renamed": [["kept.py", 17]]}),
+        ("kept.py:nightly:Function", {}, {}, {"nightly": [["kept.py", 11]]}),
+        ("shop.ts:Kept.jump:Method", {}, {}, {"jump": [["shop.ts", 15]]}),
+        ("shop.ts:Routed:Class", {}, {}, {"Routed": [["shop.ts", 21]]}),
+        ("pages.tsx:Home:Component", {}, {}, {"Home": [["pages.tsx", 6]]}),
+        ("pages.tsx:Aside:Component", {}, {}, {}),
+        ("pages.tsx:useCart:Hook", {}, {}, {"useCart": [["pages.tsx", 7]]}),
+        ("text.py:paid:Function", {"paid": [["text.py", 19]]}, {}, {}),
+        ("text.py:taxed:Function", {"taxed": [["text.py", 21]]}, {}, {}),
+        ("text.py:named:Function", {}, {}, {}),
+    ],
+    ids=[
+        "a script",
+        "settings",
+        "a table",
+        "a dollar",
+        "not the one with a dollar",
+        "docs alone",
+        "a protocol",
+        "an interface that it fits, and no class that it does not",
+        "an interface beside its own caller",
+        "two of the name on one line",
+        "a table, far to the right",
+        "a table, under another name",
+        "a decorator",
+        "a decorator in TypeScript",
+        "one over several lines",
+        "a component in a table",
+        "one that is only shown",
+        "a hook that is handed on",
+        "code for another Python",
+        "code for eval",
+        "a docstring and a sentence",
+    ],
+)
+def test_impact_names_each_line_that_may_use_it_and_is_whole_without_any(
+    holes: Path, asked: str, code: _Lines, beside: _Lines, handed_on: _Lines
+) -> None:
+    data = json.loads(_printed(holes, "impact", asked, "--json"))
+    assert (data["lines_without_a_link"], data["lines_beside_the_code"], data["handed_on"]) == (code, beside, handed_on)
+    assert data["whole"] == (not code and not beside and not handed_on)
+    said, printed = _told(holes, asked, "impact"), _printed(holes, "impact", asked)
+    for name, places in [*code.items(), *beside.items(), *handed_on.items()]:
+        line = f"\n- `{name}`: {places[0][0]}: {places[0][1]}\n"
+        assert line in f"{said}\n" and line in printed
+    if beside:
+        n = "1 line" if len(beside) == 1 else f"{len(beside)} lines"
+        head = f"\n{n} in settings, scripts or pages name{'s' if len(beside) == 1 else ''} one of these, and only reading tells whether"
+        assert head in said and head in printed
+
+
+@pytest.mark.parametrize(
+    ("asked", "lines"),
+    [
+        ("kept.py:Shelf:Class", [["kept.py", 26]]),
+        ("shop.ts:Pair:Class", [["shop.ts", 19]]),
+        ("shop.go:Duo:Class", [["shop.go", 15], ["shop.go", 16]]),
+    ],
+    ids=["Python", "TypeScript", "Go"],
+)
+def test_where_it_uses_itself_is_told(holes: Path, asked: str, lines: list[list[str | int]]) -> None:
+    """Such a line breaks with it, and its link leads from the symbol to itself: it was neither among the users nor among the open lines."""
+    data = json.loads(_printed(holes, "impact", asked, "--json"))
+    assert (data["inside_itself"], data["lines_without_a_link"], data["whole"]) == (lines, {}, True)
+    told = f"\nInside itself: {lines[0][0]}: {', '.join(str(line) for _, line in lines)}"
+    assert told in _told(holes, asked, "impact") and told in _printed(holes, "impact", asked)
 
 
 def test_who_uses_a_constructor_is_who_makes_one(shop: Path) -> None:

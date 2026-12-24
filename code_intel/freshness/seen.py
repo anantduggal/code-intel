@@ -145,11 +145,14 @@ class Look:
         went_by: Callable[[bool], bool],
         left: Mapping[str, str],
         edited: Set[Path],
+        others: Iterable[str] = (),
+        counts: Callable[[str], bool] = lambda path: False,
     ) -> None:
         """Write beside the ``graph``, which is up to date, what makes it so: this look, if it still holds, and the files that the
         graph was made of, if they are as it ``read`` them, with the ``folders`` that no list of git's has. ``given``: see
         :func:`what_is_left`, None where the graph finds its project. ``left``: the edits that it lacks, with their places on the disk. ``went_by``: whether these folders are as the graph knows them and,
-        unless that is ``certain``, whether git lists the files, and there are the settings and the commit, that it is up to date with."""
+        unless that is ``certain``, whether git lists the files, and there are the settings and the commit, that it is up to date with. ``others``: files that the graph has nothing of,
+        and would have with other content: with what one has now, if it ``counts``."""
         try:
             files = {
                 os.path.abspath(path): (_as_edited if path in edited else _as_read)(os.path.abspath(path), as_read(state))
@@ -158,6 +161,10 @@ class Look:
             for folder in folders:
                 files[folder] = _found(folder)
                 files.update((path, _found(path)) for path in map(os.path.abspath, _entries(folder)) if os.path.isfile(path))
+            for path in others:
+                files.setdefault(path, _found(path))
+                if (stamp := _stamp(path)) is not None and _is_young(stamp, self.begun) and counts(path):
+                    return  # it was not like that when it was compared
             tells = _where_a_folder_tells(graph)
             disk, files = ({path: _settled(path, found, self.begun, tells) for path, found in part.items()} for part in (self.disk, files))
             certain = not any(isinstance(found, tuple) for found in disk.values()) and all(

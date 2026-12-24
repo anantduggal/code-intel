@@ -1,0 +1,2 @@
+In Python, whoever reads the name of a class, a constant, a function or a method, wherever the name stands, has a REFERENCES link to it. Before, only a function,
+a method or another name for something had one, and only in some places.

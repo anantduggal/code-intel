@@ -15,8 +15,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
 
+from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
-from pipeline.repo_files import LookedFor
+from pipeline.languages.of_file import LANGUAGE
+from pipeline.repo_files import RepoReads
 from pipeline.scan import read_file
 
 WORKTREE = "WORKTREE"
@@ -81,13 +83,16 @@ class Snapshot:
 
     ref: str
     sha: str  # commit sha, or WORKTREE
-    root: Path  # folder holding the files of this side (scratch for a ref, the repo for WORKTREE, or a copy of its files)
+    # folder holding the files of this side: the repo for WORKTREE, or a copy of its files; for a ref a scratch folder, which is not
+    # there where the graph came from the cache (:func:`code_intel.review.snapshot.laid_out` writes it)
+    root: Path
     graph: KnowledgeGraph
     files: list[str] = field(default_factory=list)
     repo: Path | None = None  # the git repository, to read a file back once the scratch copy is gone
     copied: Path | None = None  # for WORKTREE: the repository, where the root is a copy, since the user hides changes from git
     hidden: frozenset[str] = frozenset()  # ... in these files
-    asked: LookedFor = field(default_factory=LookedFor, repr=False)  # the files besides its source that decided links
+    asked: RepoReads = field(default_factory=RepoReads, repr=False)  # the files besides its source that decided links
+    languages: frozenset[str] | None = None  # the language plug-ins that read it, where the build has noted them
     _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
     _known: frozenset[str] | None = field(default=None, repr=False, compare=False)  # self.files, to test membership
 
@@ -96,6 +101,14 @@ class Snapshot:
         if rel_path not in self._lines:
             self._lines[rel_path] = self.source(rel_path).decode("utf-8", errors="replace").splitlines()
         return self._lines[rel_path]
+
+    def language(self, path: str | None) -> str | None:
+        """What a file of this side without an ending is written in, as the build read its first line."""
+        node = self.graph.get_node(f"{path}:{path.rpartition('/')[2]}:{NodeKind.FILE}") if path else None
+        return (node.metadata or {}).get(LANGUAGE) if node is not None else None
+
+    def is_python(self, path: str | None) -> bool:
+        return path is not None and (path.endswith(".py") or self.language(path) == "python")
 
     @property
     def home(self) -> Path:

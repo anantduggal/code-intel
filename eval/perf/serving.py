@@ -1,6 +1,6 @@
 """Reproduce Django graph serving measurements on a trusted local benchmark graph.
 
-Run "seeds" separately. Only that step reads the trusted pickle, whose iteration
+Run "seeds" separately. Only that step reads the whole graph, whose iteration
 order determines ties for the top 50. The server must never deserialize it.
 """
 

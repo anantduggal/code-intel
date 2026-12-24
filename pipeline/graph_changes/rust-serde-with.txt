@@ -1,0 +1,1 @@
+Rust functions that serde calls for #[serde(with = ..)] are dead-code roots.

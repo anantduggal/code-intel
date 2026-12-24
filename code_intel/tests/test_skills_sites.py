@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +18,8 @@ from code_intel.db import GraphStore
 from code_intel.skills import source
 from code_intel.skills.report import render
 from code_intel.skills.sites import OPEN_CLASSES, Hit, Sites, find_sites
-from code_intel.skills.source import LineView, Match, PythonView, Shape, search, use_shape, view_of
-from code_intel.tests.graph_fixture import build_python_graph
+from code_intel.skills.source import LineView, Match, PythonView, Shape, receiver, search, use_shape, view_of
+from code_intel.tests.graph_fixture import build_graph, build_python_graph
 
 FILES = {
     "shop/__init__.py": "",
@@ -210,6 +211,14 @@ def test_cli_name_mode_searches_a_word_with_no_graph_symbol(shop: tuple[Path, Pa
     assert run.exit_code == 0 and "Name mode" in run.output and "shop/cart.py:6" in run.output
 
 
+def test_name_mode_prints_the_line_where_a_symbol_is_handed_on(tmp_path: Path) -> None:
+    """The graph knows whose name stands there, but asked for the word alone, each line that has it is wanted."""
+    db = built(tmp_path / "repo", {"a.py": "def price(n):\n    return n\n\n\nbest = max([1], key=price)\n"})
+    run = CliRunner().invoke(cli, ["sites", "--name", "price", "--db", str(db), "--repo", str(tmp_path / "repo")])
+    assert run.exit_code == 0 and "a.py:5  at module level  best = max([1], key=price)" in run.output
+    assert ": 0 code line(s) to decide by reading" in run.output  # the graph has decided it
+
+
 # ------------------------------------------------------------------------------------------------ closed only when settled
 # A use is closed only when the graph or the text settles it; each spec below is a way a use could be closed wrongly.
 
@@ -359,6 +368,27 @@ def test_in_name_mode_a_parameter_of_that_name_is_wanted_not_local(edge_repo: tu
     assert hit_at(sites, "lib/local.py", "if helper:").cls == "reference"
 
 
+@pytest.mark.parametrize(
+    ("path", "define", "blanks", "cls"),
+    [
+        ("bundle.js", "function c(n){return n}", "", "unresolved-call"),  # a build leaves minified files out of the graph
+        ("bundle.js", "function c(n){return n}", "  ", "unresolved-call"),
+        ("table.py", "def c(n): return n", "", "calls-target"),
+    ],
+)
+def test_a_line_of_a_whole_bundle_is_answered(tmp_path: Path, path: str, define: str, blanks: str, cls: str) -> None:
+    """One statement of 200,000 characters that JavaScript and Python both read, as a bundler or a data table writes it."""
+    line = "x=[" + ",".join(["a" + "[0].b(1)" * 249 + ",c(1)"] * 100) + "]"
+    adapter = GraphStore(tmp_path / "graph.db")
+    adapter.init_db()
+    adapter.bulk_load(build_graph(tmp_path, {path: f"{define}\n{blanks}{line}\n"}))
+    sites = find_sites(adapter, "name:c", tmp_path / "repo")
+    assert [(h.line, h.code) for h in sites.hits] == [(1, define), (2, line[:160])]
+    if path.endswith(".py"):
+        sites = find_sites(adapter, "table.py:c:Function", tmp_path / "repo")
+    assert [h.cls for h in sites.hits] == ["definition", cls]
+
+
 # ------------------------------------------------------------------------------------------------ source.py
 
 
@@ -380,6 +410,11 @@ def match(text: str, name: str = "total") -> Match:
         ("x = total(1)", Shape.CALL),
         ("total <int>(1)", Shape.CALL),
         ("total!(x)", Shape.CALL),
+        ("total<Map<K, V> >(1)", Shape.OTHER),  # only one pair of brackets is read
+        ("a = total < b; c > (d)", Shape.CALL),  # as the pattern has it: the first ``>`` stands before a bracket
+        ("a = total < b > c, d > (e)", Shape.OTHER),
+        ("@pkg.total", Shape.DECORATOR),
+        ("@a.b(total)", Shape.OTHER),
         ("@total", Shape.DECORATOR),
         ("f(total)", Shape.OTHER),
     ],
@@ -388,10 +423,129 @@ def test_use_shape_reads_the_characters_around_the_name(text: str, shape: Shape)
     assert use_shape(match(text)) == shape
 
 
+class _Text(str):
+    """A line that counts the characters which are read of it."""
+
+    read = 0
+
+    def __getitem__(self, at):  # type: ignore[no-untyped-def]
+        part = super().__getitem__(at)
+        _Text.read += len(part)
+        return part
+
+    def _over(self, name: str, *args):  # type: ignore[no-untyped-def]
+        _Text.read += len(range(*slice(*args[1:3]).indices(len(self)))) if len(args) > 1 else len(self)
+        return getattr(super(), name)(*args)
+
+    def find(self, *args):  # type: ignore[no-untyped-def]
+        return self._over("find", *args)
+
+    def rfind(self, *args):  # type: ignore[no-untyped-def]
+        return self._over("rfind", *args)
+
+    def strip(self, *args):  # type: ignore[no-untyped-def]
+        return self._over("strip")
+
+
+class _Pattern:
+    """A pattern that counts what it searches; one that only looks at a place (``match``) counts what it matched."""
+
+    def __init__(self, pattern: re.Pattern[str]) -> None:
+        self.pattern = pattern
+
+    def search(self, text: str, start: int = 0, end: int | None = None) -> re.Match[str] | None:
+        _Text.read += (len(text) if end is None else end) - start
+        return self.pattern.search(text, start, len(text) if end is None else end)
+
+    def finditer(self, text: str) -> Iterator[re.Match[str]]:
+        _Text.read += len(text)
+        return self.pattern.finditer(text)
+
+    def match(self, text: str, start: int = 0) -> re.Match[str] | None:
+        found = self.pattern.match(text, start)
+        _Text.read += found.end() - start if found else 1
+        return found
+
+
+class _Re:
+    escape = staticmethod(re.escape)
+
+    @staticmethod
+    def compile(pattern: str) -> _Pattern:
+        return _Pattern(re.compile(pattern))
+
+    @staticmethod
+    def finditer(pattern: str, text: str) -> Iterator[re.Match[str]]:
+        return _Re.compile(pattern).finditer(text)
+
+    @staticmethod
+    def search(pattern: str, text: str) -> re.Match[str] | None:
+        return _Re.compile(pattern).search(text)
+
+
+@pytest.mark.parametrize(
+    "around",
+    ["a.b(c)[d].total(1),", "fn total <x, ", "'total' + `${total}` /* total */ ", "\u00e9 total ", "import total as t "],
+    ids=["members", "keywords", "strings", "other-letters", "imports"],
+)
+def test_a_line_is_read_once_however_many_places_of_the_name_it_holds(monkeypatch: pytest.MonkeyPatch, around: str) -> None:
+    for name, pattern in vars(source).copy().items():
+        if isinstance(pattern, re.Pattern):
+            monkeypatch.setattr(source, name, _Pattern(pattern))
+    monkeypatch.setattr(source, "re", _Re)
+
+    def read_of_each_character(times: int) -> float:
+        line, _Text.read = _Text(around * times), 0
+        view = LineView(slash_comments=True)
+        for found in re.finditer(r"\btotal\b", line):
+            m = Match("app.js", 1, found.start(), line, "total")
+            for ask in (view.text_at, view.defines, view.imports, view.import_alias, view.local, view.stands, use_shape, receiver):
+                ask(m)
+        return _Text.read / len(line)
+
+    assert read_of_each_character(400) <= 1.1 * read_of_each_character(100)
+
+
+def test_the_places_of_a_line_share_its_text(tmp_path: Path) -> None:
+    (tmp_path / "app.js").write_text("first()\n" + "total(1);" * 50 + "\n\ntotal(2)")
+    found = search(tmp_path, ["total"])
+    assert [(m.line, m.col) for m in found] == [(2, 9 * i) for i in range(50)] + [(4, 0)]
+    assert len({id(m.text) for m in found}) == 2 and found[-1].text == "total(2)"
+
+
+def test_the_value_of_a_string_is_found_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    line, asked, value_of = 'x = "' + "total " * 50 + '"', list[str](), source._literal
+    monkeypatch.setattr(source, "_literal", lambda token: asked.append(token) or value_of(token))
+    view = PythonView.parse(line + "\n")
+    assert view is not None
+    assert {view.text_at(Match("x.py", 1, m.start(), line, "total")) for m in re.finditer("total", line)} == {"total " * 50}
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "on"),
+    [
+        ("total()", ""),
+        ("x = self.total()", "self"),
+        ("f(a, self.ctx[0].get().total)", "self.ctx[0].get()"),
+        ("a.b . total", ""),  # a blank ends it
+        ("x = a.\u00e9t\u00e9. total", "a.\u00e9t\u00e9"),
+        ("...total", ".."),
+        (".total", ""),
+    ],
+)
+def test_the_receiver_is_all_that_stands_before_the_last_dot(text: str, on: str) -> None:
+    assert receiver(match(text)) == on
+
+
 @pytest.mark.parametrize(
     ("text", "seen_as"),
     [
         ("x = total()", None),  # code
+        (r"x = 'it\'s the total'", ""),  # an escaped quote: in a string, its value is not known
+        (r"x = 'it\'s'; total()", None),
+        ("x = `a ${b} total`", "a ${b} total"),
+        ("x = `a ${b + total}`", None),
         ("// the total", ""),  # a comment
         ("  * the total", ""),  # a block comment's continuation
         ("-- the total", ""),
@@ -460,6 +614,7 @@ def test_line_numbers_count_newlines_only_as_the_parser_does(tmp_path: Path) -> 
         ("tool.py", "n = a // total(b)"),  # Python's // divides (a file that does not parse falls back to lines)
         ("app.js", 'u = "http://x/" + total(1);'),  # // inside a string
         ("app.js", "/* a */ total(1);"),  # a block comment closed before the name
+        ("app.js", "f('/*'); total(1);"),  # and one that a string holds
     ],
 )
 def test_line_patterns_never_read_code_as_prose(path: str, text: str) -> None:
@@ -473,6 +628,7 @@ def test_line_patterns_never_read_code_as_prose(path: str, text: str) -> None:
         ("main.go", "x := 1 /* the total */"),
         ("Lib.java", 'int x = f("a"); // total'),
         ("lib.rs", "let x = 1; // total"),
+        ("app.js", "f('//', 1); /* a */ g(); /* total"),  # the comment that is still open
     ],
 )
 def test_a_trailing_comment_is_prose(path: str, text: str) -> None:
@@ -536,6 +692,13 @@ def test_a_local_use_after_non_ascii_text_on_its_line_is_still_local(before: str
     line = f"    s = {before}total = 1"
     view = PythonView.parse(f"def f():\n{line}\n    return total\n")
     assert view is not None and view.local(Match("a.py", 2, line.index("total"), line, "total"))
+
+
+def test_each_string_of_a_line_has_its_own_value() -> None:
+    line = 'x = ["a total", total, "total", "b"] # total'
+    view = PythonView.parse(line + "\n")
+    assert view is not None
+    assert [view.text_at(Match("x.py", 1, m.start(), line, "total")) for m in re.finditer("total", line)] == ["a total", None, "total", ""]
 
 
 def test_a_call_inside_an_f_string_is_code() -> None:

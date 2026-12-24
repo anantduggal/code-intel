@@ -113,7 +113,7 @@ class Index:
         if self.meta.get("format") != SCHEMA:
             return True
         try:
-            built = os.stat(graph_pickle(self.db))
+            built = os.stat(graph_file(self.db))
         except OSError:
             return True
         if f"{built.st_size}:{built.st_mtime_ns}" != self.meta.get("graph_stamp"):
@@ -251,8 +251,8 @@ def ident_lines(idx: Index, pattern: str) -> list[str]:
     return out
 
 
-def graph_pickle(db: str) -> str:
-    """The graph's pickle for the index's ``db``, found as code_intel.freshness.revisions.graph_dir finds it but
+def graph_file(db: str) -> str:
+    """The graph's file for the index's ``db``, found as code_intel.freshness.revisions.graph_dir finds it but
     without importing code_intel: in ``graphs/<rev>/`` when ``CURRENT`` names a revision that exists, else beside
     ``db`` (a legacy state directory, or a ``db`` inside a revision)."""
     folder = os.path.dirname(db)
@@ -263,7 +263,7 @@ def graph_pickle(db: str) -> str:
             folder = rev
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    return os.path.join(folder, "graph.pickle")
+    return os.path.join(folder, "graph.db")
 
 
 def link_beside(index_path: str, lock: str) -> str:
@@ -300,7 +300,8 @@ def files_of(root: str) -> list[str]:
 
 
 def with_endings(names: list[str], endings: list[str] | None) -> list[str]:
-    return names if endings is None else [name for name in names if os.path.splitext(name)[1] in endings]
+    """Those that a question waits for: also each without an ending, since only its first line says what it is."""
+    return names if endings is None else [name for name in names if os.path.splitext(name)[1] in {"", *endings}]
 
 
 def names_digest(names: list[str]) -> str:

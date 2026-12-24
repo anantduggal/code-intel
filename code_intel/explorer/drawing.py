@@ -605,7 +605,7 @@ def _changes(project: Project, ref: str) -> Mark:
     keep = {key: said[key] for key in ("files", "other_files", "changed_total", "counts", "removed", "notes")}
     if diff:  # the tool's own list has no file that is gone or that git does not know yet
         paths = [str(file.new_path or file.old_path) for file in diff.files]
-        keep["files"] = sorted(path for path in paths if is_graph_file(path))
+        keep["files"] = sorted(path for path in paths if is_graph_file(path) or path in said["files"])
         keep["other_files"] = len(paths) - len(keep["files"])
     mark = Mark("changes", dict.fromkeys(changed, (0, "changed")), ends=changed, said=keep)
     for row in _without_imports(project, said["affected"], changed):
@@ -829,8 +829,6 @@ def _one(project: Project, at: str, keep: dict[str, str], names: int) -> dict[st
     own = _own(project, one)
     reached, touched = _reached(project, at), project.touched(at)
     users = {i: way for i, way in reached.items() if way[0] == 1}  # a function inside it that calls it is one, too
-    for i, touches in touched.items():  # who sets a constant is named, though nothing breaks there when it changes: no `impact` has it
-        users.setdefault(i, (1, touches[0].kind, max(each.sure for each in touches), [[n] for each in touches for n in each.lines]))
     entries, uses = _leads(project, own), dict[str, Reached]()
     for a, b, kind, sure in project.links:
         if a in own and b not in own and b in project.symbols and (b not in uses or _nearer((1, kind, sure, ()), uses[b])):

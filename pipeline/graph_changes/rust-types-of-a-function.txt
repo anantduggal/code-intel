@@ -1,0 +1,1 @@
+Rust types and traits named inside a function are looked up in the function, those around it, then the module: impls, signatures, fields.

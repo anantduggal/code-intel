@@ -36,6 +36,7 @@ from typing import NamedTuple
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
+from pipeline.languages.of_file import is_python
 from pipeline.py_imports import bound_names, imported_module, module_keys, records
 from pipeline.source import read_source_text
 
@@ -81,7 +82,7 @@ def override_roots(
             continue
         if edge.source_id in symbol_by_id:
             # of a TypeScript class a plug-in knows its own calls alone, not what the base calls (``getInitialProps`` of Next's Document)
-            listed_only = edge.source_id in framework_classes and method.file_path.endswith((".py", ".pyi"))
+            listed_only = edge.source_id in framework_classes and is_python(method)
             reason = classes.override_reason(edge.source_id, method.name.rsplit(".", 1)[-1], listed_only)
             if reason:
                 roots[edge.target_id] = reason
@@ -280,6 +281,16 @@ def _comes_with_python(name: str) -> bool:
     folders = (sysconfig.get_path("stdlib"), compiled, os.path.join(compiled, "lib-dynload"))
     at = [*(spec.submodule_search_locations or ()), spec.origin or ""][0]  # the folder of a package, else the file
     return os.path.realpath(os.path.dirname(at)) in {os.path.realpath(folder) for folder in folders}
+
+
+@functools.cache
+def types_of_module(module: str) -> dict[type, frozenset[str]]:
+    """The classes that a module of Python's library has, by name in it, each with the names of all its attributes; none for another module."""
+    if not _importable(module.split(".")):
+        return {}
+    there = _import_attribute(module, [])
+    found = [vars(there)[name] for name in sorted(vars(there))] if isinstance(there, ModuleType) else []
+    return {each: frozenset(name for above in each.__mro__ for name in vars(above)) for each in found if isinstance(each, type)}
 
 
 def _class_attributes(cls: type) -> frozenset[str]:

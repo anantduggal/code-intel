@@ -1,6 +1,6 @@
 """Deterministic query sets for the retrieval eval.
 
-Every set is generated from a built index (``.code-intel/graph.pickle``) plus the repo's source files, with a fixed
+Every set is generated from a built index (``.code-intel/graph.db``) plus the repo's source files, with a fixed
 seed, so no labelling is needed and any public repo can be evaluated:
 
 - ``exact``    -- 100 names of non-test functions/methods/classes; gold = every symbol with that name.
@@ -58,9 +58,9 @@ class QuerySet:
 
 
 def load_graph(index_dir: Path) -> KnowledgeGraph:
-    from code_intel.graph_diff import load_graph as load_pickle
+    from code_intel.graph_diff import load_graph as load_stored
 
-    return load_pickle(index_dir)  # a state directory reads its published revision
+    return load_stored(index_dir)  # a state directory reads its published revision
 
 
 def is_test_node(node: Node) -> bool:

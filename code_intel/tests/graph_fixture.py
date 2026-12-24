@@ -27,6 +27,15 @@ def whole_files(adapter: GraphStore, paths: list[str]) -> Change:
     return Change(rows, rows, RemovedImpact([], {}, {}), len(paths), [])
 
 
+def store(graph: KnowledgeGraph, db: Path) -> None:
+    """The graph as a build leaves it, in the database file ``db``."""
+    db.parent.mkdir(parents=True, exist_ok=True)
+    db.unlink(missing_ok=True)
+    with GraphStore(db) as adapter:
+        adapter.init_db()
+        adapter.bulk_load(graph)
+
+
 def write_repo(root: Path, files: dict[str, str]) -> Path:
     """Write *files* under *root* and stage them in a fresh git repo (the walker lists tracked files)."""
     root.mkdir(parents=True, exist_ok=True)

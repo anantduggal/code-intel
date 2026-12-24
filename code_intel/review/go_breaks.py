@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
@@ -58,7 +57,8 @@ def where_taken(taken: Taken) -> str:
 
 
 def _surface(snap: Snapshot) -> Surface:
-    return Surface(Path(snap.root), snap.files, snap.source)
+    """What a side has in no commit, as a `vendor` folder that git ignores, is in its folder alone, where it has one."""
+    return Surface(snap.root if snap.root.exists() else None, snap.files, snap.source)
 
 
 def sides(ctx: Context) -> tuple[Surface, Surface]:

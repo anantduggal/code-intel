@@ -59,6 +59,9 @@ SCOPE_KINDS = DEFINITION_KINDS - {NodeKind.CONSTANT}
 #: The confidence of a link that only may be: an override, one of several imports or definitions of a name.
 MAY_RUN = 0.6
 
+#: ``resolution_tier`` of the CALLS edge to a method of each class that has everything the code uses on a value without a type.
+USED_ON_VALUE = "used_on_value"
+
 #: In the metadata of a Python method that each of its definitions keeps for type checkers alone (``if TYPE_CHECKING:``).
 TYPING_ONLY = "typing_only"
 
@@ -72,6 +75,8 @@ UNLISTED_CLIENTS = "unlisted_clients"
 SET_BASES = "set_bases"
 #: Its path inside the package it belongs to, for a TypeScript file of a package that is not the root's.
 INSIDE = "inside"
+#: What a TypeScript file asked of the project's settings besides where its imports lead, with each answer: ``[question, text, answer]``.
+ASKED_OF_SETTINGS = "asked_of_settings"
 #: What the file loads by a path that is not written out, or imports without that it leads to a file (pipeline/languages/ts_loads.py).
 LOADS = "loads"
 #: The paths of the project that the file gives to packages (pipeline/languages/ts_given.py).

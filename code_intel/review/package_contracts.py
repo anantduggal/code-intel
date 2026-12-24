@@ -86,7 +86,7 @@ def change_text(ctx: Context, packages: Packages, tokens: int = CHANGE_TOKENS) -
     calls: dict[str, str] = {}  # name -> where the change first calls it
     for fd in ctx.diff.files:
         path = fd.new_path
-        if not path or not path.endswith(".py") or is_test_path(path):
+        if not path or not ctx.head.is_python(path) or is_test_path(path):
             continue
         added = {n for h in fd.hunks for n in h.added}
         for name, line in called(ctx.head.lines(path), added, packages.local):

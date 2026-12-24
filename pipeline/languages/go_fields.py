@@ -12,6 +12,7 @@ from itertools import chain
 from typing import TYPE_CHECKING
 
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
+from code_intel.graph import joined_places
 from code_intel.models import Edge, Node
 from pipeline.languages.engine import text
 from pipeline.languages.go_build import meant
@@ -92,8 +93,8 @@ class Uses:
 
     def __init__(self, walker: _CallWalker) -> None:
         self.w, self.p = walker, walker.p
-        # (user, node, kind) -> how sure it is, its lines, and what is written there
-        self._found: dict[tuple[str, str, EdgeType], tuple[float, set[int], set[tuple[int, str]]]] = {}
+        # (user, node, kind) -> how sure it is at each place (the column is None where the name is not written), and what is put into it there
+        self._found: dict[tuple[str, str, EdgeType], tuple[dict[tuple[int, int | None], float], set[tuple[int, str]]]] = {}
 
     def visit(self, n: SyntaxNode, user: str) -> None:
         # the grammar reads `c.handlers[i](x)` as a conversion to a type with a type argument
@@ -106,14 +107,27 @@ class Uses:
         elif n.type == "composite_literal":
             self._literal(self.w.type_of(n.child_by_field_name("type")), n.child_by_field_name("body"), user)
 
+    def converted(self, value: SyntaxNode, to: GoType | None, user: str) -> None:
+        """`Box(o)` puts what a struct of another type holds into each field of `Box`, and names none of them. Those of `type Box Other` are the
+        fields of `Other`, so nothing gets into them that was not there."""
+        shape, box, held = self.p.underlying(to), self.p.unaliased(to), self.p.unaliased(self.w.infer(value))
+        if value.type != "nil" and isinstance(shape, StructOf) and isinstance(box, TypeRef) and held != box:
+            for name, _type in shape.fields:
+                if (member := self._field(box, name)) is not None and member != self._field(held, name):
+                    self._say(user, member, EdgeType.WRITES, value, None, value=value, sure=held is not None)
+
     def give(self) -> None:
         """Add the links of the file."""
-        for (user, target, kind), (sure, lines, values) in self._found.items():
+        for (user, target, kind), (places, values) in self._found.items():
+            surest, lines = max(places.values()), sorted({line for line, _column in places})
             says = {"values": [list(value) for value in sorted(values)]} if values else {}
-            first = {"source_line": min(lines), "lines": sorted(lines), "language": "go", "resolution_tier": "field"}
-            if len(lines) > 1:  # as every link says its places; one alone is its `source_line`
-                first["places"] = [[line] for line in sorted(lines)]
-            self.w.graph.add_edge(Edge(source_id=user, target_id=target, type=kind, confidence=sure, metadata={**first, **says}))
+            where = {
+                "source_line": lines[0],
+                "lines": lines,
+                "places": joined_places(((*at, sure) for at, sure in places.items()), below=surest),
+            }
+            metadata = {**where, "language": "go", "resolution_tier": "field", **says}
+            self.w.graph.add_edge(Edge(source_id=user, target_id=target, type=kind, confidence=surest, metadata=metadata))
 
     # -- which one is meant
 
@@ -160,10 +174,10 @@ class Uses:
         reads = EdgeType.READS if member[1] else EdgeType.REFERENCES
         written, how = self._written(n)
         if written is None:
-            return self._say(user, member, reads, n)
+            return self._say(user, member, reads, n, _word(n))
         if how != "=":  # `+=`, `++` and `&` take the value as well
-            self._say(user, member, reads, n)
-        self._say(user, member, EdgeType.WRITES, n, value=written, sure=how != "&")
+            self._say(user, member, reads, n, _word(n))
+        self._say(user, member, EdgeType.WRITES, n, _word(n), value=written, sure=how != "&")
 
     def _written(self, n: SyntaxNode) -> tuple[SyntaxNode | None, str]:
         """What is put into a member at this place, and how; None where it is only read. What is put into an entry of it, or into
@@ -209,7 +223,7 @@ class Uses:
             if isinstance(shape, StructOf):
                 name = text(key, self.w.src) if key is not None else shape.fields[i][0] if i < len(shape.fields) else ""
                 if (member := self._field(t, name)) is not None:  # of an embedded type, too, since Go 1.27
-                    self._say(user, member, EdgeType.WRITES, value, value=value)
+                    self._say(user, member, EdgeType.WRITES, value, _inner(key) if key is not None else None, value=value)
                 inner = self.p.member_type(t, name, self.w.gf) if isinstance(t, TypeRef) else dict(shape.fields).get(name)
             else:
                 inner = getattr(shape, "elem", None)
@@ -218,17 +232,39 @@ class Uses:
             if value.type == "literal_value":
                 self._literal(inner, value, user)
 
-    def _say(self, user: str, member: Name, kind: EdgeType, n: SyntaxNode, value: SyntaxNode | None = None, sure: bool = True) -> None:
+    def _say(
+        self,
+        user: str,
+        member: Name,
+        kind: EdgeType,
+        n: SyntaxNode,
+        word: SyntaxNode | None,
+        value: SyntaxNode | None = None,
+        sure: bool = True,
+    ) -> None:
+        """``word``: the name as it is written there; None where the place says it, as in `Till{4}`."""
         declared = self.p.members.declared[member]
         alone, possible = meant(self.w.gf.condition, tuple(condition for _node, condition in declared), self.w.gf.release)
-        line = n.start_point[0] + 1
+        line, column = self.w.place(word) if word is not None else (n.start_point[0] + 1, None)
+        certain = 1.0 if sure and alone is not None and not self._elsewhere_another(member, len(possible)) else MAY_RUN
         for i in (alone,) if alone is not None else possible:
-            node = declared[i][0]
-            known, lines, values = self._found.setdefault((user, node, kind), (0.0, set(), set()))
-            lines.add(line)
+            places, values = self._found.setdefault((user, declared[i][0], kind), ({}, set()))
+            places[line, column] = max(places.get((line, column), 0.0), certain)
             if value is not None:
                 values.add((line, _short(value, self.w.src)))
-            self._found[user, node, kind] = max(known, 1.0 if sure and alone is not None else MAY_RUN), lines, values
+
+    def _elsewhere_another(self, member: Name, with_it: int) -> bool:
+        """Whether the name is something else, a method or a field of what is embedded, in a build that has this file too. A build where the
+        type has nothing of that name does not compile the line, so it takes nothing away."""
+        package, (path, owner, name) = self.p._packages.get(member[0]), member
+        if package is None or not owner or len(package.declared.get(owner, ())) <= with_it:
+            return False
+        return sum(each.found for each in self.p.select(TypeRef(path, owner), name, self.w.gf)) > 1
+
+
+def _word(n: SyntaxNode) -> SyntaxNode:
+    """The name that `x.name` ends in; a plain one is it itself."""
+    return part(n, _SELECTED[n.type][1]) if n.type in _SELECTED else n
 
 
 def _inner(n: SyntaxNode) -> SyntaxNode:

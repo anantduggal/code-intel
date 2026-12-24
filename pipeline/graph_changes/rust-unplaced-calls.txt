@@ -1,0 +1,1 @@
+Rust methods that a call without a link may mean are suspected, not dead; values in LazyLock, LazyCell and NonNull have their type.

@@ -39,6 +39,7 @@ class ConfigPlugin(BaseFrameworkPlugin):
     id = "config"
     display_name = "Conventions from .code-intel.toml"
     languages = frozenset({"python", "typescript", "go", "java", "kotlin", "rust"})
+    route_languages = frozenset({"python"})
 
     def __init__(self, sections: Mapping[str, Mapping[str, Any]] | None = None) -> None:
         sections = sections or {}

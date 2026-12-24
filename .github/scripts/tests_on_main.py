@@ -8,7 +8,7 @@ A hosted job that no runner picks up is cancelled about 15 minutes after it was 
 capacity limits). It tested nothing, yet its run, and so main, reads as failed. This script, run by
 ``.github/workflows/rerun-unacquired.yml`` when a Tests run on main fails, re-runs the run's failed jobs only when
 EVERY failed job is such a job. A job that got a runner and failed is a real failure: then nothing is re-run and the
-run stays failed.
+run stays failed. The job that waits for all parts of the tests is red whenever one of them is: it says nothing of its own.
 
 Only the re-run workflow has write access to Actions and supplies RUN_ID.
 """
@@ -25,6 +25,7 @@ from typing import Any
 
 API = "https://api.github.com"
 FAILED = frozenset({"failure", "cancelled", "timed_out", "startup_failure"})
+OTHERS = "Every part was green"  # the first step of test.yml's job `pytest`: red there, it repeats the red of a part
 
 Fetch = Callable[[str, str], Any]  # (method, path) -> the decoded JSON reply, or None for an empty one
 
@@ -34,9 +35,15 @@ def unacquired(job: dict[str, Any]) -> bool:
     return not job.get("runner_name") and not job.get("steps")
 
 
+def repeats(job: dict[str, Any]) -> bool:
+    """A job that is red only because another one is: that other job is judged by itself."""
+    red = [step.get("name") for step in job.get("steps") or [] if step.get("conclusion") in FAILED]
+    return red[:1] == [OTHERS]
+
+
 def decide(jobs: list[dict[str, Any]]) -> tuple[bool, str]:
     """Whether to re-run the run's failed jobs, and why: only when there are some and none of them got a runner."""
-    failed = [j for j in jobs if j.get("conclusion") in FAILED]
+    failed = [j for j in jobs if j.get("conclusion") in FAILED and not repeats(j)]
     if not failed:
         return False, "no failed job"
     ran = sorted(str(j.get("name")) for j in failed if not unacquired(j))

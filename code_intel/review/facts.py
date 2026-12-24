@@ -553,7 +553,7 @@ def in_symbol(ctx: Context) -> tuple[list[Fact], list[Finding]]:
 def _changed_python(ctx: Context) -> Iterator[tuple[Any, str | None, list[str]]]:
     """Each changed non-test ``.py`` file with its base text (None when new) and its head lines."""
     for fd in ctx.diff.files:
-        if fd.new_path and fd.new_path.endswith(".py") and not is_test_path(fd.new_path):
+        if fd.new_path and ctx.head.is_python(fd.new_path) and not is_test_path(fd.new_path):
             yield fd, ("\n".join(ctx.base.lines(fd.old_path)) if fd.old_path else None), ctx.head.lines(fd.new_path)
 
 

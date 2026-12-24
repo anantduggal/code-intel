@@ -200,12 +200,13 @@ def test_a_constructor_is_known_by_its_edge_whatever_its_name(tmp_path, tier):
 
 
 def test_the_answer_still_says_that_the_search_stopped(tmp_path):
-    """``more`` builds a ``Cart``: a direct use, but its caller ``app`` is 3 hops from ``Cart.__init__``."""
+    """``more`` builds a ``Cart``, a direct use of ``Cart.__init__``, for the class is no step of its own. So its caller ``app`` is two steps away."""
     source = "class Cart:\n    def __init__(self): ...\n\n\ndef more():\n    return Cart()\n\n\ndef app():\n    more()\n"
     adapter = _built(tmp_path, {"cart.py": source})
     init = "cart.py:Cart.__init__:Method"
-    assert "farther away than 2 steps" in format_impact_answer(init, adapter, 2)
-    assert "farther away" not in format_impact_answer(init, adapter, 3)
+    near, far = (format_impact_answer(init, adapter, steps) for steps in (1, 2))
+    assert "`app`" not in near and "farther away than 1 step" in near
+    assert "`app`" in far and "farther away" not in far
 
 
 @pytest.mark.parametrize("hops", [1, 2])

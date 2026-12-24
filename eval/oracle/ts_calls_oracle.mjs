@@ -33,7 +33,8 @@
 //              impl is an over-approximation (like CHA): score it separately.
 // Callee resolution: checker.getSymbolAtLocation(name node), aliases followed with getAliasedSymbol (imports,
 // re-exports, barrels, `export default`), shorthand `{f}` via getShorthandAssignmentValueSymbol, `const f = g` followed
-// one hop (up to 3), overloads collapsed to the implementation; fallback getResolvedSignature(site).declaration.
+// one hop (up to 3), `const { f } = x` to the member f of x, overloads collapsed to the implementation; fallback
+// getResolvedSignature(site).declaration.
 // Only declarations in repo_dir, outside node_modules, not .d.ts are kept.
 // Caller: nearest enclosing FunctionDeclaration / MethodDeclaration / Constructor ("Class.constructor") /
 // Get/SetAccessor / function or arrow or class expression assigned to a const/let/var, class property, object
@@ -414,7 +415,20 @@ for (const cfg of configs) {
     return sym;
   }
 
-  // symbol -> declaration nodes (value side), following shorthand + const-alias hops; collapses overloads.
+  // what `g` or `x.g` names, where a value is no more than that
+  function symbolRead(value) {
+    const read = skipOuter(value);
+    if (!ts.isIdentifier(read) && !ts.isPropertyAccessExpression(read)) return undefined;
+    try { return checker.getSymbolAtLocation(ts.isPropertyAccessExpression(read) ? read.name : read); } catch { return undefined; }
+  }
+
+  // the member of x that `{ f }` or `{ f: g }` takes out of it
+  function memberTakenOut(binding) {
+    const name = propNameText(binding.propertyName ?? binding.name);
+    try { return checker.getTypeAtLocation(binding.parent).getProperty(name); } catch { return undefined; }
+  }
+
+  // symbol -> declaration nodes (value side), following shorthand, const-alias and destructuring hops; collapses overloads.
   function declsOfSymbol(sym, depth = 0) {
     sym = skipAlias(sym);
     if (!sym || !sym.declarations || !sym.declarations.length) return [];
@@ -425,13 +439,16 @@ for (const cfg of configs) {
         if (v && depth < 3) { decls.push(...declsOfSymbol(v, depth + 1)); continue; }
       }
       if (ts.isVariableDeclaration(d) && d.initializer && depth < 3) {
-        const init = skipOuter(d.initializer);
-        if (ts.isIdentifier(init) || ts.isPropertyAccessExpression(init)) {
-          let s2;
-          try { s2 = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(init) ? init.name : init); } catch { s2 = undefined; }
-          const followed = s2 ? declsOfSymbol(s2, depth + 1).filter((x) => isFunctionish(x)) : [];
-          if (followed.length) { stats.var_alias_followed++; decls.push(...followed); continue; }
-        }
+        const s2 = symbolRead(d.initializer);
+        const followed = s2 ? declsOfSymbol(s2, depth + 1).filter((x) => isFunctionish(x)) : [];
+        if (followed.length) { stats.var_alias_followed++; decls.push(...followed); continue; }
+      }
+      if (ts.isBindingElement(d) && ts.isObjectBindingPattern(d.parent) && !d.dotDotDotToken && depth < 3) {
+        // `const { f } = x; f()` calls what `x.f()` calls, `const { f = g } = x` that or g
+        const [member, instead] = [memberTakenOut(d), d.initializer && symbolRead(d.initializer)];
+        const followed = [member, instead].flatMap((s) => (s ? declsOfSymbol(s, depth + 1) : []));
+        if (followed.length) { decls.push(...followed); continue; }
+        if (!ts.findAncestor(d, ts.isParameter)) continue; // x is no value passed in: the type of x does not tell
       }
       if (ts.isInterfaceDeclaration(d) || ts.isTypeAliasDeclaration(d) || ts.isModuleDeclaration(d) ||
         ts.isEnumDeclaration(d) || ts.isTypeParameterDeclaration(d) || ts.isImportSpecifier(d) || ts.isImportClause(d) ||
@@ -685,6 +702,13 @@ for (const cfg of configs) {
     return n;
   }
 
+  // `call` and `apply` as every function has them, not a method that a class of the project or a package calls so
+  function isOfFunctions(name) {
+    let sym;
+    try { sym = checker.getSymbolAtLocation(name); } catch { sym = undefined; }
+    return !sym?.declarations?.length || sym.declarations.some((d) => program.isSourceFileDefaultLibrary(d.getSourceFile()));
+  }
+
   function calleeNameNode(expr) {
     expr = skipOuter(expr);
     if (!expr) return undefined;
@@ -740,7 +764,7 @@ for (const cfg of configs) {
             }
             break;
           }
-          if (ts.isPropertyAccessExpression(callee) && (callee.name.text === 'call' || callee.name.text === 'apply')) {
+          if (ts.isPropertyAccessExpression(callee) && (callee.name.text === 'call' || callee.name.text === 'apply') && isOfFunctions(callee.name)) {
             const inner = calleeNameNode(callee.expression);
             if (inner) {
               const n = record(inner, node, 'call', { signatureFallback: false });

@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import subprocess
 import time
+from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
-from code_intel.freshness.revisions import graph_dir
-from code_intel.graph import KnowledgeGraph
+from code_intel.freshness import current, refresh
+from code_intel.freshness.ask import up_to_date
+from code_intel.freshness.revisions import DEFAULT_KEEP, RevisionStore, graph_dir
+from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import INITIAL_FILES, Repo
+from pipeline.file_state import MIXED, FileState, aside
+from pipeline.fingerprint import BuildManifest, changed_sources, source_states, sources_digest
 
 FAST = "Nothing changed since the last build"
 
@@ -59,7 +66,7 @@ def test_noop_returns_fast_and_leaves_the_graph_byte_identical(built, monkeypatc
     def no_load(*args, **kwargs):
         raise AssertionError("the no-op path must not load the graph")
 
-    monkeypatch.setattr("code_intel.cli.KnowledgeGraph.deserialize", no_load)
+    monkeypatch.setattr("code_intel.db.GraphStore.read", no_load)
     t = time.process_time()  # what it works, not how long the machine lets it wait
     res = _build(repo, db, "--incremental")
     worked = time.process_time() - t
@@ -126,7 +133,7 @@ def test_a_small_update_indexes_only_what_it_changed(built, monkeypatch: pytest.
     monkeypatch.setattr(search.build, "write_segments", spy)
     repo.write("shop/cart/discount.py", "def apply_discount(total):\n    return total\n")
     repo.commit("add discount")
-    assert "Storage delta:" in _assert_rebuilds(repo, db)
+    assert "Rows changed:" in _assert_rebuilds(repo, db)
     assert [name for name, *_ in asked] == ["bm25_index.json", "bm25_body.json"]
     assert all(incremental and 0 < changed < total / 2 for _, incremental, changed, total in asked), asked
 
@@ -191,7 +198,7 @@ def test_a_new_file_is_seen_once_whether_git_holds_it_or_not(built) -> None:
     for command in (("add", "shop/new.py"), ("rm", "-q", "--cached", "shop/new.py")):  # every file on disk as it was
         subprocess.run(["git", *command], cwd=repo.path, check=True)
         assert FAST in _build(repo, db, "--incremental").output
-    graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+    graph = load_graph(graph_dir(db))
     assert graph.get_node("shop/new.py:new:Function") is not None
     new.unlink()
     _assert_rebuilds(repo, db)
@@ -208,12 +215,12 @@ def test_an_uncommitted_edit_of_a_file_that_only_has_its_lines_counted(tmp_path:
     repo.write(name, "one\ntwo\n")
     out = _assert_rebuilds(repo, db)
     assert "falling back to full build" not in out
-    graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+    graph = load_graph(graph_dir(db))
     node = graph.get_node(f"{name}:{Path(name).name}:File")
     assert node is not None and node.line_count == 2
     (repo.path / name).unlink()
     _assert_rebuilds(repo, db)
-    graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+    graph = load_graph(graph_dir(db))
     assert graph.get_node(f"{name}:{Path(name).name}:File") is None
 
 
@@ -238,3 +245,64 @@ def test_other_options_and_old_manifests_rebuild(built) -> None:
     data.pop("inputs_digest")  # a manifest written before this change
     manifest.write_text(json.dumps(data))
     _assert_rebuilds(repo, db)
+
+
+@pytest.fixture
+def looks(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
+    """How often a manifest was read, and all files were looked at."""
+    seen: Counter[str] = Counter()
+
+    def counted(name: str, real: Callable[..., object]) -> Callable[..., object]:
+        def call(*args: object, **kwargs: object) -> object:
+            seen[name] += 1
+            return real(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(BuildManifest, "_read", counted("manifests", BuildManifest._read))
+    for module in (current, refresh):
+        monkeypatch.setattr(module, "source_states", counted("all files", source_states))
+    return seen
+
+
+def test_an_edit_looks_once_at_what_is_there(built, looks: Counter[str]) -> None:
+    """However many older graphs are kept: none of them can be of the files as they are now, and that is known without reading them."""
+    repo, db = built
+    for n in range(4):
+        repo.write("shop/core/base.py", f"def total():\n    return {n}\n")
+        _build(repo, db, "--incremental")
+    assert len(RevisionStore(db.parent).revisions()) == DEFAULT_KEEP
+    looks.clear()
+    repo.write("shop/core/base.py", "def total():\n    return 9\n")
+    _build(repo, db, "--incremental")
+    # the published graph's manifest and the copy that the update starts from; the files before the lock, under it, and at the end
+    assert looks == {"manifests": 2, "all files": 3}
+
+
+def test_an_edit_that_is_taken_back_finds_the_graph_of_before(built, looks: Counter[str]) -> None:
+    repo, db = built
+    before = (repo.path / "shop/core/base.py").read_text()
+    repo.write("shop/core/base.py", "def total():\n    return 1\n")
+    _build(repo, db, "--incremental")
+    repo.write("shop/core/base.py", before)
+    looks.clear()
+    assert "was built for this commit and these inputs" in _build(repo, db, "--incremental").output
+    assert looks["all files"] == 2
+
+
+def test_a_question_reads_the_manifest_once_while_nothing_changes(built, looks: Counter[str]) -> None:
+    repo, db = built
+    for _ in range(3):
+        up_to_date(db, repo.path)
+    assert looks == {"manifests": 1, "all files": 1}
+
+
+def test_the_digest_of_the_sources_differs_where_a_source_does() -> None:
+    lot = random.Random(3)
+    kinds = [FileState(1, 1, 1, 1, "a"), FileState(1, 1, 1, 1, "b"), aside(FileState(1, 1, 1, 1, "a"), ignored=False), aside(FileState(1, 1, 1, 1, "b"), ignored=True), MIXED, None]
+    for _ in range(3000):
+        then, now = ({p: s for p in ("x.py", "y.py", "z/x.py") if (s := lot.choice(kinds)) is not None} for _ in range(2))
+        if sources_digest(then) != sources_digest(now):
+            assert not changed_sources(then, now).is_empty
+        elif MIXED not in then.values():
+            assert changed_sources(then, now).is_empty

@@ -1,0 +1,1 @@
+In TypeScript and JavaScript, code that names a class, an enum or an inner function as a value (`[Shop]`, `Kind.Big`, `show(inner)`) has a link to it.

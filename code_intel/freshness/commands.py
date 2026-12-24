@@ -23,7 +23,7 @@ DEFAULT_DB_PATH = ".code-intel/graph.db"
     help="Freshness SLO: exit 4 when a commit not yet in the graph has waited longer than this",
 )
 def status(repo: str, db: str, as_json: bool, max_lag: float | None) -> None:
-    """Show how fresh the graph is: revision vs HEAD, lag, Layer-2 state, build activity, update times."""
+    """Show how fresh the graph is: revision vs HEAD, lag, build activity, update times."""
     from code_intel.freshness.revisions import state_of
     from code_intel.freshness.status import format_status, freshness_status
 
