@@ -92,6 +92,10 @@
   build again.
 
 ### Added
+- **Python: a call on a value without a type has links.** In `def pay(cart): cart.clear(); return cart.total()` both calls now lead to each
+  class that has everything the code uses on `cart` and takes the arguments, as possible (0.6), never as certain. `code-intel callers` says
+  why, and names those who surely call first. A value that can be one of Python's own types (`match.group(1)`) has none. A review also names
+  a call with `*` or `**` that can never fit: `total(*args)` when `total` begins to need `currency` by name. Existing graphs are rebuilt once.
 - **The graph knows the fields of TypeScript and JavaScript code, who reads them, and who sets them to what.** `code-intel callers Order.total` names each place that sets
   `total`, with the value that is written there, and each that reads it. Each property of a class, an interface or an object type, each member of an enum and each key of
   a validator's object (`z.object({ id: z.string() })`) is a symbol with its written type and default. A field is found by the type of its object: `till.count = 4`,
