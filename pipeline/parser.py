@@ -14,13 +14,21 @@ from typing import Any
 import tree_sitter_python
 from tree_sitter import Language, Parser, Tree
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import TYPING_ONLY, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.languages.of_file import LANGUAGE, is_python
 from pipeline.package_names import ProjectFolders, TestNames
 from pipeline.parse_cache import cached_parse
-from pipeline.py_declared_types import class_attr_types, name_text, names_set_by, other_names, return_annotation, scope_statements
+from pipeline.py_declared_types import (
+    class_attr_types,
+    name_text,
+    names_set_by,
+    other_names,
+    return_annotation,
+    scope_statements,
+    typing_only_lines,
+)
 from pipeline.py_imports import typing_name
 from pipeline.py_recover import Gap, recovered
 from pipeline.repo_files import noted
@@ -264,6 +272,9 @@ def _extract_symbols(
     nodes.extend(constants.values())
     edges.extend(Edge(source_id=file_node_id, target_id=const.id, type=EdgeType.DEFINES) for const in constants.values())
 
+    if b"TYPE_CHECKING" in source:
+        _mark_typing_only(nodes, typing_only_lines(tree.root_node))
+
     # The same def in two branches (``if WIN: def getchar() ... else: def getchar()``) is one symbol: keep the
     # last definition, as the graph's node store would, and one DEFINES edge per (owner, symbol).
     by_id = {n.id: n for n in nodes}
@@ -274,6 +285,15 @@ def _extract_symbols(
             seen_edges.add((e.source_id, e.target_id))
             unique_edges.append(e)
     return list(by_id.values()), unique_edges
+
+
+def _mark_typing_only(nodes: list[Node], lines: list[range]) -> None:
+    """Mark the methods that Python never has, as each definition of them is for type checkers alone."""
+    apart = [any(node.start_line in part for part in lines) for node in nodes]
+    there = {node.id for node, only in zip(nodes, apart, strict=True) if not only}
+    for node in nodes:
+        if node.kind == NodeKind.METHOD and node.id not in there:
+            node.metadata = {**(node.metadata or {}), TYPING_ONLY: True}
 
 
 def _add_nested_symbols(

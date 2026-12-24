@@ -17,7 +17,21 @@ from code_intel.review.go_breaks import sides, where_taken
 from pipeline.languages.engine import text
 from pipeline.languages.go_build import build_condition, head_of, taken_away
 from pipeline.languages.go_parse import Asking, imports_of, part, settled
-from pipeline.languages.go_surface import BASIC, NAMED, SIGN, STANDS_FOR, Link, Place, Spelled, Syntax, Written
+from pipeline.languages.go_surface import (
+    BASIC,
+    EMBEDDED,
+    NAMED,
+    SIGN,
+    STANDS_FOR,
+    Link,
+    Place,
+    Spelled,
+    Syntax,
+    Written,
+    arguments,
+    behind_brackets,
+    with_arguments,
+)
 from pipeline.languages.go_types import GO_BASIC_TYPES
 
 if TYPE_CHECKING:
@@ -25,7 +39,7 @@ if TYPE_CHECKING:
 
     from code_intel.models import Node
     from code_intel.review.checks import Context
-    from pipeline.languages.go_surface import Package
+    from pipeline.languages.go_surface import Package, Surface
 
 
 @dataclass
@@ -103,6 +117,7 @@ def of_another_type(ctx: Context, method: Node, user: str, line: int) -> bool:
         and line == (e.metadata or {}).get("call_line")
         and (called := ctx.hix.symbols.get(e.target_id)) is not None
         and called.name == method.name
+        and (_name(called), _folder(called.file_path)) != (_name(method), _folder(method.file_path))  # as one that only the tests have now
         for e in ctx.hix.outgoing.get(user, ())
     )
 
@@ -115,6 +130,57 @@ def _built_in(release: int) -> frozenset[str]:
 
 
 _SINCE = {"any": 18, "comparable": 18, "min": 21, "max": 21, "clear": 21}  # go.dev/doc/go1.18 and go1.21, "Changes to the language"
+
+
+@dataclass(frozen=True)
+class NewSignature:
+    """A Go function or method that stays where it is and takes or gives something else now."""
+
+    now: Spelled
+    written: tuple[str, str]  # as the files say it, before and after
+
+
+def new_signature(ctx: Context, before: Node, after: Node) -> NewSignature | None:
+    """What changed for those who call a definition; None for nothing, as where a parameter has another name."""
+    (base, head), name = sides(ctx), _name(after)
+    old, own = base.seen_from(_folder(before.file_path), _called(ctx, before), before.file_path), _package(ctx, before, after.file_path)
+    had = base.meanings(old, name).get(_condition(ctx.base.lines(before.file_path), before.file_path))
+    has = head.meanings(own, name).get(_condition(ctx.head.lines(after.file_path), after.file_path))
+    if had is None or has is None:
+        return None
+    was, now = head.spelled(own, had[1]), head.spelled(*has)
+    if was is None or now is None or was == now or was.kind != "function" or now.kind != "function":
+        return None
+    return NewSignature(now, (_written(base, before), _written(head, after)))
+
+
+def refused(ctx: Context, change: NewSignature, function: Node, path: str, at: list[int]) -> bool:
+    """Whether Go surely refuses the call whose name begins at a place (``call_at`` of its link), as it stands after the change."""
+    calls, (line, before) = _calls_in(ctx, path), at
+    found = (use for use in _uses(ctx, function, path).get(line, ()) if calls.characters_before(use) == before)
+    return any(calls.refuses(use, change.now) is True for use in found)
+
+
+def _written(side: Surface, function: Node) -> str:
+    """What a function takes and gives, in the words of its file."""
+    file = side.syntax(function.file_path)
+    kinds = ("function_declaration", "method_declaration")
+    decl = next(
+        (d for d in file.root.named_children if d.type in kinds and d.start_point[0] < (function.start_line or 0) <= d.end_point[0] + 1),
+        None,
+    )
+    if decl is None:
+        return ""
+    bounds, *rest = (
+        " ".join(text(each, file.source).split()) if (each := decl.child_by_field_name(f)) is not None else ""
+        for f in ("type_parameters", "parameters", "result")
+    )
+    return bounds + " ".join(filter(None, rest))
+
+
+def _condition(lines: list[str], path: str) -> str:
+    first, _package_name, cgo = head_of("\n".join(lines))
+    return build_condition(path, first, cgo)
 
 
 def _names(ctx: Context, gone: Node, path: str) -> Iterator[Tree]:
@@ -242,6 +308,15 @@ def _only(found: Spelled | None) -> Written:
     return found.gives[0] if found is not None and found.kind == "value" and len(found.gives) == 1 else ()
 
 
+@dataclass(frozen=True)
+class _Call:
+    """A call, with what it hands on and the type arguments that are written in it: `Price[int](x)`."""
+
+    at: Tree
+    given: list[Tree]
+    types: list[Tree]
+
+
 class _Calls:
     """The calls in a file, as far as its syntax says what they give and take."""
 
@@ -259,20 +334,31 @@ class _Calls:
         ] = {}  # where a name of a package is declared; a folder can hold two
 
     @cached_property
+    def through_type(self) -> set[tuple[int, int]]:
+        """Where the file calls a method through its type (Go spec, "Method expressions"), as the graph of the change knows it."""
+        edges = (e for sid, some in self.ctx.hix.outgoing.items() if self.ctx.hix.file_of(sid) == self.path for e in some)
+        return {(at[0], at[1]) for e in edges if (said := e.metadata or {}).get("through_type") and (at := said.get("call_at"))}
+
+    @cached_property
     def imports(self) -> list[tuple[str, str]]:
         return imports_of(self.file.root, self.file.source)
 
+    def characters_before(self, name: Tree) -> int:
+        """How many characters stand before a name on its line."""
+        return len(self.file.source[name.start_byte - name.start_point[1] : name.start_byte].decode("utf-8", errors="replace"))
+
     def is_no_call_of_the_language(self, use: Tree, name: str) -> bool:
         """Whether Go surely refuses a use of the name as the language's own function or type (Go spec, "Built-in functions")."""
-        call = _call_of(use)
+        call = self._call(use)
         if name in GO_BASIC_TYPES or name not in _TAKE:
             return False
-        listed = call.child_by_field_name("arguments") if call is not None else None
-        if listed is None:
-            return True  # it is no value
-        given, (least, most) = _each(listed), _TAKE[name]
+        if call is None or call.types:
+            return True  # it is no value, and takes no type arguments
+        given, (least, most) = call.given, _TAKE[name]
         if not least <= len(given) <= most:
             return True
+        if _hands_on_a_list(given):  # `append(all, more...)` alone, which needs one to add to
+            return name != "append" or len(given) != 2
         if name not in ("min", "max"):
             return False
         for each in given:  # numbers and texts have an order
@@ -281,40 +367,91 @@ class _Calls:
                 return True
             if kind and (kind[0][0] != BASIC or kind[0][1] in ("bool", "complex64", "complex128", *_INTERFACES)):
                 return True
-        return False
+        return self._are_of_two_types(given)
+
+    def _are_of_two_types(self, given: list[Tree]) -> bool:
+        """Whether some of these values surely have another type than the rest (Go spec, "Min and max": as the operands of a sum)."""
+        types = [kind for each in given if (kind := self._type_of(each))]
+        constants = [(each, constant.kind == "text") for each in given if (constant := self._constant(each)) is not None]
+        if not types:
+            return len({is_text for _each_one, is_text in constants}) > 1
+        named = {kind for kind in types if len(kind) == 1 and kind[0][0] in (BASIC, NAMED)}
+        return len(named) > 1 or any(self._does_not_fit(each, (), types[0], ()) for each, _is_text in constants)
 
     def refuses(self, use: Tree, now: Spelled, was: Spelled | None = None) -> bool | None:
         """Whether Go refuses a use as it stands, with what the name is now; None where the text does not say. ``was``: what fitted so far."""
-        call, as_type = _call_of(use), use.type == "type_identifier"
-        listed = call.child_by_field_name("arguments") if call is not None else None
+        call = self._call(use)
         if now.kind == "type":
-            given = _each(listed) if listed is not None else []
-            return listed is not None and (len(given) != 1 or self._cannot_become(given[0], now.bounds[0] if now.bounds else ()))
-        if as_type or now.kind != "function":
-            return as_type or call is not None
-        if call is None or listed is None:
-            return False
-        if not self._takes(call, len(now.gives)):
+            made = now.bounds[0] if now.bounds else ()
+            return call is not None and (
+                len(call.given) != 1
+                or _hands_on_a_list(call.given)
+                or (_lacks_an_argument(made) and not call.types)
+                or self._cannot_become(call.given[0], self._with_types(made, call.types))
+            )
+        if _is_surely_a_type(use):
             return True
-        given = _each(listed)
-        if given and given[-1].type == "variadic_argument":  # `f(all...)`
-            return False
-        more = bool(now.takes) and now.takes[-1][0] == (SIGN, "...")
+        if call is None or now.kind != "function":
+            return call is not None
+        if len(call.types) > len(now.bounds) or not self._takes(call.at, len(now.gives)):
+            return True
+        given, takes = call.given, tuple(self._with_types(each, call.types) for each in now.takes)
+        old = was.takes if was is not None and was.kind == "function" else ()
+        more, whole = _takes_more(takes), _hands_on_a_list(given)
+        if whole:  # `f(all...)`: one list as it is, for `...T` alone (Go spec, "Passing arguments to ... parameters")
+            if not more:
+                return True
+            given, takes, old, more = [*given[:-1], *_each(given[-1])], _with_a_list(takes), _with_a_list(old), False
         types = [self._type_of(each) for each in given]
-        if len(given) == 1 and given[0].type == "call_expression":  # `f(g())` hands on all that g gives
+        if len(given) == 1 and given[0].type == "call_expression" and not whole:  # `f(g())` hands on all that g gives
             if (gives := settled(self._results(given[0]))) is None:
                 return False
             types = list(gives.gives)
-        if len(types) < len(now.takes) - more or (len(types) > len(now.takes) and not more):
+        if (use.start_point[0] + 1, self.characters_before(use)) in self.through_type:  # `Cart.Bill(c, 1)`: the receiver comes first
+            if not types:
+                return True
+            types, given = types[1:], given[1:]
+        if len(types) < len(takes) - more or (len(types) > len(takes) and not more):
             return True
-        if now.bounds:
-            return False
-        old = was.takes if was is not None and was.kind == "function" else ()
         said = [
-            self._does_not_fit(given[i] if len(types) == len(given) else None, kind, _parameter(now.takes, i), _parameter(old, i))
+            self._does_not_fit(given[i] if len(types) == len(given) else None, kind, _parameter(takes, i), _parameter(old, i))
             for i, kind in enumerate(types)
         ]
         return True if True in said else None if None in said else False
+
+    def _call(self, use: Tree) -> _Call | None:
+        """The call whose function a name is: `Price(x)`, `shop.Price(x)`, `(Price)(x)`, `Price[int](x)`."""
+        at, types = _with_brackets(use)
+        call = at.parent
+        if call is None or not all(self._is_type(each) for each in types):  # `prices[i](x)` calls what a list has there
+            return None
+        if types and call.type == "type_conversion_expression" and call.child_by_field_name("type") == at:
+            return _Call(call, [part(call, "operand")], types)
+        listed = call.child_by_field_name("arguments") if call.type == "call_expression" else None
+        if listed is None or call.child_by_field_name("function") != at:
+            return None
+        behind = call.child_by_field_name("type_arguments")
+        return _Call(call, _each(listed), types if behind is None else _each(behind))
+
+    def _is_type(self, written: Tree) -> bool:
+        """Whether what stands in brackets is a type."""
+        while True:
+            if written.type in ("type_elem", "pointer_type", "parenthesized_type", "parenthesized_expression"):
+                written = written.named_children[0]
+            elif written.type in ("unary_expression", "index_expression"):  # `*N`, `Cart[int]`
+                written = part(written, "operand")
+            else:
+                break
+        if written.type not in ("identifier", "type_identifier", "selector_expression", "qualified_type"):
+            return written.type.endswith("_type")
+        if (declared := self.file.bound.get(written.start_byte)) is not None:
+            return declared.parent is not None and declared.parent.type in ("type_parameter_declaration", "type_spec", "type_alias")
+        return bool(self._underlying(self._written(written)))
+
+    def _with_types(self, kind: Written, types: list[Tree]) -> Written:
+        """A type with the type arguments of a call for its parameters, as far as these are known: not those read as `*x` or `x[i]`."""
+        read_as_values = ("unary_expression", "index_expression", "parenthesized_expression")
+        return with_arguments(kind, [self._written(each) if each.type not in read_as_values else () for each in types]) if types else kind
 
     def _cannot_become(self, given: Tree, made: Written) -> bool:
         """Go spec, "Conversions": a number, a text or a truth becomes no struct, map, function, channel or pointer; one struct becomes another
@@ -326,18 +463,22 @@ class _Calls:
         if not kind or kind[0][1] in ("interface", *_INTERFACES):
             return False
         if (SIGN, "struct") in (kind[0], made[0]):
-            return kind != made and made[0][1] not in ("interface", *_INTERFACES)
+            kind, made = (tuple(word for word in some if word[1][:1] != '"') for some in (kind, made))  # the tags do not count
+            return made[0][1] not in ("interface", *_INTERFACES) and _are_identical(kind, made) is False
         return kind[0][0] == BASIC and made[0] in ((SIGN, "map"), (SIGN, "("), (SIGN, "chan"), (SIGN, "*"))
 
     def _underlying(self, kind: Written) -> Written:
-        """What a type with a name is made of, without the tags of its fields; () for one that is not known."""
+        """What a type with a name is made of, one with type parameters by the arguments that stand for them (Go spec, "Underlying
+        types", "Instantiations"). () for one that is not known, or not all of it."""
         for _ in range(20):
-            if len(kind) != 1 or kind[0][0] != NAMED:
-                return tuple(word for word in kind if word[1][:1] not in ("`", '"'))
+            if not kind or kind[0][0] != NAMED:
+                return () if _lacks_an_argument(kind) else kind
             at, _dot, name = kind[0][1].rpartition(".")
             home = self.head.home(self.own, at)
             said = self._one(home, name) if home is not None else None
-            kind = said.bounds[0] if said is not None and said.kind == "type" and said.bounds else ()
+            if said is None or said.kind != "type" or not said.bounds:
+                return ()
+            kind = with_arguments(said.bounds[0], arguments(kind[1:])[0])
         return ()
 
     def _takes(self, call: Tree, results: int) -> bool:
@@ -374,6 +515,8 @@ class _Calls:
         """Go spec, "Assignability": a constant takes the type that is asked for, if that can have its value; a value has its own."""
         if not now or kind == now:
             return False
+        if _is_open(now) or _is_open(kind):
+            return None
         made, constant = self._underlying(now), self._constant(given) if given is not None else None
         is_interface = made[:1] == ((SIGN, "interface"),) or made in [((BASIC, word),) for word in _INTERFACES]
         if constant is not None:
@@ -390,14 +533,19 @@ class _Calls:
                 (low, high), (least, most) = _range(made[0][1]), _range(was[0][1])
                 fits = True if low <= least and most <= high else None  # whatever fitted before
             return None if fits is None else not fits
-        if is_interface or (not kind and now == was):  # which types have what an interface asks for the text does not say
-            return False
         own = self._underlying(kind)
+        if is_interface:  # which other types have what an interface asks for is not told here
+            return _asks_for_more(made, own) if own[:1] == made[:1] == ((SIGN, "interface"),) else False
+        if not kind and now == was:
+            return False
         if not own or not made:
             return None
-        if kind[0][0] in (BASIC, NAMED) and now[0][0] in (BASIC, NAMED) and len(kind) == len(now) == 1:
-            return True  # two types with a name are two types
-        return own != made and not (own[0] == (SIGN, "chan") and _is_channel(made))
+        if kind[0][0] in (BASIC, NAMED) and now[0][0] in (BASIC, NAMED):  # one with other arguments is another one, too
+            return None if _are_identical(kind, now) is None else True  # two types with a name are two types (Go spec, "Type identity")
+        if own[0] == (SIGN, "chan") and own[1:2] != ((SIGN, "<-"),) and _is_channel(made):  # to one that sends or receives alone as well
+            own, made = own[1:], made[2 if (SIGN, "<-") in made[:2] else 1 :]
+        same = _are_identical(own, made)
+        return None if same is None else not same
 
     def _type_of(self, given: Tree) -> Written:
         """The type that an expression surely has now, as far as the text says it: the one that is written where its parts are declared.
@@ -448,10 +596,7 @@ class _Calls:
         at = 1 if made[:1] == ((SIGN, "map"),) else 0
         if made[at : at + 1] != ((SIGN, "["),):
             return (), ()
-        depth, end = 1, at + 1
-        while depth:
-            depth += {(SIGN, "["): 1, (SIGN, "]"): -1}.get(made[end], 0)
-            end += 1
+        end = behind_brackets(made, at)
         return (made[at + 1 : end - 1] if at else ((BASIC, "int"),)), made[end:]
 
     def _handed_on(self, kind: Written) -> tuple[Written, Written]:
@@ -571,7 +716,7 @@ class _Calls:
             return None
         if found.kind == "type":
             return _value(self._written(function))
-        return _value(*(() if found.bounds else each for each in found.gives))
+        return _value(*(() if _is_open(each) else each for each in found.gives))
 
     def _one(self, package: Package, name: str) -> Spelled | None:
         """What a name is now, if it is that in every build."""
@@ -619,7 +764,7 @@ class _Calls:
         while todo:
             at = todo.pop()
             if at.type in ("type_identifier", "identifier") and self.file.bound.get(at.start_byte) is not None and at.parent is not None:
-                if at.type == "type_identifier":
+                if at.type == "type_identifier" or at == kind:
                     return ()
             if (at.type == "array_type" and part(at, "length").type != "int_literal") or at.type == "implicit_length_array_type":
                 return ()
@@ -766,13 +911,29 @@ def _reckoned(sign: str, left: Fraction, right: Fraction, kind: str = "int") -> 
     return Fraction(done) if done is not None else None
 
 
-def _call_of(use: Tree) -> Tree | None:
-    """The call whose function a name is: `Price(x)`, `shop.Price(x)`, `(Price)(x)`."""
-    at = use.parent if _behind(use) is not None else use
-    while at is not None and at.parent is not None and at.parent.type == "parenthesized_expression":
-        at = at.parent
-    call = at.parent if at is not None else None
-    return call if call is not None and call.type == "call_expression" and call.child_by_field_name("function") == at else None
+def _with_brackets(use: Tree) -> tuple[Tree, list[Tree]]:
+    """A name with what stands before its dot, the parentheses around it and the types in the brackets behind it, and those types."""
+    at, types = use.parent or use if _behind(use) is not None else use, []
+    while (around := at.parent) is not None:
+        if around.type == "generic_type":
+            types = _each(part(around, "type_arguments"))
+        elif around.type == "index_expression" and around.child_by_field_name("operand") == at:
+            types = [part(around, "index")]
+        elif around.type not in ("parenthesized_expression", "parenthesized_type"):
+            break
+        at = around
+    return at, types
+
+
+def _is_surely_a_type(use: Tree) -> bool:
+    """Whether only a type can stand where a name does. The grammar also reads `f[int](x)` as a conversion, and `f[int, string]` as a type."""
+    at, types = _with_brackets(use)
+    around = at.parent.type if at.parent is not None else ""
+    return (
+        use.type == "type_identifier"
+        and around != "type_instantiation_expression"
+        and not (types and around == "type_conversion_expression")
+    )
 
 
 def _each(listed: Tree) -> list[Tree]:
@@ -790,12 +951,60 @@ def _as_words(function: Spelled) -> Written:
 
 
 def _is_channel(kind: Written) -> bool:
-    return (SIGN, "chan") in kind[:2]  # one that sends or receives alone takes the one that does both
+    return (SIGN, "chan") in kind[:1] or kind[:2] == ((SIGN, "<-"), (SIGN, "chan"))
+
+
+def _is_open(kind: Written) -> bool:
+    """Whether a type parameter is part of it (Go spec, "Type parameter declarations"), for which another type stands at every call, or a
+    length that is not read here."""
+    return any(how == SIGN and word[:1] == "$" for how, word in kind)
+
+
+def _lacks_an_argument(kind: Written) -> bool:
+    """Whether a type parameter is part of it. A length that has a name, `$ size`, leaves the kind of the type known."""
+    return any(how == SIGN and word[:1] == "$" and word[1:].isdigit() for how, word in kind)
+
+
+def _are_identical(one: Written, other: Written) -> bool | None:
+    """Go spec, "Type identity"; None where the words do not say it, as with an interface that is made of others."""
+    if one == other:
+        return True
+    return None if (SIGN, EMBEDDED) in (*one, *other) or _is_open(one) or _is_open(other) else False
+
+
+def _methods(asks: Written) -> tuple[dict[str, Written], bool]:
+    """The methods that an interface names, each with what it takes and gives, and whether these are all."""
+    found, i = {}, 2
+    while i < len(asks) and asks[i] not in ((SIGN, EMBEDDED), (SIGN, "}")):
+        end = behind_brackets(asks, behind_brackets(asks, behind_brackets(asks, i + 1)))
+        found[asks[i][1]] = asks[i + 1 : end]
+        i = end
+    return found, asks[i:] == ((SIGN, "}"),)
+
+
+def _asks_for_more(interface: Written, given: Written) -> bool | None:
+    """Whether an interface asks for a method that a value of another one does not surely have (Go spec, "Implementing an interface")."""
+    (wanted, all_wanted), (has, all_had) = _methods(interface), _methods(given)
+    same = [_are_identical(has[name], signature) if name in has else None if not all_had else False for name, signature in wanted.items()]
+    return True if False in same else None if None in same or not all_wanted else False
+
+
+def _hands_on_a_list(given: list[Tree]) -> bool:
+    return bool(given) and given[-1].type == "variadic_argument"
+
+
+def _takes_more(takes: tuple[Written, ...]) -> bool:
+    return bool(takes) and takes[-1][0] == (SIGN, "...")
+
+
+def _with_a_list(takes: tuple[Written, ...]) -> tuple[Written, ...]:
+    """The parameters as a call sees them that hands on a whole list: `...T` is `[]T`."""
+    return (*takes[:-1], (*_LIST, *takes[-1][1:])) if _takes_more(takes) else takes
 
 
 def _parameter(takes: tuple[Written, ...], i: int) -> Written:
     """The type that the value at a place is asked to have; () for none."""
-    more = bool(takes) and takes[-1][0] == (SIGN, "...")
+    more = _takes_more(takes)
     if i < len(takes) - more:
         return takes[i]
     return takes[-1][1:] if more else ()

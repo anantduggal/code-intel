@@ -92,6 +92,14 @@
   build again.
 
 ### Added
+- **A Go call that a changed signature breaks is told.** `Price(x int)` becomes `Price(x int64)` or gets another parameter, and a call that
+  the change did not touch no longer compiles. The review said nothing where the function stayed in its file. It now names the calls
+  that Go surely refuses, with the old signature and the new one: by the number of values and results, and by their types.
+  `Price(1)` is none of them, for a constant takes the type that is asked for. A call that hands on a whole list, `Price(all...)`, is
+  judged as well, and one that writes its type arguments, `Price[int](x)`. Two types are compared as Go does (Go spec, "Type identity"):
+  a `Bag[int]`, declared as `type Bag[T any] []T`, fits `[]int`. Not told: what a type parameter stands for where the call does not
+  write it, and whether a type has the methods that an interface asks for, but for one that is an interface itself.
+  A field's tag that is written with escapes counts by its bytes, as in Go: a struct with `\xc3\xa9` in one was held for another type.
 - **Go: each link of a call knows its own call.** Beside the line of the whole call, a link says where the called name begins
   (`call_at`: its line, and the characters before it there). So `goods.price(2) + shipping.price(2, 3)`, or the steps of a chain over several
   lines, are told apart. A link whose name does not stand in the text has none.
@@ -301,6 +309,31 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A method that is taken from an object before it is called has its caller.** After `generate = Python().generate`, the call
+  `generate(tree)` had no link, and at the top of a module `go = models.Far.go` hid `Far.go` from who calls `go()`. And with the type
+  checker on, a method or a property of one of two classes leads to both: after `x = Net()`, `if c: x = Tax()` and `run = x.run`, the call
+  `run(1)` was linked to `Net.run` alone, and as certain. A call that leads to one function in two ways counts once.
+- **A changed field is no longer a change of the whole class.** When only a field of a class, struct, interface or enum
+  changed, `diff-impact`, the pull request report, the MCP tool and the explorer said that every caller of every method of
+  it will break. They now name the field and what became of it, who sets it and who reads it by the links of the graph (Python
+  and Go), and the other places in the code that name it, given as unproven. None of these is in a tier.
+  - Who uses the class itself is likely affected. Who builds a Python class whose constructor is made from its fields (a
+    dataclass, a `NamedTuple`) will break when the new constructor refuses the old call. The same goes for the classes
+    below it, whose constructor Python makes from those fields too, and for one that Python no longer lets be defined.
+    Python itself decides, on an empty copy of the classes; no code of the repository runs.
+  - A change of the header, of a base or of any other code in the class counts as before, and so does a changed method.
+  - Python, TypeScript, JavaScript, Go and Rust. A changed comment beside a Go or Rust field is no change of code any more.
+- **Rust: what a handler takes apart in its parameters has its type.** In `async fn show(State(app): State<App>, Json(order): Json<Order>)`
+  the calls `app.db()` and `order.total()` had no link: `callers` left every such handler out, and a method that only handlers call was
+  told dead. `(key, app): (Key, App)` and `Pair { a, .. }: Pair` count as well. Through a type of another crate, such as `State`, a call
+  is possible and not sure, for its field is not known.
+- **Go 1.27: a method with type parameters of its own is read.** `func (s *Shelf) Find[K comparable, V any](key K, or V) V` was
+  left out with everything the parser took for a part of it. The method, its calls and what it gives back have their links now,
+  so `s.Find("a", Item{}).Sell()` leads to `Item.Sell`, as does `s.One[Item](x).Sell()`, where the type is written. A local function named `make` no longer spoils its file either.
+- **Python: a call of an object is linked to its `__call__`.** After `fail = Fail()`, `fail("...")` had no link, and neither had `self.check(x)` where
+  `check` holds such an object or `make()(x)`, so `impact` on `Fail.__call__` named no caller. A call of a parameter or attribute declared
+  `type[Cart]` is linked to `Cart`, and `self.Item()` to a class `Item` nested in the class. After `add = Cart().add`, `add(1)` is linked to `Cart.add`.
+  A method that only a type checker sees (`if TYPE_CHECKING:`) is not what a call leads to: the method that Python runs is, where a base class has it.
 - **A review no longer calls a variable a use of a method that you removed.** `untracked = files() | seen` was reported as "still uses
   `untracked`" when a method of that name went in the same change. A name that is only set or declared there is no use of it now, in every
   language that code-intel reads. All else is told as before.

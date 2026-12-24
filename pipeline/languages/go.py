@@ -61,7 +61,19 @@ from pipeline.languages.go_build import (
 from pipeline.languages.go_fields import Members, Uses
 from pipeline.languages.go_handover import Handover
 from pipeline.languages.go_modules import OtherModules, is_unlisted, module_path, oldest_go
-from pipeline.languages.go_parse import Asking, declarations, imports_of, instantiated, not_declared, parse_go, part, settled, top_level
+from pipeline.languages.go_parse import (
+    Asking,
+    declarations,
+    imports_of,
+    instantiated,
+    not_declared,
+    own_type_parameters,
+    parse_go,
+    part,
+    settled,
+    top_level,
+    type_param_nodes,
+)
 from pipeline.languages.go_roots import mark_roots
 from pipeline.languages.go_std import std_declarations, std_name
 from pipeline.languages.go_types import (
@@ -92,7 +104,6 @@ from pipeline.languages.go_types import (
     type_arguments,
     type_bounds,
     type_key,
-    type_param_nodes,
 )
 from pipeline.source import Places, read_source, written_at
 from pipeline.symbol_table import SymbolTable
@@ -351,6 +362,14 @@ def last_name(n):
     while n.type == "generic_type":
         n = part(n, "type")
     return part(n, _SELECTED[n.type][1]) if n.type in _SELECTED else n
+
+
+def _on_receiver(method: GoType | None, count: int, on: TypeRef) -> GoType | None:
+    """The type of a method on a value of a generic type with ``count`` type parameters. Its own, which are counted after those of
+    the receiver, are counted from the first then, as a function's are."""
+    own = len(method.type_params) if isinstance(method, FuncOf) else 0
+    args, keys = (*on.args, *(None,) * (count - len(on.args))), (*on.keys, *("",) * (count - len(on.keys)))
+    return substitute(method, (*args, *map(ParamOf, range(own))), (*keys, *(f"${i}" for i in range(own))) if own else on.keys)
 
 
 def _import_path(rel_dir: str, mods: dict[str, str]) -> str | None:
@@ -659,7 +678,7 @@ class GoPlugin(BaseLanguagePlugin):
                 pkg.aliased.setdefault(name, []).append((rank, gf.condition, stands_for))
                 pkg.shapes.setdefault(name, []).append((gf, stands_for, True))
                 if tnode := spec.child_by_field_name("type"):
-                    of = {text(name, source): f"${i}" for i, (name, _constraint) in enumerate(type_param_nodes(spec))}
+                    of = {text(name, source): f"${i}" for i, (name, _constraint) in enumerate(type_param_nodes(spec, source))}
                     self._alias_keys[f"{ipath}.{name}"].add(type_key(tnode, source, seen_from, of))
                 if pkg.takes(name, rank, node_id, gf.condition) or old is None or not old.node_id:  # or only beside a function
                     methods = old.methods if old is not None and (not old.node_id or old.kind == NodeKind.TYPE_ALIAS) else {}
@@ -1373,7 +1392,7 @@ class GoPlugin(BaseLanguagePlugin):
             if not at.made_from or node in plugin._of_interfaces:
                 said = plugin._sigs.get(node)
                 key_of = _instance(said, t.keys or None) if said is not None else None
-                gives = substitute(types[i], t.args, t.keys) if info.bounds else types[i]
+                gives = _on_receiver(types[i], len(info.bounds), t) if info.bounds else types[i]
                 out.append((on, Selected(at.of, node if module else None, gives, key=key_of)))
         return out
 
@@ -1750,7 +1769,7 @@ class _CallWalker:
     def _bind_type_params(self, decl, bounds: tuple[GoType | None, ...] = ()) -> tuple[TypeRef, ...]:
         """A type parameter is known by its constraint, as an alias is by what it stands for: constraints can name each
         other (`[V Vec[V, E], E any]`). A method's type parameters take the ``bounds`` of its receiver's type."""
-        params = [(text(name, self.src), constraint) for name, constraint in type_param_nodes(decl)]
+        params = [(text(name, self.src), constraint) for name, constraint in type_param_nodes(decl, self.src)]
         params = [(f"_#{i}" if name == "_" else name, constraint) for i, (name, constraint) in enumerate(params)]
         refs = tuple(TypeRef(TYPE_PARAMETER, name) for name, _constraint in params)
         self.p.type_params = {}
@@ -1763,7 +1782,8 @@ class _CallWalker:
 
     def _walk_def(self, decl, caller: str, receiver: tuple[str, TypeRef] | None = None) -> None:
         type_params, result, body = (decl.child_by_field_name(f) for f in ("type_parameters", "result", "body"))
-        self._use_types([type_params, decl.child_by_field_name("parameters")], caller, "param")
+        own = own_type_parameters(decl, self.src) if decl.type == "method_declaration" else [type_params]
+        self._use_types([*own, decl.child_by_field_name("parameters")], caller, "param")
         self._use_types([result], caller, "return")
         written = self.type_of(decl)
         self._bind_params(decl)
@@ -2146,20 +2166,22 @@ class _CallWalker:
         given = self.p.type_given(pkg, name, self.gf) if own is None and ipath in self.p._packages else None
         return given[0] if given is not None else own or pkg.func_types.get(name) or self.p.var_type(ipath, name)
 
-    def generic_function(self, n) -> tuple[str, str] | None:
-        """The package and name of what `f[T](x)` calls: the grammar reads it as a conversion to a generic type."""
+    def called_as_conversion(self, n) -> SyntaxNode | None:
+        """What `f[T](x)` or `x.m[T](y)` calls: the grammar reads one type and one value as a conversion to a generic type,
+        which it is only where the name is one of a type."""
         written = instantiated(n)
         base = written.child_by_field_name("type") if written is not None and written.type == "generic_type" else None
         if base is None:
             return None
         if base.type == "qualified_type":
-            called = text(base.child_by_field_name("name"), self.src)
-            ipath = self.gf.imports.get(text(base.child_by_field_name("package"), self.src), "")
+            ipath, called = self._qualified(base)
+            if not ipath:
+                return base
         else:
             called = text(base, self.src)
             ipath = self.gf.home(called) if self.scopes.get(called) is None else ""
         pkg = self.p.package(ipath)
-        return (ipath, called) if pkg is not None and pkg.function(called) is not None and self._is_type(ipath, called) is not True else None
+        return base if pkg is not None and pkg.function(called) is not None and self._is_type(ipath, called) is not True else None
 
     def _unify(self, param: GoType | None, arg: GoType | None, bound: list[GoType | None]) -> None:
         """Learn type arguments from a parameter's type and the type of the value given for it."""
@@ -2233,9 +2255,9 @@ class _CallWalker:
         t = expr.type
         if t == "call_expression":
             return (yield self._once(expr, self._called))
-        if expr.type == "type_conversion_expression" and (named := self.generic_function(expr)) and (written := instantiated(expr)):
+        if expr.type == "type_conversion_expression" and (called := self.called_as_conversion(expr)) and (written := instantiated(expr)):
             types = part(written, "type_arguments").named_children
-            return (yield self._results(self.declared(*named), [expr.child_by_field_name("operand")], types))
+            return (yield self._results(_first((yield self._values(called))), [expr.child_by_field_name("operand")], types))
         if t == "variadic_argument":
             return (yield self._values(next(iter(expr.named_children), None)))[:1]
         if t in ("composite_literal", "type_assertion_expression", "type_conversion_expression"):
@@ -2311,18 +2333,12 @@ class _CallWalker:
         return (yield self._results(_first((yield self._values(fn))), values, written.named_children if written is not None else []))
 
     def _call(self, n, caller: str) -> None:
-        if n.type == "type_conversion_expression":
-            named, written = self.generic_function(n), instantiated(n)
-            pkg = self.p._packages.get(named[0]) if named is not None else None
-            if named is not None and written is not None and pkg is not None:
-                self._function_edge(caller, pkg, str(pkg.function(named[1])), n, last_name(part(written, "type")))
-            return
-        fn = n.child_by_field_name("function")
+        fn = self.called_as_conversion(n) if n.type == "type_conversion_expression" else n.child_by_field_name("function")
         while fn is not None and fn.type in ("parenthesized_expression", "index_expression", "generic_type"):
             fn = fn.child_by_field_name("operand") or fn.child_by_field_name("type") or (fn.named_children[0] if fn.named_children else None)
         if fn is None:
             return
-        if fn.type == "identifier":
+        if fn.type in _NAMES:
             name = text(fn, self.src)
             pkg = self.p._packages.get(self.gf.home(name))
             target = pkg.function(name) if pkg is not None else None
@@ -2333,12 +2349,12 @@ class _CallWalker:
                 return self._function_edge(caller, pkg, target, n, fn)
             self.stats["unresolved"] += 1
             return
-        if fn.type == "selector_expression":
-            operand, fld = fn.child_by_field_name("operand"), fn.child_by_field_name("field")
+        if fn.type in _SELECTED:
+            operand, fld = (fn.child_by_field_name(f) for f in _SELECTED[fn.type])
             if operand is None or fld is None:
                 return
             name = text(fld, self.src)
-            if operand.type == "identifier" and self.scopes.get(text(operand, self.src)) is None:
+            if operand.type in _NAMES and self.scopes.get(text(operand, self.src)) is None:
                 ipath = self.gf.imports.get(text(operand, self.src))
                 if ipath is not None:
                     pkg = self.p._packages.get(ipath)
@@ -2349,10 +2365,10 @@ class _CallWalker:
                         return self._edge(caller, target, "import_resolved", 1.0, n, fld)
                     self.stats["unresolved"] += 1
                     return
-            recv = self.infer(operand)
+            recv, through = self.infer(operand), {}
             if recv is None and (made := self.conversion(operand)) is not None:  # `T.Method(x)`, which takes the receiver first
-                recv = made[0]
-            local = self.scopes.get(text(operand, self.src)) if operand.type == "identifier" else None
+                recv, through = made[0], {"through_type": True}
+            local = self.scopes.get(text(operand, self.src)) if operand.type in _NAMES else None
             if recv is None and local is not None and local.given:
                 for may_be in local.given:
                     self._method_links(caller, may_be, fld, n, EdgeType.CALLS, possible=True)
@@ -2360,7 +2376,7 @@ class _CallWalker:
             if recv is None:
                 self.stats["unresolved"] += 1
                 return
-            return self._method_links(caller, recv, fld, n, EdgeType.CALLS)
+            return self._method_links(caller, recv, fld, n, EdgeType.CALLS, **through)
         self.stats["unresolved"] += 1
 
     def _function_edge(self, caller: str, pkg: GoPackage, target: str, n, named) -> None:
@@ -2369,14 +2385,14 @@ class _CallWalker:
             return self._edge(caller, target, "same_file", 1.0, n, named, scope=scope)
         return self._edge(caller, target, "import_resolved", 1.0, n, named)
 
-    def _method_links(self, user: str, recv: GoType | None, named, n, kind: EdgeType, *, possible: bool = False) -> None:
+    def _method_links(self, user: str, recv: GoType | None, named, n, kind: EdgeType, *, possible: bool = False, **extra: bool) -> None:
         """Links to the method whose name stands at ``named`` behind a value of the type ``recv``, one of the module or of an interface from outside: a certain one if
         it is the same in every build that is likely, and possible ones to the others. ``possible``: ``recv`` is only what the
         value may be."""
         for method, certain, twin in self.meant(recv, text(named, self.src), outside=kind == EdgeType.CALLS or self.p.is_interface(recv)):
             conf = 0.8 if certain and not possible else 0.5
             if kind == EdgeType.CALLS:
-                self._link(user, method, "receiver_method", conf, n, named, kind=kind, **twin)
+                self._link(user, method, "receiver_method", conf, n, named, kind=kind, **twin, **extra)
             else:
                 self.method_reference(user, method, conf, n, named, kind=kind, **twin)
 
