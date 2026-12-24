@@ -2254,7 +2254,7 @@ def detect_dead_code(
     )
 
     # 9b. Imports nothing reads (Python): what the parser found unread, minus re-exports and kept-on-purpose imports
-    dead_import_count = mark_dead_imports(graph)
+    dead_import_count = mark_dead_imports(graph, repo_path)
     logger.info("%d dead imports", dead_import_count)
 
     # 10. Build report list (DEAD-009)

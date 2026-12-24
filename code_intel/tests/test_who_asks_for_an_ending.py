@@ -46,6 +46,7 @@ WHY = {
     "pipeline/import_resolver.py:_build_file_index": BY_NAME,
     "pipeline/import_resolver.py:_build_root_packages": BY_NAME,
     "pipeline/import_resolver.py:_first_paths": BY_NAME,
+    "pipeline/module_effects.py:__init__": BY_NAME,
     "pipeline/module_roots.py:repo_tops": BY_NAME,
     "pipeline/name_cascade.py:module_names": BY_NAME,
     "pipeline/overrides.py:_module_files": BY_NAME,
