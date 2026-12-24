@@ -1,0 +1,1 @@
+A TypeScript or JavaScript symbol is suspected, not dead, where a command in a JSON or YAML file names its file; dead_reason names the line.

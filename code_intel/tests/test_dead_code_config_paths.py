@@ -9,9 +9,10 @@ import pytest
 from click.testing import CliRunner
 
 from code_intel.cli import cli
+from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
-from code_intel.tests.differential import Repo
+from code_intel.tests.differential import Repo, build
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.config_paths import config_paths
 from pipeline.globs import Glob
@@ -28,6 +29,7 @@ def _package(**fields: object) -> str:
     return json.dumps({"name": "shop", "main": "src/main.ts", **fields}, indent=2) + "\n"
 
 
+WORKFLOW, STEPS_OF = ".github/workflows/ci.yml", "jobs:\n  test:\n    steps:\n"
 MAY_BE = "perhaps_loaded"  # listed as possibly dead, with the line that names it
 USED = {
     "ormconfig.json": {"ormconfig.json": '{"type": "postgres", "migrations": ["src/migrations/*.ts"]}\n', "src/migrations/one.ts": STEPS},
@@ -65,6 +67,77 @@ USED = {
     "with a mark of its encoding": {"jest.config.json": '\ufeff{"globalSetup": "./config/setup.ts"}\n', "config/setup.ts": SETUP},
     "YAML with an anchor": {"run.yaml": "a: &a\n  start: config/setup.ts\nb: *a\nc: !!int x\nd: =\n", "config/setup.ts": SETUP},
     "from the root": {"tools/jest.json": '{"globalSetup": "config/setup.ts"}\n', "config/setup.ts": SETUP},
+    "a command of a container": {"docker-compose.yml": "services:\n  api:\n    command: node -r ./config/setup.ts dist/main.js\n", "config/setup.ts": SETUP},
+    "a command by its words": {
+        "docker-compose.yml": "services:\n  api:\n    build: ./api\n    command: [node, -r, ./config/setup.ts, dist/main.js]\n",
+        "api/config/setup.ts": SETUP,
+    },
+    "a command in a command": {
+        "docker-compose.yml": "services:\n  api:\n    command: sh -c \"npm run migrate && node -r ./config/setup.ts dist/main.js\"\n",
+        "config/setup.ts": SETUP,
+    },
+    "a command where the service is built": {
+        "docker-compose.yml": "services:\n  api:\n    build: ./api\n    command: node -r ./config/setup.ts dist/main.js\n",
+        "api/config/setup.ts": SETUP,
+    },
+    "a command on what is built there": {
+        "docker-compose.yml": "services:\n  api:\n    build: ./api\n    command: node -r ./dist/config/setup.js dist/main.js\n",
+        "api/package.json": '{"name": "api"}\n',
+        "api/tsconfig.json": '{"compilerOptions": {"outDir": "dist", "rootDir": "src"}}\n',
+        "api/src/config/setup.ts": SETUP,
+    },
+    "a command that goes up from there": {
+        "docker-compose.yml": "services:\n  api:\n    build: ./api\n    command: node -r ../config/setup.ts dist/main.js\n",
+        "config/setup.ts": SETUP,
+    },
+    "a command where the build has its context": {
+        "docker-compose.yml": "services:\n  api:\n    build:\n      context: ./api\n    command: node -r ./config/setup.ts dist/main.js\n",
+        "api/config/setup.ts": SETUP,
+    },
+    "a step of a workflow": {WORKFLOW: STEPS_OF + "    - run: npx vitest --reporter ./config/setup.ts\n", "config/setup.ts": SETUP},
+    "one line of several": {
+        WORKFLOW: STEPS_OF + "    - run: |\n        npm ci\n        npx vitest \\\n          --reporter=./config/setup.ts\n",
+        "config/setup.ts": SETUP,
+    },
+    "after cd on a line of its own": {
+        WORKFLOW: STEPS_OF + "    - run: |\n        cd packages/x\n        npx vitest --reporter ./config/setup.ts\n",
+        "packages/x/config/setup.ts": SETUP,
+    },
+    "after two cd": {
+        WORKFLOW: STEPS_OF + "    - run: cd packages && cd x && npx vitest --reporter ./config/setup.ts\n",
+        "packages/x/config/setup.ts": SETUP,
+    },
+    "after cd in brackets": {
+        WORKFLOW: STEPS_OF + "    - run: (cd packages/x && npx mocha -r ./config/setup.ts); echo done\n",
+        "packages/x/config/setup.ts": SETUP,
+    },
+    "after brackets that went elsewhere": {
+        "package.json": _package(scripts={"test": "(cd src && npm run build) && mocha -r ./config/setup.ts"}),
+        "config/setup.ts": SETUP,
+    },
+    "after cd in a script": {"package.json": _package(scripts={"test": "cd packages/x && mocha -r ./config/setup.ts"}), "packages/x/config/setup.ts": SETUP},
+    "before a sign that is glued": {"package.json": _package(scripts={"test": "mocha -r ./config/setup.ts; echo done"}), "config/setup.ts": SETUP},
+    "after cd, an entry of its own": {
+        ".gitlab-ci.yml": "test:\n  script:\n  - cd packages/x\n  - npx vitest --reporter ./config/setup.ts\n",
+        "packages/x/config/setup.ts": SETUP,
+    },
+    "in the folder of the step": {
+        WORKFLOW: STEPS_OF + "    - run: npx vitest --reporter ./config/setup.ts\n      working-directory: packages/x\n",
+        "packages/x/config/setup.ts": SETUP,
+    },
+    "in the folder of all steps": {
+        WORKFLOW: "defaults:\n  run:\n    working-directory: packages/x\n" + STEPS_OF + "    - run: npx vitest --reporter ./config/setup.ts\n",
+        "packages/x/config/setup.ts": SETUP,
+    },
+    "nodemon": {"nodemon.json": '{"exec": "node -r ./config/setup.ts dist/main.js"}\n', "config/setup.ts": SETUP},
+    "lint-staged": {".lintstagedrc.json": '{"*.ts": ["prettier --write", "eslint --rulesdir ./config/setup.ts"]}\n', "config/setup.ts": SETUP},
+    "a target of nx": {
+        "project.json": '{"targets": {"test": {"options": {"command": "vitest run --reporter ./config/setup.ts"}}}}\n',
+        "config/setup.ts": SETUP,
+    },
+    "a task": {"Taskfile.yml": "tasks:\n  test:\n    cmds:\n      - npx vitest --reporter ./config/setup.ts\n", "config/setup.ts": SETUP},
+    "a file with a sign in its folder": {"package.json": _package(scripts={"test": "mocha -r ./src/@app/setup.ts"}), "src/@app/setup.ts": SETUP},
+    "a file in a folder in brackets": {"package.json": _package(scripts={"test": "mocha -r ./src/[id]/setup.ts"}), "src/[id]/setup.ts": SETUP},
     "what the build writes": {
         "ormconfig.json": '{"migrations": ["dist/migrations/*.js"]}\n',
         "tsconfig.json": '{"compilerOptions": {"outDir": "dist", "rootDir": "src"}}\n',
@@ -86,6 +159,8 @@ UNUSED = {
             scripts={"seed": "NODE_ENV=dev node --import tsx config/setup.ts --all", "again": "tsx watch ./config/setup.ts"}
         )
     },
+    "what a shell says": {WORKFLOW: STEPS_OF + '    - run: echo "see config/setup.ts" && echo config/setup.ts\n'},
+    "a file that a command runs": {WORKFLOW: STEPS_OF + "    - run: node --import tsx config/setup.ts --all\n"},
     "a sentence": {"notes.json": '{"text": "see config/setup.ts for more"}\n'},
     "a broken file": {"broken.json": '{"a": "config/setup.ts"\n', "broken.yaml": "a: [config/setup.ts\n"},
 }
@@ -96,9 +171,18 @@ def _verdicts(graph: KnowledgeGraph) -> dict[str, tuple[str | None, str]]:
     return {name: (m.get("dead_detail") or m.get("dead_status"), m.get("dead_reason", "")) for name, m in marks.items()}
 
 
+#: The folder of a service or of a step, of which the project uses files itself: that a configuration names the folder keeps nothing in it
+IN_USE = {
+    f"{folder}/{name}": text
+    for folder in ("api", "packages/x")
+    for name, text in {"main.ts": "import { b } from './b'\nb()\n", "b.ts": "export const b = () => 1\n"}.items()
+}
+
+
 @pytest.mark.parametrize("form", USED)
 def test_what_a_configuration_names_may_be_in_use(tmp_path: Path, form: str) -> None:
-    found = _verdicts(build_graph(tmp_path, {"package.json": _package(), **MAIN, **USED[form]}))
+    found = _verdicts(build_graph(tmp_path, {"package.json": _package(), **MAIN, **IN_USE, **USED[form]}))
+    assert found.pop("b")[0] == "alive"
     assert found.pop("forgotten")[0] == "confirmed"
     assert found and {status for status, _ in found.values()} == {MAY_BE}
     said = next(name for name in USED[form] if not name.endswith(".ts"))
@@ -219,6 +303,8 @@ ODD = {
     "a number that is none": 'a: !!int ""\n',
     "a choice that is none": "a: !!bool perhaps\n",
     "a time that is none": "a: !!timestamp soon\n",
+    "a command with a no-break space": "run: npx vitest --reporter\u00a0./config/setup.ts\n",
+    "a command with a form feed": 'run: "npx vitest --reporter\\f./config/setup.ts"\n',
     "ten times ten times ..": "".join(f"a{n}: &a{n} [{', '.join([f'*a{n - 1}'] * 10 if n else ['x'] * 10)}]\n" for n in range(12)),
 }
 
@@ -235,6 +321,22 @@ def test_an_odd_file_ends_no_build(tmp_path: Path, text: str) -> None:
         "config/setup.ts": SETUP,
     }
     assert _verdicts(build_graph(tmp_path, files))["setup"][0] == MAY_BE
+
+
+def test_a_file_that_names_many_folders_asks_for_no_others(tmp_path: Path) -> None:
+    """What a build looks for is looked at again by every update: the workspace of a monorepo may not note each folder in each other one."""
+    noted = {}
+    for name, command in (("without", "test"), ("with", "npx jest --config libs/l{0}/jest.config.ts --out dist/libs/l{0} --verbose")):
+        repo, db = Repo(tmp_path / name), tmp_path / "out" / name / "graph.db"
+        projects = {f"l{i}": {"root": f"libs/l{i}", "sourceRoot": f"libs/l{i}/src", "command": command.format(i)} for i in range(50)}
+        repo.write("workspace.json", json.dumps({"projects": projects}, indent=2))
+        for i in range(50):
+            repo.write(f"libs/l{i}/src/index.ts", f"export const v{i} = {i}\n")
+            repo.write(f"libs/l{i}/jest.config.ts", "export default {}\n")
+        repo.commit("base")
+        build(repo.path, db, incremental=False)
+        noted[name] = set(json.loads((graph_dir(db) / "manifest.json").read_text())["read_files"])
+    assert noted["with"] == noted["without"]
 
 
 def test_a_long_list_costs_what_is_in_it(tmp_path: Path) -> None:
