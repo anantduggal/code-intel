@@ -106,9 +106,10 @@ def test_a_class_with_what_calls_its_methods_and_who_names_it(shop: Path) -> Non
 4. first [about.py:4] (Function) at 5, calls `send`
 5. ship [use.py:4] (Function) at 5, calls `send`
 
-2 refer to it in other ways: 2 import it
-- about.py [about.py] (File), imports it
-- use.py [use.py] (File), imports it"""
+3 refer to it in other ways: 2 import it, 1 uses it as a type
+- about.py [about.py] (File) at 1, imports it
+- use.py [use.py] (File) at 1, imports it
+- ship [use.py:4] (Function) at 4, uses it as a type"""
     )
 
 
@@ -121,7 +122,7 @@ def test_a_function_that_is_called_and_handed_over(shop: Path) -> None:
 
 2 refer to it in other ways: 1 imports it, 1 uses it as a value
 - table [use.py:17] (Function) at 18, uses it as a value
-- use.py [use.py] (File), imports it"""
+- use.py [use.py] (File) at 1, imports it"""
     )
 
 
