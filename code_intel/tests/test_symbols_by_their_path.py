@@ -83,6 +83,15 @@ impl Named for Both {
     fn rated(&self) -> u32 { 2 }
 }
 
+impl Both {
+    #[cfg(unix)]
+    pub fn system(&self) -> u32 { 1 }
+    #[cfg(windows)]
+    pub fn system(&self) -> u32 { 2 }
+}
+
+macro_rules! priced { () => { 1 } }
+
 pub const MOST: u32 = 3;
 
 pub fn total() -> u32 { 1 }
@@ -144,6 +153,10 @@ def by_command(root: Path, symbol: str) -> str:
         ("Price::twice", f"{INNER}:Rated.twice:Method"),  # only the trait has a text of it
         ("crate::inner::Price::twice", f"{INNER}:Rated.twice:Method"),
         ("<Price as Rated>::twice", f"{INNER}:Rated.twice:Method"),
+        ("Both::system", f"{INNER}:Both.system:Method"),
+        ("Both::system#2", f"{INNER}:Both.system#2:Method"),  # as the graph calls the one for the other system
+        ("inner::priced!", f"{INNER}:priced!:Function"),
+        ("inner.Price::rate", f"{INNER}:Price.rate:Method"),
         ("Cart.total", "cart.py:Cart.total:Method"),
     ],
 )
