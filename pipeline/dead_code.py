@@ -2064,8 +2064,10 @@ def detect_dead_code(
     # 3a'''. Framework plug-ins: handlers, hooks and conventions a framework calls (pipeline/frameworks). Computed
     # first: a class a plug-in claims is left to it by the override rule, but overrides keep their place as reasons.
     framework_roots, claimed = _framework_roots(graph, repo_path, symbol_by_id)
-    for nid, reason in override_roots(graph, symbol_by_id, repo_path, claimed).items():
-        alive_reasons.setdefault(nid, reason)
+    overrides = override_roots(graph, symbol_by_id, repo_path, claimed)
+    for nid, reason in overrides.items():
+        if symbol_by_id[nid].file_path.endswith((".py", ".pyi")):
+            alive_reasons.setdefault(nid, reason)
     for nid, reason in framework_roots.items():
         alive_reasons.setdefault(nid, reason)
 
@@ -2082,6 +2084,9 @@ def detect_dead_code(
         reason = (node.metadata or {}).get("dead_code_root")
         if isinstance(reason, str) and reason.startswith("alive_"):
             alive_reasons.setdefault(nid, reason)
+    # Of a base in TypeScript nothing says which methods it calls: any reason that knows more comes first
+    for nid, reason in overrides.items():
+        alive_reasons.setdefault(nid, reason)
 
     # 3a'''''. What a language plug-in cannot judge: something it cannot read may use the symbol (a Rust attribute macro). Such a
     # symbol keeps what it uses, and where nothing else uses it, it is suspected with that reason (rust_macros.py)

@@ -125,6 +125,10 @@ Some live code is reached by no call and no plain read of its name. code-intel k
   (`forward` of a torch `nn.Module` subclass, `handle_error` of an `HTTPServer` subclass). A stdlib or builtin base
   is read from the interpreter, so only real overrides count. A third-party base cannot be listed where the graph is
   built, so every method of a class built on one stays alive, with the base named in the reason.
+  In TypeScript and JavaScript every such base is one that cannot be listed: a class of a package (`componentDidCatch` of
+  a `React.Component`), of Node (`_transform` of a `Transform`) or of the browser (`connectedCallback` of an `HTMLElement`),
+  a type of a package that the class `implements`, and what cannot be followed (`extends mixin(Base)`). Private methods, which
+  no base can call, are judged like any other.
 
 Anything else (plug-ins loaded by path, third-party hook decorators, names used from templates) can be declared in
 `.code-intel.toml`:
