@@ -963,6 +963,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **Tests of the programs that we measure code-intel with have a mark of their own, `measuring`.** They are in `eval/` and `tools/`,
+  which no installed code-intel has. Nothing changes in how code-intel behaves.
 - **Builds and updates look for dead code faster.** Every script, workflow and YAML file was taken apart to see whether it starts a Python
   program, also those that name none, and a whole Python file was parsed to look at one of its decorators.
 - A build of a Python project with tests parses fewer files a second time: whether `@property` or another decorator is a fixture by another name
