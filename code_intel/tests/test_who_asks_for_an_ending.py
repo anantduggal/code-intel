@@ -22,6 +22,7 @@ WHY = {
     "code_intel/review/sources.py:is_python": IS_ASKED,
     "code_intel/review/config_keys.py:file_type": "of a path alone; who has the revision asks it first",
     "code_intel/review/anchor.py:__init__": IS_ASKED,
+    "code_intel/review/llm.py:_python_lines": IS_ASKED,
     "code_intel/skills/source.py:view_of": IS_ASKED,
     "code_intel/synthesis/module_docs.py:module_doc": IS_ASKED,
     "pipeline/coupling.py:parse_log": IS_ASKED,

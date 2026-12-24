@@ -88,6 +88,15 @@ def lines_that_name(repo: Path, diff: Diff, room: int) -> Outside:
     return out
 
 
+def lines_in_programs(repo: Path, head: str, names: list[str], ending: str) -> dict[str, dict[str, dict[int, str]]]:
+    """:func:`lines_naming` in the files without an ending whose first line says the language that has *ending*."""
+    files, found = _Files(repo, head), lines_naming(repo, head, names, WITHOUT_AN_ENDING)
+    return {
+        name: {path: lines for path, lines in by_path.items() if suffix(files.as_written(path)) == ending}
+        for name, by_path in found.items()
+    }
+
+
 class _Files:
     """The files of one side as their grammars read them."""
 
