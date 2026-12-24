@@ -8,8 +8,10 @@ history. Every line cites a commit, a PR or issue number, or a `file:line`:
 - the comments in the code that say why (`NOTE`, `HACK`, `TODO`, "because ...");
 - the docs that mention the symbol.
 
+With pallets/click cloned into `click`, typed in the folder that holds `click`:
+
 ```console
-$ code-intel why Context.invoke --db click/.code-intel/graph.db        # pallets/click
+$ code-intel why Context.invoke --db click/.code-intel/graph.db
 # why: Context.invoke [Method] src/click/core.py:732-783
 Introduced 2014-04-24 in 23d3f68126 "Added docs for building complex click applications" (Armin Ronacher).
 14 commits changed these lines (git log -L; 0.5 s); today's lines come from 10 of them.

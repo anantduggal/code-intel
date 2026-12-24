@@ -57,7 +57,7 @@ This registers the MCP server for Claude Code, Codex and Cursor in the folder `c
 tool (`--dry-run` shows the changes first, `--remove` takes them out). Start your agent in `click`, approve the server `codeintel`
 when it asks, and say "who calls `Context.invoke`?".
 
-The agent now has the five core tools: `search`, `callers`, `context`, `impact` and `sql`. Set
+The agent now has the six core tools: `search`, `explain`, `callers`, `context`, `impact` and `sql`. Set
 `CODE_INTEL_TOOLS=core,dead_code,diff_impact` (or `all`) to add opt-in ones; the
 [README](https://github.com/anantduggal/code-intel#mcp-server) lists them all.
 

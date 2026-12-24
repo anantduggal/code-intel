@@ -34,7 +34,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from code_intel.advanced.mcp import enabled_advanced_tools, register_advanced_tools
 from code_intel.advanced.trace import DEFAULT_MAX_HOPS, DEFAULT_MAX_PATHS, TRACE_EDGE_TYPES
 from code_intel.advanced.trace import trace as trace_paths
-from code_intel.constants import RUNS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, RUNS, EdgeType, NodeKind
 from code_intel.db import LINKS, SYMBOL_COLUMNS, BadQuestion, GraphStore, UnreadableDatabase, among, by_place
 from code_intel.explorer.changes import changes_payload
 from code_intel.explorer.drawing import draw, how
@@ -46,6 +46,7 @@ from code_intel.mcp.code import Source
 from code_intel.mcp.descriptions import (
     CALLERS_DESCRIPTION,
     CONTEXT_DESCRIPTION,
+    EXPLAIN_DESCRIPTION,
     IMPACT_DESCRIPTION,
     SEARCH_DESCRIPTION,
     SQL_DESCRIPTION,
@@ -56,15 +57,26 @@ from code_intel.mcp.graph_state import FollowingFastMCP, GraphFollower, GraphSta
 from code_intel.mcp.resolve import Resolution, resolve_symbol
 from code_intel.mcp.resources import register_resources
 from code_intel.mcp.serving import ServingGraph, serving_graph
-from code_intel.mcp.surface import REVIEW_TOOL, compact_tools, enabled_tools, prune_tools, show_first_tools
+from code_intel.mcp.surface import (
+    LONG_ANSWERS,
+    REVIEW_TOOL,
+    SHORT_ANSWER,
+    compact_tools,
+    enabled_tools,
+    in_json,
+    mark_tools,
+    prune_tools,
+    why_short,
+)
 from code_intel.mcp.surface import instructions as surface_instructions
 from code_intel.mcp.tools.api_surface import register_api_surface_tool
 from code_intel.mcp.tools.callers import callers_of_each, format_callers, symbols_of, which_of
-from code_intel.mcp.tools.context import about_each, format_context
+from code_intel.mcp.tools.context import CODE_ALONE, CODE_SHORT, about_each, format_context
 from code_intel.mcp.tools.coupling import format_coupling
 from code_intel.mcp.tools.dead_code import forbid_unknown_arguments, format_dead_code
 from code_intel.mcp.tools.detect_changes import format_detect_changes
 from code_intel.mcp.tools.diff_impact import format_diff_impact
+from code_intel.mcp.tools.explain import WHOLE, explain_topic, not_here, shorter
 from code_intel.mcp.tools.feature_context import register_feature_context_tool
 from code_intel.mcp.tools.impact import _TIER_ORDER, _batch_bfs, _batch_callees, name_places
 from code_intel.mcp.tools.impact_answer import MAX_CALLEE_DEPTH, format_callees, format_impact_answer, impact_of_each
@@ -354,6 +366,22 @@ def register_tools(
             prefiltered=search_engine.can_filter, query=query,
         ))
 
+    def short() -> str:
+        """Why the client that asks would get only a part of a long answer; "" where it gets all of it, or nobody asks over a connection."""
+        try:
+            client = mcp.get_context().session.client_params
+        except ValueError:
+            return ""
+        return why_short(client.clientInfo if client is not None else None)
+
+    @mcp.tool(description=EXPLAIN_DESCRIPTION, structured_output=False)
+    async def explain(topic: str) -> str | CallToolResult:
+        if search_engine is None:
+            return tool_error(Status.NO_INDEX, "Search index not available. Run `code-intel build` first.")
+        sizes = shorter(why) if (why := short()) else WHOLE
+        told = explain_topic(topic, search_engine, graph, source, sizes)
+        return marked(staleness_header + told) if told is not None else tool_error(Status.NOT_FOUND, not_here(topic, search_engine, graph, source, sizes))
+
     def _resolve(symbol_id: str) -> Resolution:
         return resolve_symbol(symbol_id, graph, search_engine.symbols if search_engine is not None else None)
 
@@ -382,14 +410,23 @@ def register_tools(
         found = {name: _resolve(name) for name in names}
         if all(r.node_id is None for r in found.values()):
             return tool_error(Status.NOT_FOUND, "\n\n".join(r.message for r in found.values()))
-        return about_each(list(found), lambda name, room: text_of(_about(found[name], include, room)), alone=include == ["code"])
+        most, room, weigh = (SHORT_ANSWER, CODE_SHORT, in_json) if short() else (LONG_ANSWERS["context"] - 3_000, CODE_ALONE, len)
+        return about_each(
+            list(found),
+            lambda name, room: text_of(_about(found[name], include, room)),
+            alone=include == ["code"],
+            most=most,
+            room=room,
+            weigh=weigh,
+        )
 
     def _about(r: Resolution, include: list[str] | None, code_room: int | None = None) -> str | CallToolResult:
         if r.node_id is None:
             return _unresolved(r)
+        is_short = bool(short())
         return marked(r.message + format_context(
             r.node_id, graph, staleness_header, include_hints=False, include=include or ["code", "callers", "callees"], source=source,
-            code_room=code_room,
+            code_room=code_room or (CODE_SHORT if include == ["code"] and is_short else None), weigh=in_json if is_short else len,
         ))
 
     @mcp.tool(description=IMPACT_DESCRIPTION, structured_output=False)
@@ -617,10 +654,10 @@ def register_tools(
     # -- Register resources --
     register_resources(mcp, adapter, repo_path or "", db_path)
 
-    # -- Serve only the selected tools (CODE_INTEL_TOOLS; default: the five core tools) --
+    # -- Serve only the selected tools (CODE_INTEL_TOOLS; default: the six core tools) --
     prune_tools(mcp, enabled_tools() | set(advanced) | ({REVIEW_TOOL} if review is not None else set()))
     compact_tools(mcp)
-    show_first_tools(mcp)
+    mark_tools(mcp)
     return graph
 
 
@@ -712,8 +749,11 @@ def trace_payload(adapter: GraphStore, args: dict[str, Any]) -> dict[str, Any]:
 
     Served to the local page whether or not the opt-in MCP tool is enabled, since it only reads. `all_edges` means
     the tool's whole TRACE_EDGE_TYPES list, so the page keeps no copy of it. Without it a path follows what runs what, as "calls only"
-    does in a drawing, and leads from a route to its handler."""
+    does in a drawing, and leads from a route to its handler. To a field it leads by who reads or sets it, the only links that a field has."""
     types = tuple(TRACE_EDGE_TYPES) if args.get("all_edges") else (args.get("edge_types") or (*RUNS, EdgeType.ROUTES_TO))
+    ends = {"ids": [str(args.get("source", "")), str(args.get("target", ""))], "kinds": list(ASIDE_KINDS)}
+    if adapter.query(f"SELECT id FROM CodeNode WHERE id {among('ids')} AND kind {among('kinds')}", ends):
+        types = tuple(dict.fromkeys([*types, *ASIDE_EDGES]))
     result = trace_paths(
         adapter, str(args.get("source", "")), str(args.get("target", "")),
         max_hops=max(1, min(int(args.get("max_hops", DEFAULT_MAX_HOPS)), 8)),

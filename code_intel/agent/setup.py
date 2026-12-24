@@ -35,13 +35,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 import tempfile
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+from code_intel.mcp.surface import ENV_LONG_ANSWERS, LONG_ANSWERS
 
 ENV_TOOLS = "CODE_INTEL_TOOLS"  # the server reads its tool groups from this variable
 SERVER_NAME = "codeintel"  # Claude Code shows the tools as mcp__codeintel__<tool>
@@ -61,6 +65,10 @@ LEGACY_TOOLS = ("query", "context", "impact", "detect_changes", "diff_impact", "
 # One question, one call: with a rule for `callers`, one for `impact` and one for `context` that all fit "who uses X", an agent asked
 # all three and then searched the text, five turns where a search alone took two (32 runs with Codex, 16 changes, lab).
 RULES: tuple[tuple[tuple[str, ...], str | dict[str, str]], ...] = (
+    (("explain",),
+     "**How does X work, what is X, explain X** (a feature, a subsystem, in any words): MUST call `{tool}` first, with the "
+     "user's words for the topic, before listing, grepping or reading files. One answer has the functions it runs through, "
+     "in order, with their code. Read a file only for lines that the answer says it left out."),
     (("callers", "context"),
      {"callers": "**Who calls X, where is X used, what has to change with X**: MUST call `{tool}` on X (`path:X` where you know its file), once, before you "
       "grep or edit. Its answer holds every direct user that the graph has, with its line of code, and every other line in the files that names X: "
@@ -268,12 +276,13 @@ def _splice(old: str, start: str, end: str, block: str | None) -> str:
 
 
 def apply_text_block(path: Path, block: str | None, dry_run: bool, start: str = BLOCK_START,
-                     end: str = BLOCK_END, header: str = "") -> Change:
+                     end: str = BLOCK_END, header: str = "", around: Callable[[str], str] = str) -> Change:
+    """Put the block into the file, or take it out. *around*: what is to change in the text beside it, too."""
     exists = path.exists()
     old = path.read_text() if exists else ""
     if block is None and not exists:
         return Change(path, "absent")
-    new = _splice(old, start, end, block)
+    new = around(_splice(old, start, end, block))
     if exists and new == old:
         return Change(path, "unchanged" if block is not None else "absent")
     if block is None and new.strip() in ("", header.strip()):
@@ -320,11 +329,64 @@ def _toml_str(s: str) -> str:
     return json.dumps(s)  # a JSON string is a valid TOML basic string
 
 
-def codex_block(entry: dict) -> str:
-    args = ", ".join(_toml_str(a) for a in entry["args"])
-    env = ", ".join(f"{k} = {_toml_str(v)}" for k, v in entry["env"].items())
-    return (f"{TOML_START}\n[mcp_servers.{SERVER_NAME}]\ncommand = {_toml_str(entry['command'])}\n"
-            f"args = [{args}]\n" + (f"env = {{ {env} }}\n" if env else "") + f"{TOML_END}\n")
+def _toml(value: Any) -> str:
+    if isinstance(value, Mapping):
+        return "{ " + ", ".join(f"{_toml_key(key)} = {_toml(each)}" for key, each in value.items()) + " }"
+    if isinstance(value, list):
+        return f"[{', '.join(map(_toml, value))}]"
+    return json.dumps(value) if isinstance(value, str | bool | int | float) else str(value)  # a date is written as it is
+
+
+def _toml_key(key: str) -> str:
+    return key if re.fullmatch(r"[\w-]+", key, re.ASCII) else _toml_str(key)
+
+
+#: How much of the long answers Codex is to pass on, by tool: without that 10,000 tokens. A token is four bytes to Codex, and no character
+#: has more.
+OUTPUT_LIMIT, LIMITS = "output_token_limit", dict(LONG_ANSWERS)
+_OURS = "# code-intel"  # behind a limit that setup wrote into a table of the user's: one without it is the user's own
+
+
+def codex_block(entry: dict, own: Mapping[str, Any] | None = None, elsewhere: Collection[str] = (), *, is_whole: bool = True) -> str:
+    """The server and :data:`LIMITS`. *own*: what stands in the block today; Codex writes there that the user always allows a tool, and that
+    stays. The tools of *elsewhere* have a table in the file already (:func:`_with_limits`), and TOML knows no second one. *is_whole*: Codex
+    passes on the whole of a long answer, so the server may give it."""
+    own = own or {}
+    server = {"command": entry["command"], "args": entry["args"], "env": entry["env"] | ({ENV_LONG_ANSWERS: "1"} if is_whole else {})}
+    if not server["env"]:
+        del server["env"]
+    server |= {key: value for key, value in own.items() if key not in ("command", "args", "env", "tools")}
+    tools = {tool: dict(table) for tool, table in own.get("tools", {}).items()}
+    for tool, limit in LIMITS.items():
+        if tool not in elsewhere:
+            tools.setdefault(tool, {})[OUTPUT_LIMIT] = limit
+    lines = [TOML_START, f"[mcp_servers.{SERVER_NAME}]", *(f"{_toml_key(key)} = {_toml(value)}" for key, value in server.items())]
+    for tool, table in tools.items():
+        lines += [f"[mcp_servers.{SERVER_NAME}.tools.{_toml_key(tool)}]", *(f"{_toml_key(key)} = {_toml(value)}" for key, value in table.items())]
+    return "\n".join([*lines, TOML_END, ""])
+
+
+def _own_table(text: str) -> dict[str, Any]:
+    """What a text says of our server."""
+    return tomllib.loads(text).get("mcp_servers", {}).get(SERVER_NAME, {})
+
+
+def _with_limits(text: str, limits: Mapping[str, int]) -> str:
+    """The text with *limits* in the tables that our tools have outside the block, but where the user has set one; without any, as it was
+    before setup."""
+    lines = [line for line in text.splitlines(keepends=True) if not re.fullmatch(rf"{OUTPUT_LIMIT} = \d+  {_OURS}\n", line)]
+    said = _own_table(_splice("".join(lines), TOML_START, TOML_END, None)).get("tools", {})
+    out: list[str] = []
+    is_ours = False
+    for line in lines:
+        is_ours = (is_ours or line.startswith(TOML_START)) and not line.startswith(TOML_END)
+        out.append(line)
+        if not is_ours and (heading := re.match(r"\s*(\[[^\[\]]+\])\s*(?:#.*)?$", line)):
+            tool = next(iter(_own_table(heading[1]).get("tools", {})), "")
+            if tool in limits and OUTPUT_LIMIT not in said.get(tool, {}):
+                out[-1] = f"{line.rstrip(chr(10))}\n"
+                out.append(f"{OUTPUT_LIMIT} = {limits[tool]}  {_OURS}\n")
+    return "".join(out)
 
 
 def apply_codex(path: Path, entry: dict | None, dry_run: bool) -> Change:
@@ -337,11 +399,19 @@ def apply_codex(path: Path, entry: dict | None, dry_run: bool) -> Change:
         outside = _splice(old, TOML_START, TOML_END, None)
         if f"[mcp_servers.{SERVER_NAME}]" in outside:
             return Change(path, "refused", f"[mcp_servers.{SERVER_NAME}] is already defined outside the managed block")
-    block = codex_block(entry) if entry is not None else None
-    if block is not None:
-        new = _splice(old, TOML_START, TOML_END, block)
-        tomllib.loads(new)  # never write a config Codex cannot read
-    return apply_text_block(path, block, dry_run, TOML_START, TOML_END)
+    else:
+        outside = ""
+    elsewhere = _own_table(outside).get("tools", {})
+    limits = LIMITS if entry is not None else {}
+    own = _own_table(old[old.find(TOML_START) : old.find(TOML_END)])
+    block = codex_block(entry, own, elsewhere) if entry is not None else None
+    try:  # never write a config Codex cannot read
+        tools = _own_table(_with_limits(_splice(old, TOML_START, TOML_END, block), limits)).get("tools", {})
+        if entry is not None and any(tools.get(tool, {}).get(OUTPUT_LIMIT, 0) < limit for tool, limit in limits.items()):
+            block = codex_block(entry, own, elsewhere, is_whole=False)  # the user has set less, or in a way that has no room for ours
+    except tomllib.TOMLDecodeError as e:
+        return Change(path, "refused", f"it says something of [mcp_servers.{SERVER_NAME}] outside the managed block ({e}); move that into a table of its own")
+    return apply_text_block(path, block, dry_run, TOML_START, TOML_END, around=lambda text: _with_limits(text, limits))
 
 
 CURSOR_HEADER = ("---\ndescription: When to use the code-intel graph tools instead of grep\nalwaysApply: true\n"

@@ -4,12 +4,11 @@
 first, by hop distance in the graph, and prints the command that runs them. It works for a function, method,
 class or file, and with `--diff RANGE` for everything a change touches. It reads Python, Go, Rust and JS/TS.
 
-```bash
-code-intel tests-for Context.invoke
-code-intel tests-for --diff main...HEAD             # a PR: the code it changes
-code-intel tests-for --diff HEAD --command          # uncommitted changes; print only the commands, for CI
-code-intel tests-for parse_args --json
-```
+| Command | The tests for |
+|---|---|
+| `code-intel tests-for Context.invoke` | a symbol; with `--json` for scripts |
+| `code-intel tests-for --diff main...HEAD` | a pull request: the code it changes |
+| `code-intel tests-for --diff HEAD --command` | the uncommitted changes; prints only the commands, for CI |
 
 ## Turn it on in the MCP server
 

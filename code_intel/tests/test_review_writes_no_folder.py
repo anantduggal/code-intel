@@ -1,0 +1,187 @@
+"""A side of a review whose graph is in the cache is not written out: its lines are read from git (code_intel/review/snapshot.py)."""
+
+from __future__ import annotations
+
+import io
+import pickle
+import subprocess
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from code_intel.review import snapshot
+from code_intel.review.engine import review
+from code_intel.review.snapshot import SnapshotBuilder, _load, laid_out, parsed_languages
+
+#: {path: text} before, and what the change makes of it: every check that reads a line of the base has something to read
+PROJECTS = {
+    "python": (
+        {
+            "shop/__init__.py": "",
+            "shop/cart.py": "def price(item):\n    return item.price\n\n\ndef total(items):\n    return sum(price(i) for i in items)\n",
+            "shop/api.py": "from shop.cart import price, total\n\n\ndef checkout(items):\n    return total(items) + price(items[0])\n",
+            "shop/broken.py": "def (:\n",
+        },
+        {"shop/cart.py": "def total(items, rate):\n    return sum(i.price * rate for i in items)\n", "shop/broken.py": "def (:\n\n"},
+    ),
+    "typescript": (
+        {
+            "tsconfig.json": "{}\n",
+            "src/rates.ts": "export function rate(x: number) {\n  return x * 2\n}\nexport const one = 1\n",
+            "src/bill.ts": 'import { rate } from "./rates"\n\nexport const bill = (x: number) => rate(x)\n',
+        },
+        {"src/rates.ts": "export const one = 1\n"},
+    ),
+    "go": (
+        {
+            "go.mod": "module example.com/shop\n\ngo 1.24\n",
+            "shop.go": "package shop\n\nfunc Price(n int) int { return n }\n\nfunc Total(n int) int { return Price(n) }\n",
+            "user/user.go": 'package user\n\nimport "example.com/shop"\n\nfunc Use() int { return shop.Price(1) }\n',
+        },
+        {"shop.go": "package shop\n\nfunc Total(n int, m int) int { return n * m }\n"},
+    ),
+}
+
+
+@pytest.fixture
+def written(monkeypatch) -> list[str]:
+    """The commits whose files are written into a folder."""
+    out: list[str] = []
+    real = snapshot.extract
+    monkeypatch.setattr(snapshot, "extract", lambda repo, sha, *rest, **more: (out.append(sha), real(repo, sha, *rest, **more))[1])
+    return out
+
+
+def _project(git_repo, language: str, more: dict[str, str] | None = None):
+    before, after = PROJECTS[language]
+    repo = git_repo("shop")
+    for path, text in {**before, **(more or {})}.items():
+        repo.write(path, text)
+    base = repo.commit("before")
+    for path, text in after.items():
+        repo.write(path, text)
+    return repo, base, repo.commit("after")
+
+
+def _said(repo, base: str, head: str, cache: Path) -> dict[str, object]:
+    said = review(repo.path, f"{base}...{head}", cache_dir=cache).to_dict()
+    said.pop("stats")
+    return said
+
+
+@pytest.mark.parametrize("language", PROJECTS)
+def test_what_is_in_the_cache_is_not_written_out_and_the_review_is_the_same(git_repo, tmp_path, written, language):
+    repo, base, head = _project(git_repo, language)
+    first = _said(repo, base, head, tmp_path / "cache")
+    assert written == [base, head] and first["findings"]
+    written.clear()
+    again = _said(repo, base, head, tmp_path / "cache")
+    assert again == first
+    assert written == []
+
+
+def test_only_the_new_side_is_written_where_the_base_is_in_the_cache(git_repo, tmp_path, written):
+    repo, base, head = _project(git_repo, "python")
+    with SnapshotBuilder(repo.path, cache_dir=tmp_path / "cache") as builder:
+        builder.at(base)
+    written.clear()
+    assert _said(repo, base, head, tmp_path / "cache") == _said(repo, base, head, tmp_path / "other")
+    assert written[0] == head and written.count(base) == 1  # that one for the empty cache
+
+
+@pytest.mark.parametrize(
+    ("attributes", "needed"),
+    [
+        ("*.py text eol=crlf", True),
+        ("notes.txt text working-tree-encoding=UTF-16LE", True),
+        ("*.py filter=louder", True),
+        ("shop/cart.py export-subst", False),  # git fills it in for a commit only, and a tree is asked for
+    ],
+)
+def test_files_that_git_writes_otherwise_are_read_from_the_folder(git_repo, tmp_path, written, attributes, needed):
+    repo, base, head = _project(
+        git_repo,
+        "python",
+        {
+            ".gitattributes": f"{attributes}\n",
+            "notes.txt": "text",
+            "shop/cart.py": "VERSION = '$Format:%h$'\n\n\n" + PROJECTS["python"][0]["shop/cart.py"],
+        },
+    )
+    if "filter" in attributes:
+        repo.git("config", "filter.louder.smudge", "tr a-z A-Z")
+    first = _said(repo, base, head, tmp_path / "cache")
+    written.clear()
+    assert _said(repo, base, head, tmp_path / "cache") == first
+    assert (base in written) is needed
+
+
+@pytest.mark.parametrize(
+    "other", [{"asked": 5}, {"asked": {"names": 5}}, {"files": 5}, {"files": [[]]}, {"languages": None}, {"languages": [[]]}], ids=str
+)
+def test_a_cache_of_another_form_is_built_anew(git_repo, tmp_path, other):
+    """It lies in the repository, which may bring one of its own."""
+    repo, base, head = _project(git_repo, "python")
+    first = _said(repo, base, head, tmp_path / "cache")
+    kept = sorted((tmp_path / "cache").glob("*.pickle"))
+    assert len(kept) == 2
+    for path in kept:
+        said = _load(path)
+        assert said is not None
+        path.write_bytes(pickle.dumps(tuple(said._replace(**other)), protocol=5))
+        assert _load(path) is None
+    assert _said(repo, base, head, tmp_path / "cache") == first
+    assert all(_load(path) is not None for path in kept)
+
+
+def test_the_folder_is_written_when_somebody_asks_for_it(git_repo, tmp_path, written):
+    repo, base, _head = _project(git_repo, "python", {".gitattributes": "shop/api.py export-ignore\n"})
+    with SnapshotBuilder(repo.path, cache_dir=tmp_path / "cache") as builder:
+        fresh = builder.at(base)
+    written.clear()
+    with SnapshotBuilder(repo.path, cache_dir=tmp_path / "cache") as builder:
+        kept = builder.at(base)
+        assert not kept.root.exists() and not written
+        assert kept.files == fresh.files and "shop/api.py" not in kept.files
+        assert parsed_languages(kept) == parsed_languages(fresh) and "python" in parsed_languages(kept)
+        assert kept.lines("shop/cart.py") == PROJECTS["python"][0]["shop/cart.py"].splitlines()
+        assert kept.lines("shop/api.py") == []
+        assert (laid_out(kept) / "shop/cart.py").read_text() == PROJECTS["python"][0]["shop/cart.py"]
+        assert laid_out(kept) == kept.root and written == [base]
+    with pytest.raises(FileNotFoundError):  # the review is over: nothing is written behind it
+        laid_out(kept)
+
+
+@pytest.mark.parametrize("links", [False, True])
+def test_nothing_is_written_outside_whatever_the_archive_says(tmp_path, monkeypatch, links):
+    """Git makes no such archive of its own; a repository of somebody else can hold any tree."""
+    (tmp_path / "beside").mkdir()
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w") as tar:
+        for name, leads_to in (("sub/a.py", None), ("up", ".."), ("sub/way", "../../beside"), ("in", "sub"), ("same.py", "sub/a.py")):
+            member = tarfile.TarInfo(name)
+            member.type, member.linkname = (tarfile.SYMTYPE, leads_to) if leads_to else (tarfile.REGTYPE, "")
+            tar.addfile(member, io.BytesIO())
+        for name in (
+            "up/b.py",
+            "sub/way/c.py",
+            "../d.py",
+            "sub/../../e.py",
+            str(tmp_path / "f.py"),
+            "..",
+            "in/g.py",
+            "same.py",
+            "sub/h.py",
+        ):
+            member = tarfile.TarInfo(name)
+            member.size = 1
+            tar.addfile(member, io.BytesIO(b"x"))
+    (tmp_path / "archive.tar").write_bytes(data.getvalue())
+    real = subprocess.Popen
+    monkeypatch.setattr(
+        snapshot.subprocess, "Popen", lambda _argv, **more: real(["cat", str(tmp_path / "archive.tar")], **{**more, "cwd": tmp_path})
+    )
+    snapshot.extract(tmp_path, "0" * 40, tmp_path / "out", links=links)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["archive.tar", "beside", "out"] and not list((tmp_path / "beside").iterdir())
+    assert (tmp_path / "out/sub/h.py").read_text() == "x" and (tmp_path / "out/sub/a.py").read_text() == ""

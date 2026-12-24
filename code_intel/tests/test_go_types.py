@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from code_intel.tests.go_fixture import link_module
+from pipeline.languages.go_types import unquoted
 
 pytest.importorskip("tree_sitter_go")
 
@@ -146,3 +147,24 @@ def test_a_functions_own_type_hides_the_packages(tmp_path: Path) -> None:
 def test_a_packages_own_function_hides_a_builtin(tmp_path: Path) -> None:
     source = 'package app\nfunc clear() {}\nfunc max(a int) *T { return nil }\ntype T struct{}\nfunc (*T) Run() {}\nfunc f() { clear(); max(1).Run(); _ = len("") }\n'
     assert link_module(tmp_path, {"a.go": source}).calls("a.go:f") == ["a.go:clear", "a.go:T.Run", "a.go:max"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "written", "same"),
+    [
+        ('`db:"é"`', r'"db:\"\xc3\xa9\""', True),  # a byte each
+        ('`db:"é"`', r'"db:\"\303\251\""', True),
+        ('`db:"é"`', r'"db:\"\u00e9\""', True),  # a character
+        ('`db:"é"`', r'"db:\"\U000000e9\""', True),
+        ('`db:"é"`', '"db:\\"é\\""', True),
+        ('`db:"é"`', r'"db:\"\xe9\""', False),
+        ("`id`", r'"\x69d"', True),
+        ("`id`", r'"\\x69d"', False),
+        ("`a\tb`", r'"a\tb"', True),
+        ("`a\r\nb`", r'"a\nb"', True),  # a carriage return does not count
+        ("``", '""', True),
+    ],
+)
+def test_a_string_says_its_bytes(raw: str, written: str, same: bool) -> None:
+    """Go spec, "String literals"; two structs are one type only if the tags of their fields are the same."""
+    assert (unquoted(raw) == unquoted(written)) is same

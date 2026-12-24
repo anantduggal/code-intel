@@ -92,6 +92,7 @@ class OtherModules:
         directory -> the text of its go.mod or go.work."""
         self._versions: dict[str, tuple[str, str]] = {}  # module path -> the module to read for it, and its version
         self._vendored: dict[str, Path] = {}  # package -> its `vendor` folder, as modules.txt lists them
+        self._files: dict[str, list[Path]] = {}
         for where in mod_files if root is not None else ():
             if root is not None and repo_files.is_file(root, (vendor := root / where / "vendor") / "modules.txt"):
                 listed = repo_files.read_text(root, vendor / "modules.txt", errors="replace").splitlines()
@@ -109,6 +110,11 @@ class OtherModules:
 
     def files(self, package: str) -> list[Path]:
         """The `.go` files of a package, without its tests; none where Go has it nowhere on this machine."""
+        if package not in self._files:
+            self._files[package] = self._look_for(package)
+        return self._files[package]
+
+    def _look_for(self, package: str) -> list[Path]:
         if not _is_path(package):
             return []
         if (vendor := self._vendored.get(package)) is not None and repo_files.look_in(vendor / package, fixed=False):

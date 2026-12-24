@@ -61,6 +61,7 @@ _SECTION_TAGS = frozenset({"code", "callers", "callees", "processes", "community
 _COMMUNITY_PEERS = 5
 #: Characters of code in one answer, beside other sections and alone. An agent's client refuses an answer that is too long.
 CODE_ROOM, CODE_ALONE = 12_000, 60_000
+CODE_SHORT = 28_000  # alone, in bytes, for a client that does not pass on more (``code_intel.mcp.surface.why_short``)
 _SHARE = 1_000  # of them each of several symbols has in one answer, whatever the others take
 
 
@@ -73,6 +74,7 @@ def format_context(
     scope: ScopeType = None,
     source: Source | None = None,
     code_room: int | None = None,
+    weigh: Callable[[str], int] = len,
 ) -> str:
     """Build a 360-degree context view for a symbol.
 
@@ -86,6 +88,7 @@ def format_context(
             Valid tags: code, callers, callees, processes, community, heritage, types, skills, all.
         source: The files the graph was built from, for the code and for skill discovery.
         code_room: Characters for the code, where one answer holds several symbols.
+        weigh: What a text takes of the room, where the client counts something else than characters.
         scope: Repo filter for callers/callees/outgoing edges. None = all repos.
 
     Returns:
@@ -113,7 +116,7 @@ def format_context(
     if code is not None:
         alone = tags == {"code"}
         room = code_room or (CODE_ALONE if alone else CODE_ROOM)
-        parts += [code.shown(room, "" if alone else ', or context with include=["code"]'), ""]
+        parts += [code.shown(room, "" if alone else ', or context with include=["code"]', weigh), ""]
     elif source is not None and now is None:
         parts += [source.why_gone(row), ""]
 
@@ -157,17 +160,21 @@ def format_context(
     return "\n".join(parts)
 
 
-def about_each(names: list[str], about: Callable[[str, int], str], *, alone: bool) -> str:
+def about_each(
+    names: list[str], about: Callable[[str, int], str], *, alone: bool, most: int, room: int = CODE_ALONE, weigh: Callable[[str], int] = len
+) -> str:
     """One answer for several symbols: what ``about`` says of each with so much room for its code. The first ones get most of it.
-    ``alone``: only their code is asked for."""
+    ``alone``: only their code is asked for, and has this ``room``. ``most``: what the client passes on, as ``weigh`` counts it."""
     told: list[str] = []
-    room = CODE_ALONE if alone else CODE_ROOM
-    for later, name in zip(range(len(names) - 1, -1, -1), names, strict=True):
-        told.append(about(name, max(_SHARE, room - _SHARE * later)))
-        room -= len(told[-1])
-        if later and sum(map(len, told)) > CODE_ALONE:
-            told.append(f"Not in this answer, for its length: {', '.join(names[-later:])}. Ask for them again.")
+    room = room if alone else CODE_ROOM
+    for at, name in enumerate(names):
+        one = about(name, max(_SHARE, room - _SHARE * (len(names) - 1 - at)))
+        room -= weigh(one)
+        most -= weigh(one)
+        if told and most < 0:
+            told.append(f"Not in this answer, for its length: {', '.join(names[at:])}. Ask for them again.")
             break
+        told.append(one)
     return "\n\n---\n\n".join(told)
 
 

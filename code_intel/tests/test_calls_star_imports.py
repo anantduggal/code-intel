@@ -228,6 +228,18 @@ def test_a_star_import_takes_what_the_last_list_holds(tmp_path, listed, links, a
     assert _links(build_python_graph(tmp_path, files, dead_code=False)) == links
 
 
+def test_what_one_function_imports_itself_takes_a_name_of_a_star_import_from_no_other(tmp_path):
+    app = "from pkg import *\n\n\ndef other():\n    from slow import fetch\n    fetch()\n\n\ndef use():\n    fetch()\n"
+    steps = run_replay(
+        tmp_path,
+        [("the star brings it", _writer({"pkg/_core.py": CORE})), ("no more", _writer({"pkg/_core.py": "x = 1\n"}))],
+        initial_files={"pkg/__init__.py": STAR, "pkg/_core.py": "x = 1\n", "slow.py": OTHER, "app.py": app},
+    )
+    assert _calls(steps[0].full) == {"_core.py:fetch:Function"}
+    assert {t for s, t in call_pairs(steps[0].full) if s == "app.py:other:Function"} == {"slow.py:fetch:Function"}
+    assert [step.name for step in steps if step.db_diff] == []
+
+
 @pytest.mark.parametrize("app", ASKS.values(), ids=ASKS)
 def test_an_update_follows_an_optional_star_import(tmp_path, app):
     steps = run_replay(

@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from code_intel.constants import NodeKind
-from code_intel.mcp.formatting import format_places
+from code_intel.mcp.formatting import field_places, format_places
 from code_intel.mcp.tools.impact import how_through, through_text, tier_limits
 
 try:  # rich comes with mcp[cli] (via typer); keep a plain fallback so the CLI never depends on it.
@@ -143,6 +143,10 @@ def render_impact(out: Out, d: dict[str, Any], limit: int) -> None:
         out.styled(("Files most likely to change with it:", "bold"), " " + ", ".join(d["top_files"]))
 
 
+def _first(places: list[str], most: int = 3) -> str:
+    return ", ".join(places[:most]) + (f" +{len(places) - most}" if len(places) > most else "")
+
+
 def render_callers(out: Out, d: dict[str, Any], limit: int) -> None:
     s = d["symbol"]
     is_field = s.get("kind") == NodeKind.FIELD
@@ -258,6 +262,13 @@ def render_report(out: Out, r: dict[str, Any], limit: int) -> None:
                   ["name", "was defined", "used at"],
                   [[x["name"], f"{x['file_path']}:{x['old_line']} (old)", _named_in(x["unclear"])] for x in unclear[:limit]],
                   styles=["yellow"] * min(limit, len(unclear)), more=max(0, len(unclear) - limit))
+    fields = r.get("fields") or []
+    if fields:
+        kinds = ("set_at", "read_at", "named_at")
+        out.table(f"Changed fields ({len(fields)}): by the links of the graph, and where else code has the name, which proves nothing",
+                  ["field", "change", "set at", "read at", "only named at"],
+                  [[f"{x['class']}.{x['name']}", x["change"], *("not known" if x[kind] is None else _first(field_places(x, kind)) for kind in kinds)]
+                   for x in fields[:limit]], more=max(0, len(fields) - limit))
     shown = sorted(r["changed"], key=lambda s: (-(s["callers"] or 0), s["file_path"], s["start_line"] or 0))[:limit]
     out.table(f"Changed symbols ({c['changed']})", ["symbol", "kind", "where", "change", "lines", "callers"],
               [[label(s), s["kind"], loc(s), s["change"], s["lines_changed"], s["callers"]] for s in shown],

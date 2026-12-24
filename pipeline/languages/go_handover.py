@@ -228,10 +228,10 @@ class Handover:
 
     def _generic_call(self, n, user: str) -> None:
         """`f[T](x)`, which reads as a conversion."""
-        named, written = self.w.generic_function(n), instantiated(n)
-        if named is not None and written is not None:
+        called, written = self.w.called_as_conversion(n), instantiated(n)
+        if called is not None and written is not None:
             types = _items(written.child_by_field_name("type_arguments"))
-            self._arguments(self.w.declared(*named), [n.child_by_field_name("operand")], types, user)
+            self._arguments(self.p.underlying(self.w.infer(called)), [n.child_by_field_name("operand")], types, user)
         else:
             self._values([n.child_by_field_name("operand")], [self.w.type_of(n.child_by_field_name("type"))], user)
 

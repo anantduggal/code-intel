@@ -20,7 +20,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT, RUNS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, RUNS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import Dependent, Dependents, Fits, StoredFits, may_run, only_possible
 from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_of, sure_places
@@ -337,7 +337,7 @@ def _batch_query_callers(adapter: GraphStore | ServingGraph, target_ids: list[st
 
 
 def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> list[Dependent]:
-    """The stored links of ``_batch_query_callers``; into a field, those of who reads it and who sets it."""
+    """The stored links of ``_batch_query_callers``, those of who reads or sets a field and of who sets a variable among them."""
     weights = {**DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT, **dict.fromkeys(ASIDE_EDGES, 1.0)}
     if isinstance(adapter, ServingGraph):
         # The in-memory snapshot gets the same rule as the query below: DEFINES rides in with the weights, and only a
@@ -371,10 +371,7 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
 
 
 def _is_dependent(edge_type: str, source_kind: str, target_id: str) -> bool:
-    if edge_type in DEPENDENT_EDGE_WEIGHTS:
-        return True
-    target_kind = target_id.rsplit(":", 1)[-1]
-    return target_kind in ASIDE_KINDS if edge_type in ASIDE_EDGES else is_dependent_edge(edge_type, source_kind, target_kind)
+    return edge_type in ASIDE_EDGES or is_dependent_edge(edge_type, source_kind, target_id.rsplit(":", 1)[-1])
 
 
 def linked_to(row: Mapping[str, Any]) -> tuple[str, float]:
@@ -401,7 +398,7 @@ def places_between(
 
 
 def values_set(adapter: GraphStore | ServingGraph, field: str) -> dict[str, list[tuple[int, str]]]:
-    """What each one sets the field to, with the line, by who does."""
+    """What each one sets the field, or the variable, to, with the line, by who does."""
     return {
         source: [(line, value) for line, value in json.loads(metadata).get("values", ())]
         for source, _, via, _, metadata in _stored_into(adapter, [field])
@@ -831,13 +828,14 @@ def _batch_bfs(
 
 
 def batch_bfs_each(
-    adapter: GraphStore | ServingGraph, symbol_ids: Collection[str], max_depth: int | None = None
+    adapter: GraphStore | ServingGraph, symbol_ids: Collection[str], max_depth: int | None = None, alone: Collection[str] = ()
 ) -> dict[str, dict[str, list[dict[str, Any]]]]:
     """The dependents by tier of each of the symbols (``_batch_bfs``). What depends on a symbol is read once for all of
-    them: one query a level, however many symbols there are."""
+    them: one query a level, however many symbols there are. ``alone``: the symbols whose members did not change with them, and
+    of which no direct use surely breaks: a class of which one field changed, which who uses the class may never read."""
     hubs = getattr(adapter, "impact_hubs", None)
-    ready = {s: hubs[s] for s in symbol_ids if s in hubs} if max_depth is None and isinstance(hubs, dict) else {}
-    members = _members_of(adapter, [s for s in symbol_ids if s not in ready])
+    ready = {s: hubs[s] for s in symbol_ids if s in hubs and s not in alone} if max_depth is None and isinstance(hubs, dict) else {}
+    members = _members_of(adapter, [s for s in symbol_ids if s not in ready and s not in alone])
     seeds = {s: {s, *members.get(s, ())} for s in symbol_ids if s not in ready}
     known = Dependents()
     level = {s for found in seeds.values() for s in found}
@@ -848,8 +846,8 @@ def batch_bfs_each(
             break
 
     def walk(own: set[str]) -> dict[str, list[dict[str, Any]]]:
-        declared = {s for s in own if _interface_of(s) in own}
-        return _traverse(own, max_depth, partial(known.into, once=True), declared)
+        unsure = {s for s in own if s in alone or _interface_of(s) in own}
+        return _traverse(own, max_depth, partial(known.into, once=True), unsure)
 
     return {s: ready[s] if s in ready else walk(seeds[s]) for s in symbol_ids}
 

@@ -13,7 +13,7 @@ import subprocess
 from collections.abc import Iterable, Mapping, Set
 from pathlib import Path
 
-from code_intel.git_settings import without_filters
+from code_intel.git_settings import NO_NET, without_filters
 from pipeline.file_state import FileState, as_known, as_read, file_state, is_source, is_unparsed, unparsed
 from pipeline.fingerprint import BuildManifest, changed_sources
 from pipeline.languages import all_extensions, load_plugins
@@ -153,7 +153,8 @@ def _last_text(graph: Path, file: Path, manifest: BuildManifest, state: FileStat
 
 
 def _of_git(file: Path, commit: str) -> bytes:
-    return subprocess.run(["git", "show", f"{commit}:./{file.name}"], cwd=file.parent, capture_output=True, check=False).stdout
+    asked = ["git", "show", f"{commit}:./{file.name}"]
+    return subprocess.run(asked, cwd=file.parent, env={**os.environ, **NO_NET}, capture_output=True, check=False).stdout
 
 
 def as_noted(states: dict[str, FileState], mounted: Mapping[str, Path]) -> dict[str, FileState]:

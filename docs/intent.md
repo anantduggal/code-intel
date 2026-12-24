@@ -9,10 +9,12 @@ want in one command. For another installation, use the command that code-intel p
 
 ```bash
 uv tool install --force --python 3.13 "code-intel[intent] @ git+https://github.com/anantduggal/code-intel"
-export PINECONE_API_KEY=...                  # vector store
-export LINEAR_API_KEY=... NOTION_TOKEN=...   # optional sources
+export PINECONE_API_KEY=...
+export LINEAR_API_KEY=... NOTION_TOKEN=...
 code-intel build --repo . --enrich
 ```
+
+`PINECONE_API_KEY` is for the vector store. Linear and Notion are optional sources: name the ones you have, or leave the line out.
 
 | Source | What is captured |
 |---|---|

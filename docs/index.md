@@ -25,6 +25,7 @@ code-intel setup
 | Question | Tool |
 |---|---|
 | Where is the code that does X? | `search`: exact names, literal text, then BM25 (and semantic, with [local embeddings](local-embeddings.md)) |
+| How does this work? | `explain`, with a topic in your own words: the functions it runs through, in order, with their code |
 | Who calls this? | `callers`, each with its line of code |
 | Tell me about this symbol, or these | `context`: the code as the file is now, callers, callees |
 | What breaks if I change this? | `impact`: ranked callers by file, plus the tests to run |

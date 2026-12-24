@@ -74,6 +74,13 @@ def _code_intel_invocations(line: str) -> list[list[str]]:
     return out
 
 
+def _told_commands(text: str) -> list[str]:
+    """The `code-intel ...` commands inside sentences and tables, but for `code-intel COMMAND` and `code-intel context: ...`, an answer."""
+    prose = re.sub(r"^ *```.*?^ *```", "", text, flags=re.DOTALL | re.MULTILINE)
+    told = re.findall(r"(?<!`)`((?:\$ |uv run |[A-Z_]+=\S+ )*code-intel\s[^`]+)`(?!`)", prose)
+    return [" ".join(c.split()) for c in told if not re.search(r"code-intel\s+([A-Z]+\b|<|\S+:)", c)]
+
+
 def _check_invocation(argv: list[str]) -> str | None:
     if not argv or argv[0].startswith("-"):
         return None
@@ -92,7 +99,8 @@ def _check_invocation(argv: list[str]) -> str | None:
 @pytest.mark.parametrize("page", _hand_written(), ids=lambda p: str(p.relative_to(ROOT)))
 def test_every_command_and_flag_in_the_docs_exists(page: Path) -> None:
     problems = []
-    for line in _shell_lines(page.read_text(encoding="utf-8")):
+    text = page.read_text(encoding="utf-8")
+    for line in _shell_lines(text) + _told_commands(text):
         for argv in _code_intel_invocations(line):
             why = _check_invocation(argv)
             if why:
@@ -248,6 +256,7 @@ def test_mcp_reference_covers_every_registered_tool(monkeypatch: pytest.MonkeyPa
 # What each core tool's example reply must name, so an error or an empty answer fails the build of the MCP page.
 EXAMPLE_REPLY_NAMES = {
     "search": "format_price",
+    "explain": "bulk_discount",
     "callers": "quick_buy",
     "impact": "quick_buy",
     "context": "shop/cart.py",
@@ -265,8 +274,9 @@ def test_every_core_tool_shows_a_real_reply_on_the_mcp_page() -> None:
     for name in CORE_TOOLS:
         assert EXAMPLE_REPLY_NAMES[name] in replies[name], (name, replies[name])
     page = gen.mcp_reference()
-    # A tool's section runs to the next tool's header (a bare lowercase name): a reply may hold "## " headings itself.
-    sections = dict(re.findall(r"^## ([a-z_]+)\n(.*?)(?=^## [a-z_]+\n|\Z)", page, re.MULTILINE | re.DOTALL))
+    # A tool's section runs to the next tool's header (a bare lowercase name): a reply may hold such headings itself, in its fence.
+    section = r"^## ([a-z_]+)\n((?:^````text\n.*?^````|.)*?)(?=^## [a-z_]+\n|\Z)"
+    sections = dict(re.findall(section, page, re.MULTILINE | re.DOTALL))
     for name in CORE_TOOLS:
         assert f"````text\n{replies[name]}\n````" in sections[name], name
 
@@ -358,13 +368,17 @@ def test_a_new_user_can_follow_the_page_on_a_fixture_repo(page: str, tmp_path: P
     assert pages and "> A tiny shop." in pages[0].read_text()
 
 
-@pytest.mark.parametrize("page", (*FOLLOWED, "docs/index.md"))
-def test_the_commands_of_the_first_pages_can_be_pasted(page: str) -> None:
-    """A Mac's zsh hands a comment behind a command to the command. And uv fetches the Python that the page names: one we accept."""
-    text = (ROOT / page).read_text(encoding="utf-8")
-    assert [line for block in re.findall(r"```bash\n(.*?)```", text, re.DOTALL) for line in block.splitlines() if "#" in line] == []
+@pytest.mark.parametrize("page", [p for p in _hand_written() if "decisions" not in p.parts], ids=lambda p: p.relative_to(ROOT).as_posix())
+def test_the_commands_of_a_page_can_be_pasted(page: Path) -> None:
+    """A Mac's zsh hands a comment behind a command to the command. And uv fetches the Python that a page names: one we accept."""
+    text = page.read_text(encoding="utf-8")
+    blocks = re.findall(r"```(\w+)[^\n]*\n(.*?)```", text, re.DOTALL)
+    typed = [
+        line.strip() for kind, block in blocks for line in block.splitlines() if kind in {"bash", "sh"} or line.strip().startswith("$ ")
+    ]
+    assert [line for line in typed if re.search(r"(^|\s)#", re.sub(r"'[^']*'|\"[^\"]*\"", "", line))] == []
     accepted = SpecifierSet(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["requires-python"])
-    assert [version for version in re.findall(r"--python (\S+)", text) if version not in accepted] == []
+    assert [version for version in re.findall(r"--python (\d\S*)", text) if version not in accepted] == []
 
 
 @dataclass(frozen=True)

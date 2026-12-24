@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -229,6 +231,42 @@ def test_a_folder_that_the_user_names_may_be_a_link_and_hold_links(tmp_path: Pat
             refuse_links(db.parent)
         (folder / link).unlink()
     refuse_links(db.parent)
+
+
+def test_what_another_build_takes_away_ends_no_question(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It publishes its folder, or clears an old graph, between the listing of the folder above and the look into this one."""
+    store, look = RevisionStore(tmp_path / ".code-intel"), os.scandir
+    first, second = _publish(store, "a" * 40, "first"), _publish(store, "b" * 40, "second")
+    staging = store.stage()
+    (staging / "bm25_body.parts").mkdir()
+    going = [staging / "bm25_body.parts"]
+
+    def just_gone(folder: Path) -> Iterator[os.DirEntry[str]]:
+        if folder in going:
+            going.remove(folder)
+            shutil.move(folder, tmp_path / f"gone-{len(going)}")
+        return look(folder)
+
+    monkeypatch.setattr(os, "scandir", just_gone)
+    refuse_links(store.state_dir)
+    assert not going
+    going.append(staging)
+    for revision in (first, second):  # the one that is looked at last, whichever it is, holds a link
+        (revision / "graph.db").symlink_to(tmp_path)
+        with pytest.raises(LinkedState, match=r"graph\.db"):
+            refuse_links(store.state_dir)
+        (revision / "graph.db").unlink()
+
+    listed = Path.iterdir
+
+    def just_cleared(folder: Path) -> Iterator[Path]:
+        if folder == first and first.exists():
+            shutil.rmtree(first)
+        return listed(folder)
+
+    monkeypatch.setattr(os, "scandir", look)
+    monkeypatch.setattr(Path, "iterdir", just_cleared)
+    assert store.reuse_order() == [second] and store.revisions() == [second.name]
 
 
 @pytest.mark.parametrize("place", ["../../outside", "../../outside/charts", "/", "..", ".", "", "charts"])

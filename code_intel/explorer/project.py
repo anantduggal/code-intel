@@ -13,15 +13,15 @@ from collections import defaultdict
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 from code_intel.cli_graph.queries import dead_data
-from code_intel.constants import CONSTRUCTOR_INIT, DEFINITION_KINDS, RUNS, SCOPE_KINDS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT, DEFINITION_KINDS, RUNS, SCOPE_KINDS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among, by_place
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import Place, places_at
 from code_intel.mcp.serving import ServingGraph
-from code_intel.mcp.tools.impact import _CUMULATIVE_WILL_BREAK_THRESHOLD, _is_test_path
+from code_intel.mcp.tools.impact import _CUMULATIVE_WILL_BREAK_THRESHOLD, _is_test_path, places_between, values_set
 from search.build import load_source_roots
 from search.engine import SearchEngine
 from search.text_repr import resolve_source_paths
@@ -62,7 +62,16 @@ class Symbol:
     @property
     def short(self) -> str:
         """Its last name: a method without its class, a file without its folders."""
-        return self.name.rpartition("/" if self.kind == NodeKind.FILE else "." if self.kind in DEFINITION_KINDS else "\0")[2]
+        return self.name.rpartition("/" if self.kind == NodeKind.FILE else "." if self.kind in DEFINITION_KINDS | ASIDE_KINDS else "\0")[2]
+
+
+class Touch(NamedTuple):
+    """That somebody reads a value or sets it (``ASIDE_EDGES``): in which lines, and what is written there."""
+
+    kind: str
+    sure: float
+    lines: list[int]
+    values: list[tuple[int, str]]
 
 
 @dataclass
@@ -83,11 +92,12 @@ class Project:
 
     def __init__(self, store: GraphStore, repo: Path, state_dir: Path, graph: ServingGraph | GraphStore | None = None) -> None:
         self.store, self.repo, self.state_dir, self.graph = store, repo, state_dir, graph or store
-        # A constant and a route are no rows, but they can be found and opened; so can a package or a name from outside the project.
-        kinds = [*sorted(SCOPE_KINDS), *sorted(ENTRIES), NodeKind.CONSTANT, NodeKind.FILE, NodeKind.EXTERNAL_MODULE]
+        # A constant and a route are no rows, but they can be found and opened; so can a field and a package or a name from outside the project.
+        kinds = [*sorted(SCOPE_KINDS), *sorted(ENTRIES), *sorted(ASIDE_KINDS), NodeKind.CONSTANT, NodeKind.FILE, NodeKind.EXTERNAL_MODULE]
         self.symbols: dict[str, Symbol] = {}
         self.files: dict[str, Symbol] = {}  # as what its code outside of functions is
         self.outside: dict[str, Symbol] = {}
+        self.fields: dict[str, Symbol] = {}  # what a drawing has nothing of
         for i, own, kind, path, start, end, test in store.query(
             f"SELECT id, name, kind, file_path, start_line, end_line, is_test FROM CodeNode WHERE kind {among('kinds')} ORDER BY {by_place()}",
             {"kinds": kinds},
@@ -99,7 +109,8 @@ class Project:
                 self.outside[i] = Symbol(i, own, kind, "", 0, 0, False)
                 continue
             name = own if kind in ENTRIES else i.removeprefix(f"{path}:").removesuffix(f":{kind}")
-            self.symbols[i] = Symbol(i, name, kind, path, start or 0, end or start or 0, bool(test))
+            where = self.fields if kind in ASIDE_KINDS else self.symbols
+            where[i] = Symbol(i, name, kind, path, start or 0, end or start or 0, bool(test))
         self.sent: dict[str, tuple[str, int]] = {}  # per request who sends it, and in which line
         for i, path, line, metadata in store.query(
             "SELECT id, file_path, start_line, metadata FROM CodeNode WHERE kind = :kind", {"kind": NodeKind.API_CALL}
@@ -187,6 +198,20 @@ class Project:
                 found[a, b] = places
         return found
 
+    def touched(self, symbol: str) -> dict[str, list[Touch]]:
+        """Who sets a field or a constant, and to what, and who reads it; of one that does both the setting first."""
+        if self.thing(symbol).kind not in (*ASIDE_KINDS, NodeKind.CONSTANT):
+            return {}
+        found: dict[str, list[Touch]] = defaultdict(list)
+        values = values_set(self.graph, symbol)
+        for (user, _, kind), places in sorted(places_between(self.graph, [symbol]).items(), reverse=True):
+            if kind in ASIDE_EDGES and self.knows(user):
+                sure = max((confidence for *_, confidence in places), default=1.0)
+                found[user].append(
+                    Touch(kind, sure, [line for line, *_ in places], values.get(user, []) if kind == EdgeType.WRITES else [])
+                )
+        return found
+
     def beside(self, thing: Symbol) -> dict[str, list[str]]:
         """The files that often change in one commit with its own, and the processes that it is a step of."""
         ids = {thing.id, *(i for i, file in self.files.items() if file.file == thing.file)}
@@ -204,11 +229,11 @@ class Project:
         }
 
     def knows(self, node_id: str) -> bool:
-        return node_id in self.symbols or node_id in self.files or node_id in self.outside
+        return any(node_id in known for known in (self.symbols, self.files, self.fields, self.outside))
 
     def thing(self, node_id: str) -> Symbol:
-        """A definition, a route, a file for its code outside of functions, or something from outside the project."""
-        return self.symbols.get(node_id) or self.files.get(node_id) or self.outside[node_id]
+        """A definition, a route, a field, a file for its code outside of functions, or something from outside the project."""
+        return self.symbols.get(node_id) or self.files.get(node_id) or self.fields.get(node_id) or self.outside[node_id]
 
     def path_or_id(self, node_id: str) -> str:
         """The path of a file's node, any other id as it is."""
@@ -273,7 +298,8 @@ def about(project: Project) -> dict[str, str]:
 
 
 def find(project: Project, engine: SearchEngine | None, text: str, most: int = 12) -> list[dict[str, str]]:
-    """Definitions, files and folders for the search box: what the ``query`` tool finds, then every name or path that holds *text*."""
+    """Definitions, files and folders for the search box: what the ``query`` tool finds, then every name or path that holds *text*. Four
+    fields come after them, first those whose own name holds it; one whose whole name was typed stands before all."""
     wanted, symbols = text.strip().lower(), project.symbols
     ids = [hit.node_id for hit in engine.search(text, top_k=most)] if engine else []
     ids += sorted((i for i, s in symbols.items() if wanted in s.name.lower()), key=lambda i: (len(symbols[i].name), i))[:most]
@@ -293,5 +319,16 @@ def find(project: Project, engine: SearchEngine | None, text: str, most: int = 1
         : most - len(found) - len(routes)
     ]
     both = named + routes
-    said = [{"name": s.name, "kind": s.kind.lower(), "where": f"{s.file}, line {s.line}", "at": s.id} for s in (routes if whole else both)]
-    return [*found, *said] if whole else [*said, *found]
+
+    def say(some: Iterable[Symbol]) -> list[dict[str, str]]:
+        return [{"name": s.name, "kind": s.kind.lower(), "where": f"{s.file}, line {s.line}", "at": s.id} for s in some]
+
+    if whole:
+        return [*found, *say(routes)]
+    fields = sorted(
+        (s for s in project.fields.values() if wanted in s.name.lower()),
+        key=lambda s: (s.name.lower() != wanted, wanted not in s.short.lower(), len(s.name), s.id),
+    )[:4]
+    # `Till.total` is the field, where a method is called `Till.Total`
+    typed = [s for s in fields if s.name.lower() == wanted and not any(n.name == text.strip() != s.name for n in named)]
+    return [*say(typed), *say(both), *found, *say(s for s in fields if s not in typed)]
