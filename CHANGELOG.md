@@ -247,6 +247,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel review` and `code-intel pr` read two kinds of import as Python does.** A function that moved and is imported back only
+  under `if TYPE_CHECKING:` is not there when the program runs: whoever imports it from the old file is reported now. And where
+  a library's function takes the place of a project's own (`from json import dumps`), that import line is no longer reported as a
+  use of the removed one.
 - **A change from or to a commit without files is reviewed.** Where a repository begins with an empty commit, `code-intel review` of the
   commit after it ended with a Python traceback. And a file marked `export-subst` is reviewed as it is stored, without the commit's id in it.
 - **`tests-for` runs JavaScript and TypeScript tests the project's own way.** It printed a command for vitest or jest, also where
