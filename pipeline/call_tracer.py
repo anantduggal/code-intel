@@ -1578,11 +1578,15 @@ def _add_value_ref(node: Any, out: list[RawCall], source_node_id: str, file_path
 
 def _path_in(string: Any) -> str | None:
     """The name that a string is, whole, or the path, in one of the two forms that ``pkgutil.resolve_name`` reads: ``"shop.cart.total"``,
-    or ``"shop.cart:total"`` with a colon after the module."""
+    or ``"shop.cart:total"`` with a colon after the module. With the colon, a call may stand behind it: ``"shop.web:create_app('prod')"``, as
+    WSGI servers write a factory (Gunicorn's settings, ``wsgi_app``)."""
     parts = string.named_children
-    if len(parts) != 3 or parts[1].type != "string_content" or parts[1].named_child_count:
+    if len(parts) != 3 or parts[1].type != "string_content":
         return None
     text = name_text(parts[1])
+    path, _, call = text.partition("(")
+    if ":" in path and call.endswith(")"):
+        text = path
     parts = text.replace(":", ".", 1).split(".")
     return text if all(part.isidentifier() for part in parts) else None
 

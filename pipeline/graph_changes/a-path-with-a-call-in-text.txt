@@ -1,0 +1,1 @@
+A Python string that calls a factory by its path, with a colon ("shop.web:create_app()"), has a link to it.
