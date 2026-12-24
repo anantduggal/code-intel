@@ -274,6 +274,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel status` showed the age of a commit as the speed of an update.** After an edit in a checkout whose last commit
+  is two years old it said "commit → queryable p50 63411956.0 s". Now an edit counts with its build time only, and for a new
+  commit the time runs from the moment it reached your checkout, by a commit, pull, switch or clone, until the graph has it.
 - **Rust files that an inline module with `#[path]` brings in belong to their crate.** With
   `#[path = "."] mod with_ring { #[path = "api/crypto.rs"] mod crypto; }` in a test file, calls of the tested
   library's functions in `crypto.rs` had no link.
