@@ -1122,6 +1122,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- A build of a Go project does less work to read the modules that it uses: a file of theirs was parsed again when any file of its package
+  might name a type as Go names one of its own, and finding the bodies of functions, which are left out, tried each letter by itself.
 - A build of a Go project works out what a type is made of, which package a name belongs to and whether a type is an interface once, not
   at every place that asks. The graph is the same.
 - **A Python project builds faster.** For each call on a name the build walked every statement above it to see whether the name was bound again,
