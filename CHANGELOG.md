@@ -751,6 +751,7 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- The slowest test, of an index of the Python checker that ends anywhere, and the one of a long chain of imports take seconds.
 - Run Python 3.13 on owner pull requests and check all supported Python versions on the combined commit.
 - Main reuses a successful full test run on the same commit. Linux and macOS test logs show the slowest tests.
 - A build of a Go project works out what a method or field of a type means once, not at every place that names it.
