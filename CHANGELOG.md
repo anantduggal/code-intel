@@ -247,6 +247,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The explorer's browser tests open no window on a Mac.** Run with another `HOME`, their Chrome asked for a keychain that is not
+  there, a macOS window came up for each one, and the tests waited for it until they gave up.
 - **`code-intel dead` no longer calls the `proxy.ts` of a Next.js 16 app dead.** Next.js runs it for the requests that its `config`
   selects, as it ran `middleware.ts` before the file was renamed. A file that a Dockerfile copies to a place where Next.js looks
   (`COPY docker/proxy.ts ./src`) counts as standing there, and so do pages, layouts and routes that are copied in.
