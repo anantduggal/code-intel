@@ -205,8 +205,9 @@ def _decorated(nodes: Mapping[str, Any], source: Source, store: GraphStore) -> I
         for name, line, decorator, at in under_a_decorator("\n".join(lines).encode(), suffix(path)):
             if (path, name, line) in begins:
                 named.setdefault(decorator, []).append((begins[path, name, line], (path, at)))
-    ours = store.query(f"SELECT DISTINCT name FROM CodeNode WHERE name {among('names')} AND kind = 'Function'", {"names": list(named)})
-    yield from (found for (name,) in ours for found in named[name])
+    if named:
+        ours = store.query(f"SELECT DISTINCT name FROM CodeNode WHERE name {among('names')} AND kind = 'Function'", {"names": list(named)})
+        yield from (found for (name,) in ours for found in named[name])
 
 
 def _users(node_id: str, adapter: Any, source: Source | None, text: _InText, room: Room) -> tuple[list[str], set[Place]]:
@@ -383,7 +384,7 @@ class _InText:
         each, by_shape = [cls() for _ in asked], ByShape(store)
         one = [min(ids, key=lambda i: i.endswith(":Method")) for ids, _ in asked]  # what is no method can be used in more ways
         for root, mounts in Mounts.by_root(source.roots):
-            found = find_sites_of_each(store, one, root, mounts=mounts, most=most, alike=[ids for ids, _ in asked])
+            found = find_sites_of_each(store, one, root, mounts=mounts, most=most, alike=[ids for ids, _ in asked], seen=source.seen)
             for text, (ids, nodes), sites in zip(each, asked, found, strict=True):
                 text._take(ids, nodes, sites, mounts, by_shape)
                 text.too_many |= sites.too_many

@@ -28,10 +28,15 @@ class Reach:
         kind, path = self.target.kind, self.target.file_path
         return kind in ("Function", "Method", "Component") or (kind == "Class" and not path.endswith(".rs"))
 
+    @property
+    def asks_its_file(self) -> bool:
+        """Whether the file that defines it says where it can be named: that of a function in another one, as the graph calls it."""
+        return self.target.id.endswith(f".{self.target.name}:Function")
+
     def read_in(self, view: SourceView) -> Reach:
         """The same, with what the file says that defines it."""
         one = self.target
-        if not one.id.endswith(f".{one.name}:Function") or not one.start_line or not one.end_line:  # as the graph calls one in another
+        if not self.asks_its_file or not one.start_line or not one.end_line:
             return self
         return replace(self, home=view.home(one.start_line, one.end_line, one.name))
 
