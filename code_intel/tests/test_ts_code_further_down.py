@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -60,7 +61,7 @@ def test_code_that_begins_further_down_keeps_its_places_and_texts(tmp_path: Path
     assert text.split("\n")[line - 1][column:] == "tax(é)] }"
     assert {n.id.split(":")[1]: n.source for n in graph.iter_nodes() if n.kind == NodeKind.METHOD} == members
     one = graph.get_node("plugins/one.ts:one:Function")
-    assert one is not None and one.metadata["dead_status"] == "alive"  # ``Object.values(all)`` takes each export
+    assert one is not None and (one.metadata or {})["dead_status"] == "alive"  # ``Object.values(all)`` takes each export
 
 
 def test_blank_lines_in_front_move_every_line_and_nothing_else(tmp_path: Path) -> None:
@@ -70,14 +71,14 @@ def test_blank_lines_in_front_move_every_line_and_nothing_else(tmp_path: Path) -
         f"const é = 1\n{TYPES}export enum Kind {{ Big, Small = é }}\nexport class Lot {{ static #n = 0; #m = é; get n() {{ return this.#m }} }}\n"
     )
 
-    def told(name: str, front: str) -> tuple[dict[str, object], Counter[tuple[object, ...]]]:
+    def told(name: str, front: str) -> tuple[dict[str, tuple[Any, ...]], Counter[tuple[Any, ...]]]:
         there = {path: f"{front}{text}" if path.startswith("src/") else text for path, text in files.items()}
         graph, down = build_graph(write_repo(tmp_path / name, there), None), front.count("\n")
         moved = {n.id: down if n.file_path.startswith("src/") else 0 for n in graph.iter_nodes()}
-        symbols = {
+        symbols: dict[str, tuple[Any, ...]] = {
             n.id: (n.kind, n.source, n.start_line and n.start_line - moved[n.id]) for n in graph.iter_nodes() if n.kind != NodeKind.FILE
         }
-        links = Counter(
+        links: Counter[tuple[Any, ...]] = Counter(
             (
                 e.type,
                 e.source_id,
