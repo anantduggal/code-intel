@@ -8,9 +8,13 @@ import sys
 from pathlib import Path
 
 import pytest
+import tree_sitter_python
+from tree_sitter import Language, Parser
 
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.graph_fixture import build_graph
+from pipeline import py_recover
+from pipeline.parse_cache import cached_parse
 from pipeline.py_newer_syntax import in_older_syntax
 from pipeline.source import python_tree
 
@@ -61,6 +65,30 @@ def test_what_no_python_reads_is_still_a_fault() -> None:
     for source in ("type = = 3\n", "x = (\n", "print 'a'\n"):
         with pytest.raises(SyntaxError):
             python_tree(source)
+
+
+@pytest.mark.parametrize(
+    "source", [b"def kept(): ...\n\n\ndef asked_once(:\n", b"##\n# Host Database\n##\n127.0.0.1\tlocalhost\n::1  localhost\n"]
+)
+def test_a_file_that_no_python_reads_is_asked_for_once(monkeypatch: pytest.MonkeyPatch, source: bytes) -> None:
+    """Whether a newer Python reads it was asked of the parser that repairs, and that one asks whether Python reads it, until the stack was
+    full: 125 times for each such file."""
+    asked: list[object] = []
+    real = ast.parse
+    monkeypatch.setattr(ast, "parse", lambda *args, **options: asked.append(args) or real(*args, **options))
+    monkeypatch.setattr(py_recover, "_MEMO", {})
+    assert cached_parse(Parser(Language(tree_sitter_python.language())), source).root_node.has_error
+    assert len(asked) == 1
+
+
+def test_a_repair_that_needs_itself_is_told_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not at the end of the stack, where it was taken for a fault of the file."""
+    monkeypatch.setattr(py_recover, "_MEMO", {})
+    monkeypatch.setattr(py_recover, "python_tree", lambda source: py_recover.recover(source))
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="its own repair is needed") as told:
+            py_recover.recover(b"def broken(:\n")
+        assert not isinstance(told.value, RecursionError)
 
 
 FILES = {

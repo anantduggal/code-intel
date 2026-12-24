@@ -19,6 +19,7 @@ from code_intel.db import LINKS, GraphStore, among, by_place
 from code_intel.intent.pull_requests import comments_and_reviews, fetch_pr_details, pr_file_paths
 from code_intel.intent.store import IntentStore
 from code_intel.mcp.tools.detect_changes import _get_changed_files, _map_files_to_nodes
+from pipeline.languages.of_file import suffix
 
 logger = logging.getLogger(__name__)
 
@@ -201,7 +202,7 @@ def _title_as_commit(pr_data: dict[str, object], pr_desc: str) -> list[dict[str,
 
 def _python_symbols(adapter: GraphStore, files: list[str]) -> list[dict[str, Any]]:
     """The graph's symbols in the Python files among ``files``."""
-    py_files = [f for f in files if f.endswith(".py")]
+    py_files = [f for f in files if suffix(f) in ("", ".py")]  # one without an ending has symbols when it is a program
     return _map_files_to_nodes(adapter, py_files) if py_files else []
 
 

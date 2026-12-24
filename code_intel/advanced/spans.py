@@ -35,6 +35,7 @@ from code_intel.advanced.budget import DEFAULT_TOKEN_BUDGET, Budget
 from code_intel.advanced.resolve import NodeInfo, node_infos
 from code_intel.db import GraphStore, among
 from code_intel.mcp.formatting import stable_key
+from pipeline.languages.of_file import as_text_says, suffix
 from search.text_repr import resolve_source_path
 
 _STR = r"""(?P<prefix>[fFrRuUbB]{0,2})(?P<q>"|'|`)(?P<name>(?:\\.|(?!(?P=q)).){1,200}?)(?P=q)"""
@@ -202,7 +203,7 @@ class SpanIndex:
 
     def __init__(self, files: list[str], roots: dict[str, Path]) -> None:
         self.roots = roots
-        self.files = [f for f in files if os.path.splitext(f)[1].lower() in _SOURCE_EXTS]
+        self.files = [f for f in files if os.path.splitext(f)[1].lower() in _SOURCE_EXTS or not suffix(f)]
         self._state: dict[str, tuple[int, int, list[SpanSite]]] = {}
         self._lock = threading.Lock()
 
@@ -227,7 +228,8 @@ class SpanIndex:
                 if inside is None:  # not kept: the file itself can come back with the size and time of the link's target
                     self._state.pop(gp, None)
                     continue
-                sites = extract_spans(_read_text(inside), gp) if st.st_size <= _MAX_FILE_BYTES else []
+                text = _read_text(inside) if st.st_size <= _MAX_FILE_BYTES else ""
+                sites = extract_spans(text, gp) if suffix(as_text_says(gp, text)) else []  # a Makefile has none
                 self._state[gp] = (*key, sites)
                 read += 1
         return read

@@ -44,6 +44,7 @@ from code_intel.advanced.resolve import (
     resolution_note,
     resolve,
 )
+from pipeline.languages.of_file import as_text_says
 from pipeline.scan import leads_out
 from search.text_repr import resolve_source_path
 
@@ -504,7 +505,7 @@ def code_notes(lines: list[str], path: str, start: int, end: int) -> list[CodeNo
 
     Consecutive whole-line comments are read as one note (up to 4 lines), because a reason is often wrapped.
     """
-    ext = Path(path).suffix.lower()
+    ext = Path(as_text_says(path, "\n".join(lines[:1]))).suffix.lower()
     lo = start
     while lo > 1 and start - lo < _ABOVE and (c := _comment(lines[lo - 2], ext)) and c[1]:
         lo -= 1

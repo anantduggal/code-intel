@@ -525,6 +525,17 @@ def test_who_sets_and_who_reads_a_changed_field_is_told_by_its_links(tmp_path: P
     assert "| field | change | set in | read in | only named in |" in page
 
 
+@pytest.mark.parametrize("change", [("total: int = 0", "total: float = 0"), ("    total: int = 0\n", "")], ids=["changed", "removed"])
+def test_a_field_of_a_program_without_an_ending_is_told_as_one_of_a_file_with_it(tmp_path: Path, change: tuple[str, str]) -> None:
+    program = "#!/usr/bin/env python3\n" + PY["order.py"] + "\n\ndef reads(order: Order, other):\n    return order.total + other.total\n"
+    told = []
+    for name in ("ship", "ship.py"):
+        _, report = _changed(tmp_path / name, {name: program}, name, change)
+        told.append(str((report["fields"], report["tiers"])).replace(str(tmp_path / name), "").replace("ship.py", "ship"))
+    assert "'total'" in told[0]
+    assert told[0] == told[1]
+
+
 def test_a_field_that_the_diff_removed_goes_by_its_name(tmp_path: Path) -> None:
     adapter, report = _changed(tmp_path, PY, "order.py", ("    total: int = 0\n", ""))
     (field,) = report["fields"]

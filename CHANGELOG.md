@@ -92,6 +92,10 @@
   build again.
 
 ### Added
+- **A Python program without a file ending is in the graph.** A command such as `bin/ship` that begins with `#!/usr/bin/env python3` was left out: nobody called
+  its functions, and a review did not see an edit of it. Its first line now says what it is written in, also with `uv run --script`, `python3.12` or `pypy3`.
+  - A Python file that is loaded by its path is linked, with or without an ending: `runpy.run_path`, `SourceFileLoader` and
+    `spec_from_file_location`, where the text says the path. Tests of such a program are its callers now. Existing graphs are rebuilt once.
 - **`code-intel review --quick`: a review by Codex that shows the problems sooner.** The model wrote down every function that it
   walked through and a fix for each problem, and that was most of the wait. With `--quick` it walks them in its head and writes of
   each problem the place, one sentence, how severe it is, and the one other place that decides. It is asked twice at the same time,
@@ -323,6 +327,15 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- `code-intel review --docs-context` dropped a design note whose quoted line has fewer than 8 characters, such as `raise`,
+  also when it was the whole line that the note cites.
+- **`callers` and `sites` answer at once in a project that holds a bundle.** A minified library or a data table is one line of up to 2 MB. For each
+  place of the name on it the line was read again: in a project with a copy of `html2canvas.min.js`, one line of 196,623 characters, a question for
+  a short name took seconds, and before this release `sites` did not come back. Now a line is read once. The answers are the same as before.
+- **A build with a Python file that no Python can read is as fast as before.** Such a file, a template or a linter's test data, was parsed about
+  125 times instead of once; a project with many of them took seven times as long to build.
+- For contributors: a test of clones made without their files or trees no longer fails now and then on a fast machine. Its second form could be
+  answered from the graph of the first.
 - **The docs say for which languages a constant's page shows who sets it: Go.** They said it of Python, too, where the page of a constant
   shows the files that import it.
 - **`callers` and `impact` of a Go package variable name who sets it.** Asked about `Default`, both left out a function that only does
@@ -1100,6 +1113,11 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- A build of a Go project works out what a type is made of, which package a name belongs to and whether a type is an interface once, not
+  at every place that asks. The graph is the same.
+- **A Python project builds faster.** For each call on a name the build walked every statement above it to see whether the name was bound again,
+  also where no `isinstance` test stood there. It now looks for the test first. Whole builds took about a quarter less processor time in a
+  project of 1,379 files; the graph is the same.
 - A review through the `claude` CLI no longer pays extra to keep its prompts in a cache. Each call wrote its prompt to one, though most calls
   have one turn and no later call has the same prompt: with an API key at 1.25 times the input price, with a claude.ai login at twice.
 - **A question never goes to the net.** In a clone made without its files or trees (`git clone --filter`), git fetches what it has not

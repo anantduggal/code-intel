@@ -206,7 +206,9 @@ class Verifier:
             return ""
         line = c.line
         blocks = [b for b in _blocks(removed) if min(abs(ln - line) for ln in b) <= NEAR_LINES]
-        words = {w for b in blocks for w in code_names([self.ctx.base.line(c.path, ln) for ln in b], python=c.path.endswith(".py"))}
+        words = {
+            w for b in blocks for w in code_names([self.ctx.base.line(c.path, ln) for ln in b], python=self.ctx.base.is_python(c.path))
+        }
         named = sorted(w for w in words if re.search(rf"(?<![\w$]){re.escape(w)}(?![\w$])", c.text))
         if not named:
             return ""

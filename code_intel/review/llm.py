@@ -32,7 +32,7 @@ from code_intel.review.backend import UnreadAnswer
 from code_intel.review.latency import together
 from code_intel.review.linemap import new_file_text, new_files, parse_unified
 from code_intel.review.model import SEVERITIES, Evidence, Finding, Report
-from code_intel.review.outside import lines_that_name
+from code_intel.review.outside import lines_in_programs, lines_that_name
 from code_intel.review.pack import pack_context
 from code_intel.review.snapshot import WORKTREE, diff_of_open_files, git, working_files
 from code_intel.review.sources import read_listed
@@ -875,10 +875,11 @@ def _python_lines(repo: Path, report: Report, diff: str) -> str:
     The question of ``--quick`` was measured with these words and this list."""
     names = sorted({a or b for a, b in _DEF.findall(diff)} - {""})
     found = lines_naming(repo, report.head_sha, names, "*.py")  # one search for all: each one reads every file
+    programs = lines_in_programs(repo, report.head_sha, names, ".py")
     rows = [
         f"- {path}:{line}: {text.strip()[:160]}"
         for name in names
-        for path, lines in sorted(found.get(name, {}).items())
+        for path, lines in sorted((found.get(name, {}) | programs.get(name, {})).items())
         for line, text in lines.items()
         if not re.match(rf"\s*(async\s+)?def\s+{re.escape(name)}\b", text)
     ][:DEPENDS_CAP]

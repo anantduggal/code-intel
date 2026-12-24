@@ -605,7 +605,7 @@ def _changes(project: Project, ref: str) -> Mark:
     keep = {key: said[key] for key in ("files", "other_files", "changed_total", "counts", "removed", "notes")}
     if diff:  # the tool's own list has no file that is gone or that git does not know yet
         paths = [str(file.new_path or file.old_path) for file in diff.files]
-        keep["files"] = sorted(path for path in paths if is_graph_file(path))
+        keep["files"] = sorted(path for path in paths if is_graph_file(path) or path in said["files"])
         keep["other_files"] = len(paths) - len(keep["files"])
     mark = Mark("changes", dict.fromkeys(changed, (0, "changed")), ends=changed, said=keep)
     for row in _without_imports(project, said["affected"], changed):

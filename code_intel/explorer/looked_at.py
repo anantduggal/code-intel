@@ -18,6 +18,7 @@ def looked_at(store: GraphStore, repo: Path, state_dir: Path) -> dict[str, Any]:
     """What a build without a definition had before it: the project's files by ending, how many files of code it read and how many
     it skipped, and what git ignores, without the graph's own folder *state_dir*. The graph itself has no node for a file of text."""
     from pipeline.languages import load_plugins
+    from pipeline.languages.of_file import language_of
     from pipeline.scan import Scanner
 
     def foreign(paths: Iterable[str]) -> list[str]:
@@ -32,8 +33,10 @@ def looked_at(store: GraphStore, repo: Path, state_dir: Path) -> dict[str, Any]:
     record = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
     plugins = [plugin for plugin in load_plugins() if plugin.available()]
     off = set(record.get("languages_off") or ())
-    code = [path for path in files if any(plugin.owns(path) for plugin in plugins)]
-    read = [path for path in code if path in (record.get("read_files") or {}) and any(p.owns(path) and p.id not in off for p in plugins)]
+    program = language_of(repo, plugins)
+    by_file = {path: {p.id for p in plugins if p.owns(path) or p.id == program(path)} for path in files}
+    code = [path for path in files if by_file[path]]
+    read = [path for path in code if path in (record.get("read_files") or {}) and by_file[path] - off]
     return {
         "files": len(files),
         "read": len(read),

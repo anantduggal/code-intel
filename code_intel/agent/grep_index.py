@@ -135,7 +135,11 @@ def build_index(db: Path, repo: Path, out: Path | None = None) -> dict:
     try:
         con = sqlite3.connect(tmp)
         con.executescript(SCHEMA)
-        waited = {rel: manifest is None or waits is None or waits_for(rel, waits, manifest.looked_for) for rel, *_ in file_rows}
+        written = {rel: state.language for rel, state in read.items()}
+        waited = {
+            rel: manifest is None or waits is None or waits_for(rel, written.get(rel, ""), waits, manifest.looked_for)
+            for rel, *_ in file_rows
+        }
         con.executemany("INSERT INTO files VALUES (?,?,?,?,?)", [(*row, waited[row[0]]) for row in file_rows])
         con.executemany("INSERT INTO defs VALUES (?,?,?,?,?,?)", defs)
         con.executemany("INSERT INTO calls VALUES (?,?,?,?,?,?,?,?)", calls)

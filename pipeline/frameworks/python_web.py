@@ -17,6 +17,7 @@ from pipeline.frameworks import pyast, routes
 from pipeline.frameworks.base import AliveBase, BaseFrameworkPlugin, EndpointHit
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.pyindex import py_index
+from pipeline.languages.of_file import is_python
 
 _HTTP = ("get", "post", "put", "delete", "patch", "head", "options", "trace")
 
@@ -345,7 +346,7 @@ class FlaskPlugin(_RouterFramework):
         # The app factory the ``flask`` CLI discovers by name
         idx = py_index(ctx)
         for node in ctx.symbols():
-            if node.kind.value == "Function" and node.name in ("create_app", "make_app") and node.file_path.endswith(".py"):
+            if node.kind.value == "Function" and node.name in ("create_app", "make_app") and is_python(node):
                 if idx.imports_any(node.file_path, self.packages):
                     roots.setdefault(node.id, "alive_framework: flask: app factory found by the flask CLI")
         return roots
