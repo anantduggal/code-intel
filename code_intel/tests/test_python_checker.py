@@ -4,8 +4,11 @@ project is run."""
 from __future__ import annotations
 
 import json
+import os
 import re
+import signal
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -560,6 +563,47 @@ def test_through_a_variable_it_is_asked_about_the_value_and_the_link_has_the_pla
     [link] = graph.get_edges(edge_type=EdgeType.CALLS)
     assert link.target_id == "lib.py:Box.total:Method" and link.metadata is not None
     assert (link.metadata["via_alias"], link.metadata["call_at"]) == ("run", [6, 16])
+
+
+KILLED = """
+import os, signal, subprocess, sys
+from pathlib import Path
+from pipeline.languages import python_checker
+start = subprocess.Popen
+def stopped(*args, **kwargs):
+    child = start([sys.executable, "-c", "import time; time.sleep(60)"], **{**kwargs, "env": None})
+    Path(sys.argv[2], "child").write_text(str(child.pid))
+    os.kill(os.getpid(), getattr(signal, sys.argv[1]))
+    return child
+python_checker.subprocess.Popen = stopped
+python_checker.ask(Path(sys.argv[2]), ["app.py"])
+"""
+
+
+@needs_pyrefly
+def test_a_build_that_is_stopped_leaves_nothing_of_the_checker(tmp_path):
+    """The stop comes when a run of it has started and is not noted yet. After a kill at once the next run clears the folder."""
+    (tmp_path / "app.py").write_text("x = 1\n")
+    (temp := tmp_path / "temp").mkdir()
+    env = {**os.environ, "TMPDIR": str(temp), "PYTHONPATH": os.pathsep.join(sys.path)}
+
+    def stop(how: str) -> tuple[int, int]:
+        done = subprocess.run([sys.executable, "-c", KILLED, how, str(tmp_path)], env=env, check=False, capture_output=True, timeout=60)
+        return done.returncode, int((tmp_path / "child").read_text())
+
+    def left() -> list[Path]:
+        return list(temp.iterdir())
+
+    code, child = stop("SIGTERM")
+    assert (code, left()) == (128 + signal.SIGTERM, [])
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
+    _, child = stop("SIGKILL")
+    os.kill(child, signal.SIGKILL)  # nobody can end it for a process that is killed; the checker's own run ends by itself
+    (folder,) = left()
+    os.utime(folder, (0, 0))  # an hour later
+    stop("SIGTERM")
+    assert left() == []
 
 
 def test_what_it_says_of_one_value_does_not_decide_for_a_variable_that_can_hold_another(tmp_path):
