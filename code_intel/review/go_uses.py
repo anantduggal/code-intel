@@ -801,12 +801,6 @@ def _parameter(takes: tuple[Written, ...], i: int) -> Written:
     return takes[-1][1:] if more else ()
 
 
-def _is_plain(kind: Written) -> bool:
-    """Whether a type is surely no interface: one of the language, or one that is written out. One with a name may be one."""
-    how, word = kind[0]
-    return word not in _INTERFACES if how == BASIC else how == SIGN and word != "interface"
-
-
 def _can_be_nil(kind: Written) -> bool:
     """Go spec, "The zero value": pointers, functions, slices, channels and maps."""
     how, word = kind[0]
