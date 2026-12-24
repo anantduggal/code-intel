@@ -295,6 +295,7 @@ class RustPlugin(BaseLanguagePlugin):
     extensions = SPEC.extensions
     maturity = "L3"
     grammar_module = SPEC.grammar_module
+    import_statements = frozenset({"use_declaration"})
 
     def __init__(self) -> None:
         self._grammar = Grammar(SPEC)

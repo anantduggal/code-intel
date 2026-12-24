@@ -39,7 +39,7 @@ from code_intel.review.snapshot import working_files
 from code_intel.review.sources import WORKTREE, WorkingFiles, read_blob, read_listed
 from code_intel.review.ts_names import TsFiles
 from code_intel.review.word_search import lines_naming
-from pipeline.languages import load_plugins
+from pipeline.languages import code_that_can_use
 
 #: Standard modules whose classes are asked what they define when a class of the repository extends one.
 _ASKED = {"builtins": builtins, "abc": abc, "enum": enum, "typing": typing, "collections.abc": collections.abc}
@@ -203,11 +203,8 @@ def named_in_code(adapter: Queryable, repo: Path, head: str, names: set[str]) ->
 
 def _related(by_path: dict[str, dict[int, str]], home: str) -> dict[str, dict[int, str]]:
     """The files in the languages that can use a definition of the file *home*."""
-    suffix = PurePosixPath(home).suffix
-    plugins = load_plugins()
-    ids = {i for p in plugins if suffix in p.extensions for i in (p.id, *p.shares_code_with)}
-    suffixes = {suffix}.union(*(p.extensions for p in plugins if p.id in ids))
-    return {p: lines for p, lines in by_path.items() if PurePosixPath(p).suffix in suffixes}
+    endings = code_that_can_use(home)
+    return {p: lines for p, lines in by_path.items() if PurePosixPath(p).suffix in endings}
 
 
 def _uses_of(head: _Head, gone: Node, hits: dict[str, dict[int, str]]) -> list[Use]:

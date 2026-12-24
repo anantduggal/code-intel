@@ -111,6 +111,16 @@ class BaseLanguagePlugin:
     shares_code_with: frozenset[str] = frozenset()
     quick_update = False
     grammar_module: str | None = None
+    import_statements: frozenset[str] = frozenset()  # what the grammar calls the statements that bring names into a file
+    member_names: frozenset[str] = frozenset()  # what it calls a name that is read off an object, where a plain name is called otherwise
+
+    def grammar_function(self, ending: str) -> str:
+        """The function of ``grammar_module`` that gives the grammar for files with this *ending*."""
+        return "language"
+
+    def runs_through_its_class(self, method: str) -> bool:
+        """Whether the language itself calls a *method* of this name, so that code which uses it names the class."""
+        return False
 
     def available(self) -> bool:
         """True when there is no ``grammar_module``, or ``importlib.util.find_spec`` finds it."""
