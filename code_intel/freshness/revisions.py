@@ -33,13 +33,13 @@ one), but nothing is written where a link leads: :func:`refuse_links`.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import os
 import re
 import shutil
 import stat
 import sys
-import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -96,8 +96,6 @@ def _clone_or_copy(src: Path, dst: Path) -> str:
             pass
     elif sys.platform.startswith("linux"):
         try:
-            import fcntl
-
             with open(src, "rb") as s, open(dst, "xb") as d:
                 fcntl.ioctl(d.fileno(), 0x40049409, s.fileno())  # FICLONE
             return "clone"
@@ -339,8 +337,7 @@ class RevisionStore:
         """Delete all but the newest ``keep`` revisions (never CURRENT) and leftover staging dirs, and nothing else.
 
         Call it while holding the build lock, so any staging directory is from a
-        crashed build. A revision that cannot be deleted (e.g. a reader has it open
-        on Windows) is skipped and retried by the next GC.
+        crashed build. A revision that cannot be deleted is skipped and retried by the next GC.
         """
         removed: list[str] = []
         cur = self.current()
@@ -400,39 +397,16 @@ def _published_key(name: str) -> str:
 
 
 def _try_lock(f) -> None:
-    if os.name == "nt":
-        import msvcrt
-
-        f.seek(0)
-        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _wait_for_lock(f) -> None:
-    if os.name == "nt":
-        while True:  # msvcrt itself gives up after ten seconds
-            with contextlib.suppress(OSError):
-                return _try_lock(f)
-            time.sleep(0.05)
-    import fcntl
-
     fcntl.flock(f.fileno(), fcntl.LOCK_EX)
 
 
 def _unlock(f) -> None:
     with contextlib.suppress(OSError):
-        if os.name == "nt":
-            import msvcrt
-
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 def state_of(db: str | Path) -> Path:

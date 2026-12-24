@@ -41,7 +41,7 @@ def test_profile_is_opt_in_and_tracks_actual_build_path(tmp_path, monkeypatch):
         report = json.loads(path.read_text())
         assert report["success"] and report["mode"] == mode
         assert report["wall_s"] == pytest.approx(sum(s["wall_s"] for s in report["stages"]))
-        assert report["peak_rss_bytes"] is None or report["peak_rss_bytes"] > 0
+        assert report["peak_rss_bytes"] > 0
         stages = {s["stage"] for s in report["stages"]}
         passes = [(s["stage"], s["work"]["normalizations"]) for s in report["stages"] if "normalizations" in s.get("work", {})]
         assert passes == ([] if mode == "noop" else [("layer2_prep", 1), ("storage_prep", 1)])

@@ -141,10 +141,8 @@ def _env_file(environ: Mapping[str, str]) -> dict[str, str]:
     named = environ.get("GOENV", "")
     if named == "off":
         return {}
-    home = environ.get("HOME") or environ.get("USERPROFILE") or ""
-    if sys.platform == "win32":
-        config = environ.get("APPDATA", "")
-    elif sys.platform == "darwin":
+    home = environ.get("HOME", "")
+    if sys.platform == "darwin":
         config = home and f"{home}/Library/Application Support"
     else:
         config = environ.get("XDG_CONFIG_HOME") or (home and f"{home}/.config")

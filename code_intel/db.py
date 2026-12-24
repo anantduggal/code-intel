@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import resource
 import sqlite3
 import subprocess
 import sys
@@ -117,10 +118,6 @@ def _room_to_sort() -> tuple[dict[str, str], int]:
         folder = {"SQLITE_TMPDIR": tempfile.gettempdir()}
     except FileNotFoundError:
         return {}, 0
-    if os.name == "nt":  # it limits no file
-        return folder, LARGEST_SORT
-    import resource  # not on Windows
-
     allowed, _ = resource.getrlimit(resource.RLIMIT_FSIZE)  # `ulimit -f`
     return folder, LARGEST_SORT if allowed == resource.RLIM_INFINITY else min(allowed, LARGEST_SORT)
 

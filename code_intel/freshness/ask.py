@@ -291,12 +291,12 @@ def _is_the_users(folder: Path) -> bool:
         there = os.lstat(folder)
     except OSError:
         return False
-    return stat.S_ISDIR(there.st_mode) and (not hasattr(os, "getuid") or there.st_uid == os.getuid())
+    return stat.S_ISDIR(there.st_mode) and there.st_uid == os.getuid()
 
 
 def _caches() -> list[Path]:
     """The user's cache folder, and one of the user's among the temporary files."""
-    temporary = Path(tempfile.gettempdir()) / f"code-intel-{os.getuid() if hasattr(os, 'getuid') else 'cache'}"
+    temporary = Path(tempfile.gettempdir()) / f"code-intel-{os.getuid()}"
     try:
         return [Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "code-intel", temporary]
     except RuntimeError:  # a user without a home

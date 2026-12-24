@@ -24,7 +24,7 @@ Each PR starts at the pinned commit and adds one function per edited file. The d
 
 Build wall time includes interpreter startup and shutdown. To measure readiness the driver then starts a separate interpreter, creates the MCP server and invokes its default search tool in process (the BM25 query tool on older checkouts). The first answer includes cache copy, build, startup and the first tool call. A missing query term is reported as a miss. Warm latency is the median of nine repeated calls. Check the probe log for relevance. Timing a successful search does not validate graph equality. Use `python -P -m code_intel.graph_diff BEFORE AFTER --attrs` and the build's invariant checks separately. Use `check --strict --baseline` on versions that support it.
 
-For a single build, add `--profile /tmp/run.json` with a new output path. Stage wall times cover the CLI callback and exclude interpreter startup. RSS is the process high-water mark at each boundary, in bytes, or null on platforms without resource accounting. It is cumulative, excludes child processes and must not be summed. Failed builds still produce a partial profile. The benchmark uses the macOS or Linux resource API and disables vendor credentials for its subprocesses.
+For a single build, add `--profile /tmp/run.json` with a new output path. Stage wall times cover the CLI callback and exclude interpreter startup. RSS is the process high-water mark at each boundary, in bytes. It is cumulative, excludes child processes and must not be summed. Failed builds still produce a partial profile. The benchmark uses the macOS or Linux resource API and disables vendor credentials for its subprocesses.
 
 ## Revision builds
 

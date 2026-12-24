@@ -14,6 +14,7 @@ and on a shared machine they filled /tmp. Two guards:
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import os
 import shutil
@@ -85,14 +86,10 @@ def _own_scratch_dirs(root: Path) -> list[Path]:
             return [
                 Path(e.path)
                 for e in entries
-                if e.name.startswith(PREFIX) and e.is_dir(follow_symlinks=False) and _owned(e.stat(follow_symlinks=False))
+                if e.name.startswith(PREFIX) and e.is_dir(follow_symlinks=False) and e.stat(follow_symlinks=False).st_uid == os.getuid()
             ]
     except OSError:
         return []
-
-
-def _owned(st: os.stat_result) -> bool:
-    return os.name == "nt" or st.st_uid == os.getuid()
 
 
 def _stale(path: Path, now: float) -> bool:
@@ -108,12 +105,8 @@ def _stale(path: Path, now: float) -> bool:
 def _hold(lock: Path) -> IO[bytes] | None:
     """The lock file, open and exclusively locked for as long as it stays open.
 
-    None where it cannot be held (no flock, a full disk, a filesystem without locks): the folder then ages like one
+    None where it cannot be held (a full disk, a filesystem without locks): the folder then ages like one
     made before locks, never like one whose process died."""
-    if os.name == "nt":
-        return None
-    import fcntl
-
     try:
         f = open(lock, "wb")  # held open for the folder's life: ScratchDir.remove closes it
     except OSError:
@@ -129,10 +122,6 @@ def _hold(lock: Path) -> IO[bytes] | None:
 
 def _held(lock: Path) -> bool:
     """Whether a live process holds *lock* (a probe: takes it and gives it straight back when it is free)."""
-    if os.name == "nt":
-        return False  # no flock, so no folder there was ever locked
-    import fcntl
-
     try:
         with open(lock, "rb") as f:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

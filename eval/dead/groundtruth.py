@@ -868,7 +868,7 @@ def _platform_wheel(files: list[dict[str, Any]]) -> dict[str, Any]:
     arch = {"arm64": ("arm64", "aarch64"), "aarch64": ("arm64", "aarch64"), "x86_64": ("x86_64",), "amd64": ("x86_64", "amd64")}.get(
         machine, (machine,)
     )
-    osname = {"darwin": "macosx", "linux": "manylinux", "win32": "win"}.get(sys.platform, sys.platform)
+    osname = {"darwin": "macosx", "linux": "manylinux"}.get(sys.platform, sys.platform)
     wheels = [f for f in files if f["filename"].endswith(".whl")]
     for f in wheels:
         tag = f["filename"].rsplit("-", 1)[-1]

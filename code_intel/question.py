@@ -11,11 +11,10 @@ starts in about 35 ms, with code_intel.db in about 85.
 from __future__ import annotations
 
 import json
-import os
+import resource
 import signal
 import sqlite3
 import sys
-import threading
 from collections.abc import Sequence
 from contextlib import closing
 from typing import Any
@@ -103,13 +102,6 @@ def answer(uri: str, sql: str, most: int, room: int, memory: int, disk: int) -> 
 
 def _limits(seconds: float, disk: int) -> None:
     """The system ends this process after *seconds*, and refuses it a file of more than *disk* bytes."""
-    if os.name == "nt":  # it has neither: a clock of Python's own, for when the server is gone
-        clock = threading.Timer(seconds, os._exit, [1])
-        clock.daemon = True
-        clock.start()
-        return
-    import resource  # not on Windows
-
     signal.setitimer(signal.ITIMER_REAL, seconds)
     signal.signal(signal.SIGINT, signal.SIG_DFL)  # who stops the server with Ctrl-C stops this one, too
     resource.setrlimit(resource.RLIMIT_FSIZE, (disk, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))  # nobody may raise the second

@@ -303,17 +303,11 @@ def names_digest(names: list[str]) -> str:
 def hold(lock: str) -> int | None:
     """The lock of the update, or None while another one has it. The system keeps it for as long as a process has the file open,
     and gives it back however that one ends, so nobody has to find out whether an update is still alive."""
+    import fcntl  # as the other imports in here: only an update needs it, and the hook starts for each Grep
+
     held = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        if os.name == "nt":
-            import msvcrt
-
-            os.lseek(held, 1 << 20, os.SEEK_SET)  # behind what is written in it, which others read
-            msvcrt.locking(held, msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         os.close(held)
         return None
@@ -321,13 +315,12 @@ def hold(lock: str) -> int | None:
 
 
 def _begin(command: list[str], held: int, folder: str) -> subprocess.Popen[bytes]:
-    """Start the update and give it the lock. On Windows a lock cannot be given: there the update takes it as its first step, and
-    ends when another one was faster."""
+    """Start the update and give it the lock."""
     import subprocess
 
     os.ftruncate(held, 0)
-    nowhere, given = subprocess.DEVNULL, () if os.name == "nt" else (held,)
-    return subprocess.Popen(command, stdin=nowhere, stdout=nowhere, stderr=nowhere, start_new_session=True, cwd=folder, pass_fds=given)
+    nowhere = subprocess.DEVNULL
+    return subprocess.Popen(command, stdin=nowhere, stdout=nowhere, stderr=nowhere, start_new_session=True, cwd=folder, pass_fds=(held,))
 
 
 def bring_up_to_date(idx: Index, index_path: str) -> bool:
