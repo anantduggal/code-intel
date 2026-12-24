@@ -72,7 +72,7 @@ def build_workspace(
     _report_excluded(scans)
     graph = _whole_graph_stages(merged.graph, workspace, log)
     _write_outputs(graph, merged.symtab, workspace, scans, config_dir, db_path, log, digest, commits)
-    if not_read := left_out((repo.root for repo in workspace.repos), verbose, refused()):
+    if not_read := left_out((repo.root for repo in workspace.repos), scan.scanner, verbose, refused()):
         click.echo(f"  {not_read}")
     _print_summary(graph, workspace, db_path, start)
 
