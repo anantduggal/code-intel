@@ -69,6 +69,7 @@ WHY = {
     "code_intel/review/blast.py:_name": MODULE,
     "code_intel/review/checks.py:check_removed_references": OF_A_LANGUAGE,
     "code_intel/review/checks.py:module_file": BY_NAME,
+    "code_intel/review/class_fields.py:_language": OF_A_LANGUAGE,
     "code_intel/review/contract_changes.py:_function": IS_ASKED,
     "code_intel/review/data_sites.py:_grep": IS_ASKED,
     "code_intel/review/describe.py:_covered": MODULE,
