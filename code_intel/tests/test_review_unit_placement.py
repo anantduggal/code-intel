@@ -7,21 +7,25 @@ change nothing and stay skipped.
 
 from __future__ import annotations
 
-import pytest
-
 from code_intel.review.engine import review
-from code_intel.review.unit_review import MOVED, TRIVIAL, Units, review_units
+from code_intel.review.unit_review import MOVED, TRIVIAL, ReviewUnit, review_units
 
 
-def _cut(git_repo, base: str, head: str) -> Units:
-    """The units of one commit that rewrites pkg/m.py from *base* to *head*, without a graph."""
+def _cut(git_repo, cases: dict[str, tuple[str, ...]]) -> dict[str, tuple[list[ReviewUnit], set[str]]]:
+    """One commit that rewrites a module for each of the *cases* (its text before and after), without a graph: the units of
+    each module, and why something of it was skipped."""
     repo = git_repo("pkg")
+    paths = {case: f"pkg/m_{n}.py" for n, case in enumerate(cases)}
     repo.write("pkg/__init__.py", "")
-    repo.write("pkg/m.py", base)
-    repo.commit("base")
-    repo.write("pkg/m.py", head)
-    repo.commit("head")
-    return review_units(review(repo.path, "HEAD~1..HEAD", graphs=False), repo=repo.path)
+    for side in (0, 1):
+        for case, path in paths.items():
+            repo.write(path, cases[case][side])
+        repo.commit("change")
+    units = review_units(review(repo.path, "HEAD~1..HEAD", graphs=False), repo=repo.path)
+    return {
+        case: ([u for u in units if u.path == path], {s["reason"] for s in units.skipped if s["path"] == path})
+        for case, path in paths.items()
+    }
 
 
 TABLE = "HANDLERS = dict(\n    a=f,\n    b=f,\n    c=f,\n    d=f,\n    e=f,\n)\n"
@@ -70,12 +74,9 @@ PLACE_CHANGES = {
 }
 
 
-@pytest.mark.parametrize("case", sorted(PLACE_CHANGES))
-def test_a_def_moved_across_a_statement_of_its_scope_is_a_unit(git_repo, case):
-    base, head = PLACE_CHANGES[case]
-    units = _cut(git_repo, base, head)
-    assert list(units)
-    assert MOVED not in {s["reason"] for s in units.skipped}
+def test_a_def_moved_across_a_statement_of_its_scope_is_a_unit(git_repo):
+    for case, (units, skipped) in _cut(git_repo, PLACE_CHANGES).items():
+        assert units and MOVED not in skipped, case
 
 
 PLACE_KEPT = {
@@ -99,9 +100,6 @@ PLACE_KEPT = {
 }
 
 
-@pytest.mark.parametrize("case", sorted(PLACE_KEPT))
-def test_defs_moved_past_each_other_stay_skipped(git_repo, case):
-    base, head = PLACE_KEPT[case]
-    units = _cut(git_repo, base, head)
-    assert list(units) == []
-    assert {s["reason"] for s in units.skipped} <= {MOVED, TRIVIAL}
+def test_defs_moved_past_each_other_stay_skipped(git_repo):
+    for case, (units, skipped) in _cut(git_repo, PLACE_KEPT).items():
+        assert units == [] and skipped <= {MOVED, TRIVIAL}, case
