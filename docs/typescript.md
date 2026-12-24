@@ -1,8 +1,8 @@
 # TypeScript and JavaScript support
 
 `code-intel build --frontend <dir>` indexes TypeScript and JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`,
-`.mjs`, `.cjs`) with the built-in `typescript` plug-in (tree-sitter-typescript, MIT). `code-intel languages` shows
-its maturity. Graph paths start with `frontend/`.
+`.mjs`, `.cjs`) with the built-in `typescript` plug-in (tree-sitter-typescript, MIT), and the components of Vue and Svelte (`.vue`,
+`.svelte`). `code-intel languages` shows its maturity. Graph paths start with `frontend/`.
 
 ## What is indexed
 
@@ -13,6 +13,19 @@ its maturity. Graph paths start with `frontend/`.
 | L3 calls | CALLS from inside function, method and arrow bodies (and from top-level code, owned by the File). RENDERS for JSX tags, and USES_HOOK for `useX()` calls in a component or a hook. Each edge records `resolution_tier`, `call_line`, `call_at` (the line and column, in characters, of the name that is called) and `call_kind` (`call`, `new`, `super`, `jsx`, `possible`). |
 | L3 values | REFERENCES from what reads a module-level constant to the constant, and from the constant to the function that built its value (`const api = make()`, with `built_by`). They are no calls, but `impact` can follow them. |
 | L4 bases | EXTENDS and IMPLEMENTS from a class or interface to each class, interface or type of the project that its head names, also through imports, other names and `export *`. IMPLEMENTS from each method to every one whose place it takes, over several steps too, also when a class inherits the method that an interface asks for (`class Taken extends Plain implements Router`). A method that others take the place of has the mark `metadata.dispatches`: a call of it may run each of them, and `callers`, `impact` and `trace` name such a caller as possible, through that method. A base from an installed package, or one that a call makes (`extends mixed(Base)`), has none. |
+
+## Vue and Svelte components
+
+A `.vue` or `.svelte` file is one component, by the name of the file (`App.vue:App:Component`): that is what an import of the file gives and
+what `<App />` shows. The functions of its scripts are symbols as in any other file. The component is the caller of all other code in it:
+
+- what stands in its scripts outside of functions;
+- the code of the markup: `@click="save(1)"`, `:title="total()"`, `{{ total() }}`, `v-if`, `v-for`, slots; `onclick={save}`, `{#if}`, `{#each}`,
+  `{#await}`, `{@render}`, `use:action`;
+- the components that the markup shows (`RENDERS`), `<ItemRow />` as well as `<item-row />`.
+
+A name that the markup gives, as the item of a loop or what a slot hands in, means that value in its element and nowhere else. Each line and
+column is that of the file. Markup in another language (`<template lang="pug">`) is not read.
 
 ## How a call is resolved
 
