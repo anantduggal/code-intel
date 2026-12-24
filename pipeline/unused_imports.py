@@ -13,16 +13,14 @@ import functools
 import math
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.constants import MODULE_HOOKS, PYTHON_EXTENSIONS, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
 from pipeline.languages.of_file import is_written_in
-from pipeline.module_effects import ModuleEffects, Runs
 from pipeline.py_imports import PACKAGE_INITS, PyImport, imported_module, module_keys, records
 
 #: Flags an unread import can carry (comma-joined in storage).
@@ -392,7 +390,18 @@ class _ModuleUses:
         return any(bound in ((files[reader].metadata or {}).get("name_reads") or {}) for reader in self.readers)
 
 
-def mark_dead_imports(graph: KnowledgeGraph, repo_path: Path) -> int:
+class Runs(NamedTuple):
+    """What an import runs that does something: where the first of it stands, and whether the import names a module or a name in one."""
+
+    path: str
+    line: int
+    is_module: bool
+
+
+RunBy = Callable[[str, Iterable[tuple[str, int]]], Mapping[tuple[str, int], Runs]]
+
+
+def mark_dead_imports(graph: KnowledgeGraph, run_by: RunBy) -> int:
     """Record each Python file's unused imports as ``metadata["dead_imports"]`` (DeadImport rows); returns how many.
 
     An unread import is still used when another module takes the name from this one (``from shop.cart import
@@ -400,17 +409,16 @@ def mark_dead_imports(graph: KnowledgeGraph, repo_path: Path) -> int:
     name as its attribute (``cart.Money``). Flagged ones (_KEPT) and every import in a package ``__init__`` are not
     reported: such an import is a re-export for whoever imports the package, which a library's users and an app's
     plug-ins do from outside the repository. Nor is one that names a module of the repository which does something as it runs, such as
-    registering its tasks, when no import above it that stays has run it already (`pipeline.module_effects`). One that names something in
-    such a module is reported, and its evidence says what else goes with it.
+    registering its tasks, when no import above it that stays has run it already. One that names something in such a module is reported, and its
+    evidence says what else goes with it. What an import runs is told by *run_by* (``ModuleEffects.run_by``): to read an import needs none of that.
     """
     files = _python_files(graph)
     unread = _unread_by_file(files)
     uses = _module_uses(files) if unread else defaultdict(_ModuleUses)
-    effects = ModuleEffects(graph, repo_path)
     dead = 0
     for fp, imports in unread.items():
         may_go = [u for u in imports if not u.flag_set & _KEPT and not _is_module_hook(u) and not uses[fp].keeps(u.bound, files)]
-        runs = effects.run_by(fp, [(u.symbol, u.line) for u in may_go])
+        runs = run_by(fp, [(u.symbol, u.line) for u in may_go])
         found = [_dead(u, does) for u in may_go if (does := runs.get((u.symbol, u.line))) is None or not does.is_module]
         if found:
             files[fp].metadata = {**(files[fp].metadata or {}), "dead_imports": [list(d) for d in found]}

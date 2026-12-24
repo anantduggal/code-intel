@@ -20,12 +20,12 @@ import sys
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from pipeline.py_imports import module_keys
 from pipeline.unseen_uses import _bound_by, _dotted, _Files, _may_keep
+from pipeline.unused_imports import Runs
 
 # Calls that only build a value or look something up, by the Library Reference
 _BUILTINS = re.compile(
@@ -48,14 +48,6 @@ _PLAIN = re.compile(
 )
 _WRITES = re.compile(r"mkdir|touch|unlink|rmdir|rename|chmod|open|write_(?:text|bytes)|(?:symlink|hardlink)_to")
 _QUIET = (ast.Import, ast.ImportFrom, ast.Pass, ast.Global, ast.Nonlocal, ast.Break, ast.Continue)
-
-
-class Runs(NamedTuple):
-    """What an import runs that does something: where the first of it stands, and whether the import names a module or a name in one."""
-
-    path: str
-    line: int
-    is_module: bool
 
 
 class ModuleEffects:
