@@ -10,6 +10,7 @@ from typing import Any
 from code_intel.constants import NodeKind
 from code_intel.mcp.formatting import field_places, format_places
 from code_intel.mcp.tools.impact import how_through, through_text, tier_limits
+from code_intel.models import is_unnamed
 
 try:  # rich comes with mcp[cli] (via typer); keep a plain fallback so the CLI never depends on it.
     from rich.console import Console
@@ -28,7 +29,7 @@ def label(sym: dict[str, Any]) -> str:
     """``Class.method`` for a method (from the node id ``path:Class.method:Kind``), else the name."""
     nid = sym.get("id") or ""
     parts = nid.rsplit(":", 2)
-    if len(parts) == 3 and parts[2] in ("Method", "Function", "Class") and parts[1]:
+    if not is_unnamed(nid, sym.get("name") or "") and len(parts) == 3 and parts[2] in ("Method", "Function", "Class") and parts[1]:
         return parts[1]
     return sym.get("name") or nid
 

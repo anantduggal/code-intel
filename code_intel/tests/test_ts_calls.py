@@ -860,7 +860,7 @@ export const own = () => { app.get("/", (c: any) => c.json()) }
         e.confidence for e in g.iter_edges() if e.type == EdgeType.CALLS and ":disagree:" in e.source_id and ":Ctx." in e.target_id
     } == {0.5}
     del calls["disagree"]
-    assert calls == {"path": json, "only": json, "pair": json, "typed": json, "returned": json, "option": json, "arity": {"Row.save"}}
+    assert calls == {"path.app.get#1": json, "only": json, "pair": json, "typed": json, "returned": json, "option": json, "arity": {"Row.save"}}
 
 
 def _calls(tmp_path: Path, files: dict[str, str], of: str, sure: bool = True) -> dict[str, set[str]]:
@@ -1824,11 +1824,12 @@ export function local() { class A { go() {} } const x: A = new A(); x.go() }
         "plain": a,
         "comment": a,
         "receiver": a,
-        "union": b,
+        "union.pick#1": b,
         "number": a,
         "inferred": a,
         "second": b,
-        "counted": a | b,
+        "counted.many#1": a,
+        "counted.many#3": b,
         "after": b,
     }
 

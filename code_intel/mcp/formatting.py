@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from code_intel.graph import CONFIDENT, Place
+from code_intel.models import is_unnamed
 
 #: A field's key, and how a reply shows its value.
 ShownField = tuple[str, Callable[[Any], str]]
@@ -85,11 +86,12 @@ def present_fields(fields: Mapping[str, Any], shown: Iterable[ShownField]) -> li
     return [show(value) for key, show in shown if (value := fields.get(key, ""))]
 
 
-def qualified_name_of(node_id: str, fallback: str = "") -> str:
-    """The name part of a ``file_path:Name:Kind`` id -- ``Cart.add_item`` for a method -- which tools accept back."""
-    if node_id.count(":") >= 2:
+def qualified_name_of(node_id: str, name: str = "") -> str:
+    """The name part of a ``file_path:Name:Kind`` id -- ``Cart.add_item`` for a method -- which tools accept back; ``name`` where the id does
+    not hold it."""
+    if node_id.count(":") >= 2 and not is_unnamed(node_id, name):
         return node_id.rsplit(":", 1)[0].split(":", 1)[1]
-    return fallback or node_id
+    return name or node_id
 
 
 def format_total_header(label: str, total: int, shown: int) -> str:

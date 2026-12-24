@@ -22,7 +22,7 @@ from pathlib import Path
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.graph_diff import load_graph
-from code_intel.models import Node, is_listed, is_nested_def
+from code_intel.models import Node, is_listed, is_nested_def, is_unnamed
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +85,8 @@ class SymbolEntry:
 
 
 def _symbol_key(node: Node) -> str:
+    if is_unnamed(node.id, node.name):
+        return node.name  # ``app.get("/x")``: its id has the turn among such calls
     parts = node.id.rsplit(":", 2)
     return parts[1] if len(parts) == 3 else node.name
 
@@ -99,7 +101,7 @@ def _repo_of(node: Node) -> str:
 def normalize_name_query(query: str) -> str:
     """Strip what agents wrap names in: whitespace, backticks, quotes, a trailing call ``()``."""
     q = query.strip().strip("`'\"").strip()
-    if q.endswith("()"):
+    if q.endswith("()") and "(" not in q[:-2]:  # ``app.route("/x").get()`` is a name as it stands
         q = q[:-2]
     return q
 
