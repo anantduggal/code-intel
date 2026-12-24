@@ -323,7 +323,7 @@ def test_a_route_and_an_event_are_named_as_they_are_written(tmp_path: Path) -> N
     repo.write(
         "routes.ts",
         "import { close, load } from './store'\n\nexport function routes(app: any) {\n  app.get('/orders/:id', (req: any) => load(req.id))\n"
-        "  app.on('end', () => close())\n  app.route('/box').get(() => load('box'))\n}\n"
+        "  app.on('end', () => close())\n  app.route('/box').get(() => load('5'))\n}\n"
         "\ndeclare const app: any\napp.put('/parcels', (req: any) => load(req.id))\n",
     )
     repo.commit("shop")
@@ -336,9 +336,9 @@ def test_a_route_and_an_event_are_named_as_they_are_written(tmp_path: Path) -> N
     assert "## app.put('/parcels')" in _printed(repo.path, "explain", "parcels")  # the others stand in ``routes`` and are shown with it
     for name in routes:  # taken as a question, too
         assert "`routes`:3" in _told(repo.path, name, "impact") and "routes.ts:3" in _printed(repo.path, "impact", name)
-    # no line can mean the function of an event; that of a route is asked for by its path, and nobody has looked for that
-    for name, is_whole in (("close", True), ("load", False)):
-        assert ("Whole" in _told(repo.path, name, "impact")) is ("Whole" in _printed(repo.path, "impact", name)) is is_whole
+    for name in ("close", "load"):  # who asks for the route or the event can be anywhere, and nobody is missing of the others
+        for said in (_told(repo.path, name, "impact"), _printed(repo.path, "impact", name)):
+            assert "Whole" in said and ", but for who asks for a route or an event by its text: no other line" in said
 
 
 def test_who_only_may_use_it_is_in_a_whole_answer_and_counted(tmp_path: Path) -> None:

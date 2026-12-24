@@ -10,6 +10,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, NamedTuple
 
 from code_intel.mcp.code import _tree
+from pipeline.ts_components import COMPONENT_EXTENSIONS
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 
 if TYPE_CHECKING:
@@ -23,6 +24,9 @@ THROUGH_ITS_OWNER = frozenset({".go", ".rs", *_TS_EXTENSIONS})
 _MEMBER = frozenset({"field_identifier", "property_identifier", "private_property_identifier", "shorthand_property_identifier_pattern"})
 _CODE_IN_TEXT = ("interpolat", "substitution")  # code between the braces in a string, by the names of the grammars
 _FIELD = frozenset({"field_declaration", "property_signature"})  # they declare a field, and put nothing into it
+#: Where a text goes no further: a statement of its own, a docstring or ``"use strict"``, a type, the name of a module, a comparison.
+_TAKES_IT_IN = frozenset({"expression_statement", "literal_type", "import_statement", "import_spec", "comparison_operator"})
+_COMPARES = frozenset({"==", "===", "!=", "!=="})
 _USE = frozenset({"use_declaration", "import_statement", "import_declaration"})  # statements that bring in names
 _FUNCTIONS = frozenset(
     {
@@ -120,6 +124,44 @@ def _words(source: bytes, within: Node, word: bytes) -> Iterator[Node]:
         node = within.descendant_for_byte_range(m.start(), m.end())
         if node is not None and node.text == word and not _is_text(node):
             yield node
+
+
+def can_be_given(source: bytes, extension: str, begin: int, end: int, *, by_members: bool = False) -> bool:
+    """Whether these bytes stand in a text that the program can give to somebody: not in code, in a comment, in what a page only shows, in the name
+    of a module, in a type, in a text that is only compared, ``kind === "done"``. ``by_members``: the name of a member can, too, ``client.orders``.
+    Also where the grammar cannot tell, and in files without one, as those of Vue and Svelte."""
+    tree = _tree(source, extension) if extension not in COMPONENT_EXTENSIONS else None
+    node = tree.descendant_for_byte_range(begin, end) if tree is not None else None
+    text: Node | None = None
+    for around in _up(node):
+        kind = _kind(around.type)
+        if "comment" in around.type or around.type == "jsx_text":
+            return False
+        if kind is _Kind.TEXT:
+            text = around
+        elif text is None and kind is _Kind.ERROR:
+            return True
+        elif text is not None or kind is _Kind.CODE_IN_TEXT:
+            break
+    if text is None:
+        return node is None or (by_members and node.type == "property_identifier")
+    return _is_given_on(text)
+
+
+def _is_given_on(text: Node) -> bool:
+    """Whether a text is a value that goes on from where it stands."""
+    holder = text.parent
+    while holder is not None and holder.type == "parenthesized_expression":
+        text, holder = holder, holder.parent
+    if holder is None or holder.type in _TAKES_IT_IN or _word(holder.child_by_field_name("operator")) in _COMPARES:
+        return False
+    if holder.type == "switch_case":
+        return holder.child_by_field_name("value") != text
+    if holder.type == "export_statement":  # ``export { a } from "./done"``, but ``export default "done"``
+        return holder.child_by_field_name("source") != text
+    if holder.type == "arguments" and holder.parent is not None:
+        return _word(holder.parent.child_by_field_name("function")) not in ("import", "require")
+    return True
 
 
 class _Kind(Enum):

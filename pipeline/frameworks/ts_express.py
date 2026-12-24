@@ -61,6 +61,7 @@ class _FileScan:
     installs: list[tuple[str, Any, int]] = field(default_factory=list)  # (obj passed, callee expr, arg index)
     middleware: list[Any] = field(default_factory=list)  # handler expressions passed to use()
     apps: set[str] = field(default_factory=set)  # objects made by express() / Fastify() / new Hono(): served at /
+    path_texts: set[tuple[int, str, int]] = field(default_factory=set)  # the paths and prefixes with their line, and that of the call
 
 
 class ExpressPlugin(BaseFrameworkPlugin):
@@ -186,19 +187,26 @@ class ExpressPlugin(BaseFrameworkPlugin):
             return tsast.txt(expr)
         return None
 
+    @staticmethod
+    def _path(ctx: FrameworkCtx, fp: str, scan: _FileScan, line: int, written: Any) -> str | None:
+        """The path or the prefix that an argument of a router's call is; one that is written there is noted."""
+        text = tsast.unwrap(written)
+        if text is not None and tsast.string_value(text) is not None:
+            scan.path_texts.add((text.start_point[0] + 1, tsast.txt(text), line))
+        return ts_index(ctx).string(fp, written)
+
     def _read_call(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, call: tsast.Call) -> None:
-        idx = ts_index(ctx)
         method = call.method
         line = call.node.start_point[0] + 1
         obj = self._object_of(scan, call.receiver)
         if obj is not None and method in _VERBS and len(call.args) >= 2:
-            path = idx.string(fp, call.args[0])
+            path = self._path(ctx, fp, scan, line, call.args[0])
             if path is not None:
                 scan.routes[obj].append(_Route(_VERBS[method], path, call.args[-1], call.args[1:-1], line))
             return
         if obj is not None and method == "route" and call.args:
             if len(call.args) >= 2:  # Hono: app.route("/orders", orders)
-                prefix = idx.string(fp, call.args[0])
+                prefix = self._path(ctx, fp, scan, line, call.args[0])
                 if prefix is not None:
                     scan.mounts.append((obj, prefix, call.args[1], line))
             elif call.args[0].type == "object":  # Fastify: app.route({ method, url, handler })
@@ -210,12 +218,12 @@ class ExpressPlugin(BaseFrameworkPlugin):
                 base = tsast.as_call(base.receiver)
             if base is not None and base.method == "route" and len(base.args) == 1:
                 robj = self._object_of(scan, base.receiver)
-                path = idx.string(fp, base.args[0])
+                path = self._path(ctx, fp, scan, line, base.args[0]) if robj is not None else None
                 if robj is not None and path is not None and call.args:
                     scan.routes[robj].append(_Route(_VERBS[method], path, call.args[-1], call.args[:-1], line))
             return
         if obj is not None and method == "use" and call.args:
-            prefix = idx.string(fp, call.args[0])
+            prefix = self._path(ctx, fp, scan, line, call.args[0])
             rest = call.args[1:] if prefix is not None else call.args
             for arg in rest:
                 child = arg
@@ -227,7 +235,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
             return
         if obj is not None and method == "register" and call.args:  # Fastify: register(plugin, { prefix })
             opts = call.args[1] if len(call.args) > 1 else None
-            prefix = idx.string(fp, tsast.object_value(opts, "prefix")) if opts is not None else None
+            prefix = self._path(ctx, fp, scan, line, tsast.object_value(opts, "prefix")) if opts is not None else None
             scan.installs.append((obj, call.args[0], 0))
             scan.mounts.append((obj, prefix or "", ("install", call.args[0], 0), line))
             return
@@ -239,7 +247,7 @@ class ExpressPlugin(BaseFrameworkPlugin):
 
     def _fastify_route(self, ctx: FrameworkCtx, fp: str, scan: _FileScan, obj: str, opts: Any, line: int) -> None:
         idx = ts_index(ctx)
-        url = idx.string(fp, tsast.object_value(opts, "url") or tsast.object_value(opts, "path"))
+        url = self._path(ctx, fp, scan, line, tsast.object_value(opts, "url") or tsast.object_value(opts, "path"))
         handler = tsast.object_value(opts, "handler")
         mnode = tsast.object_value(opts, "method")
         methods = (
@@ -374,6 +382,16 @@ class ExpressPlugin(BaseFrameworkPlugin):
                             yield EndpointHit(
                                 r.method, path, handler.id if handler else None, fp, r.line, self.id, meta, sure=idx.is_sure(r.handler)
                             )
+
+    def path_texts(self, ctx: FrameworkCtx) -> dict[str, set[tuple[int, str]]]:
+        """But for the prefix of what is no router of the project: ``app.use("/orders", createProxyMiddleware())`` asks for the path elsewhere."""
+        scans = self._scans(ctx)
+        known = {
+            fp: {line for _, _, child, line in scan.mounts if self._child_obj(ctx, fp, scans, child) is not None}
+            for fp, scan in scans.items()
+        }
+        lines = {fp: known[fp] | {route.line for each in scan.routes.values() for route in each} for fp, scan in scans.items()}
+        return {fp: {(line, text) for line, text, call in scan.path_texts if call in lines[fp]} for fp, scan in scans.items()}
 
     def alive(self, ctx: FrameworkCtx) -> dict[str, str]:
         roots: dict[str, str] = {}

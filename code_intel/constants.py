@@ -82,6 +82,10 @@ ASKED_OF_SETTINGS = "asked_of_settings"
 LOADS = "loads"
 #: The paths of the project that the file gives to packages (pipeline/languages/ts_given.py).
 GIVEN = "given"
+#: Where the file writes the path of a route, or a prefix that it mounts routes under: the line, and the text as it stands there.
+PATH_TEXTS = "path_texts"
+#: The lines on which a TypeScript file sends a request of whose address nothing could be read: ``fetch(url)``.
+UNREAD_REQUESTS = "unread_requests"
 
 
 class EdgeType(_Stored):
