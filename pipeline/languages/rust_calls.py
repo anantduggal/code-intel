@@ -30,7 +30,7 @@ from typing import ClassVar, Literal, TypeGuard
 from code_intel.constants import EdgeType
 from code_intel.graph import in_order
 from code_intel.models import Edge
-from pipeline.languages.rust import Item, Resolved
+from pipeline.languages.rust import _EXTERN_PRELUDE, Item, Resolved
 from pipeline.source import read_source
 
 _QUERY = """
@@ -493,7 +493,7 @@ class CallTracer:
                     owner = Frame(file_id, None, module, Scope(module), [], {}, -neg_end, None)
                     self._macro_edge(mac, src, line0 + node.start_point[0] + 1, owner)
         for _end, let, fr in w.pending:
-            self.bind_let(let, src, fr, w.cache)
+            self._bind_in_block(w, root.end_byte, let, src, fr)
         for _end, fr, saved in reversed(w.scoped):
             _restore(fr, saved)
 
@@ -513,12 +513,30 @@ class CallTracer:
             still = []
             for end, let, fr in w.pending:
                 if end <= start:
-                    self.bind_let(let, src, fr, w.cache)
+                    self._bind_in_block(w, start, let, src, fr)
                 else:
                     still.append((end, let, fr))
             w.pending = still
         while w.frame is not w.base and w.frame is not None and w.frame.end <= start:
             w.frame = w.frame.parent
+
+    def _bind_in_block(self, w: _Walk, at: int, let, src: bytes, frame: Frame) -> None:
+        """Bind a `let` for a walk that stands at ``at``: its names end with the block around it (Rust Reference, `let` statements).
+        Those of a function's own block end with the frame, and those that a macro is given (`pin! { let task = run(); }`) live on."""
+        block = let.parent
+        if block.type != "block" or block.parent.type == "function_item":
+            self.bind_let(let, src, frame, w.cache)
+        elif at < block.end_byte:
+            saved: dict = {}
+            self.bind_let(let, src, frame, w.cache, saved)
+            self._until(w, block.end_byte, frame, saved)
+
+    @staticmethod
+    def _until(w: _Walk, end: int, frame: Frame, saved: dict) -> None:
+        """Undo what ``saved`` holds once the walk has passed ``end``; the scope that ends first is the last in the list."""
+        w.scoped.append((end, frame, saved))
+        if len(w.scoped) > 1 and w.scoped[-2][0] < end:
+            w.scoped.sort(key=lambda e: -e[0])
 
     def _on_capture(self, name: str, node, src: bytes, line0: int, w: _Walk, frame: Frame, on_use: dict) -> None:
         handler = on_use.get(name)
@@ -530,8 +548,7 @@ class CallTracer:
             binder = self._SCOPE_BINDERS.get(name)
             scope = binder(self, node, src, frame, w.cache) if binder is not None else None
             if scope is not None:
-                w.scoped.append((scope[0], frame, scope[1]))
-                w.scoped.sort(key=lambda e: -e[0])
+                self._until(w, scope[0], frame, scope[1])
 
     def _scope_if_let(self, node, src: bytes, frame: Frame, cache) -> tuple[int, dict] | None:
         pat, val = node.child_by_field_name("pattern"), node.child_by_field_name("value")
@@ -630,6 +647,8 @@ class CallTracer:
             return
         self.stats["macro_reparsed"] += 1
         tree = self.p._grammar.parse(synthetic)
+        if tree.root_node.has_error and (lists := self._maps_as_lists(src, tt)) is not None:
+            synthetic, tree = lists, self.p._grammar.parse(lists)
         outer = self.in_own_form, self.takes_values
         self.in_own_form = self.in_own_form or tree.root_node.has_error
         self.takes_values = self._takes_values(mac, src, name, frame)
@@ -644,6 +663,59 @@ class CallTracer:
         definition = self.graph.get_node(own.node_id)
         taken = set(_FRAGMENT.findall(definition.source or "")) if definition is not None else set()
         return "expr" in taken and taken.isdisjoint({"ty", "path", "ident", "tt"})
+
+    def _is_expression(self, text: bytes) -> bool:
+        """Whether ``text`` is one whole expression."""
+        root = self.p._grammar.parse(b"fn __ci_m(){__ci_a(" + text + b");}").root_node
+        given = root.descendant_for_byte_range(len(b"fn __ci_m(){__ci_a"), len(b"fn __ci_m(){__ci_a"))
+        return not root.has_error and given.parent.type == "arguments" and sum(not c.is_extra for c in given.parent.named_children) == 1
+
+    def _maps_as_lists(self, src: bytes, tt) -> bytes | None:
+        """A macro call whose tokens hold a map, `json!({"id": order.id(), "at": now()})`, as a call that is given its keys and values in
+        a list, byte for byte as long: `{"id": ..}` is no Rust, so its values are not read otherwise. None where there is no map."""
+        text, found = bytearray(src[tt.start_byte: tt.end_byte]), False
+        for tree in _innermost_first(tt):
+            if tree != tt and not (tree.children[0].type == "{" and _begins_an_expression(tree)):
+                continue
+            signs = self._signs_of_a_map(tree, text, tt.start_byte)
+            for sign in signs:
+                text[sign.start_byte - tt.start_byte: sign.end_byte - tt.start_byte] = b",".ljust(sign.end_byte - sign.start_byte)
+            if signs and tree != tt:
+                text[tree.start_byte - tt.start_byte], text[tree.end_byte - 1 - tt.start_byte] = b"[]"
+            found = found or bool(signs)
+        return b"fn __ci_m(){__ci_a(" + bytes(text[1:-1]) + b");}" if found else None
+
+    def _signs_of_a_map(self, tree, text: bytearray, base: int) -> list:
+        """The `:` or `=>` of each pair, where a token tree holds nothing but pairs with commas between them; else none. A value ends
+        at its first comma where it is a whole expression, else at the one where each `<` and `|` in it is closed again:
+        `parse::<Map<u8, u8>>(x)`, `|a, b| a + b`. So each token is read a few times, however long the map is."""
+        tokens = [c for c in tree.children[1:-1] if not c.is_extra]
+
+        def whole(first: int, end: int) -> bool:
+            return first < end and self._is_expression(bytes(text[tokens[first].start_byte - base: tokens[end - 1].end_byte - base]))
+
+        def end_of(first: int) -> int:
+            angles, bars, tried = 0, 0, False
+            for i in range(first, len(tokens)):
+                kind = tokens[i].type
+                angles += {"<": 1, "<<": 2, ">": -1, ">>": -2}.get(kind, 0)
+                bars += {"|": 1, "||": 2}.get(kind, 0)
+                if kind == ",":
+                    closed = angles <= 0 and bars % 2 == 0
+                    if closed or (not tried and whole(first, i)):
+                        return i
+                    tried = True
+            return len(tokens)
+
+        signs, at = [], 0
+        while at < len(tokens):
+            sign = next((i for i in range(at, len(tokens)) if tokens[i].type in (":", "=>", ",")), None)
+            if sign is None or tokens[sign].type == "," or not whole(at, sign):
+                return []
+            end = end_of(sign + 1)
+            signs.append(tokens[sign])
+            at = end + 1
+        return signs
 
     def _as_match(self, src: bytes, tt) -> bytes | None:
         """`matches!(value, pattern if guard)` as the `match` it stands for; what follows is a message's arguments. An
@@ -1732,7 +1804,7 @@ class CallTracer:
         """`collect::<T>()`, `parse::<T>()` and their kin from their turbofish; `clone()` of a known type."""
         turbofish = self.turbofish(node, src, frame)
         if turbofish is not None and name in ("collect", "into", "sum", "product"):
-            return turbofish
+            return _collect_into(turbofish, recv) if name == "collect" else turbofish
         if turbofish is not None and name in ("parse", "try_into"):
             return _ext("Result", turbofish)
         if name in ("clone", "to_owned", "clone_from") and recv.kind in ("item", "tuple"):
@@ -1811,18 +1883,13 @@ class CallTracer:
     def fill_collect(self, target: Ty, call, src: bytes, frame: Frame, cache) -> Ty:
         """``let v: io::Result<Vec<_>> = iter.collect();``: the ``_`` is the iterator's element type (unwrapped from
         Result/Option when the target collects into one)."""
-        elem = self._collected(call, src, frame, cache)
-        if elem is None or target.kind != "ext":
-            return target
-        return _collect_into(target, elem)
-
-    def _collected(self, call, src: bytes, frame: Frame, cache) -> Ty | None:
-        """The element type of the iterator that ``iter.collect()`` drains; None for any other call, or when unknown."""
-        fn = call.child_by_field_name("function")
+        fn = _callee_of(call)
         if fn is None or fn.type != "field_expression" or _t(fn.child_by_field_name("field"), src) != "collect":
-            return None
+            return target
+        if self.resolve_call(call, src, frame, cache)[0] is not None:
+            return target
         it = self.infer(fn.child_by_field_name("value"), src, frame, cache)
-        return it.arg(0) if it is not None and it.kind == "ext" and it.last in _SEQ else None
+        return _collect_into(target, it)
 
     def turbofish(self, call, src: bytes, frame: Frame) -> Ty | None:
         fn = call.child_by_field_name("function")
@@ -2083,8 +2150,8 @@ class CallTracer:
 
     def bind_closure(self, closure, hints, src: bytes, frame: Frame, saved: dict) -> None:
         params = closure.child_by_field_name("parameters")
-        for i, prm in enumerate(params.named_children if params is not None else []):
-            hint = hints[i] if hints and i < len(hints) else None
+        for i, prm in _by_place(params.children if params is not None else [], None):
+            hint = hints[i] if hints and i is not None and i < len(hints) else None
             if prm.type == "parameter":
                 pat, ty = prm.child_by_field_name("pattern"), prm.child_by_field_name("type")
                 if pat is not None:
@@ -2194,12 +2261,24 @@ def _bounding_traits(st: Ty) -> tuple | None:
     return None
 
 
-def _collect_into(target: Ty, elem: Ty) -> Ty:
-    """A std ``target`` with its missing element filled by ``elem``: ``Vec<_>``, or ``Result<Vec<_>, E>`` and
-    ``Option<Vec<_>>``, which take the Ok / Some type of an iterator of Results or Options; else ``target``."""
+def _std_type(ty: Ty) -> bool:
+    """Prelude and inferred types have a single segment. Keep the crate of an imported type, even through aliases."""
+    return ty.kind == "ext" and (len(ty.path) == 1 or (bool(ty.path) and ty.path[0] in _EXTERN_PRELUDE))
+
+
+def _collect_into(target: Ty, it: Ty | None) -> Ty:
+    """Iterator::collect<B: FromIterator<Self::Item>>. Result and Option collect the inner items
+    (core/src/iter/traits/iterator.rs, core/src/result.rs and core/src/option.rs)."""
+    # The iterator supplies collect. Its destination can live in another crate.
+    if it is None or not _std_type(it) or it.last not in _SEQ or target.kind != "ext":
+        return target
+    elem = it.arg(0)
+    if elem is None:
+        return target
     if target.last in ("Result", "Option") and target.args and target.args[0] is not None:
-        unwrapped = elem.arg(0) if elem.kind == "ext" and elem.last in ("Result", "Option") else elem
-        filled = _fill_seq(target.args[0], unwrapped)
+        if elem.kind != "ext" or elem.last != target.last:
+            return target
+        filled = _fill_seq(target.args[0], elem.arg(0))
         return Ty("ext", path=target.path, args=(filled, *target.args[1:])) if filled is not None else target
     filled = _fill_seq(target, elem)
     return filled if filled is not None else target
@@ -2208,7 +2287,7 @@ def _collect_into(target: Ty, elem: Ty) -> Ty:
 def _fill_seq(seq: Ty, elem: Ty | None) -> Ty | None:
     """``Vec<_>`` and the other sequences given ``elem`` as their element; None if ``seq`` is not one lacking it."""
     if seq.kind == "ext" and seq.last in _SEQ and seq.arg(0) is None:
-        return Ty("ext", path=seq.path, args=(elem,))
+        return Ty("ext", path=seq.path, args=(elem, *seq.args[1:]))
     return None
 
 
@@ -2229,6 +2308,22 @@ def _macro_body(src: bytes, tt, names: Collection[str]) -> bytes | None:
         return None
     brace = src[tt.start_byte:tt.start_byte + 1] == b"{"
     return (b"fn __ci_m(){" + inner + b"}") if brace else (b"fn __ci_m(){__ci_a(" + inner + b");}")
+
+
+def _innermost_first(tt) -> Iterator:
+    """The token trees in ``tt`` and itself, each behind those inside it."""
+    for child in tt.children:
+        if child.type == "token_tree":
+            yield from _innermost_first(child)
+    yield tt
+
+
+def _begins_an_expression(tree) -> bool:
+    """Whether a token tree stands where an expression begins, so that a `{` there opens no literal's fields, no `match` and no body."""
+    before = tree.prev_sibling
+    while before is not None and before.is_extra:
+        before = before.prev_sibling
+    return before is not None and before.type in ("(", "[", "{", ",", ":", "=>")
 
 
 def _is_given_to_a_macro(node, src: bytes) -> bool:
@@ -2286,7 +2381,7 @@ def _param_name(ast) -> str | None:
     return ast[1][0] if _is_path(ast) and len(ast[1]) == 1 else None
 
 
-def _by_place(parts, size: int | None) -> list[tuple[int | None, object]]:
+def _by_place(parts, size: int | None) -> list[tuple]:
     """The patterns between a tuple pattern's brackets, each with the place it stands for: `_` takes one, `..` all that are
     left (Rust Reference, tuple patterns). ``size``: how many the value has; None when that is not known."""
     kids = [c for c in parts if c.type == "_" or (c.is_named and c.type not in ("line_comment", "block_comment"))]

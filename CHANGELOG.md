@@ -92,6 +92,15 @@
   build again.
 
 ### Added
+- **`code-intel review` reads the text of your open pull request by itself.** An issue that its author names and accepts is left out, as with
+  `--description`. The text comes from the event of the GitHub run or through `gh`, wherever a review takes in the pull request's
+  commits, as the plain command on its branch does; a review of open edits alone (`code-intel review HEAD`) does not ask. What is left out
+  that way still counts for `--fail-on`. `--no-description` turns it off.
+- **Python: `callers` of a pytest fixture names the tests that use it.** A test calls each fixture that pytest runs for it: by a parameter
+  of its name, by `@pytest.mark.usefixtures` or by `request.getfixturevalue("name")`. One with `autouse=True` is called by the `conftest.py`,
+  the test file or the class that holds it. Before, a fixture had no callers. Existing graphs are rebuilt once.
+  - A name from `from module import *` is no longer taken for another one that a single function of the file imports itself. A call of it had
+    a link to that other one, given as certain.
 - **Python: who reads a field, and who sets it, to what.** Each field of a class is in the graph with its type and default, and each function
   that reads or sets it is linked, with the lines and the written values: `order.total = 4`, `order.total += 1`, `Order(4)`, `case Order(total)`.
   No type checker is needed for it.
@@ -277,6 +286,41 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a call in the value of a `json!` map has its link.** `json!({"token": tokens.access(), "date": format_date(&day)})` had none,
+  so `callers` and `impact` left the place out, and a function that is called only there could be told dead. It holds for every macro
+  that is given `key: value` or `key => value`, also with a `match`, a closure or a map as a value.
+- **The server and the explorer load a new graph once.** Now and then a running server read a graph a second time: any new time stamp of
+  the file `CURRENT` counted as a new graph, also where it named the graph that was already loaded.
+- **An edit no longer takes callers of overridden methods away.** A method that calls `super().invoke()` and `command.invoke()` has one
+  stored link to `Command.invoke`. Where the first is surer, the link did not say that the second can run a subclass's `invoke`. So
+  after any edit in the project the subclasses' methods lost this caller, until the next full build.
+- **Rust follows calls on items collected into a vector with an inferred element type.** This also
+  works for a vector inside a `Result` or `Option` when the iterator yields matching values.
+- **Python: a name that is set anew many times no longer slows the build down.** Twenty-eight steps like `if a: x = x.f()` / `else: x = x.g()` in
+  one function took a minute; now they take under a second. The work grows with the number of steps, not with all the ways through them.
+- **Two agents that ask at the same moment both get their answer.** After an edit the second one could end with `FileNotFoundError` on a
+  folder under `graphs/`: it looked into it just as the first one moved its new graph into place or cleared an old one.
+- **A `try` that returns on every way no longer counts as one that goes on in TypeScript.** After `if (cached) { x = new B(); try { return load() } catch { return } }`,
+  `x.open()` is surely a call of the class that `x` had before, for `new B()` cannot be seen there. Such a call was only a possible one of both.
+  Existing graphs are rebuilt once.
+- **No command on the docs pages and in CONTRIBUTING.md has a comment behind it, so a Mac's terminal takes it as it is written.**
+  The zsh of a Mac takes `#` for a comment in a script only: typed or pasted, it hands the words behind it to the command. 70
+  lines on 16 pages had one, behind a command or on a line of its own. Most of the commands then stop with "unexpected extra
+  arguments"; others go wrong in another way. What the comments said is in the text now, or in a table. `docs/local-embeddings.md`
+  named a command that does not exist, `code-intel update`; it is `code-intel build --incremental`.
+- **The README and the quickstart do what they say for a new user.** They begin with `uv tool install --python 3.13 ...`, which brings
+  its own Python: a new Mac has no `pip`, Homebrew's Python refuses `pip install`, and Python 3.14 is not accepted. The line that
+  added the server to Claude Code by hand registered it for the wrong folder; `code-intel setup --repo click` does it right for all
+  three agents. A command can be pasted into a Mac's terminal: what stood behind it as a comment is in the text now. Both pages show
+  a real answer and say which calls it does not hold.
+- **`code-intel callers bus.py:utc` finds the `utc` of that file,** as the tools do: `callers`, `impact` and `where` said "No symbol named
+  `bus.py:utc`". `bus.py:Cart.low` works too, and the end of a path is enough. If the file has no such name, the answer says where it is.
+- **`callers`, `impact` and `context` know the fields of a type.** `code-intel callers Cart.total` said "No symbol named `Cart.total`"; now it
+  lists who sets the field, to what, and who reads it, each with its lines. `cart.py:Cart.total` finds it too, a bare `total` where nothing
+  else has the name, and a field that the type has from a base or, in Go, from a struct that it embeds.
+- **Rust: a name from an inner block is not used after the block.** `{ let o = Key; .. } o.id()` was shown as a call on `Key`,
+  and after `if quiet { let close = 1; .. }` a later `close()` had no link, so a function that runs could be told dead. In
+  `map.retain(|_, order| order.id() > 1)` the `_` counts as a parameter, so `order` has its own type and not the key's.
 - **`code-intel dead` no longer calls the methods dead that React, Node or the browser calls on your TypeScript and JavaScript classes.**
   `componentDidCatch` of an error boundary, `componentDidMount`, `_transform` of a stream, `connectedCallback` of a custom element: nothing
   in your project calls them, so they were listed as dead, and what only they call with them. A method of a class that is built on one from

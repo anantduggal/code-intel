@@ -310,6 +310,21 @@ FILES = {
             f.await.total()
         }
 
+        pub fn collect_results(items: Vec<Result<Cart, ()>>) -> u32 {
+            let carts = items.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+            carts[0].total()
+        }
+
+        pub fn collect_plain(items: Vec<Item>) -> u32 {
+            let items = items.into_iter().collect::<Vec<_>>();
+            items[0].price()
+        }
+
+        pub fn custom_collection(source: widgets::Iter<Cart>) -> u32 {
+            let items = source.collect::<Vec<_>>();
+            items[0].total()
+        }
+
         pub fn charge<T: Priced>(thing: &T) -> u32 {
             thing.price()
         }
@@ -703,6 +718,8 @@ def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
         (f"{lib}:Cart.total:Method", f"{item}:Item.price:Method"): "receiver_method",
         (f"{calls_rs}:Ledger.first_total:Method", f"{lib}:Cart.total:Method"): "receiver_method",
         (f"{calls_rs}:Ledger.last_total:Method", f"{lib}:Cart.total:Method"): "receiver_method",
+        (f"{calls_rs}:collect_results:Function", f"{lib}:Cart.total:Method"): "receiver_method",
+        (f"{calls_rs}:collect_plain:Function", f"{item}:Item.price:Method"): "receiver_method",
         (f"{calls_rs}:handle:Function", f"{item}:Item.price:Method"): "receiver_method",
         (f"{calls_rs}:handle:Function", f"{calls_rs}:Ledger.last_total:Method"): "receiver_method",
         (f"{calls_rs}:handle:Function", f"{lib}:Cart.total:Method"): "receiver_method",  # inside a local closure
@@ -730,9 +747,59 @@ def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
     assert (f"{calls_rs}:finish:Function", f"{item}:Item.price:Method") in calls
     assert (f"{calls_rs}:finish:Function", f"{calls_rs}:Pending.price:Method") not in calls
     assert (f"{calls_rs}:once:Function", f"{calls_rs}:Pending.price:Method") in calls
+    assert not any(s == f"{calls_rs}:custom_collection:Function" for s, _ in calls)
     assert (f"{calls_rs}:handle:Function", f"{lib}:<Owner as From<u32>>.from:Method") not in calls
     assert not any(s == f"{calls_rs}:handle:Function" and t.endswith((":type_id:Method", ":total:Function"))
                    for s, t in calls)
+
+
+def test_collect_into_external_collections_and_result_aliases(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    manifest = """
+        [package]
+        name = "orders"
+        version = "0.1.0"
+        [dependencies]
+        anyhow = "1"
+        indexmap = "2"
+    """
+    lib = """
+        use anyhow::Result;
+        use indexmap::IndexSet;
+        pub struct Cart;
+        impl Cart { pub fn total(&self) -> u32 { 1 } }
+        pub fn sure(_: &str) -> Result<Cart> { Ok(Cart) }
+        pub fn imported(items: Vec<Result<Cart>>) -> u32 {
+            let v: Result<Vec<_>> = items.into_iter().collect();
+            v.unwrap()[0].total()
+        }
+        pub fn qualified(items: Vec<std::result::Result<Cart, anyhow::Error>>) -> u32 {
+            let v: anyhow::Result<Vec<_>> = items.into_iter().collect();
+            v.unwrap()[0].total()
+        }
+        pub fn mapped(names: Vec<String>) -> u32 {
+            let v: Result<Vec<_>> = names.iter().map(|n| sure(n)).collect();
+            v.unwrap()[0].total()
+        }
+        pub fn typed(names: Vec<String>) -> u32 {
+            names.iter().map(|n| sure(n)).collect::<Result<Vec<_>>>().unwrap()[0].total()
+        }
+        pub fn set(items: Vec<Cart>) -> u32 {
+            let v: IndexSet<_> = items.into_iter().collect();
+            let mut n = 0;
+            for c in v { n += c.total(); }
+            n
+        }
+    """
+    repo = _repo(tmp_path, {"Cargo.toml": manifest, "src/lib.rs": lib})
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    calls = _calls(load_graph(db.parent))
+    assert {s.split(":")[1] for s, t in calls if t.endswith(":Cart.total:Method")} == {
+        "imported", "qualified", "mapped", "typed", "set",
+    }
 
 
 def test_type_bindings_shadow_the_prelude(tmp_path: Path) -> None:
@@ -1015,6 +1082,69 @@ def test_a_block_s_value_is_its_last_expression_read_with_the_block_s_own_lets(t
         ("value_block", "Cmd.run"),
         ("value_block", "Dir.command"),
     ]
+
+
+# Each function's calls behind it. The macros are the crate's own: what `json!` or `select!` makes of the tokens is no matter, how they are written is.
+MAPS = """\
+pub struct Order; impl Order { pub fn id(&self) -> u8 { 1 } pub fn all(&self) -> u8 { 2 } }
+pub enum Kind { A, B }
+pub struct Point { pub x: u8, pub y: u8 }
+pub fn f(x: u8) -> u8 { x }
+macro_rules! json { ($($t:tt)*) => { () }; }
+macro_rules! hashmap { ($($k:expr => $v:expr),* $(,)?) => { { $( let _ = $k; let _ = $v; )* } }; }
+pub fn plain(o: &Order) { json!({"id": o.id(), "date": f(1)}) }  // Order.id f
+pub fn nested(o: &Order) { json!({"a": {"b": f(1)}, "c": [o.id()], "d": [{"e": o.all()}], "none": {}}) }  // Order.id Order.all f
+pub fn trailing(o: &Order) { json!({"id": o.id(), "yes": true, "no": null, "date": f(1),}) }  // Order.id f
+pub fn arrows(o: &Order) { hashmap!{"id" => o.id(), "date" => f(1)} }  // Order.id f
+pub fn arrows_in_brackets(o: &Order) { hashmap!("id" => o.id(), "date" => f(1)) }  // Order.id f
+pub fn generic(o: &Order) { json!({"id": o.id(), "map": raw::<Map<String, Value>>(o.all()).ok(), "date": f(1)}) }  // Order.id Order.all f
+pub fn by_match(o: &Order, k: Kind) { json!({"id": o.id(), "kind": match k { Kind::A => f(1), Kind::B => 2 }}) }  // Order.id f
+pub fn by_blocks(o: &Order, k: Kind) { json!({"id": o.id(), "kind": match k { Kind::A => { f(1) } Kind::B => { o.all() } }}) }  // Order.id Order.all f
+pub fn literal(o: &Order) { json!({"id": o.id(), "p": Point { x: f(1), y: 2 }}) }  // Order.id f
+pub fn by_if(o: &Order) { json!({"id": o.id(), "k": if o.all() > 1 { f(1) } else { 0 }}) }  // Order.id Order.all f
+pub fn closure(o: &Order) { json!({"id": o.id(), "g": |a: u8, b: u8| a + b, "date": f(1)}) }  // Order.id f
+pub fn map_in_match(o: &Order, k: Kind) { json!({"id": o.id(), "k": match k { Kind::A => json!({"x": f(1)}), Kind::B => json!(null) }}) }  // Order.id f
+pub fn block(o: &Order) { json!({"n": { let x: u8 = f(1); x }, "id": o.id()}) }  // Order.id f
+pub fn keys(o: &Order) { json!({(o.all()): f(1), KEY: o.id()}) }  // Order.id Order.all f
+pub fn paths(o: &Order) { hashmap!{Kind::A => f(1), Kind::B => o.id()} }  // Order.id f
+pub fn later(o: &Order) { json!(ctx, {"id": o.id(), "date": f(1)}) }  // Order.id f
+pub fn in_a_list(o: &Order) { json!([{"id": o.id()}, {"date": f(1)}]) }  // Order.id f
+pub fn passed_on(o: &Order) { println!("{:?}", json!({"id": o.id(), "date": f(1)})); }  // Order.id f
+pub fn unread(o: &Order) { json!({"id": o.id(), "odd": a b @ c, "date": {"d": f(1)}}) }  // Order.id f
+pub fn chosen(o: &Order) { json! { x = f(1) => o.id(), _ = o.all() => 2 } }  // Order.id Order.all f
+pub fn branches(o: &Order) { json! { Some(x) = f(1) => { o.id(); } _ = o.all() => {} } }  // Order.id Order.all f
+pub fn no_map(o: &Order) { json!(match o.id() { 1 => f(1), _ => o.all() }; 3) }  // Order.id Order.all f
+"""
+
+
+def test_a_call_in_a_map_that_a_macro_is_given_is_a_call(tmp_path: Path) -> None:
+    rustc = shutil.which("rustc")
+    if rustc:
+        (tmp_path / "judge.rs").write_text(MAPS)
+        subprocess.run([rustc, "--edition=2021", "--crate-type=lib", "--emit=metadata", "--out-dir", str(tmp_path), str(tmp_path / "judge.rs")],
+                       check=True, capture_output=True, timeout=60)
+    several = 'pub fn lines(o: &Order) { json!({\n    // who\n    "id": o.id(), /* when */ "date":\n        f(1),\n    "all": o.all()\n}) }\n'
+    graph = build_graph(tmp_path / "repo", {"Cargo.toml": '[package]\nname = "maps"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": MAPS + several})
+    expected = {m[1]: set(m[2].split()) for m in re.finditer(r"^pub fn (\w+).*// (.+)$", MAPS, re.M)}
+    calls = {(source.split(":")[1], target.split(":")[1]): edge for (source, target), edge in _calls(graph).items() if "!" not in target}
+    assert {name: {target for source, target in calls if source == name} for name in expected} == expected
+    first = MAPS.count("\n") + 1
+    lines = {target: (edge.metadata or {})["source_line"] - first for (source, target), edge in calls.items() if source == "lines"}
+    assert lines == {"Order.id": 2, "f": 3, "Order.all": 4}
+
+
+def test_a_long_map_in_a_macro_is_read_a_few_times(tmp_path: Path) -> None:
+    """Each value was tried at every comma behind it, so 200 lines took more than a minute."""
+    from pipeline.languages import rust_calls
+
+    read: list[int] = []
+    whole = rust_calls.CallTracer._is_expression
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(rust_calls.CallTracer, "_is_expression", lambda self, text: read.append(len(text)) or whole(self, text))
+        lines = "".join(f"    field_{i}: Vec<(u8, Map<u8, u8>)>, key_{i}: |a: u8, b: u8| a, less_{i}: a < b,\n" for i in range(300))
+        source = "macro_rules! t { ($($t:tt)*) => { () }; }\npub fn long() { t! {\n" + lines + "} }\n"
+        build_graph(tmp_path, {"Cargo.toml": '[package]\nname = "long"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": source})
+    assert 300 * 3 <= len(read) and sum(read) < 4 * len(source)
 
 
 @pytest.mark.parametrize("attribute, imports_all", [
@@ -1948,3 +2078,57 @@ def test_scip_typed_ranges_decode(tmp_path: Path) -> None:
     assert (first.line, first.col, first.end_line, first.end_col) == (29, 17, 29, 32)
     assert first.enclosing == (29, 0, 33, 1) and first.is_definition
     assert (second.line, second.col, second.end_line, second.end_col, second.enclosing) == (3, 4, 3, 9, None)
+
+
+BLOCKS = """\
+use std::collections::HashMap;
+#[derive(PartialEq, Eq, Hash, Default)] pub struct Key;
+impl Key { pub fn id(&self) -> u8 { 1 } }
+#[derive(Default)] pub struct Order;
+impl Order { pub fn id(&self) -> u8 { 2 } pub fn key(&self) -> Key { Key } }
+fn close() -> u8 { 3 }
+pub fn block(o: Order) -> u8 { { let o = Key; drop(o); } o.id() }  // Order.id
+pub fn inside(o: Order) -> u8 { { let o = o.key(); o.id() } }  // Order.key Key.id
+pub fn nested(o: Order) -> u8 { { let o = Key; { let o = Order; drop(o); } o.id() } }  // Key.id
+pub fn twice(o: Order) -> u8 { { let o = o.key(); let o = (o, 1); drop(o); } o.id() }  // Order.key Order.id
+pub fn same_block(o: Order) -> u8 { let o = o.key(); o.id() }  // Order.key Key.id
+pub fn condition(o: Order, k: bool) -> u8 { if k { let o = Key; drop(o); } else { let o = Key; drop(o); } o.id() }  // Order.id
+pub fn arm(o: Order, k: u8) -> u8 { match k { 0 => { let o = Key; drop(o); } _ => {} } o.id() }  // Order.id
+pub fn loops(o: Order) -> u8 { for _ in 0..1 { let o = Key; drop(o); } while o.id() > 9 { let o = Key; drop(o); } o.id() }  // Order.id
+pub fn closure(o: Order) -> u8 { let f = || { let o = Key; drop(o); }; f(); o.id() }  // Order.id
+pub fn unsafely(o: Order) -> u8 { unsafe { let o = Key; drop(o); } o.id() }  // Order.id
+pub fn or_else(o: Order, k: Option<Key>) -> u8 { { let Some(o) = k else { return 0 }; drop(o); } o.id() }  // Order.id
+pub fn value(o: Order) -> u8 { let n = { let o = Key; o.id() }; n + o.id() }  // Key.id Order.id
+pub fn in_macro(o: Order) -> u8 { println!("{}", { let o = Key; o.id() }); o.id() }  // Key.id Order.id
+pub fn function(k: bool) -> u8 { if k { let close = 1; return close; } close() }  // close
+pub fn second(mut m: HashMap<Key, Order>) { m.retain(|_, o| o.id() > 1); }  // Order.id
+pub fn second_typed() -> u8 { let f = |_, o: Order| o.id(); f(1, Order) }  // Order.id
+pub fn lives_on(k: Option<Key>) -> u8 { let o = Order; drop(o); let Some(o) = k else { return 0 }; drop(1); o.id() }  // Key.id
+pub fn two_deep(o: Order) -> u8 { { let o = Key; { let o = Order; { let o = Key; drop(o); } o.key(); } o.id(); } o.key(); 1 }  // Order.key Key.id
+pub fn awaited(o: Order) -> u8 { let f = async { let o = Key; drop(o); }; let g = async move { let o = Key; drop(o); }; drop((f, g)); o.id() }  // Order.id
+pub fn labelled(o: Order) -> u8 { let n = 'a: { let o = Key; if o.id() > 0 { break 'a 1; } 2 }; o.key(); n }  // Key.id Order.key
+pub fn constant(o: Order) -> u8 { let n = const { let o = 1; o }; o.id() + n }  // Order.id
+pub fn inner(o: Order) -> u8 { fn helper(o: Key) -> u8 { let o = o; o.id() } { let o = Key; helper(o); } o.id() }  // inner.helper Order.id
+pub fn in_a_closure(o: Order) -> u8 { let f = |o: Key| { { let o = Order; o.key(); } o.id() }; f(Key); o.key(); 1 }  // Order.key Key.id
+pub fn places(all: Vec<(Order, (u8, u8), Key)>) { all.iter().map(|(o, _, k)| (1, (o, 2), k)).for_each(|(_, (o, _), k)| { o.key(); k.id(); }); }  // Order.key Key.id
+pub trait Third { fn third(&self, _: Key, o: Order) -> u8 { o.id() } }
+pub fn to_the_end(o: Order) -> u8 { let k = o.key(); { let k = 1; drop(k); } if k.id() > 1 { let k = Order; drop(k); } k.id() }  // Order.key Key.id
+"""
+
+
+def test_a_name_ends_with_its_block_and_an_unnamed_parameter_has_its_place(tmp_path: Path) -> None:
+    rustc = shutil.which("rustc")
+    if rustc:
+        (tmp_path / "judge.rs").write_text(BLOCKS)
+        subprocess.run([rustc, "--edition=2021", "--crate-type=lib", "--emit=metadata", "--out-dir", str(tmp_path), str(tmp_path / "judge.rs")],
+                       check=True, capture_output=True, timeout=60)
+    graph = build_graph(tmp_path / "repo", {"Cargo.toml": '[package]\nname = "blocks"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": BLOCKS})
+    expected = {m[1]: set(m[2].split()) for m in re.finditer(r"^pub fn (\w+).*// (.+)$", BLOCKS, re.M)}
+    found: dict[str, set[str]] = {name: set() for name in expected}
+    calls = [(source.split(":")[1], target.split(":")[1]) for source, target in _calls(graph)]
+    for source, target in calls:
+        found.get(source, set()).add(target)
+    assert found == expected
+    assert {("inner.helper", "Key.id"), ("Third.third", "Order.id")} <= set(calls)
+    close = graph.get_node("src/lib.rs:close:Function")
+    assert close is not None and (close.metadata or {})["dead_status"] == "alive"

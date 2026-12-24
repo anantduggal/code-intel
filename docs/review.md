@@ -13,10 +13,11 @@ another language changing, a configuration change or a large edit can still requ
 memory of two builds at once. See [the snapshot decision](decisions/0087-refresh-review-snapshots.md).
 
 By default a model reviews the change: a Claude model over those facts, and code-intel checks every issue it raises, or,
-where you are logged in to Codex, a Codex model that reads the files itself ([below](#the-model-review-the-default)). `--no-model` runs the graph checks alone, offline, for CI:
+where you are logged in to Codex, a Codex model that reads the files itself ([below](#the-model-review-the-default)). `--no-model` runs the graph checks alone, offline, for CI. `main...HEAD` is
+what the PR shows; `A..B`, `A` (against the working tree) and no range at all work, too:
 
 ```
-$ code-intel review main...HEAD --no-model   # what the PR shows; also A..B, A (vs the working tree)
+$ code-intel review main...HEAD --no-model
 ✖ ERROR   broken-call               src/click/_base_utils.py:7  (confidence 0.95)
     9 call(s) of `_split_opt` no longer match its signature
     `_split_opt` takes `(opt, sep)` (was `(opt)`); 9 call site(s) would raise TypeError, 9 in files this change does not touch.
@@ -53,10 +54,14 @@ comment's report, read locally) run the checks by default; `--no-checks` turns t
 
 ## The model review (the default)
 
-**What you did on purpose.** Give the pull request's title and text, and an issue that they name and accept is left out:
+**What you did on purpose.** An issue that the title and text of your pull request name and accept is left out. If the branch has an open
+pull request, the review reads them by itself, from the event of the GitHub run or through `gh` where you are logged in, and says so. It
+does that where the pull request's last commit is part of what is reviewed, as it is with plain `code-intel review` on the branch: there is
+nothing to type. A review of your open edits alone (`code-intel review HEAD`) does not ask: they are not in the pull request yet.
+`--no-description` leaves the text alone. You can also give the text, from a file or, with `-`, from standard input:
 
 ```bash
-gh pr view 42 --json title,body --jq '.title + "\n\n" + .body' | code-intel review main...HEAD --description -
+code-intel review --description pr.md
 ```
 
 The search never sees the text, so it finds the same with and without it (only a prompt of your own shows it, if it has `{description}` in
@@ -64,9 +69,12 @@ it). Once the search is done, the model that reviewed gets the list of issues an
 words name this very consequence, and accept it? "An empty cart gives `None` from now on, which the shop wants" does. "`total` is easier
 to read now" does not, and neither does "all of this is on purpose". A yes counts only with words that stand in the text. What is left out
 is not checked by the second model. The first line says how many there are, and they are listed with their grade, their place and those
-words (`accepted` in the JSON). `--fail-on blocker`, `major` or `minor` does not count them; `error` and `warning` go by the findings of
-the checks, which no text takes away. When the call fails, every issue stays and a note says so. It is one short call more, and none
-without a description.
+words (`accepted` in the JSON). When the call fails, every issue stays and a note says so. It is one short call more, and none without a
+description.
+
+`--fail-on blocker`, `major` or `minor` does not count what is left out for a text that you gave with `--description`. What is left out
+for a text that the review found by itself still counts, and a line says so: else whoever opens a pull request could also open the gate it
+has to pass. `error` and `warning` go by the findings of the checks, which no text takes away.
 
 With no flag, a model reviews the change. Where you are logged in to Codex it is a Codex model, which reads the files
 itself and is asked once ([`--backend codex`](#choosing-the-model)). Otherwise it is a Claude model: code-intel gives it the
@@ -427,8 +435,10 @@ moves an issue itself.
 A model-free step re-places issues already stored:
 
 ```bash
-python -P -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json
+PYTHON -P -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json
 ```
+
+`PYTHON` is the one that code-intel is installed in: the `command` that `code-intel setup` writes into `.mcp.json`.
 
 The input holds objects with `path` and `line`. In a `code-intel review --format json` output, the step places
 `issues`, the review's answer. The output's `findings` (code-intel's own graph findings) and `pre_existing` stay as
@@ -470,7 +480,8 @@ Where the description comes from:
   of the range.
 - `code-intel prepush --description FILE`, or, with `--committed`, the commit messages of the branch.
 - `code-intel review --description FILE` (or `-` for stdin): these checks run where the review uses the graph, and the errors and warnings
-  stand under "The description and the change do not agree". In every review by a model the text also decides what is left out
+  stand under "The description and the change do not agree". A text that the review finds by itself is not checked. In every review by a
+  model the text also decides what is left out
   ([above](#the-model-review-the-default)).
 - Uncommitted work has no description, so plain `code-intel review` and `code-intel prepush` skip these checks.
 
@@ -522,11 +533,14 @@ reader or a harness can tell a review that had code-intel's answer from one that
 `code-intel` on the agent's PATH, and one that fails stops the skill rather than letting the review go on without it.
 
 ```bash
-export CODE_INTEL_REVIEW_RANGE=main...HEAD          # the change the skill's commands review
+export CODE_INTEL_REVIEW_RANGE=main...HEAD
 code-intel review main...HEAD --format json > review.json
-export CODE_INTEL_REVIEW_FINDINGS=review.json       # optional: code-intel's own findings, for the model to check
-code-intel review-findings --format json            # the same numbered list, for a harness
+export CODE_INTEL_REVIEW_FINDINGS=review.json
+code-intel review-findings --format json
 ```
+
+The first line names the change that the skill's commands review. The next two are optional: they give the model code-intel's own findings
+to check. The last prints the same numbered list for a harness.
 
 `code-intel setup --review` also registers the server with every tool served (`CODE_INTEL_TOOLS=all`, see
 [decision 0143](decisions/0143-setup-review-serves-the-tools-the-pack-calls.md)): the skills and agents call `why`,
@@ -544,21 +558,22 @@ Every reviewer starts from the graph facts instead of grepping:
 - `review-premortem` writes the three most likely incidents after merge;
 - `review-crosscheck` verifies every finding against the code before it is reported.
 
-```bash
-code-intel setup --review                    # install or update; files without the pack's marker are never touched
-code-intel setup --review --dry-run          # show what would change
-code-intel setup --review --remove           # remove the pack's files
-code-intel review main...HEAD --context      # the packet the reviewers read: per changed symbol, the signature
-                                             # before and after, callers (marked outside the diff), tests, the
-                                             # contracts of the functions it newly calls, hunk
-```
+| Command | What it does |
+|---|---|
+| `code-intel setup --review` | installs or updates the pack; files without the pack's marker are never touched |
+| `code-intel setup --review --dry-run` | shows what would change |
+| `code-intel setup --review --remove` | removes the pack's files |
+| `code-intel review main...HEAD --context` | prints the packet the reviewers read: per changed symbol, the signature before and after, callers (marked outside the diff), tests, the contracts of the functions it newly calls, and the hunk |
 
 `--llm` adds an older, narrower model pass to the graph checks; evaluation runs use it as one of their arms. It looks
 for what the graph cannot see, such as a wrong value, a swapped argument of the same type, or a branch that now does
 the wrong thing:
 
+With [uv](https://docs.astral.sh/uv/getting-started/installation/). `--force` replaces the installation, so name every optional part that you
+want in one command. For another installation, use the command that code-intel prints when you ask for this. Set `ANTHROPIC_API_KEY`, too.
+
 ```bash
-pip install 'code-intel[synthesis]'          # and set ANTHROPIC_API_KEY
+uv tool install --force --python 3.13 "code-intel[synthesis] @ git+https://github.com/anantduggal/code-intel"
 code-intel review main...HEAD --llm
 ```
 

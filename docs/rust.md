@@ -56,6 +56,9 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
 - **Awaiting a value** uses the output of its resolved standard `IntoFuture` or `Future` implementation.
   Awaiting an async function once yields its declared return type, even when that type can itself be awaited.
   For an async block the tail expression supplies the output. Pinning or boxing a future preserves it.
+- **Collection element types** flow from the iterator into placeholders in `collect::<Vec<_>>()` and
+  `collect::<Result<Vec<_>, _>>()`. The latter collects the success values. A type on the
+  receiving `let` works too, including `anyhow::Result<Vec<_>>` and `indexmap::IndexSet<_>`.
 - **A block's value is its last expression, read with the block's own `let`s:** so a closure such as
   `|| { let mut c = dir.command(); c.set(); c }`, or `let made = { let c = make(); c };`, gives `c`'s type to what
   calls it or reads it.

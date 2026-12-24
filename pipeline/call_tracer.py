@@ -37,7 +37,7 @@ from tree_sitter import Language, Parser, Query, QueryCursor
 from tree_sitter import Node as SyntaxNode
 
 from code_intel.constants import BUILTIN_BLOCKLIST, CONSTRUCTOR_INIT, MAY_RUN, PYTHON_EXTENSIONS, EdgeType, NodeKind
-from code_intel.graph import KnowledgeGraph, outranks
+from code_intel.graph import KnowledgeGraph, dispatched_calls, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.checker import TIER as CHECKER
 from pipeline.checker import Answers, Declaration, Span, symbol_at
@@ -61,7 +61,7 @@ from pipeline.py_declared_types import (
 from pipeline.py_declared_types import holds_class as _is_type_of
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
 from pipeline.py_field_links import FieldLinks, Fields, declared_in, given_to_fields, one_line, use_of, user_of
-from pipeline.py_fixtures import Fixtures, may_ask
+from pipeline.py_fixtures import FIXTURE, Fixtures, may_ask
 from pipeline.py_imports import (
     OWN_IMPORTS,
     ImportChoice,
@@ -174,6 +174,10 @@ def trace_calls(
     properties = _property_names(graph)
     fields = _FieldUses(graph, classes, changed_files) if answers is None else None  # a checker says it better: ``pipeline.py_fields``
     too_deep = 0
+    asking: dict[str, list[Node]] = {}  # file -> what can be a test or a fixture
+    for node in graph.iter_nodes():
+        if node.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and node.file_path.endswith(".py") and may_ask(node):
+            asking.setdefault(node.file_path, []).append(node)
     symbol = symbol_at(graph, classes._source) if answers is not None else None
     for file_node in graph.iter_nodes():
         path = file_node.file_path
@@ -191,6 +195,7 @@ def trace_calls(
         open_calls: dict[tuple[str, str | None], list[list[Any]]] = {}  # by caller and its class
         made_unless: list[list[Any]] = []
         of_several: set[tuple[Any, ...]] = set()  # the links of calls that are read in more than one way: two can say the same
+        classes.forget_steps()
         for call in _through_aliases(calls, classes):
             classes.imports.own = classes.own_imports.seen_from(call.caller_node_id)
             for edge in _links(*classes.ways.answers(functools.partial(_use_before_the_dot, call, classes))):
@@ -261,6 +266,8 @@ def trace_calls(
         if fields is not None:
             fields.done(path)
         classes.imports.own = _NONE_OF_ITS_OWN
+        for edge in classes.fixtures_of(path, asking.get(path, ())):
+            graph.add_edge(edge)
         # Even a file that lost its last call must forget its old dependencies.
         graph.set_type_sources(path, reads)
         kept = {k: v for k, v in (file_node.metadata or {}).items() if k not in (_OPEN_SELF_CALLS, _MADE_UNLESS)}
@@ -718,7 +725,7 @@ def _add_override_dispatch(
     builds the class an attribute ``m`` holds.
 
     Whole-graph and idempotent: old dispatch edges are dropped and derived again from the marked edges
-    (``dispatch_from``) and the current class hierarchy, so an override added in a file the caller's file never
+    (:func:`~code_intel.graph.dispatched_calls`) and the current class hierarchy, so an override added in a file the caller's file never
     references is picked up by an incremental build too. A resolved call of a dunder never dispatches.
     """
     graph.remove_edges(
@@ -764,7 +771,7 @@ def _add_override_dispatch(
             if override is None or override == target or key in seen_edges:
                 continue
             seen_edges.add(key)
-            extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places", "dispatch_places")}
+            extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places", "dispatch_places", "dispatched")}
             extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target)
             if len(places := meta.get("dispatch_places") or meta.get("places") or ()) > 1:  # a stored link: several calls
                 extra["places"] = [at[:2] for at in places]
@@ -776,8 +783,8 @@ def _add_override_dispatch(
         return (class_id, member) in class_method_index or any(member in (kept.get(key) or ()) for key in ("attr_types", "fields"))
 
     for edge in direct:
-        if origin := (edge.metadata or {}).get("dispatch_from"):
-            reach(edge.source_id, edge.target_id, origin, edge.metadata or {})
+        for call in dispatched_calls(edge.metadata or {}):
+            reach(edge.source_id, edge.target_id, call["dispatch_from"], dict(call))
     for file_node in graph.iter_nodes():
         for caller, target, origin, members, meta in (file_node.metadata or {}).get(_MADE_UNLESS, ()):
             if any(has_its_own(sub, member) for class_id, member in members for sub in below(class_id)):
@@ -1014,8 +1021,12 @@ class _Imports(Mapping[tuple[str, str], str]):
         ways: _Ways,
         met: Callable[[], None],
         again: Mapping[tuple[str, str], str],
+        last: frozenset[tuple[str, str]],
+        by_star: Callable[[str, str], bool],
     ) -> None:
         self._bound = bound
+        self._last = last  # of these, those that only a function's own import binds
+        self._by_star = by_star  # whether a star import of the file brings a name
         self._several = several
         self._ways = ways
         self._again = again  # the names that their module binds to something else, too, and their constants (``pipeline.parser``)
@@ -1057,8 +1068,9 @@ class _Imports(Mapping[tuple[str, str], str]):
 
     def imported(self, key: tuple[str, str]) -> str | None:
         """What the import alone binds the name to."""
-        choice = self.choice(key)
-        return self._bound.get(key) if choice is None else choice["target"]
+        if (choice := self.choice(key)) is not None:
+            return choice["target"]
+        return None if key in self._last and self._by_star(*key) else self._bound.get(key)
 
     def is_bound_again(self, key: tuple[str, str]) -> bool:
         return key in self._again
@@ -1105,11 +1117,15 @@ def _links(answers: Sequence[Edge | None], unsure: bool) -> list[Edge]:
     return [replace(edge, confidence=min(edge.confidence, MAY_RUN)) if unsure else edge for edge in found.values()]
 
 
+def _fixture_call(at: Node) -> dict[str, Any]:
+    return {"call_line": at.start_line, "resolution_tier": FIXTURE, "call_type": "fixture"}
+
+
 def class_resolver(graph: KnowledgeGraph, repo_path: Path | None) -> _ClassResolver:
     """The class resolver over ``graph``'s indexes, as call tracing builds it: heritage and type analysis name base
     classes and annotations with it too (pipeline.type_names), so all three resolve a name alike."""
-    return _ClassResolver(
-        graph, _build_import_name_index(graph), _build_same_file_index(graph), _build_class_method_index(graph), repo_path)
+    imported, last = _build_import_name_index(graph)
+    return _ClassResolver(graph, imported, _build_same_file_index(graph), _build_class_method_index(graph), repo_path, last)
 
 
 def _build_same_file_index(
@@ -1143,16 +1159,16 @@ def _build_same_file_index(
 
 def _build_import_name_index(
     graph: KnowledgeGraph,
-) -> dict[tuple[str, str], str]:
-    """Build (file_path, local_name) -> target_node_id from IMPORTS edges.
+) -> tuple[dict[tuple[str, str], str], frozenset[tuple[str, str]]]:
+    """Build (file_path, local_name) -> target_node_id from IMPORTS edges, and which of them are the last resort (below).
 
     For 'from X import Y': local_name is Y (or alias if aliased).
     For 'import X.Y.Z as W': local_name is W.
     For 'import X.Y.Z': X, X.Y and X.Y.Z, bound to their packages and the module (see ``_module_bindings``).
 
     A function's own (``deferred``) imports count in that function (``_OwnImports``). Elsewhere one is the last resort, for a name that
-    nothing else binds: Python would not find it either, unless the function declares it ``global``. Two that bind one name to different
-    targets are dropped as ambiguous.
+    nothing else binds, a star import neither (``_Imports.imported``): Python would not find it either, unless the function declares it
+    ``global``. Two that bind one name to different targets are dropped as ambiguous.
     """
     index: dict[tuple[str, str], str] = {}
     deferred: dict[tuple[str, str], str | None] = {}
@@ -1174,10 +1190,9 @@ def _build_import_name_index(
                 at = (_import_line(lines, key, edge), target)
                 if at >= bound_at.get(key, at):
                     index[key], bound_at[key] = target, at
-    for key, target in deferred.items():
-        if target is not None and not hasattr(builtins, key[1]):  # ``from rich import print`` in one function changes no other's
-            index.setdefault(key, target)
-    return index
+    # ``from rich import print`` in one function changes no other's
+    last = {k: target for k, target in deferred.items() if target is not None and k not in index and not hasattr(builtins, k[1])}
+    return index | last, frozenset(last)
 
 
 def import_edges(graph: KnowledgeGraph) -> Iterator[Edge]:
@@ -3326,13 +3341,15 @@ class _ClassResolver:
         same_file_index: dict[tuple[str, str], str],
         class_method_index: dict[tuple[str, str], str],
         repo_path: Path | None = None,
+        last_resort: frozenset[tuple[str, str]] = frozenset(),
     ) -> None:
         self.graph = graph
         self.ways = _Ways()
         self.imports = _Imports(import_name_index, {
             (n.file_path, name): found for n in graph.iter_nodes() if n.kind == NodeKind.FILE
             for name, found in ((n.metadata or {}).get("import_choices") or {}).items()}, self.ways, self._undecided, {
-            (n.file_path, n.name): n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT and (n.metadata or {}).get("imported")})
+            (n.file_path, n.name): n.id for n in graph.iter_nodes() if n.kind == NodeKind.CONSTANT and (n.metadata or {}).get("imported")},
+            last_resort, lambda path, name: self._star_source(path, name) is not None)
         self.own_imports = _OwnImports(graph)
         self.same_file = same_file_index
         self.methods = class_method_index
@@ -3353,6 +3370,8 @@ class _ClassResolver:
         self._bases_cache: dict[str, _Kept] = {}
         self._order_cache: dict[str, _Kept] = {}
         self._type_cache: dict[tuple[str, str], _Kept] = {}
+        self._steps: dict[tuple[Any, ...], _Kept] = {}  # of the chains in the file that is read now, see ``_step``
+        self._scopes: dict[int, dict[str, tuple[str, str]] | None] = {}
         self._alias_cache: dict[str, dict[str, str]] = {}
         self._module_names: dict[str, dict[str, _Alias]] = {}
         self._behind_cache: dict[str, _Kept] = {}
@@ -3881,12 +3900,27 @@ class _ClassResolver:
         given = _element_type(ret) if ret and _yields(self._defs(fixture.file_path).get(fixture.start_line or 0)) else None
         return self.class_ref(given, fixture.file_path) if given else self._returns(fixture, owner)
 
+    def fixtures_of(self, path: str, asking: Iterable[Node]) -> Iterator[Edge]:
+        """A link from each test and fixture of the file to the fixtures that pytest runs for it, and to each that runs for all tests of a
+        class, a file or a folder (``autouse=True``) one from the class, or the test file or ``conftest.py``, that holds it."""
+        for holder, fixture in self.fixtures.always.get(path, ()):
+            yield Edge(holder, fixture.id, EdgeType.CALLS, 1.0, _fixture_call(fixture))
+        for node in asking:
+            for name, always in self.fixtures.used_by(node, self._lineage, self._note):
+                found, unsure = self.ways.answers(lambda node=node, name=name: self.fixtures.found(node, name, *self._how_to_look))
+                for fixture in found:
+                    if fixture is not None:
+                        yield Edge(node.id, fixture.id, EdgeType.CALLS, 1.0 if always and not unsure else MAY_RUN, _fixture_call(node))
+
     def _fixture(self, hint: tuple[str, str]) -> Node | None:
         name, _, asking = hint[1].partition("|")
         node = self.graph.get_node(asking)
-        if node is None:
-            return None
-        return self.fixtures.given(node, name, self._lineage, lambda path, there: self.imports.get((path, there)) or self.star_member(path, there), self._note)
+        return self.fixtures.given(node, name, *self._how_to_look) if node is not None else None
+
+    @property
+    def _how_to_look(self) -> tuple[Callable[[str], list[str]], Callable[[str, str], str | None], Callable[[str], None]]:
+        """For ``Fixtures``: the classes above one, what a name is by a file's imports, and who is told of the files that were read."""
+        return self._lineage, lambda path, there: self.imports.get((path, there)) or self.star_member(path, there), self._note
 
     def _class_around(self, method: Node) -> str | None:
         around = f"{method.id.rsplit(':', 1)[0].rpartition('.')[0]}:{NodeKind.CLASS}"
@@ -3936,7 +3970,24 @@ class _ClassResolver:
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
         scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> str | None:
-        return self._chain_class(hint[0], hint[1], file_path, ctx_class, scope, depth)
+        return self._step(self._chain_class, None, hint, file_path, ctx_class, scope, depth)
+
+    def _step(
+        self, work: Callable[..., _T], pending: _T, hint: tuple[str, str], file_path: str, ctx_class: str | None,
+        scope: dict[str, tuple[str, str]] | None, depth: int,
+    ) -> _T:
+        """One step of a chain, worked out once in a scope: the step after it asks for its class and for its text, and each of these asks
+        for both of the step before. Kept, all that it may be is one question of the step after it (``_Ways``); else the choices of all
+        steps multiply."""
+        own = self.imports.own
+        self._scopes[id(scope)] = scope  # as long as its steps are kept, no other scope has its id
+        key = (work.__name__, *hint, file_path, ctx_class, id(scope), min(depth, 5), own.file_path, own.scope)  # from 5 on nothing follows a name
+        return self._worked_out(self._steps, key, pending, work, *hint, file_path, ctx_class, scope, depth)
+
+    def forget_steps(self) -> None:
+        """What is kept of the scopes of one file helps no other."""
+        self._steps.clear()
+        self._scopes.clear()
 
     def _one_of_rule(
         self, hint: tuple[str, str], file_path: str, ctx_class: str | None,
@@ -4463,7 +4514,7 @@ class _ClassResolver:
             members = _union_members(ann) if ann else []
             return self._element_text(members[0], where) if len(members) == 1 else (None, file_path)
         if how in _CHAIN_HOWS:
-            return self._chain_declared_text(how, text, file_path, ctx_class, scope, depth)
+            return self._step(self._chain_declared_text, (None, file_path), (how, text), file_path, ctx_class, scope, depth)
         if how in ("constructor", "call_attr"):
             _, fn, _ = self._callee(how, text, file_path, ctx_class, scope, depth)
             return self._return_text(fn, file_path)

@@ -4,12 +4,12 @@
 symbol, a file, a folder, or nothing for the whole repository. POINT is a ref (a tag, a branch, a sha) or a date. It
 reads local git history; nothing leaves the machine.
 
-```bash
-code-intel changes Context.invoke --since 8.0.0          # a symbol since a release
-code-intel changes src/shop --since "30 days ago"        # a folder over the last month (the default window)
-code-intel changes shop/cart.py --since 2026-11-01
-code-intel changes --since v2.1.0 --json                 # the whole repository
-```
+| Command | What changed in |
+|---|---|
+| `code-intel changes Context.invoke --since 8.0.0` | a symbol since a release |
+| `code-intel changes src/shop --since "30 days ago"` | a folder over the last month (the default window) |
+| `code-intel changes shop/cart.py --since 2026-11-01` | a file since a date |
+| `code-intel changes --since v2.1.0 --json` | the whole repository, as JSON |
 
 ## Turn it on in the MCP server
 

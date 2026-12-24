@@ -44,6 +44,8 @@ def _resolve_or_exit(adapter: Any, symbol: str, pick: int | None, as_json: bool)
 
     res = resolve(adapter, symbol, pick=pick)
     if res.node_id:
+        if res.message:
+            click.echo(res.message.rstrip(), err=True)
         return res.node_id
     if as_json:
         _emit_json({"error": res.message, "candidates": res.candidates})
