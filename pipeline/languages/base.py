@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from code_intel.graph import KnowledgeGraph
     from pipeline.checker import Answers
+    from pipeline.fingerprint import ChangedFileSet
     from pipeline.scan import ScanContext
     from pipeline.symbol_table import SymbolTable
 
@@ -48,6 +49,11 @@ class RepoCtx:
     scan: ScanContext | None = None
     answers: Answers | None = None  # what the language's checker says of the names, while its calls are traced
     said: Mapping[str, Answers] = field(default_factory=dict)  # by language, what a checker was asked before in this run: of all files
+    # In an update, for a language of which all phases run again: its source files that changed, with those of the languages it
+    # shares code with, and their part of the stored graph (one link per pair of symbols) with what they ``kept``. A phase may
+    # put nodes and links in again from there. None in a build, and when a file changed that says how all others are read.
+    changed: ChangedFileSet | None = None
+    before: KnowledgeGraph | None = None
     workspace_root: Path | None = None  # root repository, which repo-level stages read (git history, AGENTS.md)
     log: Callable[[str], None] = field(default=lambda _msg: None)
 

@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 
 _LONGEST = 400  # characters of a declaration or a value
+MEMBER_TIER = "field"  # `resolution_tier` of the links to fields, constants and package variables
 _SELECTED = {"selector_expression": ("operand", "field"), "qualified_type": ("package", "name")}
 Name = tuple[str, str, str]  # the package, the type ("" for a constant or a variable) and the name
 
@@ -126,7 +127,7 @@ class Uses:
                 "lines": lines,
                 "places": joined_places(((*at, sure) for at, sure in places.items()), below=surest),
             }
-            metadata = {**where, "language": "go", "resolution_tier": "field", **says}
+            metadata = {**where, "language": "go", "resolution_tier": MEMBER_TIER, **says}
             self.w.graph.add_edge(Edge(source_id=user, target_id=target, type=kind, confidence=surest, metadata=metadata))
 
     # -- which one is meant

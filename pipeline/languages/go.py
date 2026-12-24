@@ -24,11 +24,12 @@ carry ``metadata["generated"]`` and get no dead-code verdict.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from functools import cache, partial, reduce
 from itertools import count
@@ -58,7 +59,7 @@ from pipeline.languages.go_build import (
     programs,
     together,
 )
-from pipeline.languages.go_fields import Members, Uses
+from pipeline.languages.go_fields import MEMBER_TIER, Members, Uses
 from pipeline.languages.go_handover import Handover
 from pipeline.languages.go_modules import OtherModules, is_unlisted, module_path, oldest_go
 from pipeline.languages.go_parse import (
@@ -76,6 +77,7 @@ from pipeline.languages.go_parse import (
 )
 from pipeline.languages.go_roots import mark_roots
 from pipeline.languages.go_std import std_declarations, std_name
+from pipeline.languages.go_tables import VERSION, Ask, Compared, Tables, compared, to_follow
 from pipeline.languages.go_types import (
     ERROR,
     ERROR_METHODS,
@@ -357,6 +359,49 @@ def _module_paths(root: Path) -> Modules:
     return mods
 
 
+_TRACED = frozenset({EdgeType.CALLS, EdgeType.REFERENCES, EdgeType.USES_TYPE, EdgeType.READS, EdgeType.WRITES})
+_TIERS = frozenset({"same_file", "import_resolved", "receiver_method", MEMBER_TIER})
+
+
+def _outside_id(interface: str, method: str) -> str:
+    return f"<external>:{interface}.{method}:{NodeKind.EXTERNAL_MODULE}"
+
+
+def _links_by_file(before: KnowledgeGraph, files: Container[str]) -> dict[str, list[Edge]]:
+    """The links that following the calls of each file gave, in their order."""
+    links: dict[str, list[Edge]] = defaultdict(list)
+    for edge in before.iter_edges():
+        if edge.type in _TRACED and edge.metadata.get("language") == "go" and (path := edge.source_id.split(":", 1)[0]) in files:
+            if edge.type == EdgeType.USES_TYPE or edge.metadata.get("resolution_tier") in _TIERS:
+                links[path].append(edge)
+    return links
+
+
+def _keep_alive(graph, files: Container[str]) -> None:
+    """Dead code: what a symbol keeps alive while it is alive itself (`dead_code_refs`): each type it names, each function it hands on, and
+    those of its calls that are certain in one build only. A certain call is a use by itself, and a field, a constant or a variable
+    has no verdict."""
+    kept: dict[str, set[str]] = defaultdict(set)
+    calls: dict[tuple[str, str], Edge] = {}
+    for edge in graph.iter_edges():
+        user, target = edge.source_id, edge.target_id
+        if edge.type not in _TRACED or user == target or edge.metadata.get("language") != "go" or user.split(":", 1)[0] not in files:
+            continue
+        if edge.metadata.get("resolution_tier") == MEMBER_TIER:
+            continue
+        if edge.type != EdgeType.CALLS:
+            kept[user].add(target)
+        elif (known := calls.get((user, target))) is None or edge.confidence > known.confidence:  # the one that is stored
+            calls[user, target] = edge
+    for (user, target), edge in calls.items():
+        if edge.metadata.get("build_twin"):
+            kept[user].add(target)
+    for user, targets in kept.items():
+        if (node := graph.get_node(user)) is not None:
+            node.metadata = node.metadata or {}
+            node.metadata["dead_code_refs"] = sorted(targets)
+
+
 def last_name(n):
     """The name that `x.y.f` or `pkg.T` ends in; a plain name is it itself."""
     while n.type == "generic_type":
@@ -408,7 +453,12 @@ class GoPlugin(BaseLanguagePlugin):
         self._alias_keys: dict[str, set[str]] = defaultdict(set)  # alias -> the text of what each declaration says it is
         self.members = Members()  # of a project's own packages, see `parse`
         self._keeps_members = False
-        self._outside: dict[tuple[str, str], str | None] = {}  # see outside_method
+        self._tables: Compared | None = None  # as parse leaves them
+        self._asks: dict[str, dict[Ask, None]] = defaultdict(dict)  # path -> what its calls asked, see outside_method
+        self._brought: dict[Ask, list[str]] = {}  # the methods of the module that may run for one of these
+        self._outside: dict[str, list[str]] = {}  # the same by the node of the method, for what was asked
+        self._always: set[str] = set()  # see Tables.always
+        self.followed: list[str] = []  # the files whose calls were followed, not taken over from the last build
         # types declared in functions: (path, byte of the name) -> node id, and what the name means
         self.local_types: dict[tuple[str, int], tuple[str, GoType | None]] = {}
         self._local_type_keys: dict[tuple[str, int], str] = {}
@@ -498,6 +548,7 @@ class GoPlugin(BaseLanguagePlugin):
         self._declares.clear()
         self._tops.clear()
         self._link_methods(graph)
+        self._tables = compared(self)
         ctx.log(f"Parsed {len(self._files)} Go files, {len(self._packages)} packages")
         return graph
 
@@ -1119,19 +1170,70 @@ class GoPlugin(BaseLanguagePlugin):
 
     # -- calls -------------------------------------------------------------------------------------------------
     def trace_calls(self, graph, symtab, ctx):
+        """Follow the calls of each file; in an update only of those that go_tables.py names, and take over the links of the others."""
         self._link_implementers(graph, self._declared)
         stats: dict[str, int] = defaultdict(int)
-        for gf in self._files.values():
+        kept = self._kept(ctx)
+        follow = self._to_follow(ctx, kept) if kept is not None else self._files.keys()
+        links = _links_by_file(ctx.before, self._files) if kept is not None else {}
+        for path, gf in self._files.items():
+            if kept is not None and path not in follow:
+                for link in links.get(path, ()):
+                    graph.add_edge(replace(link, metadata=dict(link.metadata)))
+                self._asks[path] = dict.fromkeys(kept.asks.get(path, ()))
+                continue
             try:
                 source = read_source(gf.abs_path)
             except OSError:
                 continue
+            self.followed.append(path)
             tree = parse_go(self._grammar, source)
             _CallWalker(self, gf, source, graph, stats).run(tree.root_node)
+        _keep_alive(graph, self._files)
+        self._link_outside(graph)
         self._link_in_place(graph)
         mark_roots(graph, self._files.values(), self._packages, self._declared_twice)
+        self._keep(graph, ctx, kept)
+        if kept is not None:
+            ctx.log(f"Go calls: {len(self.followed)} of {len(self._files)} files followed, the links of the others taken over")
         ctx.log("Go calls: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
         return graph
+
+    def _kept(self, ctx) -> Tables | None:
+        """What the last build kept, if this is an update of it that can go by that."""
+        said = ctx.before.kept.get(self.id) if ctx.before is not None and ctx.changed is not None and not ctx.mount else None
+        if said is None or said["version"] != VERSION or any(self._found(path) != was for path, was in said["others"].items()):
+            return None
+        return Tables.of_data(said)
+
+    def _to_follow(self, ctx, kept: Tables) -> set[str]:
+        def source(gf: GoFile) -> str:
+            return read_source(gf.abs_path).decode("utf-8", errors="replace")
+
+        assert self._tables is not None
+        changed = (*ctx.changed.added, *ctx.changed.modified, *ctx.changed.removed)
+        return to_follow(self._tables, kept, changed, self._files, source, lambda ask: bool(self._brought_by(ask)))
+
+    def _keep(self, graph, ctx, kept: Tables | None) -> None:
+        """For the next update, as plain data."""
+        if self._tables is None or ctx.mount:
+            return
+        tables = self._tables.tables
+        tables.asks = {path: tuple(asks) for path, asks in self._asks.items() if asks}
+        tables.brought = frozenset(ask for asks in tables.asks.values() for ask in asks if self._brought_by(ask))
+        tables.always = frozenset(self._always)
+        asked = {*self._names_outside, *(self._read_from._asked if self._read_from is not None else ()), *(kept.others if kept is not None else ())}
+        tables.others = {path: self._found(path) for path in sorted(asked)}
+        graph.kept[self.id] = tables.as_data()
+
+    def _found(self, package: str) -> str:
+        """What there is on this machine of a package of another module: a download has its version in its name, a `vendor` folder has not."""
+        found = hashlib.blake2b(digest_size=8)
+        for file in self._others.files(package) if self._others is not None else ():
+            found.update(f"{'/'.join(file.parts[-3:])} {file.stat().st_size}".encode())
+            if "vendor" in file.parts:
+                found.update(file.read_bytes())
+        return found.hexdigest()
 
     # lookups used by the walker
     def var_type(self, ipath: str, name: str) -> GoType | None:
@@ -1474,33 +1576,47 @@ class GoPlugin(BaseLanguagePlugin):
             for fits in self.dispatch_targets(interface, name):
                 self._link_implements(graph, fits, first)
 
-    def outside_method(self, graph, recv: GoType | None, name: str) -> str | None:
+    def outside_method(self, recv: GoType | None, name: str, asker: GoFile) -> str | None:
         """The node of a method that an interface has from outside the module (`http.ResponseWriter.Write`), if a type of
-        the module has it as well: made on first use, with IMPLEMENTS from each of those."""
+        the module has it as well."""
         recv = self.unaliased(recv)
         if isinstance(recv, InterfaceOf):  # it embeds the one that has the method
+            self._always.add(asker.path)
             asked = [*(e.written for e in recv.embedded if isinstance(e, TypeRef)), *(f"{m}{a} {b}" for m, (a, b) in self.method_set(recv).items())]
-            written = f"interface{{ {'; '.join(sorted(asked))} }}"
+            node_id = _outside_id(f"interface{{ {'; '.join(sorted(asked))} }}", name)
+            if node_id not in self._outside:
+                self._outside[node_id] = self.dispatch_targets(recv, name)
         elif isinstance(recv, TypeRef):
             if not self.may_be_an_interface(recv):  # a type that embeds the interface has its methods
                 embedded = [e for e in self._embedded_in(recv) if self._has_from_outside(e, name)]
                 if len(embedded) != 1:
                     return None
                 recv = embedded[0]
-            written = recv.written
+            self._asks[asker.path][ask := (recv.pkg, recv.name, name)] = None
+            node_id = _outside_id(recv.written, name)
+            self._outside[node_id] = self._brought_by(ask)
         else:
             return None
-        at = written, name
-        if at not in self._outside:
-            reached = self.dispatch_targets(recv, name)
-            node_id = f"<external>:{written}.{name}:{NodeKind.EXTERNAL_MODULE}" if reached else None
-            self._outside[at] = node_id
-            if node_id is not None:
-                graph.add_node(Node(id=node_id, name=f"{written}.{name}", kind=NodeKind.EXTERNAL_MODULE, file_path="<external>",
+        return node_id if self._outside[node_id] else None
+
+    def _brought_by(self, ask: Ask) -> list[str]:
+        """The methods of the module that a call of one that an interface has from outside may run, whatever its type arguments."""
+        if ask not in self._brought:
+            package, interface, method = ask
+            self._brought[ask] = self.dispatch_targets(TypeRef(package, interface), method)
+        return self._brought[ask]
+
+    def _link_outside(self, graph) -> None:
+        """The node of each method from outside that a call has asked for, with IMPLEMENTS from each method that may run."""
+        for asks in self._asks.values():
+            self._outside.update((_outside_id(TypeRef(ask[0], ask[1]).written, ask[2]), self._brought_by(ask)) for ask in asks)
+        for node_id, reached in sorted(self._outside.items()):
+            if reached:
+                name = node_id.split(":", 1)[1].rpartition(":")[0]
+                graph.add_node(Node(id=node_id, name=name, kind=NodeKind.EXTERNAL_MODULE, file_path="<external>",
                                     metadata={"language": "go", "dispatches": node_id}))
-            for method in reached:
-                self._link_implements(graph, method, str(node_id))
-        return self._outside[at]
+                for method in reached:
+                    self._link_implements(graph, method, node_id)
 
     def _has_from_outside(self, t: TypeRef, name: str) -> bool:
         """Whether a type of another module can be an interface with a method of that name. One with a small first letter
@@ -1906,23 +2022,12 @@ class _CallWalker:
 
     def reference(self, user: str, target: str, tier: str, conf: float, n, **extra) -> None:
         if target != user:
-            self._refer(user, target)
             self._edge(user, target, tier, conf, n, last_name(n), kind=EdgeType.REFERENCES, **extra)
 
     def method_reference(self, user: str, method: str, conf: float, n, named=None, *, kind: EdgeType, **extra: str | bool) -> None:
         """To a method as `meant` tells it, which stands at ``named``, if the text says its name."""
         if method != user:
-            self._refer(user, method)
             self._link(user, method, "receiver_method", conf, n, named, kind=kind, **extra)
-
-    def _refer(self, user: str, target: str) -> None:
-        """Dead code: ``user`` keeps ``target`` alive while it is alive itself."""
-        node = self.graph.get_node(user)
-        if node is not None and target != user:
-            node.metadata = node.metadata or {}
-            refs = node.metadata.setdefault("dead_code_refs", [])
-            if target not in refs:
-                refs.append(target)
 
     def _type_edge(self, user: str, target: str, context: str, n) -> None:
         """One link for a user and a type, which `run` gives every place at the end: types are named so often that a link for each
@@ -1937,7 +2042,6 @@ class _CallWalker:
                 for to, confidence, twin in self._builds(target, 1.0)
             ]
             for link in links:
-                self._refer(user, link.target_id)
                 self.graph.add_edge(link)
             self.used[user, target] = links, set()
         self.used[user, target][1].add((line, column))
@@ -2461,7 +2565,7 @@ class _CallWalker:
         for found in self.p.select(recv, name, self.gf):
             node = found.node
             if node is None and outside and not found.is_field and (found.found or self.p.may_bring(found.of, name)):
-                node = self.p.outside_method(self.graph, found.of, name)
+                node = self.p.outside_method(found.of, name, self.gf)
             if node is not None:
                 likely[node] = likely.get(node, False) or found.likely
             elif found.likely:
@@ -2480,8 +2584,6 @@ class _CallWalker:
         """A link for the call or the use ``n``. ``named``: the node of the name that says what is meant; None where none stands there."""
         line, place = n.start_point[0] + 1, {"call_at": self.place(named)} if named is not None else {}
         self.stats[tier if kind == EdgeType.CALLS else "used as a value"] += 1
-        if kind == EdgeType.CALLS and "build_twin" in extra:  # in one of the builds the call is certain
-            self._refer(caller, target)
         self.graph.add_edge(Edge(source_id=caller, target_id=target, type=kind, confidence=conf,
                                  metadata={"resolution_tier": tier, "call_line": line, **place, "source_line": line, "language": "go", **extra}))
 
