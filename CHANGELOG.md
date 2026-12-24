@@ -247,6 +247,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Communities and TypeScript nodes no longer depend on one project's folder names.** A community of files below a folder
+  named `example/services` was named without it, and so missed the description in that folder's AGENTS.md. TypeScript
+  nodes below `packages/app/src` carried a `layer` (L0 to L8), of which only the search text of components and hooks
+  took a word such as `L5`; it is gone. Existing graphs are rebuilt once, by the next build or update.
 - **Python with the type checker: one that was killed takes no link away for good.** A checker that the system ended while it worked, or a full
   disk, left links out without a word or stopped the build, and they stayed away until somebody edited a Python file. Now the next command asks
   it again, also when nothing was edited.
