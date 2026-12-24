@@ -15,7 +15,6 @@ import logging
 import re
 import subprocess
 import sys
-import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -27,6 +26,7 @@ from tree_sitter import Language, Parser
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
+from code_intel.review.scratch import scratch_folder, stop_waits
 from pipeline.checker import Answers, Declaration, Span, native_program
 from pipeline.parse_cache import cached_parse
 from pipeline.repo_files import noted
@@ -95,7 +95,8 @@ def ask(root: Path, files: Iterable[str], project: Iterable[str] = ()) -> Python
     root = root.resolve()  # pyrefly names the files by their real place, also in a project that was opened through a link
     known = {*paths, *project}
     roots = search_path(sorted(known))
-    with tempfile.TemporaryDirectory(prefix="code-intel-checker-") as folder:
+    with scratch_folder() as at:  # up to 40 MB, and a build can be stopped
+        folder = str(at)
         lists = {
             "search-path": [str(root / place) for place in roots],
             "site-package-path": [folder],  # not what happens to be installed beside code-intel
@@ -115,16 +116,18 @@ def ask(root: Path, files: Iterable[str], project: Iterable[str] = ()) -> Python
         runs = []
         try:
             for report in reports:
-                runs.append(subprocess.Popen([*command, *report], cwd=root, env=environment, stdin=quiet, stdout=quiet, stderr=quiet))
+                with stop_waits():  # else one that runs and is not noted yet outlives the build
+                    runs.append(subprocess.Popen([*command, *report], cwd=root, env=environment, stdin=quiet, stdout=quiet, stderr=quiet))
             for run in runs:
                 run.wait(timeout=_SECONDS)
         except (OSError, subprocess.TimeoutExpired) as error:
             logger.warning("pyrefly gave no answer (%s); calls are resolved without it", type(error).__name__)
             return None
         finally:
-            for run in runs:
-                run.kill()
-                run.wait()
+            with stop_waits():  # another stop would leave those that are still to be ended
+                for run in runs:
+                    run.kill()
+                    run.wait()
         ends = [run.returncode for run in runs]
         if min(ends) < 0 or not names.exists() or not (calls / _INDEX_OF_CALLS).exists():  # below 0: ended from outside, by its number
             logger.warning("pyrefly gave no report (exit %s); calls are resolved without it", ends)
