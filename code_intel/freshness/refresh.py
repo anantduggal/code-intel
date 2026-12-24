@@ -51,7 +51,7 @@ from pipeline.fingerprint import (
     source_states,
 )
 from pipeline.heritage import analyze_heritage
-from pipeline.import_resolver import resolve_imports
+from pipeline.import_resolver import loaders, resolve_imports, waits_for
 from pipeline.languages import load_plugins
 from pipeline.languages.python_checker import ask_again, ask_ahead
 from pipeline.languages.ts_calls import trace_ts_calls
@@ -722,8 +722,8 @@ def _redo_own_typescript(work: SourceState, changes: _Changes, cascade: set[str]
 
 def _resolve_python_imports(work: SourceState, files: set[str], repo_path: Path, held: Iterable[str], log: Log) -> set[str]:
     """Resolve the imports of ``files`` and of each file that reads an import which now binds something else: to look up its
-    own there (``from pkg import n``, and pkg takes n from a module that is new) or to type its calls. Returns every
-    file resolved. A reader of imports that did not move has nothing new to see: what it read beyond them is a source of
+    own there (``from pkg import n``, and pkg takes n from a module that is new) or to type its calls; and of each that waits
+    for a module which one of ``files`` loads now. Returns every file resolved. A reader of imports that did not move has nothing new to see: what it read beyond them is a source of
     its own (0018). ``held``: the files git holds."""
     before: dict[str, str | None] = {}
     readers = files
@@ -732,7 +732,8 @@ def _resolve_python_imports(work: SourceState, files: set[str], repo_path: Path,
         work.graph = resolve_imports(work.graph, work.symbols, repo_path, changed_files=files, files=held)
         after = work.graph.import_digests(files)
         moved = {f for f in files if before[f] is None or before[f] != after[f]}
-        readers = (work.graph.files_importing_through(moved) | work.graph.files_typed_by(moved)) - files
+        loaded = {waits_for(module) for module in loaders(work.graph, files)}  # a file asked for it when nothing loaded it yet
+        readers = (work.graph.files_importing_through(moved) | work.graph.files_typed_by(moved | loaded)) - files
         if not readers:
             return files
         log(f"Cascade: {len(readers)} more files read an import that moved")

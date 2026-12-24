@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import sys
-from collections.abc import Generator, Iterable, Iterator
+from collections.abc import Collection, Generator, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -748,6 +748,30 @@ def _file_to_module(file_path: str) -> str:
     if p.endswith("/__init__"):
         p = p.removesuffix("/__init__")
     return p.replace("/", ".")
+
+
+def loaders(graph: KnowledgeGraph, files: Collection[str] | None = None) -> dict[str, str]:
+    """Each module that an import of the repository loads (of ``files``, when given) -> one file that does it, always the same one. With
+    ``shop.auth.keys`` Python loads ``shop`` and ``shop.auth``, too."""
+    found: dict[str, str] = {}
+    for edge in graph.get_edges(EdgeType.IMPORTS):
+        reader, module = edge.source_id.rsplit(":", 2)[0], graph.get_node(edge.target_id)
+        if module is None or not module.file_path.endswith(".py") or (files is not None and reader not in files):
+            continue
+        folder = module.file_path.rpartition("/")[0]
+        above = [f"{folder}/__init__.py"] if folder else []
+        while "/" in folder:
+            folder = folder.rpartition("/")[0]
+            above.append(f"{folder}/__init__.py")
+        for path in (module.file_path, *above):
+            if reader != path:  # a module that names itself is loaded already
+                found[path] = min(reader, found.get(path, reader))
+    return found
+
+
+def waits_for(module: str) -> str:
+    """What a file reads that asks whether anything loads ``module``, while nothing does: no path, so that only the first loader answers."""
+    return f"{module} (not loaded)"
 
 
 def _resolve_module_path(
