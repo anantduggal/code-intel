@@ -21,6 +21,14 @@ all of them when there are several, and `metadata.built` those that build a valu
 `schema_for!(Twig)`, has no link. Nor has a place in a macro that stands outside a function (`thread_local! { .. }`). In the body of a
 `macro_rules!` the macro is the user, and the name is looked up where the macro is used; where nobody uses it, the link is possible only.
 
+**Fields.** Each named, tuple and variant field is a node (`src/lib.rs:Order.paid:Field`, `State.Open.since`, `Pair.0`) that names its type in
+`metadata.owner`. A function has a `READS` or `WRITES` link to a field, with its `lines` and, where it sets the field, `values`. Whose field
+`x.paid` is, the type of `x` says: where the plug-in cannot tell the type, there is no link. What is put into an entry of a field
+(`x.lines[0] = line`) is put into the field. Possible writes are `&mut x.paid`, `ref mut` in a pattern and `*x.count = 1`. A literal that is
+given to a macro which may take it for a pattern (`case![Open { since }]`) is a possible read and a possible write. A name that a pattern
+gives to a field sets it, too: `Open { since } => *since += 1`. `callers` and `impact` of `Order.paid` answer with who sets and who reads it, and
+where the type has a method of that name, with the callers of the method as well. Search and dead code leave fields out.
+
 ## How the crate and module structure is found
 
 - **Crates come from `Cargo.toml`.** That covers workspace members, the lib, bins (`src/main.rs`, `src/bin/*`,

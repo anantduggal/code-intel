@@ -32,6 +32,18 @@ from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import in_order
 from code_intel.models import Edge
 from pipeline.languages.rust import _EXTERN_PRELUDE, Item, Module, Resolved, Use
+from pipeline.languages.rust_fields import (
+    FieldLinks,
+    arguments,
+    assignment,
+    initializers,
+    is_given,
+    is_lent,
+    is_pattern,
+    matched,
+    name_it_gives,
+    names_a_value,
+)
 from pipeline.languages.rust_unplaced import UnplacedCall, calls_in_tokens, methods_they_may_mean
 from pipeline.source import read_source
 
@@ -64,6 +76,10 @@ _QUERY = """
 (tuple_struct_pattern type: (_) @apart)
 (_pattern/identifier) @apart
 (_pattern/scoped_identifier) @apart
+(unary_expression (identifier) @through)
+(index_expression . (identifier) @through)
+(field_expression value: (identifier) @through)
+(field_expression) @field
 """
 # "matches!(expression, pattern)", with a guard, and for the last two a message (std and core documentation)
 _TAKES_A_PATTERN = frozenset({"matches", "assert_matches", "debug_assert_matches"})
@@ -72,6 +88,8 @@ _TAKES_VALUES = frozenset({"assert", "assert_eq", "assert_ne", "dbg", "debug_ass
                            "format_args", "panic", "print", "println", "todo", "unimplemented", "unreachable", "vec", "write", "writeln"})
 _FRAGMENT = re.compile(r"\$\w+\s*:\s*(\w+)")
 _WORD = re.compile(rb"[A-Za-z_]\w*")
+_POINTS_ELSEWHERE = re.compile(r"[&*]|(?:\w+::)*(?:Box|Rc|Arc|Cow|RefMut|MutexGuard|RwLockWriteGuard)\s*<")  # what stands behind such a field is not in it
+_MEMBER = re.compile(rb"[\w)\]?]\s*\.\s*(\w+)")
 _TURBOFISH = re.compile(r"\s*(?:::\s*)?<.*>", re.DOTALL)
 
 # smart pointers and guards: method calls and fields go through to the first type argument
@@ -419,14 +437,21 @@ class Scope:
         self.uses = () if uses is None else uses  # the `use`s in force: the frame's own list, which `Frame.enter` changes
 
 
+class _Part(NamedTuple):
+    owner: Item
+    field: str  # as its node names it: `total`, `Open.since`
+    type: str  # as it is written
+
+
 class Frame:
     """One caller body being walked: its env of typed bindings and its scope."""
 
-    __slots__ = ("caller", "end", "env", "item", "locals", "module", "outer", "own", "parent", "scope", "uses")
+    __slots__ = ("caller", "end", "env", "item", "locals", "module", "outer", "own", "parent", "parts", "scope", "uses")
 
     def __init__(self, caller, item, module, scope, uses, locals_, end, parent) -> None:
         self.caller, self.item, self.module, self.scope = caller, item, module, scope
         self.env: dict[str, Ty | None] = {}
+        self.parts: dict[str, tuple[_Part, ...]] = {}  # a name that a pattern gives to a field -> that field: `*name = 1` sets it
         self.uses, self.locals, self.end, self.parent = uses, locals_, end, parent
         self.own: list[Use] = []  # every `use` in the body
         self.outer: list[Use] = []  # those in force where the function stands in another one
@@ -476,6 +501,7 @@ class CallTracer:
         self.in_a_likely = False  # a value whose type is only likely is taken apart: so are the types of its parts
         self.on_a_likely = False  # a type that is only likely has been read for the expression that is inferred
         self.in_own_form = False  # in the tokens of a macro call that are no Rust expressions: a bare name there can be anything
+        self.in_macro = False
         self.takes_values = False  # the macro call that is read takes expressions, so a struct's name in it is a value
         # the names that can stand for a type where a value is built or matched: its own, a variant's, and those that a `use` gives them
         self.type_names = {"Self"}
@@ -483,6 +509,8 @@ class CallTracer:
             if item.kind in ("struct", "union", "enum", "alias"):
                 self.type_names |= {item.name, *item.variants}
         self.type_names |= {use.name for use in st.uses if use.path and use.path[-1] in self.type_names}
+        self.field_names = {name for item in st.items.values() for fields in (item.fields, *item.variants.values()) for name in fields}
+        self.fields = FieldLinks(graph)
         self.type_uses: dict[tuple[str, str], tuple[set[int], set[int]]] = {}  # (user, type) -> its lines, those that build
         self.possible_types: set[tuple[str, str]] = set()  # (user, type) that is no more than possible
         self.body_types: dict[str, list[_BodyType]] = defaultdict(list)  # a macro -> the types that its rules' bodies name
@@ -510,13 +538,15 @@ class CallTracer:
             self.walk(tree.root_node, src, 0, spans, None)
         self._link_body_types()
         self._link_type_uses()
+        self.stats["field_links"] = self.fields.publish()
 
     def walk(self, root, src: bytes, line0: int, spans, frame: Frame | None) -> None:
         """Each call, macro and reference of a file, in source order, resolved in the frame of the function holding
         it, with the bindings in scope there: a `let` once its initializer has been walked; an `if let`, `for`, match
         arm or closure binding until its end."""
         w = _Walk(frame)
-        on_use = {"call": self.on_call, "macro": self.on_macro, "ref": self.on_ref, "made": self.on_made, "apart": self.on_apart}  # events that bind nothing
+        on_use = {"call": self.on_call, "macro": self.on_macro, "ref": self.on_ref, "made": self.on_made, "apart": self.on_apart,
+                  "field": self.on_field, "through": self.on_name_of_a_field}  # events that bind nothing
         for start, neg_end, name, node in self._captures_in_order(root):
             self._settle(w, start, src)
             if spans is not None and w.frame is not None:
@@ -746,7 +776,7 @@ class CallTracer:
         name = _t(mac, src).rsplit("::", 1)[-1].strip() if mac is not None else ""
         if name in self.table_macros:  # rows like `byte_plus: ("+1b", ..)` are data: re-parsed they read as calls
             return
-        synthetic = (self._as_match(src, tt) if name in _TAKES_A_PATTERN else None) or _macro_body(src, tt, self.type_names)
+        synthetic = (self._as_match(src, tt) if name in _TAKES_A_PATTERN else None) or _macro_body(src, tt, self.type_names, self.field_names)
         if synthetic is None:
             return
         self.stats["macro_reparsed"] += 1
@@ -754,11 +784,12 @@ class CallTracer:
         if tree.root_node.has_error and (lists := self._maps_as_lists(src, tt)) is not None:
             synthetic, tree = lists, self.p._grammar.parse(lists)
         self.macro_calls[id(synthetic)] = self.macro_calls.get(id(src), (node.start_byte, None))[0], synthetic
-        outer = self.in_own_form, self.takes_values
+        outer = self.in_own_form, self.takes_values, self.in_macro
+        self.in_macro = True
         self.in_own_form = self.in_own_form or tree.root_node.has_error
         self.takes_values = self._takes_values(mac, src, name, frame)
         self.walk(tree.root_node, synthetic, line0 + tt.start_point[0], None, frame)
-        self.in_own_form, self.takes_values = outer
+        self.in_own_form, self.takes_values, self.in_macro = outer
 
     def _takes_values(self, mac, src: bytes, name: str, frame: Frame) -> bool:
         """Whether a macro reads its arguments as expressions: by the fragments of its own rules, else as one of std's."""
@@ -767,7 +798,7 @@ class CallTracer:
             return name in _TAKES_VALUES
         definition = self.graph.get_node(own.node_id)
         taken = set(_FRAGMENT.findall(definition.source or "")) if definition is not None else set()
-        return "expr" in taken and taken.isdisjoint({"ty", "path", "ident", "tt"})
+        return "expr" in taken and taken.isdisjoint({"ty", "path", "ident", "tt", "pat", "pat_param"})
 
     def _is_expression(self, text: bytes) -> bool:
         """Whether ``text`` is one whole expression."""
@@ -872,7 +903,7 @@ class CallTracer:
     def on_made(self, node, src: bytes, line0: int, frame: Frame, _cache) -> None:
         """A type where a value of it is built: `Twig { .. }`, `Leaf(1)`, `.map(Leaf)`, `Bud`, `Kind::Named { .. }`.
         Left of a `=` it takes one apart: `Leaf(a) = leaf`."""
-        self._use_type(node, src, line0, frame, built=not _is_assigned(node))
+        self._use_type(node, src, line0, frame, built=assignment(node) is None and not (self.in_macro and not self.takes_values and is_pattern(node)))
 
     def on_apart(self, node, src: bytes, line0: int, frame: Frame, _cache) -> None:
         """A type in a pattern, which takes a value of it apart: `let Twig { x } = t`, `Kind::Other => ..`."""
@@ -895,20 +926,25 @@ class CallTracer:
             if segs[0] != "Self":
                 self.body_types[frame.caller].append(named)
             return
-        self._link_type(frame.caller, named, frame, sure=True)
+        linked = self._link_type(frame.caller, named, frame, sure=True)
+        if linked is not None:
+            item, variant, types = linked
+            self._use_members(node, src, line0, frame, types, item.variants.get(variant, {}) if variant else item.fields, f"{variant}." if variant else "", built=built)
 
-    def _link_type(self, user: str, named: _BodyType, frame: Frame, *, sure: bool) -> None:
-        item = self._type_of_value(named.segs, frame, fields=named.fields)
+    def _link_type(self, user: str, named: _BodyType, frame: Frame, *, sure: bool) -> tuple[Item, str, list[str]] | None:
+        """Link a type to who names it. Gives the type, the variant where one is named, and the nodes of the type."""
+        item, variant = self._type_of_value(named.segs, frame, fields=named.fields)
         if item is None or (item.kind != "enum" and named.no_struct):
-            return
-        for target in self.twins.get(id(item), (item,)):
-            if target.node_id:
-                lines, building = self.type_uses.setdefault((user, target.node_id), (set(), set()))
-                lines.add(named.line)
-                if named.built:
-                    building.add(named.line)
-                if not sure:
-                    self.possible_types.add((user, target.node_id))
+            return None
+        types = [target.node_id for target in self.twins.get(id(item), (item,)) if target.node_id]
+        for target in types:
+            lines, building = self.type_uses.setdefault((user, target), (set(), set()))
+            lines.add(named.line)
+            if named.built:
+                building.add(named.line)
+            if not sure:
+                self.possible_types.add((user, target))
+        return item, variant, types
 
     def _users_of(self, macro: str) -> list[Frame]:
         """Where a macro is used; where another macro uses it, that one's users count."""
@@ -932,27 +968,123 @@ class CallTracer:
                 for frame in [own] if rooted or not users else users:
                     self._link_type(macro, named, frame, sure=rooted or bool(users))
 
-    def _type_of_value(self, segs: list[str], frame: Frame, *, fields: bool):
-        """The struct, or the enum of the variant, that a path names where a value is built or matched: with its named
+
+    def _use_members(self, node, src: bytes, line0: int, frame: Frame, types: list[str], fields: dict[str, str], inside: str, *, built: bool) -> None:
+        """The fields set where ``node`` names a type or a variant to build a value of it, and read where it does in a pattern. Where a
+        macro decides which of the two it is (`given!(Line { price })`), each is possible."""
+        whole = node.parent
+        given = built and self.in_macro and not self.takes_values and is_given(node)
+
+        def use(name: str, at, value: str | None = None, *, possible: bool = given) -> None:
+            line = line0 + at.start_point[0] + 1
+            self.fields.add(frame.caller, types, inside + name, line, value=value, possible=possible)
+            if given:
+                self.fields.add(frame.caller, types, inside + name, line, possible=True)
+
+        if whole.type == "struct_expression":
+            for name, value in initializers(whole):
+                part = name.parent
+                if built and part is not None and not part.has_error:  # `#name` in `quote!` is no Rust value
+                    use(_t(name, src), name, _t(value, src))
+                elif not built and _t(value, src) != "_":
+                    use(_t(name, src), name)
+        elif whole.type == "struct_pattern":
+            for name, part in matched(whole):
+                use(_t(name, src), name)
+                if is_lent(part):
+                    use(_t(name, src), name, _t(part, src), possible=True)
+        elif whole.type == "tuple_struct_pattern" and whole.child_by_field_name("type") == node:
+            for i, part in _by_place([c for c in whole.children if c != node], len(fields)):
+                use(str(i), part)
+                if is_lent(part):
+                    use(str(i), part, _t(part, src), possible=True)
+        elif whole.type == "call_expression" and whole.child_by_field_name("function") == node:
+            parts = _by_place(whole.child_by_field_name("arguments").children, len(fields)) if given or not built else enumerate(arguments(whole))
+            for i, value in parts:
+                use(str(i), value, _t(value, src) if built else None)
+        elif "0" in fields and "pattern" not in whole.type and not given:  # `.map(Fee)`: whoever calls it sets them
+            for name in fields:
+                use(name, node, _t(node, src))
+
+    def on_field(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
+        """`x.paid`: read, or set where an assignment has it on its left. Whose field it is, the type of ``x`` says."""
+        field = node.child_by_field_name("field")
+        if self.ref_only or field is None or _t(field, src) not in self.field_names or (not self.takes_values and names_a_value(node)) or (
+                node.parent.type == "call_expression" and node.parent.child_by_field_name("function") == node):
+            return
+        name, line = _t(field, src), line0 + field.start_point[0] + 1
+        value = self.infer(node.child_by_field_name("value"), src, frame, cache)
+        owner, likely = self.field_owner(value, name), value is not None and value.likely
+        if owner is None or owner.item is None:
+            return
+        types = [target.node_id for target in self.twins.get(id(owner.item), (owner.item,)) if target.node_id]
+        place, behind = self._changed_with(node, src, frame, cache)
+        setting, lent = assignment(place), place.parent
+        while lent.type == "parenthesized_expression":
+            lent = lent.parent
+        if setting is not None:
+            self.fields.add(frame.caller, types, name, line, value=_t(setting.child_by_field_name("right"), src), possible=behind or likely)
+        elif lent.type == "reference_expression" and any(c.type == "mutable_specifier" for c in lent.children):
+            self.fields.add(frame.caller, types, name, line, value=_t(lent, src), possible=True)
+        if setting is None or place != node or setting.type == "compound_assignment_expr":
+            self.fields.add(frame.caller, types, name, line, possible=likely)
+
+    def on_name_of_a_field(self, node, src: bytes, line0: int, frame: Frame, cache) -> None:
+        """`*count += 1` and `lines[0] = line`, where a pattern gave the name to a field: they set the field. The pattern has read it."""
+        parts = frame.parts.get(_t(node, src), ())
+        if not parts or self.ref_only:
+            return
+        place, _behind = self._changed_with(node, src, frame, cache)
+        setting, lent = assignment(place), place.parent
+        while lent.type == "parenthesized_expression":
+            lent = lent.parent
+        if place == node or (setting is None and not (lent.type == "reference_expression" and any(c.type == "mutable_specifier" for c in lent.children))):
+            return
+        for part in parts:
+            types = [target.node_id for target in self.twins.get(id(part.owner), (part.owner,)) if target.node_id]
+            value = lent if setting is None else setting.child_by_field_name("right")
+            possible = setting is None or _POINTS_ELSEWHERE.match(part.type) is not None
+            self.fields.add(frame.caller, types, part.field, line0 + node.start_point[0] + 1, value=_t(value, src), possible=possible)
+
+    def _changed_with(self, node, src: bytes, frame: Frame, cache) -> tuple:
+        """The largest place in the field ``node`` that its value holds, so that who sets it sets the field: `x.all[0]`, `x.pair.0`. And
+        whether it lies behind a `*`: then it may be another's."""
+        behind = False
+        while True:
+            up = node.parent
+            while up.type == "parenthesized_expression" and up.parent.type in ("index_expression", "field_expression", "unary_expression"):
+                node, up = up, up.parent
+            if up.type == "unary_expression" and up.children[0].type == "*":
+                behind = True
+            elif up.type == "field_expression":
+                place = _t(up.child_by_field_name("field"), src)
+                held = self.infer(node, src, frame, cache) if place.isdigit() else None
+                if held is None or held.kind != "tuple":
+                    return node, behind
+            elif not (up.type == "index_expression" and up.named_children[0] == node):
+                return node, behind
+            node = up
+
+    def _type_of_value(self, segs: list[str], frame: Frame, *, fields: bool) -> tuple:
+        """The struct, or the enum and its variant, that a path names where a value is built or matched: with its named
         ``fields`` it is looked up as a type, so through an alias too, else as a value (Rust Reference, namespaces)."""
         if fields or segs == ["Self"]:
             ty = frame.scope.self_ty if segs == ["Self"] else self.ty_path(segs, frame.scope)
             if ty is not None and ty.kind == "item" and ty.item is not None and ty.item.kind in ("struct", "union"):
-                return ty.item
+                return ty.item, None
         if len(segs) > 1:
             enum = _enum_with_variant(self.ty_path(segs[:-1], frame.scope), segs[-1])
             if enum is not None:
-                return enum
+                return enum, segs[-1]
             target = self._walk_use(segs[0], segs, frame) or self.res.resolve(frame.module, tuple(segs), ns="value")
         else:
             target = self.value_target(segs[0], frame)
-        if target is None or target[0] not in ("item", "variant"):
-            return None
-        item = target[1]
-        if target[0] == "variant":
-            return item
-        # a struct with named fields is no value: the name is a variable's
-        return item if item.kind == "struct" and not fields and (not item.fields or "0" in item.fields) else None
+        match target:
+            case ("variant", enum, variant):
+                return enum, variant
+            case ("item", item) if item.kind == "struct" and not fields and (not item.fields or "0" in item.fields):
+                return item, None  # one with named fields is no value: the name is a variable's
+        return None, None
 
     def _link_type_uses(self) -> None:
         """One USES_TYPE link for a user and a type, with all its lines, and in ``built`` those that build a value."""
@@ -1471,25 +1603,27 @@ class CallTracer:
             return {}
         return {name: arg for name, arg in zip(ty.item.generics, ty.args) if arg is not None}
 
-    def field(self, ty: Ty | None, name: str, depth: int = 0) -> Ty | None:
-        """The type of field ``name`` of a value of type ``ty``: a tuple's numbered element, a workspace type's field,
-        or a smart pointer's pointee's."""
+    def field(self, ty: Ty | None, name: str) -> Ty | None:
+        """The type of field ``name`` of a value of type ``ty``: a tuple's numbered element, or a workspace type's field."""
+        owner = self.field_owner(ty, name)
+        if owner is None or owner.item is None:
+            return owner.arg(int(name)) if owner is not None else None
+        return self.ty_text(owner.item.fields[name], Scope(owner.item.module, owner.item.generics, owner, self.subst_of(owner)))
+
+    def field_owner(self, ty: Ty | None, name: str, depth: int = 0) -> Ty | None:
+        """The type that has field ``name`` in `x.name`, ``ty`` being the type of x: its own, else what its ``Deref`` or a smart
+        pointer leads to."""
         if ty is None or depth > 4:
             return None
         if ty.kind == "tuple" and name.isdigit():
-            return ty.arg(int(name))
+            return ty
         if ty.kind == "item" and ty.item is not None:
-            return self._item_field(ty, ty.item, name, depth)
+            if name in ty.item.fields:
+                return ty
+            return self.field_owner(self.deref_target(ty), name, depth + 1) if ty.item.deref is not None else None
         if ty.kind == "ext" and ty.last in _DEREF and ty.args:
-            return self.field(ty.args[0], name, depth + 1)
+            return self.field_owner(ty.args[0], name, depth + 1)
         return None
-
-    def _item_field(self, ty: Ty, it, name: str, depth: int) -> Ty | None:
-        """A workspace type's field: its own, else its ``Deref`` target's."""
-        text = it.fields.get(name)
-        if text is not None:
-            return self.ty_text(text, Scope(it.module, it.generics, ty, self.subst_of(ty)))
-        return self.field(self.deref_target(ty), name, depth + 1) if it.deref is not None else None
 
     def deref_target(self, ty: Ty) -> Ty | None:
         module, text = ty.item.deref
@@ -2200,6 +2334,7 @@ class CallTracer:
         for i, c in _by_place([c for c in pat.children if c != head], len(fields) if fields else None):
             text = fields.get(str(i)) if fields else None
             self.bind(c, self.member_ty(text, owner), src, frame, depth + 1, saved)
+            self._name_a_field(c, owner, name, str(i), text, src, frame)
 
     def _bind_wrapped(self, kids, inner: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
         """`Some(x)`: x is the wrapped type; of several sub-patterns, none is typed."""
@@ -2217,14 +2352,17 @@ class CallTracer:
     def _bind_either(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
         """`A(x) | B(x)`: each side binds the same names with the same types (rustc, E0408 and E0308), so the first that gives a type counts."""
         found: dict[str, Ty | None] = {}
+        parts: dict[str, tuple[_Part, ...]] = {}
         for side in pat.named_children:
             before: dict = {}
             self.bind(side, ty, src, frame, depth + 1, before)
             for name in before:
                 found[name] = found.get(name) or frame.env.get(name)
+                parts[name] = (*parts.get(name, ()), *frame.parts.get(name, ()))
             _restore(frame, before)
         for name, its in found.items():
             self.set(frame, name, its, saved)
+            frame.parts[name] = parts[name]
 
     def _bind_captured(self, pat, ty: Ty | None, src: bytes, frame: Frame, depth: int, saved: dict | None) -> None:
         """`x @ pattern`: x is the whole value; the pattern's names are untyped."""
@@ -2249,6 +2387,16 @@ class CallTracer:
                 self.bind(sub, fty, src, frame, depth + 1, saved)
             elif name is not None:
                 self.set(frame, _t(name, src), fty, saved)
+            if name is not None and head is not None:
+                key = _t(name, src)
+                self._name_a_field(sub or fp, owner, _t(head, src).rsplit("::", 1)[-1].strip(), key, fields.get(key) if fields else None, src, frame)
+
+    def _name_a_field(self, pattern, owner: Ty | None, head: str, key: str, text: str | None, src: bytes, frame: Frame) -> None:
+        """Keep which field a name in a pattern stands for: matched through a `&mut`, the name is one (Rust Reference, binding modes)."""
+        name = name_it_gives(pattern)
+        if name is not None and text and owner is not None and owner.item is not None:
+            inside = "" if owner.item.kind in ("struct", "union") else f"{head}."
+            frame.parts[_t(name, src)] = (_Part(owner.item, inside + key, text),)
 
     def _bind_untyped(self, pat, src: bytes, frame: Frame, saved: dict | None) -> None:
         stack = list(pat.named_children)
@@ -2274,7 +2422,8 @@ class CallTracer:
 
     def set(self, frame: Frame, name: str, ty, saved: dict | None) -> None:
         if saved is not None and name not in saved:
-            saved[name] = frame.env.get(name, _MISSING)
+            saved[name] = frame.env.get(name, _MISSING), frame.parts.get(name)
+        frame.parts.pop(name, None)
         frame.env[name] = ty.as_likely() if self.in_a_likely and ty is not None else ty
 
     def pattern_fields(self, head, ty: Ty | None, src: bytes, frame: Frame) -> tuple[dict | None, Ty | None]:
@@ -2510,11 +2659,12 @@ def _impl_params(ast, args: tuple) -> dict:
     return {name: arg for name, arg in pairs if name is not None and arg is not None}
 
 
-def _macro_body(src: bytes, tt, names: Collection[str]) -> bytes | None:
+def _macro_body(src: bytes, tt, names: Collection[str], members: Collection[str]) -> bytes | None:
     """A macro call's token tree as a function to parse: ``m! { .. }`` as statements, ``m!(..)`` and ``m![..]`` as
-    a call's arguments; None when it holds no call and none of the ``names``."""
+    a call's arguments; None when it holds no call, none of the ``names`` and no field with a name of ``members``."""
     inner = src[tt.start_byte + 1: tt.end_byte - 1]
-    if b"(" not in inner and not any(word.decode() in names for word in _WORD.findall(inner)):
+    if b"(" not in inner and not any(word.decode() in names for word in _WORD.findall(inner)) and not any(
+            word.decode(errors="replace") in members for word in _MEMBER.findall(inner)):
         return None
     brace = src[tt.start_byte:tt.start_byte + 1] == b"{"
     return (b"fn __ci_m(){" + inner + b"}") if brace else (b"fn __ci_m(){__ci_a(" + inner + b");}")
@@ -2544,18 +2694,6 @@ def _is_given_to_a_macro(node, src: bytes) -> bool:
     if up.type == "arguments":
         return _t(up.parent.child_by_field_name("function"), src) == "__ci_a"
     return up.type == "block" and up.parent.type == "function_item" and _t(up.parent.child_by_field_name("name"), src) == "__ci_m"
-
-
-# what a pattern looks like where it is written as an expression, left of a `=` (Rust Reference, destructuring assignments)
-_LIKE_A_PATTERN = frozenset({"scoped_identifier", "generic_function", "call_expression", "arguments", "tuple_expression", "array_expression",
-                             "struct_expression", "field_initializer_list", "field_initializer", "parenthesized_expression"})
-
-
-def _is_assigned(node) -> bool:
-    """Whether ``node`` stands in what a `=` assigns to: `(Leaf(a), b) = pair`."""
-    while node.parent is not None and node.parent.type in _LIKE_A_PATTERN:
-        node = node.parent
-    return node.parent is not None and node.parent.type == "assignment_expression" and node.parent.child_by_field_name("left") == node
 
 
 def _closures_to_typed_params(kids: list, params) -> Iterator[tuple]:
@@ -2595,9 +2733,9 @@ def _by_place(parts, size: int | None) -> list[tuple]:
     """The patterns between a tuple pattern's brackets, each with the place it stands for: `_` takes one, `..` all that are
     left (Rust Reference, tuple patterns). ``size``: how many the value has; None when that is not known."""
     kids = [c for c in parts if c.type == "_" or (c.is_named and c.type not in ("line_comment", "block_comment"))]
-    rest = next((i for i, c in enumerate(kids) if c.type == "remaining_field_pattern"), len(kids))
+    rest = next((i for i, c in enumerate(kids) if c.text == b".."), len(kids))
     behind = [(size - (len(kids) - i) if size is not None else None, c) for i, c in enumerate(kids) if i > rest]
-    return [(i, c) for i, c in [*enumerate(kids[:rest]), *behind] if c.type != "_"]
+    return [(i, c) for i, c in [*enumerate(kids[:rest]), *behind] if c.text != b"_"]
 
 
 def _first_arg(args):
@@ -2614,11 +2752,15 @@ def _callee_of(call):
 
 
 def _restore(frame: Frame, saved: dict) -> None:
-    for name, old in saved.items():
+    for name, (old, part) in saved.items():
         if old is _MISSING:
             frame.env.pop(name, None)
         else:
             frame.env[name] = old
+        if part is None:
+            frame.parts.pop(name, None)
+        else:
+            frame.parts[name] = part
 
 
 def _scope_end(let_condition) -> int:

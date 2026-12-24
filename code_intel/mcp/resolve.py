@@ -34,6 +34,7 @@ class Resolution:
     node_id: str | None
     #: Shown before the answer (resolved with alternatives) or instead of it (not found / ambiguous).
     message: str = ""
+    #: What else the name means: with a ``node_id`` too, where another answer than the best is as good (a field beside its getter).
     candidates: list[str] = field(default_factory=list)
 
 
@@ -93,7 +94,8 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
         return _listed(q, fields, symbols) if fields else _group_or_nothing(q, groups, symbols)
     also = _also_groups(q, groups, symbols) + also_fields(q, adapter)
     if len(ids) == 1:
-        return Resolution(ids[0], also)
+        both = fields_beside(q, adapter)
+        return Resolution(ids[0], also, [*ids, *both] if both else [])
     if symbols is not None and _clear_best(q, ids, symbols):
         return _resolved_with_alternatives(q, ids, symbols, also)
     return _listed(q, ids + groups, symbols)
@@ -163,8 +165,15 @@ def _has_fields_of(type_id: str, adapter: Any) -> list[str]:
     return [*(t["id"] for t in links.get("EXTENDS", ())), *embedded]
 
 
+def fields_beside(q: str, adapter: Any) -> list[str]:
+    """The fields that ``Price.rate`` means beside a method: in Rust a getter has the name of its field. Of a name without a type, none."""
+    return _fields(q, adapter) if "." in q.rpartition(":")[2] else []
+
+
 def also_fields(q: str, adapter: Any) -> str:
     """A line for the fields that share the name with a definition; ``""`` when none does."""
+    if both := fields_beside(q, adapter):
+        return f"`{q}` is also a field. Ask {' or '.join(f'`{i}`' for i in both[:_FIELDS_BESIDE])} for who reads and who sets it.\n\n"
     fields = _fields(q, adapter)
     if not fields:
         return ""
