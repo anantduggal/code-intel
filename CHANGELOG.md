@@ -335,6 +335,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review no longer reports a helper as gone that became a variable, an import or a parameter.** Where a function had a small
+  function of its own inside, and `text = name_text` stands there now, every use of `text` was reported as "removed but still
+  used". Such a use is silent now where the name is bound on every way to it. Where one way has nothing, or what stands there is
+  known to be no function, it is told as before.
 - **A review no longer says that a call fails because another function has the same name.** Where a file sets a name itself (`load, names =
   hooks()`), a call of it was held against the only function of that name in the project, and reported as an error. Findings that
   say "this line fails" now need a link that the code makes.
