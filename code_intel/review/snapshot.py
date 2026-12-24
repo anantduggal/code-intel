@@ -159,8 +159,11 @@ def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> None:
     """Write the files of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks, or with
     *links* those that stay inside; nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's
     own reason."""
+    # the commit's tree: of the commit itself git also writes the id, and that alone, with no file behind it, is an archive that Python
+    # calls broken; and it rewrites the files marked ``export-subst``
+    tree = f"{sha}^{{tree}}"
     errors = tempfile.TemporaryFile()  # not a pipe: git's stderr is read after the archive, so it can never block
-    proc = subprocess.Popen(["git", *LFS_AS_STORED, "archive", "--format=tar", sha], cwd=repo, stdout=subprocess.PIPE,
+    proc = subprocess.Popen(["git", *LFS_AS_STORED, "archive", "--format=tar", tree], cwd=repo, stdout=subprocess.PIPE,
                             stderr=errors, env=os.environ | {"GIT_LFS_SKIP_SMUDGE": "1"})
     assert proc.stdout is not None
     root = dest.resolve()
