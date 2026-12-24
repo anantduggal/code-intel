@@ -40,6 +40,8 @@ _DEFAULT_TEST_FILES = 10
 MAX_CALLEE_DEPTH = 3
 _CALLEES_SHOWN = 30
 _CODE_LINES = 3
+#: What an answer without a user says of the risk. No graph knows every call.
+UNSEEN = "Risk unknown, not zero: calls through dynamic dispatch, callbacks, reflection, strings or code outside this index are not seen."
 
 
 def _n(count: int, word: str) -> str:
@@ -137,10 +139,7 @@ def format_impact_answer(
     parts: list[str] = [staleness_header] if staleness_header else []
     if not affected:
         parts.append(f"## Changing `{target}` [{loc}]: no callers found\n")
-        parts.append(
-            "Risk unknown, not zero: calls through dynamic dispatch, callbacks, reflection, strings or code outside "
-            "this index are not seen. Check with `grep -rn` before assuming it is safe."
-        )
+        parts.append(f"{UNSEEN} Check with `grep -rn` before assuming it is safe.")
         return "\n".join(parts)
 
     held = f"{_n(len(cases), 'test')} in {_n(len({s['file_path'] for s in cases}), 'file')}"
