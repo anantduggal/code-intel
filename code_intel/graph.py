@@ -93,7 +93,7 @@ def places_at(confidence: float | None, metadata: str | Mapping[str, Any] | None
     return joined_places(sure_places(confidence, places_of(json.loads(metadata) if isinstance(metadata, str) else metadata)))
 
 
-def _dispatched(metadata: dict[str, Any]) -> list[Place]:
+def _dispatched(metadata: Mapping[str, Any]) -> list[Place]:
     return metadata.get("dispatch_places") or (places_of(metadata) if "dispatch_from" in metadata else [])
 
 
@@ -112,7 +112,7 @@ def _marks(kept: Edge, joined: list[Edge]) -> dict[str, Any]:
     first = next(iter(of_class.values()), None)
     if first is None or (len(of_class) == 1 and first[0] is kept.metadata):
         return {}
-    held = []
+    held: list[dict[str, Any]] = []
     for calls in of_class.values():
         places = in_order(at for call in calls for at in _dispatched(call))
         held.append({**calls[0], **({"places": places} if len(places) > 1 else {})})
