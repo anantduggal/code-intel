@@ -1209,10 +1209,11 @@ def _extract_loads(loads: Iterable[SyntaxNode], root: SyntaxNode, own_require: b
 
 
 def taken_from(load: SyntaxNode, is_require: bool) -> list[dict[str, Any]]:
-    holder = load.parent
+    holder, is_module = load.parent, is_require
     while holder is not None and holder.type in ("await_expression", *_TRANSPARENT_EXPRESSIONS):
+        is_module |= holder.type == "await_expression"
         holder = holder.parent
-    if holder is None:
+    if holder is None or not is_module:  # ``import("./x").then`` is a member of the promise
         return []
     if holder.type == "member_expression":
         return [{"name": _node_text(holder.child_by_field_name("property")), "type_only": False}]

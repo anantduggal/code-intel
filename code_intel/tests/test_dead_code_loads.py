@@ -47,6 +47,16 @@ LOADED = {
         f"{NAME}{PATH}import {{ pathToFileURL }} from 'node:url'\n"
         f"const m = await import(pathToFileURL(path.resolve(__dirname, 'plugins', name)).href)\n{RUN}"
     ),
+    "then": f"{NAME}import(`./plugins/${{name}}.ts`).then((m) => m.default(m.setup()))\n",
+    "then_taken_apart": f"{NAME}import('./plugins/' + name).then(({{ default: run, setup }}) => run(setup()))\n",
+    "a_glob_for_the_type_checker": "console.log((import.meta as any).glob('./plugins/*.ts'))\n",
+    "a_folder_as_an_address": (
+        f"{NAME}const dir = new URL('./plugins/', import.meta.url)\nconst m = await import(new URL(name, dir).href)\n{RUN}"
+    ),
+    "one_of_two": f"const m = await import(process.argv[2] ? './plugins/one.js' : './plugins/two.js')\n{RUN}",
+    "each_of_a_list": f"const all = ['./plugins/two.js', './plugins/one.js'] as const\nfor (const path of all) {{\n  const m = await import(path)\n  {RUN}}}\n",
+    "a_list_in_its_place": f"for (const path of ['./plugins/one']) {{\n  const m = await import(path)\n  {RUN}}}\n",
+    "a_list_that_is_mapped": f"const all = ['./plugins/one.ts']\nfor (const m of await Promise.all(all.map((path) => import(path)))) {RUN}",
     "required": f"{NAME}const m = require(`./plugins/${{name}}`)\n{RUN}",
     "required_from_the_file's_folder": f"{NAME}const {{ join }} = require('path')\nconst m = require(join(__dirname, 'plugins', name))\n{RUN}",
     "an_alias_of_the_project": f"{NAME}const m = await import(`@/plugins/${{name}}.ts`)\n{RUN}",
@@ -88,6 +98,35 @@ SPARE = {"spare": "confirmed", "lonely": "confirmed"}
 @pytest.mark.parametrize("name", LOADED)
 def test_a_file_that_is_loaded_by_a_path_with_a_computed_part(tmp_path: Path, name: str) -> None:
     files = {"src/plugins/one.ts": PLUGIN, "src/other.ts": OTHER, "src/use.ts": LOADED[name]}
+    assert _dead(tmp_path, files) == SPARE
+
+
+AT_THE_ROOT = {
+    "dirname": f"{NAME}{PATH}const m = await import(path.join(import.meta.dirname, 'plugins', name))\n{RUN}",
+    "__dirname": f"{NAME}{PATH}const m = require(path.join(__dirname, 'plugins', name))\n{RUN}",
+    "an_address": f"{NAME}const m = await import(new URL(`./plugins/${{name}}.ts`, import.meta.url).href)\n{RUN}",
+    "a_template": f"{NAME}const m = await import(`./plugins/${{name}}.ts`)\n{RUN}",
+    "a_context": "console.log(require.context('./plugins', true))\n",
+    "a_glob": "console.log(import.meta.glob('/plugins/*.ts'))\n",
+}
+
+
+@pytest.mark.parametrize("name", AT_THE_ROOT)
+def test_a_load_from_the_root_of_the_repository(tmp_path: Path, name: str) -> None:
+    assert _dead(tmp_path, {"plugins/one.ts": PLUGIN, "other.ts": OTHER, "use.ts": AT_THE_ROOT[name]}) == SPARE
+
+
+@pytest.mark.parametrize("path", ["@shop/plugins/src", "@shop/plugins/by-name"])
+def test_a_load_from_a_package_of_the_repository(tmp_path: Path, path: str) -> None:
+    """One that the app's package.json names as a dependency is no package from outside."""
+    files = {
+        "package.json": '{"name": "all", "private": true, "workspaces": ["packages/*"]}\n',
+        "packages/plugins/package.json": '{"name": "@shop/plugins", "exports": {"./by-name/*": "./src/*.ts", "./src/*": "./src/*"}}\n',
+        "packages/plugins/src/one.ts": PLUGIN,
+        "packages/app/package.json": '{"name": "app", "dependencies": {"@shop/plugins": "workspace:*"}}\n',
+        "packages/app/src/other.ts": OTHER,
+        "packages/app/src/use.ts": f"{NAME}const m = await import(`{path}/${{name}}`)\n{RUN}",
+    }
     assert _dead(tmp_path, files) == SPARE
 
 
@@ -158,6 +197,8 @@ def test_a_load_by_an_unknown_path_puts_no_named_export_in_doubt(tmp_path: Path,
 
 
 NOT_MEANT = {
+    "another_of_two": "console.log(await import(process.argv[2] ? './one.js' : './two.js'))\n",
+    "another_in_a_list": "for (const path of ['./one.js', './two.js']) console.log(await import(path))\n",
     "another_end": f"{NAME}console.log(await import(`${{name}}/index.ts`))\n",
     "another_name_behind_an_alias": "import start from '~/one'\nconsole.log([start])\n",
     "a_scheme": "import start from 'virtual:other'\nimport koa from 'npm:other'\nconsole.log([start, koa])\n",
@@ -189,12 +230,14 @@ def test_an_update_sees_a_plugin_that_is_added(tmp_path: Path) -> None:
     repo.write("package.json", '{"name": "shop"}\n')
     repo.write("src/use.ts", LOADED["a_template"])
     repo.write("src/other.ts", OTHER)
-    for more in ([], ["--incremental"]):
+    for i in range(40):  # of a small project everything is built anew
+        repo.write(f"src/more{i}.ts", "console.log(1)\n")
+    for more in ([], ["--incremental", "--verbose"]):
         if more:
             repo.write("src/plugins/one.ts", PLUGIN)
         repo.commit("change")
         done = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(tmp_path / "out" / "graph.db"), *more])
-        assert done.exit_code == 0, done.output
+        assert done.exit_code == 0 and "falling back" not in done.output, done.output
     assert _said(load(tmp_path / "out" / "graph.db")) == SPARE
 
 

@@ -21,6 +21,9 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict
 from code_intel.constants import LOADS, EdgeType, NodeKind
 from pipeline.frameworks.route_match import ANY
 from pipeline.globs import Glob, fixed_start, literal
+from pipeline.languages.ts_builtins import ARRAY_CALLBACKS
+from pipeline.ts_parser import loads_a_whole, taken_from, unwrap_expression
+from pipeline.ts_scopes import FUNCTIONS, names_bound_by, parameters
 
 if TYPE_CHECKING:
     from tree_sitter import Node as SyntaxNode
@@ -99,7 +102,7 @@ class Loads:
                 self._computed(walker, call, arguments[0], kind != "import")
             return
         way = _text(fn.child_by_field_name("property"))
-        owner = fn.child_by_field_name("object") if way in _GLOBS else None  # nearly every call ends here
+        owner = unwrap_expression(fn.child_by_field_name("object")) if way in _GLOBS else None  # nearly every call ends here
         if owner is None:
             return
         if owner.type == "meta_property" and way != "context":
@@ -112,8 +115,7 @@ class Loads:
 
     def _computed(self, walker: _Walker, call: SyntaxNode, path: SyntaxNode, is_require: bool) -> None:
         """``import(`./plugins/${name}.ts`)``. A path that is written out is an import as any other, ts_import_resolver.py follows it."""
-        from pipeline.ts_parser import loads_a_whole, taken_from  # it reads the files, and imports the plug-ins' helpers
-
+        path = unwrap_expression(path)
         if path.type in ("string", "template_string") and not any(c.type == "template_substitution" for c in path.named_children):
             return
         root = walker.m.tree.root_node
@@ -121,12 +123,24 @@ class Loads:
         named = [] if is_require else [taken["name"] for taken in taken_from(call, is_require)]
         if takes == DEFAULT and named and DEFAULT not in named:
             return  # ``const { setup } = await import(path)``: the names that a file reads speak for these
-        text = self._read(walker, path).removeprefix("file://")
-        for place, sure in self._places(walker.m.path, text):
+        texts = {self._read(walker, one, m).removeprefix("file://") for m, one in self._ways(walker.m, path)}
+        for place, sure in (found for text in sorted(texts) for found in self._places(walker.m.path, text)):
             # Of a file that only may be meant, no more than its default: the names that a file reads speak for the other exports, and
             # one ``require(path)`` would else put a whole project in doubt.
             of_it = takes if sure else DEFAULT
             self._add(walker.m.path, {"globs": _with_endings(place), "sure": sure, "takes": of_it, "line": call.start_point[0] + 1})
+
+    def _ways(self, m: Module, path: SyntaxNode) -> list[tuple[Module, SyntaxNode]]:
+        """(module, expression) for each value that a path may have: ``dev ? "./a.js" : "./b.js"``, and ``for (const path of paths)`` or
+        ``paths.map((path) => import(path))`` over a list that is written out."""
+        if path.type == "ternary_expression":
+            sides = [path.child_by_field_name("consequence"), path.child_by_field_name("alternative")]
+            return [way for side in sides if side is not None for way in self._ways(m, side)]
+        gone_through = _gone_through(path) if path.type == "identifier" else None
+        held = (m, gone_through) if gone_through is None or gone_through.type == "array" else self.tr.requests.declared(m, gone_through)
+        if held is None or held[1] is None or held[1].type != "array":
+            return [(m, path)]
+        return [(held[0], one) for one in held[1].named_children if one.type != "comment"]
 
     def _glob(self, walker: _Walker, call: SyntaxNode, arguments: list[SyntaxNode]) -> None:
         """``import.meta.glob(["./plugins/*.ts", "!**/x.ts"], { import: "default" })`` (https://vite.dev/guide/features#glob-import)."""
@@ -200,8 +214,8 @@ class Loads:
                 out.append((_glob_of("" if place == "." else place, write), is_glob or ANY not in place or not file.startswith(start)))
         return out
 
-    def _read(self, walker: _Walker, node: SyntaxNode) -> str:
-        return self.tr.requests.text(walker.m, node, beyond=partial(self._path, walker))
+    def _read(self, walker: _Walker, node: SyntaxNode, m: Module | None = None) -> str:
+        return self.tr.requests.text(m or walker.m, node, beyond=partial(self._path, walker))
 
     def _path(self, walker: _Walker, m: Module, node: SyntaxNode, steps: int) -> str:
         """The path that an expression gives: ``path.join(__dirname, "plugins", name)``, ``new URL("./x.ts", import.meta.url).href``."""
@@ -232,7 +246,7 @@ class Loads:
             return read(arguments[0])
         if package in _PATHS and name == "dirname" and arguments:
             inner = read(arguments[0])
-            return f"{_HERE}{posixpath.dirname(inner[1:])}" if inner.startswith(_HERE) and ANY not in inner else ANY
+            return f"{_HERE}{posixpath.dirname(inner[1:].rstrip('/'))}" if inner.startswith(_HERE) and ANY not in inner else ANY
         if package in _PATHS and name in ("join", "resolve"):
             text = _joined([read(a) for a in arguments])
             return text if name == "join" or text.startswith((_HERE, ANY)) else f"{ANY}/{text}"  # from where the program is started
@@ -258,9 +272,29 @@ def _joined(parts: list[str]) -> str:
     text = "/".join([parts[0], *(part.lstrip("/") for part in parts[1:])]) if parts else ANY
     if f"{ANY}/.." in text:
         return ANY
-    mark, rest = (_HERE, text[1:]) if text.startswith(_HERE) else ("", text)
+    mark, rest = (_HERE, text[1:].lstrip("/")) if text.startswith(_HERE) else ("", text)  # a file at the root has no folder
     keep = "./" if not mark and rest.startswith("./") else ""
-    return f"{mark}{keep}{posixpath.normpath(rest)}"
+    end = "/" if rest.endswith("/") else ""  # an address is resolved against the folder before its last slash
+    return f"{mark}{keep}{posixpath.normpath(rest).rstrip('/')}{end}"
+
+
+def _gone_through(name: SyntaxNode) -> SyntaxNode | None:
+    """The list of which a name is each element in turn: that of the ``for (... of list)`` or ``list.map((name) => ...)`` that binds it."""
+    text, around = _text(name), name.parent
+    while around is not None and text not in names_bound_by(around):
+        around = around.parent
+    if around is None:
+        return None
+    if around.type == "for_in_statement":
+        plain = _text(around.child_by_field_name("left")) == text and _text(around.child_by_field_name("operator")) == "of"
+        return unwrap_expression(around.child_by_field_name("right")) if plain else None
+    given = around.parent
+    call = given.parent if given is not None and given.type == "arguments" and given.named_children[0] == around else None
+    of = call.child_by_field_name("function") if call is not None and around.type in FUNCTIONS else None
+    first = next(iter(parameters(around)), None) if of is not None and of.type == "member_expression" else None
+    if of is None or first is None or _text(first.child_by_field_name("pattern") or first) != text:
+        return None
+    return unwrap_expression(of.child_by_field_name("object")) if _text(of.child_by_field_name("property")) in ARRAY_CALLBACKS else None
 
 
 def _glob_of(path: str, write: Callable[[str], str]) -> str:

@@ -110,9 +110,9 @@ class ModuleResolver:
         return self._depends_on(name[0], folder)
 
     def is_dependency(self, specifier: str, importing: str) -> bool:
-        """Whether a package.json around a file names the package of a specifier, or it is a module of Node."""
-        name = _PACKAGE.match(specifier)
-        return is_node_module(specifier) or (name is not None and self._depends_on(name[0], posixpath.dirname(importing)))
+        """Whether a specifier means a module of Node, or a package from outside that a package.json around the file names."""
+        name, folder = _PACKAGE.match(specifier), posixpath.dirname(importing)
+        return is_node_module(specifier) or (name is not None and self._home(name[0], folder) is None and self._depends_on(name[0], folder))
 
     def _depends_on(self, name: str, folder: str) -> bool:
         named = (package.get(field) for _, package in self._around(folder) for field in _DEPENDENCIES)
@@ -130,7 +130,11 @@ class ModuleResolver:
                 return found
         name = _PACKAGE.match(specifier)
         home = self._home(name[0], folder) if name is not None else None
-        return [posixpath.join(home, specifier[name.end() :].lstrip("/"))] if name is not None and home is not None else []
+        if name is None or home is None:
+            return []
+        rest = specifier[name.end() :].lstrip("/")
+        exports = (self._package(home) or {}).get("exports")
+        return [found for target in (*_export(exports, f"./{rest}"), rest) if (found := _join(home, target)) is not None]
 
     def _resolve(self, specifier: str, folder: str, loaded_by: str | None) -> Resolved | None:
         if specifier.startswith("."):
