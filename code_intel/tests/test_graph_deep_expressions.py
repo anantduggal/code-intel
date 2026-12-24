@@ -80,7 +80,7 @@ def test_a_walk_hands_down_what_it_stands_in(code: str, read: dict[str, str]) ->
         node = stack.pop()
         inside = stands.enter(node, node.type)
         if node.type == "identifier":
-            found.setdefault(node.text.decode(), set()).add(inside)
+            found.setdefault((node.text or b"").decode(), set()).add(inside)
         stack.extend(reversed(node.children))
     assert {name: found[name] for name in read} == {name: {inside} for name, inside in read.items()}
 
