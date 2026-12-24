@@ -492,6 +492,7 @@ class GoPlugin(BaseLanguagePlugin):
     maturity = "L3"
     grammar_module = SPEC.grammar_module
     import_statements = frozenset({"import_declaration"})
+    asks_settings_again = True  # see go_kept.py and `Tables.others`
 
     heritage_phase = "trace_calls"  # which types fit an interface from outside is known when the calls have been followed
     dispatch = "wrappers"  # interface calls: "wrappers" (see dispatch_targets) or "off"
@@ -1383,13 +1384,11 @@ class GoPlugin(BaseLanguagePlugin):
         graph.kept[self.id] = {**tables.as_data(), "texts": self._texts.as_data(), "packages": packages, "outside": outside, "compared": compared}
 
     def _found(self, package: str) -> str:
-        """What there is on this machine of a package of another module: a download has its version in its name, a `vendor` folder has not."""
+        """What there is on this machine of a package of another module, as a digest."""
         if package not in self._on_disk:
             found = hashlib.blake2b(digest_size=8)
-            for file in self._others.files(package) if self._others is not None else ():
-                found.update(f"{'/'.join(file.parts[-3:])} {file.stat().st_size}".encode())
-                if "vendor" in file.parts:
-                    found.update(file.read_bytes())
+            for part in self._others.said_of(package) if self._others is not None else ():
+                found.update(part)
             self._on_disk[package] = found.hexdigest()
         return self._on_disk[package]
 

@@ -391,6 +391,145 @@ def test_what_an_edit_changes_for_other_files(tmp_path: Path, what: str) -> None
     assert "z/z.go" not in updated(tmp_path, edit={path: before.get(path) for path in edit}, before={}), "and back again"
 
 
+MOD = "module shop\n\ngo 1.24\n"
+TABLE = "example.com/table"
+#: A change of what go.mod and its like say: (the project beside SHOP, the change, the files that are followed again; None: whatever it takes).
+SETTINGS: dict[str, tuple[Files, Files, set[str] | None]] = {
+    "a require line that no file imports": ({}, {"go.mod": MOD + "\nrequire example.com/nobody v1.2.0\n"}, set()),
+    "another name of the module": ({}, {"go.mod": MOD.replace("shop", "store")}, None),
+    "another version of a module, two folders deep in it": (
+        {
+            "go.mod": MOD + f"\nrequire {TABLE} v1.2.0\n",
+            "row.go": f'package shop\nimport "{TABLE}/a/b"\nfunc row() {{ b.New().Paint() }}\n',
+            "red/red.go": "package red\ntype Red struct{}\nfunc (Red) Paint() {}\n",
+            "tan/tan.go": "package tan\ntype Tan struct{}\nfunc (Tan) Paint() {}\n",
+        },
+        {"go.mod": MOD + f"\nrequire {TABLE} v1.3.0\n"},
+        None,
+    ),
+    "a module is replaced by a folder of the project": (
+        {
+            "go.mod": MOD + f"\nrequire {TABLE} v1.2.0\n",
+            "own/go.mod": f"module {TABLE}\n",
+            "own/a/b/b.go": "package b\ntype Own struct{}\nfunc New() Own { return Own{} }\nfunc (Own) Paint() {}\n",
+            "row.go": f'package shop\nimport "{TABLE}/a/b"\nfunc row() {{ b.New().Paint() }}\n',
+        },
+        {"go.mod": MOD + f"\nrequire {TABLE} v1.2.0\n\nreplace {TABLE} => ./own\n"},
+        None,
+    ),
+    "a folder becomes a module of its own": ({}, {"cart/go.mod": "module example.com/cart\n\ngo 1.24\n"}, None),
+    "an older Go": (
+        {
+            "new.go": "//go:build go1.21\n\npackage shop\nfunc pick() int { return 1 }\n",
+            "old.go": "//go:build !go1.21\n\npackage shop\nfunc pick() int { return 2 }\n",
+            "use.go": "package shop\nfunc Use() int { return pick() }\n",
+        },
+        {"go.mod": MOD.replace("1.24", "1.18")},
+        None,
+    ),
+    "a go.work comes": (
+        {"lib/go.mod": "module example.com/lib\n\ngo 1.24\n", "lib/l.go": "package lib\nfunc Lib() {}\n"},
+        {"go.work": "go 1.24\n\nuse (\n\t.\n\t./lib\n)\n"},
+        None,
+    ),
+    "a vendor folder comes": (
+        {
+            "go.mod": MOD + f"\nrequire {TABLE} v1.9.0\n",
+            "row.go": f'package shop\nimport "{TABLE}/a/b"\nfunc row() {{ b.New().Paint() }}\n',
+        },
+        {
+            "vendor/modules.txt": f"# {TABLE} v1.9.0\n## explicit\n{TABLE}/a/b\n",
+            f"vendor/{TABLE}/a/b/b.go": 'package b\nimport "shop/red"\nfunc New() red.Red { return red.Red{} }\n',
+            "red/red.go": "package red\ntype Red struct{}\nfunc (Red) Paint() {}\n",
+        },
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("what", SETTINGS)
+def test_what_go_mod_says_is_asked_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str) -> None:
+    """Go gets what the last build kept also after such a change, for each run asks these files again."""
+    downloads, root = tmp_path / "downloads", tmp_path / "shop"
+    monkeypatch.setenv("GOMODCACHE", str(downloads))
+    for version, kind in (("v1.2.0", "red.Red"), ("v1.3.0", "tan.Tan")):  # of one size
+        folder = kind.split(".")[0]
+        write(
+            downloads / f"{TABLE}@{version}",
+            {"a/b/b.go": f'package b\nimport "shop/{folder}"\nfunc New() {kind} {{ return {kind}{{}} }}\n'},
+        )
+    before, edit, followed = SETTINGS[what]
+    again = updated(root, {**SHOP, **before}, edit)
+    assert followed is None or again == followed
+    back = {path: {"go.mod": MOD, **before}.get(path) for path in edit}
+    updated(root, {**SHOP, **before, **edit}, back)
+
+
+def test_a_build_after_a_require_line_that_nobody_imports_follows_no_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, followed, read = Repo(tmp_path / "repo"), [], []
+    write(repo.path, {"go.mod": MOD, **SHOP})
+    repo.commit("shop")
+    updated, fresh = tmp_path / "updated" / "graph.db", tmp_path / "fresh" / "graph.db"
+    build(repo.path, updated, incremental=False)
+    trace, parse_file = GoPlugin.trace_calls, GoPlugin._parse_file
+
+    def noted(plugin: GoPlugin, *args: object) -> KnowledgeGraph:
+        graph = trace(plugin, *args)
+        followed.append(plugin.followed)
+        return graph
+
+    def parsed(plugin: GoPlugin, folder: go.FolderRead, item: go.Item) -> None:
+        read.append(item.path)
+        parse_file(plugin, folder, item)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GoPlugin, "trace_calls", noted)
+        patch.setattr(GoPlugin, "_parse_file", parsed)
+        repo.write("go.mod", MOD + "\nrequire example.com/nobody v1.2.0\n")
+        build(repo.path, updated, incremental=True)
+        assert (followed, read) == ([[]], [])
+        repo.write("go.mod", MOD.replace("shop", "store"))
+        build(repo.path, updated, incremental=True)
+        assert len(followed[1]) == len(read) == len(SHOP)
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(updated, fresh)
+
+
+@pytest.mark.parametrize(
+    "what", ["the settings of Go and of Rust in one save", "a folder beside the project that takes the place of a module"]
+)
+def test_a_build_after_other_settings_equals_one_from_nothing(tmp_path: Path, what: str) -> None:
+    repo, beside = Repo(tmp_path / "repo"), tmp_path / "own"
+    own = 'package b\nimport "shop/{0}"\nfunc New() {0}.{1} {{ return {0}.{1}{{}} }}\n'
+    write(beside, {"go.mod": f"module {TABLE}\n", "a/b/b.go": own.format("red", "Red")})
+    write(
+        repo.path,
+        {
+            "go.mod": MOD + (f"\nrequire {TABLE} v1.2.0\n\nreplace {TABLE} => ../own\n" if what.startswith("a folder") else ""),
+            "row.go": f'package shop\nimport "{TABLE}/a/b"\nfunc row() {{ b.New().Paint() }}\n',
+            "red/red.go": "package red\ntype Red struct{}\nfunc (Red) Paint() {}\n",
+            "tan/tan.go": "package tan\ntype Tan struct{}\nfunc (Tan) Paint() {}\n",
+            "Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
+            "src/lib.rs": "pub fn total() -> u32 { 1 }\n",
+            "tests/all.rs": "use shop::total;\n\nfn all() -> u32 { total() }\n",
+            **SHOP,
+        },
+    )
+    repo.commit("shop")
+    updated, fresh = tmp_path / "updated" / "graph.db", tmp_path / "fresh" / "graph.db"
+    build(repo.path, updated, incremental=False)
+    if what.startswith("a folder"):
+        write(beside, {"a/b/b.go": own.format("tan", "Tan")})  # of the same size
+    else:
+        write(
+            repo.path,
+            {"go.mod": MOD.replace("shop", "store"), "Cargo.toml": '[package]\nname = "store"\nversion = "0.1.0"\nedition = "2021"\n'},
+        )
+    build(repo.path, updated, incremental=True)
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(updated, fresh)
+
+
 def test_an_edit_back_and_forth_keeps_what_it_needs(tmp_path: Path) -> None:
     """What a file asked of interfaces from outside stands in the tables also after an update that did not follow it."""
     before, edit, _others = EDITS["a type that brings a method to an interface from outside"]

@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path, PurePosixPath
@@ -113,6 +113,15 @@ class OtherModules:
         if package not in self._files:
             self._files[package] = self._look_for(package)
         return self._files[package]
+
+    def said_of(self, package: str) -> Iterator[bytes]:
+        """What tells the files of a package from others under the same import path: a download never changes, and its folder has the module's
+        version in its name, however deep in it the package is; of a `vendor` folder it is the text."""
+        for file in self.files(package):
+            if self._downloads is not None and file.is_relative_to(self._downloads):
+                yield f"{file.relative_to(self._downloads).as_posix()} {file.stat().st_size}\n".encode()
+            else:
+                yield f"{file.name}\n".encode() + file.read_bytes()
 
     def _look_for(self, package: str) -> list[Path]:
         if not _is_path(package):
