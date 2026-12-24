@@ -21,6 +21,7 @@ class NodeKind(_Stored):
     CLASS = "Class"
     METHOD = "Method"
     CONSTANT = "Constant"
+    FIELD = "Field"  # of a class, a struct, an interface; `ASIDE_KINDS`
     INTERFACE = "Interface"
     TYPE_ALIAS = "TypeAlias"
     ENUM = "Enum"
@@ -87,7 +88,15 @@ class EdgeType(_Stored):
     RENDERS = "RENDERS"
     USES_HOOK = "USES_HOOK"
     CALLS_ENDPOINT = "CALLS_ENDPOINT"
+    READS = "READS"  # takes the value of a field
+    WRITES = "WRITES"  # sets a field, a constant or a variable of a module
 
+
+#: What is in the graph for one question only: these symbols, and the edges that lead to them. No search, no list of members, no
+#: callers, no group and no dead code meets them. So such a symbol has no other edge: a field has no DEFINES edge from its class
+#: (its metadata ``owner`` names it). A further kind goes in here with its edges, and nowhere else.
+ASIDE_KINDS = frozenset({NodeKind.FIELD})
+ASIDE_EDGES = (EdgeType.READS, EdgeType.WRITES)
 
 #: The edges whose source runs its target: a call, a component it renders, a hook it uses. What has any other edge only refers
 #: to the target (passes it on, extends it, imports it).
