@@ -16,6 +16,7 @@ from tree_sitter import Language, Parser, Tree
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.package_names import ProjectFolders, TestNames
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import class_attr_types, name_text, return_annotation, scope_statements
 from pipeline.py_recover import Gap, recovered
@@ -59,6 +60,7 @@ def parse_repo(
     symbol_table = SymbolTable()
     parser = Parser(PY_LANGUAGE)
 
+    projects = ProjectFolders(repo_path)
     for node in list(graph.iter_nodes()):  # snapshot: loop adds nodes
         if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
             continue
@@ -66,7 +68,7 @@ def parse_repo(
             continue
 
         file_path = node.file_path
-        extracted = extract_file_symbols(repo_path, file_path, parser)
+        extracted = extract_file_symbols(repo_path, file_path, parser, projects)
         if extracted is None:
             if _is_unparsable(repo_path, file_path):
                 noted().unparsed.add(repo_path / file_path)
@@ -126,11 +128,12 @@ def parse_tree(source: bytes) -> Tree:
 
 
 def extract_file_symbols(
-    repo_path: Path, file_path: str, parser: Parser | None = None, *, broken: bool = False,
+    repo_path: Path, file_path: str, parser: Parser | None = None, projects: ProjectFolders | None = None, *, broken: bool = False,
 ) -> tuple[list[Node], list[Edge], Tree, tuple[Gap, ...]] | None:
     """The symbol nodes and DEFINES edges a build extracts from one Python file, with its tree and the statements
     read edited because tree-sitter-python cannot parse them as written (:mod:`pipeline.py_recover`). None for a file
     the build skips (:func:`skip_reason`: generated code, or a syntax error CPython reports too) or cannot read.
+    ``projects``: whose settings say what is a test; without them only the names of the files do.
     ``broken``: of a file with a syntax error what its tree still has, too."""
     if skip_reason(file_path) is not None:
         return None
@@ -141,7 +144,9 @@ def extract_file_symbols(
     tree = cached_parse(parser or Parser(PY_LANGUAGE), source)
     if not broken and skip_reason(file_path, tree) is not None:
         return None
-    nodes, edges = _extract_symbols(tree, source, file_path, _file_to_module(file_path), _is_test_file(file_path))
+    is_test = _is_test_file(file_path)
+    tests = projects.tests_of(file_path) if projects is not None and not is_test else None
+    nodes, edges = _extract_symbols(tree, source, file_path, _file_to_module(file_path), is_test, tests)
     recovery = recovered(source)
     return nodes, edges, tree, recovery.gaps if recovery is not None else ()
 
@@ -183,14 +188,29 @@ def _qualified_name(module_path: str, *parts: str) -> str:
     return f"{module_path}:{'.'.join(parts)}"
 
 
+def _is_collected(statement: Any, tests: TestNames) -> bool:
+    """Whether pytest takes a function or class of a module for a test."""
+    node = statement.child_by_field_name("definition") if statement.type == "decorated_definition" else statement
+    if node is None or node.type not in ("function_definition", "class_definition"):
+        return False
+    name = name_text(node.child_by_field_name("name"))
+    if node.type == "function_definition":
+        return tests.function(name)
+    bases = node.child_by_field_name("superclasses")
+    return tests.class_(name, map(name_text, bases.named_children) if bases is not None else ())
+
+
 def _extract_symbols(
     tree: Tree,
     source: bytes,
     file_path: str,
     module_path: str,
     is_test: bool,
+    tests: TestNames | None = None,
 ) -> tuple[list[Node], list[Edge]]:
-    """Extract all symbol nodes and DEFINES edges from a parsed tree."""
+    """Extract all symbol nodes and DEFINES edges from a parsed tree. ``tests``: what is a test in a file whose name does not say so."""
+    if tests is not None and tests.whole_file:
+        is_test, tests = any(_is_collected(statement, tests) for statement, _ in scope_statements(tree.root_node)), None
     nodes: list[Node] = []
     edges: list[Edge] = []
     file_node_id = f"{file_path}:{Path(file_path).name}:File"
@@ -207,13 +227,15 @@ def _extract_symbols(
             actual = actual_node
 
         if actual.type == "function_definition":
-            func_node = _build_function_node(actual, source, file_path, module_path, decorators, is_test)
+            test = is_test or (tests is not None and _is_collected(actual, tests))
+            func_node = _build_function_node(actual, source, file_path, module_path, decorators, test)
             nodes.append(func_node)
             edges.append(Edge(source_id=file_node_id, target_id=func_node.id, type=EdgeType.DEFINES))
-            _add_nested_symbols(actual, func_node, source, file_path, module_path, is_test, nodes, edges)
+            _add_nested_symbols(actual, func_node, source, file_path, module_path, test, nodes, edges)
 
         elif actual.type == "class_definition":
-            cls_node, methods, method_edges = _build_class_node(actual, source, file_path, module_path, decorators, is_test)
+            test = is_test or (tests is not None and _is_collected(actual, tests))
+            cls_node, methods, method_edges = _build_class_node(actual, source, file_path, module_path, decorators, test)
             nodes.append(cls_node)
             edges.append(Edge(source_id=file_node_id, target_id=cls_node.id, type=EdgeType.DEFINES))
             nodes.extend(methods)
