@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
@@ -103,6 +104,22 @@ def adapter(shop: tuple[Path, Path]) -> GraphStore:
 @pytest.fixture(scope="module")
 def cart_total(shop: tuple[Path, Path], adapter: GraphStore) -> Sites:
     return find_sites(adapter, CART_TOTAL, shop[0])
+
+
+def test_the_links_into_a_name_are_found_by_the_symbols_that_have_it(
+    shop: tuple[Path, Path], adapter: GraphStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without that SQLite walks through every link of the project for each question."""
+    asked, query = list[tuple[str, Any]](), GraphStore.query
+
+    def noted(self: GraphStore, sql: str, parameters: Any = None) -> list[tuple[Any, ...]]:
+        asked.append((sql, parameters))
+        return query(self, sql, parameters)
+
+    monkeypatch.setattr(GraphStore, "query", noted)
+    find_sites(adapter, CART_TOTAL, shop[0])
+    of_links = [query(adapter, f"EXPLAIN QUERY PLAN {sql}", given) for sql, given in asked if " Link " in sql]
+    assert of_links and all(any("links_into (target=?" in step for *_, step in plan) for plan in of_links)
 
 
 def class_at(sites: Sites, path: str, line: int) -> str:
