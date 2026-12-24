@@ -105,19 +105,41 @@ jobs:
           changed=$(git status --porcelain -- ../static)
           [ -z "$changed" ] || { echo "::error::code_intel/explorer/static is not what its source builds. Run npm ci && npm run build in code_intel/explorer/frontend and commit it:"; echo "$changed"; exit 1; }
 
-  pytest:
-    name: pytest (${{ matrix.os }}, Python ${{ matrix.python }})
-    runs-on: ${{ matrix.os }}
+  # The tests run on five machines for each Python. One job says who runs what, five run it, and one, which has the name that the tests
+  # have always had, is green only when all five were and every test file ran in one of them, once (.github/scripts/test_parts.py).
+  divide:
+    name: divide the tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read  # the seconds that each file took in an earlier run
+      contents: read
+    outputs:
+      parts: ${{ steps.divide.outputs.parts }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: divide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/test_parts.py divide 5
+
+  tests:
+    name: tests (Python ${{ matrix.python }}, part ${{ matrix.part }} of 5)
+    needs: divide
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
         python: >-
           ${{ fromJSON(github.event_name == 'pull_request' &&
               github.event.pull_request.user.login == github.repository_owner &&
               github.event.pull_request.head.repo.full_name == github.repository &&
               '["3.13"]' || '["3.11", "3.12", "3.13"]') }}
+        part: ["1", "2", "3", "4", "5"]
+    env:
+      TEST_FILES: ${{ fromJSON(needs.divide.outputs.parts)[matrix.part] }}
     steps:
       - uses: actions/checkout@v4
 
@@ -129,13 +151,77 @@ jobs:
         run: uv sync --locked --extra dev --python ${{ matrix.python }}
 
       - name: Run tests
-        # -n auto: one worker per core; each test module stays on one worker (--dist loadfile in pyproject.toml).
+        # -n auto: one worker per core; each test module stays on one worker (--dist loadfile in pyproject.toml), the longest first
+        # (--no-loadscope-reorder: in the order of TEST_FILES, not by the number of tests). tests/conftest.py leaves out all others.
         # UV_NO_SYNC: no `uv run`, here or inside a test, re-syncs the environment installed above. A test that ran
         # `uv sync --python 3.12` in the repository rebuilt .venv under the 3.11 and 3.13 jobs mid-run; conftest's
         # guard fails any test that changes the environment, by name.
         env:
           UV_NO_SYNC: "1"
-        run: uv run --python ${{ matrix.python }} python -m pytest -q -n auto --durations=60 --durations-min=0.5 code_intel/tests
+        run: >-
+          uv run --python ${{ matrix.python }} python -m pytest -q -n auto --no-loadscope-reorder
+          --junitxml=${{ runner.temp }}/tests.xml -o junit_family=xunit1 -o junit_duration_report=total code_intel/tests
+
+      - name: What ran
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/test_parts.py report ${{ runner.temp }}/tests.xml ${{ runner.temp }}/part-${{ matrix.python }}-${{ matrix.part }}-${{ github.run_attempt }}.json $TEST_FILES
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: part-${{ matrix.python }}-${{ matrix.part }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/part-${{ matrix.python }}-${{ matrix.part }}-${{ github.run_attempt }}.json
+          retention-days: 14
+
+  pytest:
+    name: pytest (${{ matrix.os }}, Python ${{ matrix.python }})
+    needs: [divide, tests]
+    if: always()  # GitHub counts a job that it leaves out as passed: this one has to run and say no when a part was red or never began
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: >-
+          ${{ fromJSON(github.event_name == 'pull_request' &&
+              github.event.pull_request.user.login == github.repository_owner &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              '["3.13"]' || '["3.11", "3.12", "3.13"]') }}
+    permissions:
+      actions: read  # the reports of the parts, those of an earlier attempt too
+      contents: read
+    steps:
+      # First: a run that is red here only repeats what another job said, and tests_on_main.py goes by that other job.
+      - name: Every part was green
+        env:
+          PARTS: ${{ needs.tests.result }}
+        run: |
+          echo "The parts of all Pythons together: $PARTS"
+          [ "$PARTS" = success ]
+
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() }}
+
+      # "Re-run failed jobs" leaves the green parts out, and their reports belong to the attempt before. Without a token this step lists
+      # the newest attempt only; with one it asks for the whole run. test_parts.py goes by the last attempt of each part.
+      - uses: actions/download-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          pattern: part-${{ matrix.python }}-*
+          path: ${{ runner.temp }}/parts
+          github-token: ${{ github.token }}
+
+      - name: Every test file ran, once
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/test_parts.py gather 5 ${{ runner.temp }}/parts ${{ runner.temp }}/test-seconds.json
+
+      - uses: actions/upload-artifact@v4  # by these the next runs divide their files, once this commit is on main
+        if: matrix.python == '3.13'
+        with:
+          name: test-seconds
+          path: ${{ runner.temp }}/test-seconds.json
+          retention-days: 14
 
   dogfood:
     # code-intel on its own repository (eval/dogfood.py): full build + `code-intel check` (fails on any violation). On a

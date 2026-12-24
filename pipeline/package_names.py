@@ -23,7 +23,7 @@ import re
 import shlex
 import stat
 import tomllib
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
@@ -38,17 +38,22 @@ _SEPARATORS = re.compile("[,\n]")
 def declared_import_names(repo_path: Path, py_paths: Iterable[str]) -> frozenset[str]:
     """Top-level names the packaging metadata of *repo_path* declares. *py_paths*: the repository-relative Python
     files."""
+    return names_declared(lambda path: read_small(repo_path, repo_path / path), py_paths)
+
+
+def names_declared(text: Callable[[str], str], py_paths: Iterable[str]) -> frozenset[str]:
+    """The same for files that are not on the disk. *text*: that of a repository-relative path, "" when it is not there."""
     names: set[str] = set()
-    for project in _project_dirs(repo_path, list(py_paths)):
-        names.update(_setup_py(read_small(repo_path, project / "setup.py")))
-        names.update(_setup_cfg(read_small(repo_path, project / "setup.cfg")))
-        names.update(_pyproject_names(pyproject(repo_path, project)))
+    for folder in _project_dirs(py_paths):
+        names.update(_setup_py(text(f"{folder}setup.py")))
+        names.update(_setup_cfg(text(f"{folder}setup.cfg")))
+        names.update(_pyproject_names(_toml(text(f"{folder}pyproject.toml"))))
     return frozenset(top for name in names for top in _tops(name))
 
 
-def _project_dirs(repo_path: Path, paths: list[str]) -> list[Path]:
-    dirs = {"/".join(Path(p).parts[:i]) for p in paths for i in range(len(Path(p).parts))}
-    return [repo_path / d if d else repo_path for d in sorted(dirs)]
+def _project_dirs(paths: Iterable[str]) -> list[str]:
+    """Every folder above one of the files, with the slash that ends it; "" is the top."""
+    return sorted({"".join(f"{part}/" for part in p.split("/")[:i]) for p in paths for i in range(len(p.split("/")))})
 
 
 def tests_say_the_same(repo_path: Path, reads: repo_files.RepoReads) -> bool:

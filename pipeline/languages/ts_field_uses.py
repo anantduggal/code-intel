@@ -48,18 +48,23 @@ class FieldUses:
 
     def of_any(self, types: list[Any], name: str) -> dict[str, float]:
         """The fields of a name that a value has where one of these types is asked for, as by the overloads of a function. Certain is only the
-        one that nothing else can be meant instead of, also none that is written in place, ``{ count: number }``, and is no symbol."""
-        meant = {field for ty in types if ty is not None for field in self._meant(ty, name)}
+        one that nothing else can be meant instead of: no type that cannot be read, and none that is written in place, ``{ count: number }``,
+        and is no symbol."""
+        meant = {field for ty in types for field in self._meant(ty, name)}
         sure = 1.0 if len(meant) == 1 and all(ty is None or ty[0] != "one of" for ty in types) else MAY_RUN
         return dict.fromkeys(sorted(filter(None, meant)), sure)
 
     def _meant(self, ty: Any, name: str) -> list[str | None]:
-        """Each declaration of a name in a type, None for one that is no symbol: several in ``A & (B | C)``."""
+        """Each declaration of a name in a type, None for one that is no symbol or not known: several in ``A & (B | C)``."""
+        if ty is None or ty[0] in ("unknown", "package"):
+            return [None]
         if ty[0] == "one of":
             return [field for option in ty[1] for field in self._meant(option, name)]
-        ways = self.walker.tr._ways(ty[1], name) if ty[0] in ("class", "static") else None
+        ways = self.walker.tr._ways(ty[1], name) if ty[0] in ("class", "static") else []
+        if ways is None:  # a part of it cannot be read, and may have the name
+            return [None]
         # A part without a name of its own, ``type Seat = Readonly<{ no: number }> & ...``, has the fields of the type that it is part of.
-        holders = [way[-1] if way[-1].name else ty[1] for way in ways or ()]
+        holders = [way[-1] if way[-1].name else ty[1] for way in ways]
         return [self._declared(holder, name, static=ty[0] == "static") for holder in holders]
 
     def _declared(self, info: ClassInfo, name: str, *, static: bool = False) -> str | None:
@@ -68,7 +73,7 @@ class FieldUses:
         fields = [
             node for end in ("", "#2") if info.name and (node := self.graph.get_node(f"{path}.{name}{end}:{NodeKind.FIELD}")) is not None
         ]
-        return next((node.id for node in fields if is_static(node) == static), fields[0].id if fields else None)
+        return next((node.id for node in fields if is_static(node) == static), None)  # ``Cat.name`` is what the class is called
 
     def _of_an_enum(self, obj: Any, name: str) -> dict[str, float]:
         """``Kind.Big``."""
@@ -85,7 +90,10 @@ class FieldUses:
 
     def member(self, node: Any, obj: Any, name: str) -> None:
         """``x.count`` and ``x["count"]``. An expression always stands in something, the program at last."""
-        fields = self.named(self.walker.infer(obj), name) or self._of_an_enum(obj, name)
+        ty = self.walker.infer(obj)
+        if obj.type == "this" and ty is not None and ty[0] == "class" and _is_the_class(obj):
+            ty = ("static", ty[1])
+        fields = self.named(ty, name) or self._of_an_enum(obj, name)
         if not fields and obj.type == "this":
             fields = self.of_any(self.walker.said_of_this(obj), name)
         if not fields:
@@ -182,6 +190,18 @@ class FieldUses:
             if use.values:
                 metadata["values"] = [list(each) for each in dict.fromkeys(sorted(use.values))]
             yield Edge(source_id=user, target_id=id_, type=kind, confidence=surest, metadata=metadata)
+
+
+def _is_the_class(this: Any) -> bool:
+    """Whether ``this`` stands in a static method, a static field or a ``static {}`` block: there it is the class, and no object of it."""
+    node = this.parent
+    while node is not None and node.type not in ("function_declaration", "function_expression", "generator_function", "program"):
+        if node.type == "class_static_block":
+            return True
+        if node.type in ("method_definition", "public_field_definition", "field_definition"):
+            return any(c.type == "static" for c in node.children)
+        node = node.parent
+    return False
 
 
 def set_anew(tr: Any, classes: Iterable[tuple[str, Any]]) -> Iterator[Edge]:

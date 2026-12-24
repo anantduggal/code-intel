@@ -1,5 +1,6 @@
 """An update gives the graph a fresh build gives, whichever file or declaration goes away or comes back."""
 
+import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -111,8 +112,11 @@ LAYOUTS = ("its own", "--frontend")  # a repository's TypeScript at its real pat
 
 def _build(repo: Repo, layout: str, db: Path, *mode: str) -> KnowledgeGraph:
     side = ["--frontend", str(repo.path)] if layout == "--frontend" else []
-    result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), *side, "--db", str(db), *mode], catch_exceptions=False)
-    assert result.exit_code == 0, result.output
+    result = CliRunner().invoke(
+        cli, ["build", "--repo", str(repo.path), *side, "--db", str(db), "--verbose", *mode], catch_exceptions=False
+    )
+    assert result.exit_code == 0 and "falling back" not in result.output, result.output
+    assert not mode or "Incremental:" in result.output, "a graph of an earlier build was taken, so this proves nothing"
     return load(db)
 
 
@@ -123,23 +127,27 @@ def _without_each(text: str) -> list[str | None]:
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
-@pytest.mark.parametrize("name", FILES)
-def test_an_update_equals_a_fresh_build(tmp_path: Path, name: str, layout: str) -> None:
+@pytest.mark.parametrize(
+    "names", [[name for name in FILES if not name.endswith(".py")], ["shop/cart.py"]], ids=["TypeScript", "Python alone"]
+)
+def test_an_update_equals_a_fresh_build(tmp_path: Path, names: list[str], layout: str) -> None:
+    """The project once for each of these files, in a folder of its own, and each folder's own file goes through its versions."""
     repo = Repo(tmp_path / "repo")
-    for path, text in FILES.items():
-        repo.write(path, text)
+    versions: dict[str, list[str | None]] = {}
+    for number, name in enumerate(names):
+        for path, text in FILES.items():
+            repo.write(f"p{number}/{path}", text)
+        versions[f"p{number}/{name}"] = [*_without_each(FILES[name]), FILES[name]]
     repo.commit("start")
-    updated = tmp_path / "updated" / "graph.db"
-    start = _build(repo, layout, updated)
-    for i, text in enumerate([*_without_each(FILES[name]), FILES[name]]):
-        if text is None:
-            repo.git("rm", "-q", name)
-        else:
-            repo.write(name, text)
-        repo.commit(f"version {i}")
-        fresh = start if text == FILES[name] else _build(repo, layout, tmp_path / f"fresh{i}" / "graph.db")
-        diff = diff_layer1(_build(repo, layout, updated, "--incremental"), fresh)
-        assert diff.empty, f"{name} as\n{text}\n{diff}"
+    _build(repo, layout, tmp_path / "updated" / "graph.db")
+    for step in range(max(map(len, versions.values()))):
+        for path, texts in versions.items():
+            if step < len(texts):
+                (repo.path / path).unlink(missing_ok=True) if (text := texts[step]) is None else repo.write(path, text)
+        repo.commit(f"version {step}")
+        fresh = _build(repo, layout, tmp_path / f"fresh{step}" / "graph.db")
+        diff = diff_layer1(_build(repo, layout, tmp_path / "updated" / "graph.db", "--incremental"), fresh)
+        assert diff.empty, f"{[(path, texts[step]) for path, texts in versions.items() if step < len(texts)]}\n{diff}"
 
 
 def test_an_import_whose_file_goes_and_comes_back(tmp_path: Path) -> None:
@@ -209,13 +217,32 @@ def _kept_and_fresh(
         web.git("add", "-A")
         (log, updated), (_, fresh) = rows("kept", "--incremental"), rows(f"fresh{number}")
         assert fresh != known, "the step changes nothing, so this proves nothing"
-        assert "Database: patched" in log, "the whole graph was written anew, so the rows prove nothing"
+        assert "Rows changed: " in log, "the whole graph was written anew, so the rows prove nothing"
         assert stored_db_diff(tmp_path / "kept" / "graph.db", tmp_path / f"fresh{number}" / "graph.db") == ""
         known = fresh
         yield log, updated, fresh
 
 
-HISTORIES: dict[str, tuple[dict[str, str], list[Callable[[Repo], object]]]] = {
+def _own(folder: str, text: str) -> str:
+    """The text with names that no other folder has: what is used in one folder counts as used in all, so a name in common
+    would hide that a symbol of this history stops or starts being used. A path keeps its words, as each stands behind a ``/``."""
+    return re.sub(r"(?<!/)\b(again|bill|first|make|other|pay|read|tax)\b", rf"\1_{folder}", text)
+
+
+class _Folder:
+    """A folder of the repository, for a history that was written for a whole one."""
+
+    def __init__(self, web: Repo, name: str) -> None:
+        self.web, self.name = web, name
+
+    def write(self, path: str, text: str) -> None:
+        self.web.write(f"{self.name}/{path}", _own(self.name, text))
+
+    def git(self, *words: str) -> None:
+        self.web.git(*(f"{self.name}/{word}" if "/" in word else word for word in words))
+
+
+HISTORIES: dict[str, tuple[dict[str, str], list[Callable[[Repo | _Folder], object]]]] = {
     "the reader of a value that is no symbol": (
         {**VALUES, "src/reads.ts": 'import { a } from "./parts"\n\nexport function read() { return a }\n'},
         [lambda web: web.write("src/reads.ts", 'import { a } from "./parts"\n\nexport function again() { return a }\n')],
@@ -271,6 +298,19 @@ HISTORIES: dict[str, tuple[dict[str, str], list[Callable[[Repo], object]]]] = {
             lambda web: web.write("src/shop/price.ts", "export function bill() { return 2 }\n\nexport const more = 1\n"),
             lambda web: web.write("src/shop/tax.ts", "export function tax() { return 1 }\n"),
             lambda web: web.git("mv", "src/shop/price.ts", "src/shop/cost.ts"),
+        ],
+    ),
+    "a module imported by a name that Nuxt gives": (
+        {
+            "package.json": '{"dependencies": {"nuxt": "^4.0.0"}}\n',
+            "nuxt.config.ts": "export default defineNuxtConfig({ alias: { shop: './src/shop' } })\n",
+            "pages/list.vue": "<script setup>\nimport { bill } from '~/src/shop/price'\nimport { tax } from 'shop/tax'\nbill()\ntax()\n</script>\n",
+            "src/shop/price.ts": "import { tax } from './tax'\nexport function bill() { return tax() }\n",
+            "src/shop/tax.ts": "export function tax() { return 1 }\n",
+        },
+        [
+            lambda web: web.write("app/src/shop/price.ts", "export function bill() { return 3 }\n"),
+            lambda web: (web.git("rm", "-q", "-f", "app/src/shop/price.ts"), web.write("src/pad0.ts", "export const pad0 = 0\n")),
         ],
     ),
     "a package of the workspace": (
@@ -369,10 +409,27 @@ export function check(n: number) { return n }
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
-@pytest.mark.parametrize("name", HISTORIES)
-def test_files_that_an_update_leaves_as_they_are(tmp_path: Path, name: str, layout: str) -> None:
-    for _log, updated, fresh in _kept_and_fresh(tmp_path, layout, *HISTORIES[name]):
+def test_files_that_an_update_leaves_as_they_are(tmp_path: Path, layout: str) -> None:
+    """The histories side by side, each in a folder of its own, after an edit elsewhere: so it is known what each is like before."""
+    folders = {f"h{number}": history for number, history in enumerate(HISTORIES.values())}
+    files = {f"{folder}/{path}": _own(folder, text) for folder, (texts, _) in folders.items() for path, text in texts.items()}
+    before: dict[str, list[str]] = {}
+
+    def together(step: int) -> Callable[[Repo], object]:
+        return lambda web: [edits[step](_Folder(web, folder)) for folder, (_, edits) in folders.items() if step < len(edits)]
+
+    def elsewhere(web: Repo) -> None:
+        web.write("src/pad0.ts", "export const pad0 = 0\n")
+
+    steps = [elsewhere, *(together(step) for step in range(max(len(edits) for _, edits in folders.values())))]
+    for step, (_log, updated, fresh) in enumerate(_kept_and_fresh(tmp_path, layout, files, steps), -1):
         assert updated == fresh, sorted(set(updated) ^ set(fresh))
+        for name, (folder, (_, edits)) in zip(HISTORIES, folders.items(), strict=True):
+            rows = [row for row in fresh if re.match(rf"\w+\((source_)?id='(frontend/)?{folder}/", row)]  # its own files' alone
+            assert rows and (not 0 <= step < len(edits) or rows != before[folder]), (
+                f"step {step} of {name!r} changes nothing, so this proves nothing"
+            )
+            before[folder] = rows
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)

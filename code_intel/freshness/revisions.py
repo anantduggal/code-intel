@@ -5,7 +5,7 @@ Layout of a state directory (default ``.code-intel/``)::
     CURRENT              {"rev", "sha", "published_at"}: the revision readers use; replaced atomically
     build.lock           held by the one build that may run at a time
     .gitignore           "*": the repository's git leaves the folder out (:func:`make_state_dir`)
-    graphs/<rev>/        graph.db, graph.pickle, manifest.json, search sidecars, caches
+    graphs/<rev>/        graph.db, manifest.json, search sidecars, caches
     graphs/.staging-*/   a build in progress, never read
 
 A build never writes into a directory a reader has open: servers keep serving
@@ -60,18 +60,19 @@ DEFAULT_KEEP = 3
 _REVISION_NAME = re.compile(r"[0-9]{8}T[0-9]{12}Z-[^/\\]{1,12}")  # as ``publish`` gives it
 _STAGING_NAME = re.compile(re.escape(STAGING_PREFIX) + r"[0-9]+-[0-9a-f]{8}")  # as ``stage`` gives it
 
-# The database itself is rebuilt by every build; everything else (pickle, manifest,
+# The database itself is rebuilt by every build; everything else (manifest,
 # search sidecars, embedding and enrichment caches) seeds the next build. The entries
 # of a state directory are never seeded: ``--db`` can name a folder that is both.
 # graph.db.wal and graph.db.lock: beside a graph from before December 2026.
-_NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR)
+# ``graph.pickle`` held the graph a second time, in versions before the store in SQLite.
+_NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", "graph.pickle", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR, NOTE)
 
 
 def clone_or_copy(src: Path, dst: Path) -> str:
     """Copy ``src`` to the new path ``dst``; a copy-on-write clone where the file system has one.
 
     Every build starts by copying the published revision into staging: the database for an incremental build (which
-    patches it, GraphStore.apply_delta; 83 MB on Django) and the sidecars it reads or extends (pickle, search indexes,
+    patches it, GraphStore.update; 83 MB on Django) and the sidecars it reads or extends (search indexes,
     embedding arrays and caches). APFS ``clonefile`` and Linux ``FICLONE`` (btrfs, XFS, bcachefs) share the blocks
     until they change: on APFS a clone took 0.1-0.3 ms for 1-80 MB, where ``shutil.copy2`` took 150 ms for 80 MB.
     Elsewhere it is a plain copy. A symlink is followed, as by ``shutil.copy2``. Returns "clone" or "copy".
@@ -134,18 +135,22 @@ def _is_named(file: Path) -> bool:
 
 
 def _database_in(revision: Path) -> str | None:
-    """What the database that the build of this revision wrote is called; None when it holds none. A build carried those of
-    other names along, which are older."""
+    """What the database that the build of this revision wrote is called; None when it holds none, or when another build has
+    just cleared it. A build carried those of other names along, which are older."""
     if (revision / DATABASE).exists():
         return DATABASE
-    found = [file for file in revision.iterdir() if _is_named(file)]
-    return max(found, key=lambda file: file.stat().st_mtime_ns).name if found else None
+    with contextlib.suppress(FileNotFoundError):
+        found = [file for file in revision.iterdir() if _is_named(file)]
+        return max(found, key=lambda file: file.stat().st_mtime_ns).name if found else None
+    return None
 
 
 def _waits_for_its_own(revision: Path) -> bool:
     """Whether a revision from when all names shared one state holds a database whose name has no state of its own yet."""
     folder = revision.parent.parent
-    return any(RevisionStore(state_of(folder / file.name)).current() is None for file in revision.iterdir() if _is_named(file))
+    with contextlib.suppress(FileNotFoundError):  # another build has just cleared it: nothing waits there
+        return any(RevisionStore(state_of(folder / file.name)).current() is None for file in revision.iterdir() if _is_named(file))
+    return False
 
 
 class BuildLocked(RuntimeError):
@@ -162,7 +167,8 @@ def _link_in(place: Path) -> Path | None:
         return place
     folders = [place] if place.is_dir() else []
     while folders:
-        with os.scandir(folders.pop()) as entries:
+        # another build may move its folder into place, or take it away, while this one looks: what is gone leads nowhere
+        with contextlib.suppress(FileNotFoundError), os.scandir(folders.pop()) as entries:
             for entry in entries:
                 if entry.is_symlink():
                     return Path(entry.path)
@@ -241,7 +247,7 @@ class RevisionStore:
         path = self.graphs / rev
         if not _REVISION_NAME.fullmatch(rev):
             return None
-        if path.is_dir() and _database_in(path) in (DATABASE, None):
+        if _database_in(path) in (DATABASE, None) and path.is_dir():
             return Revision(rev=rev, path=path, sha=str(data.get("sha", "")), published_at=str(data.get("published_at", "")))
         kept = self.revisions()
         return Revision(rev=kept[-1], path=self.graphs / kept[-1], sha="", published_at="") if kept else None
@@ -277,7 +283,7 @@ class RevisionStore:
 
     def revisions(self) -> list[str]:
         """Published revision names, oldest first."""
-        return [path.name for path in self._published() if _database_in(path) in (DATABASE, None)]
+        return [path.name for path in self._published() if _database_in(path) in (DATABASE, None) and path.is_dir()]
 
     def reuse_order(self) -> list[Path]:
         """Where a build may find its result already made: the current state, then the other kept revisions, newest
@@ -302,12 +308,7 @@ class RevisionStore:
         return staging
 
     def publish(self, staging: Path, sha: str = "") -> Revision:
-        """Move a finished staging directory into place and point CURRENT at it.
-
-        A top-level ``layer2`` key in the revision's manifest.json (complete / pending,
-        written by the Layer-2 stage) is copied into CURRENT, so readers and the watcher
-        see it without opening the revision.
-        """
+        """Move a finished staging directory into place and point CURRENT at it."""
         now = datetime.now(UTC)
         target = self.graphs / f"{now:%Y%m%dT%H%M%S%fZ}-{(sha or 'nogit')[:12]}"
         os.replace(staging, target)
@@ -319,18 +320,14 @@ class RevisionStore:
         return self._point_current(revision, sha, datetime.now(UTC))
 
     def _point_current(self, target: Path, sha: str, now: datetime) -> Revision:
-        record: dict[str, object] = {"rev": target.name, "sha": sha, "published_at": now.isoformat()}
-        with contextlib.suppress(OSError, ValueError, AttributeError):
-            layer2 = json.loads((target / "manifest.json").read_text()).get("layer2")
-            if layer2 is not None:
-                record["layer2"] = layer2
+        record = {"rev": target.name, "sha": sha, "published_at": now.isoformat()}
         tmp = self.state_dir / f".{CURRENT_FILE}.{os.getpid()}.tmp"
         with open(tmp, "w") as f:
             json.dump(record, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.state_dir / CURRENT_FILE)
-        return Revision(rev=target.name, path=target, sha=sha, published_at=str(record["published_at"]))
+        return Revision(rev=target.name, path=target, sha=sha, published_at=record["published_at"])
 
     @staticmethod
     def discard(staging: Path) -> None:
@@ -467,7 +464,7 @@ def is_a_copy(db: str | Path) -> bool:
 
 
 def graph_dir(db: str | Path) -> Path:
-    """The directory holding the graph's files (pickle, manifest, search indexes) for a ``--db`` argument, or for the
+    """The directory holding the graph's files (database, manifest, search indexes) for a ``--db`` argument, or for the
     database that :func:`resolve_graph` gave.
 
     Readers must not use ``Path(db).parent``: with published revisions, ``<state>/`` holds only

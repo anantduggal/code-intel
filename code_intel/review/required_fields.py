@@ -20,21 +20,25 @@ import ast
 import posixpath
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import partial
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.review.checks import Context, is_test_path, qual_of
 from code_intel.review.fields import (
+    _CLASS_VAR,
     _DECORATORS,
     _MAX_BASE_DEPTH,
     Model,
-    _canonical,
     _class_names,
     _ClassDef,
     _dotted,
     _last,
     _reader_files,
     _renamed_to,
+    _Same,
+    _same_type,
     _Side,
+    _type_of,
 )
 from code_intel.review.model import Evidence, Finding
 
@@ -131,31 +135,31 @@ def _own_params(c: _ClassDef, kind: str, deco: ast.expr | None) -> Iterator[Para
     for stmt in c.node.body:
         if isinstance(stmt, ast.AnnAssign) and _dotted(stmt.annotation).rsplit(".", 1)[-1] == "KW_ONLY":
             keyword_only = True  # dataclasses: every field after `_: KW_ONLY` is keyword-only
-        elif (p := _param(stmt, c.path, kind, keyword_only=keyword_only, classic=classic)) is not None:
+        elif (p := _param(stmt, c, kind, keyword_only=keyword_only, classic=classic)) is not None:
             yield p
 
 
-def _param(stmt: ast.stmt, path: str, kind: str, *, keyword_only: bool, classic: bool) -> Param | None:
-    target, annotation, value = _declared(stmt, kind)
+def _param(stmt: ast.stmt, c: _ClassDef, kind: str, *, keyword_only: bool, classic: bool) -> Param | None:
+    target, type_, value = _declared(stmt, kind, c.names)
     if target is None or (classic and not _is_field_call(value)) or (kind == "pydantic model" and target.startswith("_")):
         return None  # not a field; a pydantic attribute with a leading underscore is private, not a field
     name = target.lstrip("_") if kind == "attrs" else target  # attrs drops a leading underscore from the parameter
     if isinstance(value, ast.Call) and _is_field_call(value):
-        return _from_field_call(value, name, path, stmt.lineno, keyword_only=keyword_only)
-    return Param((name,), path, stmt.lineno, value is None and not _may_default_to_none(kind, annotation), keyword_only)
+        return _from_field_call(value, name, c.path, stmt.lineno, keyword_only=keyword_only)
+    return Param((name,), c.path, stmt.lineno, value is None and not _may_default_to_none(kind, type_), keyword_only)
 
 
-def _may_default_to_none(kind: str, annotation: str) -> bool:
+def _may_default_to_none(kind: str, type_: str) -> bool:
     """pydantic 1 gives an Optional field a None default, pydantic 2 does not: such a field is not counted as
     required (a missed break is cheaper than a false one)."""
-    return kind == "pydantic model" and "None" in _canonical(annotation).split("|")
+    return kind == "pydantic model" and "None" in type_.split("|")
 
 
-def _declared(stmt: ast.stmt, kind: str) -> tuple[str | None, str, ast.expr | None]:
-    """(name, annotation, value) of a field declaration: ``x: T [= v]``, or attrs' ``x = attr.ib(…)``."""
+def _declared(stmt: ast.stmt, kind: str, names: dict[str, str]) -> tuple[str | None, str, ast.expr | None]:
+    """(name, type, value) of a field declaration: ``x: T [= v]``, or attrs' ``x = attr.ib(…)``."""
     if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-        annotation = ast.unparse(stmt.annotation)
-        return (None, "", None) if "ClassVar" in annotation else (stmt.target.id, annotation, stmt.value)
+        type_ = _type_of(stmt.annotation, names)
+        return (None, "", None) if _CLASS_VAR in type_ else (stmt.target.id, type_, stmt.value)
     if kind == "attrs" and isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
         return (stmt.targets[0].id, "", stmt.value) if _is_field_call(stmt.value) else (None, "", None)
     return None, "", None
@@ -192,11 +196,11 @@ def _spreads(call: ast.Call) -> bool:
 
 def required_changes(ctx: Context, base: _Side, head: _Side) -> Iterator[RequiredChange]:
     """Each data model, in a file the change edits, whose ``__init__`` requires a parameter it did not before."""
-    for path in sorted(p for p in ctx.added_by_file if p.endswith(".py")):
+    for path in sorted(p for p in ctx.added_by_file if ctx.head.is_python(p)):
         old = _base_path(ctx, path)
         for qual, after in head.models(path).items():
             before = base.model(old, qual) if old else None
-            change = _required_change(base, head, before, after)
+            change = _required_change(ctx, base, head, before, after)
             if change is not None:
                 yield change
 
@@ -207,13 +211,13 @@ def _base_path(ctx: Context, path: str) -> str | None:
     return fd.old_path if fd else path
 
 
-def _required_change(base: _Side, head: _Side, before: Model | None, after: Model) -> RequiredChange | None:
+def _required_change(ctx: Context, base: _Side, head: _Side, before: Model | None, after: Model) -> RequiredChange | None:
     if before is None or before.kind != after.kind:
         return None
     was, now = init_params(base, before), init_params(head, after)
     if was is None or now is None:
         return None
-    renamed = _renamed(before, after)
+    renamed = _renamed(before, after, partial(_same_type, ctx, (base, before), (head, after)))
     new = tuple(p for p in _newly_required(was, now, renamed) if _declares(after, p))
     return RequiredChange(after, was, now, new, renamed) if new else None
 
@@ -229,12 +233,12 @@ def _declares(model: Model, p: Param) -> bool:
     return p.path == model.path and model.line <= p.line <= model.end
 
 
-def _renamed(before: Model, after: Model) -> frozenset[str]:
+def _renamed(before: Model, after: Model, same: _Same) -> frozenset[str]:
     """The new names of fields the change renamed (one gone and one added with the same type), as `field-contract`
     pairs them."""
     gone = [f for name, f in before.fields.items() if name not in after.fields]
     new = [f for name, f in after.fields.items() if name not in before.fields]
-    return frozenset(t.name for g in gone if (t := _renamed_to(g, gone, new)) is not None)
+    return frozenset(t.name for g in gone if (t := _renamed_to(g, gone, new, same)) is not None)
 
 
 def construction_sites(ctx: Context, base: _Side, head: _Side, change: RequiredChange) -> list[Site]:
@@ -417,7 +421,7 @@ def django_findings(ctx: Context, base: _Side, head: _Side) -> list[Finding]:
     """A NOT NULL column with no default that a change adds to an existing model (or a column that stops allowing
     null, or loses its default), in an app that keeps migrations, with no migration in the change naming it."""
     bd, hd = _Django(base), _Django(head)
-    paths = sorted(p for p in ctx.added_by_file if p.endswith(".py") and _keeps_migrations(ctx, p))
+    paths = sorted(p for p in ctx.added_by_file if ctx.head.is_python(p) and _keeps_migrations(ctx, p))
     return [f for path in paths for f in _django_file(ctx, bd, hd, path)]
 
 

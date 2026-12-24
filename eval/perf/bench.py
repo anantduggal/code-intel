@@ -21,7 +21,7 @@ FIXTURES = {
     "vscode": ("1.96.0", "138f619c86f1199955d53b4166bef66ef252935c", ".ts", "DisposableStore", "src/"),
     "terraform": ("v1.10.3", "7f205bcb3170da14ebb90d27cc170ddfe168e912", ".go", "Context", "internal/"),
 }
-SEED = ("graph.pickle", "manifest.json", "text_representations.json")
+SEED = ("graph.db", "manifest.json", "text_representations.json")
 
 
 def git(repo: Path, *args: str) -> str:

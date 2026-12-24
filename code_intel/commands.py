@@ -29,7 +29,9 @@ class _Row:
 
 _ROWS = (
     _Row(
-        "backfill-features", "code_intel.cli:backfill_features", "Rebuild Pinecone + JSON index + _index.md from existing markdown files."
+        "backfill-features",
+        "code_intel.synthesis.commands:backfill_features",
+        "Rebuild Pinecone + JSON index + _index.md from existing markdown files.",
     ),
     _Row(
         "build",
@@ -65,6 +67,11 @@ _ROWS = (
         "Blast radius of a diff: changed symbols, dependents by tier, callers outside the diff, tests to run.",
     ),
     _Row("docs", "code_intel.cli:docs", "Write Markdown docs for the indexed repo: one page per module plus an index."),
+    _Row(
+        "explain",
+        "code_intel.cli_graph.commands:explain",
+        "How TOPIC works, in your own words: the way through it, function by function, with the code.",
+    ),
     _Row(
         "explore",
         "code_intel.explorer.command:explore",
@@ -125,7 +132,7 @@ _ROWS = (
     ),
     _Row(
         "serve",
-        "code_intel.cli:serve",
+        "code_intel.explorer.command:serve",
         "Start the MCP server over HTTP (JSON-RPC transport), on localhost unless --host says otherwise.",
     ),
     _Row(
@@ -148,9 +155,13 @@ _ROWS = (
     _Row(
         "status",
         "code_intel.freshness.commands:status",
-        "Show how fresh the graph is: revision vs HEAD, lag, Layer-2 state, build activity, update times.",
+        "Show how fresh the graph is: revision vs HEAD, lag, build activity, update times.",
     ),
-    _Row("synthesize", "code_intel.cli:synthesize", "Generate feature documentation from a PR, commit range, or recent changes."),
+    _Row(
+        "synthesize",
+        "code_intel.synthesis.commands:synthesize",
+        "Generate feature documentation from a PR, commit range, or recent changes.",
+    ),
     _Row(
         "tests-for",
         "code_intel.advanced.cli:tests_for_cmd",

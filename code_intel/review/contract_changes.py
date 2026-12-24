@@ -28,9 +28,10 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from code_intel.constants import NodeKind
-from code_intel.review.checks import class_bases, qual_of, span
+from code_intel.constants import PYTHON_EXTENSIONS, NodeKind
+from code_intel.review.checks import by_name_alone, class_bases, qual_of, span
 from code_intel.review.model import Evidence, Finding
+from pipeline.languages.of_file import is_written_in
 
 if TYPE_CHECKING:
     from code_intel.models import Node
@@ -145,7 +146,7 @@ def _changes(new: Contract, old: Contract) -> Iterator[Change]:
 
 def _function(snap: Snapshot, n: Node) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
     """The def of *n* in its file at *snap*: the one of its name nearest its start line."""
-    if not n.file_path.endswith((".py", ".pyi")):
+    if not is_written_in(n, "python", PYTHON_EXTENSIONS):
         return None
     try:
         tree = ast.parse("\n".join(snap.lines(n.file_path)))
@@ -202,7 +203,7 @@ def _at_risk(ctx: Context, fn: Node, change: Change, new: Contract, old: Contrac
     seen = 0
     for e in ctx.hix.callers(fn.id):
         caller, line = ctx.hix.nodes.get(e.source_id), (e.metadata or {}).get("call_line")
-        if caller is None or not line or seen >= MAX_SITES:
+        if caller is None or not line or seen >= MAX_SITES or by_name_alone(e):
             continue
         for call, parents, scope in _calls(ctx, caller, line, fn.name):
             why = _risk(change, call, parents, scope, new, old, ctx)

@@ -28,7 +28,7 @@ class ContextView:
         self.added: dict[str, set[int]] = ctx.added_by_file
         self.removed: dict[str, set[int]] = ctx.removed_by_file
         self._files = set(ctx.head.files)
-        self._python = sorted(p for p in self._files if p.endswith(".py"))
+        self._python = sorted(p for p in self._files if ctx.head.is_python(p))
         self._uses: dict[str, list[tuple[str, int]]] = {}  # each entry of a changed list asks for the same readers
 
     def read(self, side: str, path: str) -> str | None:

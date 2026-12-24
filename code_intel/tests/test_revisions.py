@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -57,7 +59,7 @@ def test_publish_resolve_and_state_dir(tmp_path: Path) -> None:
 def test_stage_seeds_everything_but_the_database(tmp_path: Path) -> None:
     store = RevisionStore(tmp_path / ".code-intel")
     built = store.stage()
-    for name in ("graph.pickle", "manifest.json", "text_representations.json", "graph.db", "graph.db.wal"):
+    for name in ("manifest.json", "text_representations.json", "graph.db", "graph.db.wal"):
         (built / name).write_text(name)
     (built / "embedding_index").mkdir()
     (built / "embedding_index" / "vectors.json").write_text("[]")
@@ -65,7 +67,7 @@ def test_stage_seeds_everything_but_the_database(tmp_path: Path) -> None:
 
     staging = store.stage(seed_from=store.input_dir())
     seeded = {p.name for p in staging.iterdir()}
-    assert seeded == {"graph.pickle", "manifest.json", "text_representations.json", "embedding_index"}
+    assert seeded == {"manifest.json", "text_representations.json", "embedding_index"}
     assert (staging / "embedding_index" / "vectors.json").read_text() == "[]"
     assert len(store.revisions()) == 1  # staging is never a revision
 
@@ -74,23 +76,23 @@ def test_a_build_copies_nothing_that_a_question_beside_it_takes_away_again(tmp_p
     """Two questions at once after an edit: one builds from the graph's folder while the other writes its note there."""
     graph = tmp_path / "before"
     (graph / f"{NOTE}k3x9").mkdir(parents=True)
-    for name in ("graph.pickle", NOTE, f"{NOTE}m75m84", f"{NOTE}k3x9/name"):
+    for name in ("bm25_index.json", NOTE, f"{NOTE}m75m84", f"{NOTE}k3x9/name"):
         (graph / name).write_text("{}")
     staging = RevisionStore(tmp_path / ".code-intel").stage(seed_from=graph)
-    assert [p.name for p in staging.iterdir()] == ["graph.pickle"]
+    assert [p.name for p in staging.iterdir()] == ["bm25_index.json"]
 
 
 def test_staging_clones_every_seeded_file_including_those_in_segment_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Every seeded file goes through clone_or_copy, so a copy-on-write file system shares the blocks.
 
-    A plain copy of Django's sidecars (pickle, search indexes) cost about 0.1 s per incremental build.
+    A plain copy of Django's sidecars (then with the pickled graph, now without) cost about 0.1 s per incremental build.
     """
     from code_intel.freshness import revisions
 
     state, before = tmp_path / ".code-intel", tmp_path / "before"
     (before / "bm25_index.parts").mkdir(parents=True)
     (before / "bm25_index.parts" / "seg-0001.json").write_text("{}")
-    (before / "graph.pickle").write_text("pickle")
+    (before / "manifest.json").write_text("{}")
     (before / "graph.db").write_text("db")
     clone, cloned = revisions.clone_or_copy, []
 
@@ -101,7 +103,7 @@ def test_staging_clones_every_seeded_file_including_those_in_segment_folders(tmp
     monkeypatch.setattr(revisions, "clone_or_copy", spy)
     staging = RevisionStore(state).stage(seed_from=before, seed_db=True)
 
-    assert sorted(cloned) == ["bm25_index.parts/seg-0001.json", "graph.db", "graph.pickle"]
+    assert sorted(cloned) == ["bm25_index.parts/seg-0001.json", "graph.db", "manifest.json"]
     assert (staging / "bm25_index.parts" / "seg-0001.json").read_text() == "{}"
 
 
@@ -113,10 +115,11 @@ def test_only_an_update_starts_with_a_copy_of_the_database(tmp_path: Path, monke
     repo = _shop(tmp_path)
     db = tmp_path / "state" / name
     assert _build(repo, db).exit_code == 0
+    (graph_dir(db) / "graph.pickle").write_bytes(b"the graph a second time, as an older version kept it")
     clone, copied = revisions.clone_or_copy, []
     monkeypatch.setattr(revisions, "clone_or_copy", lambda src, dst: copied.append(dst.name) or clone(src, dst))
     assert _build(repo, db).exit_code == 0
-    assert "graph.pickle" in copied and "graph.db" not in copied
+    assert "manifest.json" in copied and "graph.db" not in copied and "graph.pickle" not in copied
     copied.clear()
     repo.write("shop/added_here.py", "def added_here():\n    return 1\n")
     repo.commit("one more file")
@@ -173,7 +176,7 @@ A_GRAPH = "graphs/20260101T000000000000Z-abc"
 
 
 @pytest.mark.parametrize(
-    "link", ["", "graphs", "build.lock", "review-cache", A_GRAPH, f"{A_GRAPH}/graph.pickle", f"{A_GRAPH}/bm25_index.parts/seg.json"]
+    "link", ["", "graphs", "build.lock", "review-cache", A_GRAPH, f"{A_GRAPH}/graph.db", f"{A_GRAPH}/bm25_index.parts/seg.json"]
 )
 def test_a_build_writes_nothing_where_a_link_of_the_repository_leads(tmp_path: Path, link: str) -> None:
     repo = _shop(tmp_path)
@@ -231,11 +234,47 @@ def test_a_folder_that_the_user_names_may_be_a_link_and_hold_links(tmp_path: Pat
     refuse_links(db.parent)
 
 
+def test_what_another_build_takes_away_ends_no_question(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It publishes its folder, or clears an old graph, between the listing of the folder above and the look into this one."""
+    store, look = RevisionStore(tmp_path / ".code-intel"), os.scandir
+    first, second = _publish(store, "a" * 40, "first"), _publish(store, "b" * 40, "second")
+    staging = store.stage()
+    (staging / "bm25_body.parts").mkdir()
+    going = [staging / "bm25_body.parts"]
+
+    def just_gone(folder: Path) -> Iterator[os.DirEntry[str]]:
+        if folder in going:
+            going.remove(folder)
+            shutil.move(folder, tmp_path / f"gone-{len(going)}")
+        return look(folder)
+
+    monkeypatch.setattr(os, "scandir", just_gone)
+    refuse_links(store.state_dir)
+    assert not going
+    going.append(staging)
+    for revision in (first, second):  # the one that is looked at last, whichever it is, holds a link
+        (revision / "graph.db").symlink_to(tmp_path)
+        with pytest.raises(LinkedState, match=r"graph\.db"):
+            refuse_links(store.state_dir)
+        (revision / "graph.db").unlink()
+
+    listed = Path.iterdir
+
+    def just_cleared(folder: Path) -> Iterator[Path]:
+        if folder == first and first.exists():
+            shutil.rmtree(first)
+        return listed(folder)
+
+    monkeypatch.setattr(os, "scandir", look)
+    monkeypatch.setattr(Path, "iterdir", just_cleared)
+    assert store.reuse_order() == [second] and store.revisions() == [second.name]
+
+
 @pytest.mark.parametrize("place", ["../../outside", "../../outside/charts", "/", "..", ".", "", "charts"])
 def test_current_names_only_a_folder_that_a_build_made(tmp_path: Path, place: str) -> None:
     store = RevisionStore(tmp_path / "repo" / ".code-intel")
     _others_work(tmp_path / "outside")
-    (tmp_path / "outside" / "graph.pickle").write_text("")
+    (tmp_path / "outside" / "graph.db").write_text("")
     _others_work(store.graphs)
     (store.state_dir / CURRENT_FILE).write_text(json.dumps({"rev": place}))
     assert store.current() is None and store.reuse_order() == []
@@ -436,16 +475,6 @@ def test_legacy_layout_is_read_then_migrated(tmp_path: Path) -> None:
     assert resolve_graph(db) != db and "apply_discount" in _symbols(resolve_graph(db))
 
 
-def test_current_carries_the_layer2_state(tmp_path: Path) -> None:
-    store = RevisionStore(tmp_path / ".code-intel")
-    staging = store.stage()
-    (staging / "manifest.json").write_text(json.dumps({"layer2": "pending"}))
-    store.publish(staging, "b" * 40)
-    assert json.loads((store.state_dir / CURRENT_FILE).read_text())["layer2"] == "pending"
-    _publish(store, "c" * 40, "no layer2 key")
-    assert "layer2" not in json.loads((store.state_dir / CURRENT_FILE).read_text())
-
-
 def _rev(db: Path) -> str:
     return json.loads((db.parent / CURRENT_FILE).read_text())["rev"]
 
@@ -565,7 +594,7 @@ def test_graphs_from_when_all_names_shared_one_state(tmp_path: Path) -> None:
     for repo, db in dbs.items():
         _grows(repo, "more")
         built = _build(repo, db, "--incremental", "--verbose")
-        assert "Incremental build complete" in built.output and "falling back" not in built.output, built.output
+        assert "There is no stored graph -- falling back to full build" in built.output, built.output  # none that is this name's own
         assert "more" in _seen(db)[1]
         assert {each: (_beside(at)[0], _beside(at)[1] - {"more"}) for each, at in dbs.items()} == before
     assert list((folder / GRAPHS_DIR).iterdir()) == []  # both have a state of their own, so nothing waits here

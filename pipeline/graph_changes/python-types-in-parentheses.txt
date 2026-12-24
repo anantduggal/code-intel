@@ -1,0 +1,1 @@
+In Python, a type that is written in parentheses is that type.

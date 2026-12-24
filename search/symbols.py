@@ -21,6 +21,7 @@ from pathlib import Path
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.models import Node, is_listed, is_nested_def
 
 logger = logging.getLogger(__name__)
@@ -197,17 +198,15 @@ class SymbolIndex:
 
 
 def load_symbol_index(index_dir: str | Path) -> SymbolIndex | None:
-    """Load ``symbols.json``; fall back to deriving it from ``graph.pickle`` for indexes built before it existed."""
+    """Load ``symbols.json``; fall back to deriving it from the graph for indexes built before it existed."""
     index_dir = Path(index_dir)
     path = index_dir / SYMBOLS_FILE
     try:
         if path.exists():
             return SymbolIndex.load(path)
-        pickle_path = index_dir / "graph.pickle"
-        if pickle_path.exists():
-            graph, _ = KnowledgeGraph.deserialize(pickle_path)
-            logger.info("symbols.json missing -- derived the symbol index from graph.pickle (rebuild to persist it)")
-            return SymbolIndex.from_graph(graph)
+        if (index_dir / "graph.db").exists():
+            logger.info("symbols.json missing -- derived the symbol index from the graph (rebuild to persist it)")
+            return SymbolIndex.from_graph(load_graph(index_dir))
     except Exception:
         logger.warning("Failed to load the symbol index from %s", index_dir, exc_info=True)
     return None

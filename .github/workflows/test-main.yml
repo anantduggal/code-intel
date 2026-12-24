@@ -40,6 +40,7 @@ jobs:
     needs: proof
     if: needs.proof.outputs.tested != 'yes'
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     uses: ./.github/workflows/test.yml

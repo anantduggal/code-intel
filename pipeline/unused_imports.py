@@ -17,9 +17,10 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
-from code_intel.constants import MODULE_HOOKS, NodeKind
+from code_intel.constants import MODULE_HOOKS, PYTHON_EXTENSIONS, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
+from pipeline.languages.of_file import is_written_in
 from pipeline.py_imports import PACKAGE_INITS, PyImport, imported_module, module_keys, records
 
 #: Flags an unread import can carry (comma-joined in storage).
@@ -389,7 +390,7 @@ def _dead(u: UnreadImport) -> DeadImport:
 
 def _python_files(graph: KnowledgeGraph) -> dict[str, Node]:
     """Python File nodes by path, with any earlier run's ``dead_imports`` cleared."""
-    files = {n.file_path: n for n in graph.iter_nodes() if n.kind == NodeKind.FILE and n.file_path.endswith((".py", ".pyi"))}
+    files = {n.file_path: n for n in graph.iter_nodes() if n.kind == NodeKind.FILE and is_written_in(n, "python", PYTHON_EXTENSIONS)}
     for node in files.values():
         if node.metadata:
             node.metadata.pop("dead_imports", None)

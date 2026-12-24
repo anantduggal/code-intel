@@ -2358,6 +2358,7 @@ show(new Bill())
 def test_a_function_that_is_named_without_a_call_is_used_there(tmp_path: Path) -> None:
     files = {
         "core.ts": """export class Core {
+  constructor() {}
   save() { return 1 }
   static make() { return new Core() }
 }
@@ -2380,6 +2381,7 @@ export function by_a_text(core: Core) { return [2].map(core["save"]) }
 export function replaces(core: Core) { core.save = () => 2; core["save"] = () => 3; (core.save) = () => 4 }
 export function calls(core: Core) { return check(core.save()) }
 export function shadows(check: number) { return check }
+export function class_of(core: Core) { return core.constructor }
 export const table = { check, make: Core.make }
 """,
     }

@@ -21,7 +21,6 @@ Sections:
 from __future__ import annotations
 
 import json
-import pickle
 import time
 from pathlib import Path
 from typing import Any
@@ -34,9 +33,7 @@ from code_intel.cli_graph.queries import (
     _slim,
     sort_affected,
 )
-from code_intel.db import among
-from code_intel.freshness.revisions import graph_dir
-from code_intel.graph_diff import load_graph
+from code_intel.db import GraphStore, among
 from code_intel.mcp.tools.impact import _TIER_ORDER, _is_test_path
 from code_intel.pr.change_impact import Change, dependents, read_change
 from code_intel.pr.diff import (
@@ -93,28 +90,13 @@ def _edited_tests(diffs: list[FileDiff]) -> list[str]:
     return sorted({d.path for d in diffs if d.path and d.status != "deleted" and _is_test_path(d.path)})
 
 
-#: What reading a graph pickle raises when it is from another code-intel version or damaged.
-_UNREADABLE = (OSError, EOFError, pickle.UnpicklingError, AttributeError, ImportError, IndexError, TypeError, ValueError)
-
-
 def _selection_graph(adapter: Any) -> Any:
-    """What the report's test selection walks: an in-memory view of the build's ``graph.pickle`` beside the database
-    the adapter opened, else the database itself.
+    """What the report's test selection walks: an in-memory view of the graph in the database that the adapter opened, or the
+    adapter itself when it is no file.
 
-    The selection takes a few hundred graph reads per changed symbol. From memory each is a dict lookup, not a
-    query, and the tests are the same: the two views answer every
-    read alike (test_advanced_tests_for). The build writes the pickle and the database into the same revision, and
-    the adapter's path is that revision's, resolved once. A mere copy of a graph has none (``graph_dir``). Then, and
-    where a pickle cannot be read (another version's, a damaged one), the database answers."""
-    path = getattr(adapter, "path", None)
-    pickled = graph_dir(path) / "graph.pickle" if path else None
-    if pickled is None or not pickled.is_file():
-        return adapter
-    try:
-        graph = load_graph(pickled)
-    except _UNREADABLE:
-        return adapter
-    return MemoryView(graph)
+    The selection takes a few hundred graph reads per changed symbol. From memory each is a dict lookup, not a query, and the
+    tests are the same: the two views answer every read alike (test_advanced_tests_for)."""
+    return MemoryView(adapter.read()) if isinstance(adapter, GraphStore) else adapter
 
 
 def build_report(
@@ -148,6 +130,7 @@ def build_report(
         "hubs": hubs,
         "tests": tests,
         "removed": removed.listed,
+        "fields": change.fields,
         "notes": change.notes,
         "depth": depth,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000),
@@ -167,7 +150,7 @@ def _affected(
 ) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], list[dict[str, Any]]]:
     """What depends on the changed code or still uses what was removed, by tier; the direct callers outside the diff; the files
     that import changed code (module-level dependents, kept apart). A changed symbol is a dependent only when it breaks."""
-    merged = dependents(adapter, change.code, change.removed, depth).merged
+    merged = dependents(adapter, change, depth).merged
     code = {c["id"]: c["name"] for c in change.code}
     name_of = code | change.removed.names
     edited = {c["id"] for c in change.changed}

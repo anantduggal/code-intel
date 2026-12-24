@@ -52,7 +52,8 @@ def test_what_the_checker_says_is_the_link(tmp_path, said, links):
 
 
 def test_it_answers_for_a_call_that_our_rules_cannot_read(tmp_path):
-    assert _calls(tmp_path / "repo", Answers({SECOND: [BOX_TOTAL]})) == {"Box.total": 1.0}
+    calls = _calls(tmp_path / "repo", Answers({SECOND: [BOX_TOTAL]}))
+    assert calls == {"Box.total": 1.0, "Cart.total": 0.6}  # the second is what ``x``, of which nobody says anything, may be
 
 
 def test_our_rules_go_on_where_it_is_silent_or_names_no_symbol(tmp_path):
@@ -109,10 +110,16 @@ SEVERAL = [
     ("Cart().total()", {"Cart": 1.0, "Cart.total": 1.0}),
     ("y.recv(1)", {}),
     ("if isinstance(x, Box): x.total()", {"Box.total": 1.0}),
+    ("w.total()", {"Cart.total": MAY_RUN, "Sub.total": MAY_RUN}),
+    ("g = x.total if c else z.total; g()", {"Cart.total": MAY_RUN, "Box.total": MAY_RUN, "Sub.total": MAY_RUN}),
+    ("g = x.total; g()", {"Cart.total": MAY_RUN, "Box.total": MAY_RUN, "Sub.total": MAY_RUN}),
+    ("g = (z if c else x).total; g()", {"Cart.total": MAY_RUN, "Box.total": MAY_RUN, "Sub.total": MAY_RUN}),
+    ("g = y.close; g()", {"Box.close": MAY_RUN}),
+    ("g = Cart().total; g()", {"Cart": 1.0, "Cart.total": 1.0}),
 ]
 SEVERAL_APP = (
-    "import socket\nfrom lib import Box, Cart\n\n\n"
-    "def use(x: Cart | Box, y: socket.socket | Box, z: Cart, k: type[Cart] | type[Box], c):\n    {call}\n"
+    "import socket\nfrom lib import Box, Cart, Sub\n\n\n"
+    "def use(x: Cart | Box, y: socket.socket | Box, z: Cart, w: Cart | Sub, k: type[Cart] | type[Box], c):\n    {call}\n"
 )
 
 
@@ -132,6 +139,92 @@ def several(tmp_path_factory) -> KnowledgeGraph:
 def test_a_value_of_one_of_several_types_may_call_each(several, n):
     calls = several.get_edges(edge_type=EdgeType.CALLS, source_id=f"app{n}.py:use:Function")
     assert {e.target_id.split(":")[1]: e.confidence for e in calls} == SEVERAL[n][1]
+    assert len(calls) == len(SEVERAL[n][1])  # one call counts once for a function, by however many ways it leads there
+
+
+@needs_pyrefly
+@pytest.mark.parametrize(("n", "sure"), [(-4, MAY_RUN), (-3, MAY_RUN), (-2, MAY_RUN), (-1, 1.0)])
+def test_a_method_that_is_taken_from_one_of_several_types_may_be_each(several, n, sure):
+    n %= len(SEVERAL)
+    taken = several.get_edges(edge_type=EdgeType.REFERENCES, source_id=f"app{n}.py:use:Function")
+    sure_of = {e.target_id.split(":")[1]: e.confidence for e in taken if e.target_id.endswith(":Method")}
+    assert sure_of == {name: sure for name in SEVERAL[n][1] if name not in ("Cart", "Sub.total")}
+
+
+PROPERTIES = """
+class Item: ...
+def helper(): ...
+class Net:
+    def run(self): ...
+    @property
+    def kind(self) -> type[Item]: return Item
+    @property
+    def helps(self): return helper
+    @property
+    def runs(self): return self.run
+    @property
+    def total(self): return Cart().total
+    @cached_property
+    def kept(self) -> type[Item]: return Item
+    @property
+    def either(self) -> type[Item]: return Item
+    @property
+    def given(self): return helper
+    def inside(self): return self.kind
+    def __init__(self): self.light = Light()
+class Light:
+    def __call__(self): ...
+class Tax:
+    def __init__(self, given): self.given = given
+    @property
+    def kind(self) -> type[Item]: return Item
+    def either(self): ...
+"""
+#: What is read of `x`, a Net, or of `u`, a Net or a Tax, and what that runs or takes. The value of a property is not told of.
+READ = {
+    "[x.kind]": {"Net.kind": 1.0},
+    "k = x.kind; k()": {"Net.kind": 1.0, "Item": 1.0},
+    "k = u.kind; k()": {"Net.kind": MAY_RUN, "Tax.kind": MAY_RUN, "Item": MAY_RUN},
+    "[x.helps]": {"Net.helps": 1.0},
+    "k = x.helps; k()": {"Net.helps": 1.0, "helper": 1.0},
+    "k = x.total; k()": {"Net.total": 1.0, "Cart.total": 1.0},
+    "[x.runs]": {"Net.runs": 1.0},
+    "[x.total]": {"Net.total": 1.0},  # its value is a method of the same name
+    "[x.kept]": {"Net.kept": 1.0},
+    "[Net().kind]": {"Net": 1.0, "Net.kind": 1.0},
+    "[u.kind]": {"Net.kind": MAY_RUN, "Tax.kind": MAY_RUN},
+    "[u.either]": {"Net.either": MAY_RUN, "Tax.either": MAY_RUN},
+    "[u.given]": {"Net.given": MAY_RUN},
+    "k = x.light; k()": {"Light.__call__": 1.0},
+}
+
+
+@needs_pyrefly
+def test_a_property_that_gives_a_class_or_a_function_runs_where_it_is_read(tmp_path):
+    lib = f"from functools import cached_property\n{LIB}{PROPERTIES}"
+    head = "from lib import Net, Tax\n\n\ndef use(x: Net, u: Net | Tax):\n"
+    root = tmp_path / "repo"
+    uses = {f"app{n}.py": f"{head}    {read}\n" for n, read in enumerate(READ)}
+    graph = build_python_graph(root, {"lib.py": lib} | uses, dead_code=False)
+    graph.remove_edges([e for kind in (EdgeType.CALLS, EdgeType.REFERENCES) for e in graph.get_edges(edge_type=kind)])
+    trace_calls(graph, SymbolTable(), root, answers=ask_project(graph, root))
+    said: dict[str, dict[str, float]] = {}
+    for edge in (e for kind in (EdgeType.CALLS, EdgeType.REFERENCES) for e in graph.get_edges(edge_type=kind)):
+        by, name, _ = edge.source_id.split(":")
+        if name in ("use", "Net.inside"):
+            said.setdefault(by if name == "use" else name, {})[edge.target_id.split(":")[1]] = edge.confidence
+    assert said == {f"app{n}.py": READ[read] for n, read in enumerate(READ)} | {"Net.inside": {"Net.kind": 1.0}}
+
+
+@needs_pyrefly
+def test_an_object_that_can_be_called_is_not_its_call_method(tmp_path):
+    lib = "class Light:\n    def __call__(self): ...\n\n\nclass Shop:\n    def __init__(self):\n        self.light = Light()\n"
+    root = tmp_path / "repo"
+    graph = build_python_graph(
+        root, {"lib.py": lib, "app.py": "from lib import Shop\n\n\ndef use(x: Shop):\n    print(x.light)\n"}, dead_code=False
+    )
+    trace_calls(graph, SymbolTable(), root, answers=ask_project(graph, root))
+    assert not [e for e in graph.iter_edges() if e.source_id == "app.py:use:Function" and "__call__" in e.target_id]
 
 
 @needs_pyrefly
@@ -381,7 +474,7 @@ def test_without_the_program_nothing_changes(tmp_path, monkeypatch):
 
 def test_an_index_of_another_form_is_told(tmp_path):
     with pytest.raises(ValueError, match="not a SCIP index"):
-        _read(b"\x0d1234", tmp_path, _Modules([""], set()), {})
+        _read(b"\x0d1234", tmp_path, _Modules([""], set()), {}, {})
 
 
 @pytest.mark.parametrize("answered", [0, 1], ids=["at once", "at the second question"])

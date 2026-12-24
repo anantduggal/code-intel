@@ -13,7 +13,9 @@ import pytest
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.models import Edge, Node
+from code_intel.tests.graph_fixture import store
 from pipeline import GRAPH_FORMAT
 from pipeline.fingerprint import ChangedFileSet
 from pipeline.symbol_table import SymbolTable
@@ -341,13 +343,11 @@ class TestIncrementalFallbacks:
         assert isinstance(result, Fallback)
         assert 'No manifest found' in result.reason
 
-    def test_a_pickle_the_manifest_does_not_describe_falls_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The manifest records checksum 'abc123'; the pickle on disk has another."""
-        import pickle
+    def test_a_database_that_is_damaged_falls_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import json
 
         from code_intel.freshness.refresh import Fallback, refresh
 
-        # Create a manifest with a known checksum
         manifest_data = {
             "be_commit_sha": "aaa111",
             "fe_commit_sha": "",
@@ -356,24 +356,11 @@ class TestIncrementalFallbacks:
             "languages_off": [],
             "node_count": 10,
             "edge_count": 5,
-            "symbol_names": [],
             "read_files": {},
-            "pickle_checksum": "abc123",
         }
-        import json
-
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
-
-        # Create a pickle file with a DIFFERENT checksum
-        graph = self._make_minimal_graph()
-        st = SymbolTable()
-        pickle_path = tmp_path / "graph.pickle"
-        with open(pickle_path, "wb") as f:
-            pickle.dump((graph, st), f, protocol=5)
-
-        # Mock _git_sha_exists to return True
+        (tmp_path / "graph.db").write_bytes(b"half of a file")
         monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
-
         result = refresh(
             repo_path=tmp_path,
             db_path=tmp_path / "graph.db",
@@ -381,7 +368,7 @@ class TestIncrementalFallbacks:
             log=lambda msg: None,
         )
         assert isinstance(result, Fallback)
-        assert 'Pickle checksum mismatch' in result.reason
+        assert "The stored graph cannot be read" in result.reason
 
     def test_more_than_30_percent_of_files_changed_falls_back(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """More than 30% of the files changed: a full build costs about the same."""
@@ -390,11 +377,9 @@ class TestIncrementalFallbacks:
         from code_intel.freshness.refresh import Fallback, refresh
 
         graph = self._make_minimal_graph()
-        st = SymbolTable()
+        SymbolTable()
 
-        # Serialize pickle and compute real checksum
-        pickle_path = tmp_path / "graph.pickle"
-        checksum = KnowledgeGraph.serialize(graph, st, pickle_path)
+        store(graph, tmp_path / "graph.db")
 
         manifest_data = {
             "be_commit_sha": "aaa111",
@@ -404,9 +389,7 @@ class TestIncrementalFallbacks:
             "languages_off": [],
             "node_count": 10,
             "edge_count": 0,
-            "symbol_names": [],
             "read_files": {},
-            "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
 
@@ -441,9 +424,8 @@ class TestIncrementalFallbacks:
         from code_intel.freshness.refresh import Fallback, refresh
 
         graph = self._make_minimal_graph()
-        st = SymbolTable()
-        pickle_path = tmp_path / "graph.pickle"
-        checksum = KnowledgeGraph.serialize(graph, st, pickle_path)
+        SymbolTable()
+        store(graph, tmp_path / "graph.db")
 
         manifest_data = {
             "be_commit_sha": "aaa111",
@@ -453,9 +435,7 @@ class TestIncrementalFallbacks:
             "languages_off": [],
             "node_count": 10,
             "edge_count": 0,
-            "symbol_names": [],
             "read_files": {},
-            "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
 
@@ -486,9 +466,8 @@ class TestIncrementalFallbacks:
         from code_intel.freshness.refresh import Fallback, refresh
 
         graph = self._make_minimal_graph()
-        st = SymbolTable()
-        pickle_path = tmp_path / "graph.pickle"
-        checksum = KnowledgeGraph.serialize(graph, st, pickle_path)
+        SymbolTable()
+        store(graph, tmp_path / "graph.db")
 
         manifest_data = {
             "be_commit_sha": "aaa111",
@@ -498,9 +477,7 @@ class TestIncrementalFallbacks:
             "languages_off": [],
             "node_count": 10,
             "edge_count": 0,
-            "symbol_names": [],
             "read_files": {},
-            "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
 
@@ -584,10 +561,7 @@ class TestCascadeSet:
 
 
 class TestManifestWrite:
-    """Test that manifest is saved with pickle_checksum on success."""
-
-    def test_manifest_saved_with_pickle_checksum(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Successful incremental build saves manifest with non-None pickle_checksum."""
+    def test_an_update_saves_its_manifest(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         import json
 
         from code_intel.freshness.refresh import refresh
@@ -596,11 +570,8 @@ class TestManifestWrite:
         g = KnowledgeGraph()
         g.add_node(_make_node("a.py:a.py:File", name="a.py", kind=NodeKind.FILE, file_path="a.py"))
         g.add_node(_make_node("a.py:func:Function", name="func", kind=NodeKind.FUNCTION, file_path="a.py"))
-        st = SymbolTable()
-        st.add(_make_node("n1", name="func", file_path="a.py", qualified_name="a:func"))
 
-        pickle_path = tmp_path / "graph.pickle"
-        checksum = KnowledgeGraph.serialize(g, st, pickle_path)
+        store(g, tmp_path / "graph.db")
 
         manifest_data = {
             "be_commit_sha": "aaa111",
@@ -610,9 +581,7 @@ class TestManifestWrite:
             "languages_off": [],
             "node_count": 2,
             "edge_count": 0,
-            "symbol_names": ["a:func"],
             "read_files": {},
-            "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
 
@@ -646,16 +615,6 @@ class TestManifestWrite:
         monkeypatch.setattr("code_intel.freshness.refresh.build_bm25_index", lambda *args, **kwargs: type("BM25", (), {"save": lambda self, p: None})())
         monkeypatch.setattr("search.embeddings.build_embedding_index", lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})())
 
-        # Mock GraphStore
-        mock_adapter = type("MockAdapter", (), {
-            "is_readable": lambda self: True,
-            "init_db": lambda self: None,
-            "bulk_load": lambda self, graph: None,
-            "apply_delta": lambda self, graph, delta=None: None,
-            "close": lambda self: None,
-        })()
-        monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
-
         # Mock create_manifest to avoid git calls in tmp_path
         from pipeline.fingerprint import BuildManifest
 
@@ -678,10 +637,8 @@ class TestManifestWrite:
         )
         assert result is None
 
-        # Verify manifest was saved with pickle_checksum
         saved_manifest = json.loads((tmp_path / "manifest.json").read_text())
-        assert saved_manifest["pickle_checksum"] is not None
-        assert len(saved_manifest["pickle_checksum"]) == 64  # SHA-256 hex digest
+        assert saved_manifest["be_commit_sha"] == "bbb222"
 
 
 # ---------------------------------------------------------------------------
@@ -707,10 +664,9 @@ class TestCouplingStage:
 
         g = KnowledgeGraph()
         g.add_node(_make_node("a.py:a.py:File", name="a.py", kind=NodeKind.FILE, file_path="a.py"))
-        st = SymbolTable()
+        SymbolTable()
 
-        pickle_path = tmp_path / "graph.pickle"
-        checksum = KnowledgeGraph.serialize(g, st, pickle_path)
+        store(g, tmp_path / "graph.db")
 
         manifest_data = {
             "be_commit_sha": "aaa111",
@@ -720,9 +676,7 @@ class TestCouplingStage:
             "languages_off": [],
             "node_count": 1,
             "edge_count": 0,
-            "symbol_names": [],
             "read_files": {},
-            "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
         (tmp_path / "text_representations.json").write_text(json.dumps({}))
@@ -751,15 +705,6 @@ class TestCouplingStage:
         monkeypatch.setattr("code_intel.freshness.refresh.generate_text_representations", lambda *args: {})
         monkeypatch.setattr("code_intel.freshness.refresh.build_bm25_index", lambda *args, **kwargs: type("BM25", (), {"save": lambda self, p: None})())
         monkeypatch.setattr("search.embeddings.build_embedding_index", lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})())
-
-        mock_adapter = type("MockAdapter", (), {
-            "is_readable": lambda self: True,
-            "init_db": lambda self: None,
-            "bulk_load": lambda self, graph: None,
-            "apply_delta": lambda self, graph, delta=None: None,
-            "close": lambda self: None,
-        })()
-        monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
 
         # Mock create_manifest to avoid git calls in tmp_path
         from pipeline.fingerprint import BuildManifest as _BM
@@ -824,9 +769,8 @@ def _setup_incremental_env(
         graph = KnowledgeGraph()
         graph.add_node(_make_node("a.py:a.py:File", name="a.py", kind=NodeKind.FILE, file_path="a.py"))
 
-    st = SymbolTable()
-    pickle_path = tmp_path / "graph.pickle"
-    checksum = KnowledgeGraph.serialize(graph, st, pickle_path)
+    SymbolTable()
+    store(graph, tmp_path / "graph.db")
 
     manifest_data = {
         "be_commit_sha": "aaa111",
@@ -836,9 +780,7 @@ def _setup_incremental_env(
         "languages_off": [],
         "node_count": graph.node_count,
         "edge_count": graph.edge_count,
-        "symbol_names": [],
         "read_files": {},
-        "pickle_checksum": checksum,
     }
     (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
     (tmp_path / "text_representations.json").write_text(json.dumps({}))
@@ -888,14 +830,6 @@ def _setup_incremental_env(
         lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
     )
 
-    mock_adapter = type("MockAdapter", (), {
-        "is_readable": lambda self: True,
-        "init_db": lambda self: None,
-        "bulk_load": lambda self, graph: None,
-        "apply_delta": lambda self, graph, delta=None: None,
-        "close": lambda self: None,
-    })()
-    monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
     monkeypatch.setattr(
         "code_intel.freshness.refresh.create_manifest",
         lambda **kwargs: BuildManifest(
@@ -1094,10 +1028,8 @@ class TestIncrementalCorrectness:
         for i in range(len(files) - 1):
             original.add_edge(_make_edge(f"{files[i]}:func:Function", f"{files[i+1]}:func:Function", EdgeType.CALLS))
 
-        # Serialize original as pickle
-        st = SymbolTable()
-        pickle_path = tmp_path / "graph.pickle"
-        checksum = KnowledgeGraph.serialize(original, st, pickle_path)
+        SymbolTable()
+        store(original, tmp_path / "graph.db")
 
         manifest_data = {
             "be_commit_sha": "aaa111",
@@ -1107,9 +1039,7 @@ class TestIncrementalCorrectness:
             "languages_off": [],
             "node_count": original.node_count,
             "edge_count": original.edge_count,
-            "symbol_names": [],
             "read_files": {},
-            "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
         (tmp_path / "text_representations.json").write_text(json.dumps({}))
@@ -1168,14 +1098,6 @@ class TestIncrementalCorrectness:
             "search.embeddings.build_embedding_index",
             lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
         )
-        mock_adapter = type("MockAdapter", (), {
-            "is_readable": lambda self: True,
-            "init_db": lambda self: None,
-            "bulk_load": lambda self, graph: None,
-            "apply_delta": lambda self, graph, delta=None: None,
-            "close": lambda self: None,
-        })()
-        monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
         monkeypatch.setattr(
             "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: BuildManifest(
@@ -1189,8 +1111,8 @@ class TestIncrementalCorrectness:
         )
         assert result is None
 
-        # Verify the resulting graph via the new pickle
-        new_graph, _ = KnowledgeGraph.deserialize(tmp_path / "graph.pickle")
+        # Verify the resulting graph from the database
+        new_graph = load_graph(tmp_path)
 
         # Expected: 20 nodes (10 files + 10 functions), same as original
         assert new_graph.node_count == 20
@@ -1228,9 +1150,8 @@ class TestIncrementalTextRepresentations:
         g.add_node(_make_node("b.py:b.py:File", name="b.py", kind=NodeKind.FILE, file_path="b.py"))
         g.add_node(_make_node("b.py:func:Function", name="func_b", kind=NodeKind.FUNCTION, file_path="b.py"))
 
-        st = SymbolTable()
-        pickle_path = tmp_path / "graph.pickle"
-        checksum = KnowledgeGraph.serialize(g, st, pickle_path)
+        SymbolTable()
+        store(g, tmp_path / "graph.db")
 
         manifest_data = {
             "be_commit_sha": "aaa111",
@@ -1240,9 +1161,7 @@ class TestIncrementalTextRepresentations:
             "languages_off": [],
             "node_count": g.node_count,
             "edge_count": 0,
-            "symbol_names": [],
             "read_files": {},
-            "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
 
@@ -1295,14 +1214,6 @@ class TestIncrementalTextRepresentations:
             "search.embeddings.build_embedding_index",
             lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
         )
-        mock_adapter = type("MockAdapter", (), {
-            "is_readable": lambda self: True,
-            "init_db": lambda self: None,
-            "bulk_load": lambda self, graph: None,
-            "apply_delta": lambda self, graph, delta=None: None,
-            "close": lambda self: None,
-        })()
-        monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
         monkeypatch.setattr(
             "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: BuildManifest(
@@ -1337,9 +1248,8 @@ class TestIncrementalTextRepresentations:
             ))
         g.add_node(_make_node("a.py:a.py:File", name="a.py", kind=NodeKind.FILE, file_path="a.py"))
 
-        st = SymbolTable()
-        pickle_path = tmp_path / "graph.pickle"
-        checksum = KnowledgeGraph.serialize(g, st, pickle_path)
+        SymbolTable()
+        store(g, tmp_path / "graph.db")
 
         manifest_data = {
             "be_commit_sha": "aaa111",
@@ -1349,9 +1259,7 @@ class TestIncrementalTextRepresentations:
             "languages_off": [],
             "node_count": g.node_count,
             "edge_count": 0,
-            "symbol_names": [],
             "read_files": {},
-            "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
 
@@ -1410,14 +1318,6 @@ class TestIncrementalTextRepresentations:
             "search.embeddings.build_embedding_index",
             lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
         )
-        mock_adapter = type("MockAdapter", (), {
-            "is_readable": lambda self: True,
-            "init_db": lambda self: None,
-            "bulk_load": lambda self, graph: None,
-            "apply_delta": lambda self, graph, delta=None: None,
-            "close": lambda self: None,
-        })()
-        monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
         monkeypatch.setattr(
             "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: BuildManifest(
@@ -1456,9 +1356,8 @@ class TestIncrementalTextRepresentations:
         g.add_node(_make_node("a.py:a.py:File", name="a.py", kind=NodeKind.FILE, file_path="a.py"))
         g.add_node(_make_node("b.py:b.py:File", name="b.py", kind=NodeKind.FILE, file_path="b.py"))
 
-        st = SymbolTable()
-        pickle_path = tmp_path / "graph.pickle"
-        checksum = KnowledgeGraph.serialize(g, st, pickle_path)
+        SymbolTable()
+        store(g, tmp_path / "graph.db")
 
         manifest_data = {
             "be_commit_sha": "aaa111",
@@ -1468,9 +1367,7 @@ class TestIncrementalTextRepresentations:
             "languages_off": [],
             "node_count": g.node_count,
             "edge_count": 0,
-            "symbol_names": [],
             "read_files": {},
-            "pickle_checksum": checksum,
         }
         (tmp_path / "manifest.json").write_text(json.dumps(manifest_data))
 
@@ -1524,14 +1421,6 @@ class TestIncrementalTextRepresentations:
             "search.embeddings.build_embedding_index",
             lambda *args, **kwargs: type("Emb", (), {"save": lambda self, p: None})(),
         )
-        mock_adapter = type("MockAdapter", (), {
-            "is_readable": lambda self: True,
-            "init_db": lambda self: None,
-            "bulk_load": lambda self, graph: None,
-            "apply_delta": lambda self, graph, delta=None: None,
-            "close": lambda self: None,
-        })()
-        monkeypatch.setattr("code_intel.db.GraphStore", lambda path: mock_adapter)
         monkeypatch.setattr(
             "code_intel.freshness.refresh.create_manifest",
             lambda **kwargs: BuildManifest(

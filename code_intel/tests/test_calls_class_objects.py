@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from code_intel.constants import USED_ON_VALUE
 from code_intel.tests.graph_fixture import build_python_graph, call_edge, call_pairs
 
 CART = (
@@ -63,5 +64,6 @@ def test_a_class_reached_through_its_module(tmp_path: Path) -> None:
 
 def test_a_local_name_shadowing_the_class_is_not_the_class(tmp_path: Path) -> None:
     checkout = "from shop.cart import Cart\n\n\ndef start(Cart):\n    return Cart.empty()\n"
-    _, pairs = _pairs(tmp_path, {"shop/checkout.py": checkout})
-    assert ("shop/checkout.py:start:Function", EMPTY) not in pairs
+    graph, _ = _pairs(tmp_path, {"shop/checkout.py": checkout})
+    edge = call_edge(graph, "shop/checkout.py:start:Function", EMPTY)
+    assert edge is not None and edge.metadata["resolution_tier"] == USED_ON_VALUE  # it may be anything with ``empty``

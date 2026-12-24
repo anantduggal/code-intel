@@ -14,6 +14,7 @@ from tree_sitter import Node as SyntaxNode
 from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.languages.of_file import LANGUAGE
 from pipeline.py_declared_types import name_text, scope_statements
 
 TIER = "field"
@@ -46,6 +47,8 @@ def field_node(declared: Declared, node_id: str, owner: Node | None) -> Node:
         meta["type"] = written
     if default := default_of(statement):
         meta["default"] = default
+    if owner is not None and (written_in := (owner.metadata or {}).get(LANGUAGE)) is not None:
+        meta[LANGUAGE] = written_in
     return Node(
         id=node_id, name=declared.name, kind=NodeKind.FIELD, file_path=declared.file, start_line=statement.start_point[0] + 1,
         end_line=statement.end_point[0] + 1, qualified_name=f"{owner.qualified_name}.{declared.name}" if owner is not None else declared.qualified,
@@ -236,7 +239,8 @@ def declared_in(path: str, classes: Mapping[int, str], definitions: Mapping[int,
                     note(owner, name, in_body=True)
                 stored = stored.child_by_field_name("right")
     for line, owner in classes.items():
-        for target in QueryCursor(_STORES).captures(definitions[line]).get("target", ()) if line in definitions else ():
+        stores = QueryCursor(_STORES).captures(definitions[line]).get("target", ()) if line in definitions else ()
+        for target in sorted(stores, key=lambda node: node.start_byte):  # the search gives them in no fixed order
             for attribute in _attributes_in(target):
                 held, name = attribute.child_by_field_name("object"), attribute.child_by_field_name("attribute")
                 if (

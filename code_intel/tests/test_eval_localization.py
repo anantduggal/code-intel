@@ -197,13 +197,13 @@ def test_the_harness_script_runs_the_code_it_stands_in(tmp_path):
     assert proc.returncode == 0, proc.stderr
 
 
-def test_run_as_a_script_loads_a_prebuilt_graph_whose_pickle_names_the_repos_pipeline_package(tmp_path):
+def test_run_as_a_script_finds_the_repos_pipeline_package(tmp_path):
     """Run as a script, the harness's folder is first on sys.path, and its pipeline.py must not stand for the repo's
-    ``pipeline`` package: a graph.pickle from ``code-intel build`` holds a SymbolTable (pipeline.symbol_table)."""
+    ``pipeline`` package, which ``search`` imports."""
     sources = tmp_path / "sources"
     _, index_dir, _ = build_shop_repo(sources / "abc123")
     (tmp_path / "graphs" / "abc123").mkdir(parents=True)
-    shutil.copy(index_dir / "graph.pickle", tmp_path / "graphs" / "abc123" / "graph.pickle")
+    shutil.copy(index_dir / "graph.db", tmp_path / "graphs" / "abc123" / "graph.db")
     tasks = tmp_path / "tasks.jsonl"
     tasks.write_text(
         json.dumps(
@@ -248,7 +248,7 @@ def test_a_run_scores_each_task_on_its_sets_gold_or_else_its_patch_and_compares_
     root, index_dir, _ = build_shop_repo(sources / "abc123")
     graphs = tmp_path / "graphs" / "abc123"
     graphs.mkdir(parents=True)
-    shutil.copy(index_dir / "graph.pickle", graphs / "graph.pickle")
+    shutil.copy(index_dir / "graph.db", graphs / "graph.db")
     tasks = tmp_path / "tasks.jsonl"
     rows = [
         {

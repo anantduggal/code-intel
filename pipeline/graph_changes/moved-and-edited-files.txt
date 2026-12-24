@@ -1,0 +1,1 @@
+Files that change together: a file that was moved and edited in one commit counts under both names.

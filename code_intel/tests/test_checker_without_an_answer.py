@@ -38,7 +38,7 @@ def _says(root: Path, files: Iterable[str], project: Iterable[str] = ()) -> pyth
         called = {(path, n, line.index("total")): [leads] for n, line in enumerate(text.splitlines(), 1) if leads and ").total()" in line}
         places |= called
         digests[path] = (text, repr(called))
-    return python_checker.PythonAnswers(places, {}, digests)
+    return python_checker.PythonAnswers(places, digests=digests)
 
 
 @pytest.fixture

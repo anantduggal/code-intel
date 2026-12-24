@@ -238,3 +238,54 @@ export function List() { return <><Item name={"a" + 1} open /><Row name="b" {...
         ("List", "Props.name"): [[4, '"a" + 1'], [4, '"b"']],
         ("List", "Props.open"): [[4, "true"]],
     }
+
+
+OPTIONS = """export interface Tcp { transport: 1; options?: { host: string } }
+export interface Own { customClass: any; options?: Record<string, any> }
+export type Any = Tcp | Far
+export function create(given: { transport: 2 } & Any): void
+export function create(given: Any): void
+export function create(given: Own): void
+export function create(given: any) {}
+export function known(given: Own): void
+export function known(given: any) {}
+export function Item(props: any) {}
+"""
+
+
+@pytest.mark.parametrize(
+    ("code", "sure"),
+    [
+        ("create({ options: { url: 'a' } })", False),  # the other two ask for a type that is not read here
+        ("known({ options: { url: 'a' } })", True),
+        ("function f(x: Far & Own) { return x.options }", False),
+        ("function f(x: Own) { return x.options }", True),
+    ],
+)
+def test_a_type_that_cannot_be_read_may_be_the_one_that_is_meant(tmp_path: Path, code: str, sure: bool) -> None:
+    head = 'import type { Far } from "far"\n'
+    use = f'{head}import {{ create, known, type Own }} from "./options"\n{code}\n'
+    links = build_graph(tmp_path, {"options.ts": head + OPTIONS, "use.ts": use}).iter_edges()
+    found = [e.confidence for e in links if e.type in (EdgeType.READS, EdgeType.WRITES) and e.target_id == "options.ts:Own.options:Field"]
+    assert [each == 1.0 for each in found] in ([sure], [] if not sure else [sure])
+
+
+@pytest.mark.parametrize(
+    ("code", "read"),
+    [
+        ("export function f() { return Cat.name }", set()),  # what every class has: how it is called
+        ("export function f() { return Cat.length }", set()),
+        ("export function f() { return Cat.kinds }", {"Cat.kinds"}),
+        ("export function f(c: Cat) { return c.name + c.length }", {"Cat.name", "Cat.length"}),
+        ("export function f(c: Cat) { return (c as any).kinds + c.kinds }", set()),  # no cat has it
+        ("export function f() { return Tom.name + Tom.kinds }", {"Cat.kinds"}),
+        ("export class Kit extends Cat { static f() { return this.name } }", set()),
+        ("export class Kit extends Cat { static f() { return this.kinds } }", {"Cat.kinds"}),
+        ("export class Kit extends Cat { static { console.log(() => this.kinds, this.name) } }", {"Cat.kinds"}),
+        ("export class Kit extends Cat { f() { return [1].map(() => this.name) } }", {"Cat.name"}),
+    ],
+)
+def test_a_class_has_not_the_fields_of_its_objects(tmp_path: Path, code: str, read: set[str]) -> None:
+    cat = "export class Cat { static kinds = 3; name: string = ''; length = 1 }\nexport class Tom extends Cat {}\n"
+    links = build_graph(tmp_path, {"cat.ts": cat, "use.ts": f'import {{ Cat, Tom }} from "./cat"\n{code}\n'}).iter_edges()
+    assert {e.target_id.split(":")[1] for e in links if e.type == EdgeType.READS and e.source_id.startswith("use.ts")} == read

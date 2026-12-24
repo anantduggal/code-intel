@@ -17,6 +17,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import Repo
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import load_plugins
@@ -79,6 +80,8 @@ TOUCHES_FILES = {
     "pipeline/fingerprint.py:source_states",  # the watcher itself: whether a name asked for is a folder that git does not list
     "pipeline/frameworks/stage.py:repo_sections",
     "pipeline/languages/cfamily.py:read",
+    "pipeline/languages/of_file.py:_program_of",  # the first line of a file without an ending, asked in every walk and every update
+    "pipeline/languages/of_file.py:ask",
     "pipeline/launchers.py:_read",
     "pipeline/package_names.py:read_small",
     "pipeline/scan.py:build_scan_context",
@@ -268,7 +271,7 @@ def _build_graph(repo: Repo, db: Path) -> tuple[list[str], KnowledgeGraph]:
     result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--verbose"])
     assert result.exit_code == 0, result.output
     named = [line.strip().removeprefix(LEAVES) for line in result.output.splitlines() if LEAVES in line]
-    return named, KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")[0]
+    return named, load_graph(graph_dir(db))
 
 
 def _content(graph: KnowledgeGraph) -> tuple[list[str], list[str]]:

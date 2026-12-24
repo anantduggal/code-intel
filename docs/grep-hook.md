@@ -2,10 +2,11 @@
 
 ```bash
 code-intel build
-code-intel setup --agents claude --grep-hook             # MCP server + rules + the hook
-code-intel setup --agents claude --grep-hook --no-mcp    # the hook alone
-code-intel setup --agents claude --remove                # takes all of it out again
+code-intel setup --agents claude --grep-hook
 ```
+
+This sets up the MCP server, the rules and the hook. `code-intel setup --agents claude --grep-hook --no-mcp` sets up the hook alone. `code-intel setup --agents claude --remove`
+takes all of it out again.
 
 Coding agents grep. In our agent A/B runs they rarely called a code-intel MCP tool unprompted, even with
 registration and rules. The Grep hook doesn't wait for them to adopt one: it adds the graph's answers to the result

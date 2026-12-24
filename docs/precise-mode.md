@@ -10,12 +10,21 @@ Precise mode reads a **SCIP index** that a compiler-grade indexer wrote beforeha
 graph site by site: where the index resolves a call site, its answer wins; everywhere else, the plug-in's edges stay.
 The index is an input you pass to one build. The build never runs the indexer, and without `--scip` nothing changes.
 
+First index the repository, from its root. For Python with scip-python (MIT: `npm install -g @sourcegraph/scip-python`):
+
 ```bash
-# 1. index the repository, from its root (scip-python, MIT: npm install -g @sourcegraph/scip-python)
 scip-python index --project-name shop --output index.scip
-#    or, for Java (scip-java, Apache-2.0), from the root of a Maven or Gradle build
+```
+
+Or for Java with scip-java (Apache-2.0), from the root of a Maven or Gradle build:
+
+```bash
 scip-java index --output index.scip
-# 2. build with it
+```
+
+Then build with it:
+
+```bash
 code-intel build --repo . --scip index.scip
 ```
 
@@ -25,8 +34,10 @@ lands where the build mounts the folder it was made in:
 
 ```bash
 scip-typescript index --cwd web/packages/core --output core.scip
-code-intel build --repo . --frontend web --scip core.scip      # placed at frontend/packages/core/
+code-intel build --repo . --frontend web --scip core.scip
 ```
+
+This one is placed at `frontend/packages/core/`.
 
 The build reports what the index changed and which files it covers (click 8.1.7):
 
@@ -129,14 +140,22 @@ and TypeScript each needed rules of their own (above).
 ## How well it works
 
 Measured with scip-python 0.6.8 by `eval/precise_mode.py`. Neither grader is pyright or Jedi, since scip-python is
-built on pyright. Each grader indexes every case or repository itself:
+built on pyright. Each grader indexes every case or repository itself, with scip-python (MIT):
 
 ```bash
-npm install -g @sourcegraph/scip-python                       # MIT
-# PyCG micro-benchmark: vitsalis/PyCG at 855432172f91 (Apache-2.0)
+npm install -g @sourcegraph/scip-python
+```
+
+The PyCG micro-benchmark, vitsalis/PyCG at `855432172f91` (Apache-2.0):
+
+```bash
 git clone https://github.com/vitsalis/PyCG /tmp/PyCG && git -C /tmp/PyCG checkout 855432172f91
 uv run python eval/precise_mode.py pycg --bench /tmp/PyCG/evaluation/micro-benchmark/snippets --out pycg.json
-# human labels: the labelled repositories at the labels' commits (eval/labels/README.md)
+```
+
+The human labels, with the labelled repositories at the labels' commits (`eval/labels/README.md`):
+
+```bash
 git clone -q --depth 1 --branch 8.1.8 https://github.com/pallets/click /tmp/src/click
 git clone -q --depth 1 --branch v13.9.4 https://github.com/Textualize/rich /tmp/src/rich
 git worktree add /tmp/src/code-intel d5d1d2c

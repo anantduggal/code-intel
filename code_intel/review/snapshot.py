@@ -6,16 +6,19 @@ points, dead code) and without the slow, repo-global ones (communities, processe
 indexes). A ref is read with ``git archive`` into a scratch folder, so the working tree is never touched; the
 folder goes when the review ends, also when it is stopped (:mod:`code_intel.review.scratch`).
 
-Prefer an exact cached tree, then update the PR base or the nearest cached ancestor of a missing base.
+Prefer an exact cached tree, then update the PR base or the nearest cached ancestor of a missing base. A side whose graph is cached
+has no folder: its lines are read from git, unless git writes a file otherwise than it holds it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import pickle
+import re
 import shutil
 import subprocess
 import sys
@@ -23,16 +26,16 @@ import tarfile
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Set
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Self
 
-from code_intel.freshness.revisions import LinkedState, make_state_dir
+from code_intel.freshness.revisions import STATE_DIR, LinkedState, make_state_dir
 from code_intel.git_settings import without_writing
 from code_intel.gitref import unknown
 from code_intel.graph import GraphReader, KnowledgeGraph
-from code_intel.review.scratch import ScratchDir, stop_waits
+from code_intel.review.scratch import STALE_AFTER_S, ScratchDir, stop_waits
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_listed, stored
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
@@ -163,10 +166,19 @@ def _inside(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
         return None
 
 
-def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> None:
+def _held(repo: Path, sha: str) -> dict[str, str]:
+    """The name of the content of each file that git holds of a commit, by its path."""
+    rows = (row.partition("\t") for row in str(git(repo, "ls-tree", "-r", "-z", sha)).split("\0") if row)
+    return {path: said.split()[2] for said, _, path in rows}
+
+
+def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> dict[str, str]:
     """Write the files of commit *sha* under *dest* (streamed ``git archive``; only regular files, no symlinks, or with
     *links* those that stay inside; nothing outside *dest*; Git LFS files as their pointers). A failure raises with git's
-    own reason."""
+    own reason. Gives the name that git would have for what was written, by path: another one than git holds it under where
+    a filter, a line end or an encoding made another text of it."""
+    names: dict[str, str] = {}
+    kind = "sha256" if len(sha) == 64 else "sha1"
     # the commit's tree: of the commit itself git also writes the id, and that alone, with no file behind it, is an archive that Python
     # calls broken; and it rewrites the files marked ``export-subst``
     tree = f"{sha}^{{tree}}"
@@ -174,7 +186,8 @@ def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> None:
     proc = subprocess.Popen(["git", *LFS_AS_STORED, "archive", "--format=tar", tree], cwd=repo, stdout=subprocess.PIPE,
                             stderr=errors, env=os.environ | {"GIT_LFS_SKIP_SMUDGE": "1"})
     assert proc.stdout is not None
-    root = dest.resolve()
+    root = os.path.realpath(dest)
+    inside: dict[str, bool] = {}  # by folder: whether it stands under the root, wherever links on the way lead
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
             for m in tar:
@@ -182,17 +195,25 @@ def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> None:
                     tar.extract(m, root, filter=_inside)
                 if not m.isfile():
                     continue
-                target = (root / m.name).resolve()
-                if m.name.startswith("/") or root not in target.parents:
+                target = os.path.normpath(os.path.join(root, m.name))
+                folder = os.path.dirname(target)
+                if folder not in inside:
+                    inside[folder] = Path(os.path.realpath(folder)).is_relative_to(root)
+                    if inside[folder]:
+                        os.makedirs(folder, exist_ok=True)
+                if not inside[folder] or os.path.islink(target):
                     continue
                 src = tar.extractfile(m)
                 if src is None:
                     continue
-                target.parent.mkdir(parents=True, exist_ok=True)
+                name = hashlib.new(kind, b"blob %d\0" % m.size, usedforsecurity=False)
                 with open(target, "wb") as out:
-                    shutil.copyfileobj(src, out)
+                    while chunk := src.read(1 << 20):
+                        name.update(chunk)
+                        out.write(chunk)
+                names[m.name] = name.hexdigest()
                 if m.mode & 0o100:  # git holds of a file's mode only whether it can be run
-                    target.chmod(0o755)
+                    os.chmod(target, 0o755)
         while proc.stdout.read(1 << 16):  # git pads past tar's end marker; closing early kills it with SIGPIPE
             pass
     except Exception as exc:  # noqa: BLE001 -- held, then re-raised as it is unless git's own reason says why
@@ -209,6 +230,15 @@ def extract(repo: Path, sha: str, dest: Path, links: bool = False) -> None:
         raise RuntimeError(f"git archive {sha[:12]} failed: {why or 'no reason given'}") from read_error
     if read_error is not None:
         raise read_error
+    return names
+
+
+def laid_out(snap: Snapshot) -> Path:
+    """The folder of a side with its files in it, written now where nobody needed it before."""
+    if snap.repo is not None and snap.sha != WORKTREE and not snap.root.exists():
+        snap.root.mkdir()  # not its parents: they are gone when the review is over
+        extract(snap.repo, snap.sha, snap.root)
+    return snap.root
 
 
 @build_collection_interval()
@@ -238,7 +268,11 @@ def build_graph(root: Path, files: list[str] | None, log: Callable[[str], None] 
 def parsed_languages(snap: Snapshot) -> frozenset[str]:
     """The language plug-ins that parsed *snap*: installed, enabled, and run where its files are. Planned the way
     :func:`build_graph` plans, without parsing anything."""
-    return frozenset(p.id for plan in _plans(snap.root, snap.files)[1] for p in plan.plugins)
+    return snap.languages if snap.languages is not None else _languages(laid_out(snap), snap.files)
+
+
+def _languages(root: Path, files: list[str]) -> frozenset[str]:
+    return frozenset(p.id for plan in _plans(root, files)[1] for p in plan.plugins)
 
 
 def _plans(
@@ -282,8 +316,53 @@ def _code_version() -> str:
     return h.hexdigest()[:12]
 
 
+#: So many graphs the folder of a project keeps, those that were used last, whatever version of code-intel wrote them. A review uses two, so these
+#: are the last three reviews, or a base with five heads. One that is gone is built from the nearest that is there, for a sixth of a whole
+#: build (this project: 5 s and 31), and each takes 30 MB here and 280 in a large project.
+KEPT_GRAPHS = 6
+_KEPT_GRAPH = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})-[0-9a-f]{12}\.pickle")
+_OLD_WRITER = re.compile(r"tmp[a-z0-9_]{8}")  # the folder of a writer before it had the lock of a :class:`ScratchDir`
+
+
+def review_cache(repo: Path) -> Path:
+    """The folder in a project that its reviews keep graphs in. This one has a limit; one that a caller names is the caller's."""
+    return repo / STATE_DIR / "review-cache"
+
+
+def _has_a_limit(repo: Path, cache: Path) -> bool:
+    """Whether it is that folder itself: where a link leads, nothing may change, not even the time of a file."""
+    return cache.resolve() == review_cache(repo.resolve())
+
+
+def _end_old_graphs(cache: Path, used: Set[str]) -> None:
+    """Delete all graphs but the :data:`KEPT_GRAPHS` used last and the ``used`` ones, and what killed writers left. Nothing else."""
+    try:
+        with os.scandir(cache) as entries:
+            there = [(e.stat(follow_symlinks=False).st_mtime, e) for e in entries]
+        graphs = [e for _at, e in sorted(there, key=lambda each: -each[0]) if _KEPT_GRAPH.fullmatch(e.name) and e.is_file(follow_symlinks=False)]
+        for old in graphs[KEPT_GRAPHS:]:
+            if old.name not in used:
+                os.unlink(old)
+        for at, left in there:
+            day_old = _OLD_WRITER.fullmatch(left.name) and at < time.time() - STALE_AFTER_S[False]
+            if day_old and left.is_dir(follow_symlinks=False) and {*os.listdir(left)} <= {"graph"}:
+                shutil.rmtree(left)
+    except OSError as exc:  # another review did it in this moment, or the folder can only be read
+        logger.info("review cache not cleared (%s)", exc)
+
+
 #: A graph, and what its build asked for besides source files (:class:`pipeline.repo_files.RepoReads`, ``links``).
 _Built = tuple[KnowledgeGraph, LookedFor]
+
+
+class _Kept(NamedTuple):
+    """What the cache holds of a commit. ``files``: the paths of its folder, None where one of them is not as git holds it, so that
+    a line of it can only be read from the folder. ``languages``: see :func:`parsed_languages`."""
+
+    graph: KnowledgeGraph
+    asked: dict[str, list[str]]
+    files: list[str] | None
+    languages: list[str]
 
 
 @dataclass(frozen=True)
@@ -300,6 +379,8 @@ class Side(NamedTuple):
     files: list[str]
     seconds: float
     asked: dict[str, list[str]]
+    languages: list[str] | None = None
+    kept_as: str = ""  # the name of its file in the cache
 
 
 class SnapshotBuilder:
@@ -310,6 +391,7 @@ class SnapshotBuilder:
         self.cache_dir = cache_dir
         self.log = log
         self._scratch = ScratchDir.create()  # removed by close(), also when SIGTERM ends the review
+        self._used: set[str] = set()  # graphs in the cache
         self._version = _code_version()
 
     def close(self) -> None:
@@ -332,7 +414,18 @@ class SnapshotBuilder:
         sha = resolve_ref(self.repo, ref)
         root = self._scratch.path / sha
         side = commit_side(self.repo, sha, root, self.cache_dir, self._version, self.log, source)
-        return Snapshot(ref, sha, root, side.graph, side.files, repo=self.repo, asked=LookedFor.from_json(side.asked))
+        self._end_old_graphs(side)
+        return self._snapshot(ref, sha, side)
+
+    def _end_old_graphs(self, *sides: Side) -> None:
+        self._used |= {side.kept_as for side in sides}
+        if self.cache_dir is not None and _has_a_limit(self.repo, self.cache_dir):
+            _end_old_graphs(self.cache_dir, self._used)
+
+    def _snapshot(self, ref: str, sha: str, side: Side) -> Snapshot:
+        languages = frozenset(side.languages) if side.languages is not None else None
+        return Snapshot(ref, sha, self._scratch.path / sha, side.graph, side.files, repo=self.repo, asked=LookedFor.from_json(side.asked),
+                        languages=languages)
 
     def pair(self, base: str, head: str) -> tuple[Snapshot, Snapshot, dict[str, float]]:
         """Both sides of a review, and each side's build seconds (``graphs_at_once`` 1 when they built in parallel).
@@ -357,8 +450,8 @@ class SnapshotBuilder:
                         proc.kill()
                         proc.wait()
             raise
-        return (Snapshot(base, shas[0], self._scratch.path / shas[0], before.graph, before.files, repo=self.repo),
-                Snapshot(head, shas[1], self._scratch.path / shas[1], after.graph, after.files, repo=self.repo),
+        self._end_old_graphs(before, after)
+        return (self._snapshot(base, shas[0], before), self._snapshot(head, shas[1], after),
                 {"base_graph_s": before.seconds, "head_graph_s": after.seconds, "graphs_at_once": 1})
 
     def _start_side(self, sha: str) -> tuple[str, subprocess.Popen[bytes], Path]:
@@ -405,23 +498,41 @@ def _quiet(_message: str) -> None:
 
 def commit_side(repo: Path, sha: str, root: Path, cache_dir: Path | None, version: str,
                 log: Callable[[str], None] = _quiet, seed: _Seed | None = None) -> Side:
-    """One commit of *repo*, extracted into *root*: its files, its graph (built, or read from *cache_dir*) and the
-    seconds that took. A module function, so a worker process can run it for one side of a review."""
+    """One commit of *repo*: its files, its graph (read from *cache_dir*, or built from its files, which are extracted into *root*
+    then) and the seconds that took. A module function, so a worker process can run it for one side of a review."""
     t = time.perf_counter()
+    path = cache_dir / f"{tree_id(repo, sha)}-{version}.pickle" if cache_dir is not None else None
+    kept, held = _load(path, repo) if path is not None else None, _held(repo, sha)
+    if kept is not None:
+        log(f"Review graph cache hit for {sha[:12]}")
+        if kept.files is not None:
+            there = set(kept.files)  # the cache lies in the repository, which may bring one of its own: nothing but what git holds
+            return Side(kept.graph, [f for f in held if f in there], round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "")
+    written: dict[str, str] = {}
     if not root.exists():
         root.mkdir(parents=True)
-        extract(repo, sha, root)
-    files = [f for f in tracked_at(repo, sha) if (root / f).is_file()]  # export-ignore'd files are absent
-    graph, asked = _cached(repo, sha, root, files, cache_dir, version, log, seed)
-    return Side(graph, files, round(time.perf_counter() - t, 3), asked.to_json())
+        written = extract(repo, sha, root)
+    files = [f for f in held if (root / f).is_file()]  # export-ignore'd files are absent
+    if kept is None:
+        source = seed or (_nearest(repo, sha, path.parent, version) if path is not None else None)
+        graph, asked = _derive(repo, sha, root, files, source, log)
+        as_held = files if all(written.get(f) == held[f] for f in files) else None
+        kept = _Kept(graph, asked.to_json(), as_held, sorted(_languages(root, files)))
+        if path is not None and not graph.unanswered:  # else the next review asks again
+            _keep(kept, path)
+    return Side(kept.graph, files, round(time.perf_counter() - t, 3), kept.asked, kept.languages, path.name if path is not None else "")
 
 
-def _load(path: Path) -> _Built | None:
+def _load(path: Path, repo: Path) -> _Kept | None:
     try:
         with path.open("rb") as f:
-            graph, asked = GraphReader(f).load()
-        if isinstance(graph, KnowledgeGraph):
-            return graph, LookedFor.from_json(asked)
+            kept = _Kept(*GraphReader(f).load())
+        LookedFor.from_json(kept.asked), frozenset(kept.files or ()), frozenset(kept.languages)  # one of another form ends here
+        if isinstance(kept.graph, KnowledgeGraph):
+            if _has_a_limit(repo, path.parent):
+                with contextlib.suppress(OSError):  # a folder that can only be read
+                    os.utime(path)  # by which the graphs used last are known
+            return kept
     except FileNotFoundError:
         return None
     except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ImportError, TypeError, ValueError) as exc:
@@ -450,8 +561,8 @@ def _nearest(repo: Path, sha: str, cache: Path, version: str) -> _Seed | None:
     cached = {p.name.split("-", 1)[0]: p for p in cache.glob(f"*-{version}.pickle")}
     if cached:
         for commit, tree in _ancestors(repo, sha):
-            if tree in cached and (built := _load(cached.pop(tree))) is not None:
-                return _Seed(commit, *built)
+            if tree in cached and (kept := _load(cached.pop(tree), repo)) is not None:
+                return _Seed(commit, kept.graph, LookedFor.from_json(kept.asked))
     return None
 
 
@@ -475,33 +586,23 @@ def _derive(repo: Path, sha: str, root: Path, files: list[str], seed: _Seed | No
     return build_graph(root, files, log), noted().links
 
 
-def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path | None, version: str,
-            log: Callable[[str], None], seed: _Seed | None) -> _Built:
-    if cache_dir is None:
-        return _derive(repo, sha, root, files, seed, log)
-    tree = tree_id(repo, sha)
-    path = cache_dir / f"{tree}-{version}.pickle"
-    if (built := _load(path)) is not None:
-        log(f"Review graph cache hit for {sha[:12]}")
-        return built
-    source = seed or _nearest(repo, sha, cache_dir, version)
-    graph, asked = _derive(repo, sha, root, files, source, log)
-    if graph.unanswered:  # the next review asks again
-        return graph, asked
+def _keep(kept: _Kept, path: Path) -> None:
     try:
-        make_state_dir(cache_dir.parent)
-        cache_dir.mkdir(exist_ok=True)
+        make_state_dir(path.parent.parent)
+        path.parent.mkdir(exist_ok=True)
         # Concurrent PRs can share a base. Never share a half-written temporary file.
-        with tempfile.TemporaryDirectory(dir=cache_dir) as folder:
-            tmp = Path(folder) / "graph"
+        scratch = ScratchDir.create(path.parent)  # which first removes those of writers that were killed
+        try:
+            tmp = scratch.path / "graph"
             with tmp.open("wb") as f:
-                pickle.dump((graph, asked.to_json()), f, protocol=5)
+                pickle.dump(tuple(kept), f, protocol=5)
             tmp.replace(path)
+        finally:
+            scratch.remove()
     except LinkedState as exc:
         logger.warning("The review's graph is not kept for the next review: %s", exc)
     except OSError as exc:
         logger.info("review cache not written (%s)", exc)
-    return graph, asked
 
 
 def tracked_worktree(repo: Path) -> list[str]:

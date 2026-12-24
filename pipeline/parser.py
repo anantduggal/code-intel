@@ -14,12 +14,21 @@ from typing import Any
 import tree_sitter_python
 from tree_sitter import Language, Parser, Tree
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import TYPING_ONLY, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline.languages.of_file import LANGUAGE, is_python
 from pipeline.package_names import ProjectFolders, TestNames
 from pipeline.parse_cache import cached_parse
-from pipeline.py_declared_types import class_attr_types, name_text, names_set_by, other_names, return_annotation, scope_statements
+from pipeline.py_declared_types import (
+    class_attributes,
+    name_text,
+    names_set_by,
+    other_names,
+    return_annotation,
+    scope_statements,
+    typing_only_lines,
+)
 from pipeline.py_imports import typing_name
 from pipeline.py_recover import Gap, recovered
 from pipeline.repo_files import noted
@@ -64,7 +73,7 @@ def parse_repo(
 
     projects = ProjectFolders(repo_path)
     for node in list(graph.iter_nodes()):  # snapshot: loop adds nodes
-        if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
+        if node.kind != NodeKind.FILE or not is_python(node):
             continue
         if changed_files is not None and node.file_path not in changed_files:
             continue
@@ -77,7 +86,10 @@ def parse_repo(
             continue
         symbol_nodes, defines_edges, tree, gaps = extracted
 
+        written_in = (node.metadata or {}).get(LANGUAGE)
         for sym_node in symbol_nodes:
+            if written_in is not None:
+                sym_node.metadata = {**(sym_node.metadata or {}), LANGUAGE: written_in}
             graph.add_node(sym_node)
             symbol_table.add(sym_node)
         for edge in defines_edges:
@@ -260,6 +272,9 @@ def _extract_symbols(
     nodes.extend(constants.values())
     edges.extend(Edge(source_id=file_node_id, target_id=const.id, type=EdgeType.DEFINES) for const in constants.values())
 
+    if b"TYPE_CHECKING" in source:
+        _mark_typing_only(nodes, typing_only_lines(tree.root_node))
+
     # The same def in two branches (``if WIN: def getchar() ... else: def getchar()``) is one symbol: keep the
     # last definition, as the graph's node store would, and one DEFINES edge per (owner, symbol).
     by_id = {n.id: n for n in nodes}
@@ -270,6 +285,15 @@ def _extract_symbols(
             seen_edges.add((e.source_id, e.target_id))
             unique_edges.append(e)
     return list(by_id.values()), unique_edges
+
+
+def _mark_typing_only(nodes: list[Node], lines: list[range]) -> None:
+    """Mark the methods that Python never has, as each definition of them is for type checkers alone."""
+    apart = [any(node.start_line in part for part in lines) for node in nodes]
+    there = {node.id for node, only in zip(nodes, apart, strict=True) if not only}
+    for node in nodes:
+        if node.kind == NodeKind.METHOD and node.id not in there:
+            node.metadata = {**(node.metadata or {}), TYPING_ONLY: True}
 
 
 def _add_nested_symbols(
@@ -421,9 +445,11 @@ def _build_class_node(
 
     # Build metadata (always includes base_classes, enriched for Pydantic/dataclass)
     metadata = _extract_class_metadata(cls_node, decorators, bases)
-    attr_types = class_attr_types(cls_node, full_cls_name)  # declared receiver types for the call tracer
+    attr_types, attr_names = class_attributes(cls_node, full_cls_name)  # declared receiver types for the call tracer
     if attr_types:
         metadata["attr_types"] = attr_types
+    if attr_names:
+        metadata["attr_names"] = attr_names
 
     cls_node_obj = Node(
         id=f"{file_path}:{full_cls_name}:{NodeKind.CLASS}",

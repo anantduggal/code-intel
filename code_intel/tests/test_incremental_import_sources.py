@@ -11,19 +11,14 @@ every stored column.
 
 from __future__ import annotations
 
-import json
-import pickle
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from code_intel.constants import EdgeType
-from code_intel.freshness.refresh import Fallback, refresh
 from code_intel.graph import KnowledgeGraph
 from code_intel.tests.differential import Repo, StepResult, run_replay
-from pipeline import GRAPH_FORMAT
-from pipeline.symbol_table import SymbolTable
 
 CARTS = {
     "stock/a.py": "class Cart:\n    def total(self):\n        return 1\n",
@@ -146,27 +141,6 @@ def test_sources_name_other_files_and_go_with_their_file() -> None:
     assert graph.files_reading({"use.py", "other.py"}) == set()
     graph.remove_nodes_for_files({"box.py"})
     assert graph.files_reading({"stock/__init__.py"}) == set()
-
-
-@pytest.mark.parametrize("old", [{}, {"_type_sources": {}, "_type_sources_kept": True}], ids=["no sources", "type sources only"])
-def test_a_graph_pickled_before_import_sources_were_kept_is_no_incremental_base(
-    old: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    graph = KnowledgeGraph()
-    graph.__dict__ = {k: v for k, v in vars(graph).items() if "sources" not in k} | old  # as an older build pickled it
-    manifest = {
-        "be_commit_sha": "aaa111",
-        "fe_commit_sha": "",
-        "build_timestamp": "2026-01-01T00:00:00Z",
-        "languages_off": [],
-        "graph_format": GRAPH_FORMAT,  # current, so the missing sources are the only reason to rebuild
-    }
-    (tmp_path / "manifest.json").write_text(json.dumps({**manifest, "node_count": 0, "edge_count": 0, "symbol_names": []}))
-    with (tmp_path / "graph.pickle").open("wb") as f:
-        pickle.dump((graph, SymbolTable()), f, protocol=5)
-    monkeypatch.setattr("code_intel.freshness.refresh._git_sha_exists", lambda *args, **kwargs: True)
-    result = refresh(repo_path=tmp_path, db_path=tmp_path / "graph.db", frontend_root=None, log=lambda msg: None)
-    assert result == Fallback("The stored graph was built before its files' sources were kept")
 
 
 @pytest.mark.parametrize("held", [False, True], ids=["a base class", "a class an attribute holds"])

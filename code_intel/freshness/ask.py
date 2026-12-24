@@ -37,6 +37,7 @@ from code_intel.freshness.revisions import (
     state_of,
 )
 from code_intel.freshness.seen import Look, what_is_left
+from code_intel.git_settings import NO_NET, with_variables
 from code_intel.graph import KnowledgeGraph, UnreadableGraph
 from code_intel.repo_top import CONFIG_FILENAME
 from pipeline.file_state import stamp
@@ -55,6 +56,7 @@ _BESIDE = (
     "graph.pickle", "manifest.json", "build_options.json", "hot_graph.json", "symbols.json", "names.json", "neighbours.npz",
     "text_representations.json", "search_manifest.json", "bm25_index.json", "bm25_index.parts", "bm25_body.json", "bm25_body.parts",
     "embedding_index.npy", "embedding_index_doc_ids.json", "embedding_local.npy", "embedding_local_doc_ids.json", "embedding_manifest.json",
+    "sources.sha256", "texts",
 )  # fmt: skip
 #: So many of the files that cannot be read are told with their line.
 _TOLD = 3
@@ -172,11 +174,12 @@ def _note(
 ) -> None:
     """Keep what makes the ``graph`` up to date, so that the next question need not compare it. ``names``: what git listed for the
     comparison; without one the graph was just made, and its manifest says it. No answer waits for a note that cannot be made."""
-    from code_intel.freshness.current import goes_by, has_same_inputs, read_of, repositories
+    from code_intel.freshness.current import goes_by, has_same_inputs, not_read, read_of, repositories
     from code_intel.freshness.options import project_of
     from code_intel.freshness.unreadable import place
     from code_intel.repo_config import ConfigError
     from pipeline.fingerprint import BuildManifest
+    from pipeline.languages.of_file import is_program
 
     manifest = BuildManifest.load(graph)
     if look is None or manifest is None or graph.parent != store.graphs or not has_same_inputs(graph, root, *_given(options)):
@@ -192,7 +195,8 @@ def _note(
     with contextlib.suppress(ConfigError, RuntimeError, subprocess.SubprocessError):  # settings or a branch that broke just now
         mounted = repositories(root, *_given(options))
         if (read := read_of(manifest, mounted)) is not None:
-            look.note(graph, read, manifest.looked_for.folders, given, went_by, left, {place(path, mounted) for path in left})
+            edited, others = {place(path, mounted) for path in left}, not_read(manifest, mounted)
+            look.note(graph, read, manifest.looked_for.folders, given, went_by, left, edited, others, is_program)
 
 
 def _origin(db: Path, repo: str | Path | None) -> tuple[Path | None, BuildOptions]:
@@ -234,7 +238,7 @@ def _in_this_version(database: Path) -> Path:
 
     def start(own: RevisionStore) -> None:
         with contextlib.suppress(UnreadableGraph):  # then who opens the database says so
-            graph, _ = KnowledgeGraph.deserialize(content)
+            graph = KnowledgeGraph.of_an_older_version(content)
             staging = own.stage()
             for path in ours:
                 if path.is_dir():
@@ -413,7 +417,8 @@ def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, *,
     arguments = ["--repo", str(root), "--db", str(home), "--incremental", "--wait", "--for-a-question", *options.arguments()]
     if apart:
         command = [sys.executable, "-P", "-c", "from code_intel.cli import cli; cli()", "build", *arguments]
-        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", check=False)
+        there = {**os.environ, **NO_NET}
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, env=there, capture_output=True, text=True, errors="replace", check=False)
         if done.returncode:
             raise UpdateFailed(f"The graph could not be brought up to date:\n{(done.stderr or done.stdout).strip()}")
         return
@@ -421,7 +426,7 @@ def _update(home: Path, root: Path, options: BuildOptions, last: Path | None, *,
 
     said = sys.stderr if whole else io.StringIO()
     try:
-        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), with_variables(NO_NET):
             build.main([*arguments, "--verbose"] if whole else arguments, standalone_mode=False)
     except BaseException:
         if isinstance(said, io.StringIO):

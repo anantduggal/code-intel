@@ -29,19 +29,20 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
 
-from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, EdgeType, NodeKind
+from code_intel.constants import DUNDER_METHODS, MODULE_HOOKS, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.agent_guides import folder_purposes
 from pipeline.handed_over import handed_over
+from pipeline.languages.of_file import is_python
 from pipeline.languages.ts_given import given_paths
 from pipeline.languages.ts_loads import loaded_exports
 from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
-from pipeline.source import read_source, read_source_text
+from pipeline.source import python_tree, read_source, read_source_text
 from pipeline.test_paths import is_test_path
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.unseen_uses import unseen_uses
@@ -125,7 +126,7 @@ def _classify_exported(node: Node, graph: KnowledgeGraph) -> str | None:
 def _in_test_code(node: Node) -> bool:
     """``is_test`` from the parser, else (languages whose parser does not set it, such as TS) the file's path.
     Python keeps the parser's answer alone, so its results do not change."""
-    return node.is_test is True or (not node.file_path.endswith(".py") and is_test_path(node.file_path))
+    return node.is_test is True or (not is_python(node) and is_test_path(node.file_path))
 
 
 def _is_test_site(node: Node) -> bool:
@@ -1434,7 +1435,7 @@ _STORING = ("[", "setattr", *sorted(_REGISTER_CALLS))
 def _function_of(own_text: str, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
     """The function whose lines these are; None where they do not stand alone (a string in it begins further left)."""
     try:
-        body = ast.parse(textwrap.dedent(own_text)).body
+        body = python_tree(textwrap.dedent(own_text)).body
     except (SyntaxError, ValueError):
         return None
     alone = body[0] if len(body) == 1 else None
@@ -1444,7 +1445,7 @@ def _function_of(own_text: str, name: str) -> ast.FunctionDef | ast.AsyncFunctio
 def _function_at(text: str, name: str, first: int) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
     """The function in a file's text that starts at the line *first*, or whose first decorator does."""
     try:
-        tree = ast.parse(text)
+        tree = python_tree(text)
     except (SyntaxError, ValueError):
         return None
     found = [d for d in ast.walk(tree) if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef)) and d.name == name]
@@ -1469,7 +1470,7 @@ def _registry_decorator_roots(symbol_by_id: dict[str, Node], repo_path: Path) ->
         return {}
     candidates: dict[str, list[Node]] = defaultdict(list)
     for node in symbol_by_id.values():
-        if node.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and node.file_path.endswith(".py"):
+        if node.kind in (NodeKind.FUNCTION, NodeKind.METHOD) and is_python(node):
             if node.name.rsplit(".", 1)[-1] in users and node.start_line:
                 candidates[node.file_path].append(node)
     registrars: dict[str, str] = {}
@@ -1507,7 +1508,7 @@ def _marker_decorator_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]
     """
     markers: dict[str, str] = {}
     for node in graph.iter_nodes():
-        if node.kind != NodeKind.FILE or not node.file_path.endswith(".py"):
+        if node.kind != NodeKind.FILE or not is_python(node):
             continue
         try:
             source = read_source(repo_path / node.file_path)
@@ -1516,7 +1517,7 @@ def _marker_decorator_roots(graph: KnowledgeGraph, symbol_by_id: dict[str, Node]
         if b"Marker(" not in source:
             continue
         try:
-            tree = ast.parse(source.decode("utf-8", "replace"))
+            tree = python_tree(source.decode("utf-8", "replace"))
         except (SyntaxError, ValueError):
             continue
         for stmt in tree.body:
@@ -1621,7 +1622,7 @@ def _exports_names(repo_path: Path, project_dir: Path, inits: Iterable[Path]) ->
         if package.parent not in folders or package.name in _NON_PACKAGE_DIRS or _private_or_vendored((package.name,)):
             continue
         try:
-            tree = ast.parse(repo_files.read_text(repo_path, repo_path / init))
+            tree = python_tree(repo_files.read_text(repo_path, repo_path / init))
         except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
             continue
         for statement in tree.body:
@@ -1650,7 +1651,7 @@ def _subproject_dirs(graph: KnowledgeGraph, repo_path: Path) -> list[str]:
     someone else's library is not this repository's API."""
     dirs: set[str] = set()
     for node in graph.iter_nodes():
-        if node.kind == NodeKind.FILE and node.file_path.endswith(".py"):
+        if node.kind == NodeKind.FILE and is_python(node):
             parts = Path(node.file_path).parts[:-1]
             dirs.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
     return sorted(
@@ -1804,7 +1805,8 @@ def _entry_point_roots(symbol_by_id: dict[str, Node], repo_path: Path) -> dict[s
 
 
 def _is_dispatch(edge: Edge) -> bool:
-    return (edge.metadata or {}).get("resolution_tier") == "override_dispatch"
+    """A link to a method that may run: only on an object of its class, which somebody has to make."""
+    return (edge.metadata or {}).get("resolution_tier") in ("override_dispatch", USED_ON_VALUE)
 
 
 def _direct_calls(graph: KnowledgeGraph) -> list[Edge]:
@@ -1847,10 +1849,11 @@ def _unread_nested_lines(graph: KnowledgeGraph) -> dict[str, set[int]]:
 
 
 def _dispatch_uses(graph: KnowledgeGraph) -> list[tuple[str, str, float]]:
-    """An override reached by dispatch (``self.m()`` in a base class) runs only on an instance of its class or of a
-    subclass, so those classes are its users, not the calling site (rapid type analysis). Taking the calling site
-    kept every override of a never-built subclass alive. The same holds for a method that implements another, which
-    whoever has the interface may call; for one that takes the place of code (``replaces_code``) only if somebody calls that."""
+    """An override reached by dispatch (``self.m()`` in a base class), or a method by what is used on a value, runs only on
+    an instance of its class or of a subclass, so those classes are its users, not the calling site (rapid type analysis).
+    Taking the calling site kept every override of a never-built subclass alive. The same holds for a method that implements
+    another, which whoever has the interface may call; for one that takes the place of code (``replaces_code``) only if somebody
+    calls that."""
     dispatch = [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if _is_dispatch(e)]
     implementing = [e for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS) if e.source_id.endswith(f":{NodeKind.METHOD}")]
     if not dispatch and not implementing:
@@ -2066,7 +2069,7 @@ def detect_dead_code(
     framework_roots, claimed = _framework_roots(graph, repo_path, symbol_by_id)
     overrides = override_roots(graph, symbol_by_id, repo_path, claimed)
     for nid, reason in overrides.items():
-        if symbol_by_id[nid].file_path.endswith((".py", ".pyi")):
+        if is_python(symbol_by_id[nid]):
             alive_reasons.setdefault(nid, reason)
     for nid, reason in framework_roots.items():
         alive_reasons.setdefault(nid, reason)

@@ -1,0 +1,1 @@
+A link that stands for several calls keeps the marks of those that can run an override (`dispatched`), where a surer call stands for them.

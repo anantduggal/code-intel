@@ -1,6 +1,4 @@
-"""Per-file symbol invalidation, including tables persisted by older builds."""
-
-import pickle
+"""Per-file symbol invalidation, and the table of a stored graph."""
 
 from code_intel.constants import NodeKind
 from code_intel.models import Node
@@ -23,7 +21,7 @@ class NoScan(dict):
         raise AssertionError("visited all values")
 
 
-def test_no_global_scan_even_after_merge_and_pickle():
+def test_no_global_scan_even_after_merge():
     table = SymbolTable()
     first = SymbolTable()
     first.add(symbol("orders.py", "orders:total"))
@@ -31,7 +29,6 @@ def test_no_global_scan_even_after_merge_and_pickle():
     second = SymbolTable()
     second.add(symbol("cart.py", "cart:total"))
     table.merge(second)
-    table = pickle.loads(pickle.dumps(table))
     table._symbols = NoScan(table._symbols)
     assert table.remove_for_files({"cart.py", "gone.py"}) == 1
     assert table.remove_for_files({"cart.py"}) == 0
@@ -72,15 +69,15 @@ def test_the_package_has_the_name_whichever_is_read_last():
     assert table.get("cart:total") is package
 
 
-def test_legacy_pickle_builds_index_once():
-    table = SymbolTable()
-    table.add(symbol("cart.py", "cart:price"))
-    del table._by_file
-    table = pickle.loads(pickle.dumps(table))
-    table.add(symbol("orders.py", "orders:price"))
-    table._symbols = NoScan(table._symbols)
-    assert table.remove_for_files({"cart.py"}) == 1
-    assert table.get_by_name("price") == [table.get("orders:price")]
+def test_the_table_of_a_graph_is_the_one_that_reading_its_files_makes() -> None:
+    """In a file the last definition of a name has it, wherever the graph holds it; symbols without a qualified name stay out."""
+    first, last = symbol("cart.py", "cart:total"), symbol("cart.py", "cart:total")
+    first.id, first.start_line, last.id, last.start_line = "b", 3, "a", 9
+    package = symbol("cart/__init__.py", "cart:price")
+    nameless = Node("cart.py:cart.py:File", "cart.py", NodeKind.FILE, "cart.py")
+    table = SymbolTable.of([package, last, nameless, first, symbol("cart.py", "cart:price")])
+    assert table.get("cart:total") is last and table.get("cart:price") is package and len(table) == 2
+    assert table.get_by_name("total") == [first, last]
 
 
 def test_every_overload_goes_with_its_file() -> None:

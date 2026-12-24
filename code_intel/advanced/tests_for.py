@@ -50,6 +50,7 @@ from code_intel.advanced.trace import EdgeInfo
 from code_intel.constants import DEFINITION_KINDS, SCOPE_KINDS
 from code_intel.db import GraphStore
 from code_intel.mcp.tools.impact import DEPENDENT_EDGE_WEIGHTS
+from pipeline.languages.of_file import suffix
 from pipeline.py_imports import bound_by
 from search.text_repr import resolve_source_path
 
@@ -211,15 +212,9 @@ def _may_be_fixture(info: NodeInfo, decorators: Any) -> bool:
     return info.kind in ("Function", "Method") and "fixture" in str(decorators or "")
 
 
-def _fixtures(view: GraphView, decorators: dict[str, Any]) -> set[str]:
-    """Those of the nodes, given with their *decorators*, that are fixtures."""
-    of_file = {nid: file_id(nid.split(":", 1)[0]) for nid in decorators}
-
-    @functools.cache
-    def metadata(file: str) -> Any:
-        return view.field([file], "metadata").get(file)
-
-    return {nid for nid, decos in decorators.items() if is_fixture(decos, functools.partial(metadata, of_file[nid]))}
+def _fixtures(decorators: dict[str, Any], record: Callable[[str], Any]) -> set[str]:
+    """Those of the nodes, given with their *decorators*, that are fixtures. *record*: the metadata of a file, by its path."""
+    return {nid for nid, decos in decorators.items() if is_fixture(decos, functools.partial(record, nid.split(":", 1)[0]))}
 
 
 def file_id(path: str) -> str:
@@ -390,8 +385,8 @@ def _file_named_after(test_path: str, stems: set[str]) -> bool:
 
 def _module_stem(path: str) -> str:
     base = os.path.basename(path)
-    for suffix in (".test", ".spec"):
-        base = base.replace(suffix + ".", ".")
+    for kind in (".test", ".spec"):
+        base = base.replace(kind + ".", ".")
     stem = base.split(".", 1)[0]
     return stem[5:] if stem.startswith("test_") else stem.removesuffix("_test")
 
@@ -563,7 +558,7 @@ class _Mentions:
             cls = next(c for c in classes if c.id == cid)
             for path in sorted(files):
                 by_file.setdefault(path, []).append(cls)
-        reads = {} if self.source else self._name_reads([p for p in by_file if p.endswith(".py")])
+        reads = {} if self.source else self._name_reads([p for p in by_file if suffix(p) in ("", ".py")])
         out: list[tuple[str, str]] = []
         for path, cands in sorted(by_file.items()):
             named: dict[str, list[NodeInfo]] = {}
@@ -860,7 +855,18 @@ class Selector:
     @cached_property
     def _named_like_tests(self) -> set[str]:
         """The fixtures whose name is a test's."""
-        return _fixtures(self.view, self.view.field([i for i in self.view.test_candidates() if ".py:" in i], "decorators"))
+        return _fixtures(self.view.field([i for i in self.view.test_candidates() if ".py:" in i], "decorators"), self._record)
+
+    @cached_property
+    def _record(self) -> Callable[[str], Any]:
+        """The metadata of a file, by its path: all that the build noted of it, so it is decoded once for all of its tests."""
+
+        @functools.cache
+        def record(path: str) -> Any:
+            held = self.view.field([file_id(path)], "metadata").get(file_id(path))
+            return json.loads(held) if isinstance(held, str) else held
+
+        return record
 
     @cached_property
     def _typed(self) -> dict[str, list[tuple[NodeInfo, set[str]]]]:
@@ -897,7 +903,7 @@ class Selector:
         reached from; ``names``: what the targets are called."""
         infos = self.view.infos(deps)
         decos = self._test_side_decorators(infos)
-        fixed = _fixtures(self.view, {nid: d for nid, d in decos.items() if ".py:" in nid})
+        fixed = _fixtures({nid: d for nid, d in decos.items() if ".py:" in nid}, self._record)
         fixtures: dict[str, tuple[NodeInfo, float, int, bool]] = {}
         for nid, (depth, conf, via, may) in deps.items():
             info = infos.get(nid)

@@ -58,6 +58,7 @@ from code_intel.review.linemap import Diff, FileDiff, git_diff
 from code_intel.review.model import Report
 from code_intel.review.package_contracts import Packages, called
 from code_intel.review.py_names import defers_annotations
+from pipeline.languages.of_file import is_python_text
 
 if TYPE_CHECKING:
     from code_intel.review.peers import Peers
@@ -269,7 +270,7 @@ def cut_units(diff: Diff, old: Reader, new: Reader) -> Units:
 
 def _not_reviewed(fd: FileDiff, new: Reader) -> str:
     path = fd.new_path or fd.old_path or ""
-    if not path.endswith(".py"):
+    if not is_python_text(path, "\n".join(new(fd.new_path)[:1]) if fd.new_path else ""):
         return "not a Python file"
     if is_test_path(path):
         return "a test file: its tests are items of the units they reach"
