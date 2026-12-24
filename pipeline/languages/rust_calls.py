@@ -25,9 +25,9 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator
 from itertools import combinations
-from typing import ClassVar, Literal, TypeGuard
+from typing import ClassVar, Literal, NamedTuple, TypeGuard
 
-from code_intel.constants import EdgeType
+from code_intel.constants import MAY_RUN, EdgeType
 from code_intel.graph import in_order
 from code_intel.models import Edge
 from pipeline.languages.rust import _EXTERN_PRELUDE, Item, Resolved
@@ -414,6 +414,16 @@ class Frame:
         self.uses, self.locals, self.end, self.parent = uses, locals_, end, parent
 
 
+class _BodyType(NamedTuple):
+    """A type or a variant as a value or a pattern names it."""
+
+    segs: list[str]
+    line: int
+    fields: bool  # with named fields, so it is looked up as a type
+    built: bool
+    no_struct: bool  # it stands where only a variant is meant for certain
+
+
 class CallTracer:
     def __init__(self, plugin, graph, st, ctx) -> None:
         from tree_sitter import Query, QueryCursor
@@ -446,6 +456,9 @@ class CallTracer:
                 self.type_names |= {item.name, *item.variants}
         self.type_names |= {use.name for use in st.uses if use.path and use.path[-1] in self.type_names}
         self.type_uses: dict[tuple[str, str], tuple[set[int], set[int]]] = {}  # (user, type) -> its lines, those that build
+        self.possible_types: set[tuple[str, str]] = set()  # (user, type) that is no more than possible
+        self.body_types: dict[str, list[_BodyType]] = defaultdict(list)  # a macro -> the types that its rules' bodies name
+        self.macro_users: dict[str, dict[tuple, Frame]] = defaultdict(dict)  # a macro -> one frame for each place that its names are looked up in
         self.macro_at = {(nid.rsplit(":", 2)[0], start): nid for nid, start in st.macro_defs}
 
     # -- driver ------------------------------------------------------------------------------------------------------
@@ -467,6 +480,7 @@ class CallTracer:
             self.path = path
             tree = self.p._grammar.parse(src)
             self.walk(tree.root_node, src, 0, spans, None)
+        self._link_body_types()
         self._link_type_uses()
 
     def walk(self, root, src: bytes, line0: int, spans, frame: Frame | None) -> None:
@@ -731,6 +745,8 @@ class CallTracer:
     def _macro_edge(self, mac, src: bytes, line: int, frame: Frame) -> None:
         target = self.resolve_macro(_t(mac, src), frame)
         if target is not None and target.node_id:
+            place = (id(frame.module), frame.caller if frame.uses or frame.locals else "")
+            self.macro_users[target.node_id].setdefault(place, frame)
             self.edge(frame.caller, target, self.tier(frame, target), line, {"macro": True})
 
     def fill_empty(self, node, src: bytes, frame: Frame, cache) -> None:
@@ -771,7 +787,7 @@ class CallTracer:
 
     def _use_type(self, node, src: bytes, line0: int, frame: Frame, *, built: bool) -> None:
         last = _t(node, src) if node.type == "identifier" else None  # most of them: a variable
-        if self.ref_only or (last is not None and (last not in self.type_names or (built and last in frame.env))):
+        if last is not None and (last not in self.type_names or (built and last in frame.env)):
             return
         written = node.parent.type in ("struct_expression", "struct_pattern", "tuple_struct_pattern", "call_expression")
         if last is not None and self.in_own_form and not written:
@@ -779,17 +795,49 @@ class CallTracer:
         segs = [seg.strip() for seg in _TURBOFISH.sub("", _t(node, src)).split("::")]
         if segs[-1] not in self.type_names:
             return
-        item = self._type_of_value(segs, frame, fields=node.parent.type in ("struct_expression", "struct_pattern"))
-        if item is not None and item.kind != "enum" and not written and (self.in_own_form or (_is_given_to_a_macro(node, src) and not self.takes_values)):
-            return  # `schema_for!(Order)`, `rejection = Self`: a type, or whatever the macro makes of the name
-        if item is not None:
-            for target in self.twins.get(id(item), (item,)):
-                if target.node_id:
-                    lines, building = self.type_uses.setdefault((frame.caller, target.node_id), (set(), set()))
-                    line = line0 + node.start_point[0] + 1
-                    lines.add(line)
-                    if built:
-                        building.add(line)
+        # `schema_for!(Order)`, `rejection = Self`: a type, or whatever the macro makes of the name
+        no_struct = not written and (self.in_own_form or (_is_given_to_a_macro(node, src) and not self.takes_values))
+        named = _BodyType(segs, line0 + node.start_point[0] + 1, node.parent.type in ("struct_expression", "struct_pattern"), built, no_struct)
+        if self.ref_only:  # in the body of a `macro_rules!`: what the name is, its callers decide
+            if segs[0] != "Self":
+                self.body_types[frame.caller].append(named)
+            return
+        self._link_type(frame.caller, named, frame, sure=True)
+
+    def _link_type(self, user: str, named: _BodyType, frame: Frame, *, sure: bool) -> None:
+        item = self._type_of_value(named.segs, frame, fields=named.fields)
+        if item is None or (item.kind != "enum" and named.no_struct):
+            return
+        for target in self.twins.get(id(item), (item,)):
+            if target.node_id:
+                lines, building = self.type_uses.setdefault((user, target.node_id), (set(), set()))
+                lines.add(named.line)
+                if named.built:
+                    building.add(named.line)
+                if not sure:
+                    self.possible_types.add((user, target.node_id))
+
+    def _users_of(self, macro: str) -> list[Frame]:
+        """Where a macro is used; where another macro uses it, that one's users count."""
+        found, asked, stack = [], {macro}, [macro]
+        while stack:
+            for frame in self.macro_users.get(stack.pop(), {}).values():
+                if (self.st.items[frame.caller].kind if frame.caller in self.st.items else None) != "macro":
+                    found.append(frame)
+                elif frame.caller not in asked:
+                    asked.add(frame.caller)
+                    stack.append(frame.caller)
+        return found
+
+    def _link_body_types(self) -> None:
+        """The types in macros' bodies. rustc looks such a name up where the macro is used, and `$crate::..` from the root of the macro's own
+        crate. A macro that nobody here calls may build the type that its own module knows by that name."""
+        for macro, names in self.body_types.items():
+            own, users = self.push(macro, 0, None), self._users_of(macro)
+            for named in names:
+                rooted = named.segs[0] == "crate"
+                for frame in [own] if rooted or not users else users:
+                    self._link_type(macro, named, frame, sure=rooted or bool(users))
 
     def _type_of_value(self, segs: list[str], frame: Frame, *, fields: bool):
         """The struct, or the enum of the variant, that a path names where a value is built or matched: with its named
@@ -818,7 +866,8 @@ class CallTracer:
         for (user, target), (lines, building) in self.type_uses.items():
             meta = {"context": "body", "language": "rust", "source_line": min(lines),
                     **({"places": in_order([line] for line in lines)} if len(lines) > 1 else {}), **({"built": sorted(building)} if building else {})}
-            self.graph.add_edge(Edge(source_id=user, target_id=target, type=EdgeType.USES_TYPE, confidence=1.0, metadata=meta))
+            self.graph.add_edge(Edge(source_id=user, target_id=target, type=EdgeType.USES_TYPE,
+                                     confidence=MAY_RUN if (user, target) in self.possible_types else 1.0, metadata=meta))
         self.stats["type_uses"] = len(self.type_uses)
 
     def ref(self, caller: str, callee) -> None:
