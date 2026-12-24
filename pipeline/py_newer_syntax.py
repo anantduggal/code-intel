@@ -12,8 +12,6 @@ import re
 import tree_sitter_python
 from tree_sitter import Language, Parser, Query, QueryCursor
 
-from pipeline.parse_cache import cached_parse
-
 _LANGUAGE = Language(tree_sitter_python.language())
 #: ``type X = ...``; ``[T]`` behind the name of a function, a class or such a type (3.12); a string in the braces of an f-string, which can
 #: have the quotes of the string around it since 3.12.
@@ -31,7 +29,7 @@ _NEWER = Query(
 
 def in_older_syntax(source: bytes) -> bytes | None:
     """*source* without what only a newer Python knows; None when the grammar cannot read it either, or there is nothing of that kind."""
-    root = cached_parse(Parser(_LANGUAGE), source).root_node
+    root = Parser(_LANGUAGE).parse(source).root_node  # not ``cached_parse``: that one repairs, and asks here whether Python reads it
     if root.has_error:
         return None
     found = sorted((node.start_byte, -node.end_byte, how) for how, nodes in QueryCursor(_NEWER).captures(root).items() for node in nodes)
