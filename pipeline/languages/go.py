@@ -28,7 +28,7 @@ import logging
 import re
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from functools import cache, partial, reduce
 from itertools import count
@@ -61,7 +61,7 @@ from pipeline.languages.go_build import (
 from pipeline.languages.go_fields import Members, Uses
 from pipeline.languages.go_handover import Handover
 from pipeline.languages.go_modules import OtherModules, is_unlisted, module_path, oldest_go
-from pipeline.languages.go_parse import declarations, imports_of, instantiated, not_declared, parse_go, part, top_level
+from pipeline.languages.go_parse import Asking, declarations, imports_of, instantiated, not_declared, parse_go, part, settled, top_level
 from pipeline.languages.go_roots import mark_roots
 from pipeline.languages.go_std import std_declarations, std_name
 from pipeline.languages.go_types import (
@@ -1667,30 +1667,11 @@ class _Scopes:
 
 
 _Gives = tuple[GoType | None, ...]  # the types of what an expression gives
-_Asking = Generator["_Asking", _Gives, _Gives]  # a function that asks others, or itself, by `yield` and goes on with their answer
+_Asking = Asking[_Gives]
 
 
 def _first(given: _Gives) -> GoType | None:
     return given[0] if given else None
-
-
-def _settled(asking: _Asking) -> _Gives:
-    """The answer of such a function. Its questions wait in a list and not on Python's stack, so an expression may be as deep as it
-    likes: generated code writes a text as a sum of thousands of lines, and each `+` holds the ones before it."""
-    waiting: list[_Asking] = []
-    question: _Asking | None = asking
-    given: _Gives = ()
-    while question is not None or waiting:
-        try:
-            if question is None:
-                question = waiting[-1].send(given)
-            else:
-                waiting.append(question)
-                question = next(question)
-        except StopIteration as done:
-            waiting.pop()
-            question, given = None, done.value
-    return given
 
 
 class _CallWalker:
@@ -2220,11 +2201,11 @@ class _CallWalker:
 
     def infer_all(self, expr) -> _Gives:
         """The types of all values an expression gives: a call may give several."""
-        return _settled(self._values(expr))
+        return settled(self._values(expr))
 
     def infer(self, expr) -> GoType | None:
         """The type of an expression's first value; None when it could not be read or has no methods."""
-        return _first(_settled(self._values(expr)))
+        return _first(settled(self._values(expr)))
 
     def _once(self, expr, read: Callable[..., _Asking]) -> _Asking:
         """What an expression gives is asked again for each that stands behind it, `a.B().c.D()`: known as long as no name is declared."""

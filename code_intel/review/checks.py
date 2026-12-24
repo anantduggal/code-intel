@@ -23,6 +23,7 @@ from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
 from code_intel.review.go_breaks import removed_from_go
+from code_intel.review.go_uses import lost_to, of_another_type, type_stays
 from code_intel.review.libraries import RULE_PACKS, own_names
 from code_intel.review.linemap import Diff, FileDiff
 from code_intel.review.model import ChangedSymbol, Evidence, Finding
@@ -38,13 +39,14 @@ from code_intel.review.signatures import (
     index_calls,
 )
 from code_intel.review.snapshot import Snapshot
-from pipeline.languages.go_build import build_condition, compiled_beside, head_of
 
 if TYPE_CHECKING:
     from code_intel.advanced.graphview import MemoryView
     from code_intel.advanced.tests_for import SelectedTest, Selector
     from code_intel.review.drift import SiblingIndex
+    from code_intel.review.go_uses import GoUses
     from code_intel.review.removed_uses import _Head
+    from pipeline.languages.go_surface import Surface
 
 SYMBOL_KINDS = frozenset({NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS, NodeKind.COMPONENT, NodeKind.HOOK,
                           NodeKind.INTERFACE, NodeKind.TYPE_ALIAS, NodeKind.ENUM})
@@ -389,6 +391,8 @@ class Context:
     hub_min: int
     unknown_authors: set[tuple[str, int]] = field(default_factory=set)  # removed lines that the history check looked at and
     # that are older than a shallow clone's history: (base path, line)
+    go_sides: tuple[Surface, Surface] | None = None  # see go_breaks.sides
+    go_uses: GoUses | None = None  # see go_uses.kept
     unsettled_in_go: dict[str, int] = field(default_factory=dict)  # why -> of how many removed names it cannot be said that others lose them
 
     @cached_property
@@ -607,20 +611,9 @@ def _reachable_from(ctx: Context, src_path: str, tgt: Node, home: Node | None) -
     if tgt.file_path in (home.file_path, src_path):
         return True
     path = PurePosixPath(tgt.file_path)
-    if path.suffix == ".go" and path.parent == PurePosixPath(home.file_path).parent:
-        # all files of a folder are one package: each build that has the file has to have one that declares the name
-        there = {n.file_path for n in ctx.hix.by_name.get(home.name, ()) if PurePosixPath(n.file_path).parent == path.parent and n.kind != NodeKind.METHOD}
-        seen = sorted(f for f in there if src_path.endswith("_test.go") or not f.endswith("_test.go"))
-        return bool(seen) and compiled_beside(_go_builds(ctx, src_path), tuple(_go_builds(ctx, f) for f in seen)) is True
     module = path.parent.name if path.stem == "__init__" else path.stem
     word = re.compile(rf"(?<![\w]){re.escape(module)}(?![\w])")
     return any(_IMPORT_LINE.match(ln) and word.search(ln) for ln in ctx.head.lines(src_path))
-
-
-def _go_builds(ctx: Context, path: str) -> str:
-    """When Go compiles a file, see build_condition."""
-    head, _package, cgo = head_of("\n".join(ctx.head.lines(path)))
-    return build_condition(path, head, cgo)
 
 
 _IMPORT_LINE = re.compile(r"^\s*(?:from\s+\S+\s+import\b|import\b)")
@@ -798,8 +791,10 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             continue
         if _inherited_in_head(ctx, bn):
             continue
-        if class_id_of(bn) in ctx.removed_ids:
+        in_go = bn.file_path.endswith(".go") and "#" not in qual_of(sid)  # with one it has no name of its own that others could write
+        if class_id_of(bn) in ctx.removed_ids and not (in_go and type_stays(ctx, bn)):
             continue  # its class is gone too: a use of the class has its own finding, and its bare name is someone else's
+        lost_where: set[str] = set()  # in Go: "" for every build
         new_id = ctx.moved.get(sid) or ctx.renamed.get(sid)
         new_name = ctx.hix.symbols[new_id].name if new_id else None
         said: dict[tuple[str, int], set[Verdict]] = defaultdict(set)
@@ -843,10 +838,15 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             if not written.search(text) or (hpath, hline) in found:
                 continue
             hline_owner = src_h_id
-            if _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None, bn):
+            if in_go:
+                where = None if hline is None or of_another_type(ctx, bn, hline_owner, hline) else lost_to(ctx, bn, hpath, hline)
+                if where is None:
+                    continue
+                lost_where.add(where)
+            elif _resolves_in_head(ctx, hline_owner, bn.name, e.type, hline if e.type == EdgeType.CALLS else None, bn):
                 continue
-            if conf == 0.95 and not hpath.endswith(".py") and _led_elsewhere(ctx, e, src_h_id, bline, hline, bn.name):
-                continue
+            if conf == 0.95 and not hpath.endswith((".py", ".go")) and _led_elsewhere(ctx, e, src_h_id, bline, hline, bn.name):
+                continue  # Python and Go have been asked by their own rules: a use can lead to what moved and no longer compile
             tier = (e.metadata or {}).get("resolution_tier")
             if tier in _RECEIVER_TIERS:
                 conf -= 0.1
@@ -861,13 +861,19 @@ def check_removed_references(ctx: Context) -> list[Finding]:
             note = f"ImportError: `{imported.group(1)}` no longer defines `{bn.name}`" if imported else f"still references `{bn.name}`"
             sites.append(Evidence(hpath, hline, note, text.strip()[:160], "RIGHT",
                                   f"base {_ev_fact(e)} from {qual_of(e.source_id)}", ctx.in_diff(hpath, hline)))
-        sites += [s for s in _text_references(ctx, bn, seen_sites) if (s.path, s.line or 0) not in found]
+        for site in (s for s in _text_references(ctx, bn, seen_sites) if (s.path, s.line or 0) not in found):
+            where = "" if not in_go else lost_to(ctx, bn, site.path, site.line) if site.line is not None else None
+            if where is not None:
+                sites.append(site)
+                lost_where.update([where] if in_go else [])
         if not sites:
             continue
         graph_sites = [s for s in sites if not s.fact.startswith("text")]
         conf = max(site_conf) if site_conf else 0.55
         outside = [s for s in sites if not ctx.changed_file(s.path)]
         what = f"renamed to `{new_name}`" if sid in ctx.renamed else ("moved" if sid in ctx.moved else "removed")
+        if lost_where and "" not in lost_where:
+            what = f"removed{min(lost_where)}"
         title = f"`{qual_of(sid)}` was {what} but {len(sites)} reference(s) still use `{bn.name}`"
         anchor_path, anchor_line, side = bn.file_path, bn.start_line, "LEFT"
         if new_id:
