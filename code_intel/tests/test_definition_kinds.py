@@ -8,14 +8,14 @@ from code_intel.advanced.resolve import SYMBOL_KINDS
 from code_intel.advanced.resolve import resolve as resolve_for_trace
 from code_intel.cli_graph.queries import callers_data, where_data
 from code_intel.cli_graph.resolve import resolve
-from code_intel.constants import DEFINITION_KINDS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_KINDS, DEFINITION_KINDS, EdgeType, NodeKind
 from code_intel.db import GraphStore
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 
 NO_DEFINITION = {
     NodeKind.FILE, NodeKind.FOLDER, NodeKind.EXTERNAL_MODULE, NodeKind.ENDPOINT, NodeKind.WORKFLOW, NodeKind.ACTIVITY,
-    NodeKind.COMMUNITY, NodeKind.PROCESS, NodeKind.RAYSERVE_DEPLOYMENT, NodeKind.API_CALL,
+    NodeKind.COMMUNITY, NodeKind.PROCESS, NodeKind.RAYSERVE_DEPLOYMENT, NodeKind.API_CALL, *ASIDE_KINDS,
 }  # fmt: skip
 
 

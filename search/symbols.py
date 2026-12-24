@@ -21,7 +21,7 @@ from pathlib import Path
 
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Node, is_nested_def
+from code_intel.models import Node, is_listed, is_nested_def
 
 logger = logging.getLogger(__name__)
 
@@ -123,10 +123,10 @@ class SymbolIndex:
     # -- construction / persistence --
     @classmethod
     def from_graph(cls, graph: KnowledgeGraph) -> SymbolIndex:
-        """One entry per graph node. ``is_test`` is the node's own flag when it has one, else its path's
+        """One entry per graph node that `is_listed`. ``is_test`` is the node's own flag when it has one, else its path's
         (`looks_like_test_path`); ``repo`` follows the rule that fills the database's repo column."""
         entries = []
-        for n in graph.iter_nodes():
+        for n in filter(is_listed, graph.iter_nodes()):
             is_test = n.is_test if n.is_test is not None else looks_like_test_path(n.file_path)
             entries.append(
                 SymbolEntry(
