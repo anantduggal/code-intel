@@ -269,6 +269,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` calls fewer functions dead that a decorator hands on: those under a decorator of your own project, and the methods of a
+  class that a decorator has.** `@task` that marks the function, makes an object of it or gives it to a helper: such a function was listed as
+  dead unless the decorator stored it itself in a list or a dict. So was each method that nobody calls in a class under `@ray.remote` or
+  `@plugin`, inherited ones too. Now they are possibly dead, and the reason names the decorator. They are still listed where the decorator is
+  known to do no more than wrap: `@functools.cache`, `@dataclass`, or your own that is nothing but an inner function and its `return`.
 - **Python: a call through another name of a function or class has its links.** After `Old = Order` or `insert = add` in a module, `Old()` and
   `insert()` had no link at all, in the file itself and through an import. Now `callers Order` names who writes `Old()`, and `Old` is a symbol
   that can be asked for: `callers`, `impact` and `sites` name who calls it, hands it on, writes a type with it or a class below it. Before, a
