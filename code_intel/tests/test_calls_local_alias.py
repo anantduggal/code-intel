@@ -19,17 +19,8 @@ from code_intel.tests.graph_fixture import build_python_graph, call_edge, call_p
 from pipeline.call_tracer import _collect_local_bindings
 from pipeline.parser import parse_tree
 
-STYLE = (
-    "class Style:\n"
-    "    @classmethod\n"
-    "    def combine(cls, styles):\n"
-    "        return styles\n"
-)
-CONSOLE = (
-    "class Console:\n"
-    "    def get_style(self, name):\n"
-    "        return name\n"
-)
+STYLE = "class Style:\n    @classmethod\n    def combine(cls, styles):\n        return styles\n"
+CONSOLE = "class Console:\n    def get_style(self, name):\n        return name\n"
 
 
 def test_alias_of_a_classmethod_on_an_imported_class(tmp_path: Path) -> None:
@@ -51,6 +42,27 @@ def test_alias_of_a_classmethod_on_an_imported_class(tmp_path: Path) -> None:
     assert edge is not None
     assert edge.metadata["via_alias"] == "combine"
     assert edge.confidence == 1.0
+
+
+#: What a variable is given, and what a call through it runs, with no checker.
+ON_AN_OBJECT = {
+    "Console().get_style": {"Console.get_style"},
+    "make().get_style": {"Console.get_style", "Wide.get_style"},
+    "shop.console.get_style": {"Console.get_style", "Wide.get_style"},
+    "(shop.console if rows else rows).get_style": {"Console.get_style", "Wide.get_style"},  # as the call without the variable
+}
+
+
+@pytest.mark.parametrize("given", ON_AN_OBJECT)
+def test_a_variable_holds_a_method_of_whatever_object(tmp_path: Path, given: str) -> None:
+    console = (
+        "class Console:\n    def get_style(self): ...\n\n\nclass Wide(Console):\n    def get_style(self): ...\n\n\n"
+        "class Shop:\n    console: Console\n\n\ndef make() -> Console: ...\n"
+    )
+    report = f"from shop.console import Console, Shop, make\n\n\ndef render(shop: Shop, rows):\n    style = {given}\n    return style()\n"
+    graph = build_python_graph(tmp_path, {"shop/console.py": console, "shop/report.py": report}, dead_code=False)
+    ran = {to.split(":")[1] for by, to in call_pairs(graph) if by == "shop/report.py:render:Function"}
+    assert ran - {"Console", "make"} == ON_AN_OBJECT[given]
 
 
 def test_alias_of_a_self_method(tmp_path: Path) -> None:
@@ -120,8 +132,7 @@ def test_alias_of_an_imported_function(tmp_path: Path) -> None:
         {
             "shop/cells.py": "def cell_len(text):\n    return len(text)\n",
             "shop/wrap.py": (
-                "from shop.cells import cell_len\n\n\n"
-                "def measure(words):\n    _len = cell_len\n    return [_len(word) for word in words]\n"
+                "from shop.cells import cell_len\n\n\ndef measure(words):\n    _len = cell_len\n    return [_len(word) for word in words]\n"
             ),
         },
         dead_code=False,
@@ -136,8 +147,7 @@ def test_alias_of_a_nested_def(tmp_path: Path) -> None:
         tmp_path,
         {
             "shop/report.py": (
-                "def render(rows):\n    def fmt(row):\n        return str(row)\n\n"
-                "    show = fmt\n    return [show(row) for row in rows]\n"
+                "def render(rows):\n    def fmt(row):\n        return str(row)\n\n    show = fmt\n    return [show(row) for row in rows]\n"
             ),
         },
         dead_code=False,
@@ -228,9 +238,15 @@ HOLDS = {
     "another function takes the name over": ("g = net\ndef h():\n    nonlocal g\n    g = tax\nh()\ng(1)", {1: "net?"}),
     "an import takes the name over": ("g = net\nif c:\n    from shop.other import fee as g\ng(1)", {1: "net?"}),
     "bound twice to the same": ("g = net\nif c:\n    g = net\ng(1)", {1: "net"}),
-    "a parameter that is filled in": ("def f(c, xs, g=None):\n    if g is None:\n        g = net\n        g(1)\n    g(2)", {1: "net", 2: "net?"}),
+    "a parameter that is filled in": (
+        "def f(c, xs, g=None):\n    if g is None:\n        g = net\n        g(1)\n    g(2)",
+        {1: "net", 2: "net?"},
+    ),
     "a parameter before it is replaced": ("def f(c, xs, g):\n    y = g(1)\n    g = tax\n    return y + g(2)", {2: "tax"}),
-    "a parameter in a function inside": ("def f(c, xs, *, g=None):\n    g = g or net\n    if c:\n        g = tax\n    return lambda: g(1)", {1: "net tax"}),
+    "a parameter in a function inside": (
+        "def f(c, xs, *, g=None):\n    g = g or net\n    if c:\n        g = tax\n    return lambda: g(1)",
+        {1: "net tax"},
+    ),
     "all arguments": ("def f(c, *g):\n    if c:\n        g = net\n    g(1)", {1: "net?"}),
     "two targets": ("g = net\ng, n = tax, 2\ng(1)", {1: "tax"}),
     "two targets from one value": ("g = net\ng, n = xs\ng(1)", {}),
@@ -262,7 +278,10 @@ HOLDS = {
     "a comprehension reads its first list outside": ("g = net\npick([g for g in g(1)])", {1: "net"}),
     "a lambda has its own": ("g = net\npick(lambda g: g(1))\npick(lambda x=g(2): x)", {2: "net"}),
     "a function in a comprehension that has its own": ("g = net\npick([lambda: g(1) for g in xs])", {}),
-    "a class body has its own": ("g = net\nclass K:\n    g = tax\n    g(1)\n    def m(self):\n        return g(2)\ng(3)", {2: "net", 3: "net"}),
+    "a class body has its own": (
+        "g = net\nclass K:\n    g = tax\n    g(1)\n    def m(self):\n        return g(2)\ng(3)",
+        {2: "net", 3: "net"},
+    ),
     "only declared": ("g: object\nif c:\n    g = net\nelse:\n    g = tax\ng(1)", {1: "net tax"}),
     "deleted": ("g = net\ndel g\nif c:\n    g = tax\ng(1)", {1: "net tax"}),
 }
@@ -286,7 +305,10 @@ def _held(tmp_path: Path, body: str) -> dict[int, str]:
             call = int(lines[line - 1][column:].removeprefix("g(")[0])
             found.setdefault(call, {})[edge.target_id.split(":")[1]] = edge.confidence
     assert {c for links in found.values() for c in links.values()} <= {1.0, MAY_RUN}
-    return {n: " ".join(name + ("?" if sure == MAY_RUN and len(links) == 1 else "") for name, sure in links.items()) for n, links in found.items()}
+    return {
+        n: " ".join(name + ("?" if sure == MAY_RUN and len(links) == 1 else "") for name, sure in links.items())
+        for n, links in found.items()
+    }
 
 
 @pytest.mark.parametrize("shape", HOLDS)

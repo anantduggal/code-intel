@@ -15,7 +15,6 @@ import logging
 import re
 import subprocess
 import sys
-import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -27,6 +26,7 @@ from tree_sitter import Language, Parser
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
+from code_intel.review.scratch import scratch_folder, stop_waits
 from pipeline.checker import Answers, Declaration, Span, native_program
 from pipeline.parse_cache import cached_parse
 from pipeline.repo_files import noted
@@ -47,6 +47,8 @@ _CONSTRUCTORS = ("__init__", "__new__")
 _PROJECT = "code-intel-asks"  # what the index calls the project, whatever name its own settings give it
 #: SCIP: the fields of Index, Document and Occurrence that are read, and the role of a definition (scip.proto).
 _DOCUMENTS, _PATH, _OCCURRENCES, _SYMBOLS, _RANGE, _SYMBOL, _ROLES, _DEFINITION = 2, 1, 2, 3, 1, 2, 3, 1
+#: By file and place: what an expression can run.
+_Runs = dict[tuple[str, Span], list[Declaration]]
 #: The lines of a file that say what its classes are made of and which names it takes from others.
 _HEADERS = re.compile(rb"^[ \t]*(?:class\b[^:]*(?::|$)|(?:from|import)\b[^(\n]*(?:\([^)]*\))?|__all__\b.*)", re.MULTILINE)
 
@@ -57,10 +59,11 @@ Constructors = Mapping[tuple[str, str | int], Sequence[tuple[str, bool]]]
 
 @dataclass
 class PythonAnswers(Answers):
-    """With what each call can run, and two digests for each file that was asked: of what it declares, the types that pyrefly
-    infers included, and of where its names and calls lead."""
+    """With what each call can run, what a later call of an attribute can, and two digests for each file that was asked: of what it
+    declares, the types that pyrefly infers included, and of where its names and calls lead."""
 
     calls: Mapping[tuple[str, Span], Sequence[Declaration]] = field(default_factory=dict)
+    later: Mapping[tuple[str, Span], Sequence[Declaration]] = field(default_factory=dict)
     digests: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     project: frozenset[str] = frozenset()  # all files of the project, where it was asked of all
     variables: Sequence[Declaration] = ()  # of classes and modules, each where it is named first
@@ -79,8 +82,8 @@ class PythonAnswers(Answers):
         """What ``case Row(a, b)`` reads by place: Python takes the names of the constructor that it makes, if nobody wrote others."""
         return next((self.patterns[key] for key in _keys(class_) if key in self.patterns), self.constructor(class_))
 
-    def called(self, file: str, span: Span) -> Sequence[Declaration] | None:
-        return self.calls.get((file, span))
+    def called(self, file: str, span: Span, later: bool = False) -> Sequence[Declaration] | None:
+        return (self.later if later else self.calls).get((file, span))
 
 
 def ask(root: Path, files: Iterable[str], project: Iterable[str] = ()) -> PythonAnswers | None:
@@ -95,7 +98,8 @@ def ask(root: Path, files: Iterable[str], project: Iterable[str] = ()) -> Python
     root = root.resolve()  # pyrefly names the files by their real place, also in a project that was opened through a link
     known = {*paths, *project}
     roots = search_path(sorted(known))
-    with tempfile.TemporaryDirectory(prefix="code-intel-checker-") as folder:
+    with scratch_folder() as at:  # up to 40 MB, and a build can be stopped
+        folder = str(at)
         lists = {
             "search-path": [str(root / place) for place in roots],
             "site-package-path": [folder],  # not what happens to be installed beside code-intel
@@ -115,16 +119,18 @@ def ask(root: Path, files: Iterable[str], project: Iterable[str] = ()) -> Python
         runs = []
         try:
             for report in reports:
-                runs.append(subprocess.Popen([*command, *report], cwd=root, env=environment, stdin=quiet, stdout=quiet, stderr=quiet))
+                with stop_waits():  # else one that runs and is not noted yet outlives the build
+                    runs.append(subprocess.Popen([*command, *report], cwd=root, env=environment, stdin=quiet, stdout=quiet, stderr=quiet))
             for run in runs:
                 run.wait(timeout=_SECONDS)
         except (OSError, subprocess.TimeoutExpired) as error:
             logger.warning("pyrefly gave no answer (%s); calls are resolved without it", type(error).__name__)
             return None
         finally:
-            for run in runs:
-                run.kill()
-                run.wait()
+            with stop_waits():  # another stop would leave those that are still to be ended
+                for run in runs:
+                    run.kill()
+                    run.wait()
         ends = [run.returncode for run in runs]
         if min(ends) < 0 or not names.exists() or not (calls / _INDEX_OF_CALLS).exists():  # below 0: ended from outside, by its number
             logger.warning("pyrefly gave no report (exit %s); calls are resolved without it", ends)
@@ -135,7 +141,7 @@ def ask(root: Path, files: Iterable[str], project: Iterable[str] = ()) -> Python
                 names.read_bytes(),
                 root,
                 _Modules(roots, known),
-                report.calls(set(paths)),
+                *report.calls(set(paths)),
                 lambda files: (report.constructors(files), report.patterns(files)),
                 report.names_of_modules,
                 report.several(set(paths)),
@@ -249,7 +255,8 @@ def _read(
     index: bytes,
     root: Path,
     modules: _Modules,
-    calls: Mapping[tuple[str, Span], list[Declaration]],
+    calls: _Runs,
+    later: _Runs,
     made_in: Callable[[set[str]], tuple[Constructors, Constructors]] = lambda files: ({}, {}),
     names_of_modules: Mapping[tuple[str, int, int], Declaration] = MappingProxyType({}),
     several: Mapping[tuple[str, Span], Sequence[Declaration | None]] = MappingProxyType({}),
@@ -294,10 +301,11 @@ def _read(
     for place in sorted(places):  # without the lines of other files: a line more above a definition changes no link to it
         leads[place[0]].append(repr([(d.file, d.qualified) if d.file != place[0] else d for d in places[place]]))
         leads[place[0]] += [made[key] for d in places[place] for key in _keys(d) if key in made]
-    for path, span in sorted(calls):
-        if path in leads:
-            leads[path].append(repr([(d.file, d.qualified, d.everywhere) for d in calls[path, span]]))
-            leads[path] += [made[key] for d in calls[path, span] for key in _keys(d) if key in made]
+    for runs in (calls, later):
+        for path, span in sorted(runs):
+            if path in leads:
+                leads[path].append(repr([(d.file, d.qualified, d.everywhere) for d in runs[path, span]]))
+                leads[path] += [made[key] for d in runs[path, span] for key in _keys(d) if key in made]
     for path, span in sorted(several):
         if path in leads:
             leads[path].append(repr([d and (d.file, d.qualified) for d in several[path, span]]))
@@ -308,7 +316,7 @@ def _read(
         if isinstance(symbol, str) and symbol.endswith(".") and not symbol.endswith(").")
         for d in files.values()
     ]
-    return PythonAnswers(places, calls, digests, variables=variables, constructors=constructors, patterns=patterns, several=several)
+    return PythonAnswers(places, calls, later, digests, variables=variables, constructors=constructors, patterns=patterns, several=several)
 
 
 def _digest(parts: Iterable[bytes]) -> str:
@@ -321,7 +329,8 @@ def _keys(class_: Declaration) -> tuple[tuple[str, str | int], ...]:
 
 
 class _Report:
-    """The report of the calls: for each module what it defines, and the targets of each call expression by its function."""
+    """The report of the calls: for each module what it defines, and the targets of each call expression, and of each attribute that is
+    taken without a call (``run = x.run``), by its function."""
 
     def __init__(self, folder: Path, root: Path) -> None:
         self.folder, self.root = folder, root
@@ -365,8 +374,10 @@ class _Report:
             _is_taken(each["module_name"], self.files[each["module_id"]], source) for each in targets if each["module_id"] in self.files
         }
 
-    def calls(self, asked: set[str]) -> dict[tuple[str, Span], list[Declaration]]:
-        out: dict[tuple[str, Span], list[Declaration]] = {}
+    def calls(self, asked: set[str]) -> tuple[_Runs, _Runs]:
+        """What each expression runs where it stands, and what a later call of its value does, for an attribute."""
+        now: _Runs = {}
+        later: _Runs = {}
         for module, path in self.files.items():
             if path not in asked:
                 continue
@@ -377,20 +388,26 @@ class _Report:
                         variable = self.variable(used[0])
                         if variable is not None:
                             self.names_of_modules[path, line, column - 1] = variable
-                    call = said.get("Call")
-                    if call is None or "|" in place:  # an implicit call has a mark behind its place
+                    if "|" in place:  # an implicit call has a mark behind its place
                         continue
-                    targets = [target["target"] for target in call.get("call_targets", ())]
-                    named = [target.get("Function") or target.get("Overrides") for target in targets]
-                    named += [target["receiver_class"] for target in call.get("init_targets", ()) if target.get("receiver_class")]
-                    if not named or any(target is None for target in named):
-                        continue  # not resolved, or in a way that is not read here: the name may still say it
-                    several = "unresolved" in call or len({json.dumps(target, sort_keys=True) for target in named}) > 1
-                    if None in (taken := self._taken(named, path)):
-                        continue
-                    said_of = [self.declaration(target, not several and False not in taken) for target in named]
-                    out[path, _span(place)] = list(dict.fromkeys(d for d in said_of if d is not None))
-        return out
+                    taken = said.get("AttributeAccess", {})
+                    for runs, call in ((now, said.get("Call") or _where_it_is_taken(taken)), (later, _of_its_value(taken))):
+                        if call is not None and (targets := self._targets(call, path)) is not None:
+                            runs[path, _span(place)] = targets
+        return now, later
+
+    def _targets(self, call: Mapping[str, Any], path: str) -> list[Declaration] | None:
+        """Those of our files; None where it is not resolved, or in a way that is not read here: the name may still say it."""
+        targets = [target["target"] for target in call.get("call_targets", ())]
+        named = [target.get("Function") or target.get("Overrides") for target in targets]
+        named += [target["receiver_class"] for target in call.get("init_targets", ()) if target.get("receiver_class")]
+        if not named or any(target is None for target in named):
+            return None
+        several = "unresolved" in call or len({json.dumps(target, sort_keys=True) for target in named}) > 1
+        if None in (taken := self._taken(named, path)):
+            return None
+        said_of = [self.declaration(target, not several and False not in taken) for target in named]
+        return list(dict.fromkeys(d for d in said_of if d is not None))
 
     def several(self, asked: set[str]) -> dict[tuple[str, Span], list[Declaration | None]]:
         """The expressions that can be of several classes where they stand, see :class:`PythonAnswers`."""
@@ -433,6 +450,34 @@ class _Report:
                 if made:
                     out[path, defined.qualified(number) or _start(class_.place)[0]] = made
         return out
+
+
+def _where_it_is_taken(said: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Of an attribute that nobody calls there: the method that it is, or the getter of a property, which runs there. Of an object of
+    several types one can have a method or a plain attribute where another one has the property."""
+    value, getters = said.get("if_called", {}), said.get("property_getters")
+    if not getters:  # an object that can be called is not its ``__call__``
+        return None if any(target.get("implicit_dunder_call") for target in value.get("call_targets", ())) else value
+    names = {_name(getter) for getter in getters}
+    methods = [] if _is_of_one_type(getters) else [target for target in value.get("call_targets", ()) if _name(target) in names]
+    return {"call_targets": [*getters, *methods]} | ({"unresolved": True} if said.get("is_attribute") else {})
+
+
+def _of_its_value(said: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """What a call of the attribute's value runs. What a property gives is not said for each type of an object that can be of several."""
+    getters = said.get("property_getters")
+    return said.get("if_called", {}) | ({"unresolved": True} if getters and not _is_of_one_type(getters) else {})
+
+
+def _is_of_one_type(getters: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether the object is: then pyrefly names its class."""
+    return any("receiver_class" in getter for getter in getters)
+
+
+def _name(said: Mapping[str, Any]) -> str | None:
+    target = said["target"]
+    named = target.get("Function") or target.get("Overrides")
+    return named and named["function_name"]
 
 
 class _Class(NamedTuple):

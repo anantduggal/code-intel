@@ -6,6 +6,7 @@ USES_TYPE edges from the symbol that writes it.
 
 Edge semantics:
   - metadata {"context": ...}: "param" and "return" of a function, "field" of a class, "variable" of a function or a file
+  - One edge for each place where a type is written, with that place (``call_at``); storage joins them
   - Generic types unwrapped: Optional[X] -> X, Union[X, Y] -> X, Y
   - Builtin types skipped (str, int, float, bool, bytes, None, Any, type)
 """
@@ -14,18 +15,20 @@ from __future__ import annotations
 
 import functools
 import logging
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import tree_sitter_python
 from tree_sitter import Language, Parser, Query, QueryCursor
+from tree_sitter import Node as SyntaxNode
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import MAY_RUN, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.models import Edge
+from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
-from pipeline.source import read_source
+from pipeline.source import Places, read_source
 from pipeline.symbol_table import SymbolTable
 from pipeline.type_names import TypeNames
 
@@ -34,6 +37,7 @@ logger = logging.getLogger(__name__)
 PY_LANGUAGE = Language(tree_sitter_python.language())
 
 Wrapper = Callable[[str], str | None]  # `TypeNames.wrapper` for one file
+_At = tuple[int, int]  # row from 0, column in bytes
 
 
 # ---------------------------------------------------------------------------
@@ -63,6 +67,7 @@ def analyze_types(
     # Resolution reads the whole graph: a type can be defined anywhere
     names = TypeNames(graph, repo_path)
     written: dict[str, dict[_Place, list[tuple[str, Any]]]] = {}
+    places: dict[str, Places] = {}
     parser = Parser(PY_LANGUAGE)
     uses_type_count = 0
 
@@ -73,22 +78,41 @@ def analyze_types(
             continue
         if node.file_path not in written:
             written[node.file_path] = _written_types(node.file_path, repo_path, parser)
+            if written[node.file_path]:
+                places[node.file_path] = Places(read_source(repo_path / node.file_path))
         place = None if node.kind == NodeKind.FILE else (node.name, node.start_line, node.end_line)
-        wrapper = functools.partial(names.wrapper, file_path=node.file_path)
-        seen: set[tuple[str, str]] = set()  # (target_id, context)
+        links: dict[tuple[str, str, _At], float] = {}  # (target_id, context, its place) -> the surest of the ways there
         for context, type_node in written[node.file_path].get(place, ()):
-            for type_name in _extract_type_names(type_node, wrapper):
-                for target_id, confidence in names.resolve(type_name, node).items():
-                    if target_id == node.id or (target_id, context) in seen:
-                        continue
-                    seen.add((target_id, context))
-                    graph.add_edge(Edge(node.id, target_id, EdgeType.USES_TYPE, confidence, {"context": context}))
-                    uses_type_count += 1
+            for target_id, confidence, at in _named(names, node, type_node):
+                if target_id != node.id:
+                    links[target_id, context, at] = max(confidence, links.get((target_id, context, at), 0.0))
+        for (target_id, context, at), confidence in links.items():
+            where = {"context": context, "call_at": places[node.file_path].at(*at)}
+            graph.add_edge(Edge(node.id, target_id, EdgeType.USES_TYPE, confidence, where))
+        uses_type_count += len(links)
 
     names.record_sources()
     logger.info("Type analysis complete: %d USES_TYPE edges created", uses_type_count)
 
     return graph
+
+
+def _named(names: TypeNames, user: Node, type_node: SyntaxNode) -> Iterator[tuple[str, float, _At]]:
+    """What a type names where ``user`` writes it, and what is behind each variable in it: ``Order`` and ``Item`` for ``Reply | None`` after
+    ``Reply = Order | Item``. Each with the place of the name that leads there."""
+    for written, at in _names_written(type_node, functools.partial(names.wrapper, file_path=user.file_path)):
+        followed: set[tuple[str, str]] = set()
+        todo = [(user, written, True)]
+        while todo:
+            reader, name, sure = todo.pop(0)
+            for target, confidence in names.resolve(name, reader).items():
+                yield target, confidence if sure else min(confidence, MAY_RUN), at
+            module, there, types, once = names.behind(name, reader.file_path) or ("", "", [], True)
+            if types and (module, there) not in followed:
+                followed.add((module, there))
+                module_scope = Node(id=f"{module}:{there}:{NodeKind.CONSTANT}", name=there, kind=NodeKind.CONSTANT, file_path=module)
+                wrapper = functools.partial(names.wrapper, file_path=module)
+                todo += [(module_scope, inner, sure and once) for each in types for inner, _ in _names_written(each, wrapper)]
 
 
 # ---------------------------------------------------------------------------
@@ -144,12 +168,12 @@ def _place(definition: Any | None) -> _Place:
 # ---------------------------------------------------------------------------
 
 
-def _extract_type_names(type_node: Any, wrapper: Wrapper) -> list[str]:
-    """The names a type is written with, each once, but for the wrappers around them: ``Order`` and ``shop.Item`` of
-    ``t.Optional["Order | shop.Item"]``. What stands in quotes is read as the type it is; the arguments of ``Literal`` are values, and
+def _names_written(type_node: Any, wrapper: Wrapper) -> list[tuple[str, _At]]:
+    """The names a type is written with and where the last part of each stands, but for the wrappers around them: ``Order`` and
+    ``shop.Item`` of ``t.Optional["Order | shop.Item"]``. What stands in quotes is read as the type it is; the arguments of ``Literal`` are values, and
     those of ``Annotated`` behind the first are remarks. ``wrapper``: what a name is in the language of types, by the file's imports."""
-    found: dict[str, None] = {}
-    todo: list[tuple[Any, int]] = [(type_node, 0)]
+    found: list[tuple[str, _At]] = []
+    todo: list[tuple[Any, tuple[_Quoted, ...]]] = [(type_node, ())]
     while todo:
         node, quotes = todo.pop(0)
         if node is None or node.type == "call":
@@ -157,10 +181,14 @@ def _extract_type_names(type_node: Any, wrapper: Wrapper) -> list[str]:
         name = _dotted_name(node)
         if name is not None:
             if wrapper(name) is None:
-                found[name] = None
+                at = (node.child_by_field_name("attribute") or node).start_point
+                for quoted in reversed(quotes):
+                    at = quoted.in_what_holds_it(at)
+                found.append((name, at))
         elif node.type == "string":
-            if quotes < _QUOTES:  # a quoted type can hold another
-                todo.append((_type_in_quotes(node), quotes + 1))
+            if len(quotes) < _QUOTES:  # a quoted type can hold another
+                quoted = _Quoted(node)
+                todo.append((quoted.type(), (*quotes, quoted)))
         elif node.type in ("generic_type", "subscript"):
             head, *arguments = node.named_children
             if len(arguments) == 1 and arguments[0].type == "type_parameter":
@@ -169,10 +197,11 @@ def _extract_type_names(type_node: Any, wrapper: Wrapper) -> list[str]:
             todo += [(each, quotes) for each in (head, *(arguments[: _TYPES_IN.get(special or "")]))]
         else:
             todo += [(child, quotes) for child in node.named_children]
-    return list(found)
+    return found
 
 
 _QUOTES = 3
+_READ_AS = b"x: "
 #: How many of its arguments are types, where not all are.
 _TYPES_IN = {"Literal": 0, "Annotated": 1}
 
@@ -187,10 +216,23 @@ def _dotted_name(node: Any) -> str | None:
     return f"{before}.{last.text.decode('utf-8', errors='replace')}" if before is not None else None
 
 
-def _type_in_quotes(node: Any) -> Any | None:
-    """The type that a string in an annotation is."""
-    text = b"".join(child.text for child in node.named_children if child.type == "string_content")
-    statement = Parser(PY_LANGUAGE).parse(b"x: " + b" ".join(text.split())).root_node
-    if statement.has_error or statement.named_child_count != 1:
-        return None
-    return statement.named_children[0].named_children[0].child_by_field_name("type")
+class _Quoted:
+    """A string in an annotation, which is a type."""
+
+    def __init__(self, string: Any) -> None:
+        parts = [child for child in string.named_children if child.type == "string_content"]
+        self.text = b"".join(part.text for part in parts)
+        self.begins: _At = parts[0].start_point if parts else string.start_point
+
+    def type(self) -> Any | None:
+        one_line = re.sub(rb"\s", b" ", self.text)  # each byte where it was
+        statement = Parser(PY_LANGUAGE).parse(_READ_AS + one_line).root_node
+        if statement.has_error or statement.named_child_count != 1:
+            return None
+        return statement.named_children[0].named_children[0].child_by_field_name("type")
+
+    def in_what_holds_it(self, at: _At) -> _At:
+        """Where a place in the type stands in the text around the string."""
+        before = self.text[: at[1] - len(_READ_AS)]
+        (row, column), rows = self.begins, before.count(b"\n")
+        return (row + rows, len(before) - before.rfind(b"\n") - 1) if rows else (row, column + len(before))

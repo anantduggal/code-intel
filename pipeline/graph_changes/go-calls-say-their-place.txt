@@ -1,0 +1,2 @@
+A Go link of a call or a use says where the called name begins (`call_at`: its line, and the characters before it there), beside
+the line of the whole call.

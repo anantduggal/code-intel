@@ -9,6 +9,8 @@ from __future__ import annotations
 
 SEARCH_DESCRIPTION = 'Where is X defined or handled? Find code by name, error text or description. kinds e.g. ["Class"].'
 
+EXPLAIN_DESCRIPTION = "How does X work? What is X? The way through a topic in the user's words: its functions in order, with their code."
+
 CALLERS_DESCRIPTION = "Who calls X? All users in the graph, with code, and all other lines naming X; no grep needed. X: name or id."
 
 #: The default surface has room for the ``direction`` argument (callers, callees or both) but not for prose about it;

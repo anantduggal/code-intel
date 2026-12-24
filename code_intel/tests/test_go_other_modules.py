@@ -73,6 +73,23 @@ def test_a_value_from_another_module_has_its_type(tmp_path: Path, downloads: Pat
     assert graph.calls("use.go:use", certain=False) == []
 
 
+def test_the_fields_of_a_result_that_is_written_out_are_known(tmp_path: Path, downloads: Path) -> None:
+    """The braces of `[]struct {` hold fields; those of the function come after them."""
+    rows = """
+        package table
+        type Table[V any] struct { Last V }
+        func Rows[V any](t *Table[V]) []struct {
+            Key   string
+            Value V
+        } {
+            return nil
+        }
+        """
+    put(downloads, {"example.com/table@v1.2.0/table.go": rows})
+    use = "func use(t *table.Table[*Row]) { for _, r := range table.Rows(t) { r.Value.add() } }"
+    assert shop(tmp_path, f'package shop\nimport "example.com/table"\n{use}\n').calls("use.go:use") == ["row.go:Row.add"]
+
+
 def test_nothing_of_the_module_enters_the_graph(tmp_path: Path, downloads: Path) -> None:
     put(downloads, {"example.com/table@v1.2.0/table.go": TABLE})
     graph = shop(tmp_path, f'package shop\nimport "example.com/table"\n{USES["result"]}\n')

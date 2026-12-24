@@ -58,6 +58,11 @@ def _held(code: str) -> str:
         ("let x = 1; try { x = 2; a(); x = 3 } catch { r(x) } r(x)", "123 123"),
         ("let x = 1; try { x = 2; if (a()) return; x = 3 } finally { r(x) } r(x)", "123 3"),
         ("let x = 1; for (;;) { try { x = 2; break } finally { x = 3 } } r(x)", "3"),
+        ("let x = 1; if (a) { x = 2; try { return b() } catch { return } } r(x)", "1"),
+        ("let x = 1; if (a) { x = 2; try { return b() } finally { b() } } r(x)", "1"),
+        ("let x = 1; if (a) { x = 2; try { b() } finally { return } } r(x)", "1"),
+        ("let x = 1; if (a) { x = 2; try { return b() } catch {} } r(x)", "12"),
+        ("let x = 1; if (a) { x = 2; try { b() } catch { return } finally { b() } } r(x)", "12"),
         ("let x = 1; const go = () => { x = 2 }; r(x); go(); r(x)", "1 12"),
         ("let x = 1; x = 2; const go = () => r(x); x = 3; go()", "3"),
         ("let x = 1; x = 2; function go() { r(x) } go(); x = 3", "23"),
@@ -113,3 +118,23 @@ def test_a_long_file_makes_no_variable_of_it_dearer(tmp_path: Path, monkeypatch:
         assert len(marks) == 1
         each.append(steps[0] / count)
     assert each[1] < each[0] * 1.2
+
+
+@pytest.mark.parametrize(
+    ("code", "left"),
+    [
+        ("try { return b() } catch { return }", {"return"}),
+        ("try { return b() } catch { throw a }", {"return", "throw"}),
+        ("try { return b() } finally { b() }", {"return"}),
+        ("try { return b() } catch { return } finally { b() }", {"return"}),
+        ("try { b() } finally { return }", {"return"}),
+        ("try { return b() } catch {}", {"return", "on"}),
+        ("try { b() } catch { return } finally {}", {"return", "on"}),
+        ("try { b() } finally { b() }", {"on"}),
+    ],
+)
+def test_a_try_goes_on_only_where_a_part_of_it_does(code: str, left: set[str]) -> None:
+    root = Parser(TSX_LANGUAGE).parse(b"function f(a, b) { " + code.encode() + b" }").root_node
+    statement = root.descendant_for_byte_range(19, 18 + len(code))
+    assert statement is not None and statement.type == "try_statement"
+    assert {how for how, _ in Marks(root).outcomes(statement)} == left

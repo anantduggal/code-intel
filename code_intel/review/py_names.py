@@ -344,6 +344,11 @@ class Module:
     def tested(self, name: str, at: Place) -> list[tuple[ast.expr, Place]]:
         return [found for scope in at.scopes for found in self._tested.get((id(scope), name), ())]
 
+    def calls(self) -> Iterator[tuple[ast.Call, Place]]:
+        for node, at in self._nodes:
+            if isinstance(node, ast.Call):
+                yield node, at
+
     # -- uses
 
     @cached_property
@@ -368,6 +373,19 @@ class Module:
         """The lines on which an import gives something else this *name* (``import price as name``): no use of it."""
         imports = [node for node, _ in self._nodes if isinstance(node, (ast.Import, ast.ImportFrom))]
         return [a.lineno for node in imports for a in node.names if a.asname == name != a.name]
+
+    def said_otherwise(self, name: str) -> set[int]:
+        """The lines that have the *name* where the look-up does not look: in a text (``methodcaller("total")``), and in a pattern that takes
+        a member of an object (``case Cart(total=t)``)."""
+        word = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)")
+        out: set[int] = set()
+        for node, _ in self._nodes:
+            match node:
+                case ast.Constant(value=str(text)) if word.search(text):
+                    out |= set(range(node.lineno, (node.end_lineno or node.lineno) + 1))
+                case ast.MatchClass(kwd_attrs=names, kwd_patterns=patterns):
+                    out |= {pattern.lineno for said, pattern in zip(names, patterns, strict=True) if said == name}
+        return out
 
     def _reference(self, node: ast.AST, at: Place, name: str) -> Ref | None:
         if isinstance(node, ast.ImportFrom):

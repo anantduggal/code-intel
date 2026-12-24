@@ -7,36 +7,46 @@ Thanks for your interest in contributing! This guide will help you get started.
 ```bash
 git clone https://github.com/anantduggal/code-intel.git
 cd code-intel
-
-# Install in development mode (or: uv sync --extra dev, then prefix commands with `uv run`)
 pip install -e ".[dev]"
-
-# Lint / format (config in pyproject.toml [tool.ruff]; CI runs the same pinned ruff)
-ruff check .            # add --fix for the safe autofixes
-ruff format --check .   # files listed in [tool.ruff.format] exclude predate the formatter
-
-# Types: pyright (basic; strict on core modules) with a baseline of older errors; fails only on new ones
-uvx basedpyright@1.40.2 # after a fix, commit the smaller .basedpyright/baseline.json it writes
-
-# Dogfood: build this repo with your change, run `code-intel check`, list dead code; --base also compares an
-# incremental update from that ref with the full build (the CI `dogfood` job does this on every PR)
-python eval/dogfood.py --base origin/main
-
-# Run the test suite: serial, or in parallel with pytest-xdist (each module stays on one worker)
-pytest code_intel/tests/
-pytest -n 4 code_intel/tests/
 ```
+
+This installs it in development mode. `uv sync --extra dev` does so with uv; then prefix the commands with `uv run`.
+
+Lint, format, types, dogfood and tests:
+
+```bash
+ruff check .
+ruff format --check .
+uvx basedpyright@1.40.2
+python eval/dogfood.py --base origin/main
+pytest code_intel/tests/
+```
+
+- `ruff` is configured in `pyproject.toml` (`[tool.ruff]`), and CI runs the same pinned version. `ruff check --fix .` makes the safe fixes.
+  Files listed in `[tool.ruff.format] exclude` predate the formatter.
+- `basedpyright` is pyright (basic; strict on core modules) with a baseline of older errors, and fails only on new ones. After a fix,
+  commit the smaller `.basedpyright/baseline.json` that it writes.
+- `dogfood.py` builds this repository with your change, runs `code-intel check` and lists dead code. With `--base` it also compares an
+  incremental update from that ref with the full build; the CI `dogfood` job does this on every PR.
+- `pytest code_intel/tests/` runs the test suite serially, `pytest -n 4 code_intel/tests/` in parallel with pytest-xdist; each module stays on one worker.
 
 ## Building a graph locally
 
+Python only:
+
 ```bash
-# Python-only
 code-intel build --repo . --verbose
+```
 
-# With TypeScript / TSX
+With TypeScript / TSX:
+
+```bash
 code-intel build --repo . --frontend /path/to/sibling/frontend --verbose
+```
 
-# Incremental (reuses last manifest)
+Incremental, which reuses the last manifest:
+
+```bash
 code-intel build --repo . --incremental
 ```
 
@@ -189,9 +199,11 @@ All non-`sql` MCP tools accept an optional `scope` parameter (`"fe"`, `"be"`, or
 The docs site lives in `docs/` and builds with MkDocs Material:
 
 ```bash
-python tools/docs_gen.py --code-map          # CLI / MCP / language references + the code map, from the code
+python tools/docs_gen.py --code-map
 pip install -r docs/requirements.txt && mkdocs serve
 ```
+
+The first line writes the CLI, MCP and language references and the code map from the code.
 
 - Reference pages (`docs/reference/`) and the code map (`docs/code-map/`) are generated at build time and not
   committed. Change the help text or the docstring and they follow.

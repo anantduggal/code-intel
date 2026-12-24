@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from code_intel.review.backend import UnreadAnswer
 from code_intel.review.crosscheck import QUOTE_MIN
+from code_intel.review.sources import WORKTREE
 
 if TYPE_CHECKING:
     from code_intel.review.issues import Answer, Issue
@@ -56,6 +59,17 @@ def words_of(description: str) -> str:
     """What the author says in it: what a pull request does not show nobody has said. That is ``<!-- ... -->``, and everything behind one
     that is never closed, where it begins a line."""
     return re.sub(r"<!--.*?-->|^ {0,3}<!--.*", "", description, flags=re.DOTALL | re.MULTILINE).strip()
+
+
+def is_under_review(repo: Path, base: str, head: str, commit: str) -> bool:
+    """Whether a pull request that ends in *commit* is what is reviewed: it is in the *head*, which can have open edits, unpushed commits
+    or GitHub's merge on top of it, and not in the *base*."""
+
+    def holds(tip: str) -> bool:
+        asked = subprocess.run(["git", "merge-base", "--is-ancestor", commit, tip], cwd=repo, capture_output=True, check=False)
+        return asked.returncode == 0  # 1: no; 128: one of them is not here
+
+    return holds("HEAD" if head == WORKTREE else head) and not holds(base)
 
 
 def question(issues: list[Issue], said: str) -> str:

@@ -49,6 +49,10 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
 - **Types come from the code around the call:** `self`, parameter and `let` types, struct literals, return types
   (through `?`, `.await`, `unwrap`, Option/Result combinators), fields, and `for` / `if let` / `match` / closure
   bindings. References, `Box`/`Rc`/`Arc`, lock guards and `impl Deref` are followed to the inner type.
+- **A parameter's pattern is read as a `let`'s,** with the type beside it: `(key, app): (Key, App)`, `Pair { a, .. }: Pair`,
+  `State(app): State<App>`. Where `State` is a type of another crate, its field is not known. One with one type argument, taken apart
+  into one part, most likely holds that argument, so a call on `app`, and on what comes from it, is possible (0.6), with
+  `metadata.receiver = "likely"`.
 - **An empty container takes its types from what is put in it:** after `let mut v = vec![]` (or `Vec::new()`,
   `BTreeMap::new()`, `HashSet::new()`), the first `v.push(x)`, `insert(..)` or `entry(k)` gives the element, key and
   value types, as rust-analyzer infers them, so `v.iter()` and closures over the elements resolve further down.
@@ -56,9 +60,14 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
 - **Awaiting a value** uses the output of its resolved standard `IntoFuture` or `Future` implementation.
   Awaiting an async function once yields its declared return type, even when that type can itself be awaited.
   For an async block the tail expression supplies the output. Pinning or boxing a future preserves it.
+- **Collection element types** flow from the iterator into placeholders in `collect::<Vec<_>>()` and
+  `collect::<Result<Vec<_>, _>>()`. The latter collects the success values. A type on the
+  receiving `let` works too, including `anyhow::Result<Vec<_>>` and `indexmap::IndexSet<_>`.
 - **A block's value is its last expression, read with the block's own `let`s:** so a closure such as
   `|| { let mut c = dir.command(); c.set(); c }`, or `let made = { let c = make(); c };`, gives `c`'s type to what
   calls it or reads it.
+- **Type names** resolve through the module and its imports before the prelude. A local type
+  or alias called `String` keeps its own methods. The full path `std::string::String` still names the standard type.
 - **Generic and trait-object receivers** (`T: Trait`, `impl Trait`, `dyn Trait`) link to the trait's declaration of
   the method, with `metadata.dispatch = "trait"`, as rust-analyzer does. Such a call may run each impl, so `callers`,
   `impact` and `trace` of an impl's method show it as possible, in one step, also when only one impl is known: a macro,

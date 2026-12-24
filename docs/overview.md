@@ -5,13 +5,12 @@ gives the size, the entry points, the symbols that do the work, what the area de
 the packages it imports. Every line is counted from the graph: no model and no network. It takes about 50 ms for a
 folder of 2,000 symbols, and 0.4 s for a whole 50,000-node repository.
 
-```bash
-code-intel overview src/shop                 # a folder
-code-intel overview shop/cart.py             # a file (the end of its path is enough)
-code-intel overview "checkout flow"          # a community, by name or id (see repo://communities)
-code-intel overview                          # the whole repository
-code-intel overview src/shop --json
-```
+| Command | The shape of |
+|---|---|
+| `code-intel overview src/shop` | a folder; with `--json` for scripts |
+| `code-intel overview shop/cart.py` | a file (the end of its path is enough) |
+| `code-intel overview "checkout flow"` | a community, by name or id (see `repo://communities`) |
+| `code-intel overview` | the whole repository |
 
 ## Turn it on in the MCP server
 

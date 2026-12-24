@@ -1,0 +1,3 @@
+In Python, a method or a property that is taken from an object before it is called (`run = x.run`, `Python().generate`) leads to each class
+that the object can be of, a variable of a module set from a longer name (`go = models.Far.go`) leads to what is behind it, and a call that
+leads to one function in two ways has one link to it.
