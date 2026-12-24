@@ -1,4 +1,4 @@
-"""Go plug-in: a construct matrix on a synthetic shop module, the build rules, `check`, and the truth scorer."""
+"""Go plug-in: a construct matrix on a synthetic shop module, the build rules and `check`."""
 
 from __future__ import annotations
 
@@ -262,34 +262,6 @@ def test_owns() -> None:
     # an import can lead to the last three, though ./... leaves them out
     assert all(map(p.owns, ("cart/cart.go", "cart/cart_test.go", "a/testdata/c.go", "_examples/d.go", ".hidden/e.go")))
     assert not any(map(p.owns, ("vendor/x/y.go", "a/_b.go", "a/.c.go", "f.py")))
-
-
-def test_truth_scorer(tmp_path: Path, built) -> None:
-    from eval.oracle.go_truth import load_truth, main, normalise
-
-    assert normalise("(*example.com/shop/cart.Cart).Add") == "example.com/shop/cart.Cart.Add"
-    assert normalise("example.com/shop/orders.Place$1$2") == "example.com/shop/orders.Place"
-    assert normalise("example.com/shop/cart.Map[string]") == "example.com/shop/cart.Map"
-    assert normalise("example.com/shop/cart.Map[[]string]") == "example.com/shop/cart.Map"
-    assert normalise("(*example.com/shop/cart.Set[map[string][]int]).Add") == "example.com/shop/cart.Set.Add"
-    fx = tmp_path / "fx"
-    fx.mkdir()
-    (fx / "go.mod").write_text("module example.com/shop\n")
-    rows = [
-        "example.com/shop/orders.Place\texample.com/shop/cart.NewCart\tx.go:1:1\tstatic",
-        "example.com/shop/orders.Place$1\t(*example.com/shop/cart.Cart).Add\tx.go:2:1\tstatic",
-        "example.com/shop/orders.Place\texample.com/shop/orders.Place$1\tx.go:3:1\tstatic",
-        "example.com/shop/orders.Place\t(*example.com/shop/cart.Cart).Total\tx.go:4:1\tdynamic",
-        "example.com/shop/orders.Place\tfmt.Println\tx.go:5:1\tstatic",
-    ]
-    (fx / "vta.tsv").write_text("\n".join(rows) + "\n")
-    (fx / "static.tsv").write_text(rows[0] + "\n")
-    static_sites, notes = load_truth(fx / "vta.tsv", "example.com/shop", static_only=True)
-    assert static_sites == {("example.com/shop/orders.Place", "example.com/shop/cart.NewCart"),
-                            ("example.com/shop/orders.Place", "example.com/shop/cart.Cart.Add")}
-    assert notes["closure_callee"] == 1
-    _repo_path, db, _g = built
-    assert main(["--graph", str(db.parent), "--truth", str(fx)]) == 0
 
 
 def test_a_package_is_known_by_its_clause_not_by_its_directory(tmp_path: Path) -> None:

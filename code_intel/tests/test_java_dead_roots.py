@@ -14,7 +14,7 @@ from pipeline.languages.base import RepoCtx
 from pipeline.languages.java import JavaPlugin
 from pipeline.symbol_table import SymbolTable
 
-pytestmark = needs_grammar
+pytestmark = needs_grammar  # not `measuring`: no other test reads some of these forms with the product's own Java parser
 STORE = """package shop;
 import java.util.function.*;
 class Store {
