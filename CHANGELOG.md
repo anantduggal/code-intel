@@ -327,6 +327,7 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **What the build noted of a test file is read once to say which tests to run**, not anew for each of its tests that has a decorator.
 - **`code-intel dead` no longer names the function that starts a Python extension module, nor a native method of a Java class.** Python
   finds `PyInit_fast` by its name in the built module, and Java finds `Java_shop_Cart_total` and `JNI_OnLoad` in the library, so no
   C or C++ code calls them, and they were listed as confirmed dead. Without them the import fails, or the call from Java. A `static` function
