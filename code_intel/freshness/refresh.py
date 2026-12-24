@@ -27,6 +27,7 @@ from code_intel.freshness.current import graph_is_current, waited_for, without_w
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
 from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts
 from code_intel.graph import KnowledgeGraph
+from code_intel.models import Edge
 from code_intel.profiling import no_op, stage
 from pipeline import checker
 from pipeline.api_client_mapper import match_api_calls, unlink_requests
@@ -228,10 +229,11 @@ def refresh(
         answers = ask_ahead(work.graph, repo_path, changes.be_paths, changes.be_gone)
         if answers is not None:
             return Fallback("The type checker answers now, and its links are missing", {"python": answers})
+    coupled = work.graph.get_edges(EdgeType.COUPLED_WITH)
     refused = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
     if refused:
         return refused
-    _recompute_global(work, changes, repo_path, log, history)
+    _recompute_global(work, changes, repo_path, log, history, coupled)
     delta_files = changes.paths
     checksum, delta = _write_graph_and_database(work, delta_files, db_path, log)
     _write_search_and_manifest(
@@ -824,8 +826,9 @@ def _reanalyze_changed(
     work.graph = analyze_types(work.graph, work.symbols, repo_path, changed_files=reanalyze)
 
 
-def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log, history: BuildHistory | None) -> None:
-    """Coupling and Layer 2, recomputed over the whole graph exactly as a full build computes them."""
+def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log, history: BuildHistory | None, coupled: list[Edge]) -> None:
+    """Coupling and Layer 2, recomputed over the whole graph exactly as a full build computes them. ``coupled``: what the stored graph says
+    of files that change together, which stays where git has not got the history (``NO_NET``)."""
     # Co-change coupling reads a sliding window of git history: any new commit, even one that touches no source
     # file, can change any pair (and cascade files lost their coupling edges). Recompute it over the whole window
     # (one `git log`) whenever HEAD moved; with HEAD unchanged the window and the result are the same.
@@ -834,6 +837,11 @@ def _recompute_global(work: _Work, changes: _Changes, repo_path: Path, log: Log,
         stage("coupling")
         work.graph.remove_edges_of_type(EdgeType.COUPLED_WITH)
         work.graph = detect_coupling(work.graph, repo_path, history=history)
+        if history is not None and not history.is_read:
+            there = work.graph.node_ids()
+            for edge in coupled:
+                if edge.source_id in there and edge.target_id in there:
+                    work.graph.add_edge(edge)
     # Layer 2 (communities, processes, dead code) is recomputed from the final Layer-1 graph whenever anything
     # changed. A smart skip (edge delta <= 100) kept communities whose members had moved, lost memberships of
     # re-parsed symbols, and left dead-code marks stale until a full build. It costs about 3 s on a 50k-node graph.

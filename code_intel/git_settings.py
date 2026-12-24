@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 
 SETTINGS = {
@@ -22,6 +22,9 @@ SETTINGS = {
 }
 #: No lock but for a command that writes: a question must not make the user's own ``git add`` fail at ``.git/index.lock``.
 NO_LOCKS = {"GIT_OPTIONAL_LOCKS": "0"}
+#: For what a question asks of git. In a clone that was made without its files or trees (``--filter``) git goes to the net for what it has
+#: not got; with this it fails instead. A git before 2.44 does not know it and goes on fetching.
+NO_NET = {"GIT_NO_LAZY_FETCH": "1"}
 _NO_FILTER = {"clean": "", "process": "", "required": "false"}
 
 
@@ -58,10 +61,8 @@ def _more(settings: Mapping[str, str]) -> dict[str, str]:
 
 
 @contextmanager
-def for_reading() -> Iterator[None]:
-    """Until it ends, git runs with :data:`SETTINGS`, after the settings that the environment already gives it, and with
-    :data:`NO_LOCKS`."""
-    ours = _more(SETTINGS) | NO_LOCKS
+def with_variables(ours: Mapping[str, str]) -> Iterator[None]:
+    """Until it ends, the environment has these variables, too. For a program that does one thing at a time."""
     before = {name: os.environ.get(name) for name in ours}
     os.environ.update(ours)
     try:
@@ -72,3 +73,9 @@ def for_reading() -> Iterator[None]:
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
+
+
+def for_reading() -> AbstractContextManager[None]:
+    """Until it ends, git runs with :data:`SETTINGS`, after the settings that the environment already gives it, and with
+    :data:`NO_LOCKS`."""
+    return with_variables(_more(SETTINGS) | NO_LOCKS)
