@@ -36,7 +36,16 @@ import tree_sitter_python
 from tree_sitter import Language, Parser, Query, QueryCursor
 from tree_sitter import Node as SyntaxNode
 
-from code_intel.constants import BUILTIN_BLOCKLIST, CONSTRUCTOR_INIT, MAY_RUN, PYTHON_EXTENSIONS, TYPING_ONLY, EdgeType, NodeKind
+from code_intel.constants import (
+    BUILTIN_BLOCKLIST,
+    CONSTRUCTOR_INIT,
+    MAY_RUN,
+    PYTHON_EXTENSIONS,
+    TYPING_ONLY,
+    USED_ON_VALUE,
+    EdgeType,
+    NodeKind,
+)
 from code_intel.graph import KnowledgeGraph, dispatched_calls, outranks
 from code_intel.models import Edge, Node, is_nested_def
 from pipeline.checker import TIER as CHECKER
@@ -50,7 +59,7 @@ from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
 from pipeline.py_declared_types import (
     can_be,
-    class_attr_types,
+    class_attributes,
     imported_in,
     module_type_aliases,
     name_text,
@@ -78,6 +87,7 @@ from pipeline.py_imports import (
 )
 from pipeline.source import Places, read_source
 from pipeline.symbol_table import SymbolTable
+from pipeline.used_values import OPEN_VALUES, link_used_values, open_values
 
 logger = logging.getLogger(__name__)
 
@@ -200,6 +210,8 @@ def trace_calls(
             too_deep += 1
             calls = []
         open_calls: dict[tuple[str, str | None], list[list[Any]]] = {}  # by caller and its class
+        linked: list[RawCall] = []  # and those that a checker says lead outside
+        unlinked: list[RawCall] = []
         made_unless: list[list[Any]] = []
         of_several: set[tuple[Any, ...]] = set()  # the links of calls that are read in more than one way: two can say the same
         classes.forget_steps()
@@ -269,6 +281,7 @@ def trace_calls(
                 if call.for_def is not None and call.for_def != edge.target_id:
                     built = {"call_line": call.call_line, **_place(call), "built_by": True}
                     graph.add_edge(replace(edge, source_id=call.for_def, type=EdgeType.REFERENCES, metadata=built))
+            (unlinked if not links and said is None else linked).append(call)
             if is_open:  # a subclass that comes later can answer, too, whatever a checker says now
                 made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
                 made.append([call.call_name, call.call_line, call.arg_count, call.call_at, *sorted((said or {}).keys() - {call.caller_node_id})])
@@ -279,18 +292,23 @@ def trace_calls(
             graph.add_edge(edge)
         # Even a file that lost its last call must forget its old dependencies.
         graph.set_type_sources(path, reads)
-        kept = {k: v for k, v in (file_node.metadata or {}).items() if k not in (_OPEN_SELF_CALLS, _MADE_UNLESS)}
+        kept = {k: v for k, v in (file_node.metadata or {}).items() if k not in (_OPEN_SELF_CALLS, _MADE_UNLESS, OPEN_VALUES)}
         if open_calls:  # these two last, as in a full build: the entries are stored in their order
             kept[_OPEN_SELF_CALLS] = [[*who, made] for who, made in open_calls.items()]
         if made_unless:
             kept[_MADE_UNLESS] = made_unless
+        if values := open_values(calls, linked, unlinked, classes):
+            kept[OPEN_VALUES] = values
         if file_node.metadata or kept:
             file_node.metadata = kept
     classes.reads = None
     if too_deep:
         logger.warning("Call tracing: %d file(s) nested too deeply to walk were left without calls", too_deep)
 
+    # Both before either is derived again: what one of them finds linked already is no link of the last build that the other drops.
+    graph.remove_edges([e for e in graph.get_edges(edge_type=EdgeType.CALLS) if (e.metadata or {}).get("resolution_tier") in _DERIVED_TIERS])
     link_loads(graph, repo_path, changed_files, classes.fixture)
+    link_used_values(graph, classes)
     dispatched = _add_override_dispatch(graph, classes, class_method_index)
     inits = _add_constructor_inits(graph, classes)
 
@@ -542,6 +560,8 @@ def _has_option(arguments: SyntaxNode | None, name: str, value: str) -> bool:
 
 
 _DISPATCH_TIER = "override_dispatch"
+#: Links that every run derives again for the whole graph, from what the files keep.
+_DERIVED_TIERS = (_DISPATCH_TIER, USED_ON_VALUE)
 _INIT_TIER = CONSTRUCTOR_INIT
 _FUZZY_TIER = "global_fuzzy"
 #: On a link until it goes into the graph: [class, [[class, member], ...]], see ``_MADE_UNLESS``.
@@ -743,13 +763,10 @@ def _add_override_dispatch(
     So does a ``self.m()`` that nothing in C or its bases answers (``open_self_calls``): it runs a descendant's ``m``, or
     builds the class an attribute ``m`` holds.
 
-    Whole-graph and idempotent: old dispatch edges are dropped and derived again from the marked edges
-    (:func:`~code_intel.graph.dispatched_calls`) and the current class hierarchy, so an override added in a file the caller's file never
-    references is picked up by an incremental build too. A resolved call of a dunder never dispatches.
+    For the whole graph, from which the old ones are gone: derived from the marked edges (:func:`~code_intel.graph.dispatched_calls`) and the
+    current class hierarchy, so an override added in a file the caller's file never references is picked up by an incremental build too. A
+    resolved call of a dunder never dispatches.
     """
-    graph.remove_edges(
-        [e for e in graph.get_edges(edge_type=EdgeType.CALLS) if (e.metadata or {}).get("resolution_tier") == _DISPATCH_TIER]
-    )
     children: dict[str, set[str]] = {}
     held: set[str] = set()  # the attribute names that hold a class somewhere
     for node in graph.iter_nodes():
@@ -825,11 +842,12 @@ def _add_override_dispatch(
 
 
 def is_derived_again(edge: Edge, source: Node) -> bool:
-    """Whether every update drops the link and derives it again for the whole graph (:func:`_add_override_dispatch`), so that the file of its
-    ``source`` need not be read for it. Only a link to a method: a function can also name a class or a function bare (:func:`_resolve_tier4`),
-    storage keeps the stronger of the two links, and only reading the file brings the weaker one back."""
+    """Whether every update drops the link and derives it again for the whole graph (:func:`_add_override_dispatch`,
+    :func:`link_used_values`), so that the file of its ``source`` need not be read for it. Only a link to a method: a function can also name a
+    class or a function bare (:func:`_resolve_tier4`), storage keeps the stronger of the two links, and only reading the file brings the
+    weaker one back."""
     ours = is_written_in(source, "python", PYTHON_EXTENSIONS)
-    return ours and (edge.metadata or {}).get("resolution_tier") == _DISPATCH_TIER and edge.target_id.endswith(f":{NodeKind.METHOD}")
+    return ours and (edge.metadata or {}).get("resolution_tier") in _DERIVED_TIERS and edge.target_id.endswith(f":{NodeKind.METHOD}")
 
 
 def _open_targets(owner: str, below: list[str], name: str, classes: _ClassResolver, held: bool) -> Iterator[str]:
@@ -2673,7 +2691,7 @@ def _assigned_hints(
     found: dict[str, set[tuple[str, str] | None]] = {}
     path, own, _ = cls_id.rsplit(":", 2)
     body = cls.child_by_field_name("body")
-    in_body = class_attr_types(cls, own, methods=False)
+    in_body = class_attributes(cls, own, methods=False)[0]
     if imported:
         line = cls.start_point[0] + 1
         in_body = {name: list(_hint_read_at((hint[0], hint[1]), imported, line)) for name, hint in in_body.items()}
@@ -2696,7 +2714,7 @@ def _collect_class_value(
     assignment: SyntaxNode, in_body: dict[str, list[str]], module_hints: dict[str, tuple[str, str]],
     found: dict[str, set[tuple[str, str] | None]],
 ) -> None:
-    """``x = <value>`` or ``x: T`` in a class body; ``in_body``: what the parser read there (``class_attr_types``)."""
+    """``x = <value>`` or ``x: T`` in a class body; ``in_body``: what the parser read there (``class_attributes``)."""
     left = assignment.child_by_field_name("left")
     if left is None or left.type != "identifier":
         return
@@ -4886,6 +4904,17 @@ class _ClassResolver:
         scope = _collect_receiver_hints(func, outer=outer, scope=(self.graph, fn))
         scope = _given_by_pytest(func, fn) | scope
         return [_as_falsy(_returned_hint(value, scope), falsy) for value, falsy in values], scope
+
+    def lineage(self, class_id: str) -> list[str]:
+        return self._lineage(class_id)
+
+    def statement(self, node: Node) -> SyntaxNode | None:
+        """The ``def`` or ``class`` statement of a symbol."""
+        return self._defs(node.file_path).get(node.start_line) if node.start_line is not None else None
+
+    def tree(self, file_path: str) -> SyntaxNode | None:
+        tree = cached_parse(Parser(PY_LANGUAGE), self._source(file_path))
+        return None if tree.root_node.has_error else tree.root_node
 
     def _defs(self, file_path: str) -> dict[int, Any]:
         """``file_path``'s ``def`` and ``class`` statements by line, read from the module itself (the build's view)."""

@@ -40,6 +40,9 @@ def _calls(ix: Index, sid: str) -> Iterator[Site]:
     for edge in ix.callers(sid):
         source = edge.source_id
         yield Site("caller", ix.file_of(source), edge.metadata.get("call_line"), f"in {qual_of(source)}")
+    for edge in ix.may_call.get(sid, ()):
+        source = edge.source_id
+        yield Site("caller", ix.file_of(source), edge.metadata.get("call_line"), f"in {qual_of(source)}, which may call it")
     for edge in ix.outgoing.get(sid, ()):
         if edge.type != EdgeType.CALLS or edge.target_id == sid:
             continue

@@ -14,6 +14,8 @@ Per call of the index (caller, line and column of the called name):
 - **added**: the plug-in has no such edge, so one is written with tier ``scip``.
 - **replaced**: the plug-in linked a call of the same name at that site to another target by inference (a receiver's
   type, ``receiver_method``), and the index says otherwise. That plug-in edge is removed.
+- What a value without a type can be by its use alone (``used_on_value``) is asked only where the index does not know the value: such links
+  are gone before the merge (:func:`pipeline.used_values.drop_known`).
 - **kept** (Python files): the plug-in bound that name through the file's own imports and definitions
   (``same_file``, ``import_resolved``), and the index disagrees. The plug-in's edge stays: these are the names bound twice (a
   conditional import, an import shadowed by a later ``def``), where scip-python follows the first binding and Python
@@ -46,7 +48,7 @@ from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 from urllib.parse import unquote, urlparse
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from code_intel.scip.decode import (
@@ -58,6 +60,7 @@ from code_intel.scip.decode import (
     is_local,
     load_index,
 )
+from pipeline.used_values import drop_known
 
 TIER = "scip"
 _SYMBOL_KINDS = (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS)
@@ -236,6 +239,7 @@ def apply_scip_overlay(
     stats = OverlayStats(name, tool=" ".join(x for x in (index.tool, index.version) if x), placed_at=place.prefix)
     sources = _fresh_sources(index, symbols.files, place, stats)
     definitions = _IndexDefinitions.of(index, sources, symbols)
+    drop_known(graph, _uses_known(sources))
     _Merge(graph, _call_sites(sources, symbols, definitions, stats), stats).run()
     stats.seconds = time.perf_counter() - t0
     return stats
@@ -406,6 +410,17 @@ def _fresh_sources(index: ScipIndex, files: dict[str, str], place: _Placement, s
             fresh.append(_Source(doc, lines))
     stats.stale.sort()
     return fresh
+
+
+def _uses_known(sources: list[_Source]) -> set[tuple[str, int, int | str]]:
+    """(file, line, column) of each use whose symbol the index tells, in the repository or outside; its name in place of the column where
+    the index does not tell which of the line it is."""
+    return {
+        (doc.path, occ.line + 1, written[0] if (written := doc.columns(occ, lines[occ.line])) is not None else descriptor_name(occ.symbol))
+        for doc, lines in sources
+        for occ in doc.occurrences
+        if not occ.is_definition and occ.symbol and not is_local(occ.symbol) and occ.line < len(lines)
+    }
 
 
 def _report_coverage(index: ScipIndex, files: dict[str, str], prefix: str, stats: OverlayStats) -> None:
@@ -651,10 +666,11 @@ def _calls_at(edge: Edge, calls: set[_Call]) -> set[_Call]:
 
 
 def _call_edges(graph: KnowledgeGraph) -> Iterator[Edge]:
-    """The plug-ins' edges for calls: of the types the caller's plug-in writes for one."""
+    """The plug-ins' edges for calls: of the types the caller's plug-in writes for one. What a value can be by its use alone is no answer of
+    theirs: such an edge stands for no call of the index, is not confirmed and not replaced."""
     for edge_type in _CALL_EDGE_TYPES:
         for e in graph.get_edges(edge_type=edge_type):
-            if edge_type in _language_of(graph, e.source_id).call_edges:
+            if edge_type in _language_of(graph, e.source_id).call_edges and (e.metadata or {}).get("resolution_tier") != USED_ON_VALUE:
                 yield e
 
 

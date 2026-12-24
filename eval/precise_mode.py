@@ -69,6 +69,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from code_intel.constants import USED_ON_VALUE
 from code_intel.scip.decode import (
     Document,
     Occurrence,
@@ -283,9 +284,12 @@ class _EdgeChanges:
         old, now = {id(e) for e in plain}, {id(e) for e in after}
         self.added = [e for e in after if id(e) not in old]
         self.replaced = [e for e in plain if id(e) not in now]
-        self._pairs = {(e.source_id, e.target_id) for e in plain}
+        guessed = [e for e in plain if (e.metadata or {}).get("resolution_tier") == USED_ON_VALUE]
+        linked = [e for e in plain if (e.metadata or {}).get("resolution_tier") != USED_ON_VALUE]
+        self._possible = {(e.source_id, e.target_id) for e in guessed}
+        self._pairs = {(e.source_id, e.target_id) for e in linked}
         self._site_callers: dict[tuple[str, int, str], str] = {}  # (file, line, callee) -> the plug-in's caller
-        for e in plain:
+        for e in linked:
             if (path := self._file(e.source_id)) is not None:
                 self._site_callers.setdefault((path, _call_line(e), e.target_id), e.source_id)
         self._lines: dict[str, list[str]] = {}
@@ -300,13 +304,14 @@ class _EdgeChanges:
 
     def cause(self, e: Edge) -> str:
         """Why the plug-in did not have an added edge: it linked the pair at another line, the call was linked from another caller (a caller convention), or the pair is new
-        (by caller and callee kind)."""
+        (by caller and callee kind, and whether it was a possible one before, by what the code uses on a value)."""
         if (e.source_id, e.target_id) in self._pairs:
             return "pair linked at another line"
         other = self._site_callers.get((self._file(e.source_id) or "", _call_line(e), e.target_id))
         if other is not None and other != e.source_id:
             return f"call linked from another caller ({self._kind(other)} in the plug-in)"
-        return f"new pair {self._kind(e.source_id)} -> {self._kind(e.target_id)}"
+        before = ", possible before" if (e.source_id, e.target_id) in self._possible else ""
+        return f"new pair {self._kind(e.source_id)} -> {self._kind(e.target_id)}{before}"
 
     def where(self, e: Edge) -> dict:
         """An edge as a row to check by hand: caller, callee, file:line, and that line's source."""

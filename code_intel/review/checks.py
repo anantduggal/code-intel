@@ -18,7 +18,7 @@ from functools import cached_property, partial
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from code_intel.constants import BUILTIN_BLOCKLIST, EdgeType, NodeKind
+from code_intel.constants import BUILTIN_BLOCKLIST, USED_ON_VALUE, EdgeType, NodeKind
 from code_intel.models import Edge, Node
 from code_intel.review.async_contracts import check_async_contracts
 from code_intel.review.coverage import Coverage
@@ -117,6 +117,8 @@ class Index:
     symbols: dict[str, Node] = field(default_factory=dict)
     incoming: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
     outgoing: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
+    #: called method -> its calls on a value that nothing types: shown as possible, and no finding or count stands on one
+    may_call: dict[str, list[Edge]] = field(default_factory=lambda: defaultdict(list))
     by_file: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
     by_qual: dict[tuple[str, str], list[Node]] = field(default_factory=lambda: defaultdict(list))
     by_name: dict[str, list[Node]] = field(default_factory=lambda: defaultdict(list))
@@ -151,7 +153,9 @@ class Index:
         if imported:
             ix.frameworks = frozenset(imported.difference(own_names(ix.walked)))
         for e in snap.graph.iter_edges():
-            if e.type in REF_EDGES:
+            if (e.metadata or {}).get("resolution_tier") == USED_ON_VALUE:
+                ix.may_call[e.target_id].append(e)
+            elif e.type in REF_EDGES:
                 ix.incoming[e.target_id].append(e)
                 ix.outgoing[e.source_id].append(e)
             elif e.type == EdgeType.ROUTES_TO and e.source_id in ix.nodes:
