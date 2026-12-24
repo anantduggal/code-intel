@@ -339,6 +339,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A build asks once what a Python call is made on.** For each call without a target it was worked out a second time, and where a name is set from
+  itself many times (`x = x.next()` in loop after loop) the second look doubled the time.
 - **Rust: the functions that `#[serde(with = "module")]` names are in use.** serde's derive calls `serialize` and `deserialize` of that module, and both were
   told dead. They are alive now, with the field's place as the reason, and each only where the type derives its trait.
 - **Rust: a method is told dead only where no call can mean it.** In `unsafe { node.as_ref().unlink() }` the type of `node` is often not known, so the call has
