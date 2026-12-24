@@ -741,6 +741,7 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- A build of a Go project works out what a method or field of a type means once, not at every place that names it.
 - **A build of a TypeScript or JavaScript project looks through each file once for its imports, inner functions and the
   names that it reads**, where it went through the file three times. The graph is the same, line by line.
 - **The Grep hook (`setup --grep-hook`) answers for the code as it is now.** The first Grep after an edit waits until the graph is up to
