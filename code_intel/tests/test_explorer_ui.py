@@ -22,6 +22,7 @@ from code_intel.models import Edge, Node
 LOCAL = "http://127.0.0.1:8000"
 STATIC = Path(__file__).resolve().parents[1] / "explorer" / "static"
 
+
 def _fn(path: str, name: str, **meta: object) -> Node:
     return Node(
         id=f"{path}:{name}:Function", name=name, kind=NodeKind.FUNCTION, file_path=path, start_line=1, end_line=5, metadata=dict(meta)
