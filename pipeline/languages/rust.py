@@ -101,10 +101,15 @@ class Module:
     uses: list[Use] = field(default_factory=list)  # module-level `use` bindings (incl. `pub use` re-exports)
     macro_use: bool = False  # declared `#[macro_use] mod x`: its macros stay visible after the declaration
     public_children: set[str] = field(default_factory=set)  # visibility belongs to the binding, not the file
+    child_scopes: dict[str, tuple[str, ...]] = field(default_factory=dict)  # of each `mod x` that is not `pub`: the module that sees it
 
     @property
     def qual(self) -> str:
         return "::".join((self.crate.name, *self.path))
+
+    def lets_see(self, scope: tuple[str, ...], requester: Module) -> bool:
+        """Whether ``requester`` stands in the module ``scope`` of this crate, or below it."""
+        return requester.crate is self.crate and requester.path[:len(scope)] == scope
 
 
 @dataclass
@@ -120,14 +125,14 @@ class Use:
     target: tuple | None = None  # resolved: ("module", Module) | ("item", Item) | ("variant", Item, name) | ("external", segs)
     public: bool = False  # `pub use`: a re-export (a library's public API, dead-code roots)
     scope: tuple[str, ...] | None = None  # restricted visibility, relative to the crate root
+    block: tuple[int, int] | None = None  # in a function: the bytes of the block it is written in, where it holds
 
     def visible_from(self, requester: Module) -> bool:
         # Rust Reference, items.use.visibility and vis.access: a private binding is visible in the
         # defining module and its descendants. pub(in ...) moves that boundary to an ancestor.
         if self.public:
             return True
-        scope = self.scope if self.scope is not None else self.module.path
-        return requester.crate is self.module.crate and requester.path[:len(scope)] == scope
+        return self.module.lets_see(self.scope if self.scope is not None else self.module.path, requester)
 
 
 @dataclass
@@ -156,6 +161,7 @@ class Item:
     blanket_members: dict[str, Item] | None = None  # methods from the same impl of a trait for a type parameter
     await_output: tuple[Module, str] | None = None
     assoc_bounds: dict[str, list[str]] = field(default_factory=dict)  # traits: `type X: B + C;` -> bound texts
+    scope: tuple[str, ...] | None = None  # not `pub`: the module that sees it, with all below, relative to the crate root
     ext_key: str | None = None  # methods of impls on types outside the workspace: their key in st.ext_impls
     around: tuple[tuple[str, tuple[str, ...]], ...] = ()  # functions and methods: (kind, attributes) of each impl and mod around
     block: tuple[str, tuple[str, ...]] | None = None  # functions of an `extern "abi"` block: the abi, the types it declares
@@ -1204,10 +1210,14 @@ class _Emitter:
             self.items(body, inner, prefix=f"{prefix}{name}.", parent_id=parent_id, is_test=test)
         if name in module.children and self._vis(decl) == "pub":
             module.public_children.add(name)
+        elif (scope := self._scope(decl, module)) is not None:
+            module.child_scopes[name] = scope
 
     def _add(self, *, kind: NodeKind, symbol: str, name: str, qual: str, decl, parent_id: str, is_test: bool,
              meta: dict, item: Item | None, params: str | None = None, is_async: bool | None = None) -> Node:
         node_id, qual = self.ids.add(symbol, kind, qual)
+        if item is not None:
+            item.scope = self._scope(decl, item.module)
         attrs, doc = self._leading(decl)
         around = self._around(decl)
         cfgs = self._cfgs(attrs, around)
@@ -1348,6 +1358,7 @@ class _Emitter:
             for use in self._uses(child, module):
                 self.st.uses.append(use)
                 if in_fn:
+                    use.block = child.parent.start_byte, child.parent.end_byte
                     self.st.fn_uses[parent_id].append(use)
                 else:
                     module.uses.append(use)
@@ -1525,20 +1536,27 @@ class _Emitter:
             if arg is None:
                 return []
             bindings = _flatten_use(arg, self.src, ())
+        scope = self._scope(decl, module)
+        return [Use(n, p, g, module, self.rf.path, line, public=scope is None, scope=scope) for n, p, g in bindings]
+
+    def _scope(self, decl, module: Module) -> tuple[str, ...] | None:
+        """The module that sees a declaration of ``module``, with all below it; None for `pub`."""
         visibility = next((c for c in decl.named_children if c.type == "visibility_modifier"), None)
-        public = visibility is not None and self.t(visibility) == "pub"
+        if visibility is None:
+            return module.path
+        if self.t(visibility) == "pub":
+            return None
+        # Rust Reference vis.scoped: the restriction names the module itself or an ancestor.
         scope = module.path
-        if visibility is not None and not public:
-            # Rust Reference vis.scoped: the restriction names the module itself or an ancestor.
-            path = next((c for c in visibility.named_children if not c.is_extra), None)
-            for segment in _segs(path, self.src):
-                if segment == "crate":
-                    scope = ()
-                elif segment == "super":
-                    scope = scope[:-1]
-                elif segment != "self":
-                    scope = (*scope, segment)
-        return [Use(n, p, g, module, self.rf.path, line, public=public, scope=scope) for n, p, g in bindings]
+        path = next((c for c in visibility.named_children if not c.is_extra), None)
+        for segment in _segs(path, self.src):
+            if segment == "crate":
+                scope = ()
+            elif segment == "super":
+                scope = scope[:-1]
+            elif segment != "self":
+                scope = (*scope, segment)
+        return scope
 
     def _type_path(self, ty) -> tuple[str, ...] | None:
         """Path segments of a (self or trait) type: ``&mut foo::Bar<T>`` -> (foo, Bar); None for non-path types."""
