@@ -247,6 +247,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A test file that a pull request's text names is looked for as a file.** For `test_cart.py` or `code_intel/tests/test_cart.py::test_total` the
+  report looked for a function `test_cart` and said that the test is not in the repository, although the file was there.
 - **A function that is defined inside another is looked for only there.** When one was removed, the report said that every other thing of its
   name still uses it (`package.types` for a function `types` inside a method).
 - **Go: "where is this type used?" names every line.** A function that named `Order` in lines 12, 15 and 30 was told with line 12 alone, as if
