@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import pickle
 import shutil
 import subprocess
@@ -9,8 +10,9 @@ import subprocess
 import pytest
 
 from code_intel.review import sources
-from code_intel.review.snapshot import Snapshot, SnapshotBuilder
-from code_intel.review.sources import WORKTREE
+from code_intel.review.linemap import git_diff
+from code_intel.review.snapshot import NamedFiles, Snapshot, SnapshotBuilder, working_files
+from code_intel.review.sources import WORKTREE, read_listed
 
 
 def _side(git_repo, tmp_path) -> Snapshot:
@@ -107,3 +109,60 @@ def test_the_graph_of_open_edits_holds_nothing_that_the_user_hides_from_git(git_
         assert "items, rate" in (snap.root / "shop/cart.py").read_text()
     assert snap.lines("shop/login.py") == ['def login(key="none"):', "    return key"]  # also when the copy is gone
     assert snap.lines("shop/cart.py")[0] == "def total(items, rate):" and (repo.path / "shop/login.py").read_text() == own
+
+
+def test_a_link_to_a_file_whose_changes_are_hidden_gives_what_git_holds(git_repo):
+    repo = git_repo("shop")
+    repo.write("shop/login.py", 'KEY = "none"\n')
+    (repo.path / "shop/link.py").symlink_to("login.py")
+    repo.commit("start")
+    repo.git("update-index", "--skip-worktree", "shop/login.py")
+    repo.write("shop/login.py", 'KEY = "my own password"\n')
+    (repo.path / "shop/new.py").symlink_to("link.py")
+    files = working_files(repo.path)
+    assert {read_listed(repo.path, path, files) for path in ("shop/login.py", "shop/link.py", "shop/new.py")} == {b'KEY = "none"\n'}
+    [new] = git_diff(repo.path, repo.head(), WORKTREE).files  # not the hidden one: git does not name it
+    assert (new.new_path, [h.added for h in new.hunks]) == ("shop/new.py", [{1: 'KEY = "none"'}])
+
+
+def test_a_hidden_link_says_nothing_of_the_file_that_it_leads_to(git_repo):
+    repo = git_repo("shop")
+    repo.write("real.py", "REAL = 1\n")
+    repo.write("other.py", "OTHER = 1\n")
+    for link in ("conf.py", "turned.py"):
+        (repo.path / link).symlink_to("real.py")
+    repo.commit("start")
+    repo.git("update-index", "--skip-worktree", "conf.py", "turned.py")
+    (repo.path / "turned.py").unlink()
+    (repo.path / "turned.py").symlink_to("other.py")
+    repo.write("real.py", "REAL = 2\n")
+    files = working_files(repo.path)
+    assert [read_listed(repo.path, path, files) for path in ("real.py", "other.py", "conf.py")] == [
+        b"REAL = 2\n",
+        b"OTHER = 1\n",
+        b"real.py",
+    ]
+    assert NamedFiles().read(repo.path / "real.py") == b"REAL = 2\n"
+
+
+def test_a_second_name_of_a_hidden_file_is_a_file_of_its_own_as_git_says(git_repo):
+    repo = git_repo("shop")
+    repo.write("login.py", 'KEY = "none"\n')
+    repo.commit("start")
+    repo.git("update-index", "--assume-unchanged", "login.py")
+    repo.write("login.py", 'KEY = "my own password"\n')
+    os.link(repo.path / "login.py", repo.path / "copy.py")
+    assert read_listed(repo.path, "copy.py", working_files(repo.path)) == (repo.path / "copy.py").read_bytes()  # as a copy would be
+
+
+def test_a_hidden_file_is_known_by_other_letters_too_where_the_disk_takes_them(git_repo):
+    repo = git_repo("shop")
+    repo.write("vend/rates.py", "RATE = 1\n")
+    (repo.path / "link.py").symlink_to("Vend/Rates.py")
+    repo.commit("start")
+    if not (repo.path / "VEND").exists():
+        pytest.skip("this disk tells the letters apart")
+    repo.git("update-index", "--skip-worktree", "vend/rates.py")
+    repo.write("vend/rates.py", "RATE = 'my own password'\n")
+    assert {NamedFiles(ignored=given).read(repo.path / "VEND/rates.py") for given in (False, True)} == {b"RATE = 1\n"}
+    assert read_listed(repo.path, "link.py", working_files(repo.path)) == b"RATE = 1\n"

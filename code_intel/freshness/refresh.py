@@ -52,7 +52,7 @@ from pipeline.fingerprint import (
 from pipeline.heritage import analyze_heritage
 from pipeline.import_resolver import resolve_imports
 from pipeline.languages import load_plugins
-from pipeline.languages.python_checker import ask_again
+from pipeline.languages.python_checker import ask_again, ask_ahead
 from pipeline.languages.ts_calls import trace_ts_calls
 from pipeline.name_cascade import (
     Definition,
@@ -93,9 +93,11 @@ MAX_CASCADE_FILES = 500  # files requiring a fresh parse, including dependents w
 
 @dataclass(frozen=True)
 class Fallback:
-    """Why this refresh needs a full build instead; the build logs "<reason> -- falling back to full build"."""
+    """Why this refresh needs a full build instead; the build logs "<reason> -- falling back to full build". ``said``: by language, what a
+    type checker has said of the whole project on the way, which the full build then does not ask again."""
 
     reason: str
+    said: Mapping[str, checker.Answers] = field(default_factory=dict)
 
 
 @dataclass
@@ -208,6 +210,13 @@ def refresh(
     changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths, history)
     if isinstance(changes, Fallback):
         return changes
+    if work.graph.unanswered:
+        if work.graph.unanswered != {"python"}:  # an update asks Python's checker alone
+            return Fallback("The stored build is without the answer of a type checker")
+        stage("checker")
+        answers = ask_ahead(work.graph, repo_path, changes.be_paths, changes.be_gone)
+        if answers is not None:
+            return Fallback("The type checker answers now, and its links are missing", {"python": answers})
     refused = _update_sources(work, changes, repo_path, frontend_root, scan, log, disabled, ts_real_paths)
     if refused:
         return refused
@@ -233,14 +242,14 @@ def refresh(
 
 
 def refresh_sources(
-    work: SourceState, changed: ChangedFileSet, root: Path, ts: TsSource, log: Log, disabled: AbstractSet[str]
+    work: SourceState, python: ChangedFileSet, typescript: ChangedFileSet, root: Path, ts: TsSource, log: Log, disabled: AbstractSet[str]
 ) -> Fallback | None:
     """Update a private review graph. The caller owns global analysis and publication.
 
     The exported tree is authoritative even for a non-Python edit, which can
     affect File nodes without invalidating a single definition.
     """
-    changes = _Changes(changed, ChangedFileSet(), be_head="")
+    changes = _Changes(python, typescript, be_head="")
     return _update_sources(work, changes, root, None, ts.scan, log, disabled, ts.real_paths)
 
 
@@ -295,8 +304,8 @@ def _usable_manifest(
         return Fallback("The stored graph uses a different format")
     if manifest.languages_off != sorted(disabled):  # an update parses changed files only
         return Fallback("The stored build had other languages, or did not record them")
-    if manifest.checkers != checker.asked():  # an update asks about changed files only
-        return Fallback("The stored build asked other type checkers")
+    if sorted([*manifest.checkers, *manifest.unanswered]) != checker.asked():  # an update asks about changed files only
+        return Fallback("The stored build has the answers of other type checkers")
     distance = history.distance_from(repo_path, manifest.be_commit_sha) if history else None
     if distance is None and not _git_sha_exists(repo_path, manifest.be_commit_sha):
         return Fallback(f"BE SHA {manifest.be_commit_sha} not found")
@@ -342,12 +351,14 @@ def _find_changes(
     manifest = work.manifest
     if manifest.read_files is None:
         return Fallback("The stored build did not record what it read of each file")
+    if folder := manifest.looked_for.changed_folder():
+        return Fallback(f"{folder} came, went or changed, and types are read there")
     now = noted().at_start = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
     links, whole_graph = manifest.looked_for.links, manifest.looked_for.whole_graph
-    if (decides := _decides_links(changed, links) or _asked(beside, links)) is not None:
+    if (decides := decides_links(changed, links) or asked(beside, links)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
-    be, fe, other = _by_language(changed)
+    be, fe, other = by_language(changed)
     if other:
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
     be_head = history.head if history else _git_rev_parse(repo_path)
@@ -355,7 +366,7 @@ def _find_changes(
     too_far = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head, history)
     if too_far is not None:
         return too_far
-    changes = _Changes(be, fe, be_head, whole_graph=any(_asked(files, whole_graph) for files in (changed, beside)))
+    changes = _Changes(be, fe, be_head, whole_graph=any(asked(files, whole_graph) for files in (changed, beside)))
     too_broad = _too_broad(changes, work.graph)
     if too_broad is not None:
         return too_broad
@@ -363,26 +374,26 @@ def _find_changes(
     return changes
 
 
-def _asked(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
+def asked(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
     """A changed file whose text, or whose being there, one of these stages asked for."""
     read = (path for path in changed.modified if looked_for.reads(path))
     there = (path for path in changed.added + changed.removed if looked_for.asks_whether_exists(path))
     return next(chain(read, there), None)
 
 
-def _decides_links(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
+def decides_links(changed: ChangedFileSet, looked_for: LookedFor) -> str | None:
     """A changed file of git's that decides links of unchanged ones. A new or removed module is no such file: the cascade finds
     the files that import it. A ``setup.py`` is one, though it is a module too."""
     sources = [path for path in changed.added + changed.removed if _is_source(path) and not looked_for.reads(path)]
     others = ChangedFileSet(*([p for p in paths if p not in sources] for paths in (changed.added, changed.modified, changed.removed)))
-    return _asked(others, looked_for)
+    return asked(others, looked_for)
 
 
 def _is_source(path: str) -> bool:
     return any(plugin.owns(path) for plugin in load_plugins())
 
 
-def _by_language(changed: ChangedFileSet) -> tuple[ChangedFileSet, ChangedFileSet, list[str]]:
+def by_language(changed: ChangedFileSet) -> tuple[ChangedFileSet, ChangedFileSet, list[str]]:
     """The changed Python files, the changed TS/JS, and the files of every language with no incremental path here."""
 
     def only(keep: Callable[[str], bool]) -> ChangedFileSet:
@@ -737,9 +748,10 @@ def _reresolve(
         held = scan.walk_kwargs("be", repo_path)["files"]
         python = _resolve_python_imports(work, python, repo_path, held, log)
         answers = None
-        if checker.wanted():
+        if checker.wanted() and "python" not in work.graph.unanswered:  # else it was asked about all of them just now
             stage("checker")
             answers, moved = ask_again(work.graph, repo_path, python)
+            checker.note_answer(work.graph, "python", answers)
             if moved:
                 log(f"Cascade: names of {len(moved)} more files lead elsewhere now")
                 work.route_files |= _invalidate_routes(work.graph, set(), moved)
@@ -895,7 +907,7 @@ def _write_search_and_manifest(
     manifest.pickle_checksum = checksum
     manifest.path_filter = scan.fingerprint()
     manifest.languages_off = sorted(disabled)
-    manifest.checkers = checker.asked()
+    manifest.checkers, manifest.unanswered = checker.answered(work.graph), checker.unanswered(work.graph)
     manifest.inputs_digest = digest
     manifest.looked_for = noted().merge(work.manifest.looked_for)
     manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, work.manifest.read_files)

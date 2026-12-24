@@ -100,8 +100,16 @@ def test_a_docs_root_in_a_repository_is_read_as_git_sees_it(git_repo, tmp_path):
     other.write("mine.md", text + "\nCart.total has the password of mine.\n")
     other.write("ignored.md", text)
     other.write("new.md", text)
-    facts = doc_facts(repo.path, _changed(repo), roots=[other.path])
-    assert {i for i in _ids(facts) if "handbook/" in i} == {f"doc:handbook/{name}.md:3" for name in ("money", "mine", "new")}
+    outside = tmp_path / "notes"
+    outside.mkdir()
+    (outside / "link.md").symlink_to(other.path / "mine.md")
+    (outside / "chain.md").symlink_to("link.md")
+    (tmp_path / "alias").symlink_to(other.path)
+    report = _changed(repo)
+    listed = {"handbook": ["mine", "money", "new"], "alias": ["mine", "money", "new"], "notes": ["chain", "link"]}
+    for name, docs in listed.items():
+        facts = [f for f in doc_facts(repo.path, report, roots=[tmp_path / name]) if f.path.startswith(name)]
+        assert _ids(facts) == [f"doc:{name}/{doc}.md:3" for doc in docs] and "password" not in str(facts)
 
 
 def test_passages_naming_more_changed_names_rank_first_then_design_records_before_changelogs(git_repo):

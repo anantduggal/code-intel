@@ -83,29 +83,6 @@ _HOOK_NAME_RE = re.compile(r"^use[A-Z]")
 _WRAPPER_FUNCTIONS = frozenset({"memo", "forwardRef"})
 
 # ---------------------------------------------------------------------------
-# Phase 37: Layer derivation rules (ordered most specific first)
-# ---------------------------------------------------------------------------
-
-_LAYER_RULES: list[tuple[re.Pattern[str], str]] = [
-    # Module subdirectory overrides (most specific first)
-    (re.compile(r"packages/app/src/modules/[^/]+/hooks/"), "L5"),
-    (re.compile(r"packages/app/src/modules/[^/]+/redux/"), "L4"),
-    (re.compile(r"packages/app/src/modules/[^/]+/selector/"), "L4"),
-    (re.compile(r"packages/app/src/modules/[^/]+/utils/"), "L1"),
-    # Top-level directories
-    (re.compile(r"packages/app/src/types/"), "L0"),
-    (re.compile(r"packages/app/src/(utils|helpers|constants|featureflags|const)/"), "L1"),
-    (re.compile(r"packages/app/src/(components|components-ui)/"), "L2"),
-    (re.compile(r"packages/app/src/(api|services)/"), "L3"),
-    (re.compile(r"packages/app/src/redux/"), "L4"),
-    (re.compile(r"packages/app/src/(hooks|contexts)/"), "L5"),
-    (re.compile(r"packages/app/src/(modules|business|layout|wrappers|voice|monetization|labs)/"), "L6"),
-    (re.compile(r"packages/app/src/pages/"), "L7"),
-    (re.compile(r"packages/app/src/routes/"), "L8"),
-]
-
-
-# ---------------------------------------------------------------------------
 # Phase 37: Helper functions for Component/Hook classification
 # ---------------------------------------------------------------------------
 
@@ -205,22 +182,6 @@ def _find_inner_function(args_node: Any) -> Any | None:
             return child
 
     return None
-
-
-def _derive_layer(file_path: str) -> str | None:
-    """Derive architecture layer (L0-L8) from frontend/ file path."""
-    rel = file_path.removeprefix("frontend/")
-    for pattern, layer in _LAYER_RULES:
-        if pattern.search(rel):
-            return layer
-    return None
-
-
-def _add_layer_metadata(metadata: dict[str, Any], file_path: str) -> None:
-    """Add layer metadata to a node's metadata dict if derivable."""
-    layer = _derive_layer(file_path)
-    if layer is not None:
-        metadata["layer"] = layer
 
 
 # ---------------------------------------------------------------------------
@@ -397,9 +358,11 @@ def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str,
     """Named functions and classes inside a function become symbols of the definition that holds them, named
     ``outer.inner``, with ``nested_in`` as in Python (pipeline/parser.py). One inside unnamed functions only, as in a
     test's callback, belongs to the file and is named ``inner#1``, by its turn, because a file repeats such names.
-    So is a second one of the same name in another block, ``outer.inner#2``. A function written in the object that a function returns
-    (``return { save() {} }``) is one of them, with ``member`` in its metadata."""
+    So is a second one of the same name in another block, ``outer.inner#2``. A function written in an object that a function returns
+    (``make.save`` for ``return { save() {} }``) or a variable holds (``book.save``) is one of them, with ``member`` in
+    its metadata; in a file's own variable it belongs to that variable."""
     at = {(n.start_line, n.name): n for n in nodes}
+    constants = {n.name: n for n in nodes if n.kind == NodeKind.CONSTANT}
     taken = {n.id.rsplit(":", 2)[1] for n in nodes}
     turns: Counter[str] = Counter()
     found = QueryCursor(_nested_query(tree.language)).captures(tree.root_node).get("definition", [])
@@ -411,11 +374,25 @@ def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str,
         member = node.parent.type == "object"
         name = _member_name(node) if member else _node_text(node.child_by_field_name("name"))
         inside, owner = _holder(node, at)
-        if not inside or name is None or (not member and (node.start_point[0] + 1, name) in at):
+        if name is None or (not member and (not inside or (node.start_point[0] + 1, name) in at)):
             continue
-        if member and (owner is None or _holder_of(_returned_by(node.parent), at) is not owner):
-            continue
-        qual = f"{owner.id.rsplit(':', 2)[1]}.{name}" if owner is not None else by_turn(name, taken, turns, 1)
+        path = name
+        if member:
+            names, holder = _object_place(node.parent)
+            path = ".".join([*names, name])
+            if holder is None:
+                continue
+            if holder.type != "variable_declarator":
+                owner = _holder_of(holder, at)
+                if owner is None:
+                    continue
+            else:
+                inside, owner = _holder(holder, at)
+                owner = owner if inside else constants.get(names[0])
+        if owner is not None and owner.kind != NodeKind.CONSTANT:
+            qual = f"{owner.id.rsplit(':', 2)[1]}.{path}"
+        else:
+            qual = by_turn(path, taken, turns, 1) if inside else path
         if qual in taken:  # the same name in another block of the same function
             qual = by_turn(qual, taken, turns, 2)
         taken.add(qual)
@@ -440,6 +417,25 @@ def _member_name(node: Any) -> str | None:
         return None
     name = _node_text(key).strip("'\"")
     return name if _PLAIN_NAME_RE.match(name) else None
+
+
+def _object_place(obj: Any) -> tuple[list[str], Any]:
+    """Where an object literal is held: the names that lead to it, and the variable that holds it or the function that
+    returns it; None for one that is passed on or stored elsewhere."""
+    names: list[str] = []
+    while True:
+        value = obj
+        while value.parent is not None and value.parent.type in _TRANSPARENT_EXPRESSIONS:
+            value = value.parent
+        holder = value.parent
+        if holder is not None and holder.type == "pair" and (key := _member_name(holder)) is not None:
+            names.insert(0, key)
+            obj = holder.parent
+        elif holder is not None and holder.type == "variable_declarator":
+            name = holder.child_by_field_name("name")
+            return ([_node_text(name), *names], holder) if name.type == "identifier" else ([], None)
+        else:
+            return names, _returned_by(obj)
 
 
 def _returned_by(node: Any) -> Any:
@@ -481,7 +477,6 @@ def _holder(node: Any, at: dict[tuple[int | None, str], Node]) -> tuple[bool, No
 
 def _nested_function(node: Any, function: Any, name: str, qual: str, source: bytes, file_path: str, meta: dict[str, Any]) -> Node:
     params = function.child_by_field_name("parameters") or function.child_by_field_name("parameter")
-    _add_layer_metadata(meta, file_path)
     return Node(
         id=f"{file_path}:{qual}:{NodeKind.FUNCTION}",
         name=name,
@@ -528,7 +523,6 @@ def _build_function_node(
         kind = NodeKind.FUNCTION
 
     metadata = dict(meta_base)
-    _add_layer_metadata(metadata, file_path)
 
     return Node(
         id=f"{file_path}:{name}:{kind}",
@@ -564,7 +558,6 @@ def _build_class_node(
     qname = f"{file_path}:{cls_name}"
 
     metadata = dict(meta_base)
-    _add_layer_metadata(metadata, file_path)
 
     cls_node_obj = Node(
         id=f"{file_path}:{cls_name}:{NodeKind.CLASS}",
@@ -628,7 +621,6 @@ def _build_method_node(
 
     method_meta = dict(meta_base)
     method_meta["is_static"] = is_static
-    _add_layer_metadata(method_meta, file_path)
 
     return Node(
         id=f"{file_path}:{qualified_method_name}:{NodeKind.METHOD}",
@@ -675,7 +667,6 @@ def _build_interface_node(
     qname = f"{file_path}:{name}"
 
     metadata = dict(meta_base)
-    _add_layer_metadata(metadata, file_path)
 
     return Node(
         id=f"{file_path}:{name}:{NodeKind.INTERFACE}",
@@ -708,7 +699,6 @@ def _build_type_alias_node(
     qname = f"{file_path}:{name}"
 
     metadata = dict(meta_base)
-    _add_layer_metadata(metadata, file_path)
 
     return Node(
         id=f"{file_path}:{name}:{NodeKind.TYPE_ALIAS}",
@@ -741,7 +731,6 @@ def _build_enum_node(
     qname = f"{file_path}:{name}"
 
     metadata = dict(meta_base)
-    _add_layer_metadata(metadata, file_path)
 
     return Node(
         id=f"{file_path}:{name}:{NodeKind.ENUM}",
@@ -799,7 +788,6 @@ def _handle_lexical_declaration(
                 kind = NodeKind.FUNCTION
 
             metadata = dict(meta_base)
-            _add_layer_metadata(metadata, file_path)
 
             func_node = Node(
                 id=f"{file_path}:{name}:{kind}",
@@ -850,7 +838,6 @@ def _handle_lexical_declaration(
 
                 metadata = dict(meta_base)
                 metadata["wrapper"] = wrapper_name
-                _add_layer_metadata(metadata, file_path)
 
                 new_node = Node(
                     id=f"{file_path}:{name}:{kind}",
@@ -887,7 +874,6 @@ def _handle_lexical_declaration(
             qname = f"{file_path}:{name}"
 
             metadata = dict(meta_base)
-            _add_layer_metadata(metadata, file_path)
 
             const_node = Node(
                 id=f"{file_path}:{name}:{NodeKind.CONSTANT}",

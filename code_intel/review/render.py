@@ -24,10 +24,16 @@ def _short(sha: str) -> str:
     return sha if sha == "WORKTREE" else sha[:10]
 
 
+def _compared(report: Report) -> str:
+    if report.compared:
+        return f"code-intel review: {report.compared}"
+    return f"code-intel review {report.base} ({_short(report.base_sha)}) → {report.head} ({_short(report.head_sha)})"
+
+
 def render_text(report: Report, max_evidence: int = 5) -> str:
     c = report.counts()
     out = [
-        f"code-intel review {report.base} ({_short(report.base_sha)}) → {report.head} ({_short(report.head_sha)})",
+        _compared(report),
         (f"{len(report.files)} file(s), {len(report.changed)} changed symbol(s): "
          f"{c['error']} error(s), {c['warning']} warning(s), {c['info']} note(s) — {report.verdict()}"),
         *_prefixed("INCOMPLETE REVIEW: ", report.problems),
@@ -99,7 +105,7 @@ def render_markdown(report: Report, max_evidence: int = 8) -> str:
     lines = [
         "### code-intel review",
         "",
-        (f"`{report.base}` → `{report.head}` · {len(report.files)} file(s) · {len(report.changed)} changed symbol(s) · "
+        (f"{report.compared or f'`{report.base}` → `{report.head}`'} · {len(report.files)} file(s) · {len(report.changed)} changed symbol(s) · "
          f"**{c['error']}** error(s), **{c['warning']}** warning(s), {c['info']} note(s)"),
         "",
         *_prefixed("> **Incomplete review:** ", report.problems, end="\n"),
@@ -128,7 +134,7 @@ def render_markdown(report: Report, max_evidence: int = 8) -> str:
 def render_answer(report: Report, answer: Answer) -> str:
     """Terminal text: the header, the count line, each issue (severity, place, one sentence, code-intel's evidence,
     the fix), then the BUGS ALREADY THERE, the DESIGN NOTES, NOTES and SUMMARY. The count line is first, whatever the
-    review found."""
+    review found. The worst issues stand first and each is shown whole, a low one too: the grade can be wrong."""
     out = [_header(report, answer), "", answer.headline(), *_prefixed("INCOMPLETE REVIEW: ", report.problems),
            *_prefixed("NOT IN THE GRAPH: ", report.not_in_graph)]
     out += [line for n, issue in enumerate(answer.issues, 1) for line in _issue_text(n, issue)]
@@ -138,40 +144,49 @@ def render_answer(report: Report, answer: Answer) -> str:
     out += _design_text(answer)
     if answer.graph_flags:
         out += ["", "CODE-INTEL FLAGS (its checks' findings, not ranked with the issues)"]
-        out += [f"  - {_loc(i.path, i.line)}  {_flat(i.what)}" for i in answer.graph_flags]
+        out += [line for i in answer.graph_flags for line in (f"  - {_loc(i.path, i.line)}  {_flat(i.what)}", *_also(i, "    also  "))]
     out += ["", "NOTES", *(f"  - {n}" for n in answer.notes)] if answer.notes else []
     return "\n".join([*out, "", "SUMMARY", f"  {_summary(report, answer)}", *_prefixed("  ", _price(report))]) + "\n"
 
 
+def _proof(issue: Issue) -> str:
+    """How well the issue is shown, and by what; for one that nobody looked at, only what is known of it."""
+    return issue.why if issue.proof == UNRANKED else f"{issue.proof}: {issue.why}" if issue.why else issue.proof
+
+
+def _also(issue: Issue, before: str) -> list[str]:
+    """What another answer says of the same failure, a line each: wherever an issue is shown, all that was said of it is."""
+    return [before + _flat(said) for said in issue.also]
+
+
 def _issue_text(n: int, issue: Issue) -> list[str]:
-    unranked = issue.severity == UNRANKED
-    grade = "" if unranked else f"{issue.severity.upper():12} "
+    grade = f"{issue.severity.upper():10} "
     out = ["", f"{n}  {grade}{_loc(issue.path, issue.line)}" + _sym(issue.symbol), f"   {_flat(issue.what)}"]
+    out += _also(issue, f"   {'also':10} ")
     out += [f"   {'evidence' if k == 0 else '':9} {c.kind:6}  {_cite(c)}" for k, c in enumerate(issue.evidence[:4])]
     out += [f"   fix        {issue.fix}"] if issue.fix else []
-    return out + ([f"   {'note' if unranked else 'severity':10} {issue.why}"] if issue.why else [])
+    out += [f"   {'severity':10} {issue.severity_why}"] if issue.severity_why else []
+    return out + ([f"   {'note' if issue.proof == UNRANKED else 'proof':10} {proof}"] if (proof := _proof(issue)) else [])
 
 
 def render_answer_markdown(report: Report, answer: Answer) -> str:
     """The PR body: the count line, a table of the issues, each issue with its evidence folded, then NOTES, SUMMARY
     and a machine line for CI (``<!-- code-intel-review: {...} -->``)."""
-    lines = ["### code-intel review", "", f"**{answer.headline()}**", "",
+    lines = ["### code-intel review", "", f"**{answer.headline()}**", "", *([f"Reviewed: {report.compared}.", ""] if report.compared else []),
              *_prefixed("> **Incomplete review:** ", report.problems, end="\n"),
              *_prefixed("> **Not in the graph:** ", report.not_in_graph, end="\n")]
     if answer.issues:
-        graded = UNRANKED not in answer.counts()
-        lines += ["| # | severity | where | what |", "|---|---|---|---|"] if graded else ["| # | where | what |", "|---|---|---|"]
-        lines += [f"| {n} | {f'{i.severity} | ' * graded}`{_loc(i.path, i.line)}` | {_cell(i.what)} |" for n, i in enumerate(answer.issues, 1)]
+        lines += ["| # | severity | where | what |", "|---|---|---|---|"]
+        lines += [f"| {n} | {i.severity} | `{_loc(i.path, i.line)}` | {_cell(i.what)} |" for n, i in enumerate(answer.issues, 1)]
     for n, issue in enumerate(answer.issues, 1):
-        grade = "" if issue.severity == UNRANKED else f"{issue.severity.upper()} · "
-        lines += ["", f"#### {n}. {grade}`{_loc(issue.path, issue.line)}`", "", issue_comment(issue)]
+        lines += ["", f"#### {n}. {issue.severity.upper()} · `{_loc(issue.path, issue.line)}`", "", issue_comment(issue)]
     if answer.pre_existing:
         lines += ["", "**Bugs already there** (not from this change; real, and worth fixing)"]
         lines += [part for i in answer.pre_existing for part in ("", f"- `{_loc(i.path, i.line)}` {issue_comment(i)}")]
     lines += _design_markdown(answer)
     if answer.graph_flags:
         lines += ["", "**Code-intel flags** (its checks' findings, not ranked with the issues)", ""]
-        lines += [f"- `{_loc(i.path, i.line)}` {_cell(i.what)}" for i in answer.graph_flags]
+        lines += [line for i in answer.graph_flags for line in (f"- `{_loc(i.path, i.line)}` {_cell(i.what)}", *_also(i, "  - also: "))]
     lines += ["", "**Notes**", "", *(f"- {n}" for n in answer.notes)] if answer.notes else []
     counts = answer.counts()
     return "\n".join([*lines, "", f"_{_summary(report, answer)}_", "", *_prefixed("", _price(report), end="\n"),
@@ -204,20 +219,19 @@ def _design_markdown(answer: Answer) -> list[str]:
 
 def issue_comment(issue: Issue) -> str:
     """One issue as a PR comment, inline at its line: severity and sentence, the evidence, the fix."""
-    unranked = issue.severity == UNRANKED
-    lines = [issue.what if unranked else f"**{issue.severity.upper()}** · {issue.what}"]
+    lines = [f"**{issue.severity.upper()}** · {issue.what}", *(f"\nAlso: {said}" for said in issue.also)]
     if issue.evidence:
-        lines += ["", "Evidence" if unranked else "Evidence (code-intel)", *(f"- {c.kind} {_cite(c, md=True)}" for c in issue.evidence)]
+        lines += ["", "Evidence" if issue.proof == UNRANKED else "Evidence (code-intel)", *(f"- {c.kind} {_cite(c, md=True)}" for c in issue.evidence)]
     lines += [f"\n**Fix:** {issue.fix}"] if issue.fix else []
-    why = issue.why if unranked else f"Severity: {issue.why}."
-    return "\n".join(lines + ([f"\n_{why}_"] if issue.why else []))
+    said = [f"Severity: {issue.severity_why}." if issue.severity_why else "", "" if not (proof := _proof(issue)) else f"Proof: {proof}."]
+    why = " ".join(filter(None, said)) if issue.proof != UNRANKED else " ".join(filter(None, [said[0], issue.why]))
+    return "\n".join(lines + ([f"\n_{why}_"] if why else []))
 
 
 def _header(report: Report, answer: Answer) -> str:
     with_graph = " + code-intel" if report.context is not None else ""  # else the model reviewed without its facts
     who = answer.model + with_graph if answer.model else "code-intel checks only (no model)"
-    return (f"code-intel review {report.base} ({_short(report.base_sha)}) → {report.head} ({_short(report.head_sha)})"
-            f"    {len(report.files)} file(s) · " + (f"{len(report.changed)} changed symbol(s) · " if report.context is not None else "") + who)
+    return (f"{_compared(report)}    {len(report.files)} file(s) · " + (f"{len(report.changed)} changed symbol(s) · " if report.context is not None else "") + who)
 
 
 def _cite(c: Cite, md: bool = False) -> str:
@@ -261,13 +275,13 @@ def _price(report: Report) -> list[str]:
 
 def _summary(report: Report, answer: Answer) -> str:
     parts = [answer.headline()]
-    if UNRANKED in answer.counts():
+    if UNRANKED in answer.proof_counts():
         parts.append("one model, asked once: another run can say other things; --checker claude has Claude check it")
     elif answer.model:
         drops = ", ".join(f"{why}: {n}" for why, n in answer.dropped.most_common())
         parts.append(f"the model made {answer.claims} claim(s); {sum(answer.dropped.values())} moved to NOTES as not grounded"
                      + (f" ({drops})" if drops else "")
-                     + (f", {answer.repeats} folded into the issue they repeat" if answer.repeats else ""))
+                     + (f", {answer.repeats} shown with another one that reports the same failure" if answer.repeats else ""))
         parts.append(f"{answer.checked_by} disputed {answer.rejected} (kept, last), left {answer.unverified} unverified"
                      if answer.checked_by else "UNVERIFIED by a second model family")
     if answer.pre_existing:

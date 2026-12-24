@@ -13,7 +13,7 @@ from click.testing import CliRunner
 
 from code_intel.review.engine import parse_range, review, review_snapshots
 from code_intel.review.linemap import diff_texts, parse_unified
-from code_intel.review.model import SCHEMA
+from code_intel.review.model import ISSUES_SCHEMA, SCHEMA
 from code_intel.review.render import render_text
 from code_intel.review.signatures import CallSite, Signature, bind, breaking_changes
 from code_intel.review.snapshot import WORKTREE, SnapshotBuilder, extract
@@ -1212,6 +1212,152 @@ def test_a_receiver_is_what_its_name_is_bound_to(shop):
     assert told == {("shop/uses.py", n) for n, line in enumerate(RECEIVERS.splitlines(), 1) if "# TypeError" in line}
 
 
+BASE_TILL = "class Base:\n    def price(self{}):\n        return 1\n\n\nclass Till(Base):\n"
+OWN = "    def price(self, x):\n        return x\n"
+TILL_USER = "from shop.till import Till\n\n\ndef use():\n    return Till().price(5)\n"
+#: What the change does -> the files before and after, and the lines whose call no longer fits what it reaches now.
+HANDED_OVER = {
+    "a method goes, and the base has one with other arguments": (
+        {"shop/till.py": (BASE_TILL.format("") + OWN, BASE_TILL.format("") + "    pass\n"), "shop/use.py": (TILL_USER,) * 2},
+        {("shop/use.py", 5)},
+    ),
+    "a method goes, and the base has one that fits": (
+        {"shop/till.py": (BASE_TILL.format(", y") + OWN, BASE_TILL.format(", y") + "    pass\n"), "shop/use.py": (TILL_USER,) * 2},
+        set(),
+    ),
+    "a class comes between, with a method that takes more": (
+        {
+            "shop/till.py": (
+                BASE_TILL.format(", y") + "    pass\n",
+                BASE_TILL.format(", y").replace("Till(Base)", "Middle(Base)")
+                + "    def price(self, a, b):\n        return a\n\n\nclass Till(Middle):\n    pass\n",
+            ),
+            "shop/use.py": (TILL_USER,) * 2,
+        },
+        {("shop/use.py", 5)},
+    ),
+    "the import leads to another function": (
+        {
+            "shop/a.py": ("def price(x):\n    return x\n",) * 2,
+            "shop/b.py": ("def price(x, y):\n    return x + y\n",) * 2,
+            "shop/use.py": tuple(f"from shop.{m} import price\n\n\ndef use():\n    return price(5)\n" for m in "ab"),
+        },
+        {("shop/use.py", 5)},
+    ),
+    "the package gives another function": (
+        {
+            "shop/__init__.py": ("from shop.a import price\n", "from shop.b import price\n"),
+            "shop/a.py": ("def price(x):\n    return x\n",) * 2,
+            "shop/b.py": ("def price(x, y):\n    return x + y\n",) * 2,
+            "app.py": ("from shop import price\n\n\ndef use():\n    return price(5)\n",) * 2,
+        },
+        {("app.py", 5)},
+    ),
+    "two calls of one name on one line, and both imports lead to others that fit": (
+        {
+            "shop/old.py": (
+                "class Goods:\n    def price(self, x):\n        return x\n\n\nclass Shipping:\n    def price(self, x, y):\n        return x + y\n",
+            )
+            * 2,
+            "shop/new.py": (
+                "class Goods:\n    def price(self, x):\n        return x\n\n\nclass Shipping:\n    def price(self, x, y):\n        return x + y\n",
+            )
+            * 2,
+            "shop/use.py": (
+                "from shop.old import Goods\nfrom shop.old import Shipping\n\n\ndef use(goods: Goods, shipping: Shipping):\n    return goods.price(2) + shipping.price(2, 3)\n",
+                "from shop.new import Goods\nfrom shop.new import Shipping\n\n\ndef use(goods: Goods, shipping: Shipping):\n    return goods.price(2) + shipping.price(2, 3)\n",
+            ),
+        },
+        set(),
+    ),
+    "two calls of one name on one line, and one import leads to another that takes more": (
+        {
+            "shop/old.py": (
+                "class Goods:\n    def price(self, x):\n        return x\n\n\nclass Shipping:\n    def price(self, x, y):\n        return x + y\n",
+            )
+            * 2,
+            "shop/new.py": (
+                "class Goods:\n    def price(self, x, currency):\n        return x\n\n\nclass Shipping:\n    def price(self, x, y):\n        return x + y\n",
+            )
+            * 2,
+            "shop/use.py": (
+                "from shop.old import Goods\nfrom shop.old import Shipping\n\n\ndef use(goods: Goods, shipping: Shipping):\n    return goods.price(2) + shipping.price(2, 3)\n",
+                "from shop.new import Goods\nfrom shop.old import Shipping\n\n\ndef use(goods: Goods, shipping: Shipping):\n    return goods.price(2) + shipping.price(2, 3)\n",
+            ),
+        },
+        {("shop/use.py", 6)},
+    ),
+    "two objects on one line, and one import for both leads to the same elsewhere": (
+        {
+            "shop/a.py": (
+                "class Small:\n    def price(self, x):\n        return x\n\n\nclass Big:\n    def price(self, x, y):\n        return x + y\n",
+            )
+            * 2,
+            "shop/b.py": (
+                "class Small:\n    def price(self, x):\n        return x\n\n\nclass Big:\n    def price(self, x, y):\n        return x + y\n",
+            )
+            * 2,
+            "shop/use.py": (
+                "from shop.a import Small, Big\n\n\ndef use():\n    return Small().price(1) + Big().price(1, 2)\n",
+                "from shop.b import Small, Big\n\n\ndef use():\n    return Small().price(1) + Big().price(1, 2)\n",
+            ),
+        },
+        set(),
+    ),
+    "a function and a method of one name on one line, and the function leads elsewhere": (
+        {
+            "shop/a.py": ("class Small:\n    def price(self, x):\n        return x\n\n\ndef price(x):\n    return x\n",) * 2,
+            "shop/b.py": ("def price(x, y):\n    return x + y\n",) * 2,
+            "shop/use.py": (
+                "from shop.a import Small\nfrom shop.a import price\n\n\ndef use():\n    return Small().price(1) + price(1)\n",
+                "from shop.a import Small\nfrom shop.b import price\n\n\ndef use():\n    return Small().price(1) + price(1)\n",
+            ),
+        },
+        {("shop/use.py", 6)},
+    ),
+    "one name for two functions of other names": (
+        {
+            "shop/a.py": ("def sell(x):\n    return x\n",) * 2,
+            "shop/b.py": ("def charge(x, y):\n    return x + y\n",) * 2,
+            "shop/use.py": (
+                "from shop.a import sell as pick\n\n\ndef use():\n    return pick(1)\n",
+                "from shop.b import charge as pick\n\n\ndef use():\n    return pick(1)\n",
+            ),
+        },
+        {("shop/use.py", 5)},
+    ),
+    "a call that fitted neither before nor now": (
+        {
+            "shop/a.py": ("def fee(x, y):\n    return x + y\n",) * 2,
+            "shop/b.py": ("def fee(x, y):\n    return x + y\n",) * 2,
+            "shop/use.py": (
+                "from shop.a import fee\n\n\ndef use():\n    return fee(1)\n",
+                "from shop.b import fee\n\n\ndef use():\n    return fee(1)\n",
+            ),
+        },
+        set(),
+    ),
+    "a call that did not fit before is not this change's": (
+        {"shop/till.py": (BASE_TILL.format("") + "    pass\n", BASE_TILL.format("") + "    x = 1\n"), "shop/use.py": (TILL_USER,) * 2},
+        set(),
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", HANDED_OVER)
+def test_a_call_that_reaches_another_definition_now_is_held_against_it(git_repo, shape):
+    files, broken = HANDED_OVER[shape]
+    repo = git_repo("handed")
+    repo.write("pyproject.toml", PYPROJECT)
+    repo.write("shop/__init__.py", "")
+    for side in (0, 1):
+        for path, texts in files.items():
+            repo.write(path, texts[side])
+        repo.commit(f"side {side}")
+    report = review(repo.path, "HEAD~1..HEAD")
+    assert {(e.path, e.line) for f in _by_rule(report, "broken-call") for e in f.evidence} == broken
+
+
 def test_a_decorator_that_leads_through_very_much_code_stays_unread(shop):
     """300 functions that call each other, and 16 that each call the next one twice: neither ends the review nor holds it up."""
     chain = "\n".join(f"def a{i}(c):\n    return a{i + 1}(c)\n" for i in range(300)) + "\ndef a300(c):\n    return c\n"
@@ -1378,7 +1524,7 @@ def test_review_command_json_markdown_and_fail_on(shop):
     res = runner.invoke(cli, ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(shop.path), "--format", "json", "--no-cache"])
     assert res.exit_code == 0, res.output
     data = json.loads(res.output)
-    assert data["schema"] == SCHEMA and data["summary"]["by_severity"]["error"] == 1
+    assert data["schema"] == ISSUES_SCHEMA and data["summary"]["by_severity"]["error"] == 1
     md = runner.invoke(cli, ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(shop.path), "--format", "markdown", "--no-cache"])
     assert "broken-call" in md.output and "`shop/orders.py:5`" in md.output
     res = runner.invoke(cli, ["review", "--no-model", "HEAD~1..HEAD", "--repo", str(shop.path), "--fail-on", "error", "--no-cache"])

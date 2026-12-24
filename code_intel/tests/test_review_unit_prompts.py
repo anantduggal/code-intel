@@ -33,7 +33,7 @@ def test_a_unit_prompt_asks_every_question_and_the_answer_has_one_line_per_quest
     schema = _schema(prompt)
     assert list(schema) == ["answers", "verdict", "issues"]
     assert list(schema["answers"]) == [key for key, _ in up.UNIT_QUESTIONS]
-    assert set(schema["issues"][0]) == {"path", "line", "symbol", "what", "confidence", "evidence", "fix"}
+    assert set(schema["issues"][0]) == {"path", "line", "symbol", "what", "confidence", "severity", "evidence", "fix"}
     assert set(schema["issues"][0]["evidence"][0]) == {"kind", "path", "line", "text"}
 
 

@@ -435,5 +435,5 @@ def test_a_review_says_nothing_of_the_files_beside_a_commit(tmp_path: Path, capl
     """It reads a commit from a folder of its own, which is no repository: there are no other files to know of."""
     repo = Repo(tmp_path / "repo")
     _base(repo)
-    _graph, files, _seconds = commit_side(repo.path, repo.commit("base"), tmp_path / "side", None, "")
+    files = commit_side(repo.path, repo.commit("base"), tmp_path / "side", None, "").files
     assert files and not [m for m in caplog.messages if "not known" in m]

@@ -20,9 +20,10 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph_diff import load_graph
-from pipeline.frameworks import routes
+from pipeline.frameworks import routes, tsast
 from pipeline.frameworks.context import FrameworkCtx
 from pipeline.frameworks.ts_express import ExpressPlugin
+from pipeline.frameworks.tsindex import TsIndex
 
 _GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
 
@@ -237,6 +238,22 @@ def test_next_pages_and_app_router(tmp_path: Path) -> None:
     assert "generateMetadata" in _status(graph, f"{F}app/(shop)/cart/page.tsx:generateMetadata:Function")[1]
     assert "server action" in _status(graph, f"{F}app/actions.ts:placeOrder:Function")[1]
     assert "alive_framework" not in _status(graph, f"{r}:helper:Function")[1]
+
+
+def test_next_reads_the_exports_of_its_own_files_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A page, a route, a module of server actions; not the other files, however many the project has."""
+    read: list[str] = []
+    real = TsIndex.module
+
+    def module(self: TsIndex, file_path: str) -> tsast.ModuleInfo:
+        read.append(file_path)
+        return real(self, file_path)
+
+    monkeypatch.setattr(TsIndex, "module", module)
+    files = {f"components/part{n}.tsx": f"export function Part{n}() {{ return <i />; }}\n" for n in range(20)}
+    _build(tmp_path, NEXT | files)
+    assert f"{F}app/actions.ts" in read and f"{F}pages/index.tsx" in read
+    assert not [f for f in read if "components/" in f or "_lib/" in f]
 
 
 def test_without_a_next_config_or_dependency_pages_are_just_folders(tmp_path: Path) -> None:

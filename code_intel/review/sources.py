@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Self
 
 from code_intel.graph import KnowledgeGraph
+from pipeline.repo_files import LookedFor
 from pipeline.scan import read_file
 
 WORKTREE = "WORKTREE"
@@ -26,11 +27,33 @@ class WorkingFiles(frozenset[str]):
     (:func:`code_intel.review.snapshot.hidden_files`)."""
 
     hidden: frozenset[str]
+    _which: dict[tuple[int, int], str] | None
 
     def __new__(cls, files: Iterable[str], hidden: Iterable[str] = ()) -> Self:
         made = super().__new__(cls, files)
-        made.hidden = frozenset(hidden)
+        made.hidden, made._which = frozenset(hidden), None
         return made
+
+    def is_hidden(self, root: Path, name: str) -> str | None:
+        """Which of the hidden files is read by *name*, None where that is none of them. A link leads to one, and a disk that takes ``VEND``
+        for ``vend`` knows it by a name that git does not list: there the file itself says it. What git lists as a file of its own is one."""
+        if name in self.hidden or not self.hidden:
+            return name if name in self.hidden else None
+        if name in self and not (root / name).is_symlink():
+            return None
+        if self._which is None:  # not by a hidden link: what it leads to is another file, which can be an open one
+            own = (hidden for hidden in self.hidden if not (root / hidden).is_symlink())
+            self._which = {it: hidden for hidden in own if (it := _identity(root / hidden)) is not None}
+        it = _identity(root / name)
+        return self._which.get(it) if it is not None else None
+
+
+def _identity(path: Path) -> tuple[int, int] | None:
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    return found.st_dev, found.st_ino
 
 
 def stored(repo: Path, rel_path: str) -> bytes | None:
@@ -47,7 +70,9 @@ def read_listed(root: Path, rel_path: str, files: Collection[str]) -> bytes | No
     name = os.path.relpath(os.path.join(root, rel_path), root)
     if name not in files:
         return None
-    return stored(root, name) if isinstance(files, WorkingFiles) and name in files.hidden else read_file(root, name)
+    if isinstance(files, WorkingFiles) and (hidden := files.is_hidden(root, name)) is not None:
+        return stored(root, hidden)
+    return read_file(root, name)
 
 
 @dataclass
@@ -62,6 +87,7 @@ class Snapshot:
     repo: Path | None = None  # the git repository, to read a file back once the scratch copy is gone
     copied: Path | None = None  # for WORKTREE: the repository, where the root is a copy, since the user hides changes from git
     hidden: frozenset[str] = frozenset()  # ... in these files
+    asked: LookedFor = field(default_factory=LookedFor, repr=False)  # the files besides its source that decided links
     _lines: dict[str, list[str]] = field(default_factory=dict, repr=False)
     _known: frozenset[str] | None = field(default=None, repr=False, compare=False)  # self.files, to test membership
 

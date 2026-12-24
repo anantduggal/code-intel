@@ -67,6 +67,8 @@ def graph_is_current(
     """
     if not digest or manifest.inputs_digest != digest:
         return False
+    if manifest.checkers != checker.asked():  # one was asked and gave no answer: its links are missing
+        return False
     if manifest.repo_root != str(repo_path.resolve()):  # the project was moved or copied, and the graph with it
         return False
     if not (db_path.exists() and (db_path.parent / "graph.pickle").exists()):
@@ -78,7 +80,7 @@ def graph_is_current(
             return False
     elif manifest.fe_commit_sha:
         return False
-    if manifest.read_files is None:
+    if manifest.read_files is None or manifest.looked_for.changed_folder() is not None:
         return False
     now = source_states(scan, repo_path, frontend_root, manifest.ts_at_real_paths, manifest.looked_for, manifest.read_files)
     if not changed_sources(manifest.read_files, now).is_empty or not changed_beside(manifest.read_files, now).is_empty:
@@ -145,6 +147,8 @@ def _matching_workspace(root: Path, scan: ScanContext, candidates: Sequence[Path
         ) or manifest.commits != commits:
             continue
         now = workspace_states(workspace, scans, manifest.looked_for, manifest.read_files)
+        if manifest.looked_for.changed_folder() is not None:
+            continue
         if changed_sources(manifest.read_files, now).is_empty and changed_beside(manifest.read_files, now).is_empty:
             return path
     return None

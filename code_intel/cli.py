@@ -23,7 +23,7 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -452,6 +452,7 @@ def _build_into(
     digest = inputs_digest(scan, frontend_root, no_language) if status else None  # None where git gives no answer: never reused
 
     incremental_succeeded = False
+    said: Mapping[str, checker.Answers] = {}
     if incremental:
         start_inc = time.time()
 
@@ -467,6 +468,7 @@ def _build_into(
             fallback = refresh(repo_path, db_path, frontend_root, _log_inc, scan, digest, disabled, ts=ts, history=history)
             if fallback is not None:
                 _log_inc(f"{fallback.reason} -- falling back to full build")
+                said = fallback.said
             incremental_succeeded = fallback is None
         except Exception as exc:
             click.echo(printable(f"  Incremental build failed ({exc}), falling back to full build"))
@@ -499,7 +501,7 @@ def _build_into(
     from pipeline.build import legacy_plans
 
     try:
-        plans = legacy_plans(repo_path, ts.root, plugins, disabled=disabled, scan=scan, log=_log)
+        plans = legacy_plans(repo_path, ts.root, plugins, disabled=disabled, scan=scan, log=_log, said=said)
     except ValueError as exc:
         _fail(str(exc))
     if len(plans) == 1:
@@ -720,7 +722,7 @@ def _build_into(
     manifest_out.pickle_checksum = pickle_checksum
     manifest_out.path_filter = scan.fingerprint()
     manifest_out.languages_off = sorted(disabled)
-    manifest_out.checkers = checker.asked()
+    manifest_out.checkers, manifest_out.unanswered = checker.answered(graph), checker.unanswered(graph)
     manifest_out.inputs_digest = digest
     manifest_out.looked_for = noted()
     manifest_out.read_files = source_states(scan, repo_path, frontend_root, ts.real_paths, noted())
