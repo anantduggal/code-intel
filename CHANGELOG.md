@@ -349,6 +349,8 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A review knows who renders a component and who uses a hook.** `code-intel review` counted calls alone, so a React component or a hook that
+  a change touches had no users in the blast radius, however many pages use it.
 - **Rust: a field is found by its path, too.** `callers Price::cost` said that there is no such symbol, and `callers Price::rate`, where `rate` is a field and a
   method, left the field out. `Price::cost`, `crate::Price::cost` and `shop::Price::cost` answer as `Price.cost` does, in the terminal and for agents.
 - **Python: a call on a value that is sent into a generator is linked.** In a function that returns `Generator[Request, Response, None]`,
