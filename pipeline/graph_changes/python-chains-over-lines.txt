@@ -1,0 +1,2 @@
+A dotted name that Python code writes over several lines (`q`, then `.keep(1)` on the next one) is the same name as on one line. The
+calls that follow it in the chain had no link before.

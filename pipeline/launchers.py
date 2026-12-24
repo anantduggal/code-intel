@@ -26,7 +26,6 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from pipeline import repo_files
-from pipeline.scan import tracked_files
 
 _SUFFIXES = (".sh", ".bash", ".zsh", ".yml", ".yaml")
 _NAMES = frozenset({"Makefile", "makefile", "GNUmakefile", "Dockerfile", "Procfile", "justfile", "Justfile"})
@@ -124,7 +123,7 @@ def _launcher_script(args: list[str]) -> str | None:
 def _launchers(repo_path: Path) -> list[str]:
     """Tracked launcher files, at most _MAX_FILES of them; none outside a git repository."""
     try:
-        names = tracked_files(repo_path)
+        names = repo_files.all_files(repo_path)
     except (OSError, subprocess.CalledProcessError):
         return []
     repo_files.look_for(*_NAMES, endings=_SUFFIXES)

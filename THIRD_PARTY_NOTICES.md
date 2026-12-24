@@ -1,6 +1,7 @@
 # Third-party notices
 
-code-intel is MIT licensed. It includes the following third-party material.
+code-intel is licensed under MIT + NO CLAUDE ([LICENSE](LICENSE)). It includes the following third-party material, which
+keeps its own license.
 
 ## tree-sitter-go: tags query
 

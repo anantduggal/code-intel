@@ -1,0 +1,3 @@
+A Python symbol without a use that is seen is suspected, not dead, when there may be one that the repository does not show; dead_reason says
+which, and dead_detail is unseen_use. A project with a command that exports names is a library, and the public methods of an exported class
+are its API. An unread import marked noqa is a use, and a module's own __getattr__ and __dir__ are alive.

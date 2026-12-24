@@ -17,11 +17,11 @@ import bisect
 import functools
 import logging
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, ClassVar, TypeVar
+from typing import Any, ClassVar, NamedTuple, TypeVar
 
 import tree_sitter_python
 from tree_sitter import Language, Parser
@@ -38,8 +38,9 @@ from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
 from pipeline.py_declared_types import holds_class as _is_type_of
-from pipeline.py_declared_types import module_type_aliases, type_statements
+from pipeline.py_declared_types import module_type_aliases, name_text, type_statements
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
+from pipeline.py_fixtures import Fixtures, may_ask
 from pipeline.py_imports import ImportChoice, import_bindings
 from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
@@ -80,6 +81,7 @@ class RawCall:
     attr_chain: list[str] | None  # For self.client.method: ["client", "method"]
     enclosing_class_id: str | None  # If inside a method, the class node ID
     via_alias: str | None = None  # Local alias the call went through (``f = obj.m; f()``)
+    one_of: bool = False  # ... which can hold something else there, too
     as_value: bool = False  # The name is used as a value (passed, stored, assigned), not called: a REFERENCES edge
     as_read: bool = False  # An attribute loaded elsewhere (``box.size + 1``): an edge only if it is a property's read
     local_names: frozenset[str] = frozenset()  # Names bound in the caller's own scope (not by import)
@@ -165,6 +167,8 @@ def trace_calls(
                     call, same_file_index, import_name_index, class_method_index,
                     name_to_nodes, graph, next(once, _ResolutionStats()), module_import_names, classes,
                 )
+                if edge is not None and call.one_of:
+                    edge = replace(edge, confidence=min(edge.confidence, MAY_RUN))
                 if edge is not None and (call.as_value or call.as_read):
                     return _as_reference(edge, graph, read_only=call.as_read, on_class=_on_class_object(call, classes))
                 return edge
@@ -174,7 +178,7 @@ def trace_calls(
             is_open = not links and _is_open_self_call(call)
             said = _said(call, answers, symbol, classes) if answers is not None and symbol is not None else None
             if said is not None and not is_open:
-                links = _checked(call, links, said, graph, classes, sure=not unsure)
+                links = _checked(call, links, said, graph, classes, sure=not (unsure or call.one_of))
             for edge in links:
                 unless = (edge.metadata or {}).pop(_DISPATCH_IF, None)
                 if not call.postponed or call.as_value:
@@ -443,8 +447,10 @@ def _add_override_dispatch(
             if override is None or override == target or key in seen_edges:
                 continue
             seen_edges.add(key)
-            extra = {k: v for k, v in meta.items() if k != "dispatch_from"}
+            extra = {k: v for k, v in meta.items() if k not in ("dispatch_from", "places", "dispatch_places")}
             extra.update(resolution_tier=_DISPATCH_TIER, dispatch_of=target)
+            if len(places := meta.get("dispatch_places") or meta.get("places") or ()) > 1:  # a stored link: several calls
+                extra["places"] = [at[:2] for at in places]
             added.append(Edge(source_id=caller, target_id=override, type=EdgeType.CALLS, confidence=MAY_RUN, metadata=extra))
 
     def has_its_own(class_id: str, member: str) -> bool:
@@ -669,7 +675,7 @@ def _build_import_name_index(
     lines = {(n.file_path, rec.get("dot_count") or 0, rec.get("module_path") or "", name): rec.get("line", 0)
              for n in file_nodes for rec in (n.metadata or {}).get("py_imports") or () if not rec.get("deferred")
              for name in _bound_by_record(rec)}
-    for edge in graph.get_edges(edge_type=EdgeType.IMPORTS):
+    for edge in import_edges(graph):
         # source_id format: "{file_path}:{filename}:File"
         source_parts = edge.source_id.rsplit(":", 2)
         for local_name, target in import_bindings(edge, files) if len(source_parts) == 3 else ():
@@ -685,6 +691,15 @@ def _build_import_name_index(
         if target is not None:
             index.setdefault(key, target)
     return index
+
+
+def import_edges(graph: KnowledgeGraph) -> Iterator[Edge]:
+    """The IMPORTS edges, with every way a file imports one target (``import Box`` and ``import Box as Default``): a stored
+    graph holds one edge for each target, and the File node the others (``imported_twice``)."""
+    yield from graph.get_edges(edge_type=EdgeType.IMPORTS)
+    for node in graph.iter_nodes():
+        for target, way in (node.metadata or {}).get("imported_twice") or () if node.kind == NodeKind.FILE else ():
+            yield Edge(source_id=node.id, target_id=target, type=EdgeType.IMPORTS, metadata=way)
 
 
 def _import_line(lines: dict[tuple[str, int, str, str], int], key: tuple[str, str], edge: Edge) -> int:
@@ -1078,7 +1093,7 @@ class _Closure:
     hints: dict[str, tuple[str, str]]
     names: frozenset[str] = frozenset()
     imports: frozenset[str] = frozenset()
-    aliases: dict[str, Any] = field(default_factory=dict)
+    aliases: dict[str, _Alias] = field(default_factory=dict)
     defs: dict[str, str] = field(default_factory=dict)
     reads: _FileReads | None = None  # the file's, for the collectors of each def scope
     own: str = ""  # the name of the method's own object (``_own_object``)
@@ -1107,7 +1122,7 @@ def _trace_def_scope(
     found = [] if body is None else outer.reads.under(body) if outer.reads is not None else _scope_nodes(body, _SCOPE_READS)
     local_names, local_imports = _collect_local_bindings(func_ts, found)
     aliases = {k: v for k, v in outer.aliases.items() if k not in local_names}
-    aliases.update(_collect_local_aliases(body, found))
+    aliases.update(_collect_local_aliases(func_ts, found) if body is not None else {})
     nested: list[tuple[Any, list[Any]]] = []
     comps: list[tuple[Any, int, int]] = []
     start = len(out)
@@ -1117,11 +1132,13 @@ def _trace_def_scope(
         placed.append((defn, _nested_node(defn, caller_qual, file_path, graph)))
         _walk_nested_header(defn, decorators, out, caller_id, file_path, enclosing_class_id, aliases, placed[-1][1])
         if placed[-1][1] is None and defn.type == "class_definition":
-            _walk_for_calls(defn.child_by_field_name("body"), out, caller_id, file_path, enclosing_class_id, aliases)
+            block = defn.child_by_field_name("body")
+            _walk_for_calls(block, out, caller_id, file_path, enclosing_class_id, _aliases_in_class(block, aliases))
     inner_ids = {nid.rsplit(":", 2)[1].rsplit(".", 1)[1]: nid for _, nid in placed if nid is not None}
     scope = {k: v for k, v in outer.hints.items() if k not in local_names}
     place = Node(id=f"{file_path}:{caller_qual}:{NodeKind.FUNCTION}", name="", kind=NodeKind.FUNCTION, file_path=file_path)
     scope.update(_collect_receiver_hints(func_ts, outer=outer.hints, found=found, scope=(graph, place) if caller_qual else None))
+    scope = _given_by_pytest(func_ts, graph.get_node(caller_id) if caller_qual else None) | scope
     scope.update({name: ("local_class", nid) for name, nid in inner_ids.items() if nid.endswith(f":{NodeKind.CLASS}")})
     closure = _Closure(
         scope, outer.names | local_names, (outer.imports - local_names) | local_imports, aliases,
@@ -1146,13 +1163,14 @@ def _trace_class_scope(
     start = len(out)
     members: list[tuple[Any, list[Any]]] = []
     body = cls_ts.child_by_field_name("body")
+    aliases = _aliases_in_class(body, closure.aliases)
     for child in body.children if body is not None else ():
         if not _collect_nested_def(child, members):
-            _walk_for_calls(child, out, cls_id, file_path, None, closure.aliases)
+            _walk_for_calls(child, out, cls_id, file_path, None, aliases)
     qual = cls_id.rsplit(":", 2)[1]
     for defn, decorators in members:
         own_id = _nested_node(defn, qual, file_path, graph, NodeKind.METHOD)
-        _walk_nested_header(defn, decorators, out, cls_id, file_path, None, closure.aliases, own_id)
+        _walk_nested_header(defn, decorators, out, cls_id, file_path, None, aliases, own_id)
     _apply_closure(out[start:], closure)
     for defn, _ in members:
         nid = _nested_node(defn, qual, file_path, graph, NodeKind.METHOD)
@@ -1188,7 +1206,7 @@ def _nested_node(
 
 def _walk_nested_header(
     defn: Any, decorators: list[Any], out: list[RawCall], caller_id: str, file_path: str,
-    enclosing_class_id: str | None, aliases: dict[str, tuple[SyntaxNode, ...]], own_id: str | None,
+    enclosing_class_id: str | None, aliases: dict[str, _Alias], own_id: str | None,
 ) -> None:
     """A nested def's or class's decorators and header run when the enclosing scope reaches the statement: they are its
     calls."""
@@ -1199,7 +1217,7 @@ def _walk_nested_header(
 
 def _walk_header(
     defn: SyntaxNode, out: list[RawCall], caller_id: str, file_path: str, enclosing_class_id: str | None,
-    aliases: dict[str, tuple[SyntaxNode, ...]], own_id: str | None,
+    aliases: dict[str, _Alias], own_id: str | None,
 ) -> None:
     """The calls in a def's default values and annotations (``Annotated[int, Query()]``), or among a class's bases: made by
     ``caller_id``, which runs the statement, for the def or class ``own_id``. A function that is only named there is
@@ -1225,7 +1243,7 @@ def _names_in_type(annotation: SyntaxNode) -> list[tuple[str, tuple[tuple[str, s
     while stack:
         node, unless = stack.pop()
         if node.type in ("identifier", "attribute", "string"):
-            found[_node_text(node).strip("'\""), unless] = None
+            found[name_text(node).strip("'\""), unless] = None
         elif node.type in ("generic_type", "subscript"):
             head, *arguments = node.named_children
             if head.type in ("identifier", "attribute"):
@@ -1234,7 +1252,7 @@ def _names_in_type(annotation: SyntaxNode) -> list[tuple[str, tuple[tuple[str, s
                 arguments = arguments[0].named_children
             for number, argument in enumerate(arguments):
                 special = ("Annotated", "Literal") if number else ("Literal",)
-                stack.append((argument, (*unless, *((name, _node_text(head)) for name in special))))
+                stack.append((argument, (*unless, *((name, name_text(head)) for name in special))))
         elif node.type != "call":
             stack.extend((child, unless) for child in node.named_children)
     return [(name, unless) for name, unless in found if all(part.isidentifier() for part in name.split("."))]
@@ -1273,7 +1291,7 @@ def _header_parts(defn: SyntaxNode) -> Iterator[tuple[SyntaxNode, bool]]:
 def _postpones_annotations(module: SyntaxNode) -> bool:
     """Whether a file has ``from __future__ import annotations``, which leaves its annotations unevaluated."""
     futures = (c for c in module.named_children if c.type == "future_import_statement")
-    return any(_node_text(n.child_by_field_name("name") or n) == "annotations" for f in futures for n in f.named_children)
+    return any(name_text(n.child_by_field_name("name") or n) == "annotations" for f in futures for n in f.named_children)
 
 
 def _bound_by(statement: SyntaxNode) -> set[str]:
@@ -1283,7 +1301,7 @@ def _bound_by(statement: SyntaxNode) -> set[str]:
         inner = inner.named_children[0]
     field = {"function_definition": "name", "class_definition": "name", "assignment": "left"}.get(inner.type) if inner is not None else None
     name = inner.child_by_field_name(field) if inner is not None and field is not None else None
-    return {_node_text(name)} if name is not None and name.type == "identifier" else set()
+    return {name_text(name)} if name is not None and name.type == "identifier" else set()
 
 
 def _apply_closure(raws: list[RawCall], closure: _Closure) -> None:
@@ -1311,11 +1329,11 @@ def _own_object(method: Any) -> str:
     around = method.parent
     decorators = [d for d in around.named_children if d.type == "decorator"] if around is not None and around.type == "decorated_definition" else []
     for written in (d.named_children[0] for d in decorators):
-        if written.type != "identifier" or _node_text(written) not in ("property", "classmethod"):
+        if written.type != "identifier" or name_text(written) not in ("property", "classmethod"):
             return ""
-        if not _is_builtin(_module_of(around), _node_text(written)):
+        if not _is_builtin(_module_of(around), name_text(written)):
             return ""
-    return name if _bound_once_in_class(method, _node_text(method.child_by_field_name("name"))) else ""
+    return name if _bound_once_in_class(method, name_text(method.child_by_field_name("name"))) else ""
 
 
 def _module_of(node: Any) -> Any:
@@ -1339,10 +1357,6 @@ def _only_read(node: Any) -> bool:
     return part is None or (part != "" and parent.child_by_field_name(part) == node)
 
 
-def _node_text(node: Any) -> str:
-    return node.text.decode("utf-8", errors="replace")
-
-
 def _bound_once_in_class(method: Any, name: str) -> bool:
     body = method.parent
     while body is not None and body.type != "class_definition":
@@ -1359,7 +1373,7 @@ def _held_in_class(body: Any) -> frozenset[str]:
     while todo:
         node = todo.pop()
         if node.type == "identifier":
-            names.add(_node_text(node))
+            names.add(name_text(node))
         elif node.type in ("function_definition", "lambda"):  # what it does runs in a scope of its own
             params = node.child_by_field_name("parameters")
             todo += [v for p in (params.named_children if params is not None else ()) if (v := p.child_by_field_name("value")) is not None]
@@ -1404,7 +1418,7 @@ def _walk_scope_calls(
     source_node_id: str,
     file_path: str,
     enclosing_class_id: str | None,
-    aliases: dict[str, Any] | None,
+    aliases: dict[str, _Alias] | None,
     nested: list[tuple[Any, list[Any]]],
     comps: list[tuple[Any, int, int]],
 ) -> None:
@@ -1494,12 +1508,12 @@ def _walk_for_calls(
     source_node_id: str,
     file_path: str,
     enclosing_class_id: str | None,
-    aliases: dict[str, Any] | None = None,
+    aliases: dict[str, _Alias] | None = None,
     descend: bool = True,
 ) -> None:
     """Walk the AST to find call nodes in a function/method body (``descend=False``: this node only).
 
-    *aliases* maps a local name to the expressions it may be bound to
+    *aliases* maps a local name to its bindings
     (``get_style = console.get_style``); a bare call to that name is parsed as
     the call of each. An explicit stack, not recursion (see ``_walk_scope_statement``), in the same pre-order.
     """
@@ -1568,7 +1582,7 @@ def _path_in(string: Any) -> str | None:
     parts = string.named_children
     if len(parts) != 3 or parts[1].type != "string_content" or parts[1].named_child_count:
         return None
-    text = _node_text(parts[1])
+    text = name_text(parts[1])
     parts = text.replace(":", ".", 1).split(".")
     return text if all(part.isidentifier() for part in parts) else None
 
@@ -1579,7 +1593,7 @@ def _told(string: Any) -> str | None:
     call = holder.parent if holder is not None and holder.type == "argument_list" else None
     function = call.child_by_field_name("function") if call is not None and call.type == "call" else None
     owner = function.child_by_field_name("object") if function is not None and function.type == "attribute" else None
-    return _node_text(owner) if owner is not None and owner.type == "identifier" else None
+    return name_text(owner) if owner is not None and owner.type == "identifier" else None
 
 
 _STORES = {"assignment": "left", "for_statement": "left", "for_in_clause": "left", "as_pattern": "alias"}
@@ -1636,7 +1650,7 @@ def _decorator_result_hint(expr: Any | None) -> tuple[str, str] | None:
     if expr.type == "call":
         inner = _chain_value_hint(expr)
         return ("applied", _pack(inner)) if inner is not None else None
-    name = expr.text.decode("utf-8", errors="replace")
+    name = name_text(expr)
     if expr.type == "identifier":
         return ("constructor", name)
     obj = expr.child_by_field_name("object") if expr.type == "attribute" else None
@@ -1658,21 +1672,44 @@ def _value_alternatives(value: Any | None) -> list[Any]:
     return [v for branch in branches for v in _value_alternatives(branch)]
 
 
-def _returned_values(func: Any) -> list[Any] | None:
+def _returned_values(func: Any, *, yields: bool = False) -> list[Any] | None:
     """The values a def's own ``return`` statements give (each branch of ``a if c else b``; ``return`` and ``None``
-    aside, as ``x = None`` is). None for a generator: calling it gives no returned value."""
+    aside, as ``x = None`` is). None for a generator: calling it gives no returned value. ``yields``: what it yields counts as
+    returned, as pytest takes it from a fixture."""
     values: list[Any] = []
     stack = [func.child_by_field_name("body")]
     while stack:
         node = stack.pop()
         if node is None or node.type in _SCOPE_NODES:
             continue
-        if node.type == "yield":
+        if node.type == "yield" and not yields:
             return None
-        if node.type == "return_statement" and node.named_children:
+        if node.type in ("return_statement", "yield") and node.named_children:
             values.extend(_value_alternatives(node.named_children[0]))
         stack.extend(node.named_children)
     return values
+
+
+def _given_by_pytest(func: Any, node: Node | None) -> dict[str, tuple[str, str]]:
+    """The hints of the parameters without a type and a default that a test or a fixture has: what the fixture of that name gives. Whether it
+    is one, and pytest looks for that name, is asked when a call needs it (``Fixtures.given``)."""
+    if node is None or not may_ask(node):
+        return {}
+    params = func.child_by_field_name("parameters")
+    names = [p.text.decode("utf-8", errors="replace") for p in params.named_children if p.type == "identifier"] if params is not None else []
+    is_bound = _in_class_body(func) and "@staticmethod" not in (node.decorators or ())  # the first is its own object
+    return {name: ("fixture", f"{name}|{node.id}") for name in names[is_bound:]}
+
+
+def _yields(func: Any | None) -> bool:
+    """Whether a function is a generator."""
+    stack = [func.child_by_field_name("body")] if func is not None else []
+    while stack:
+        node = stack.pop()
+        if node is not None and node.type == "yield":
+            return True
+        stack.extend(node.named_children if node is not None and node.type not in _SCOPE_NODES else ())
+    return False
 
 
 def _returned_hint(value: Any, scope: dict[str, tuple[str, str]]) -> tuple[str, str] | None:
@@ -1794,7 +1831,7 @@ def _bound_inside(comp: Any) -> frozenset[str]:
     """The names a comprehension's ``for`` clauses or a lambda's parameters bind."""
     if comp.type == "lambda":
         return frozenset(_param_names(comp.child_by_field_name("parameters")))
-    return frozenset(_node_text(n) for c in comp.named_children if c.type == "for_in_clause" for n, _ in _loop_bindings(c))
+    return frozenset(name_text(n) for c in comp.named_children if c.type == "for_in_clause" for n, _ in _loop_bindings(c))
 
 
 def _comprehension_scope(
@@ -2017,8 +2054,7 @@ def _collect_receiver_hints(
     declared: dict[str, tuple[str, str]] = {}
     seen: dict[str, set[tuple[str, str] | None]] = {}
 
-    def text(n: Any) -> str:
-        return n.text.decode("utf-8", errors="replace")
+    text = name_text
 
     def annotated(n: Any, *, inside: bool = True) -> tuple[str, str]:
         return "annotation", text(n) if scope is None else names_in_full(scope[0], text(n), scope[1], inside=inside)
@@ -2489,16 +2525,28 @@ class _ClassResolver:
     def typing_name(self, file_path: str, written: str) -> str | None:
         """The name in ``typing``, ``typing_extensions`` or ``collections.abc`` that ``written`` (``Literal``, ``t.Literal``) is by the
         file's imports."""
+        return next((name for module, name in self.imported_as(file_path, written) if module in _TYPING and "." not in name), None)
+
+    def imported_as(self, file_path: str, written: str) -> Iterator[tuple[str, str]]:
+        """Which name of which module outside ``written`` is by the file's imports: (``functools``, ``wraps``) for ``ft.wraps``; more
+        than one where a star import may bind it, too."""
         node = self.graph.get_node(_file_id(file_path))
-        head, _, name = written.rpartition(".")
+        root, _, rest = written.partition(".")
         for imp in ((node.metadata or {}).get("py_imports") if node is not None else None) or ():
-            if imp.get("dot_count") or imp.get("module_path") not in _TYPING:
+            module = imp.get("module_path") or ""
+            if imp.get("dot_count"):
                 continue
-            if head and imp.get("style") == "import" and head in _bound_by_record(imp):
-                return name
-            if not head and imp.get("style") != "import" and (original := name if imp.get("is_star") else _imported_name(imp, name)):
-                return original
-        return None
+            if imp.get("is_star"):
+                yield module, written
+            elif imp.get("style") != "import":
+                if (original := _imported_name(imp, root)) is not None:
+                    yield module, f"{original}.{rest}" if rest else original
+            elif rest and root in _bound_by_record(imp):
+                plain = root == module.partition(".")[0]
+                if not plain:
+                    yield module, rest
+                elif written.startswith(f"{module}."):
+                    yield module, written.removeprefix(f"{module}.")
 
     def _uses_of_alias(self, file_path: str, name: str) -> list[RawCall]:
         if self.repo_path is None or (self.imports.get((file_path, name)) or "").endswith(f":{NodeKind.CLASS}"):
@@ -2612,7 +2660,7 @@ class _ClassResolver:
         """The repository file an import of ``module_path`` in ``file_path`` resolved to (its module File edge)."""
         if self._imports_by_file is None:
             self._imports_by_file = {}
-            for edge in self.graph.get_edges(edge_type=EdgeType.IMPORTS):
+            for edge in import_edges(self.graph):
                 self._imports_by_file.setdefault(edge.source_id.rsplit(":", 2)[0], []).append(edge)
         for edge in self._imports_by_file.get(file_path, ()):
             if (edge.metadata or {}).get("import_path") == module_path and edge.target_id.endswith(f":{NodeKind.FILE}"):
@@ -2681,6 +2729,9 @@ class _ClassResolver:
         again = functools.partial(self.exact, file_path=file_path, ctx_class=ctx_class, scope=scope, depth=depth + 1, own=own)
         if how in ("classref", "local_class"):
             return _SURELY
+        if how == "fixture":
+            fixture = self._fixture(hint)
+            return self._returns_exactly(fixture, self._class_around(fixture), None) if fixture is not None else None
         if how in ("name", "constructor") and text in ("self", "cls"):
             return own
         if how == "one_of":
@@ -2726,6 +2777,30 @@ class _ClassResolver:
         if not hints:
             return own if "@classmethod" in (fn.decorators or []) else None
         return _all_exact(self.exact(h, fn.file_path, owner, scope, depth=1, own=own) if h else None for h in hints)
+
+    def _fixture_rule(self, hint: tuple[str, str], *_: Any) -> str | None:
+        """``fixture`` ``<name>|<function>``: the class of what the fixture that pytest finds for the function gives."""
+        fixture = self._fixture(hint)
+        if fixture is None:
+            return None
+        ret, owner = self._return_type(fixture), self._class_around(fixture)
+        given = _element_type(ret) if ret and _yields(self._defs(fixture.file_path).get(fixture.start_line or 0)) else None
+        return self.class_ref(given, fixture.file_path) if given else self._returns(fixture, owner)
+
+    def _fixture(self, hint: tuple[str, str]) -> Node | None:
+        name, _, asking = hint[1].partition("|")
+        node = self.graph.get_node(asking)
+        if node is None:
+            return None
+        return self.fixtures.given(node, name, self._lineage, lambda path, there: self.imports.get((path, there)) or self.star_member(path, there), self._note)
+
+    def _class_around(self, method: Node) -> str | None:
+        around = f"{method.id.rsplit(':', 1)[0].rpartition('.')[0]}:{NodeKind.CLASS}"
+        return around if method.kind == NodeKind.METHOD and self.graph.get_node(around) is not None else None
+
+    @functools.cached_property
+    def fixtures(self) -> Fixtures:
+        return Fixtures(self.graph, self._source)
 
     def _annotation_rule(self, hint: tuple[str, str], file_path: str, ctx_class: str | None, *_: Any) -> str | None:
         """``x: T``: T, the enclosing class for ``Self``."""
@@ -3188,10 +3263,11 @@ class _ClassResolver:
         if fn.id.rsplit(":", 2)[1].count(".") > (fn.kind == NodeKind.METHOD):
             return [], {}
         func = self._defs(fn.file_path).get(fn.start_line) if fn.start_line is not None else None
-        values = _returned_values(func) if func is not None else None
+        values = _returned_values(func, yields=self.fixtures.is_one(fn)) if func is not None else None
         if not values:
             return [], {}
         scope = _collect_receiver_hints(func, outer=self._module_hints(fn.file_path), scope=(self.graph, fn))
+        scope = _given_by_pytest(func, fn) | scope
         return [_returned_hint(value, scope) for value in values], scope
 
     def _defs(self, file_path: str) -> dict[int, Any]:
@@ -3483,6 +3559,7 @@ class _ClassResolver:
 
     _HINT_RULES: ClassVar[dict[str, Callable[..., str | None]]] = {
         "annotation": _annotation_rule,
+        "fixture": _fixture_rule,
         "classref": _classref_rule,
         "local_class": _local_class_rule,
         "constructor": _call_rule,
@@ -3497,14 +3574,19 @@ class _ClassResolver:
     }
 
 
-#: What _collect_local_bindings reads, and where it stops: nested scopes, and imports (read whole).
+#: What binds a name in the scope it stands in (Python reference, 4.2.1), but for parameters, and where the search stops: nested
+#: scopes, and imports (read whole).
 _LOCAL_BINDING_TYPES = (
     "function_definition", "class_definition", "assignment", "augmented_assignment", "for_statement", "as_pattern",
     "named_expression", "global_statement", "nonlocal_statement", "import_statement", "import_from_statement",
+    "delete_statement", "type_alias_statement", "case_clause",
 )
 _LOCAL_BINDING_FENCES = _COMPREHENSIONS | {
     "function_definition", "class_definition", "lambda", "import_statement", "import_from_statement",
 }
+_TARGETS = _TARGET_GROUPS | {"tuple", "list", "list_splat"}  # after ``as`` and ``del`` the parser takes targets for values
+_IMPORTS = ("import_statement", "import_from_statement")
+_DECLARATIONS = ("global_statement", "nonlocal_statement")
 
 
 def _collect_local_bindings(func_node: Any, found: list[Any] | None = None) -> tuple[frozenset[str], frozenset[str]]:
@@ -3512,9 +3594,7 @@ def _collect_local_bindings(func_node: Any, found: list[Any] | None = None) -> t
 
     Python makes a name bound anywhere in a function body local to the whole body
     (unless declared ``global``/``nonlocal``), so a bare call to it can never mean a
-    module-level symbol. Bindings: parameters, assignment/loop/``with``/``except``
-    targets, walrus names, nested ``def``/``class``, and imports. Nested scopes
-    and comprehensions are not entered.
+    module-level symbol. Bindings: parameters and what ``_LOCAL_BINDING_TYPES`` names. Nested scopes are not entered.
     """
     names, imports, declared = _body_bindings(func_node.child_by_field_name("body"), found)
     names.update(_param_names(func_node.child_by_field_name("parameters")))
@@ -3526,80 +3606,132 @@ def _body_bindings(body: Any | None, found: list[Any] | None) -> tuple[set[str],
     names: set[str] = set()
     imports: set[str] = set()
     declared: set[str] = set()
-
-    def text(n: Any) -> str:
-        return n.text.decode("utf-8", errors="replace")
-
-    def bind_target(n: Any | None) -> None:
-        if n is None:
-            return
-        if n.type == "identifier":
-            names.add(text(n))
-        elif n.type in _TARGET_GROUPS:
-            for c in n.named_children:
-                bind_target(c)
-
-    for child in _own_nodes(body, _LOCAL_BINDING_TYPES, _LOCAL_BINDING_FENCES, found) if body is not None else ():
-        t = child.type
-        if t in ("function_definition", "class_definition"):
-            name = child.child_by_field_name("name")
-            if name is not None:
-                names.add(text(name))
-        elif t in ("assignment", "augmented_assignment", "for_statement"):
-            bind_target(child.child_by_field_name("left"))
-        elif t == "as_pattern":
-            bind_target(child.child_by_field_name("alias"))
-        elif t == "named_expression":
-            bind_target(child.child_by_field_name("name"))
-        elif t in ("global_statement", "nonlocal_statement"):
-            declared.update(text(c) for c in child.named_children if c.type == "identifier")
-        else:  # an import
-            for n in child.children_by_field_name("name"):
-                if n.type == "aliased_import":
-                    alias = n.child_by_field_name("alias")
-                    if alias is not None:
-                        imports.add(text(alias))
-                elif t == "import_statement":
-                    imports.add(text(n).split(".", 1)[0])
-                else:
-                    imports.add(text(n))
+    for node in _binding_nodes(body, found) if body is not None else ():
+        (imports if node.type in _IMPORTS else declared if node.type in _DECLARATIONS else names).update(_names_bound_by(node))
     return names, imports, declared
+
+
+def _binding_nodes(body: Any, found: list[Any] | None) -> list[Any]:
+    """The nodes that bind a name in the scope of *body*. ``:=`` in a comprehension binds outside it, and so does one in the head of a
+    function or a class inside: default values and bases are read where it stands."""
+    own = _own_nodes(body, _LOCAL_BINDING_TYPES, _LOCAL_BINDING_FENCES, found)
+    walrus = found if found is not None else _scope_nodes(body, ("named_expression",))
+    return [n for n in own if n.type != "named_expression"] + [n for n in walrus if n.type == "named_expression" and _runs_in(n, body)]
+
+
+def _runs_in(node: Any, body: Any) -> bool:
+    """Whether *node* runs in the scope of *body*, and not in the body of a function or a class inside."""
+    while (parent := node.parent) is not None and node.id != body.id:
+        if parent.type in _SCOPE_NODES and parent.id != body.id:
+            inner = parent.child_by_field_name("body")
+            if inner is not None and inner.id == node.id:
+                return False
+        node = parent
+    return True
+
+
+def _names_bound_by(node: Any) -> set[str]:
+    """The names that a node of ``_LOCAL_BINDING_TYPES`` binds; those that a declaration names."""
+    kind = node.type
+    if kind in _IMPORTS:
+        named = [n.child_by_field_name("alias") or n for n in node.children_by_field_name("name")]
+        return {name_text(n).split(".", 1)[0] for n in named}
+    if kind == "case_clause":
+        return {name_text(n) for pattern in node.children if pattern.type == "case_pattern" for n in _captures(pattern)}
+    if kind in _DECLARATIONS or kind == "delete_statement":
+        targets = node.named_children
+    elif kind == "type_alias_statement":
+        targets = _scope_nodes(node.child_by_field_name("left"), ("identifier",))[:1]
+    else:
+        targets = [node.child_by_field_name(at) for at in ("left", "name", "alias")]
+    names: set[str] = set()
+    while targets:
+        target = targets.pop()
+        if target is not None and target.type == "identifier":
+            names.add(name_text(target))
+        elif target is not None and target.type in _TARGETS:
+            targets.extend(target.named_children)
+    return names
+
+
+def _captures(pattern: Any) -> Iterator[Any]:
+    """The names a pattern of ``case`` binds: ``x``, ``*x``, ``**x``, ``K(a=x)`` and ``... as x``, not the class ``K`` or a value ``a.b``."""
+    for node in _scope_nodes(pattern, ("dotted_name", "splat_pattern", "as_pattern")):
+        last = node.named_children[-1] if node.named_children else None  # ``*_`` has none
+        if last is not None and last.type == "identifier" and (
+            node.type != "dotted_name" or (len(node.named_children) == 1 and node.parent.type in ("case_pattern", "keyword_pattern"))
+        ):
+            yield last
 
 
 def _alias_calls(
     node: Any,
-    aliases: dict[str, tuple[Any, ...]] | None,
+    aliases: dict[str, _Alias] | None,
     source_node_id: str,
     file_path: str,
     enclosing_class_id: str | None,
 ) -> list[RawCall]:
-    """The calls ``name(...)`` makes through a local alias of ``name``: one per expression it may be bound to."""
+    """The calls ``name(...)`` makes through a local alias of ``name``: one per expression it may be bound to. None where it holds
+    something else for certain, or is another variable: then it is a call by its name, as any other."""
     func = node.child_by_field_name("function")
     if not aliases or func is None or func.type != "identifier":
         return []
     name = func.text.decode("utf-8", errors="replace")
     raws = []
-    for target in aliases.get(name, ()):
+    values, certain = aliases[name].held_at(node) if name in aliases else ([], True)
+    if values and not certain and (own := _parse_call_node(node, source_node_id, file_path, enclosing_class_id)) is not None:
+        own.one_of = True  # a ``def`` or an import of that name, if it has one
+        raws.append(own)
+    for target in values:
         raw = _parse_callee(
             target, node.start_point[0] + 1, _count_call_args(node), source_node_id, file_path, enclosing_class_id
         )
         if raw is not None:
-            raw.via_alias = name
+            raw.via_alias, raw.one_of = name, not certain
             raw.written = (func.start_point[0] + 1, func.start_point[1])
             raws.append(raw)
     return raws
 
 
-def _alias_value(assignment: Any) -> Any:
-    """What ``name = <value>`` binds when a call ``name(...)`` can be read as a call of it: a plain name
-    (``_len = cell_len``) or an attribute of a name or of ``self.<attr>`` (``combine = Style.combine``). None for
-    anything else (a call, ``+=``)."""
-    right = assignment.child_by_field_name("right")
-    if assignment.type != "assignment" or right is None:
+def _given_to(node: Any, name: str) -> Any:
+    """The expression that an assignment or ``:=`` gives to *name*; None where no single one stands there (``a, b = pair``)."""
+    if node.type == "named_expression":
+        around = node.parent
+        # the parser reads ``run := a if c else b`` as ``(run := a) if c else b``, which has the brackets around it where it is meant
+        if around is not None and around.type == "conditional_expression" and around.start_byte == node.start_byte:
+            return around
+        return node.child_by_field_name("value")
+    if node.type != "assignment":
         return None
-    if right.type == "attribute" and _is_alias_head(right.child_by_field_name("object")):
+    left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+    if left is None or right is None or left.type == "identifier":
         return right
-    return right if right.type == "identifier" else None
+    if right.type not in ("expression_list", "tuple", "list"):
+        return None
+    targets, values = ([c for c in side.named_children if c.type != "comment"] for side in (left, right))
+    if len(targets) != len(values) or any(c.type in ("list_splat_pattern", "list_splat") for c in (*targets, *values)):
+        return None
+    return next((value for target, value in zip(targets, values, strict=True) if target.type == "identifier" and name_text(target) == name), None)
+
+
+def _can_be(expression: Any) -> tuple[list[Any], bool]:
+    """The plain names (``_len = cell_len``) and attributes of a name or of ``self.<attr>`` (``combine = Style.combine``) whose value an
+    *expression* can be, and whether it surely is the one: a call ``name(...)`` can be read as a call of them. None for a call, say."""
+    if expression is None:
+        return [], False
+    kind = expression.type
+    if kind == "identifier" or (kind == "attribute" and _is_alias_head(expression.child_by_field_name("object"))):
+        return [expression], True
+    if kind in ("named_expression", "assignment"):
+        return _can_be(expression.child_by_field_name("value" if kind == "named_expression" else "right"))
+    parts = [c for c in expression.named_children if c.type != "comment"]
+    if kind == "parenthesized_expression" and len(parts) == 1:
+        return _can_be(parts[0])
+    if kind == "conditional_expression" and len(parts) == 3:  # value if condition else value
+        parts = [parts[0], parts[2]]
+    elif kind != "boolean_operator":
+        parts = []
+    return [value for part in parts for value in _can_be(part)[0]], False
 
 
 def _is_alias_head(obj: Any) -> bool:
@@ -3610,40 +3742,134 @@ def _is_alias_head(obj: Any) -> bool:
     return inner is not None and inner.type == "identifier" and inner.text == b"self"
 
 
-_BINDINGS = ("assignment", "augmented_assignment", "for_statement", "with_item", "named_expression")
 #: Every node type _collect_local_bindings, _collect_receiver_hints and _collect_local_aliases read, and the scopes they
 #: stay out of: one query of a def's body serves the three.
-_SCOPE_READS = tuple(dict.fromkeys(_LOCAL_BINDING_TYPES + _HINT_TYPES + _BINDINGS + tuple(sorted(_HINT_FENCES))))
+_SCOPE_READS = tuple(dict.fromkeys(_LOCAL_BINDING_TYPES + _HINT_TYPES + tuple(sorted(_HINT_FENCES))))
 
 
-def _bound_name(node: Any) -> str | None:
-    """The plain name a binding (one of ``_BINDINGS``) binds: ``x = ...``, ``x += ...``, ``for x in ...``,
-    ``with ... as x``, ``x := ...``."""
-    target = node.child_by_field_name("left") or node.child_by_field_name("name")
-    return target.text.decode("utf-8", errors="replace") if target is not None and target.type == "identifier" else None
+class _Binding(NamedTuple):
+    """One place that binds a name. ``values``: the plain names and attributes that it can hold from there on (``_can_be``)."""
+
+    at: int
+    block: tuple[int, int]  # the span of the block it stands in
+    values: tuple[Any, ...] = ()
+    sure: bool = False  # it holds the one value, and nothing else
+    always: bool = True  # whoever passes the statement has it
 
 
-def _collect_local_aliases(body: Any, found: list[Any] | None = None) -> dict[str, tuple[Any, ...]]:
-    """Find the names a function body binds to a plain name or attribute (see ``_alias_value``): a call ``name(...)``
-    is then the call the bound expression names, for each expression that can reach it.
+@dataclass(frozen=True)
+class _Alias:
+    """A local name that is given a plain name or attribute, and all that binds it, in source order. ``shared``: it is declared
+    ``global`` or ``nonlocal``, here or in a function inside: others bind it, too."""
 
-    A binding replaces the earlier ones of its own block (``f = a`` then ``f = b``: b), not those of an enclosing
-    block (``f = a`` then ``if c: f = b``: a or b). Any other binding of the name (a call, ``+=``, a ``for`` or
-    ``with`` target, ``:=``) makes it no alias. Nested functions and classes are their own scopes. An alias of a
-    parameter or another local value becomes a bare call of that local, which resolution never matches by name.
+    name: str
+    bindings: tuple[_Binding, ...]
+    shared: bool
+
+    def held_at(self, node: Any) -> tuple[list[Any], bool]:
+        """The plain values the name can hold where *node* stands, each once, and whether that is certain. It is, where a binding is
+        the nearest statement above with one: who comes there has passed it. Whatever this does not prove is every value, as possible."""
+        if self._is_another(node):
+            return [], True
+        one = None if self.shared else self._bound_above(node)
+        if one is not None:
+            values = {name_text(value): value for value in one.values}
+            if self.name not in values:
+                return list(values.values()), one.sure or not values
+        values = {name_text(value): value for b in self.bindings for value in b.values}
+        values.pop(self.name, None)  # it hands on what the name held before
+        return list(values.values()), not self.shared and len(values) == 1 and all(b.sure for b in self.bindings)
+
+    def _is_another(self, node: Any) -> bool:
+        """A comprehension or a lambda around *node* binds the name itself. A comprehension reads its first iterable before that, and a
+        lambda its default values."""
+        while (parent := node.parent) is not None and parent.type != "function_definition":
+            if parent.type in _INNER_SCOPES and self.name in _bound_inside(parent):
+                first = next((c for c in parent.named_children if c.type == "for_in_clause"), None)
+                if node.type != "lambda_parameters" and (first is None or node.id != first.id):
+                    return True
+            node = parent
+        return False
+
+    def _bound_above(self, node: Any) -> _Binding | None:
+        nested = False  # the call is in a block of the statement, not in its first line
+        while (parent := node.parent) is not None:
+            if parent.type in _RUN_LATER and node.type != "lambda_parameters" and (parent.type != "function_definition" or node.type == "block"):
+                return None
+            if parent.type != "block":
+                node, nested = parent, nested or node.type == "block" or parent.type in _BLOCK_FIRST
+                continue
+            span = parent.start_byte, parent.end_byte
+            inside = [b for b in self.bindings if node.start_byte < b.at < node.end_byte]
+            if any(nested or b.block == span for b in inside):
+                return None
+            above = [b for b in self.bindings if span[0] <= b.block[0] and b.block[1] <= span[1] and b.at < node.start_byte]
+            if above:  # the last one, unless it is only somewhere inside a statement
+                return above[-1] if above[-1].always and above[-1].block == span else None
+            node, nested = parent, True
+        return None
+
+
+#: What runs later than what stands around it: the block of a function, a lambda but its parameters, a generator.
+_RUN_LATER = frozenset({"function_definition", "lambda", "generator_expression"})
+#: What reads something after one of its blocks: ``while`` its condition, ``try`` what stands behind ``except``.
+_BLOCK_FIRST = frozenset({"while_statement", "try_statement"})
+
+
+def _collect_local_aliases(func_node: Any, found: list[Any]) -> dict[str, _Alias]:
+    """The names a function binds to a plain name or attribute (see ``_alias_value``): a call ``name(...)`` is then the call the
+    bound expression names (``_Alias.held_at``). *found*: ``_scope_nodes(body, _SCOPE_READS)``.
+
+    Nested functions and classes are their own scopes. An alias of a parameter or another local value becomes a bare call of that
+    local, which resolution never matches by name.
     """
-    bound: dict[str, list[tuple[tuple[int, int], Any]]] = {}  # name -> (its block's span, value)
-    blocked: set[str] = set()
+    body = func_node.child_by_field_name("body")
+    if not any(node.type in ("assignment", "named_expression") for node in found):
+        return {}
+    bound: defaultdict[str, list[_Binding]] = defaultdict(list)
+    for name in _param_names(func_node.child_by_field_name("parameters")):
+        bound[name].append(_on_top_of(body))
+    shared = {name for node in found if node.type == "nonlocal_statement" for name in _names_bound_by(node)}
+    for node in _binding_nodes(body, found):
+        if node.type == "global_statement":
+            shared |= _names_bound_by(node)
+        elif node.type != "nonlocal_statement" and (names := _names_bound_by(node)):
+            for name in names:
+                bound[name] += _places(node, body, name)
+    return {
+        name: _Alias(name, tuple(sorted(places, key=lambda b: b.at)), name in shared)
+        for name, places in bound.items()
+        if any(b.values for b in places)
+    }
 
-    for child in _own_nodes(body, _BINDINGS, _SCOPE_NODES, found):
-        name = _bound_name(child)
-        value = _alias_value(child) if name is not None else None
-        if name is not None and value is None:
-            blocked.add(name)
-        elif name is not None:
-            block = _enclosing_block(child, body)
-            bound[name] = [(b, v) for b, v in bound.get(name, []) if b != block] + [(block, value)]
-    return {name: tuple(v for _, v in values) for name, values in bound.items() if name not in blocked}
+
+def _aliases_in_class(body: Any, aliases: dict[str, _Alias]) -> dict[str, _Alias]:
+    """Those that the *body* of a class in the function reads: not a name that it binds itself."""
+    if not aliases or body is None:
+        return aliases
+    names, imports, _ = _body_bindings(body, None)
+    return {name: alias for name, alias in aliases.items() if name not in names | imports}
+
+
+def _on_top_of(block: Any) -> _Binding:
+    """What a parameter, the target of a ``for`` or the name behind ``as`` is: bound where the block begins."""
+    return _Binding(block.start_byte - 1, (block.start_byte, block.end_byte))
+
+
+def _places(node: Any, body: Any, name: str) -> list[_Binding]:
+    """Where a node of ``_LOCAL_BINDING_TYPES`` binds *name*, and to what. A declaration without a value (``x: int``) does not."""
+    kind = node.type
+    if kind == "assignment" and node.child_by_field_name("right") is None:
+        return []
+    values, sure = _can_be(_given_to(node, name))
+    here = _Binding(node.start_byte, _enclosing_block(node, body), tuple(values), sure, always=kind != "named_expression")
+    head = node
+    while kind == "as_pattern" and head.type not in ("with_statement", "except_clause"):
+        head = head.parent
+    if head.type not in ("with_statement", "except_clause", "for_statement", "case_clause"):
+        return [here]
+    on_top = [_on_top_of(c) for c in head.children if c.type == "block"][:1]  # the first: a ``for`` has none behind ``else``
+    return [here, *on_top] if head.type == "with_statement" else on_top
 
 
 def _enclosing_block(node: Any, body: Any) -> tuple[int, int]:
@@ -3765,7 +3991,7 @@ def _except_guard(clause: Any, child: Any, expr: bytes) -> tuple[str, str] | Non
     if pattern is None or alias is None or not alias.named_children or alias.named_children[0].text != expr:
         return None
     value = pattern.named_children[0]
-    return ("annotation", value.text.decode("utf-8", errors="replace")) if value.type in ("identifier", "attribute") else _NO_TYPE
+    return ("annotation", name_text(value)) if value.type in ("identifier", "attribute") else _NO_TYPE
 
 
 def _branch_guard(stmt: Any, child: Any, expr: bytes) -> tuple[str, str] | None:
@@ -3860,7 +4086,7 @@ def _isinstance_class(cond: Any | None, expr: bytes) -> str | None:
     subject, cls = args.named_children
     if subject.text != expr or cls.type not in ("identifier", "attribute"):
         return None
-    return cls.text.decode("utf-8", errors="replace")
+    return name_text(cls)
 
 
 def _rebinds(block: Any, expr: bytes) -> bool:
@@ -3892,7 +4118,7 @@ def _parse_callee(
     name = func_node.child_by_field_name("attribute") if func_node.type == "attribute" else func_node
     if raw is None and func_node.type == "attribute" and name is not None:
         raw = RawCall(
-            caller_node_id=source_node_id, caller_file=file_path, call_name=_node_text(name), call_line=call_line, call_type="attribute",
+            caller_node_id=source_node_id, caller_file=file_path, call_name=name_text(name), call_line=call_line, call_type="attribute",
             arg_count=arg_count, receiver="<expr>", attr_chain=None, enclosing_class_id=enclosing_class_id, unread=True,
         )
     if raw is not None and name is not None:

@@ -17,7 +17,7 @@ from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline.parse_cache import cached_parse
-from pipeline.py_declared_types import class_attr_types, return_annotation, scope_statements
+from pipeline.py_declared_types import class_attr_types, name_text, return_annotation, scope_statements
 from pipeline.py_recover import Gap, recovered
 from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
@@ -588,7 +588,7 @@ def _extract_base_classes(cls_node: Any) -> list[str]:
     superclasses = cls_node.child_by_field_name("superclasses")
     if not superclasses:
         return []
-    return [c.text.decode("utf-8", errors="replace") for c in superclasses.named_children]
+    return [name_text(c) for c in superclasses.named_children]
 
 
 def _extract_class_metadata(

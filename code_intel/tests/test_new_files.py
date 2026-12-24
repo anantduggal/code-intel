@@ -56,7 +56,7 @@ def test_another_repository_in_the_folder_is_left_out(repo: Repo, tmp_path: Path
     assert _files(tmp_path / "out" / "graph.db") == {"shop/cart.py"}
 
 
-@pytest.mark.parametrize("state", [".code-intel", "out/of/mine"])
+@pytest.mark.parametrize("state", [".code-intel", "out/of/mine", "notes.code-intel"])
 def test_the_graph_does_not_read_itself(repo: Repo, state: str) -> None:
     """Nobody has told git to ignore the folder."""
     db = repo.path / state / "graph.db"
@@ -65,6 +65,17 @@ def test_the_graph_does_not_read_itself(repo: Repo, state: str) -> None:
         assert _files(db) == {"shop/cart.py"}
     assert "Nothing changed since the last build" in said
     assert repo.git("status", "--porcelain", "--untracked-files=all", "--", ":!*CURRENT", ":!*build.lock", ":!*freshness.jsonl") == ""
+
+
+@pytest.mark.parametrize("folder", ["notes", "notes.code-intel"])
+def test_a_new_file_in_the_folder_that_the_user_named_for_the_graph_is_read(repo: Repo, folder: str) -> None:
+    """Also where the folder's name ends like ours: what lies in it is the user's, but for ``graphs/``."""
+    db = repo.path / folder / "graph.db"
+    build(repo.path, db, incremental=False)
+    repo.write(f"{folder}/late.py", ORDER)
+    for incremental in (True, False):
+        build(repo.path, db, incremental=incremental)
+        assert _files(db) == {"shop/cart.py", f"{folder}/late.py"}
 
 
 def test_an_update_gives_the_graph_of_a_full_build(tmp_path: Path) -> None:

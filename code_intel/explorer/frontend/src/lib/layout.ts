@@ -22,8 +22,9 @@ export function seededPoint(id: string, r: number): [number, number, number] {
   return [r * Math.sin(phi) * Math.cos(theta), r * Math.sin(phi) * Math.sin(theta), r * Math.cos(phi)];
 }
 
+/** Room for n nodes. A handful stands close together, so that the camera comes near enough to read their names. */
 export function targetRadius(n: number): number {
-  return Math.max(120, 60 * Math.cbrt(n));
+  return n < 8 ? 15 * n : 60 * Math.cbrt(n);
 }
 
 export function ticksFor(n: number): number {

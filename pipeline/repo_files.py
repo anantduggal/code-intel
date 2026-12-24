@@ -4,6 +4,9 @@ Such a file decides links or roots without being parsed into the graph, so an up
 appears or goes. Every stage therefore asks for it here. What is noted is the *name* looked for, found or not: a
 ``setup.py`` added later in any folder is then seen, and nothing is stored for the folders that have none.
 
+A folder that no scan lists is noted too: one outside the repository that holds one fixed version of something, such as a
+module that Go has downloaded, by whether it was there, and one of vendored sources by what is in it (:func:`look_in`).
+
 A path that a link or a ".." takes out of the repository is answered as if no file were there, whatever its name, and
 is not opened. The build names it (:func:`refused`).
 """
@@ -26,7 +29,7 @@ from pathlib import Path
 from typing import ParamSpec, TypeVar
 
 from pipeline.file_state import MIXED, UNREAD, FileState, file_state
-from pipeline.scan import Scanner, files_named, leads_out
+from pipeline.scan import Scanner, files_named, leads_out, tracked_files
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -83,6 +86,7 @@ class RepoReads:
     since: int = field(default_factory=time.time_ns)  # when the build began
     late: set[Path] = field(default_factory=set)  # of the files in ``states``, those that changed or came after that
     at_start: Mapping[str, FileState] | None = None  # by graph path, what an update found when it looked for changes
+    folders: dict[str, str] = field(default_factory=dict)  # folder that no scan lists -> its state, see `look_in`
 
     def includes(self, path: str, in_git: bool = True) -> bool:
         return any(notes.asks_whether_exists(path, in_git) for notes in (self.links, self.whole_graph))
@@ -91,16 +95,26 @@ class RepoReads:
         return any(notes.reads(path, in_git) for notes in (self.links, self.whole_graph))
 
     def to_json(self) -> dict[str, dict[str, list[str]]]:
-        return {"links": self.links.to_json(), "whole_graph": self.whole_graph.to_json()}
+        folders: dict[str, list[str]] = {}
+        for folder, state in sorted(self.folders.items()):
+            folders.setdefault(state, []).append(folder)
+        return {"links": self.links.to_json(), "whole_graph": self.whole_graph.to_json(), "folders": folders}
 
     @classmethod
     def from_json(cls, stored: Mapping[str, Mapping[str, Iterable[str]]]) -> RepoReads:
-        return cls(LookedFor.from_json(stored.get("links", {})), LookedFor.from_json(stored.get("whole_graph", {})))
+        folders = {folder: state for state, those in stored.get("folders", {}).items() for folder in those}
+        return cls(LookedFor.from_json(stored.get("links", {})), LookedFor.from_json(stored.get("whole_graph", {})), folders=folders)
+
+    def changed_folder(self) -> str | None:
+        """A folder of ``folders`` that is not in the state noted."""
+        now = ((folder, state, _folder_state(Path(folder), fixed=state == _THERE)) for folder, state in self.folders.items())
+        return next((folder for folder, state, found in now if found != state), None)
 
     def merge(self, other: RepoReads) -> RepoReads:
         """These notes, and what ``other`` looked for."""
         links, whole_graph = self.links.merge(other.links), self.whole_graph.merge(other.whole_graph)
-        return replace(self, links=links, whole_graph=whole_graph, states={**other.states, **self.states})
+        states, folders = {**other.states, **self.states}, {**other.folders, **self.folders}
+        return replace(self, links=links, whole_graph=whole_graph, states=states, folders=folders)
 
 
 _build: ContextVar[RepoReads | None] = ContextVar("repo_reads", default=None)
@@ -150,6 +164,12 @@ def look_for(*names: str, endings: Iterable[str] = ()) -> None:
     notes = _notes()
     notes.names.update(map(folded, names))
     notes.endings.update(endings)
+
+
+def all_files(root: Path) -> list[str]:
+    """The files of the repository at ``root``, from the build's own list; outside a build git is asked for one."""
+    scanner = noted().scanner
+    return scanner.files(root) if scanner is not None else tracked_files(root)
 
 
 def named(root: Path, name: str) -> list[Path]:
@@ -211,6 +231,34 @@ def _is_later_than(moment: int, path: Path) -> bool:
 def look_for_module(path: str) -> None:
     """Note that a stage asks whether ``path`` exists as a folder or with any extension."""
     _notes().modules.add(path)
+
+
+_THERE, _MISSING = "there", "missing"
+
+
+def look_in(folder: Path, *, fixed: bool) -> bool:
+    """Whether a folder that no scan lists is there. ``fixed``: its name says what is in it, as a version does; of any other
+    the content of its files is noted."""
+    folders = noted().folders
+    if str(folder) not in folders:
+        folders[str(folder)] = _folder_state(folder, fixed=fixed)
+    return folders[str(folder)] != _MISSING
+
+
+def _folder_state(folder: Path, *, fixed: bool) -> str:
+    if not folder.is_dir():
+        return _MISSING
+    if fixed:
+        return _THERE
+    held = hashlib.sha256()
+    for file in sorted(folder.iterdir()):
+        if file.is_file():
+            try:
+                text = hashlib.sha256(file.read_bytes()).digest()
+            except OSError:  # not to be read: it says nothing now, and is another state once it can be
+                text = b"unreadable"
+            held.update(file.name.encode() + b"\0" + text)
+    return held.hexdigest()
 
 
 def refused() -> list[Path]:

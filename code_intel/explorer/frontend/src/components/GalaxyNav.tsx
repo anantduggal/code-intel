@@ -1,19 +1,21 @@
 import { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Search, ArrowRight } from "lucide-react";
-import { getRepoColor } from "@/lib/colors";
-import type { CommunitySummary } from "@/lib/types";
+import { colorForLabel, getRepoColor } from "@/lib/colors";
+import type { CommunitySummary, GraphNode } from "@/lib/types";
 import { cn, formatCount } from "@/lib/utils";
 import { ScrollArea } from "./ui/scroll-area";
 
 interface Props {
   communities: CommunitySummary[];
+  /** What no community here holds: definitions, or the files or folders that hold them. */
+  outside: GraphNode[];
   focusedId: string | null;
   onFocus: (id: string) => void;
   onDrill: (id: string, name: string) => void;
 }
 
-/** Galaxy-mode left panel: communities grouped by region, with search + sort, focus vs drill. */
-export function GalaxyNav({ communities, focusedId, onFocus, onDrill }: Props) {
+/** Galaxy-mode left panel: communities grouped by region, with search + sort, focus vs drill; below them what is in none. */
+export function GalaxyNav({ communities, outside, focusedId, onFocus, onDrill }: Props) {
   const [q, setQ] = useState("");
   const [sort, setSort] = useState<"size" | "name">("size");
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -37,11 +39,17 @@ export function GalaxyNav({ communities, focusedId, onFocus, onDrill }: Props) {
       .sort((a, b) => (sort === "size" ? b.members - a.members : a.region.localeCompare(b.region)));
   }, [communities, q, sort]);
 
+  const loose = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    const cmp = (a: GraphNode, b: GraphNode) => Number(!a.file_path) - Number(!b.file_path) || (a.file_path ?? "").localeCompare(b.file_path ?? "") || (a.start_line ?? 0) - (b.start_line ?? 0);
+    return outside.filter((n) => !needle || n.name.toLowerCase().includes(needle) || n.file_path?.toLowerCase().includes(needle)).sort(cmp);
+  }, [outside, q]);
+
   return (
     <div className="flex h-full flex-col">
       <div className="px-3 pt-3 pb-2">
         <div className="mb-2 flex items-center justify-between">
-          <div className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">Communities</div>
+          <div className="text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">{communities.length ? "Communities" : "In this project"}</div>
           <div className="flex gap-0.5 rounded-md bg-white/5 p-0.5 text-[10.5px]">
             {(["size", "name"] as const).map((s) => (
               <button key={s} onClick={() => setSort(s)} className={cn("rounded px-1.5 py-0.5", sort === s ? "bg-white/12 text-foreground" : "text-muted-foreground")}>
@@ -55,7 +63,7 @@ export function GalaxyNav({ communities, focusedId, onFocus, onDrill }: Props) {
           <input
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            placeholder="Filter communities"
+            placeholder="Filter by name"
             className="h-7 w-full rounded-md border bg-input pr-2 pl-7 text-xs outline-none placeholder:text-muted-foreground focus:border-white/20"
           />
         </div>
@@ -109,7 +117,27 @@ export function GalaxyNav({ communities, focusedId, onFocus, onDrill }: Props) {
               </div>
             );
           })}
-          {groups.length === 0 && <div className="px-3 py-6 text-center text-xs text-muted-foreground">No communities match.</div>}
+          {loose.length > 0 && (
+            <div data-testid="outside">
+              {communities.length > 0 && <div className="px-1.5 pt-2 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground uppercase">In no community</div>}
+              {loose.map((n) => {
+                const holds = n.memberCount !== undefined;
+                return (
+                  <div
+                    key={n.id}
+                    className={cn("flex cursor-pointer items-center gap-2 rounded-md py-1 pr-1 text-xs hover:bg-white/5", holds ? "pl-1.5" : "pl-6", focusedId === n.id && "bg-white/8")}
+                    onClick={() => onFocus(n.id)}
+                    title={n.files ? "Open" : n.file_path}
+                  >
+                    <span className="size-1.5 shrink-0 rounded-full" style={{ background: colorForLabel(n.label) }} />
+                    <span className="min-w-0 flex-1 truncate">{(holds && n.file_path) || n.name}</span>
+                    {holds && <span className="font-mono text-[10px] text-muted-foreground">{formatCount(n.memberCount!)}</span>}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {q.trim() && groups.length + loose.length === 0 && <div className="px-3 py-6 text-center text-xs text-muted-foreground">Nothing matches.</div>}
         </div>
       </ScrollArea>
     </div>

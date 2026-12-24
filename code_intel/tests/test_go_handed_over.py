@@ -1,0 +1,238 @@
+"""A Go type handed over as an interface: the place depends on the methods the interface asks for."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from code_intel.constants import EdgeType
+from code_intel.graph import one_for_each_pair, places_of
+from code_intel.tests.go_fixture import link_module
+
+pytest.importorskip("tree_sitter_go")
+
+LIB = """
+    package app
+    type Store interface { Load() int; Save() }
+    type Disk struct{ path string }
+    func (*Disk) Load() int { return 0 }
+    func (*Disk) Save() {}
+    func (*Disk) Close() {}
+    type Missing struct{}
+    func (*Missing) Error() string { return "" }
+    func (*Missing) Code() int { return 1 }
+    func New() *Disk { return nil }
+    func Both() (*Disk, *Missing) { return nil, nil }
+    func take(name string, s ...Store) {}
+    type box struct { name string; s Store }
+"""
+# what the type offers and what the interface asks: a change to either breaks the place
+DISK, MISSING = ["Disk.Load", "Disk.Save", "Store.Load", "Store.Save"], ["Missing.Error"]
+
+
+def _handed(tmp_path: Path, code: str) -> list[str]:
+    """What the code of f.go depends on by handing it over, sorted."""
+    graph = link_module(tmp_path, {"lib.go": LIB, "f.go": f"package app\n{code}\n"})
+    edges = [e for e in graph.added if e.type == EdgeType.REFERENCES and e.source_id.startswith("f.go:")]
+    assert all(e.confidence == 0.8 for e in edges)
+    return sorted({e.target_id.split(":")[1] for e in edges if "via_interface" in e.metadata})
+
+
+@pytest.mark.parametrize(
+    "code, methods",
+    [
+        ("func f() error { return &Missing{} }", MISSING),
+        ("func f() (int, error) { return 1, &Missing{} }", MISSING),
+        ("func f() (s Store, err error) { return Both() }", sorted(DISK + MISSING)),
+        ("func f() Store { return New() }", DISK),
+        ("func f() { g := func() error { return &Missing{} }; g() }", MISSING),
+        ("func f() *Missing { g := func() error { return nil }; g(); return &Missing{} }", []),
+        ('func f() { take("a", New(), nil) }', DISK),
+        ("func f(d *Disk) { var s Store = d; _ = s }", DISK),
+        ("func f(d *Disk) { var s Store; s = d; _ = s }", DISK),
+        ("var _ Store = (*Disk)(nil)", DISK),
+        ('var stores = map[string]Store{"a": &Disk{}}', DISK),
+        ("var list = []Store{New()}", DISK),
+        ("var boxes = []box{{s: &Disk{}}}", DISK),
+        ('var one = box{"a", &Disk{}}', DISK),
+        ("func f(c chan Store) { c <- &Disk{} }", DISK),
+        ("func f(list []Store) { list = append(list, New()) }", DISK),
+        ("func f() { _ = Store(New()) }", DISK),
+        ("func f(s Store) { _ = s.(*Disk) }", DISK),
+        ("func f(err error) { switch err.(type) { case *Missing: } }", MISSING),
+        ("func f(x interface{ Close() }) {}\nfunc g() { f(New()) }", ["Disk.Close", "interface#f-1.Close"]),
+        ("type Loader interface{ Load() int }\nfunc f(s Store) Loader { return s }", ["Loader.Load", "Store.Load"]),
+        ("func f(s Store) bool { return s == New() }", DISK),
+        ("func f(s Store) bool { return New() != s }", DISK),
+        ("type Loader interface{ Load() int }\nfunc f(s Store, l Loader) bool { return l == s }", ["Loader.Load", "Store.Load"]),
+        ("func f(d *Disk, e *Disk) bool { return d == e && d != nil }", []),
+        ("func f(s Store) { switch s { case New(): } }", DISK),
+        ("func f() { switch s := Store(nil); s { case New(): } }", DISK),
+        ("func f(m map[Store]int) { _ = m[New()] }", DISK),
+        ("func f(m map[Store]int) { delete(m, New()) }", DISK),
+        ("func f(s Store, ds []*Disk) { for _, s = range ds {} }", DISK),
+        ("func f(s Store, ds []*Disk) { for _, s := range ds { _ = s } }", []),
+        ("func f(s Store, c chan *Disk) { select { case s = <-c: } }", DISK),
+        ("type C[T Store] struct{}\nvar c C[*Disk]", DISK),
+        ("type C[T Store] struct{}\nfunc f(c C[*Disk]) {}", DISK),
+        ('func two() (string, *Disk) { return "", nil }\nfunc f() { take(two()) }', DISK),
+        ('func two() (string, *Disk, *Disk) { return "", nil, nil }\nfunc f() { take(two()) }', DISK),
+        ("func put[T any](t T) {}\nfunc f() { put[Store](New()) }", DISK),
+        ("func put[T any](n int, t ...T) {}\nfunc f() { put[Store](1, New(), New()) }", DISK),
+        ("func put[T any](n int, t T) {}\nfunc f() { put[error](1, &Missing{}) }", MISSING),
+        ("type M struct{}\nfunc (M) put(s Store) {}\nfunc f(m M) { M.put(m, New()) }", DISK),
+        ("type M struct{}\nfunc (*M) put(s Store) {}\nfunc f(m *M) { (*M).put(m, New()) }", DISK),
+        ("type E error\nfunc f() { var e E = &Missing{}; _ = e }", MISSING),
+        (
+            "type T interface{ Close() }\ntype P[T any, PT interface{ *T; Load() int }] struct{}\nfunc f(p P[Disk, *Disk]) {}",
+            ["Disk.Load", "interface#P-1.Load"],
+        ),
+        ("type S Store\nfunc f() { var s S = New(); _ = s }", DISK),
+    ],
+)
+def test_a_place_that_hands_a_type_over_depends_on_the_methods_asked_for(tmp_path: Path, code: str, methods: list[str]) -> None:
+    assert _handed(tmp_path, code) == methods
+
+
+def test_each_place_that_hands_a_type_over_is_told(tmp_path: Path) -> None:
+    code = """
+        package app
+        func f(d *Disk) {
+            take("a", d)
+            take("b", d,
+                New())
+            var s Store = d
+            _ = s
+        }
+    """
+    graph = link_module(tmp_path, {"lib.go": LIB, "f.go": code})
+    handed = [e for e in graph.added if e.type == EdgeType.REFERENCES and e.source_id == "f.go:f:Function"]
+    links, _dangling, _double = one_for_each_pair(handed, graph.node_ids())
+    places = {
+        target.split(":")[1]: places_of(link.metadata) for (_user, target, _kind), link in links.items() if "via_interface" in link.metadata
+    }
+    assert places == {method: [[3], [4], [5], [6]] for method in DISK}
+
+
+def test_a_place_that_is_surer_than_the_first_makes_the_link(tmp_path: Path) -> None:
+    """In `first` the type depends on the build, in `then` it does not."""
+    files = {
+        "lib.go": "package app\ntype Store interface{ Load() }\ntype Disk struct{}\nfunc (Disk) Load() {}\ntype Tape struct{}\nfunc (Tape) Load() {}\nfunc take(s Store) {}\n",
+        "a_linux.go": "package app\nfunc open() Disk { return Disk{} }\n",
+        "a_windows.go": "package app\nfunc open() Tape { return Tape{} }\n",
+        "f.go": "package app\nfunc f() {\n\ttake(open())\n\ttake(Disk{})\n}\n",
+    }
+    graph = link_module(tmp_path, files)
+    to_disk = (EdgeType.REFERENCES, "f.go:f:Function", "lib.go:Disk.Load:Method")
+    links = [e for e in graph.added if (e.type, e.source_id, e.target_id) == to_disk]
+    assert [((e.metadata or {})["source_line"], e.confidence) for e in links] == [(3, 0.5), (4, 0.8)]
+
+
+def test_the_blank_identifier_has_no_type(tmp_path: Path) -> None:
+    graph = link_module(
+        tmp_path,
+        {
+            "f.go": """
+        package app
+        type Store interface { Load() }
+        type Disk struct{}
+        func (*Disk) Load() {}
+        var _ Store = &Disk{}
+        func open() *Disk { return nil }
+        func f() { _ = open() }
+    """
+        },
+    )
+    assert {e.source_id for e in graph.added if e.type == EdgeType.REFERENCES} == {"f.go:f.go:File"}
+
+
+@pytest.mark.parametrize(
+    "wanted, methods",
+    [
+        ("io.Closer", ["Pipe.Close"]),
+        ("io.ReadCloser", ["Pipe.Close", "Pipe.Read"]),
+        ("http.File", ["Pipe.Close", "Pipe.Read"]),
+        ("fmt.Stringer", []),
+        ("other.Closer", []),
+        ("Mine", ["Mine.Own", "Pipe.Close", "Pipe.Own"]),
+    ],
+)
+def test_the_standard_librarys_interfaces_are_known(tmp_path: Path, wanted: str, methods: list[str]) -> None:
+    code = f"""
+        package app
+        import ("fmt"; "io"; "net/http"; "example.com/other")
+        type Mine interface {{ io.Closer; Own() }}
+        type Pipe struct{{}}
+        func (*Pipe) Close() error {{ return nil }}
+        func (*Pipe) Read(b []byte) (int, error) {{ return 0, nil }}
+        func (*Pipe) Own() {{}}
+        func f(p *Pipe) {{ var x {wanted} = p; x.Close() }}
+    """
+    graph = link_module(tmp_path, {"f.go": code})
+    assert sorted(e.target_id.split(":")[1] for e in graph.added if e.type == EdgeType.REFERENCES) == methods
+    called = graph.calls("f.go:f", certain=False)
+    assert called == (["f.go:Pipe.Close"] if wanted == "Mine" else [])  # a call on another module's interface links to nothing
+
+
+@pytest.mark.parametrize(
+    "code, methods",
+    [
+        ("_ = &http.Client{Transport: p}", ["Pipe.RoundTrip"]),
+        ("var c http.Client; c.Transport = p", ["Pipe.RoundTrip"]),
+        ('http.Handle("/", p)', ["Pipe.ServeHTTP"]),
+        ('mux := http.NewServeMux(); mux.Handle("/", p)', ["Pipe.ServeHTTP"]),
+        ("var target error; _ = errors.Is(target, p)", ["Pipe.Error"]),
+        ("var b bytes.Buffer; b.ReadFrom(p)", ["Pipe.Read"]),
+        ('fmt.Println(p); strings.ToUpper("a")', []),
+        ("http.DefaultClient.Transport = p", ["Pipe.RoundTrip"]),
+        ("http.DefaultTransport = p", ["Pipe.RoundTrip"]),
+        ('http.DefaultServeMux.Handle("/", p)', ["Pipe.ServeHTTP"]),
+        ("_ = &os.PathError{Err: p}", ["Pipe.Error"]),
+        ("var e os.PathError; e.Err = p", ["Pipe.Error"]),
+        ("_, cancel := context.WithCancelCause(context.Background()); cancel(p)", ["Pipe.Error"]),
+        ("_ = &Client{Transport: p}", ["Pipe.RoundTrip"]),
+        ('Handle("/", p)', ["Pipe.ServeHTTP"]),
+    ],
+)
+def test_what_the_standard_library_is_given_depends_on_what_it_asks(tmp_path: Path, code: str, methods: list[str]) -> None:
+    source = f"""
+        package app
+        import ("bytes"; "context"; "errors"; "fmt"; "net/http"; . "net/http"; "os"; "strings")
+        type Pipe struct{{}}
+        func (*Pipe) RoundTrip(r *http.Request) (*http.Response, error) {{ return nil, nil }}
+        func (*Pipe) ServeHTTP(w http.ResponseWriter, r *http.Request) {{}}
+        func (*Pipe) Error() string {{ return "" }}
+        func (*Pipe) Read(b []byte) (int, error) {{ return 0, nil }}
+        func f(p *Pipe) {{ {code} }}
+    """
+    graph = link_module(tmp_path, {"f.go": source})
+    assert [e.target_id.split(":")[1] for e in graph.added if e.type == EdgeType.REFERENCES] == methods
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "func f(d *Disk) *Disk { var e *Disk = d; e = d; return e }",
+        "func f(s Store) Store { return s }",
+        "func f(x any) { f(New()) }",
+        "type Wide interface{ Store; Close() }\nfunc f(w Wide) Store { return w }",  # the same methods, whatever they become
+        "func f() error { return nil }",
+    ],
+)
+def test_nothing_is_handed_over_as_an_interface(tmp_path: Path, code: str) -> None:
+    assert _handed(tmp_path, code) == []
+
+
+def test_a_package_type_hides_a_builtin_one_of_its_name(tmp_path: Path) -> None:
+    graph = link_module(
+        tmp_path,
+        {
+            "a.go": 'package app\nfunc f(s string, e error) error { s.Show(); e.Fix(); return &Missing{} }\ntype Missing struct{}\nfunc (*Missing) Error() string { return "" }\n',
+            "b.go": "package app\ntype (\n\tstring struct{}\n\terror struct{}\n)\nfunc (string) Show() {}\nfunc (error) Fix() {}\n",
+            "other/o.go": 'package other\nimport "shop"\nfunc g() { var s string; s.Show() }\n',
+        },
+    )
+    assert graph.calls("a.go:f") == ["b.go:string.Show", "b.go:error.Fix"]
+    assert graph.calls("other/o.go:g") == []
+    assert not [e for e in graph.added if e.type == EdgeType.REFERENCES]

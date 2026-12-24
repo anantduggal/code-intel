@@ -32,5 +32,5 @@ def test_typed_copy_preserves_rows_across_batches(tmp_path, monkeypatch):
     edges = adapter.find_edges_by_type(EdgeType.CALLS)
     assert len(edges) == 3
     assert {row[4]: (row[2], json.loads(row[3])) for row in edges} == {
-        "b": (0.9, {"line": 2}), "c": (0.1, {}), "size": (0.1, {}),
+        "b": (0.9, {"line": 2, "places": [[2], [3]]}), "c": (0.1, {}), "size": (0.1, {}),
     }

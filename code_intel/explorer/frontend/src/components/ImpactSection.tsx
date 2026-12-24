@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Loader2, Radiation } from "lucide-react";
 import { IMPACT_COLORS } from "@/lib/colors";
 import type { ImpactResult, ImpactTier } from "@/lib/types";
-import { basename, cn, formatCount } from "@/lib/utils";
+import { basename, cn, formatCount, linesOf } from "@/lib/utils";
 
 const TIERS: ImpactTier[] = ["WILL BREAK", "LIKELY AFFECTED", "MAY NEED TESTING"];
 const SHOW = 12;
@@ -70,7 +70,7 @@ export function ImpactSection({ result, loading, error, active, onToggle, onNavi
                     key={s.id}
                     onClick={() => onNavigate(s.id)}
                     className="flex w-full items-center gap-2 rounded-md px-1 py-0.5 text-left text-[11.5px] hover:bg-white/6"
-                    title={`${s.id}\ndepth ${s.depth} · via ${s.via} · confidence ${s.path_confidence.toFixed(2)}`}
+                    title={`${s.id}\ndepth ${s.depth} · via ${s.via} · confidence ${s.path_confidence.toFixed(2)}${s.called_at ? `\nat ${linesOf(s.called_at)}` : ""}`}
                   >
                     <span className="w-4 shrink-0 text-center font-mono text-[10px] text-muted-foreground">{s.depth}</span>
                     <span className="min-w-0 flex-1 truncate font-mono">{s.name}</span>

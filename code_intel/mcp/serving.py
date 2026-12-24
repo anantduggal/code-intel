@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable, Container, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator
 from typing import Any, NamedTuple, TypeVar
 
 from code_intel.constants import CONSTRUCTOR_INIT
 from code_intel.db import KuzuAdapter
+from code_intel.dispatch import Dependent, HeldFits, StoredFits, called_through
+from code_intel.graph import places_at
 from code_intel.mcp.scope import SCOPE_VALUES, ScopeType
 
 logger = logging.getLogger(__name__)
@@ -69,6 +71,7 @@ class _Adjacency:
         import numpy as np
 
         order = np.argsort(starts, kind="stable")
+        self.edges = order
         self.offsets = memoryview(np.cumsum(np.bincount(starts, minlength=size)))
         self.ends = memoryview(ends[order])
         self.kinds = memoryview(kinds[order])
@@ -77,7 +80,7 @@ class _Adjacency:
     def neighbors(self, index):
         start = self.offsets[index - 1] if index else 0
         for i in range(start, self.offsets[index]):
-            yield self.ends[i], self.kinds[i], self.confidence[i]
+            yield self.ends[i], self.kinds[i], self.confidence[i], int(self.edges[i])
 
 
 class ServingGraph:
@@ -97,7 +100,7 @@ class ServingGraph:
         self.rows: list[Row | _ImpactSymbol | None] = [None] * len(nodes)
         del nodes
         edges = db.read_columns(
-            "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) RETURN offset(id(a)), offset(id(b)), r.type, r.confidence"
+            "MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) RETURN offset(id(a)), offset(id(b)), r.type, r.confidence, r.metadata"
         )
         # Database offsets can have holes after deletes. Densify both endpoints
         # against this scan rather than assuming scan order or allocating max(id).
@@ -109,6 +112,7 @@ class ServingGraph:
         self.types = types.dictionary.to_pylist()
         kinds = _numbers(types.indices)
         confidence = _numbers(_contiguous(edges.column(3)))
+        self.metadata = _contiguous(edges.column(4))  # of each edge, read when an answer names its places
         self.outgoing = _Adjacency(starts, ends, kinds, confidence, len(self.ids))
         self.incoming = _Adjacency(ends, starts, kinds, confidence, len(self.ids))
         built = db.query(
@@ -116,6 +120,9 @@ class ServingGraph:
             f"AND r.metadata CONTAINS '{CONSTRUCTOR_INIT}' RETURN a.id, b.id"
         )
         self.constructs = {(a, b) for a, b in built}
+        links = db.query("MATCH (a:CodeNode)-[r:CodeRelation]->(b:CodeNode) WHERE r.type = 'IMPLEMENTS' RETURN a.id, b.id, r.confidence")
+        ends = sorted({i for link in links for i in link[:2]})
+        self.fits = HeldFits(StoredFits(db).marks(ends) if ends else {}, [(a, b, sure) for a, b, sure in links])
 
     def _row(self, index: int) -> Row:
         # The starting symbol of a query may have been reached as a neighbour
@@ -153,16 +160,25 @@ class ServingGraph:
 
     def _edges(
         self, sid: str, direction: _Adjacency, include: Container[str] | None = None, *, project: Callable[[int], _T]
-    ) -> Iterator[tuple[_T, str, float | None]]:
+    ) -> Iterator[tuple[_T, str, float | None, int]]:
         """Filter by relationship type before decoding the requested fields."""
         index = self.index.get(sid)
         if index is None:
             return
-        for other, code, confidence in direction.neighbors(index):
+        for other, code, confidence, edge in direction.neighbors(index):
             kind = self.types[code]
             if include is None or kind in include:
                 # Arrow exports nullable floats as NaN in a NumPy array.
-                yield project(other), kind, None if math.isnan(confidence) else confidence
+                yield project(other), kind, None if math.isnan(confidence) else confidence, edge
+
+    def links_into(self, ids: Iterable[str], user: str | None = None) -> list[tuple[str, str, str, float | None, str]]:
+        """Every edge into one of ``ids``, or those that ``user`` has: source, target, type, confidence and its metadata as it is stored."""
+        return [
+            (source, sid, kind, confidence, self.metadata[edge].as_py())
+            for sid in ids
+            for source, kind, confidence, edge in self._edges(sid, self.incoming, project=self.ids.__getitem__)
+            if user in (None, source)
+        ]
 
     def find_node(self, node_id: str):
         """The node's row (``n.*``, as :meth:`KuzuAdapter.find_node` returns it), or None for an id the graph does not
@@ -186,7 +202,7 @@ class ServingGraph:
             return {sid: self.process_names[sid] for sid in ids if sid in self.process_names}
         result: dict[str, list[str]] = {}
         for sid in ids:
-            for node, _, _ in self._edges(sid, self.outgoing, {"STEP_IN_PROCESS"}, project=self._row):
+            for node, *_ in self._edges(sid, self.outgoing, {"STEP_IN_PROCESS"}, project=self._row):
                 result.setdefault(sid, []).append(node[_NAME])
         return result
 
@@ -196,13 +212,13 @@ class ServingGraph:
         return row[_TEST], row[_PATH], row[METADATA]
 
     def calls(self, sid, *, incoming: bool, scope: ScopeType = None):
-        """The node's callers (``incoming``) or callees as ``(row, confidence)``; when ``scope`` is one of SCOPE_VALUES,
+        """The node's callers (``incoming``) or callees as ``(row, confidence, metadata)``, the edge's own metadata as it is stored; when ``scope`` is one of SCOPE_VALUES,
         only the neighbours whose ``repo`` is ``scope``. Edges without a confidence come first, then the rest from the
         highest confidence down; ties by path, known lines before unknown, line, then id."""
         edges = self.incoming if incoming else self.outgoing
         matches = [
-            (n, conf)
-            for n, _, conf in self._edges(sid, edges, {"CALLS"}, project=self._row)
+            (n, conf, self.metadata[edge].as_py())
+            for n, _, conf, edge in self._edges(sid, edges, {"CALLS"}, project=self._row)
             if scope not in SCOPE_VALUES or n[_REPO] == scope
         ]
         matches.sort(key=lambda x: (x[1] is not None, -(x[1] or 0), *_location(x[0])))
@@ -215,7 +231,7 @@ class ServingGraph:
 
         def select(incoming):
             rows = self.calls(sid, incoming=incoming, scope=scope)
-            return [dict(_entry(n), confidence=c) for n, c in rows[:limit]], len(rows)
+            return [{**_entry(n), "confidence": c, "called_at": places_at(c, metadata)} for n, c, metadata in rows[:limit]], len(rows)
 
         callers, n_callers = select(True)
         callees, n_callees = select(False)
@@ -226,7 +242,7 @@ class ServingGraph:
         in :meth:`calls`. Each target is ``{id, name, kind, file_path, rel_type, metadata}``, with the target node's
         metadata; within a type, by path, known lines before unknown, line, then id."""
         result: dict[str, list] = {}
-        for n, kind, _ in sorted(self._edges(sid, self.outgoing, project=self._row), key=lambda x: (x[1], *_location(x[0]))):
+        for n, kind, *_ in sorted(self._edges(sid, self.outgoing, project=self._row), key=lambda x: (x[1], *_location(x[0]))):
             if kind != "CALLS" and (scope not in SCOPE_VALUES or n[_REPO] == scope):
                 result.setdefault(kind, []).append(
                     {"id": n[0], "name": n[1], "kind": n[2], "file_path": n[3], "rel_type": kind, "metadata": n[METADATA]}
@@ -236,7 +252,7 @@ class ServingGraph:
     def children(self, sid):
         """The nodes that EXTEND or IMPLEMENT this one, as ``{id, name, kind, rel_type}``; by edge type (alphabetical),
         then by path, known lines before unknown, line, then id. No scope filter."""
-        edges = [(n, kind) for n, kind, _ in self._edges(sid, self.incoming, {"EXTENDS", "IMPLEMENTS"}, project=self._row)]
+        edges = [(n, kind) for n, kind, *_ in self._edges(sid, self.incoming, {"EXTENDS", "IMPLEMENTS"}, project=self._row)]
         return [
             {"id": n[0], "name": n[1], "kind": n[2], "rel_type": kind} for n, kind in sorted(edges, key=lambda x: (x[1], *_location(x[0])))
         ]
@@ -249,7 +265,7 @@ class ServingGraph:
         """
         count = 0
         exclude = self.index[sid]
-        for peer, code, _ in self.incoming.neighbors(self.index[community]):
+        for peer, code, *_ in self.incoming.neighbors(self.index[community]):
             if self.types[code] == "MEMBER_OF" and peer != exclude:
                 count += 1
                 if count == limit:
@@ -258,10 +274,10 @@ class ServingGraph:
 
     def peers(self, community, sid, limit):
         """The first ``limit`` members of ``community`` other than ``sid``, ordered by path, known lines before unknown, line, then id."""
-        members = (n for n, _, _ in self._edges(community, self.incoming, {"MEMBER_OF"}, project=self._row) if n[0] != sid)
+        members = (n for n, *_ in self._edges(community, self.incoming, {"MEMBER_OF"}, project=self._row) if n[0] != sid)
         return [{"id": n[0], "name": n[1], "kind": n[2], "file_path": n[3]} for n in sorted(members, key=_location)[:limit]]
 
-    def dependents(self, targets, weights):
+    def dependents(self, targets, weights) -> list[Dependent]:
         """One entry per incoming edge of a type in ``weights`` into each of ``targets``, in that order. Its confidence is
         the edge's (1.0 when it has none) times the weight of its type."""
         return [
@@ -278,7 +294,7 @@ class ServingGraph:
                 "constructs": (n.id, sid) in self.constructs,
             }
             for sid in targets
-            for n, kind, conf in self._edges(sid, self.incoming, weights, project=self._impact_symbol)
+            for n, kind, conf, _ in self._edges(sid, self.incoming, weights, project=self._impact_symbol)
         ]
 
     def defines(self, ids):
@@ -287,24 +303,23 @@ class ServingGraph:
         def identity(index: int) -> tuple[str, str]:
             return self.ids[index], self.columns[_KIND][index].as_py()
 
-        return [item for sid in dict.fromkeys(ids) for item, _, _ in self._edges(sid, self.outgoing, {"DEFINES"}, project=identity)]
+        return [item for sid in dict.fromkeys(ids) for item, *_ in self._edges(sid, self.outgoing, {"DEFINES"}, project=identity)]
 
     def callees(self, seeds):
-        """``(id, name, kind, file_path, start_line, confidence)`` per CALLS edge out of each seed (each seed taken once),
-        external modules left out. The confidence is the edge's own: None when it has none."""
+        """``(id, name, kind, file_path, start_line, confidence)`` per CALLS edge out of each seed (each seed taken once).
+        The confidence is the edge's own: None when it has none."""
         return [
             (*n[:5], conf)
             for sid in dict.fromkeys(seeds)
-            for n, _, conf in self._edges(sid, self.outgoing, {"CALLS"}, project=self._impact_symbol)
-            if n.kind != "ExternalModule"
+            for n, _, conf, _ in self._edges(sid, self.outgoing, {"CALLS"}, project=self._impact_symbol)
         ]
 
     def more_callers(self, frontier, seen):
         """True when a node in ``frontier`` has a caller that is not in ``seen``."""
         return any(
             caller not in seen
-            for sid in frontier
-            for caller, _, _ in self._edges(sid, self.incoming, {"CALLS"}, project=self.ids.__getitem__)
+            for sid in {*frontier, *called_through(frontier, self.fits)}
+            for caller, *_ in self._edges(sid, self.incoming, {"CALLS"}, project=self.ids.__getitem__)
         )
 
 

@@ -81,6 +81,8 @@ class Crate:
     root: str  # graph path of the crate root file
     manifest_dir: str  # graph path of the package directory ("" at the repository root)
     deps: dict[str, str] = field(default_factory=dict)  # extern name -> package name
+    macro_imports: list[tuple[str, set[str] | None]] = field(default_factory=list)  # #[macro_use] extern crate
+    macro_exports: dict[str, Item] = field(default_factory=dict)
 
 
 @dataclass
@@ -147,8 +149,11 @@ class Item:
     self_text: str | None = None  # impl members: the impl's self type text (``Foo<U>``)
     variants: dict[str, dict[str, str]] = field(default_factory=dict)  # enums: variant -> field (or index) -> type
     assoc: dict[str, tuple[Module, str]] = field(default_factory=dict)  # impl `type X = T;` -> (impl module, text)
+    await_output: tuple[Module, str] | None = None
     assoc_bounds: dict[str, list[str]] = field(default_factory=dict)  # traits: `type X: B + C;` -> bound texts
     ext_key: str | None = None  # methods of impls on types outside the workspace: their key in st.ext_impls
+    around: tuple[tuple[str, tuple[str, ...]], ...] = ()  # functions and methods: (kind, attributes) of each impl and mod around
+    block: tuple[str, tuple[str, ...]] | None = None  # functions of an `extern "abi"` block: the abi, the types it declares
 
 
 @dataclass
@@ -274,13 +279,14 @@ class _RepoState:
     derefs: list[tuple[Module, tuple[str, ...] | None, str, str]] = field(default_factory=list)
     locals_of: dict[str, dict[str, Item]] = field(default_factory=dict)
     resolver: Resolver | None = None
-    assoc_links: list[tuple[Module, tuple[str, ...] | None, str, str, str]] = field(default_factory=list)
+    assoc_links: list[tuple[Module, tuple[str, ...] | None, str, tuple[str, ...] | None, str, str]] = field(default_factory=list)
     # workspace methods on types outside it (`impl SinkError for io::Error`): self type's last segment -> name -> items
     ext_impls: dict[str, dict[str, list[Item]]] = field(default_factory=lambda: defaultdict(lambda: defaultdict(list)))
     fn_uses: dict[str, list[Use]] = field(default_factory=lambda: defaultdict(list))  # fn node id -> its body's uses
     # name -> (crate root, rules, generates a test, row separator of a table macro or None)
     fn_macros: dict[str, list[tuple[str, list, bool, str | None]]] = field(default_factory=dict)
     macro_defs: list[tuple[str, int]] = field(default_factory=list)  # (macro node id, start byte): bodies walked in L3
+    item_macros: dict[tuple[str, int], tuple[str, Module]] = field(default_factory=dict)
 
 
 class RustPlugin(BaseLanguagePlugin):
@@ -361,7 +367,7 @@ class RustPlugin(BaseLanguagePlugin):
         ctx.log("Rust calls: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items())))
         from pipeline.languages.rust_roots import mark_roots
 
-        roots = mark_roots(graph, st)  # after the calls: functions and methods join dead code (decision 0060)
+        roots = mark_roots(graph, st, ctx.root)  # after the calls: functions and methods join dead code (decision 0060)
         ctx.log("Rust dead-code roots: " + ", ".join(f"{k} {v}" for k, v in sorted(roots.items())))
         return graph
 
@@ -490,7 +496,7 @@ class RustPlugin(BaseLanguagePlugin):
                         body = child.child_by_field_name("body")
                         if body is None:
                             out.append((name, path_attr, inline, test, gates,
-                                        any(re.match(r"#\[\s*macro_use\b", a) for a in attrs)))
+                                        _any(_MACRO_USE.match, _macro_attrs(a[2:-1].strip() for a in attrs))))
                         else:
                             scan(body, (*inline, name), test, gates)
                 if child.type not in ("line_comment", "block_comment"):
@@ -607,10 +613,17 @@ class RustPlugin(BaseLanguagePlugin):
             elif item is not None and item.kind == "method" and name not in item.generics and re.match(r"\w+$", name):
                 st.ext_impls[name][item.name].append(item)  # a workspace trait (or inherent method) on a std type
                 item.ext_key = name
-        for module, self_path, self_name, name, target in st.assoc_links:
+        for module, self_path, self_name, trait_path, name, target in st.assoc_links:
             owner = type_item(module, self_path, self_name.split("<", 1)[0].rsplit(".", 1)[-1])
             if owner is not None:
                 owner.assoc.setdefault(name, (module, target))
+                # Rust Reference, await expressions. Future has a blanket IntoFuture impl with the same Output.
+                if name == "Output" and trait_path:
+                    trait = res.resolve(module, trait_path, ns="type")
+                    if trait and trait[0] == "external":
+                        path = trait[1]
+                        if path[0] in ("std", "core") and path[1:] in (("future", "Future"), ("future", "IntoFuture")):
+                            owner.await_output = module, target
         for module, self_path, self_name, target in st.derefs:
             owner = type_item(module, self_path, self_name)
             if owner is not None and owner.deref is None:
@@ -714,6 +727,19 @@ def _args(s: str) -> list[str]:
     while parts and not parts[-1]:  # trailing comma
         parts.pop()
     return parts
+
+
+def _macro_attrs(attrs: Iterable[str]) -> Iterable[str]:
+    """Keep macro bindings under every build condition, including nested cfg_attr lists."""
+    pending = list(attrs)
+    pending.reverse()
+    while pending:
+        attr = pending.pop()
+        condition = re.fullmatch(r"cfg_attr\s*\((.*)\)", attr, re.S)
+        if condition:
+            pending.extend(reversed(_args(condition[1])[1:]))
+        else:
+            yield attr
 
 
 def _fn_template(mdef, source: bytes, generators: frozenset[str] = frozenset()
@@ -1041,15 +1067,22 @@ class _Emitter:
         docs.reverse()
         return attrs, ("\n".join(docs) or None)
 
-    def _cfgs(self, decl) -> list[str]:
-        """cfg(...) gates on the item, the items around it, the file (``#![cfg]``) and the ``mod`` declarations."""
-        out = list(self.rf.module.cfg) + self.file_cfg
-        n = decl
+    def _around(self, decl) -> list[tuple[str, list[str]]]:
+        """(kind, attributes) of the items around an item, innermost first."""
+        out = []
+        n = decl.parent
         while n is not None:
             if n.type in _ITEM_TYPES or n.type in ("macro_invocation", "expression_statement"):
-                out.extend(a for a in self._leading(n)[0] if re.match(r"cfg\s*\(", a))
+                out.append((n.type, self._leading(n)[0]))
             n = n.parent
-        return list(dict.fromkeys(out))
+        return out
+
+    def _cfgs(self, attrs: list[str], around: list[tuple[str, list[str]]]) -> list[str]:
+        """cfg(...) gates on the item, the items around it, the file (``#![cfg]``) and the ``mod`` declarations."""
+        assert self.rf.module is not None
+        written = (*attrs, *(a for _kind, outer in around for a in outer))
+        gates = (*self.rf.module.cfg, *self.file_cfg, *(a for a in written if re.match(r"cfg\s*\(", a)))
+        return list(dict.fromkeys(gates))
 
     def _q(self, module: Module, prefix: str, tail: str) -> str:
         """Qualified name: the module's path (inline modules included), then in-file nesting that is not a module."""
@@ -1067,7 +1100,7 @@ class _Emitter:
         if body is not None:
             attrs, _doc = self._leading(decl)
             inner = self.p._inline_module(module, (name,))
-            inner.macro_use = inner.macro_use or _any(_MACRO_USE.match, attrs)
+            inner.macro_use = inner.macro_use or _any(_MACRO_USE.match, _macro_attrs(attrs))
             test = is_test or _any(_CFG_TEST.search, attrs)
             self.items(body, inner, prefix=f"{prefix}{name}.", parent_id=parent_id, is_test=test)
         if name in module.children and self._vis(decl) == "pub":
@@ -1077,7 +1110,8 @@ class _Emitter:
              meta: dict, item: Item | None, params: str | None = None, is_async: bool | None = None) -> Node:
         node_id, qual = self.ids.add(symbol, kind, qual)
         attrs, doc = self._leading(decl)
-        cfgs = self._cfgs(decl)
+        around = self._around(decl)
+        cfgs = self._cfgs(attrs, around)
         # `#[test]`, or `#[cfg(test)]` on the item itself (as on a module or an impl): test code, in the test build only
         test = is_test or _any(_TEST_ATTRS.match, attrs) or _any(_CFG_TEST.fullmatch, cfgs)
         if cfgs:
@@ -1105,6 +1139,7 @@ class _Emitter:
         self.symtab.add(node)
         if item is not None:
             item.node_id = node_id
+            item.around = tuple((k, tuple(outer)) for k, outer in around if k == "mod_item" or (outer and k == "impl_item"))
             self.st.items[node_id] = item
         return node
 
@@ -1178,7 +1213,8 @@ class _Emitter:
                              parent_id=parent_id, is_test=is_test, meta={"macro": True}, item=item)
             self.st.macro_defs.append((node.id, child.start_byte))
             module.items[name + "!"].append(item)
-            if _any(_MACRO_EXPORT.match, node.decorators or []):  # lives at the crate root
+            if _any(_MACRO_EXPORT.match, _macro_attrs(node.decorators or [])):  # lives at the crate root
+                module.crate.macro_exports[name] = item
                 root = module
                 while root.parent is not None:
                     root = root.parent
@@ -1214,19 +1250,19 @@ class _Emitter:
                     self.st.fn_uses[parent_id].append(use)
                 else:
                     module.uses.append(use)
-        elif (t == "macro_invocation" or (t == "expression_statement" and child.named_child_count == 1
-              and child.named_children[0].type == "macro_invocation")) and not in_fn:
-            self._macro_fn(child, child if t == "macro_invocation" else child.named_children[0], module, prefix=prefix,
-                           parent_id=parent_id, is_test=is_test)
+        elif not in_fn and (inv := self._item_macro(child, module)) is not None:
+            self._macro_fn(child, inv, module, prefix=prefix, parent_id=parent_id, is_test=is_test)
         elif t == "foreign_mod_item":
             body = child.child_by_field_name("body")
             if body is None:
                 return
+            abi = next((self.t(c) for c in child.named_children if c.type == "extern_modifier"), "").removeprefix("extern").strip(' "')
+            block = (abi, tuple(self.t(c.child_by_field_name("name")) for c in body.named_children if c.type == "associated_type"))
             for sig in body.named_children:
                 nn = sig.child_by_field_name("name")
                 if sig.type == "function_signature_item" and nn is not None:
                     name = self.t(nn)
-                    item = Item(name, "fn", "", module)
+                    item = Item(name, "fn", "", module, block=block)
                     self._add(kind=NodeKind.FUNCTION, symbol=f"{prefix}{name}", name=name,
                               qual=self._q(module, prefix, f"{name}"), decl=sig, parent_id=parent_id,
                               is_test=is_test, meta={"extern": True, "foreign": True}, params=self._params(sig),
@@ -1239,6 +1275,14 @@ class _Emitter:
                               qual=self._q(module, prefix, f"{name}"), decl=sig, parent_id=parent_id,
                               is_test=is_test, meta={"extern": True, "static": True}, item=item)
                     module.items[name].append(item)
+
+    def _item_macro(self, decl, module: Module):
+        """Remember the expansion scope even when the invocation generates no known body."""
+        inv = decl.named_children[0] if decl.type == "expression_statement" and decl.named_child_count == 1 else decl
+        if inv.type != "macro_invocation":
+            return None
+        self.st.item_macros[self.rf.path, inv.start_byte] = (self.fnode.id, module)
+        return inv
 
     def _macro_fn(self, decl, inv, module: Module, *, prefix: str, parent_id: str, is_test: bool) -> None:
         """An item-position call of a crate macro that expands to ``fn <arg>`` (test generators): a Function."""
@@ -1330,6 +1374,12 @@ class _Emitter:
             alias = decl.child_by_field_name("alias")
             if name is None or self.t(name) == "self":
                 return []
+            for attr in _macro_attrs(self._leading(decl)[0]):
+                match = re.fullmatch(r"macro_use(?:\s*\((.*?)\))?", attr, re.S)
+                if match:
+                    names = match[1]
+                    selected = None if names is None else {s.strip() for s in names.split(",") if s.strip()}
+                    module.crate.macro_imports.append((self.t(name), selected))
             bindings = [(self.t(alias or name), ("", self.t(name)), False)]
         else:
             arg = decl.child_by_field_name("argument")
@@ -1444,6 +1494,7 @@ class _Emitter:
         for m in body.named_children:
             nn = m.child_by_field_name("name")
             if nn is None:
+                self._item_macro(m, module)
                 continue
             name = self.t(nn)
             if m.type in ("function_item", "function_signature_item"):
@@ -1477,7 +1528,7 @@ class _Emitter:
             elif m.type == "type_item" and not trait_body and trait is not None:
                 ty = m.child_by_field_name("type")
                 if ty is not None:
-                    self.st.assoc_links.append((module, paths[0], owner, name, self.t(ty)))
+                    self.st.assoc_links.append((module, paths[0], owner, paths[1], name, self.t(ty)))
             elif m.type == "const_item" and not trait_body:
                 item = Item(name, "assoc_const", "", module, owner=owner)
                 node = self._add(kind=NodeKind.CONSTANT, symbol=f"{sym_owner}.{name}", name=name,

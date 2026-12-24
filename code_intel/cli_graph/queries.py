@@ -19,6 +19,9 @@ from code_intel.mcp.tools.impact import (
     _is_test_path,
     _seed_members,
     _test_files,
+    add_uses,
+    name_places,
+    places_of_users,
     rank_impact_files,
 )
 
@@ -47,7 +50,7 @@ def node_info(adapter: Any, node_id: str) -> dict[str, Any]:
 
 def _slim(sym: dict[str, Any]) -> dict[str, Any]:
     out = {k: sym.get(k) for k in ("id", "name", "kind", "file_path", "start_line")}
-    for k in ("depth", "via"):
+    for k in ("depth", "via", "through", "called_at"):
         if k in sym:
             out[k] = sym[k]
     # A test file's File node carries is_test=False; the path convention catches it.
@@ -70,6 +73,7 @@ def impact_data(adapter: Any, node_id: str, depth: int | None = None) -> dict[st
     hops to follow, all of them without it."""
     seed = node_info(adapter, node_id)
     tiers = _batch_bfs(adapter, node_id, depth)
+    name_places(adapter, tiers)
     callees = _batch_callees(adapter, node_id)
     seed_is_test = bool(seed.get("is_test"))
     top_files = rank_impact_files(
@@ -89,11 +93,12 @@ def impact_data(adapter: Any, node_id: str, depth: int | None = None) -> dict[st
 
 def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
     """Its direct dependents (for a class, also those of its methods): ``callers``, what runs it, and ``references``, what
-    only refers to it (passes it on, extends, imports or type-references it)."""
+    refers to it (passes it on, extends, imports or type-references it): of what runs it, too, only where that has a place of its own."""
     seed = node_info(adapter, node_id)
     targets = [node_id, *_seed_members(adapter, node_id)]
     rows = _batch_query_callers(adapter, targets)
     best: dict[tuple[str, str], dict[str, Any]] = {}
+    places = places_of_users(adapter, rows)
     target_names = {node_id: seed.get("name", "")}
     if len(targets) > 1:
         for r in adapter.query("MATCH (n:CodeNode) WHERE n.id IN $ids RETURN n.id, n.name", {"ids": targets}):
@@ -104,11 +109,11 @@ def callers_data(adapter: Any, node_id: str) -> dict[str, Any]:
         key = (r["id"], r["via"])
         cur = best.get(key)
         if cur is None or r["confidence"] > cur["confidence"]:
-            best[key] = {**_slim(r), "target": target_names.get(r["target_id"], r["target_id"])}
+            best[key] = {**_slim(r), "called_at": places.get(key, []), "target": target_names.get(r["target_id"], r["target_id"])}
     rows = sorted(best.values(), key=lambda c: (c["is_test"], c["via"] != "CALLS", c["file_path"] or "", c["start_line"] or 0))
     callers = [r for r in rows if r["via"] in RUNS]
     calling = {c["id"] for c in callers}
-    references = [r for r in rows if r["id"] not in calling]
+    references = [r for r in rows if r["via"] not in RUNS and (r["called_at"] or r["id"] not in calling)]
     return {"symbol": seed, "callers": callers, "count": len(calling), "references": references}
 
 
@@ -132,6 +137,13 @@ def where_data(adapter: Any, name: str, limit: int = 25) -> dict[str, Any]:
                 {**params, "types": list(RUNS)},
             )
         )
+        # The few that an interface's method may run have more callers than those that name them.
+        may_run = adapter.query(
+            f"MATCH (n:CodeNode)-[r:CodeRelation]->(:CodeNode) WHERE {holds} AND n.kind = 'Method' AND r.type = 'IMPLEMENTS' "
+            "RETURN DISTINCT n.id",
+            params,
+        )
+        callers |= caller_counts(adapter, [r[0] for r in may_run])
         cands = [
             {"id": r[0], "name": r[1], "kind": r[2], "file_path": r[3], "start_line": r[4], "end_line": r[5],
              "is_test": bool(r[6]), "qualified_name": r[7] or ""}
@@ -174,8 +186,8 @@ def dead_data(adapter: Any, path: str | None = None, include_tests: bool = False
 
 
 def merge_tiers(per_seed: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[str, dict[str, Any]]:
-    """Merge per-seed BFS tiers: each affected symbol once, with the seeds that reach it. Its tier and confidence are
-    the best of all its paths; its depth and edge are the shortest path's, which can be another one."""
+    """Merge per-seed BFS tiers: each affected symbol once, with the seeds that reach it and all it ``uses`` directly. Its
+    tier and confidence are the best of all its paths; its depth and edge are the shortest path's, which can be another one."""
     severity = {t: i for i, t in enumerate(reversed(_TIER_ORDER))}
     merged: dict[str, dict[str, Any]] = {}
     for root, tiers in per_seed.items():
@@ -183,9 +195,10 @@ def merge_tiers(per_seed: dict[str, dict[str, list[dict[str, Any]]]]) -> dict[st
             for s in tiers[tier]:
                 cur = merged.get(s["id"])
                 if cur is None:
-                    merged[s["id"]] = {"sym": s, "tier": tier, "roots": {root}}
+                    merged[s["id"]] = {"sym": s, "tier": tier, "roots": {root}, "uses": dict(s.get("uses", {}))}
                     continue
                 cur["roots"].add(root)
+                add_uses(cur["uses"], s.get("uses", {}))
                 near = min(cur["sym"], s, key=lambda r: r["depth"])
                 cur["sym"] = {**near, "path_confidence": max(cur["sym"]["path_confidence"], s["path_confidence"])}
                 if severity[tier] > severity[cur["tier"]]:
