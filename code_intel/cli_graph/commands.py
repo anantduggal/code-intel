@@ -166,7 +166,7 @@ def dead(path: str | None, possibly: bool, include_tests: bool, limit: int, lang
     """Unreachable code, optionally under PATH (a file or folder prefix), with the evidence for each verdict."""
     from code_intel.cli_graph.queries import dead_data
     from code_intel.cli_graph.render import Out, render_dead
-    from code_intel.mcp.tools.dead_code import BadArgument
+    from code_intel.mcp.tools.dead_code import BadArgument, NothingThere
 
     adapter = open_graph(db)
     try:
@@ -174,6 +174,9 @@ def dead(path: str | None, possibly: bool, include_tests: bool, limit: int, lang
                          include_tests=include_tests, language=language, kind=kind)
     except BadArgument as exc:
         raise click.BadParameter(str(exc), param_hint="--language") from exc
+    except NothingThere as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
     if as_json:
         _emit_json(data)
         return
