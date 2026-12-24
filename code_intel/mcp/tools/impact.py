@@ -20,7 +20,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, CONSTRUCTOR_INIT, RUNS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, RUNS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import Dependent, Dependents, Fits, StoredFits, may_run, only_possible
 from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_of, sure_places
@@ -337,7 +337,7 @@ def _batch_query_callers(adapter: GraphStore | ServingGraph, target_ids: list[st
 
 
 def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> list[Dependent]:
-    """The stored links of ``_batch_query_callers``; into a field, those of who reads it and who sets it."""
+    """The stored links of ``_batch_query_callers``, those of who reads or sets a field and of who sets a variable among them."""
     weights = {**DEPENDENT_EDGE_WEIGHTS, "DEFINES": _NESTED_DEF_WEIGHT, **dict.fromkeys(ASIDE_EDGES, 1.0)}
     if isinstance(adapter, ServingGraph):
         # The in-memory snapshot gets the same rule as the query below: DEFINES rides in with the weights, and only a
@@ -371,10 +371,7 @@ def _links_into(adapter: GraphStore | ServingGraph, target_ids: list[str]) -> li
 
 
 def _is_dependent(edge_type: str, source_kind: str, target_id: str) -> bool:
-    if edge_type in DEPENDENT_EDGE_WEIGHTS:
-        return True
-    target_kind = target_id.rsplit(":", 1)[-1]
-    return target_kind in ASIDE_KINDS if edge_type in ASIDE_EDGES else is_dependent_edge(edge_type, source_kind, target_kind)
+    return edge_type in ASIDE_EDGES or is_dependent_edge(edge_type, source_kind, target_id.rsplit(":", 1)[-1])
 
 
 def linked_to(row: Mapping[str, Any]) -> tuple[str, float]:
@@ -401,7 +398,7 @@ def places_between(
 
 
 def values_set(adapter: GraphStore | ServingGraph, field: str) -> dict[str, list[tuple[int, str]]]:
-    """What each one sets the field to, with the line, by who does."""
+    """What each one sets the field, or the variable, to, with the line, by who does."""
     return {
         source: [(line, value) for line, value in json.loads(metadata).get("values", ())]
         for source, _, via, _, metadata in _stored_into(adapter, [field])
