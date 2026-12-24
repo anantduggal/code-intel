@@ -13,7 +13,6 @@ import subprocess
 from collections.abc import Iterable, Mapping, Set
 from pathlib import Path
 
-from code_intel.freshness.half_written import first_line_of_loss
 from pipeline.file_state import FileState, as_known, as_read, file_state, is_source, is_unparsed, unparsed
 from pipeline.fingerprint import BuildManifest, changed_sources
 from pipeline.languages import all_extensions, load_plugins
@@ -73,6 +72,8 @@ def _unreadable_at(path: str, manifest: BuildManifest, graph: Path, mounted: Map
     """The line at which the file on the disk cannot be read, by the rule of its language. A file that git holds as it is, is meant so."""
     if path.endswith(".py"):
         return syntax_error(place(path, mounted))
+    from code_intel.freshness.half_written import first_line_of_loss  # tree-sitter: only an edited file needs it before an answer
+
     state, plugin = (manifest.read_files or {}).get(path), next((p for p in load_plugins() if p.owns(path)), None)
     if state is None or not isinstance(plugin, BaseLanguagePlugin) or not plugin.available():
         return None
