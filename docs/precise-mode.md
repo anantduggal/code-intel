@@ -3,7 +3,8 @@
 The language plug-ins trace calls with tree-sitter alone: fast, with no environment to set up, but blind where only
 types tell the target. In `def checkout(cart): cart.total()` nothing says what `cart` is, so the tracer leaves the call
 out rather than guess ([decision 0003](decisions/0003-resolution-tiers-and-confidence.md)). On the PyCG
-micro-benchmark that rule keeps precision at 0.887, and recall is 0.406.
+micro-benchmark that rule keeps precision at 0.887, and recall is 0.406. That benchmark is no ordinary code: it is 696 small
+programs that try many ways in which Python code can make a call, their right answers written by hand and checked by running them.
 
 Precise mode reads a **SCIP index** that a compiler-grade indexer wrote beforehand, and lays its call edges over the
 graph site by site: where the index resolves a call site, its answer wins; everywhere else, the plug-in's edges stay.

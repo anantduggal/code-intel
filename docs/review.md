@@ -427,8 +427,10 @@ moves an issue itself.
 A model-free step re-places issues already stored:
 
 ```bash
-python -P -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json
+PYTHON -P -m code_intel.review.anchor REPO BASE HEAD DRAFTS.json OUT.json
 ```
+
+`PYTHON` is the one that code-intel is installed in: the `command` that `code-intel setup` writes into `.mcp.json`.
 
 The input holds objects with `path` and `line`. In a `code-intel review --format json` output, the step places
 `issues`, the review's answer. The output's `findings` (code-intel's own graph findings) and `pre_existing` stay as
@@ -557,8 +559,11 @@ code-intel review main...HEAD --context      # the packet the reviewers read: pe
 for what the graph cannot see, such as a wrong value, a swapped argument of the same type, or a branch that now does
 the wrong thing:
 
+With [uv](https://docs.astral.sh/uv/getting-started/installation/). `--force` replaces the installation, so name every optional part that you
+want in one command. For another installation, use the command that code-intel prints when you ask for this. Set `ANTHROPIC_API_KEY`, too.
+
 ```bash
-pip install 'code-intel[synthesis]'          # and set ANTHROPIC_API_KEY
+uv tool install --force --python 3.13 "code-intel[synthesis] @ git+https://github.com/anantduggal/code-intel"
 code-intel review main...HEAD --llm
 ```
 
