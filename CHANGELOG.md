@@ -323,6 +323,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`callers` and `impact` of a Go package variable name who sets it.** Asked about `Default`, both left out a function that only does
+  `lib.Default = 8`; now it is there with its line, and the command `callers` shows to what each sets it. Until now only the page of the
+  variable in the explorer had them.
 - **A method that is taken from an object before it is called has its caller.** After `generate = Python().generate`, the call
   `generate(tree)` had no link, and at the top of a module `go = models.Far.go` hid `Far.go` from who calls `go()`. And with the type
   checker on, a method or a property of one of two classes leads to both: after `x = Net()`, `if c: x = Tax()` and `run = x.run`, the call
