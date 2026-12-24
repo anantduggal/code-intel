@@ -14,11 +14,13 @@ Resolution tiers (first match wins):
 from __future__ import annotations
 
 import bisect
+import builtins
 import functools
 import logging
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, NamedTuple, TypeVar
@@ -38,10 +40,10 @@ from pipeline.module_scope import ModuleScope, read_module_scope
 from pipeline.parse_cache import cached_parse
 from pipeline.py_declared_types import call_hint as _declared_call_hint
 from pipeline.py_declared_types import holds_class as _is_type_of
-from pipeline.py_declared_types import module_type_aliases, name_text, type_statements
+from pipeline.py_declared_types import imported_in, module_type_aliases, name_text, of_python, place_of, read_at, type_statements
 from pipeline.py_declared_types import unparenthesized as _unparenthesized
 from pipeline.py_fixtures import Fixtures, may_ask
-from pipeline.py_imports import ImportChoice, import_bindings
+from pipeline.py_imports import OWN_IMPORTS, ImportChoice, import_bindings
 from pipeline.source import read_source
 from pipeline.symbol_table import SymbolTable
 
@@ -173,6 +175,7 @@ def trace_calls(
                     return _as_reference(edge, graph, read_only=call.as_read, on_class=_on_class_object(call, classes))
                 return edge
 
+            classes.imports.own = classes.own_imports.seen_from(call.caller_node_id)
             found, unsure = classes.ways.answers(link) if not call.unread else ([], False)
             links = _links(found, unsure)
             is_open = not links and _is_open_self_call(call)
@@ -191,6 +194,7 @@ def trace_calls(
             if is_open:  # a subclass that comes later can answer, too, whatever a checker says now
                 made = open_calls.setdefault((call.caller_node_id, call.enclosing_class_id), [])
                 made.append([call.call_name, call.call_line, call.arg_count, call.call_at, *sorted((said or {}).keys() - {call.caller_node_id})])
+        classes.imports.own = _NONE_OF_ITS_OWN
         # Even a file that lost its last call must forget its old dependencies.
         graph.set_type_sources(path, reads)
         kept = {k: v for k, v in (file_node.metadata or {}).items() if k not in (_OPEN_SELF_CALLS, _MADE_UNLESS)}
@@ -528,7 +532,7 @@ class _Ways:
         self.unsure = False  # whether the run in progress met a name with several choices
         self._path: list[int] = []  # the option taken at each question of this run
         self._sizes: list[int] = []
-        self._names: dict[tuple[str, str], int] = {}  # a name keeps its choice for a whole run
+        self._names: dict[tuple[str, ...], int] = {}  # a name keeps its choice for a whole run
         self._running = False
 
     def answers(self, work: Callable[[], _T]) -> tuple[list[_T], bool]:
@@ -562,12 +566,104 @@ class _Ways:
             self._path.append(0)
         return options[self._path[at]]
 
-    def choice(self, key: tuple[str, str], options: Sequence[ImportChoice]) -> ImportChoice:
+    def choice(self, key: tuple[str, ...], options: Sequence[ImportChoice]) -> ImportChoice:
         """The choice for a name, the same one all through a run."""
         if key not in self._names:
             self._names[key] = self.take(range(len(options)), unsure=True)
         self.unsure = True
         return options[self._names[key]]
+
+
+@dataclass(frozen=True)
+class _Own:
+    """The names that a function or class body, or a function around it, imports itself, each with all that its statements bind."""
+
+    file_path: str = ""
+    scope: str = ""
+    names: Mapping[str, list[ImportChoice]] = field(default_factory=dict)
+    unsure: frozenset[str] = frozenset()  # those among them that are only possibly what their one statement says
+
+
+_NONE_OF_ITS_OWN = _Own()
+
+
+class _OwnImports:
+    """The imports that stand in functions and class bodies: each counts there, and in the functions inside, before the file's."""
+
+    def __init__(self, graph: KnowledgeGraph) -> None:
+        self._graph = graph
+        self._kept: dict[str, _Own] = {}
+        #: file -> [(the line of a statement, a name, all that it may bind, whether it is that for certain)]
+        self._late: dict[str, list[tuple[int, str, list[ImportChoice], bool]]] = {
+            n.file_path: [(line, name, found, sure) for line, name, found, sure in own]
+            for n in graph.iter_nodes()
+            if n.kind == NodeKind.FILE and (own := (n.metadata or {}).get(OWN_IMPORTS))
+        }
+        #: file -> the names among them that are not of Python's library
+        self._names: dict[str, set[str]] = {}
+        for path, found in self._late.items():
+            for _, name, choices, _ in found:
+                if any(choice["target"] is not None or not of_python(choice["module"]) for choice in choices):
+                    self._names.setdefault(path, set()).add(name)
+        self._scopes: dict[str, list[Node]] = {}
+        for node in graph.iter_nodes() if self._late else ():
+            if node.file_path in self._late and node.kind in (NodeKind.FUNCTION, NodeKind.METHOD, NodeKind.CLASS):
+                self._scopes.setdefault(node.file_path, []).append(node)
+
+    def seen_from(self, scope_id: str, *, inside: bool = True) -> _Own:
+        """What a scope sees of them. ``inside`` False: around it, as a class's bases and a function's annotations do."""
+        path = scope_id.rsplit(":", 2)[0]
+        if path not in self._late:
+            return _NONE_OF_ITS_OWN
+        key = scope_id if inside else f"{scope_id}\0around"
+        if key not in self._kept:
+            self._kept[key] = self._read(scope_id, path, inside)
+        return self._kept[key]
+
+    def at(self, path: str, line: int) -> _Own:
+        """What the scope sees whose ``def`` or ``class`` stands at a line; 0 is the module."""
+        around = [node for node in self._scopes.get(path, ()) if _holds(node, line)] if line else []
+        return self.seen_from(min(around, key=_lines).id) if around else _NONE_OF_ITS_OWN
+
+    def placed(self, text: str, node: Node, *, inside: bool) -> str:
+        """Type text of ``node`` with its place, where the file imports one of its names in a function: read in the body of ``node``, or
+        around it."""
+        names = self._names.get(node.file_path)
+        if names is None:
+            return text
+        start = node.start_line or 0
+        around = [n for n in self._scopes[node.file_path] if n.id != node.id and _holds(n, start)] if not inside else [node]
+        return read_at(text, names, (min(around, key=_lines).start_line or 0) if around else 0)
+
+    def _read(self, scope_id: str, path: str, inside: bool) -> _Own:
+        here = self._graph.get_node(scope_id)
+        if here is None or here.kind == NodeKind.FILE:
+            return _NONE_OF_ITS_OWN
+        around = [n for n in self._scopes.get(path, ()) if n.kind != NodeKind.CLASS and n.id != here.id and _holds(n, here.start_line or 0)]
+        if inside:
+            around.append(here)
+        seen = sorted(around, key=_lines)
+        names: dict[str, list[ImportChoice]] = {}
+        unsure: set[str] = set()
+        for scope in seen:  # the nearest first
+            own: dict[str, list[ImportChoice]] = {}
+            for line, name, choices, sure in self._late[path]:
+                is_here = _holds(scope, line) and min((n for n in self._scopes[path] if _holds(n, line)), key=_lines).id == scope.id
+                if name in names or not is_here:
+                    continue
+                if not sure:
+                    unsure.add(name)
+                own[name] = [*own.get(name, ()), *(c for c in choices if all(c["target"] != other["target"] for other in own.get(name, ())))]
+            names |= own
+        return _Own(path, scope_id, names, frozenset(unsure)) if names else _NONE_OF_ITS_OWN
+
+
+def _holds(node: Node, line: int) -> bool:
+    return (node.start_line or 0) <= line <= (node.end_line or 0)
+
+
+def _lines(node: Node) -> int:
+    return (node.end_line or 0) - (node.start_line or 0)
 
 
 class _Imports(Mapping[tuple[str, str], str]):
@@ -577,14 +673,24 @@ class _Imports(Mapping[tuple[str, str], str]):
         self._bound = bound
         self._several = several
         self._ways = ways
+        self.own = _NONE_OF_ITS_OWN  # what the function whose names are being resolved imports itself: it comes first
+
+    def _options(self, key: tuple[str, str]) -> list[ImportChoice] | None:
+        mine = self.own.names.get(key[1]) if key[0] == self.own.file_path else None
+        return mine if mine is not None else self._several.get(key)
 
     def is_choice(self, key: tuple[str, str]) -> bool:
-        return key in self._several
+        return self._options(key) is not None
 
     def choice(self, key: tuple[str, str]) -> ImportChoice | None:
-        """What a name bound by several imports is, else None."""
-        found = self._several.get(key)
-        return self._ways.choice(key, found) if found is not None else None
+        """What a name bound by several imports, or by one of the function itself, is, else None."""
+        found = self._options(key)
+        if found is None:
+            return None
+        if self.own.names.get(key[1]) is not found:
+            return self._ways.choice(key, found)
+        is_settled = len(found) == 1 and key[1] not in self.own.unsure
+        return found[0] if is_settled else self._ways.choice((*key, self.own.scope), found)
 
     def get(self, key: tuple[str, str], default: Any = None) -> Any:
         choice = self.choice(key)
@@ -661,9 +767,9 @@ def _build_import_name_index(
     For 'import X.Y.Z as W': local_name is W.
     For 'import X.Y.Z': X, X.Y and X.Y.Z, bound to their packages and the module (see ``_module_bindings``).
 
-    Function-local (``deferred``) imports apply file-wide as a fallback: a
-    module-scope binding of the same name wins, and two deferred imports that bind
-    one name to different targets are dropped as ambiguous.
+    A function's own (``deferred``) imports count in that function (``_OwnImports``). Elsewhere one is the last resort, for a name that
+    nothing else binds: Python would not find it either, unless the function declares it ``global``. Two that bind one name to different
+    targets are dropped as ambiguous.
     """
     index: dict[tuple[str, str], str] = {}
     deferred: dict[tuple[str, str], str | None] = {}
@@ -686,7 +792,7 @@ def _build_import_name_index(
                 if at >= bound_at.get(key, at):
                     index[key], bound_at[key] = target, at
     for key, target in deferred.items():
-        if target is not None:
+        if target is not None and not hasattr(builtins, key[1]):  # ``from rich import print`` in one function changes no other's
             index.setdefault(key, target)
     return index
 
@@ -1124,9 +1230,10 @@ def _trace_def_scope(
             block = defn.child_by_field_name("body")
             _walk_for_calls(block, out, caller_id, file_path, enclosing_class_id, _aliases_in_class(block, aliases))
     inner_ids = {nid.rsplit(":", 2)[1].rsplit(".", 1)[1]: nid for _, nid in placed if nid is not None}
-    scope = {k: v for k, v in outer.hints.items() if k not in local_names}
+    around = _seen_inside(func_ts, outer.hints, local_imports)
+    scope = {k: v for k, v in around.items() if k not in local_names}
     place = Node(id=f"{file_path}:{caller_qual}:{NodeKind.FUNCTION}", name="", kind=NodeKind.FUNCTION, file_path=file_path)
-    scope.update(_collect_receiver_hints(func_ts, outer=outer.hints, found=found, scope=(graph, place) if caller_qual else None))
+    scope.update(_collect_receiver_hints(func_ts, outer=around, found=found, scope=(graph, place) if caller_qual else None))
     scope = _given_by_pytest(func_ts, graph.get_node(caller_id) if caller_qual else None) | scope
     scope.update({name: ("local_class", nid) for name, nid in inner_ids.items() if nid.endswith(f":{NodeKind.CLASS}")})
     closure = _Closure(
@@ -1139,6 +1246,44 @@ def _trace_def_scope(
 
     for defn, nid in placed:
         _trace_nested(defn, nid, out, caller_id, file_path, enclosing_class_id, graph, closure)
+
+
+def _seen_inside(func_ts: Any, hints: dict[str, tuple[str, str]], imports: frozenset[str]) -> dict[str, tuple[str, str]]:
+    """The hints of the scope around a function as the function sees them: none for a name that it imports itself, and a type with such a
+    name in it is still read outside."""
+    if not imports:
+        return hints
+    imported = imported_in(func_ts)
+    line = _line_around(func_ts, ("function_definition",))
+    return {name: _hint_read_at(hint, imported, line) if imported else hint for name, hint in hints.items() if name not in imports}
+
+
+def _line_around(node: Any, kinds: tuple[str, ...] = ("function_definition", "class_definition")) -> int:
+    """The line of the next statement around ``node`` that opens a scope; 0 for the module."""
+    node = node.parent
+    while node is not None and node.type not in kinds:
+        node = node.parent
+    return node.start_point[0] + 1 if node is not None else 0
+
+
+def _hint_read_at(hint: tuple[str, str], names: frozenset[str], line: int) -> tuple[str, str]:
+    """``read_at`` for a hint and all hints in it."""
+    how, text = hint
+
+    def again(packed: str) -> str:
+        return _pack(_hint_read_at(_unpack(packed), names, line))
+
+    if how == "one_of":
+        return how, _SEP.join(again(part) for part in text.split(_SEP))
+    if how in ("elem", "applied") or how in _STEPLESS:
+        return how, again(text)
+    if how == "item" or how in ("attr_of", "returns_of"):
+        step, _, base = text.partition("|")
+        return how, f"{step}|{again(base)}"
+    if how == "call_item":
+        index, called, callee = text.split("|", 2)
+        return how, f"{index}|{called}|{read_at(callee, names, line)}"
+    return hint if how in ("name", "local_class") else (how, read_at(text, names, line))
 
 
 def _trace_class_scope(
@@ -2046,7 +2191,8 @@ def _collect_receiver_hints(
     text = name_text
 
     def annotated(n: Any, *, inside: bool = True) -> tuple[str, str]:
-        return "annotation", text(n) if scope is None else names_in_full(scope[0], text(n), scope[1], inside=inside)
+        found = text(n) if scope is None else names_in_full(scope[0], text(n), scope[1], inside=inside)
+        return "annotation", found if inside else read_at(found, imported, line)
 
     def call_hint(value: Any | None) -> tuple[str, str] | None:
         hint = _declared_call_hint(value)
@@ -2081,6 +2227,7 @@ def _collect_receiver_hints(
 
     params = scope_node.child_by_field_name("parameters") if scope_node.type == "function_definition" else None
     param_names: set[str] = set()
+    imported, line = (imported_in(scope_node), _line_around(scope_node)) if params is not None else (frozenset[str](), 0)
     if params is not None:
         for p in params.named_children:
             pname = p if p.type == "identifier" else p.child_by_field_name("name") or next(
@@ -2388,6 +2535,7 @@ class _ClassResolver:
         self.imports = _Imports(import_name_index, {
             (n.file_path, name): found for n in graph.iter_nodes() if n.kind == NodeKind.FILE
             for name, found in ((n.metadata or {}).get("import_choices") or {}).items()}, self.ways)
+        self.own_imports = _OwnImports(graph)
         self.same_file = same_file_index
         self.methods = class_method_index
         self.repo_path = repo_path  # module type aliases are read from source: None, none are expanded
@@ -2427,6 +2575,17 @@ class _ClassResolver:
         """``work(*args)``, worked out once per ``key``: all it may be, of which this run takes one (``_Ways``). The files it
         read are kept with the answer and noted again on every use, so each caller records them although the answer comes
         from the cache. ``pending`` answers a cycle back to ``key`` while it is worked out."""
+        own = self.imports.own
+        if cache is self._type_cache and own.file_path == key[1]:
+            key = (*key, own.scope)
+        elif cache is not self._type_cache:  # a fact about a class or a function, whoever asks for it
+            self.imports.own = _NONE_OF_ITS_OWN
+        try:
+            return self._worked_out(cache, key, pending, work, *args)
+        finally:
+            self.imports.own = own
+
+    def _worked_out(self, cache: dict[Any, _Kept], key: Any, pending: Any, work: Callable[..., Any], *args: Any) -> Any:
         hit = cache.get(key)
         if hit is None:
             cache[key] = ([pending], False, frozenset())
@@ -2459,7 +2618,20 @@ class _ClassResolver:
         """Every project class a value of type ``ann`` may be: the class it names, or each union member's, a module
         type alias expanded (``str`` and other classes outside the repository add none). Cached as a whole: a
         member's answer cut short at the depth limit is never cached as its own."""
+        text, line = place_of(ann)
+        if line is not None:
+            with self._read_from(file_path, line):
+                return self.type_classes(text, file_path)
         return self._memo(self._type_cache, (ann, file_path), frozenset(), self._type_classes, ann, file_path, 0)
+
+    @contextmanager
+    def _read_from(self, file_path: str, line: int) -> Iterator[None]:
+        """Names are read as the function or class body that begins at ``line`` reads them, 0 for the module, whoever asks."""
+        outer, self.imports.own = self.imports.own, self.own_imports.at(file_path, line)
+        try:
+            yield
+        finally:
+            self.imports.own = outer
 
     def _type_classes(self, ann: str, file_path: str, depth: int) -> frozenset[str]:
         self._note(file_path)  # the names in ``ann`` are bound by its imports and definitions
@@ -2476,7 +2648,10 @@ class _ClassResolver:
         if cls is not None:
             return frozenset({cls})
         alias = self._type_alias(members[0], file_path)
-        return self._type_classes(alias[0], alias[1], depth + 1) if alias is not None else frozenset()
+        if alias is None:
+            return frozenset()
+        with self._read_from(alias[1], 0):
+            return self._type_classes(alias[0], alias[1], depth + 1)
 
     def _type_alias(self, name: str, file_path: str, depth: int = 0) -> tuple[str, str] | None:
         """(type text, defining file) of the module type alias ``name`` in ``file_path``'s scope: defined there, or
@@ -2753,7 +2928,8 @@ class _ClassResolver:
         hints, scope = self._returned_hints(fn)
         if not hints:
             return own if "@classmethod" in (fn.decorators or []) else None
-        return _all_exact(self.exact(h, fn.file_path, owner, scope, depth=1, own=own) if h else None for h in hints)
+        with self._read_from(fn.file_path, fn.start_line or 0):
+            return _all_exact([self.exact(h, fn.file_path, owner, scope, depth=1, own=own) if h else None for h in hints])
 
     def _fixture_rule(self, hint: tuple[str, str], *_: Any) -> str | None:
         """``fixture`` ``<name>|<function>``: the class of what the fixture that pytest finds for the function gives."""
@@ -3166,6 +3342,10 @@ class _ClassResolver:
         scope: dict[str, tuple[str, str]] | None, depth: int,
     ) -> tuple[str | None, Node | None, str | None]:
         """What ``text(...)`` calls: (class it constructs, or function/method node + owning class)."""
+        text, line = place_of(text)
+        if line is not None:
+            with self._read_from(file_path, line):
+                return self._callee(how, text, file_path, ctx_class, None, depth)
         if how == "constructor":
             cls_id = self.class_ref(text, file_path)
             if cls_id is not None:
@@ -3202,7 +3382,7 @@ class _ClassResolver:
         """``fn``'s return annotation, its classes named as the scope of the ``def`` sees them."""
         if fn.id not in self._return_types:
             ret = (fn.metadata or {}).get("return_type")
-            self._return_types[fn.id] = names_in_full(self.graph, ret, fn) if ret else None
+            self._return_types[fn.id] = self.own_imports.placed(names_in_full(self.graph, ret, fn), fn, inside=False) if ret else None
         return self._return_types[fn.id]
 
     def _return_text(self, fn: Node | None, file_path: str) -> tuple[str | None, str]:
@@ -3218,7 +3398,7 @@ class _ClassResolver:
         self._note(fn.file_path)
         ret = self._return_type(fn)
         if ret:
-            name = _normalize_annotation(ret)
+            name = _normalize_annotation(place_of(ret)[0])
             if owner is not None and name is not None:
                 owner_name = owner.rsplit(":", 2)[1].rsplit(".", 1)[-1]
                 if name in _SELF_TYPES or name == owner_name:
@@ -3232,8 +3412,9 @@ class _ClassResolver:
         typed in its own scope, is one class. Disagreeing or unknown values, a generator -> None. Only a module-level
         function or a method of a module-level class: a def nested in a def also sees its owner's locals."""
         hints, scope = self._returned_hints(fn)
-        return self._the_one(
-            lambda h=h: self.from_hint(h, fn.file_path, ctx_class=owner, scope=scope, depth=1) if h else None for h in hints)
+        with self._read_from(fn.file_path, fn.start_line or 0):
+            return self._the_one(
+                lambda h=h: self.from_hint(h, fn.file_path, ctx_class=owner, scope=scope, depth=1) if h else None for h in hints)
 
     def _returned_hints(self, fn: Node) -> tuple[list[tuple[str, str] | None], dict[str, tuple[str, str]]]:
         """What each ``return`` of an unannotated def gives, and the scope to read it in; none where that can't be read."""
@@ -3243,7 +3424,8 @@ class _ClassResolver:
         values = _returned_values(func, yields=self.fixtures.is_one(fn)) if func is not None else None
         if not values:
             return [], {}
-        scope = _collect_receiver_hints(func, outer=self._module_hints(fn.file_path), scope=(self.graph, fn))
+        outer = _seen_inside(func, self._module_hints(fn.file_path), _collect_local_bindings(func)[1])
+        scope = _collect_receiver_hints(func, outer=outer, scope=(self.graph, fn))
         scope = _given_by_pytest(func, fn) | scope
         return [_returned_hint(value, scope) for value in values], scope
 
@@ -3399,7 +3581,8 @@ class _ClassResolver:
             if not hint or node is None:
                 return None
             in_def = "." in cid.rsplit(":", 2)[1]  # the functions around the class may define the one it names
-            return [hint[0], names_in_full(self.graph, hint[1], node, inside=True)] if in_def else hint, node.file_path
+            text = names_in_full(self.graph, hint[1], node, inside=True) if in_def else hint[1]
+            return [hint[0], self.own_imports.placed(text, node, inside=True)], node.file_path
 
         found = self._nearest(class_id, declared)
         if found is not None:
@@ -3482,7 +3665,9 @@ class _ClassResolver:
     def _class_seen(self, cls: Node, name: str, attr: str) -> str | None:
         """The class ``name`` means where ``cls``'s body sets ``attr``: one nested in ``cls`` further up, else what it
         means around ``cls``. ``cls`` itself is not bound there yet, so its own name is an import's, or a declaration's
-        (``tree_class: type["Tree"]``)."""
+        (``tree_class: type["Tree"]``). A name with its place (``read_at``) means what it does there."""
+        if place_of(name)[1] is not None:
+            return self.class_ref(name, cls.file_path)
         path, qualified, _ = cls.id.rsplit(":", 2)
         nested = self.graph.get_node(f"{path}:{qualified}.{name}:{NodeKind.CLASS}")
         if nested is not None and (nested.start_line or 0) < self._line_set(cls, attr, name):
