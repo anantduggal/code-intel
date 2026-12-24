@@ -12,6 +12,7 @@ from collections.abc import Callable
 from typing import Any
 
 from code_intel.db import GraphStore, among, by_place
+from code_intel.git_settings import without_writing
 from code_intel.gitref import BadRef, bad_ref_message, check_ref, check_repository
 from code_intel.mcp.formatting import format_symbol_ref
 from code_intel.mcp.hints import detect_changes_hints
@@ -66,13 +67,8 @@ def _get_changed_files(repo_path: str, ref: str | None) -> list[str]:
     cmd = ["git", "diff", "--name-only", "--diff-filter=ACMR", "HEAD" if ref is None else ref]
 
     try:
-        result = subprocess.run(
-            cmd,
-            cwd=repo_path,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        with without_writing(repo_path) as env:
+            result = subprocess.run(cmd, cwd=repo_path, env=env, capture_output=True, text=True, timeout=30)
     except (subprocess.SubprocessError, OSError):
         return []
 
