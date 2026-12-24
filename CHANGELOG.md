@@ -1107,6 +1107,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A Python project builds faster.** For each call on a name the build walked every statement above it to see whether the name was bound again,
+  also where no `isinstance` test stood there. It now looks for the test first. Whole builds took about a quarter less processor time in a
+  project of 1,379 files; the graph is the same.
 - A review through the `claude` CLI no longer pays extra to keep its prompts in a cache. Each call wrote its prompt to one, though most calls
   have one turn and no later call has the same prompt: with an API key at 1.25 times the input price, with a claude.ai login at twice.
 - **A question never goes to the net.** In a clone made without its files or trees (`git clone --filter`), git fetches what it has not
