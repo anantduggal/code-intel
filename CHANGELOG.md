@@ -327,6 +327,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: `callers` of a type names the macros whose body builds it or takes it apart.** Add a field to a struct that a `macro_rules!`
+  builds, and the compiler stops in the macro's body: that line is in the answer now. The name is looked up where the macro is used, as
+  rustc does, so of two types of one name the right one is meant.
 - **Rust: a name that both sides of a `|` in a pattern bind has its type.** In `Self::Default(route) | Self::Service(route) => route.call(req)`
   the call had no link, so `callers` left it out.
 - **Rust: a call on what a generic type gives leads to the right type, also behind an `Arc` or a `Box`.** A `Handle<Order>` that derefs to a
