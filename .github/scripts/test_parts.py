@@ -58,7 +58,7 @@ def divide(weight: Mapping[str, float], parts: int) -> list[list[str]]:
 
 def seconds_of_main(get: Get, repo: str) -> tuple[dict[str, float], str]:
     """The seconds by file of the newest commit of main whose tests left them, and which run that was."""
-    commits = [c["sha"] for c in json.loads(get(f"/repos/{repo}/commits?sha=main&per_page=100"))]
+    commits = [c["sha"] for c in json.loads(get(f"/repos/{repo}/commits?sha={os.environ.get('GITHUB_SHA', 'main')}&per_page=100"))]
     left = json.loads(get(f"/repos/{repo}/actions/artifacts?name={SECONDS}&per_page=100"))["artifacts"]
     by_commit = {a["workflow_run"]["head_sha"]: a for a in reversed(left) if not a["expired"]}  # of two for one commit, the newer
     for sha in commits:
