@@ -2994,7 +2994,7 @@ class _ClassResolver:
         self._alias_uses: dict[tuple[str, str], tuple[list[RawCall], frozenset[str]]] = {}
         self._hints_cache: dict[str, dict[str, tuple[str, str]]] = {}
         self._defs_cache: dict[str, dict[int, Any]] = {}
-        self._type_variables_of: dict[str, frozenset[str]] = {}
+        self._type_variables_of: dict[str, dict[str, tuple[str, ...]]] = {}
         self._assigned_cache: dict[str, dict[str, tuple[str, str]]] = {}
         self._returned_cache: dict[tuple[str, str | None], _Kept] = {}
         self._exact_cache: dict[tuple[str, str | None, _Exact], _Kept] = {}
@@ -3128,9 +3128,12 @@ class _ClassResolver:
         if depth > 4:
             return frozenset()
         if len(members) != 1:
-            found = [self.ways.answers(lambda m=m: self._type_classes(m, file_path, depth + 1)) for m in members]
-            classes = dict.fromkeys(c for values, _ in found for value in values for c in sorted(value))
-            self.beside |= {self._outside_type(m, file_path) for m, (values, _) in zip(members, found, strict=True) if not any(values)}
+            parts = [part for m in members for part in self._bounds(m, file_path)]
+            found = [self.ways.answers(lambda m=m, at=at: self._type_classes(m, at, depth + 1)) for m, at, _ in parts]
+            named = {c for (*_, by_bound), (values, _) in zip(parts, found, strict=True) if not by_bound for value in values for c in value}
+            classes = dict.fromkeys(
+                c for values, _ in found for value in values for c in sorted(value) if c in named or named.isdisjoint(self._certain_bases(c)))
+            self.beside |= {self._outside_type(m, at) for (m, at, _), (values, _) in zip(parts, found, strict=True) if not any(values)}
             if any(unsure for _, unsure in found):  # any of them may be the only one
                 return self.ways.take([*(frozenset({c}) for c in classes), frozenset()], unsure=True)
             return frozenset(classes)
@@ -3142,6 +3145,15 @@ class _ClassResolver:
             return frozenset()
         with self._read_from(alias[1], 0):
             return self._type_classes(alias[0], alias[1], depth + 1)
+
+    def _bounds(self, member: str, file_path: str, depth: int = 0) -> list[tuple[str, str, bool]]:
+        """What a member of a union is, with the file to read it in: itself, or for a type variable what it is bound to (True), as it stands
+        for that or a class below it (``Command | C`` with ``C = TypeVar("C", bound=Command)`` is a ``Command``)."""
+        origins = self._origins((file_path, member)) if member.isidentifier() and depth < 4 else ()
+        bound = next(((texts, at) for at, name in origins if (texts := self._type_variables(at).get(name))), None)
+        if bound is None:
+            return [(member, file_path, depth > 0)]
+        return [part for text in bound[0] for m in _union_members(text) for part in self._bounds(m, bound[1], depth + 1)]
 
     def _outside_type(self, ann: str, file_path: str) -> str:
         """The full name of a type that is no project class (``str``, ``typing.Sequence``, ``requests.Session``)."""
@@ -3736,16 +3748,29 @@ class _ClassResolver:
             return True
         return any(there in self._type_variables(module) for module, there in self._origins((fn.file_path, name)))
 
-    def _type_variables(self, file_path: str) -> frozenset[str]:
+    def _type_variables(self, file_path: str) -> dict[str, tuple[str, ...]]:
+        """The type variables of a file, each with the type it is bound to, or with those that it is one of; none for any type. One that a
+        def or a class declares (``def f[C: Command]()``) is there, too, where no other declares it otherwise."""
         if file_path not in self._type_variables_of:
             self._note(file_path)
             tree = cached_parse(Parser(PY_LANGUAGE), self._source(file_path))
-            set_to = [(s.named_children[0].child_by_field_name("left"), s.named_children[0].child_by_field_name("right"))
-                      for s in tree.root_node.named_children if s.type == "expression_statement" and s.named_children[0].type == "assignment"]
-            self._type_variables_of[file_path] = frozenset(
-                name_text(name) for name, value in set_to
-                if value is not None and value.type == "call" and self.typing_name(file_path, name_text(value.child_by_field_name("function"))) == "TypeVar"
-            )
+            found: dict[str, tuple[str, ...]] = {}
+            for definition in self._defs(file_path).values():
+                declared = definition.child_by_field_name("type_parameters")
+                for name, _, bound in (name_text(each).partition(":") for each in (declared.named_children if declared is not None else ())):
+                    written = (bound.partition("=")[0].strip(),) if bound else ()
+                    found[name.strip()] = written if found.get(name.strip(), written) == written else ()
+            for statement in tree.root_node.named_children:
+                assignment = statement.named_children[0] if statement.type == "expression_statement" else statement
+                name, value = (assignment.child_by_field_name(side) for side in ("left", "right")) if assignment.type == "assignment" else (None, None)
+                arguments = value.child_by_field_name("arguments") if value is not None and value.type == "call" else None
+                if name is None or value is None or arguments is None:
+                    continue
+                if self.typing_name(file_path, name_text(value.child_by_field_name("function"))) == "TypeVar":
+                    given = arguments.named_children
+                    bounds = [a.child_by_field_name("value") for a in given if a.type == "keyword_argument" and name_text(a.child_by_field_name("name")) == "bound"]
+                    found[name_text(name)] = tuple(map(name_text, bounds or [a for a in given[1:] if a.type not in ("keyword_argument", "comment")]))
+            self._type_variables_of[file_path] = found
         return self._type_variables_of[file_path]
 
     def _elem_rule(

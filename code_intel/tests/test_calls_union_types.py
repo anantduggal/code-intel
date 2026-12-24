@@ -149,3 +149,53 @@ def test_an_attribute_declared_through_an_alias_is_typed_on_the_else_side(tmp_pa
     graph = build_python_graph(tmp_path, {**SHOP, "app.py": app}, dead_code=False)
     calls = {e.target_id for e in graph.get_edges(edge_type=EdgeType.CALLS) if e.source_id == "app.py:Panel.render:Method"}
     assert {COPY, PAD} <= calls
+
+
+BOUND = """from typing import Callable, TypeVar
+
+
+class Command:
+    def make(self): ...
+class Group(Command):
+    def add(self): ...
+class Other:
+    def make(self): ...
+F = TypeVar("F", bound=Callable)
+CT = TypeVar("CT", bound=Command)
+GT = TypeVar("GT", bound="Group")
+ONE = TypeVar("ONE", Command, Other)
+ANY = TypeVar("ANY")
+
+
+def command(name=None, cls: type[CT] | None = None) -> Callable[[F], Command | CT]: ...
+def bare(f) -> Command | CT: ...
+def below(name=None) -> Callable[[F], Command | GT]: ...
+def new[C: Command](name=None) -> Callable[[F], Command | C]: ...
+def one(name=None) -> Callable[[F], Command | ONE]: ...
+def some(name=None) -> Callable[[F], Command | ANY]: ...
+def option(name) -> Callable[[F], F]: ...
+"""
+SURE, OPEN = {"Command.make": 0.8}, {"Command.make": MAY_RUN}
+DECORATORS = {
+    "@command()": SURE,
+    "@command(cls=Group)": SURE,
+    "@bare": SURE,
+    "@option('x')\n@command()": SURE,
+    "@below()": SURE,
+    "@new()": SURE,
+    "@one()": {**OPEN, "Other.make": MAY_RUN},
+    "@some()": OPEN,
+}
+
+
+def test_a_type_variable_in_a_union_is_what_it_is_bound_to(tmp_path):
+    """``Command | CT`` with ``CT`` bound to ``Command`` is a ``Command``, as click writes it; one bound to nothing can be anything."""
+    uses = "".join(f"\n\n{written}\ndef cli{n}(): ...\n\n\ndef use{n}(): cli{n}.make()\n" for n, written in enumerate(DECORATORS))
+    typed = "\n\ndef typed(x: Command | CT): x.make()\n"
+    graph = build_python_graph(tmp_path, {"app.py": BOUND + uses + typed}, dead_code=False)
+    found = {name: {} for name in (*DECORATORS, "typed")}
+    names = {f"use{n}": written for n, written in enumerate(DECORATORS)} | {"typed": "typed"}
+    for edge in graph.get_edges(edge_type=EdgeType.CALLS):
+        if edge.target_id.endswith(".make:Method"):
+            found[names[edge.source_id.split(":")[1]]][edge.target_id.split(":")[1]] = edge.confidence
+    assert found == {**DECORATORS, "typed": SURE}
