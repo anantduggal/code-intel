@@ -64,7 +64,7 @@ _STAGING_NAME = re.compile(re.escape(STAGING_PREFIX) + r"[0-9]+-[0-9a-f]{8}")  #
 # search sidecars, embedding and enrichment caches) seeds the next build. The entries
 # of a state directory are never seeded: ``--db`` can name a folder that is both.
 # graph.db.wal and graph.db.lock: beside a graph from before December 2026.
-_NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR, NOTE)
+_NOT_SEEDED = (DATABASE, f"{DATABASE}.wal", f"{DATABASE}.lock", ".lock", CURRENT_FILE, LOCK_FILE, GRAPHS_DIR)
 
 
 def clone_or_copy(src: Path, dst: Path) -> str:
@@ -112,7 +112,8 @@ def _seed(source: Path, staging: Path, with_database: bool = False) -> None:
     """Copy the previous state's files into staging, as clones where the file system has them. The database only
     ``with_database``, and never one of another name (:func:`_is_named`)."""
     for item in source.iterdir():
-        if item.name in _NOT_SEEDED or item.name.startswith(STAGING_PREFIX) or _is_named(item):
+        # A question writes its note through a file and a folder beside it whose names begin like the note's: gone a moment later.
+        if item.name in _NOT_SEEDED or item.name.startswith((STAGING_PREFIX, NOTE)) or _is_named(item):
             continue
         if item.is_dir():  # search segments (*.parts)
             (staging / item.name).mkdir()
