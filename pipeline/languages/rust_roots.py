@@ -13,6 +13,8 @@ function alive without a call by name is the language, and rustc seeds its own r
   or a `pub` member of a type or trait reachable that way. Code outside the workspace may call it;
 - `#[no_mangle]` and `#[export_name]` functions, and declarations in `extern` blocks: foreign code is on the other
   side;
+- a function that an attribute macro hands out of the crate (`#[pyfunction]`, `#[tauri::command]`): rust_macros.py. Where nobody can
+  say what a macro does with it, `metadata["dead_code_unsure"]` holds why, and dead code calls it suspected at most;
 - a function an attribute names (`#[arg(value_parser = parse_millis)]`, `#[serde(default = "default_port")]`): the
   derive expands into its call.
 
@@ -36,6 +38,7 @@ from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
 from pipeline.languages.rust import Module
+from pipeline.languages.rust_macros import AttributeMacros
 from pipeline.source import read_source
 
 if TYPE_CHECKING:
@@ -253,6 +256,7 @@ class _Roots:
     attr_names: dict[str, dict[tuple[str | None, str], str]]  # per crate root: paths attributes name
     implemented: set[str]  # node ids of trait methods an impl implements
     trait_impl: dict[str, str]  # node id of an impl method -> the trait it implements
+    macros: AttributeMacros
 
     def reason(self, node_id: str, item: Item, node) -> str | None:
         """The first root rule the function or method matches, as "alive_<category>: why"; None for none."""
@@ -267,6 +271,8 @@ def _entry_main(roots: _Roots, node_id: str, item: Item, node) -> str | None:
     crate = item.module.crate
     if item.kind == "fn" and item.name == "main" and item.module.parent is None and crate.kind in _ENTRY:
         return f"alive_entry: `main` of the {_ENTRY[crate.kind]} `{crate.name}`"
+    if "panic_handler" in (node.decorators or ()):  # Rust Reference, "The panic_handler attribute"
+        return "alive_entry: the panic handler, which the compiler calls"
     return None
 
 
@@ -312,7 +318,7 @@ def _public_function(roots: _Roots, node_id: str, item: Item, node) -> str | Non
 _ROOT_RULES = (_implements_trait, _entry_main, _named_in_attribute, _foreign, _trait_member, _public_member, _public_function)
 
 
-def mark_roots(graph, st: _RepoState) -> Counter:
+def mark_roots(graph, st: _RepoState, root: Path) -> Counter:
     """Write ``dead_code_root`` on the Rust functions and methods that are roots, and let functions and methods into
     dead code. Returns counts by reason category."""
     roots = _Roots(
@@ -320,13 +326,19 @@ def mark_roots(graph, st: _RepoState) -> Counter:
         attr_names=_attribute_names(st),
         implemented={e.target_id for e in graph.get_edges(edge_type=EdgeType.IMPLEMENTS)},
         trait_impl={method_id: "::".join(trait_path) for method_id, _m, _s, _p, trait_path in st.impl_links if trait_path},
+        macros=AttributeMacros(st, graph, root),
     )
     stats: Counter = Counter()
     for node_id, item in st.items.items():
         node = graph.get_node(node_id)
         if node is None or node.kind not in (NodeKind.FUNCTION, NodeKind.METHOD) or item.kind == "macro":
             continue
-        stats[_mark(node, roots.reason(node_id, item, node) if not node.metadata.get("orphan") else None)] += 1
+        reason = roots.reason(node_id, item, node) if not node.metadata.get("orphan") else None
+        if reason is None and not node.metadata.get("orphan"):
+            reason, unsure = roots.macros.of(node_id, item, node.decorators or ())
+            if unsure is not None:
+                node.metadata["dead_code_unsure"] = unsure
+        stats[_mark(node, reason)] += 1
     return stats
 
 

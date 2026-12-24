@@ -2002,6 +2002,14 @@ def detect_dead_code(
         if isinstance(reason, str) and reason.startswith("alive_"):
             alive_reasons.setdefault(nid, reason)
 
+    # 3a'''''. What a language plug-in cannot judge: something it cannot read may use the symbol (a Rust attribute macro). Such a
+    # symbol keeps what it uses, and where nothing else uses it, it is suspected with that reason (rust_macros.py)
+    unsure = {
+        nid: reason
+        for nid, node in symbol_by_id.items()
+        if nid not in alive_reasons and isinstance(reason := (node.metadata or {}).get("dead_code_unsure"), str)
+    }
+
     logger.info("Alive classifications: %d", len(alive_reasons))
 
     # 3b. Forward BFS from entry points (FWD-01 through FWD-05)
@@ -2011,10 +2019,10 @@ def detect_dead_code(
     unmounted_endpoints = _verify_router_mounts(graph, symbol_ids)
 
     # 4. Multi-pass fixed-point (DEAD-001)
-    dead_candidates = _run_fixed_point(symbol_ids, alive_reasons, callers_of)
+    dead_candidates = _run_fixed_point(symbol_ids, alive_reasons | unsure, callers_of)
 
     # 5. SCC detection (DEAD-001)
-    scc_dead = _detect_dead_sccs(symbol_ids, dead_candidates, alive_reasons, callers_of)
+    scc_dead = _detect_dead_sccs(symbol_ids, dead_candidates, alive_reasons | unsure, callers_of)
     dead_candidates.update(scc_dead)
 
     # 5b. Name-read rule: a zero-caller symbol whose name is read anywhere outside its own definition is ALIVE,
@@ -2035,6 +2043,10 @@ def detect_dead_code(
             test_node_ids.add(node.id)
 
     suspected = _detect_suspected(symbol_ids, dead_candidates, alive_reasons, callers_of, caller_confidence, test_node_ids, in_live_text)
+
+    for nid, reason in unsure.items():
+        if not callers_of.get(nid, set()) - dead_candidates:
+            suspected[nid] = reason
 
     # 7. Deprecated detection
     deprecated = _detect_deprecated(symbol_ids, symbol_by_id, repo_path)
@@ -2071,7 +2083,9 @@ def detect_dead_code(
             node.metadata["dead_reason"] = suspected[nid]
             # Determine suspected dead_detail
             reason_text = suspected[nid]
-            if "test" in reason_text:
+            if reason_text == unsure.get(nid):
+                node.metadata["dead_detail"] = "given_to_macro"
+            elif "test" in reason_text:
                 node.metadata["dead_detail"] = "test_only"
             elif "low-confidence" in reason_text or "low_confidence" in reason_text:
                 node.metadata["dead_detail"] = "low_confidence"
