@@ -155,6 +155,39 @@ def test_a_name_that_is_a_field_in_one_build_and_a_method_in_another(tmp_path: P
     assert links[READS, "Box.price"][1] < 1 and links[EdgeType.CALLS, "inner.price"][1] < 1
 
 
+@pytest.mark.parametrize(
+    ("elsewhere", "sure"),
+    [
+        ("type Box struct{}\n", True),  # which does not compile the line
+        ("type inner struct{ price int }\ntype Box struct{ inner }\n", False),
+        ("type inner struct{}\nfunc (inner) price() int { return 1 }\ntype Box struct{ inner }\n", False),
+        ("type Box struct{ price int }\n", False),  # two fields, one for each system
+    ],
+)
+@pytest.mark.parametrize("user", ["a.go", "a_use_linux.go"])
+def test_a_field_of_one_system_is_certain_unless_the_name_is_something_else_in_another(
+    tmp_path: Path, elsewhere: str, sure: bool, user: str
+) -> None:
+    files = {
+        "box_linux.go": "package shop\ntype Box struct{ price int }\n",
+        "box_windows.go": "package shop\n" + elsewhere,
+        user: "package shop\nfunc use(b Box) int { return b.price }\n",
+    }
+    graph = link_module(tmp_path, files)
+    [link] = [e for e in graph.added if e.type == READS and e.target_id == "box_linux.go:Box.price:Field"]
+    assert link.confidence == (1.0 if sure or user != "a.go" else MAY_RUN)
+
+
+def test_a_stub_for_builds_without_cgo_takes_nothing_away(tmp_path: Path) -> None:
+    files = {
+        "box.go": "//go:build cgo\n\npackage shop\ntype Box struct{ price int }\n",
+        "box_stub.go": "//go:build !cgo\n\npackage shop\ntype Box struct{}\n",
+        "a.go": "package shop\nfunc use(b Box) int { return b.price }\n",
+    }
+    [link] = [e for e in link_module(tmp_path, files).added if e.type == READS]
+    assert (link.target_id, link.confidence) == ("box.go:Box.price:Field", 1.0)
+
+
 def test_a_place_that_is_given_on_may_be_set(tmp_path: Path) -> None:
     graph = used(link_module(tmp_path, {"a.go": f"{SHOP}func use(t *Till) {{ set(&t.count) }}\nfunc set(*int) {{}}\n"}))
     assert graph["writes Till.count"]["sure"] == 0.6 and graph["reads Till.count"]["sure"] == 1.0

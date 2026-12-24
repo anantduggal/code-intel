@@ -254,13 +254,12 @@ class Uses:
                 values.add((line, _short(value, self.w.src)))
 
     def _elsewhere_another(self, member: Name, with_it: int) -> bool:
-        """Whether a build that can have this file declares the type without the field: then the name is something else there."""
-        package = self.p._packages.get(member[0])
-        types = package.declared.get(member[1], ()) if package is not None and member[1] else ()
-        return (
-            len(types) > 1
-            and len(meant(self.w.gf.condition, tuple(condition for _node, condition in types), self.w.gf.release)[1]) > with_it
-        )
+        """Whether the name is something else, a method or a field of what is embedded, in a build that has this file too. A build where the
+        type has nothing of that name does not compile the line, so it takes nothing away."""
+        package, (path, owner, name) = self.p._packages.get(member[0]), member
+        if package is None or not owner or len(package.declared.get(owner, ())) <= with_it:
+            return False
+        return sum(each.found for each in self.p.select(TypeRef(path, owner), name, self.w.gf)) > 1
 
 
 def _word(n: SyntaxNode) -> SyntaxNode:
