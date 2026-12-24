@@ -89,20 +89,91 @@ def test_what_only_names_itself_is_confirmed(tmp_path: Path, language: str) -> N
 
 
 EXPORTED = {
-    "with_another_name": "export { quote as publicQuote }",
-    "by_its_name": "export { quote }",
-    "as_the_default": "export default quote",
+    "by_its_name": ("export { quote }", "import { quote } from './quote'\nconsole.log([quote])\n"),
+    "with_another_name": ("export { quote as total }", "import { total } from './quote'\nconsole.log([total])\n"),
+    "as_the_default": ("export default quote", "import Home from './quote'\nconsole.log([Home])\n"),
+    "as_the_default_in_a_list": ("export { quote as default }", "import Home from './quote'\nconsole.log([Home])\n"),
+    "by_a_member": ("export { quote }", "import * as all from './quote'\nconsole.log([all.quote])\n"),
+    "by_the_whole_module": ("export { quote }", "import * as all from './quote'\nconsole.log(Object.values(all))\n"),
 }
 
 
 @pytest.mark.parametrize("name", EXPORTED)
-def test_a_line_that_exports_a_function_names_it(tmp_path: Path, name: str) -> None:
-    """Without the function that line would name nothing."""
+def test_what_a_line_exports_is_dead_until_another_file_takes_it(tmp_path: Path, name: str) -> None:
+    line, use = EXPORTED[name]
     files = {
         "package.json": '{"name": "shop"}\n',
-        "src/quote.ts": f"function quote() {{ return 1 }}\nfunction publicQuote() {{ return 2 }}\n{EXPORTED[name]}\n",
+        "src/quote.ts": f"function quote() {{ return 1 }}\nfunction spare() {{ return 2 }}\n{line}\n",
     }
-    assert _dead(tmp_path, files) == {"publicQuote": "confirmed"}
+    assert _dead(tmp_path / "used", files | {"src/use.ts": use}) == {"spare": "confirmed"}
+    # with another name nothing says ``quote`` where an import is not resolved, so it stays alive
+    alone = {"quote": "confirmed", "spare": "confirmed"} if line == "export { quote }" else {"spare": "confirmed"}
+    assert _dead(tmp_path / "alone", files) == alone
+
+
+MODULE = {  # how it exports -> its text
+    "at_once": "export function quote() {\n  return 1\n}\nexport const LIMIT = 5\nexport class Cart {}\nfunction spare() {\n  return 2\n}\n",
+    "by_a_line": "function quote() {\n  return 1\n}\nconst LIMIT = 5\nclass Cart {}\nexport { quote, LIMIT, Cart }\nfunction spare() {\n  return 2\n}\n",
+}
+WHOLE = {  # how a file uses what a module exports, without naming it
+    "every_value": "import * as all from './x'\nconsole.log(Object.values(all))\n",
+    "in_an_object": "import * as all from './x'\nconsole.log({ all })\n",
+    "spread": "import * as all from './x'\nconsole.log({ ...all })\n",
+    "a_computed_name": "import * as all from './x'\nconsole.log(all[process.argv[2] as 'quote'])\n",
+    "exported": "import * as all from './x'\nexport { all }\n",
+    "through_an_index": "import * as all from './index'\nconsole.log(Object.values(all))\n",
+    "through_an_index_with_a_name": "import { inner } from './index'\nconsole.log(Object.values(inner))\n",
+    "the_rest": "import * as all from './x'\nconst { Cart, ...more } = all\nconsole.log(Cart, more)\n",
+    "loaded": "console.log(Object.values(await import('./x')))\n",
+    "loaded_into_a_variable": "const all = await import('./x')\nconsole.log(Object.values(all))\n",
+    "loaded_then": "import('./x').then((all) => console.log(Object.values(all)))\n",
+    "loaded_into_a_variable_that_is_there": "let all\nall = await import('./x')\nconsole.log(Object.values(all))\n",
+    "loaded_then_by_a_function": "import('./x').then(console.log)\n",
+    "loaded_by_a_function": "const load = () => import('./x')\nload().then(console.log)\n",
+    "required": "console.log(Object.values(require('./x')))\n",
+    "required_by_an_import": "import all = require('./x')\nconsole.log(Object.values(all))\n",
+}
+INDEX = "export * from './x'\nexport * as inner from './x'\n"
+
+
+@pytest.mark.parametrize("text", MODULE)
+@pytest.mark.parametrize("name", WHOLE)
+def test_a_module_that_is_used_as_a_whole(tmp_path: Path, name: str, text: str) -> None:
+    files = {"package.json": '{"name": "shop", "type": "module"}\n', "src/x.ts": MODULE[text], "src/use.ts": WHOLE[name]}
+    if "index" in WHOLE[name]:
+        files["src/index.ts"] = INDEX
+    assert _dead(tmp_path, files) == {"spare": "confirmed"}
+
+
+NAMED = {  # these say what they take
+    "a_member": "import * as all from './x'\nconsole.log(all.quote(), all.Cart)\n",
+    "a_member_by_a_text": "import * as all from './x'\nconsole.log(all['quote'](), all.Cart)\n",
+    "a_member_through_an_index": "import * as all from './index'\nconsole.log(all.quote(), all.Cart)\n",
+    "taken_apart": "import * as all from './x'\nconst { quote, Cart: other } = all\nconsole.log(quote, other)\n",
+    "loaded": "const { quote, Cart } = await import('./x')\nconsole.log(quote, Cart)\n",
+    "loaded_into_a_variable": "const all = await import('./x')\nconsole.log(all.quote(), all.Cart)\n",
+    "loaded_into_a_variable_that_is_there": "let all: any\nall = await import('./x')\nconsole.log(all.quote(), all.Cart)\n",
+    "loaded_into_variables_that_are_there": "let quote, other\n;({ quote, Cart: other } = await import('./x'))\nconsole.log(quote, other)\n",
+    "named_in_a_type": "let quote: typeof import('./x').quote\nlet cart: import('./x').Cart\nconsole.log(quote, cart)\n",
+    "loaded_then": "import('./x').then((all) => console.log(all.quote(), all.Cart))\n",
+    "loaded_then_taken_apart": "import('./x').then(({ quote, Cart }) => console.log(quote, Cart))\n",
+    "required": "const all = require('./x')\nconsole.log(all.quote(), all.Cart)\n",
+    "required_by_an_import": "import all = require('./x')\nconsole.log(all.quote(), all.Cart)\n",
+}
+
+
+@pytest.mark.parametrize("text", MODULE)
+@pytest.mark.parametrize("name", NAMED)
+def test_a_module_of_which_only_some_is_used(tmp_path: Path, name: str, text: str) -> None:
+    files = {"package.json": '{"name": "shop", "type": "module"}\n', "src/x.ts": MODULE[text], "src/use.ts": NAMED[name]}
+    if "index" in NAMED[name]:
+        files["src/index.ts"] = "export * from './x'\n"
+    assert _dead(tmp_path, files) == {"spare": "confirmed", "LIMIT": "confirmed"}
+
+
+def test_an_index_names_what_it_passes_on(tmp_path: Path) -> None:
+    files = {"package.json": '{"name": "shop"}\n', "src/x.ts": MODULE["by_a_line"], "src/index.ts": "export { quote, Cart } from './x'\n"}
+    assert _dead(tmp_path, files) == {"spare": "confirmed", "LIMIT": "confirmed"}
 
 
 @pytest.mark.parametrize(
@@ -152,6 +223,10 @@ COMPUTED = {
     "the_start_in_a_template": "const kind = process.argv[2]\nnew Invoice()[`ref${kind}`]()",
     "the_start_in_a_text": "const kind = process.argv[2]\nnew Invoice()['ref' + kind]()",
     "start_and_end": "const kind = process.argv[2]\nnew Invoice()['re' + kind + 'nd']()",
+    "a_letter_by_its_number": r"new Invoice()['re\u0066und']()",
+    "a_letter_by_its_number_in_a_template": r"new Invoice()[`re\x66und`]()",
+    "a_start_with_a_letter_by_its_number": "const kind = process.argv[2]\n" + r"new Invoice()['r\u{65}f' + kind]()",
+    "a_member_with_a_letter_by_its_number": r"new Invoice().re\u0066und()",
 }
 
 

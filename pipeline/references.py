@@ -25,7 +25,7 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping
-from itertools import pairwise
+from itertools import chain, pairwise
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -35,6 +35,7 @@ from tree_sitter import Language, Parser, Query, QueryCursor, Tree
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
+from pipeline.frameworks import tsast
 from pipeline.module_roots import foreign_roots, repo_tops
 from pipeline.parse_cache import cached_parse
 from pipeline.source import read_source
@@ -741,15 +742,14 @@ _NAMED = (
     "(nested_type_identifier name: (_) @name)",
     "(pair_pattern key: (property_identifier) @name)",
     "(shorthand_property_identifier_pattern) @name",  # ``const { total } = cart``
-    "(subscript_expression index: (string (string_fragment) @name))",
-    "(subscript_expression index: (template_string . (string_fragment) @name .))",
+    "(subscript_expression index: [(string) (template_string)] @text)",
     # ``this["on" + kind]()``: every member whose name begins so may be meant
-    "(subscript_expression index: (template_string . (string_fragment) @start (template_substitution)))",
-    "(subscript_expression index: (binary_expression left: (string (string_fragment) @start)))",
-    "(subscript_expression index: (binary_expression left: (binary_expression left: (string (string_fragment) @start))))",
+    "(subscript_expression index: (binary_expression left: (string) @start))",
+    "(subscript_expression index: (binary_expression left: (binary_expression left: (string) @start)))",
     "(import_specifier name: (_) @name)",
     "(import_clause (identifier) @name)",  # often the name of the default export, and all that is known of a path that is not resolved
-    "(export_specifier name: (_) @name)",
+    "(export_statement (export_clause (export_specifier name: (_) @name)) source: (_))",
+    "(export_specifier name: (_) @name alias: (_))",  # ``export { quote }`` alone uses nothing: who takes it has to name it
 )
 _BARE = frozenset({"identifier", "shorthand_property_identifier", "shorthand_property_identifier_pattern", "type_identifier"})
 #: What gives a name to a definition or a variable, and the field that holds it ("" for any part).
@@ -771,16 +771,22 @@ def names_read(tree: Tree, grammar: Language, source: bytes, own: Mapping[str, b
     named = QueryCursor(_names_query(grammar)).captures(root)
     for node in named.get("name", ()):
         lines.setdefault((node.text or b"").decode("utf-8", errors="replace"), set()).add(node.start_point[0] + 1)
-    for node in named.get("start", ()):  # stored as Python's computed names are: ``on*``, and ``self.on*`` for the reader's own class
-        lines.setdefault(f"{'self.' if _on_this(node) else ''}{_text(node)}*", set()).add(node.start_point[0] + 1)
+    for node in chain(named.get("text", ()), named.get("start", ())):
+        name = tsast.string_value(node) if node.parent is not None and node.parent.type == "subscript_expression" else None
+        if name is None and (start := tsast.string_start(node)):  # stored as Python's computed names are: ``on*``, ``self.on*`` for its own class
+            name = f"{'self.' if _on_this(node) else ''}{start}*"
+        if name:
+            lines.setdefault(name, set()).add(node.start_point[0] + 1)
+    for name in [name for name in lines if "\\" in name]:  # ``cart.t\u006ftal``
+        lines.setdefault(tsast.unescaped(name), set()).update(lines[name])
     # what a script defines a module can name, too: dead code looks for that (``_named_by_modules``), it is rare
     module = not is_script(root)
     bound: dict[int, set[str]] = {}
     for name, found in _bare_names(root, grammar, source, own, module).items():
-        declared = {node.start_byte for node in found if _declares(node)}
+        declared = {node.start_byte for node in found if declares(node)}
         hidden = len(declared) > 1 and own.get(name) is False  # a variable of a function may have the name, too
         for node in found:
-            if node.start_byte not in declared and not (hidden and _is_variable(node, name, bound)):
+            if node.start_byte not in declared and not _only_exports(node) and not (hidden and _is_variable(node, name, bound)):
                 lines.setdefault(name, set()).add(node.start_point[0] + 1)
     # a query gives its nodes in another order at each parse, and a graph is compared as it is written
     return {name: _kept(sorted(at)) for name, at in sorted(lines.items())}
@@ -795,6 +801,11 @@ def _kept(lines: list[int]) -> list[int]:
 def is_script(root: Any) -> bool:
     """Whether a file has no import and no export: what it defines at its top every other file of the page can name."""
     return not any(child.type in ("import_statement", "export_statement") for child in root.children)
+
+
+def _only_exports(node: Any) -> bool:
+    """``export { quote }``. With another name it stays a use: an import of that name may lead nowhere, and then nothing says ``quote``."""
+    return node.parent.type == "export_specifier" and node.parent.child_by_field_name("alias") is None
 
 
 def _on_this(index: Any) -> bool:
@@ -820,15 +831,21 @@ def _bare_names(root: Any, grammar: Language, source: bytes, own: Collection[str
                 out.setdefault(name, []).append(node)
         return out
     for name in filter(None, own):
-        text = name.encode()
-        start = source.find(text)
-        while start >= 0:
-            end = start + len(text)
-            node = root.descendant_for_byte_range(start, end)
-            if node is not None and (node.start_byte, node.end_byte) == (start, end) and node.type in _BARE:
-                out.setdefault(name, []).append(node)
-            start = source.find(text, end)
+        if found := list(places_of(name, root, source)):
+            out[name] = found
     return out
+
+
+def places_of(name: str, inside: Any, source: bytes) -> Iterator[Any]:
+    """Where a file, or one node of it, has a name without an object before it. The text is searched, not the tree."""
+    text = name.encode()
+    start = source.find(text, inside.start_byte, inside.end_byte)
+    while start >= 0:
+        end = start + len(text)
+        node = inside.descendant_for_byte_range(start, end)
+        if node is not None and (node.start_byte, node.end_byte) == (start, end) and node.type in _BARE:
+            yield node
+        start = source.find(text, end, inside.end_byte)
 
 
 #: Searching the text for each name is faster than a walk through all names while they are few: most files define fewer than ten.
@@ -847,7 +864,8 @@ def _is_variable(node: Any, name: str, bound: dict[int, set[str]]) -> bool:
     return False
 
 
-def _declares(node: Any) -> bool:
+def declares(node: Any) -> bool:
+    """Whether a name stands there as the name of a definition or a variable."""
     field = _DECLARES.get(node.parent.type)
     return field == "" or (field is not None and node.parent.child_by_field_name(field) == node)
 
