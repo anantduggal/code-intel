@@ -247,6 +247,11 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`code-intel dead` no longer calls the exports of a TypeScript or JavaScript module dead when other code takes the
+  module as a whole:** `import * as schema from "./schema"` and `drizzle(db, { schema })`, `Object.values(all)`,
+  `all[key]`, `{ ...all }`, `Object.values(await import("./x"))`, also through an index with `export * from`. And a
+  function that is only exported by a line of its own, `export { total }`, and that no other code names is listed
+  again. A member name written with an escape (`cart["t\u006ftal"]`) counts as that name.
 - **`code-intel dead` no longer names the Rust functions that a macro hands out of the crate.** Tauri commands, what PyO3, napi-rs, wasm-bindgen
   and UniFFI export, the Rust side of a cxx bridge, Anchor instructions, and the resolvers and handlers of async-graphql, zbus and
   poem-openapi are called from JavaScript, Python, C++ or by a framework, so no Rust code calls them, and they were listed as confirmed
