@@ -14,7 +14,7 @@ from pipeline.languages.base import RepoCtx
 from pipeline.languages.java import JavaPlugin
 from pipeline.symbol_table import SymbolTable
 
-pytestmark = needs_grammar
+pytestmark = [needs_grammar, pytest.mark.measuring]
 STORE = """package shop;
 import java.util.function.*;
 class Store {

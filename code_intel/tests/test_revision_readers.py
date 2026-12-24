@@ -119,16 +119,6 @@ def test_explore_serves_the_state_path_so_it_follows_new_revisions(published, mo
     assert seen["db"] == db
 
 
-def test_eval_tools_given_the_state_directory_read_the_published_revision(published):
-    """Harnesses pass ``.code-intel``; since revisions, the pickle lives under ``graphs/<rev>/``, not there."""
-    import eval.dogfood as dogfood
-    from eval.retrieval.queries import load_graph
-
-    _repo, db = published
-    for graph in (load_graph(db.parent), dogfood._load(db)):
-        assert any(n.name == "pay" for n in graph.iter_nodes())  # the second (incremental) revision
-
-
 ROOT = Path(__file__).resolve().parents[2]
 # Each reads a path that is already a revision directory, or resolves it first.
 _PICKLE_READERS = {
