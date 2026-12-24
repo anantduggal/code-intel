@@ -11,6 +11,7 @@ import pytest
 from code_intel.constants import EdgeType
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.ts_modules import _NODE, ModuleResolver, relative_import
+from pipeline.ts_parser import _extract_ts_symbols, _Surroundings, parse_file
 
 
 def _resolver(root: Path, files: Mapping[str, object]) -> ModuleResolver:
@@ -552,3 +553,66 @@ def test_every_module_of_node_that_needs_no_prefix_is_known() -> None:
     asked = ["node", "-p", "require('module').builtinModules.join(' ')"]
     installed = subprocess.run(asked, capture_output=True, text=True, check=True, timeout=60).stdout.split()
     assert installed and not {name for name in installed if not name.startswith(("_", "node:"))} - _NODE
+
+
+def test_a_function_that_a_call_gets_is_a_symbol_named_by_that_call(tmp_path: Path) -> None:
+    files = {
+        "app.ts": """import { load, save } from "./store"
+app.get("/x", (c) => load(c))
+app.post("/x", auth, async (c) => { [1].map((n) => save(n)) })
+app.route("/y").get((c) => load(c))
+export async function routes(app: any) { app.get("/x", async (c: any) => load(c)); save(1) }
+export function wrapped(app: any) { app.put("/w", checked(async (c: any) => load(c))); log("rows", rows.map((row) => save(row))) }
+export class Server { start(app: any) { app.on("done", function () { save(2) }) } }
+export function plain(list: number[]) { return list.reduce((a, x) => { save(x); return a }, 0) }
+export function texts(s: string) { fetch("/x").then((r) => load(r)); return s.split(",").map((x) => load(x)) }
+export function verbs(app: any) { app.route("/v").get((c: any) => load(c)).post((c: any) => save(c)) }
+export function deep(app: any) { app.group("/g", (g: any) => { g.get("/h", (c: any) => load(c)) }) }
+""",
+        "Bell.vue": """<script setup lang="ts">
+import { load, save } from "./store"
+onMounted(() => load(1))
+socket.on("ring", () => save(1))
+</script>
+""",
+        "chain.ts": """import { load, save } from "./store"
+export const app = new Hono().get("/a", (c) => load(c)).post("/b", (c) => save(c))
+export const user = cache((id) => load(id))
+""",
+        "store.ts": "export function save(x: unknown) { return x }\nexport function load(x: unknown) { return x }\n",
+        "store.test.ts": 'import { save } from "./store"\nit("adds two", () => { save(1) })\n',
+    }
+    graph = build_graph(tmp_path, files)
+    handed = {n.id.removesuffix(":Function"): n for n in graph.iter_nodes() if (n.metadata or {}).get("handed") is not None}
+    assert {name: n.name for name, n in handed.items()} == {
+        "app.ts:app.get#1": 'app.get("/x")', "app.ts:app.post#1": 'app.post("/x")', "app.ts:app.route.get#1": 'app.route("/y").get()',
+        "app.ts:routes.app.get#1": 'app.get("/x")', "app.ts:Server.start.app.on#1": 'app.on("done")',
+        "app.ts:verbs.app.route.get#1": 'app.route("/v").get()', "app.ts:verbs.app.route.post#1": 'app.route("/v").post()',
+        "Bell.vue:socket.on#1": 'socket.on("ring")', "app.ts:wrapped.app.put#1": 'app.put("/w")', "app.ts:deep.app.group#1": 'app.group("/g")', "app.ts:deep.g.get#1": 'g.get("/h")',
+        "chain.ts:app.get#1": 'get("/a")', "chain.ts:app.post#1": 'post("/b")',
+    }  # fmt: skip
+    links = {(str(e.type), *(i.split(":")[0][0] + ":" + i.split(":")[1] for i in (e.source_id, e.target_id))) for e in graph.iter_edges()}
+    assert {link[1:] for link in links if link[0] == "CALLS"} == {
+        ("a:app.get#1", "s:load"), ("a:app.post#1", "s:save"), ("a:app.route.get#1", "s:load"), ("a:routes.app.get#1", "s:load"),
+        ("a:texts", "s:load"), ("a:verbs.app.route.get#1", "s:load"), ("a:verbs.app.route.post#1", "s:save"), ("B:Bell", "s:load"),
+        ("B:socket.on#1", "s:save"), ("a:wrapped.app.put#1", "s:load"), ("a:wrapped", "s:save"), ("a:routes", "s:save"), ("a:Server.start.app.on#1", "s:save"), ("a:plain", "s:save"), ("a:deep.g.get#1", "s:load"),
+        ("c:app.get#1", "s:load"), ("c:app.post#1", "s:save"), ("c:user", "s:load"), ("s:store.test.ts", "s:save"),
+    }  # fmt: skip
+    # who hands one on depends on it, so ``load`` leads to ``routes`` and to ``app``, too
+    assert {link[1:] for link in links if link[0] == "REFERENCES"} == {
+        ("a:verbs", "a:verbs.app.route.get#1"), ("a:verbs", "a:verbs.app.route.post#1"), ("B:Bell", "B:socket.on#1"),
+        ("a:routes", "a:routes.app.get#1"), ("a:wrapped", "a:wrapped.app.put#1"), ("a:Server.start", "a:Server.start.app.on#1"), ("a:deep", "a:deep.app.group#1"),
+        ("a:deep.app.group#1", "a:deep.g.get#1"), ("c:app", "c:app.get#1"), ("c:app", "c:app.post#1"), ("c:app", "s:load"), ("c:app", "s:save"),
+    }  # fmt: skip
+
+
+def test_a_long_chain_of_routes_is_looked_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """1,000 routes on one ``app`` are a tree of 2,000 levels: 40 seconds when each went up through all of them."""
+    looked: list[int] = []
+    further = _Surroundings._one_further_in
+    monkeypatch.setattr(_Surroundings, "_one_further_in", lambda self, node, place: looked.append(node.id) or further(self, node, place))
+    code = "app" + "".join(f"\n  .get('/a{i}', (c) => load(c))" for i in range(200)) + "\n"
+    parsed = parse_file("a.ts", code.encode())
+    nodes, _ = _extract_ts_symbols(parsed.tree, parsed.source, "a.ts")
+    assert [n.name for n in nodes] == [f"app.get('/a{i}')" for i in range(200)]
+    assert len(looked) == len(set(looked)) < 200 * 6
