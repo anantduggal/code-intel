@@ -249,7 +249,8 @@ def judged(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[str, str
 def test_what_an_entry_leads_to_is_alive(judged: dict[str, tuple[str, str]], name: str) -> None:
     status, reason = judged[name]
     assert status not in ("dead", "suspected"), judged[name]
-    assert reason.startswith(("alive_public_api: given to the users of ", "has live callers")), judged[name]
+    ways = ("alive_public_api: given to the users of ", "has live callers", "alive_override: ")  # the last: built on Error, or on a mixin
+    assert reason.startswith(ways), judged[name]
 
 
 def test_what_an_entry_exports_says_for_whom(judged: dict[str, tuple[str, str]]) -> None:
