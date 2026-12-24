@@ -1123,6 +1123,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- 46 tests of an update of TypeScript, each with a repository of its own, are six: the cases stand side by side, each in a folder
+  of its own.
 - A build of a Go project does less work to read the modules that it uses: a file of theirs was parsed again when any file of its package
   might name a type as Go names one of its own, and finding the bodies of functions, which are left out, tried each letter by itself.
 - A build of a Go project works out what a type is made of, which package a name belongs to and whether a type is an interface once, not
