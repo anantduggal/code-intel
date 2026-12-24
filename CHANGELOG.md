@@ -274,6 +274,10 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **With `--db` of another repository git is asked there, too.** `code-intel prepush --base BRANCH --db OTHER/.code-intel/graph.db`, typed
+  elsewhere, looked for the branch in the folder it was typed in, and `callers` held OTHER's graph against that folder's `HEAD`. Now `--repo`
+  stands for the repository that the graph is of, unless it is typed. `code-intel docs --db ...` reads the code and the history there, too;
+  its pages still go into the repository one stands in.
 - **A Go name that still means the same to those who use it is no longer called "removed but still used".** A Go name belongs to
   its package, which is all files of a folder: `type Order = Purchase`, `var Price = prices.Of`, the function in another file or
   one for each system keep every use working, in a program and in tests as well. The review took the old definition for gone, and
