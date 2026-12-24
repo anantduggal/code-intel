@@ -88,6 +88,7 @@ class RawCall:
     as_read: bool = False  # An attribute loaded elsewhere (``box.size + 1``): an edge only if it is a property's read
     local_names: frozenset[str] = frozenset()  # Names bound in the caller's own scope (not by import)
     local_imports: frozenset[str] = frozenset()  # Names bound by imports inside the caller
+    defaults: Mapping[str, str] = field(default_factory=dict)  # Parameter -> the name that it stands for by default (``_named_defaults``)
     receiver_hint: tuple[str, str] | None = None  # (how, type text) known for ``receiver``
     file_defs: frozenset[str] = frozenset()  # Non-method def/class names anywhere in the file, never imported there
     scope_hints: dict[str, tuple[str, str]] | None = None  # Known types of names in the caller's scope
@@ -1199,6 +1200,7 @@ class _Closure:
     hints: dict[str, tuple[str, str]]
     names: frozenset[str] = frozenset()
     imports: frozenset[str] = frozenset()
+    defaults: dict[str, str] = field(default_factory=dict)
     aliases: dict[str, _Alias] = field(default_factory=dict)
     defs: dict[str, str] = field(default_factory=dict)
     reads: _FileReads | None = None  # the file's, for the collectors of each def scope
@@ -1248,7 +1250,8 @@ def _trace_def_scope(
     scope = _given_by_pytest(func_ts, graph.get_node(caller_id) if caller_qual else None) | scope
     scope.update({name: ("local_class", nid) for name, nid in inner_ids.items() if nid.endswith(f":{NodeKind.CLASS}")})
     closure = _Closure(
-        scope, outer.names | local_names, (outer.imports - local_names) | local_imports, aliases,
+        scope, outer.names | local_names, (outer.imports - local_names) | local_imports,
+        {**{k: v for k, v in outer.defaults.items() if k not in local_names}, **_named_defaults(func_ts, outer.names, found)}, aliases,
         {**{k: v for k, v in outer.defs.items() if k not in local_names}, **inner_ids}, outer.reads,
         _own_object(func_ts) if _in_class_body(func_ts) else outer.own if outer.own not in local_names | local_imports else "",
     )
@@ -1452,7 +1455,7 @@ def _bound_by(statement: SyntaxNode) -> set[str]:
 def _apply_closure(raws: list[RawCall], closure: _Closure) -> None:
     """Give each call of a scope what the scope sees: its names, import bindings, receiver hints and nested defs."""
     for raw in raws:
-        raw.local_names, raw.local_imports = closure.names, closure.imports
+        raw.local_names, raw.local_imports, raw.defaults = closure.names, closure.imports, closure.defaults
         raw.scope_hints = closure.hints
         raw.local_defs = closure.defs or None
         if raw.call_type == "attribute" and raw.receiver_hint is None and raw.receiver not in (None, "self", "cls"):
@@ -2013,6 +2016,20 @@ def _param_names(params: Any | None) -> Iterator[str]:
             yield ident.text.decode("utf-8", errors="replace")
 
 
+def _named_defaults(func_node: Any, around: frozenset[str], found: list[Any]) -> dict[str, str]:
+    """The parameters without a type whose default is a name of the file (``def run(kit=kit)``, ``kit=shop.kit``) and that the body does not
+    set. ``around``: the names of the functions around, which are none of the file's."""
+    params = func_node.child_by_field_name("parameters")
+    named: dict[str, str] = {}
+    for p in params.named_children if params is not None else ():
+        name, value = p.child_by_field_name("name"), p.child_by_field_name("value")
+        if p.type == "default_parameter" and name is not None and name.type == "identifier" and value is not None:
+            text = name_text(value)
+            if value.type in ("identifier", "attribute") and all(map(str.isidentifier, text.split("."))) and text.split(".")[0] not in around:
+                named[name_text(name)] = text
+    return {k: v for k, v in named.items() if k not in _body_bindings(func_node.child_by_field_name("body"), found)[0]} if named else {}
+
+
 _COMPREHENSIONS = frozenset({"list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression"})
 _INNER_SCOPES = _COMPREHENSIONS | {"lambda"}  # scopes inside a function whose names hide the function's
 _TARGET_GROUPS = frozenset({
@@ -2104,8 +2121,10 @@ def _bind_chain_names(hint: tuple[str, str], bind: Any) -> tuple[str, str] | Non
         return hint
     step, base = _chain_parts(how, text)
     bound = _bind_chain_names(base, bind)
-    if bound is None or bound[0] == "classref":  # a class object's ``first`` is the property object, not its value
+    if bound is None:
         return None
+    if bound[0] == "classref":  # a name of the module, so this is a longer one: ``shop.views``, and ``shop.views.View()`` calls it
+        return {"attr_of": ("classref", f"{bound[1]}.{step}"), "returns_of": ("call_attr", f"{bound[1]}.{step}")}.get(how)
     return (how, _pack(bound) if how in _STEPLESS else f"{step}|{_pack(bound)}")
 
 
@@ -2120,6 +2139,39 @@ def _as_chain(hint: tuple[str, str], scope: dict[str, tuple[str, str]] | None) -
     if how == "call_attr" and scope and head in scope and scope[head][0] != "classref":
         return ("returns_of", f"{attr}|{_pack(('name', head))}")
     return hint
+
+
+def _named_first(hint: tuple[str, str]) -> str | None:
+    """The first name that a call or a chain is written with: ``shop`` of ``shop.views.View()``."""
+    return hint[1].partition(".")[0] if hint[0] in ("constructor", "call_attr") else _chain_head(hint)
+
+
+def _with_first(hint: tuple[str, str], name: str) -> tuple[str, str]:
+    """A call or a chain with another first name: ``lib.kit.Cart()`` for ``kit.Cart()``."""
+    how, text = hint
+    if how in ("constructor", "call_attr"):
+        whole = f"{name}{text[len(text.partition('.')[0]):]}"
+        return "call_attr" if "." in whole else "constructor", whole
+    if how == "name":
+        first, *steps = name.split(".")
+        chain = "name", first
+        for step in steps:
+            chain = "attr_of", f"{step}|{_pack(chain)}"
+        return chain
+    step, base = _chain_parts(how, text)
+    return how, _pack(_with_first(base, name)) if how in _STEPLESS else f"{step}|{_pack(_with_first(base, name))}"
+
+
+def _written(hint: tuple[str, str]) -> str | None:
+    """The dotted name that a chain of names is, ``shop.views``; None with a call or a subscript in it."""
+    how, text = hint
+    if how == "name":
+        return text
+    if how != "attr_of":
+        return None
+    step, base = _chain_parts(how, text)
+    before = _written(base)
+    return f"{before}.{step}" if before is not None else None
 
 
 def _chain_head(hint: tuple[str, str]) -> str | None:
@@ -2757,7 +2809,7 @@ class _ClassResolver:
             self._alias_cache[file_path] = module_type_aliases(tree.root_node) if tree is not None else {}
         return self._alias_cache[file_path]
 
-    def _module_hints(self, file_path: str) -> dict[str, tuple[str, str]]:
+    def module_hints(self, file_path: str) -> dict[str, tuple[str, str]]:
         """The receiver hints of ``file_path``'s module scope (``x: T = ...``, ``x = T()``), as its own calls use
         them."""
         self._note(file_path)
@@ -2771,10 +2823,10 @@ class _ClassResolver:
         followed through re-exports, or ``m.x``), as m's own scope types it, and whether it is of just that
         class (``x: T = ...``: a subclass may run instead). Unknown -> None."""
         for module, name in self._origins(self._value_origin(file_path, receiver)):
-            hint = self._module_hints(module).get(name)
+            hint = self.module_hints(module).get(name)
             if hint is not None:
-                cls = self.from_hint(hint, module, scope=self._module_hints(module))
-                return (cls, self.exact(hint, module, scope=self._module_hints(module))) if cls is not None else None
+                cls = self.from_hint(hint, module, scope=self.module_hints(module))
+                return (cls, self.exact(hint, module, scope=self.module_hints(module))) if cls is not None else None
         return None
 
     def _origins(self, origin: tuple[str, str] | None) -> Iterator[tuple[str, str]]:
@@ -2844,15 +2896,35 @@ class _ClassResolver:
             own = f"{file_path}:{name}:{NodeKind.CLASS}"  # ``Cart.Item``, a class nested in one of the file's
             if (file_path, name.split(".", 1)[0]) not in self.imports and self.graph.get_node(own) is not None:
                 return own
-            head, _, tail = name.rpartition(".")
-            if "." in head:
-                return None
-            member = self.module_member(self.imports.get((file_path, head)), tail)
+            member = self._dotted(name, file_path)
             return member if member is not None and member.endswith(f":{NodeKind.CLASS}") else None
         target = self.imports.get((file_path, name)) or self.same_file.get((file_path, name)) or self.star_member(file_path, name)
         if target is not None and target.endswith(f":{NodeKind.CLASS}"):
             return target
         return None
+
+    @staticmethod
+    def _called_by_name(base: tuple[str, str], step: str, scope: dict[str, tuple[str, str]] | None) -> str | None:
+        """``shop.views.View`` of ``shop.views.View()``; None when it starts at a value of the scope, or not at a name."""
+        written = _written(base)
+        return f"{written}.{step}" if written is not None and written.partition(".")[0] not in (scope or {}) else None
+
+    def _dotted(self, name: str, file_path: str) -> str | None:
+        """What ``shop.views.View`` names: from the longest part that an import of the file binds (``import shop.views``, ``from shop
+        import views``) on, step by step, a module's member, a module it imports, or a class nested in a class."""
+        parts = name.split(".")
+        at = next((n for n in range(len(parts) - 1, 0, -1) if (file_path, ".".join(parts[:n])) in self.imports), 0)
+        found = self.imports.get((file_path, ".".join(parts[:at]))) if at else None
+        for part in parts[at:]:
+            if found is None:
+                return None
+            path, qualified, kind = found.rsplit(":", 2)
+            if kind == NodeKind.FILE:
+                imported = self.imports.get((path, part)) or ""
+                found = self.module_member(found, part) or (imported if imported.endswith(f":{NodeKind.FILE}") else None)
+            else:
+                found = _existing(self.graph, f"{path}:{qualified}.{part}:{NodeKind.CLASS}") if kind == NodeKind.CLASS else None
+        return found
 
     def from_hint(
         self,
@@ -2917,6 +2989,8 @@ class _ClassResolver:
             if owner is not None:
                 on = own if base == ("name", "self") else again(base)
                 return self._returns_exactly(self._method(owner, step), owner, on) if how == "returns_of" else self.exact_attr(owner, step, on, depth)
+            if how == "returns_of" and (name := self._called_by_name(base, step, scope)) is not None:
+                return again(("call_attr", name))
         return None
 
     def exact_attr(self, owner: str, attr: str, on: _Exact, depth: int = 0) -> _Exact:
@@ -3119,6 +3193,10 @@ class _ClassResolver:
         owner = self._chain_owner(base, file_path, ctx_class, scope, depth)
         if how == "item_of":
             return self._item_class(owner, base, file_path, ctx_class, scope, depth)
+        if owner is None and how == "returns_of" and (name := self._called_by_name(base, step, scope)) is not None:
+            made, fn, of = self._callee("call_attr", name, file_path, ctx_class, scope, depth)
+            if made is not None or fn is not None:
+                return made or self._returns(fn, of)
         if owner is None:  # no project class: ``d.get(k)`` of a declared ``dict[K, V]`` still has a type
             return self._text_class(*self._container_call_text(how, step, base, file_path, ctx_class, scope, depth))
         if how == "attr_of":
@@ -3385,7 +3463,7 @@ class _ClassResolver:
                 if raw is not None and raw[0] == "annotation" and _is_type_of(raw[1]):
                     return self.class_ref(raw[1], where), None, None
             return None, method, owner
-        member = self.module_member(self.imports.get((file_path, head)), attr) if "." not in head else None
+        member = self._dotted(text, file_path)
         node = self.graph.get_node(member) if member is not None and member.endswith(f":{NodeKind.FUNCTION}") else None
         return None, node, None
 
@@ -3435,7 +3513,7 @@ class _ClassResolver:
         values = _returned_values(func, yields=self.fixtures.is_one(fn)) if func is not None else None
         if not values:
             return [], {}
-        outer = _seen_inside(func, self._module_hints(fn.file_path), _collect_local_bindings(func)[1])
+        outer = _seen_inside(func, self.module_hints(fn.file_path), _collect_local_bindings(func)[1])
         scope = _collect_receiver_hints(func, outer=outer, scope=(self.graph, fn))
         scope = _given_by_pytest(func, fn) | scope
         return [_returned_hint(value, scope) for value in values], scope
@@ -4781,12 +4859,29 @@ def _unless_its_own(found: _Exact, on: _Exact, owner: str, member: str) -> _Exac
     return None if found is None else found | ({(owner, member)} if on is None else on)
 
 
+def _by_default(call: RawCall, classes: _ClassResolver, given: tuple[str, str]) -> tuple[str, _Exact] | None:
+    """As ``_receiver_type`` for a parameter that may be what its default names, read where the ``def`` stands. Possible, never certain: a
+    caller can hand in another."""
+    scope = classes.module_hints(call.caller_file)
+    cls = classes.from_hint(given, call.caller_file, None, scope)
+    if cls is None and (name := _written(given)) is not None:  # ``main=views.MAIN``
+        value = classes.imported_value(call.caller_file, name)
+        cls = value[0] if value is not None else None
+    cls = classes.ways.take([cls, None], unsure=True) if cls is not None else None
+    return (cls, classes.exact(given, call.caller_file, None, scope)) if cls is not None else None
+
+
 def _receiver_type(call: RawCall, classes: _ClassResolver) -> tuple[str, _Exact] | None:
     """The class of ``x`` in ``x.m()``, and whether it is of just that class (``exact``; else a subclass may run instead). A hint
     of the caller's scope types x; else an x the caller does not bind itself is a class object
     (``Cart.empty()``: exactly that class), or an imported value (``from m import x``, ``m.x``) of the type m's module
     scope gives it."""
     hint = call.receiver_hint
+    head = _named_first(hint) if hint else (call.receiver or "").partition(".")[0]
+    if head is not None and head in call.defaults and head not in (call.scope_hints or {}):
+        return _by_default(call, classes, _with_first(hint or _with_first(("name", ""), call.receiver or ""), call.defaults[head]))
+    if hint and head in call.local_names - call.local_imports and head not in (call.scope_hints or {}) and head not in ("self", "cls"):
+        return None  # ``views.View()`` where ``views`` is a parameter, not the module that the file imports
     cls = classes.from_hint(hint, call.caller_file, call.enclosing_class_id, call.scope_hints) if hint else None
     if cls is not None and hint is not None:
         return cls, classes.exact(hint, call.caller_file, call.enclosing_class_id, call.scope_hints)
