@@ -789,8 +789,8 @@ def test_a_graph_of_an_older_version_that_nothing_can_build_again(
     found = asyncio.run(server.call_tool("search", {"query": "old_rate"}))  # its search index comes along
     assert "shop/tax.py" in str(found)
     with TestClient(create_serve_app(asked), base_url="http://localhost") as page:
-        said = page.post("/api/mcp", json={"method": "tools/call", "params": {"name": "page", "arguments": {"question": "totals"}}}).json()
-    assert json.loads(said["result"]["content"][0]["text"])["nodes"] > 10
+        said = page.post("/api/mcp", json={"method": "tools/call", "params": {"name": "drawing", "arguments": {}}}).json()
+    assert json.loads(said["result"]["content"][0]["text"])["kinds"]["function"] > 2
     assert {file: file.read_bytes() for file in kept.parent.rglob("*") if file.is_file()} == before
 
 

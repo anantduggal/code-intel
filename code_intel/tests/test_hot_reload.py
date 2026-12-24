@@ -161,7 +161,7 @@ def test_http_server_health_and_bridge_follow_the_revision(tmp_path: Path) -> No
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
-        "params": {"name": "page", "arguments": {"question": "named", "text": "apply_discount", "limit": 5}},
+        "params": {"name": "find", "arguments": {"text": "apply_discount"}},
     }
     search = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "query", "arguments": {"query": "apply_discount"}}}
     with TestClient(create_serve_app(db), base_url="http://localhost") as client:
@@ -176,6 +176,6 @@ def test_http_server_health_and_bridge_follow_the_revision(tmp_path: Path) -> No
         rev2 = client.get("/health").json()["revision"]
         assert rev2 != rev1 and rev2 == _current_rev(db)
         found = json.loads(client.post("/api/mcp", json=named).json()["result"]["content"][0]["text"])
-        assert found == ["shop/cart/discount.py:apply_discount:Function"]
+        assert [found[0]["at"], len(found)] == ["shop/cart/discount.py:apply_discount:Function", 1]
         hits = json.loads(client.post("/api/mcp", json=search).json()["result"]["content"][0]["text"])
         assert any(h["node_id"].startswith("shop/cart/discount.py:apply_discount") for h in hits)

@@ -34,6 +34,7 @@ from mcp.types import CallToolResult, ContentBlock, TextContent
 from code_intel.db import GraphStore
 from code_intel.freshness.ask import is_read_over, up_to_date
 from code_intel.freshness.revisions import CURRENT_FILE, DATABASE, RevisionStore, resolve_graph, state_dir_of, state_of
+from code_intel.mcp.serving import ServingGraph
 from pipeline.file_state import stamp
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,8 @@ class GraphState:
     rev: str | None
     adapter: GraphStore
     mcp: FastMCP
+    #: What the tools read: the whole graph in memory, or the store where it cannot be held.
+    graph: ServingGraph | GraphStore | None = None
     _extras: dict[str, Any] = field(default_factory=dict)
 
     def cached(self, key: str, make: Callable[[], Any]) -> Any:
