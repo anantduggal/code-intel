@@ -17,6 +17,7 @@ from click.testing import CliRunner
 from code_intel.cli import cli
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import Repo
 from pipeline.fingerprint import BuildManifest
 from pipeline.languages import load_plugins
@@ -194,6 +195,9 @@ def test_no_stage_reads_a_repository_file_the_next_update_does_not_watch(tmp_pat
     assert direct == {}  # a noted name read past the helper may be noted for the wrong kind of stage
     assert seen.listings <= LISTS_FOLDERS
     assert {"pyproject.toml", "AGENTS.md", "go.mod", "Cargo.toml", "packages/web/base.json"} <= known.keys()  # they were read
+    settings = ("package.json", "tsconfig.json", "pnpm-workspace.yaml", "packages/web/base.json")
+    assert {path for path in settings if manifest.looked_for.links.reads(path)} == set()  # else each edit of one is a full build
+    assert all(manifest.looked_for.ts_imports.reads(path) for path in settings)
 
 
 def test_what_was_looked_for_is_found_by_name_ending_or_module() -> None:
@@ -270,7 +274,7 @@ def _build_graph(repo: Repo, db: Path) -> tuple[list[str], KnowledgeGraph]:
     result = CliRunner().invoke(cli, ["build", "--repo", str(repo.path), "--db", str(db), "--verbose"])
     assert result.exit_code == 0, result.output
     named = [line.strip().removeprefix(LEAVES) for line in result.output.splitlines() if LEAVES in line]
-    return named, KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")[0]
+    return named, load_graph(graph_dir(db))
 
 
 def _content(graph: KnowledgeGraph) -> tuple[list[str], list[str]]:

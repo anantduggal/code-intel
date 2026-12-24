@@ -1,4 +1,4 @@
-"""The build summary, the pickle and the database describe the same stored graph."""
+"""The build summary and the database describe the same stored graph."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ def _summary_edges(output: str) -> dict[str, int]:
     return out
 
 
-def test_summary_pickle_and_db_agree(tmp_path: Path, monkeypatch) -> None:
+def test_summary_and_database_agree(tmp_path: Path, monkeypatch) -> None:
     for key in ("GCP_CREDENTIALS_JSON", "GOOGLE_CREDENTIALS_JSON"):
         monkeypatch.delenv(key, raising=False)
     repo = Repo(tmp_path / "repo")
@@ -87,13 +87,13 @@ def test_summary_pickle_and_db_agree(tmp_path: Path, monkeypatch) -> None:
     output = build(repo.path, db, incremental=False)
 
     summary = _summary_edges(output)
-    pickled: dict[str, int] = {}
+    read: dict[str, int] = {}
     for e in load(db).iter_edges():
-        pickled[e.type.value] = pickled.get(e.type.value, 0) + 1
+        read[e.type.value] = read.get(e.type.value, 0) + 1
     adapter = GraphStore(resolve_graph(db))
     adapter.init_db()
     rows = adapter.query(
         "SELECT r.type, count(*) FROM Link r JOIN CodeNode a ON a.num = r.source JOIN CodeNode b ON b.num = r.target GROUP BY r.type"
     )
     stored = {t: int(n) for t, n in rows}
-    assert summary == pickled == stored
+    assert summary == read == stored

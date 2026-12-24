@@ -14,7 +14,7 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.freshness.revisions import graph_dir
-from code_intel.graph import KnowledgeGraph
+from code_intel.graph_diff import load_graph
 from code_intel.tests.differential import Repo
 from code_intel.tests.test_update_sees_every_change import TS, Step, _deleted, _link, _named
 from pipeline.fingerprint import _was_listed
@@ -147,7 +147,7 @@ def _builds(repo: Repo, folder: Path, frontend: bool) -> Callable[..., tuple[boo
         sides = ["--repo", str(repo.path), *(["--frontend", str(repo.path)] if frontend else [])]
         result = CliRunner().invoke(cli, ["build", *sides, "--db", str(db), "--verbose", *options])
         assert result.exit_code == 0, result.output
-        graph, _ = KnowledgeGraph.deserialize(graph_dir(db) / "graph.pickle")
+        graph = load_graph(graph_dir(db))
         return "falling back" in result.output, sorted(map(repr, graph.iter_nodes())), sorted(map(repr, graph.iter_edges()))
 
     return build
@@ -203,12 +203,12 @@ def test_what_happens_to_a_project_file_while_the_stages_run_is_seen_by_the_next
     module, _, function = stage.rpartition(".")
     asked, done = getattr(importlib.import_module(module), function), []
 
-    def changes_once(*args):
-        first = asked(*args) if stage == LISTS_GUIDES else None
+    def changes_once(*args, **named):
+        first = asked(*args, **named) if stage == LISTS_GUIDES else None
         if not done:
             change(repo)
             done.append(name)
-        return asked(*args) if first is None else first
+        return asked(*args, **named) if first is None else first
 
     with monkeypatch.context() as patch:
         patch.setattr(stage, changes_once)
@@ -276,7 +276,7 @@ def test_a_tool_that_writes_the_same_settings_in_every_build_costs_no_full_build
     repo, files, writes = Repo(tmp_path / "repo"), {**TS, "packages/web/tsconfig.json": TSCONFIG.format("old")}, _aliases("old")
     _start(repo, files if held else TS)
     walk = importlib.import_module("pipeline.ts_file_walker").source_files
-    monkeypatch.setattr(WALKS, lambda *args: (writes(repo), walk(*args))[1])
+    monkeypatch.setattr(WALKS, lambda *args, **named: (writes(repo), walk(*args, **named))[1])
     build, full = _builds(repo, tmp_path, frontend=True), []
     build("kept")
     for n in range(1, 4):

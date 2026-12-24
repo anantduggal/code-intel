@@ -782,3 +782,4 @@ def test_a_file_forgets_what_its_import_no_longer_leads_to(tmp_path: Path) -> No
     shop.metadata["imports"][0]["source"] = "./other"
     resolve_ts_imports(graph, SymbolTable(), tmp_path)
     assert "dead_code_refs" not in shop.metadata and shop.metadata["repo"] == "fe"
+    assert "leads_to" not in shop.metadata["imports"][0]

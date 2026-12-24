@@ -18,7 +18,7 @@ from code_intel.graph import KnowledgeGraph
 from pipeline.build import LanguageBuild, RepoPlan, apply_post_calls, build_languages, language_phases, select_plugins
 from pipeline.languages.ts_public_api import take_over_marks
 from pipeline.symbol_table import SymbolTable
-from pipeline.ts_file_walker import SourceFiles, is_ts_path, source_files
+from pipeline.ts_file_walker import SourceFiles, has_source, is_ts_path, source_files
 from pipeline.workspace_graph import FRONTEND, RepoGraph, WorkspaceGraph
 
 if TYPE_CHECKING:
@@ -45,14 +45,17 @@ class TsSource:
         keeps a tracked file of it. A Python repository whose only JS is a committed bundle builds as before."""
         if self.frontend is not None:
             return False
-        return bool(self.typescript is not None and self.sources.kept)
+        return self.typescript is not None and has_source(self.repo, self._tracked)
 
     @cached_property
     def sources(self) -> SourceFiles:
         """The TS/JS files the walk reads and the ones it leaves out, among those the repository's patterns keep."""
-        root = self.frontend or self.repo
+        return source_files(self.frontend or self.repo, self._tracked)
+
+    @cached_property
+    def _tracked(self) -> list[str]:
         keep = self.scan.source_predicate("be" if self.frontend is None else "fe", lambda _path: True)
-        return source_files(root, [f for f in self.scan.scanner.files(root) if keep(f)])
+        return [f for f in self.scan.scanner.files(self.frontend or self.repo) if keep(f)]
 
     @property
     def root(self) -> Path | None:
@@ -98,12 +101,9 @@ def _as_joined(plans: list[RepoPlan]) -> list[RepoPlan]:
     return [replace(plan, ctx=replace(plan.ctx, mount="")) if plan.ctx.side == "fe" else plan for plan in plans]
 
 
-def skeleton_at_real_paths(root_walk: KnowledgeGraph, repo: Path, scan: ScanContext) -> KnowledgeGraph:
+def skeleton_at_real_paths(root_walk: KnowledgeGraph, ts_walk: KnowledgeGraph) -> KnowledgeGraph:
     """``root_walk`` (the repository's full walk) joined with its TS/JS walk at real paths: the File/Folder skeleton
     of a build of the repository's own TS/JS, for an incremental build to sync against."""
-    from pipeline.ts_file_walker import walk_ts_repo
-
-    ts_walk = walk_ts_repo(repo, **scan.walk_kwargs("fe", repo))
     return _join(root_walk, ts_walk, SymbolTable())[0]
 
 
@@ -121,7 +121,6 @@ def _join(rest: KnowledgeGraph, ts: KnowledgeGraph, ts_symtab: SymbolTable) -> t
     joined.graph._import_digests = rest._import_digests.copy()
     joined.graph._checked = {**rest.checked()}
     joined.graph._unanswered = rest.unanswered | ts.unanswered
-    joined.graph._sources_kept = rest.sources_kept
     return joined.graph, joined.symtab
 
 

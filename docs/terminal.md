@@ -93,9 +93,9 @@ kind     ┃ name         ┃ where             ┃ callers ┃ status ┃ id
 Function │ format_price │ shop/pricing.py:1 │ 1       │ alive  │ shop/pricing.py:format_price:Function
 ```
 
-`callers` lists what calls a symbol, production code first; code that only refers to it (imports it, passes it on,
-extends it) stands in a table of its own. `conf` is the edge's confidence (see [Tiers](#tiers)). Then it says what a search
-of the files finds besides: each line of code that names the symbol and that no link explains, and how many lines are no use of it:
+`callers` lists what calls a symbol, production code first; what only may call it (`conf` 0.60) stands below and is
+counted apart, and code that only refers to it (imports it, passes it on, extends it) stands in a table of its own. `conf` is the edge's confidence (see [Tiers](#tiers)).
+Then it says what a search of the files finds besides: each line of code that names the symbol and that no link explains, and how many lines are no use of it:
 
 ```console
 $ code-intel callers Cart.add_item
@@ -203,7 +203,7 @@ It reports:
 
 - the changed symbols (a symbol the diff adds is marked `added`);
 - **changed fields**: when only a field of a class, struct, interface or enum changed, its name, who sets it and who reads it
-  by the links of the graph (Python and Go), and the other places in the code that name it. Those are unproven: another class
+  by the links of the graph (Python, TypeScript, JavaScript and Go), and the other places in the code that name it. Those are unproven: another class
   may have a field of that name. None of them is in a tier. Who uses the class
   is likely affected; who builds a Python dataclass or `NamedTuple` will break where its new constructor refuses the old call;
 - every dependent by tier;

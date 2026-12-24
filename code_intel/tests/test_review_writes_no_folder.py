@@ -118,7 +118,18 @@ def test_files_that_git_writes_otherwise_are_read_from_the_folder(git_repo, tmp_
 
 
 @pytest.mark.parametrize(
-    "other", [{"asked": 5}, {"asked": {"names": 5}}, {"files": 5}, {"files": [[]]}, {"languages": None}, {"languages": [[]]}], ids=str
+    "other",
+    [
+        {"asked": 5},
+        {"asked": {"names": 5}},
+        {"asked": {"names": ["tsconfig.json"]}},
+        {"asked": {"links": 5}},
+        {"files": 5},
+        {"files": [[]]},
+        {"languages": None},
+        {"languages": [[]]},
+    ],
+    ids=str,
 )
 def test_a_cache_of_another_form_is_built_anew(git_repo, tmp_path, other):
     """It lies in the repository, which may bring one of its own."""
@@ -127,12 +138,12 @@ def test_a_cache_of_another_form_is_built_anew(git_repo, tmp_path, other):
     kept = sorted((tmp_path / "cache").glob("*.pickle"))
     assert len(kept) == 2
     for path in kept:
-        said = _load(path)
+        said = _load(path, repo.path)
         assert said is not None
         path.write_bytes(pickle.dumps(tuple(said._replace(**other)), protocol=5))
-        assert _load(path) is None
+        assert _load(path, repo.path) is None
     assert _said(repo, base, head, tmp_path / "cache") == first
-    assert all(_load(path) is not None for path in kept)
+    assert all(_load(path, repo.path) is not None for path in kept)
 
 
 def test_the_folder_is_written_when_somebody_asks_for_it(git_repo, tmp_path, written):

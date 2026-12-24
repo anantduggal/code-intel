@@ -17,12 +17,14 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from code_intel.graph import KnowledgeGraph  # noqa: E402 (needs ROOT on sys.path)
+from code_intel.graph_diff import load_graph  # noqa: E402
 from pipeline.invariants import diff_layer1  # noqa: E402
 
 
@@ -47,12 +49,24 @@ def _build(repo: Path, db: Path, *, incremental: bool = False) -> tuple[int, str
     return _run(args)
 
 
+def _build_base(repo: Path, ref: str, tree: Path, db: Path) -> tuple[int, str, float]:
+    """The graph of *ref*, from a worktree of its own at *tree*, which is gone afterwards. The command runs in a process of its own: two in
+    this one would share its sys.stdout, by which :func:`_run` catches what a command says."""
+    base = _base_worktree(repo, ref, tree)
+    try:
+        t = time.perf_counter()
+        command = "import sys; sys.path.insert(0, sys.argv.pop(1)); from code_intel.cli import cli; cli()"
+        args = [sys.executable, "-c", command, str(ROOT), "build", "--repo", str(base), "--db", str(db)]
+        done = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+        return done.returncode, done.stdout, time.perf_counter() - t
+    finally:
+        subprocess.run(["git", "worktree", "remove", "--force", str(base)], cwd=repo, capture_output=True)
+
+
 def _load(db: Path) -> KnowledgeGraph:
     from code_intel.freshness.revisions import resolve_graph
 
-    # The build publishes each graph as a revision (<state>/graphs/<rev>/), so the pickle sits next to the resolved path.
-    graph, _symbols = KnowledgeGraph.deserialize(resolve_graph(db).parent / "graph.pickle")
-    return graph
+    return load_graph(resolve_graph(db))
 
 
 def _dead_rows(graph: KnowledgeGraph) -> tuple[list[tuple[str, int, str, str]], Counter[str]]:
@@ -93,7 +107,10 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="dogfood-") as tmp:
         work = Path(tmp)
         full_db = work / "full" / "graph.db"
-        rc, log, secs = _build(repo, full_db)
+        inc_db = work / "inc" / "graph.db"
+        with ThreadPoolExecutor(1) as beside:  # neither build needs the other
+            base = beside.submit(_build_base, repo, args.base, work / "base", inc_db) if args.base else None
+            rc, log, secs = _build(repo, full_db)
         if rc != 0:
             out += [f"**Full build failed** (exit {rc}):", "", "```", log[-4000:], "```"]
             _emit(out, args.summary)
@@ -109,13 +126,8 @@ def main(argv: list[str] | None = None) -> int:
         if rc != 0:
             out += ["", "```", log[-4000:], "```"]
 
-        if args.base:
-            inc_db = work / "inc" / "graph.db"
-            base_tree = _base_worktree(repo, args.base, work / "base")
-            try:
-                rc_b, log_b, secs_b = _build(base_tree, inc_db)
-            finally:
-                subprocess.run(["git", "worktree", "remove", "--force", str(base_tree)], cwd=repo, capture_output=True)
+        if base:
+            rc_b, log_b, secs_b = base.result()
             rc_i, log_i, secs_i = _build(repo, inc_db, incremental=True) if rc_b == 0 else (rc_b, log_b, 0.0)
             if rc_i != 0:
                 failed = True
@@ -125,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
                 d = diff_layer1(_load(inc_db), full)
                 same = d.empty
                 out.append(
-                    f"- Incremental from `{args.base}`: base build {secs_b:.1f} s, update {secs_i:.1f} s ({took}); "
+                    f"- Incremental from `{args.base}`: base build {secs_b:.1f} s (beside the full one), update {secs_i:.1f} s ({took}); "
                     f"Layer 1 vs full: {'IDENTICAL' if same else 'DIFFERS ' + str(d.summary())}"
                 )
                 failed |= args.strict_incremental and not same

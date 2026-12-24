@@ -20,7 +20,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping
 from functools import partial
 from typing import Any, NamedTuple, NotRequired, TypedDict
 
-from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, RUNS, EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, CONSTRUCTOR_INIT, MAY_RUN, RUNS, EdgeType, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import Dependent, Dependents, Fits, StoredFits, may_run, only_possible
 from code_intel.graph import CONFIDENT, Place, SurePlace, joined_places, places_of, sure_places
@@ -760,7 +760,7 @@ def who_reaches(node_id: str, adapter: Any, max_depth: int | None = None) -> tup
     name_places(adapter, tiers)
     rows = {s["id"]: dict(s, tier=t) for t in _TIER_ORDER for s in tiers[t]}
     links = {(a, b): row for a, on in steps.items() for b, row in on.items()}
-    hops, sure = _hops(links, own, max_depth), _hops({pair: row for pair, row in links.items() if not only_possible(row)}, own, max_depth)
+    hops, sure = _hops(links, own, max_depth), _hops({pair: row for pair, row in links.items() if not _only_may(row)}, own, max_depth)
     for a, row in rows.items():
         row["possible"] = a not in sure
     ways = {
@@ -778,6 +778,11 @@ def who_reaches(node_id: str, adapter: Any, max_depth: int | None = None) -> tup
         for a, found in needs.items()
     ]
     return _each_place_once(list(rows.values()), more_than_imports), sorted(shape, key=stable_key)
+
+
+def _only_may(row: Mapping[str, Any]) -> bool:
+    """Whether this link only may be: a call through an interface, of an override, or on a value whose type nobody knows."""
+    return only_possible(row) or (row["via"] in RUNS and row["confidence"] <= MAY_RUN)
 
 
 def _surest_and_nearest(row: dict[str, Any]) -> tuple[Any, ...]:

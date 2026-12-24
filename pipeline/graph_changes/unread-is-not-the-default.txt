@@ -1,0 +1,2 @@
+In Vue and Svelte, a kept value has the type that is written for it also where that cannot be read, and in JavaScript a store may hold another value. In SvelteKit and Nuxt, a
+name whose setting cannot be read leads nowhere, and `~`, `@`, `~~` and `@@` in a layer of Nuxt lead into the layer.

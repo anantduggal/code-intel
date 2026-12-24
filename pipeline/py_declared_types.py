@@ -34,7 +34,12 @@ _DEFINITIONS = frozenset({"function_definition", "class_definition", "decorated_
 
 
 def name_text(node: Any) -> str:
-    """The text of an expression; of ``a.b`` its names and the dot, without what may stand between them: a line break, a comment."""
+    """The text of an expression, of a type or an expression in parentheses that of what stands in them; of ``a.b`` its names and the
+    dot, without what may stand between them: a line break, a comment."""
+    if node.type in ("type", "parenthesized_expression"):
+        inside = [child for child in node.named_children if child.type != "comment"]
+        if len(inside) == 1:
+            return name_text(inside[0])
     if node.type == "attribute":
         parts = node.child_by_field_name("object"), node.child_by_field_name("attribute")
         if None not in parts:
@@ -336,13 +341,15 @@ def _type_checking_names(root: Any) -> dict[str, bool | None]:
     return {name: False if is_false(name) else None for name in bound}
 
 
-def class_attr_types(cls_node: Any, qualified: str, *, methods: bool = True) -> dict[str, list[str]]:
-    """Attribute name -> hint for one class (its own body and ``methods``; bases are the tracer's job). ``qualified`` is
-    the class's name in full."""
+def class_attributes(cls_node: Any, qualified: str, *, methods: bool = True) -> tuple[dict[str, list[str]], list[str]]:
+    """Attribute name -> hint for one class (its own body and ``methods``; bases are the tracer's job), and the names of the
+    attributes without one. ``qualified`` is the class's name in full."""
+    others: set[str] = set()
     found: dict[str, list[list[str]]] = {}
     own: dict[str, list[list[str]]] = {}  # the attribute's own annotations: ``x: T`` in the body, ``self.x: T = ...``
 
     def add(name: str, hints: list[list[str]], declared: bool = False) -> None:
+        others.add(name)
         if hints:
             found.setdefault(name, []).extend(hints)
             if declared:
@@ -421,7 +428,8 @@ def class_attr_types(cls_node: Any, qualified: str, *, methods: bool = True) -> 
                         stack.append(child)
 
     agreed = {name: _agreed(own.get(name) or hints) for name, hints in found.items()}
-    return {name: hint for name, hint in agreed.items() if hint is not None}
+    typed = {name: hint for name, hint in agreed.items() if hint is not None}
+    return typed, sorted(others - typed.keys())
 
 
 def _agreed(hints: list[list[str]]) -> list[str] | None:

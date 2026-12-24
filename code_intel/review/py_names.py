@@ -155,6 +155,11 @@ class Module:
 
     # -- names
 
+    @property
+    def nodes(self) -> list[tuple[ast.AST, Place]]:
+        """Every node of the file, and where it stands."""
+        return self._nodes
+
     def bound_in(self, scope: ast.AST) -> dict[str, Bindings]:
         """The names a scope binds itself."""
         return self._bound.get(id(scope), {})

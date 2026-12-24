@@ -124,8 +124,8 @@ SPEC = LanguageSpec(
     builtins=GO_BUILTINS,
     default_excludes=("vendor/",),
 )
-_BUILTIN_TYPE = re.compile(  # what may be the declaration of a type with a builtin one's name
-    rb"^[ \t]*(?:type[ \t]+)?(?:" + b"|".join(sorted(name.encode() for name in GO_BASIC_TYPES)) + rb")[ \t]+[\w=*\[(]", re.M)
+_BUILTIN_TYPE = re.compile(  # what may be the declaration of a type with a builtin one's name; no file begins with one
+    rb"\n[ \t]*(?:type[ \t]+)?(?:" + b"|".join(sorted(name.encode() for name in GO_BASIC_TYPES)) + rb")[ \t]+[\w=*\[(]")
 _MAIN = re.compile(rb"^func[ \t]+main[ \t]*\(", re.M)
 _EVERY_BUILD = 2  # see build_rank
 _LONGEST = 1 << 16  # characters of a type without its aliases; of a longer one is not known what it is, so it may fit
@@ -1214,9 +1214,8 @@ class GoPlugin(BaseLanguagePlugin):
                 read.append((rank, package, path, source, condition))
         name = max(read, key=lambda item: item[0])[1] if read else ""
         read = [item for item in read if item[1] == name]
-        if any(_BUILTIN_TYPE.search(source) for *_head, source, _condition in read):
-            declared = (self._top_level(source, types_only=True) for *_head, source, _condition in read)
-            self._hidden[ipath] = frozenset().union(*declared) & GO_BASIC_TYPES
+        declared = (self._top_level(source, types_only=True) for *_head, source, _condition in read if _BUILTIN_TYPE.search(source))
+        self._hidden[ipath] = frozenset().union(*declared) & GO_BASIC_TYPES
         for rank, _package, path, source, condition in read:
             at = f"{ipath}/{path.name}"
             self._parse_file(KnowledgeGraph(), SymbolTable(), Node(f"{at}:{path.name}:File", path.name, NodeKind.FILE, at), path,
@@ -1746,7 +1745,7 @@ class _CallWalker:
         self.pkg = gf.package
         self.file_id = f"{gf.path}:{gf.path.rsplit('/', 1)[-1]}:File"
         self.scopes = _Scopes()
-        self.used: dict[tuple[str, str], tuple[list[Edge], set[int]]] = {}  # (user, type) -> the links made, and the lines
+        self.used: dict[tuple[str, str], tuple[list[Edge], set[tuple[int, int]]]] = {}  # (user, type) -> the links made, and the places
         self._known: dict[tuple[int, int], tuple[object, _Gives]] = {}  # place of an expression -> the names as they were, and what it gives
         self._of_package: dict[tuple[int, int], tuple[object, tuple[str, str]]] = {}  # the same for `pkg.Name`, see _qualified
         self.handover, self.uses = Handover(self), Uses(self)
@@ -1780,10 +1779,12 @@ class _CallWalker:
                     if spec.type in ("type_spec", "type_alias"):
                         self.scopes = _Scopes()
                         self._walk_type(spec)
-        for links, lines in self.used.values():
-            if len(lines) > 1:
-                for link in links:
-                    link.metadata["places"] = in_order([line] for line in lines)
+        for links, places in self.used.values():
+            first, *more = in_order(places)
+            for link in links:
+                link.metadata["call_at"] = first
+                if more:
+                    link.metadata["places"] = [first, *more]
         self.uses.give()
 
     def _node_at(self, decl) -> str | None:
@@ -1922,11 +1923,11 @@ class _CallWalker:
                 refs.append(target)
 
     def _type_edge(self, user: str, target: str, context: str, n) -> None:
-        """One link for a user and a type, which `run` gives every line at the end: types are named so often that a link for each
-        place would be work for all that reads the links before they are joined."""
+        """One link for a user and a type, which `run` gives every place at the end: types are named so often that a link for each
+        one would be work for all that reads the links before they are joined."""
         if target == user:
             return
-        line = n.start_point[0] + 1
+        line, column = self.place(last_name(n))
         if (user, target) not in self.used:
             links = [
                 Edge(source_id=user, target_id=to, type=EdgeType.USES_TYPE, confidence=confidence,
@@ -1937,7 +1938,7 @@ class _CallWalker:
                 self._refer(user, link.target_id)
                 self.graph.add_edge(link)
             self.used[user, target] = links, set()
-        self.used[user, target][1].add(line)
+        self.used[user, target][1].add((line, column))
 
     def _bind_params(self, decl) -> None:
         """Declare the parameters and named results of a function. They begin with its body (Go spec, "Declarations and
@@ -2475,14 +2476,14 @@ class _CallWalker:
     def _link(self, caller: str, target: str, tier: str, conf: float, n, named, *, kind: EdgeType = EdgeType.CALLS,
               **extra: str | bool) -> None:
         """A link for the call or the use ``n``. ``named``: the node of the name that says what is meant; None where none stands there."""
-        line, place = n.start_point[0] + 1, {"call_at": self._place(named)} if named is not None else {}
+        line, place = n.start_point[0] + 1, {"call_at": self.place(named)} if named is not None else {}
         self.stats[tier if kind == EdgeType.CALLS else "used as a value"] += 1
         if kind == EdgeType.CALLS and "build_twin" in extra:  # in one of the builds the call is certain
             self._refer(caller, target)
         self.graph.add_edge(Edge(source_id=caller, target_id=target, type=kind, confidence=conf,
                                  metadata={"resolution_tier": tier, "call_line": line, **place, "source_line": line, "language": "go", **extra}))
 
-    def _place(self, named) -> list[int]:
+    def place(self, named) -> list[int]:
         """The line on which a name begins, from 1, and the characters before it there."""
         row, column = named.start_point
         return [row + 1, len(self.src[named.start_byte - column : named.start_byte].decode("utf-8", errors="replace"))]

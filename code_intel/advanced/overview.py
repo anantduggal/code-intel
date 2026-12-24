@@ -347,7 +347,7 @@ def resolve_scope(adapter: GraphStore, target: str) -> tuple[Scope | None, list[
         scope = find(adapter, path)
         if scope is not None:
             return scope, []
-    return None, _suggestions(adapter, path)
+    return None, suggestions(adapter, path)
 
 
 def _file_scope(adapter: GraphStore, path: str) -> Scope | None:
@@ -393,7 +393,7 @@ def _members(metadata: Any) -> int:
         return 0
 
 
-def _suggestions(adapter: GraphStore, path: str) -> list[str]:
+def suggestions(adapter: GraphStore, path: str) -> list[str]:
     """Paths whose name holds or nearly spells the target's last part (``carts`` finds ``cart.py``), shortest
     first, and communities whose name holds it."""
     part = path.rsplit("/", 1)[-1].lower()
@@ -405,7 +405,7 @@ def _suggestions(adapter: GraphStore, path: str) -> list[str]:
     stems: defaultdict[str, list[str]] = defaultdict(list)
     for p in paths:
         stems[os.path.splitext(os.path.basename(p))[0].lower()].append(p)
-    near = [p for stem in difflib.get_close_matches(part, stems, n=5, cutoff=0.75) for p in stems[stem]]
+    near = [p for stem in difflib.get_close_matches(os.path.splitext(part)[0], stems, n=5, cutoff=0.75) for p in stems[stem]]
     found = dict.fromkeys([*(p for p in paths if part in p.lower()), *near])
     names = adapter.query(
         "SELECT DISTINCT name FROM CodeNode WHERE kind = 'Community' AND instr(lower(name), :part) > 0 ORDER BY name LIMIT 3",

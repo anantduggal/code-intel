@@ -823,15 +823,18 @@ DEFAULTS = 'import axios from "axios"\naxios.defaults.baseURL = "BASE"\n'
 
 @pytest.mark.parametrize("beside", [True, False], ids=["frontend_beside", "one_repository"])
 def test_an_update_gives_what_a_build_gives(tmp_path: Path, beside: bool) -> None:
-    """Only the base address changes, in a file that sends nothing; then only the call, or its client; then only a route."""
+    """Three apps that send to one server. In one only the base address changes, in a file that sends nothing; in the next only the
+    call, or its client; in the last only the address that all its requests share. Then only the server's route changes."""
     server = Repo(tmp_path / "server")
     web = Repo(tmp_path / "web") if beside else server
     frontend = ["--frontend", str(web.path)] if beside else []
-    web.write("package.json", json.dumps({"name": "web", "dependencies": {"axios": "1", "some-router": "1"}}))
-    web.write("src/client.ts", CLIENT.replace("BASE", "/api"))
-    web.write("src/shop.ts", CALLER)
+    for app in ("base", "call", "shared"):
+        web.write(f"{app}/package.json", json.dumps({"name": app, "dependencies": {"axios": "1", "some-router": "1"}}))
+    for app in ("base", "call"):
+        web.write(f"{app}/src/client.ts", CLIENT.replace("BASE", "/api"))
+        web.write(f"{app}/src/shop.ts", CALLER)
     for n in range(9):
-        web.write(f"src/pad{n}.ts", f"export const pad{n} = {n}\n")
+        web.write(f"base/src/pad{n}.ts", f"export const pad{n} = {n}\n")
         server.write(f"pad{n}.py", f"pad = {n}\n")
     if beside:
         web.commit("base")
@@ -849,35 +852,51 @@ def test_an_update_gives_what_a_build_gives(tmp_path: Path, beside: bool) -> Non
         """Each request with all that is known of it."""
         return {n.id: n.metadata for n in load(tmp_path / name / "graph.db").iter_nodes() if n.kind == NodeKind.API_CALL}
 
-    def reaches(found: set[tuple[EdgeType, str, str, float]]) -> bool:
-        return any(kind == EdgeType.CALLS and target == "main.py:list_items:Function" for kind, _, target, _ in found)
+    def reach(found: set[tuple[EdgeType, str, str, float]]) -> set[tuple[str, float]]:
+        """The apps with a request that ends at the server's handler, and how sure that is."""
+        ends = {(s, sure) for kind, s, target, sure in found if kind == EdgeType.CALLS and target == "main.py:list_items:Function"}
+        return {(app, sure) for app in ("base", "call", "shared") for source, sure in ends if f"{app}/src/" in source}
 
-    assert reaches(links("kept"))
+    assert reach(links("kept")) == {("base", 0.95), ("call", 0.95)}
     push = CALLER.replace("./client", "some-router").replace("api.get", "api")
-    steps = [
-        (web, "src/client.ts", CLIENT.replace("BASE", "/v2"), False),
-        (web, "src/client.ts", CLIENT.replace("BASE", "/api"), True),
-        (web, "src/shop.ts", CALLER.replace('"/items"', '"/nothing"'), False),
-        (web, "src/shop.ts", push, False),
-        (web, "src/shop.ts", CALLER, True),
-        (server, "main.py", ROUTES.replace("/api/items", "/api/goods"), False),
-        (server, "main.py", ROUTES, True),
-        (server, "README.md", "No source file changes.\n", True),
-        (web, "src/setup.ts", DEFAULTS.replace("BASE", "https://other.example"), True),
-        (web, "src/plain.ts", CALL.replace("/items", "/api/items"), True),
-        (web, "src/setup.ts", DEFAULTS.replace("BASE", "/api"), True),
-        (web, "src/setup.ts", "export const nothing = 1\n", True),  # no file imports it, and src/plain.ts depends on it
+    shared, other = DEFAULTS.replace("BASE", "/api"), DEFAULTS.replace("BASE", "https://other.example")
+    all_sure = {("base", 0.95), ("call", 0.95), ("shared", 0.95)}
+    steps: list[tuple[dict[str, str], set[tuple[str, float]]]] = [
+        (
+            {
+                "base/src/client.ts": CLIENT.replace("BASE", "/v2"),
+                "call/src/shop.ts": CALLER.replace('"/items"', '"/nothing"'),
+                "shared/src/setup.ts": other,
+            },
+            set(),
+        ),
+        (  # what the file that sets the address said is kept, though nobody reads it now: no file imports it, so it is not sure
+            {
+                "base/src/client.ts": CLIENT.replace("BASE", "/api"),
+                "call/src/shop.ts": push,
+                "shared/src/plain.ts": CALL.replace("/items", "/api/items"),
+            },
+            {("base", 0.95), ("shared", 0.6)},
+        ),
+        ({"call/src/shop.ts": CALLER, "shared/src/setup.ts": shared}, {("base", 0.95), ("call", 0.95), ("shared", 0.6)}),
+        ({"shared/src/setup.ts": "export const nothing = 1\n"}, all_sure),
+        ({"main.py": ROUTES.replace("/api/items", "/api/goods")}, set()),
+        ({"main.py": ROUTES}, all_sure),
+        ({"README.md": "No source file changes.\n"}, all_sure),
     ]
-    for number, (repo, path, text, reached) in enumerate(steps):
-        repo.write(path, text)
-        repo.commit(str(number))
+    for number, (texts, reached) in enumerate(steps):
+        for path, text in texts.items():
+            (web if "/" in path else server).write(path, text)
+        for repo in {web, server}:
+            if repo.git("status", "--porcelain"):
+                repo.commit(str(number))
         updated, fresh = links("kept", "--incremental"), links(f"fresh{number}")
-        assert reaches(fresh) is reached, number
+        assert reach(fresh) == reached, number
         assert updated == fresh, number
         assert sent("kept") == sent(f"fresh{number}"), number
         named = _unlisted(tmp_path / "kept" / "graph.db")
         assert named == _unlisted(tmp_path / f"fresh{number}" / "graph.db"), number
-        assert set(named) == ({"some-router"} if text == push else set()), number
+        assert set(named) == ({"some-router"} if push in texts.values() else set()), number
 
 
 def test_the_parsed_files_are_free_when_the_walk_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

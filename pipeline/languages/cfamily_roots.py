@@ -5,6 +5,7 @@ Dead code (pipeline/dead_code.py) calls a function dead when nothing alive calls
 keeps: with each function in a section of its own and `--gc-sections`, the linker starts from the program's entry and
 the symbols it must export, and keeps whatever they reference, by call or by address. The roots follow it:
 - `main`, and a function marked `__attribute__((constructor))` or `destructor`, which the C runtime runs;
+- a function that a language's runtime looks up by name in a library it loads (`PyInit_fast`, `Java_shop_Cart_total`);
 - a library's API: a function declared with an export macro, one that expands to `extern`, `dllexport` or default
   visibility (lua's `LUA_API`, `LUALIB_API`), unless a definition of it hides the function (`LUAI_FUNC` is
   `visibility("internal")` on ELF). A non-`static` function with no such macro is not API: a program exports nothing;
@@ -57,6 +58,14 @@ _ENTRIES = {
     "LLVMFuzzerTestOneInput": "LLVMFuzzerTestOneInput, which a fuzzing engine calls",
     "LLVMFuzzerInitialize": "LLVMFuzzerInitialize, which a fuzzing engine calls",
 }
+# functions a language's runtime looks up by name in a library it loads, named after what is loaded: Python's extension modules
+# (https://docs.python.org/3/c-api/extension-modules.html) and Java's native methods (the JNI specification, chapter 2, "Resolving
+# Native Method Names", and chapter 5, "Library and Version Management")
+_LOOKED_UP = (
+    (re.compile(r"Py(?:Init|ModExport)U?_\w+"), "which Python calls as it imports the extension module"),
+    (re.compile(r"JNI_On(?:Load|Unload)(?:_\w+)?"), "which Java calls as it loads or unloads the library"),
+    (re.compile(r"Java_\w+"), "a native method that Java calls"),
+)
 # what makes a macro written before a declaration hide the function, or export it
 _HIDES = re.compile(rb'visibility\s*\(\s*"(?:hidden|internal)"|\bstatic\b')
 _EXPORTS = re.compile(rb'dllexport|visibility\s*\(\s*"default"|\bextern\b')
@@ -128,6 +137,10 @@ class _Declarations:
         exported = bool(meta.get("exported", not meta.get("static")))
         if n.name in _ENTRIES and exported:
             return f"alive_entry: {_ENTRIES[n.name]}"
+        looked_up = next((why for names, why in _LOOKED_UP if names.fullmatch(n.name)), None)
+        # the name of a method holds its class, so a runtime does not find it
+        if looked_up is not None and exported and n.kind == NodeKind.FUNCTION:
+            return f"alive_entry: {n.name}, {looked_up}"
         if n.name in self.entry:
             return f"alive_entry: {self.entry[n.name]}"
         if not exported or n.name in self.hidden:

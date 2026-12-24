@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
-from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, NodeKind
+from code_intel.constants import ASIDE_EDGES, ASIDE_KINDS, USED_ON_VALUE, NodeKind
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import Place, places_at
@@ -42,6 +42,7 @@ from code_intel.skills.source import (
     is_a_name,
     names_itself,
     receiver,
+    runs_as_text,
     search,
     use_shape,
     view_of,
@@ -127,7 +128,9 @@ KINDS: dict[str, Kind] = {
     "unresolved-call": Kind("UNRESOLVED CALLS: read each line; the receiver's type decides", open=True, evidence=True),
     "reference": Kind("OTHER CODE REFERENCES (passed, assigned, attribute): read for indirect calls", open=True, evidence=True),
     "name-string": Kind(
-        "STRING LITERALS THAT ARE EXACTLY THE NAME (getattr, registries, config keys): possible dynamic use", open=True, evidence=True
+        "STRINGS THAT ARE THE NAME (getattr, registries, config keys) OR RUN IT (python -c, eval): possible dynamic use",
+        open=True,
+        evidence=True,
     ),
     "calls-other": Kind("CALLS ANOTHER SYMBOL WITH THIS NAME"),
     "import": Kind("IMPORTS / RE-EXPORTS", evidence=True),
@@ -453,8 +456,10 @@ class _Edges:
         rows = adapter.query(
             f"SELECT a.id, a.file_path, r.metadata, r.confidence, r.type, b.id, b.name, a.is_test FROM {LINKS} "
             # The symbols first: asked of the two ends of a link in one condition, SQLite walks through every link there is.
-            f"WHERE r.target IN (SELECT num FROM CodeNode WHERE name {among('names')}) AND r.type {among('types')} ORDER BY a.id, r.type",
-            {"names": list(by_name), "types": [*DEPENDENT_EDGES, *ASIDE_EDGES]},
+            f"WHERE r.target IN (SELECT num FROM CodeNode WHERE name {among('names')}) AND r.type {among('types')} "
+            # What a value can be by its use alone settles no line: the reader decides what it is.
+            "AND coalesce(json_extract(r.metadata, '$.resolution_tier'), '') <> :guess ORDER BY a.id, r.type",
+            {"names": list(by_name), "types": [*DEPENDENT_EDGES, *ASIDE_EDGES], "guess": USED_ON_VALUE},
         )
         for caller, graph_file, meta, confidence, edge_type, callee, name, is_test in rows:
             user = GraphOnly(caller, mounts.to_text(graph_file or ""), None, edge_type, bool(is_test))
@@ -607,7 +612,7 @@ class _File:
             return "unindexed"
         literal = self.view.text_at(m)
         if literal is not None:
-            return "name-string" if names_itself(literal, m.name) else "text"
+            return "name-string" if names_itself(literal, m.name) or (runs_as_text(m) and not self.view.in_docs(m)) else "text"
         if self.view.defines(m):
             return "definition"
         return "import" if self.view.imports(m) else ""
