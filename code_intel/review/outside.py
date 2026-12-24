@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import accumulate
@@ -27,7 +28,7 @@ from code_intel.review.sources import WORKTREE, WorkingFiles, read_blob, read_li
 from code_intel.review.touched import touched_symbols
 from code_intel.review.word_search import WITHOUT_AN_ENDING, lines_naming
 from pipeline.languages import code_that_can_use, runs_through_its_class
-from pipeline.languages.grammars import import_statements, names_a_member, syntax_tree
+from pipeline.languages.grammars import import_statements, read_by_a_key, reads_a_key, says_a_key, syntax_tree
 from pipeline.languages.of_file import as_text_says, as_written, suffix
 
 
@@ -63,9 +64,15 @@ def lines_that_name(repo: Path, diff: Diff, room: int) -> Outside:
         if _used_by_name(n) == n.name:
             here = [line for line in found.get(n.name, {}).get(n.file_path, {}) if line >= (n.start_line or 0)]
             places[n.name].discard((n.file_path, min(here, default=0)))
-    by_name = [(_used_by_name(n), bool((n.metadata or {}).get("member"))) for n in [*modified, *touched.removed, *touched.unread]]
-    for name in {name for name, member in by_name if member} - {name for name, member in by_name if not member}:
-        places[name] = {at for at in places[name] if files.reads_member(*at, name)}  # a local variable of that name is no use of it
+    # name -> the functions in objects that have it; None: any other thing
+    in_objects: defaultdict[str, list[Node | None]] = defaultdict(list)
+    for n in [*modified, *touched.removed, *touched.unread]:
+        in_objects[_used_by_name(n)].append(n if (n.metadata or {}).get("member") else None)
+    for name, nodes in in_objects.items():
+        if None in nodes:
+            continue
+        readers = {by for n in nodes if n is not None and n in modified for by in files.read_by_a_key(n)}
+        places[name] = {at for at in places[name] if files.reads_member(*at, name) or files.says_a_key(*at, name, readers)}
         if not places[name]:
             del places[name]
     gone = {_used_by_name(n) for n in touched.removed}  # for these an import is a use: it fails
@@ -117,7 +124,21 @@ class _Files:
     def reads_member(self, path: str, line: int, name: str) -> bool:
         """Whether the line reads *name* off an object, or its file is one that no grammar reads as a whole."""
         found = self._named(path, line, name)
-        return not found or any(names_a_member(self.as_written(path), node) for node in found)
+        return not found or any(reads_a_key(self.as_written(path), node) for node in found)
+
+    def says_a_key(self, path: str, line: int, name: str, readers: Collection[str]) -> bool:
+        """Whether the line hands *name* as a text to one of the functions *readers*."""
+        return bool(readers) and any(says_a_key(self.as_written(path), node, readers) for node in self._named(path, line, name))
+
+    def read_by_a_key(self, n: Node) -> frozenset[str]:
+        """The functions that read the object of the function *n* by a key that is handed to them."""
+        root = self._root(n)
+        return read_by_a_key(as_written(n), root, n.start_line or 0, n.name) if root is not None else frozenset()
+
+    def _root(self, n: Node) -> SyntaxNode | None:
+        self._named(n.file_path, 1, n.name)  # reads the file
+        read = self.read.get(n.file_path)
+        return read[2].root_node if read is not None else None
 
     def _source(self, path: str) -> bytes | None:
         return read_listed(self.repo, path, self._open_edits) if self.sha == WORKTREE else read_blob(self.repo, self.sha, path)

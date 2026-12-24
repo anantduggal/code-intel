@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from click.testing import CliRunner
 
@@ -208,11 +210,52 @@ def test_a_function_in_an_object_is_used_where_its_name_is_read_off_an_object(tm
     diff = _change(tmp_path, before, {"src/run.ts": HANDLERS.format(2)})
     found = lines_that_name(tmp_path, diff, 500)  # the ten calls take 443
     assert found.names == ["settle"] and [path for path, _ in _places(found)] == ["src/pay.ts"] * 10 and not found.no_room
-    uses = {"src/uses.ts": 'a.cancel();\nb["cancel"]();\nconst { cancel } = c;\nconst d = { cancel };\n// a.cancel()\n'}
-    diff = _change(tmp_path, uses, {"src/run.ts": HANDLERS.format(3)})
-    assert [at for at in _places(lines_that_name(tmp_path, diff, 6400)) if at[0] == "src/uses.ts"] == [
-        ("src/uses.ts", n) for n in (1, 2, 3, 4)
+    lines = ["a.cancel();", 'b["cancel"]();', "const { cancel } = c;", "const { cancel: mine } = c;", "a?.cancel();"]
+    none = [
+        "const d = { cancel };",
+        "const e = { cancel: 1 };",
+        "interface F {",
+        "  cancel?: string;",
+        "}",
+        "// a.cancel()",
+        'say("cancel");',
     ]
+    before = {"src/uses.ts": "\n".join([*lines, *none]) + "\n", "src/run.ts": "export " + HANDLERS.format(3)}
+    diff = _change(tmp_path, before, {"src/run.ts": "export " + HANDLERS.format(4)})
+    found = [at for at in _places(lines_that_name(tmp_path, diff, 6400)) if at[0] == "src/uses.ts"]
+    assert found == [("src/uses.ts", n) for n in range(1, len(lines) + 1)]
+
+
+BOOK = "export function run(key: string) {{\n  const book = {{\n    save: () => {0},\n  }};\n  {1}\n}}\n"
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        (
+            "src/run.ts",
+            "export function make() {{\n  const all = {{\n    a: {{\n      save: () => {0},\n    }},\n  }};\n  return all.a;\n}}\n",
+        ),
+        ("web/app.js", "var App = {{\n  save: function () {{ return {0}; }},\n}};\n"),  # a script: each other one sees App
+    ],
+    ids=["an object in the object is returned", "a script"],
+)
+def test_a_use_in_another_file_is_shown_when_the_object_can_get_there(tmp_path, path, text):
+    other = str(Path(path).with_name(f"other{Path(path).suffix}"))
+    diff = _change(tmp_path, {path: text.format(1), other: "one.save();\n"}, {path: text.format(2)})
+    assert (other, 1) in _places(lines_that_name(tmp_path, diff, 6400))
+
+
+@pytest.mark.parametrize("last", ["return book[key]();", "return book[key as keyof typeof book]();", 'return book["other"]();'])
+def test_who_says_the_key_of_an_object_that_is_read_by_a_key_uses_the_function(tmp_path, last):
+    """``run("save")`` runs it: the text alone says so."""
+    says = (
+        'run("save");\nshop.run("save" as const);\ntype Way = "save" | "load";\nconst more = { "save": 1 };\nresult.save();\nsay("save");\n'
+    )
+    before = {"src/run.ts": BOOK.format(1, "\n" * 4 + last), "src/other.ts": says}
+    diff = _change(tmp_path, before, {"src/run.ts": BOOK.format(2, "\n" * 4 + last)})
+    found = [at for at in _places(lines_that_name(tmp_path, diff, 6400)) if at[0] == "src/other.ts"]
+    assert found == [*([] if "other" in last else [("src/other.ts", 1), ("src/other.ts", 2)]), ("src/other.ts", 5)]  # 5: result.save()
 
 
 #: Two definitions of one name below a function that the change makes longer.

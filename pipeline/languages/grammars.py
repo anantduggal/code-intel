@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from functools import cache
 from importlib import import_module
 from pathlib import PurePosixPath
@@ -33,11 +34,19 @@ def import_statements(path: str) -> frozenset[str]:
     return grammar[1].import_statements if grammar is not None else frozenset()
 
 
-def names_a_member(path: str, node: Node) -> bool:
-    """Whether the name at *node*, in the file *path*, is one that is read off an object: ``x.key``, ``x["key"]``, ``{ key }`` taken apart.
-    True, too, where the grammar has the same word for it as for a plain name."""
+def reads_a_key(path: str, name: Node) -> bool:
+    """Whether the word at *name*, in the file *path*, can be a function in an object literal that is read off that object."""
     grammar = _grammar(PurePosixPath(path).suffix)
-    if grammar is None or not grammar[1].member_names or node.type in grammar[1].member_names:
-        return True
-    text = node.parent if node.type == "string_fragment" else node
-    return text is not None and text.type == "string" and text.parent is not None and text.parent.type == "subscript_expression"
+    return grammar is None or grammar[1].reads_a_key(name)
+
+
+def says_a_key(path: str, name: Node, readers: Collection[str]) -> bool:
+    """Whether the word at *name*, in the file *path*, is a text that is handed to one of the functions *readers*."""
+    grammar = _grammar(PurePosixPath(path).suffix)
+    return grammar is not None and grammar[1].says_a_key(name, readers)
+
+
+def read_by_a_key(path: str, root: Node, line: int, name: str) -> frozenset[str]:
+    """The functions that read the object literal with the key *name* on this *line* by a key that is handed to them."""
+    grammar = _grammar(PurePosixPath(path).suffix)
+    return grammar[1].read_by_a_key(root, line, name) if grammar is not None else frozenset()
