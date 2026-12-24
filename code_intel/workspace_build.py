@@ -251,6 +251,7 @@ def _write_manifest(
     manifest.looked_for = noted()
     mounted = {repo.mount: repo.root for repo in workspace.repos}
     manifest.read_files = as_noted(workspace_states(workspace, scans, noted()), mounted)
+    manifest.as_before = sorted(noted().as_before)
     keep_texts(output_dir, manifest.read_files, mounted)
     manifest.excluded = _excluded(scans)
     manifest.save(output_dir)

@@ -152,6 +152,16 @@ def mounts(scan: ScanContext, repo_path: Path) -> dict[str, Path]:
     return {repo.mount: repo.root for repo in Workspace.from_config(scan.config).repos}
 
 
+def repositories(
+    repo_path: Path, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None, config: Path | None, no_language: tuple[str, ...]
+) -> dict[str, Path]:
+    """:func:`mounts` of a build with these options."""
+    try:
+        return mounts(_inputs(repo_path, frontend, exclude, exclude_file, config, no_language)[0], repo_path)
+    except (ConfigError, subprocess.CalledProcessError):
+        return {"": repo_path}
+
+
 def workspace_scans(workspace: Workspace, scan: ScanContext) -> dict[str, ScanContext]:
     """Each repository's patterns, all over the one scan of files."""
     assert scan.config is not None

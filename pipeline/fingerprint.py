@@ -25,20 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pipeline
-from pipeline.file_state import (
-    FOLDER,
-    MISSING,
-    MIXED,
-    UNREAD,
-    FileState,
-    as_read,
-    aside,
-    file_state,
-    is_source,
-    is_unparsed,
-    unparsed,
-    was_read,
-)
+from pipeline.file_state import FOLDER, MISSING, MIXED, UNREAD, FileState, as_known, as_read, aside, file_state, is_source, was_read
 from pipeline.file_walker import DEFAULT_EXTENSIONS, is_walked, suffix
 from pipeline.git_head import damaged_branch
 from pipeline.languages import all_extensions, load_plugins
@@ -77,6 +64,8 @@ class BuildManifest:
     unanswered: list[str] = field(default_factory=list)
     # Those of them that had given none to the build before either: a question does not wait for them again until something changes.
     silent: list[str] = field(default_factory=list)
+    # The Python files that had a syntax error, by graph path: read as an earlier build read them, or not at all.
+    as_before: list[str] = field(default_factory=list)
     # Files left out per pattern, by repo side ("be"/"fe").
     excluded: dict[str, dict[str, int]] = field(default_factory=dict)
     # Digest of the build's non-git inputs (tool version, config file, patterns, frontend, disabled
@@ -303,8 +292,7 @@ def source_states(
             elif state is not None and state != UNREAD and not indexed and (owned(rel) or rel not in tracked):
                 state = aside(state, is_ignored)
             if state is not None:
-                known = stored_state is not None and is_unparsed(stored_state) and unparsed(state) == stored_state
-                states[mount + rel.removesuffix("/")] = stored_state if known and stored_state is not None else state
+                states[mount + rel.removesuffix("/")] = as_known(state, stored_state)
     return states
 
 
