@@ -124,8 +124,8 @@ SPEC = LanguageSpec(
     builtins=GO_BUILTINS,
     default_excludes=("vendor/",),
 )
-_BUILTIN_TYPE = re.compile(  # what may be the declaration of a type with a builtin one's name
-    rb"^[ \t]*(?:type[ \t]+)?(?:" + b"|".join(sorted(name.encode() for name in GO_BASIC_TYPES)) + rb")[ \t]+[\w=*\[(]", re.M)
+_BUILTIN_TYPE = re.compile(  # what may be the declaration of a type with a builtin one's name; no file begins with one
+    rb"\n[ \t]*(?:type[ \t]+)?(?:" + b"|".join(sorted(name.encode() for name in GO_BASIC_TYPES)) + rb")[ \t]+[\w=*\[(]")
 _MAIN = re.compile(rb"^func[ \t]+main[ \t]*\(", re.M)
 _EVERY_BUILD = 2  # see build_rank
 _LONGEST = 1 << 16  # characters of a type without its aliases; of a longer one is not known what it is, so it may fit
@@ -1211,9 +1211,8 @@ class GoPlugin(BaseLanguagePlugin):
                 read.append((rank, package, path, source, condition))
         name = max(read, key=lambda item: item[0])[1] if read else ""
         read = [item for item in read if item[1] == name]
-        if any(_BUILTIN_TYPE.search(source) for *_head, source, _condition in read):
-            declared = (self._top_level(source, types_only=True) for *_head, source, _condition in read)
-            self._hidden[ipath] = frozenset().union(*declared) & GO_BASIC_TYPES
+        declared = (self._top_level(source, types_only=True) for *_head, source, _condition in read if _BUILTIN_TYPE.search(source))
+        self._hidden[ipath] = frozenset().union(*declared) & GO_BASIC_TYPES
         for rank, _package, path, source, condition in read:
             at = f"{ipath}/{path.name}"
             self._parse_file(KnowledgeGraph(), SymbolTable(), Node(f"{at}:{path.name}:File", path.name, NodeKind.FILE, at), path,

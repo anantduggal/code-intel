@@ -66,9 +66,11 @@ def parse_go(grammar: Grammar, source: bytes) -> Tree:
 
 
 # What looks like the body of a function, as gofmt sets it, from the line after its brace; `)` ends a long signature.
-_BODY = rb"^(?:func\b|\))[^\n]*\{[^\n{}]*\n(?P<block>(?>(?:" + _NO_CODE + rb"|(?!^\}).)*+))^\}"
-_NUMBERS = rb"^(?P<source_file>const \(\n(?:[ \t]*(?://[^\n]*|\w+[ \t]*=[ \t]*(?:[-+]?\d[\w.]*|\"[^\"\n]*\"))?\n)+\))"
-_MAY_GO = re.compile(rb"(?>" + _NO_CODE + rb")|" + _BODY + rb"|" + _NUMBERS, re.S | re.M)  # each named by the node that it has to stand in
+_PLAIN = rb"""[^\n"'`/]++|""" + _NO_CODE + rb"""|["'`/]"""  # all but the end of a line
+_BODY = rb"(?:func\b|\))[^\n]*\{[^\n{}]*\n(?P<block>(?:(?!\})(?>(?:" + _PLAIN + rb"|\n(?!\}))*+\n))?+)\}"
+_NUMBERS = rb"(?P<source_file>const \(\n(?:[ \t]*(?://[^\n]*|\w+[ \t]*=[ \t]*(?:[-+]?\d[\w.]*|\"[^\"\n]*\"))?\n)+\))"
+# Up to the next line that may begin one, and that; each is named by the node that it has to stand in.
+_MAY_GO = re.compile(rb"(?:" + _PLAIN + rb"|\n(?!func\b|\)|const \())*+(?:\n(?:" + _BODY + rb"|" + _NUMBERS + rb")?|\Z)", re.S)
 _DECLARES = re.compile(rb"(?>" + _NO_CODE + rb")|\b(type\b(?!\s*\))|interface\b(?!\s*\{\s*\}))", re.S)  # not `x.(type)`
 _COMMENT_OR_TEXT = re.compile(_NO_CODE, re.S)
 _NO_BRACES = bytes(each for each in range(256) if each not in b"{}")
