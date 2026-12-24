@@ -6,14 +6,12 @@ source, with DEFINES edges from File nodes to their symbol children.
 """
 
 import re
-from pathlib import Path
 
-import pytest
 from tree_sitter import Parser
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.models import Edge, Node
-from pipeline.ts_parser import TS_LANGUAGE, TSX_LANGUAGE, _derive_layer, _extract_imports, _extract_ts_symbols
+from pipeline.ts_parser import TS_LANGUAGE, TSX_LANGUAGE, _extract_imports, _extract_ts_symbols
 
 # Default file paths used in tests
 _TEST_FILE = "frontend/packages/app/src/test.ts"
@@ -678,171 +676,6 @@ class TestTwoGrammarSelection:
         tree = parser.parse(source.encode("utf-8"))
         # TS grammar should error on JSX
         assert tree.root_node.has_error is True
-
-
-# ---------------------------------------------------------------------------
-# Layer derivation (Phase 37)
-# ---------------------------------------------------------------------------
-
-
-class TestLayerDerivation:
-    def test_components_layer(self):
-        """frontend/packages/app/src/components/Foo.tsx returns L2."""
-        assert _derive_layer("frontend/packages/app/src/components/Foo.tsx") == "L2"
-
-    def test_module_hooks_override(self):
-        """Module subdirectory hooks override to L5."""
-        assert _derive_layer("frontend/packages/app/src/modules/invoice/hooks/useInvoice.ts") == "L5"
-
-    def test_pages_layer(self):
-        """frontend/packages/app/src/pages/Home.tsx returns L7."""
-        assert _derive_layer("frontend/packages/app/src/pages/Home.tsx") == "L7"
-
-    def test_types_layer(self):
-        """frontend/packages/app/src/types/common.ts returns L0."""
-        assert _derive_layer("frontend/packages/app/src/types/common.ts") == "L0"
-
-    def test_unknown_path_returns_none(self):
-        """Unknown path returns None."""
-        assert _derive_layer("frontend/packages/app/src/unknown/foo.ts") is None
-
-    def test_utils_layer(self):
-        """frontend/packages/app/src/utils/format.ts returns L1."""
-        assert _derive_layer("frontend/packages/app/src/utils/format.ts") == "L1"
-
-    def test_api_layer(self):
-        """frontend/packages/app/src/api/modules/invoice.ts returns L3."""
-        assert _derive_layer("frontend/packages/app/src/api/modules/invoice.ts") == "L3"
-
-    def test_redux_layer(self):
-        """frontend/packages/app/src/redux/store.ts returns L4."""
-        assert _derive_layer("frontend/packages/app/src/redux/store.ts") == "L4"
-
-    def test_hooks_layer(self):
-        """frontend/packages/app/src/hooks/useAuth.ts returns L5."""
-        assert _derive_layer("frontend/packages/app/src/hooks/useAuth.ts") == "L5"
-
-    def test_modules_layer(self):
-        """frontend/packages/app/src/modules/invoice/InvoicePlayer.tsx returns L6."""
-        assert _derive_layer("frontend/packages/app/src/modules/invoice/InvoicePlayer.tsx") == "L6"
-
-    def test_routes_layer(self):
-        """frontend/packages/app/src/routes/index.ts returns L8."""
-        assert _derive_layer("frontend/packages/app/src/routes/index.ts") == "L8"
-
-    def test_module_redux_override(self):
-        """Module subdirectory redux override to L4."""
-        assert _derive_layer("frontend/packages/app/src/modules/invoice/redux/slice.ts") == "L4"
-
-    def test_module_utils_override(self):
-        """Module subdirectory utils override to L1."""
-        assert _derive_layer("frontend/packages/app/src/modules/invoice/utils/format.ts") == "L1"
-
-    def test_module_selector_override(self):
-        """Module subdirectory selector override to L4."""
-        assert _derive_layer("frontend/packages/app/src/modules/invoice/selector/index.ts") == "L4"
-
-    def test_layer_on_component_node(self):
-        """Component node in components/ has layer L2 in metadata."""
-        source = "const Button = () => <div />"
-        nodes, edges = _parse_ts(source, _TEST_TSX_FILE)
-
-        comp_nodes = [n for n in nodes if n.kind == NodeKind.COMPONENT]
-        assert len(comp_nodes) == 1
-        assert comp_nodes[0].metadata.get("layer") == "L2"
-
-
-# ---------------------------------------------------------------------------
-# Integration with real Frontend files
-# ---------------------------------------------------------------------------
-
-
-class TestRealFrontendFile:
-    @pytest.mark.skipif(
-        not Path("/srv/workspaces/frontend/packages/app/src/api/modules/invoice.ts").exists(),
-        reason="Frontend repo not available",
-    )
-    def test_real_frontend_file(self):
-        """Parse a real file from Frontend repo and verify nodes are produced."""
-        real_path = Path("/srv/workspaces/frontend/packages/app/src/api/modules/invoice.ts")
-        source = real_path.read_text()
-        file_path = "frontend/packages/app/src/api/modules/invoice.ts"
-
-        nodes, edges = _parse_ts(source, file_path)
-
-        # Should produce at least one Function node
-        func_nodes = [n for n in nodes if n.kind == NodeKind.FUNCTION]
-        assert len(func_nodes) > 0, "Expected at least one function in invoice.ts"
-
-        # All IDs should have frontend/ prefix
-        for n in nodes:
-            assert n.id.startswith("frontend/"), f"Node {n.id} missing frontend/ prefix"
-
-        # All should have repo metadata
-        for n in nodes:
-            assert n.metadata.get("repo") == "fe"
-
-
-# ---------------------------------------------------------------------------
-# Integration: full walk + parse pipeline
-# ---------------------------------------------------------------------------
-
-
-class TestIntegration:
-    @pytest.mark.skipif(
-        not Path("/srv/workspaces/frontend").exists(),
-        reason="Frontend repo not available",
-    )
-    def test_walk_and_parse_integration(self):
-        """Walk Frontend repo and parse TS files, verify graph contents."""
-        from pipeline.ts_file_walker import walk_ts_repo
-        from pipeline.ts_parser import parse_ts_repo
-
-        frontend_root = Path("/srv/workspaces/frontend")
-
-        # Walk repo
-        graph = walk_ts_repo(frontend_root)
-        file_count = len([n for n in graph.nodes() if n.kind == NodeKind.FILE])
-        assert file_count > 100, f"Expected > 100 File nodes, got {file_count}"
-
-        # Parse TS files
-        graph, symbol_table = parse_ts_repo(graph, frontend_root)
-
-        # Check for Function nodes with frontend/ prefix
-        func_nodes = [n for n in graph.nodes() if n.kind == NodeKind.FUNCTION and n.id.startswith("frontend/")]
-        assert len(func_nodes) > 0, "Expected Function nodes with frontend/ prefix"
-
-        # Check for Interface nodes
-        iface_nodes = [n for n in graph.nodes() if n.kind == NodeKind.INTERFACE]
-        assert len(iface_nodes) > 0, "Expected at least one Interface node"
-
-        # Check for TypeAlias nodes
-        type_nodes = [n for n in graph.nodes() if n.kind == NodeKind.TYPE_ALIAS]
-        assert len(type_nodes) > 0, "Expected at least one TypeAlias node"
-
-        # Verify DEFINES edges exist
-        defines_edges = [e for e in graph.edges() if e.type == EdgeType.DEFINES]
-        assert len(defines_edges) > 0, "Expected DEFINES edges"
-
-        # Verify node metadata
-        sample_funcs = func_nodes[:5]
-        for n in sample_funcs:
-            assert n.metadata is not None
-            assert "exported" in n.metadata
-            assert n.metadata.get("repo") == "fe"
-
-        # Verify exclude patterns
-        all_file_ids = [n.id for n in graph.nodes() if n.kind == NodeKind.FILE]
-        for n in graph.nodes():
-            if n.kind == NodeKind.FILE and "__tests__/" in n.file_path:
-                assert n.is_test is True, f"Test file walked without is_test: {n.id}"
-        for fid in all_file_ids:
-            assert "__mocks__" not in fid, f"Mock file leaked: {fid}"
-            assert "node_modules" not in fid, f"node_modules leaked: {fid}"
-            assert not fid.endswith(".d.ts:File"), f"Declaration file leaked: {fid}"
-            path = fid.rsplit(":", 2)[0]  # File ids are "<path>:<name>:File"
-            for suffix in (".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", ".stories.ts", ".stories.tsx"):
-                assert not path.endswith(suffix), f"Test/story file leaked: {fid}"
 
 
 # ---------------------------------------------------------------------------

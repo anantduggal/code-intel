@@ -247,6 +247,27 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript or JavaScript function that calls itself is no longer linked to another one of the same name.** In `const use = function f(n) { return f(n - 1) }` the
+  call led to a different `f` of the file, as certain. The same held for a class written as a value, and for what a `namespace` exports: inside it, its own
+  `f` is meant and not the one around it. Existing graphs are rebuilt once.
+- **A TypeScript or JavaScript field that a class sets more than once stands for each value.** With `this.store = new Shop()` in the
+  constructor and `this.store = new Order()` in a method, `this.store.save()` was linked to `Shop.save`, for certain; both are
+  possible links now. A field that only another method sets had no link and has one, and in `this.store = store` the parameter
+  counts, not a `store` of the file. Existing graphs are rebuilt once.
+- **Rust callers now name the file that invokes a macro in a module, trait or impl.**
+  The file appears once per macro, however many times it invokes that macro. An export
+  from another crate needs an import before an unqualified call can reach it.
+- **The explorer's dead-code list names everything that it counts.** Over the whole graph it listed only communities of three and more,
+  so in a small project it said "2 confirmed dead" above an empty list, and it stopped at 200 communities. What is in no such community
+  is listed by name now, with its file, line and reason, and a click selects it.
+- **`code-intel explore` shows all of the graph on its first view.** A small project opened on an empty sky and "No communities in this
+  graph yet. Run `code-intel build` first", though it had just been built: only communities of three and more were drawn. What is in
+  none of them is drawn now, too, by name with its file and calls, or as the files or folders that hold it when there are more than 80.
+  A graph without a function or class says what the build looked at and why nothing came of it.
+- **Communities and TypeScript nodes no longer depend on one project's folder names.** A community of files below a folder
+  named `example/services` was named without it, and so missed the description in that folder's AGENTS.md. TypeScript
+  nodes below `packages/app/src` carried a `layer` (L0 to L8), of which only the search text of components and hooks
+  took a word such as `L5`; it is gone. Existing graphs are rebuilt once, by the next build or update.
 - **Python with the type checker: one that was killed takes no link away for good.** A checker that the system ended while it worked, or a full
   disk, left links out without a word or stopped the build, and they stayed away until somebody edited a Python file. Now the next command asks
   it again, also when nothing was edited.
@@ -634,6 +655,13 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **A Next.js project's graph is updated faster.** Each build and each update parsed every TypeScript file once more to see what it exports,
+  though only pages, routes and modules of server actions matter to Next.js. Now only those are read.
+- **`code-intel review` without a range reviews all that a pull request of your branch would hold**: its commits since it left
+  the branch it goes to, and the staged, unstaged and new work. It used to see the uncommitted work alone, so after a commit
+  there was nothing to review; `code-intel review HEAD` still does that. It finds the other branch in git (what `gh pr create`
+  was told, the branch yours follows, the default branch of the remote), or you name it with `--base`; `prepush` finds it the
+  same way. What is compared is said before a model is asked, and in the first line of the output.
 - **A review by Claude shows two remarks as one when they report the same failure, and only then.** It asks twice, and showed two remarks as
   one that stood within two lines of each other, two different problems, too. Now the model that checks the remarks says which report the
   same failure with the same cause. The graver one keeps its words, and what the other says stands under it (`also`). On 24 reviews of open

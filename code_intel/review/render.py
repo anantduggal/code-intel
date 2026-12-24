@@ -26,10 +26,16 @@ def _short(sha: str) -> str:
     return sha if sha == "WORKTREE" else sha[:10]
 
 
+def _compared(report: Report) -> str:
+    if report.compared:
+        return f"code-intel review: {report.compared}"
+    return f"code-intel review {report.base} ({_short(report.base_sha)}) → {report.head} ({_short(report.head_sha)})"
+
+
 def render_text(report: Report, max_evidence: int = 5) -> str:
     c = report.counts()
     out = [
-        f"code-intel review {report.base} ({_short(report.base_sha)}) → {report.head} ({_short(report.head_sha)})",
+        _compared(report),
         (f"{len(report.files)} file(s), {len(report.changed)} changed symbol(s): "
          f"{c['error']} error(s), {c['warning']} warning(s), {c['info']} note(s) — {report.verdict()}"),
         *_prefixed("INCOMPLETE REVIEW: ", report.problems),
@@ -101,7 +107,7 @@ def render_markdown(report: Report, max_evidence: int = 8) -> str:
     lines = [
         "### code-intel review",
         "",
-        (f"`{report.base}` → `{report.head}` · {len(report.files)} file(s) · {len(report.changed)} changed symbol(s) · "
+        (f"{report.compared or f'`{report.base}` → `{report.head}`'} · {len(report.files)} file(s) · {len(report.changed)} changed symbol(s) · "
          f"**{c['error']}** error(s), **{c['warning']}** warning(s), {c['info']} note(s)"),
         "",
         *_prefixed("> **Incomplete review:** ", report.problems, end="\n"),
@@ -198,7 +204,7 @@ def _issue_text(n: int, issue: Issue) -> list[str]:
 def render_answer_markdown(report: Report, answer: Answer) -> str:
     """The PR body: the count line, a table of the issues, each issue with its evidence folded, then NOTES, SUMMARY
     and a machine line for CI (``<!-- code-intel-review: {...} -->``)."""
-    lines = ["### code-intel review", "", f"**{answer.headline()}**", "",
+    lines = ["### code-intel review", "", f"**{answer.headline()}**", "", *([f"Reviewed: {report.compared}.", ""] if report.compared else []),
              *_prefixed("> **Incomplete review:** ", report.problems, end="\n"),
              *_prefixed("> **Not in the graph:** ", report.not_in_graph, end="\n")]
     if answer.issues:
@@ -264,8 +270,7 @@ def issue_comment(issue: Issue) -> str:
 def _header(report: Report, answer: Answer) -> str:
     with_graph = " + code-intel" if report.context is not None else ""  # else the model reviewed without its facts
     who = answer.model + with_graph if answer.model else "code-intel checks only (no model)"
-    return (f"code-intel review {report.base} ({_short(report.base_sha)}) → {report.head} ({_short(report.head_sha)})"
-            f"    {len(report.files)} file(s) · " + (f"{len(report.changed)} changed symbol(s) · " if report.context is not None else "") + who)
+    return (f"{_compared(report)}    {len(report.files)} file(s) · " + (f"{len(report.changed)} changed symbol(s) · " if report.context is not None else "") + who)
 
 
 def _cite(c: Cite, md: bool = False) -> str:

@@ -31,12 +31,14 @@ if TYPE_CHECKING:
     from code_intel.review.router import Plan
 
 _RANGE_HELP = """RANGE: A..B (B against A), A...B (B against its merge base with A: what a PR shows), A (the working
-tree against A), or nothing (uncommitted changes against HEAD)."""
+tree against A), or nothing: all that a pull request of this branch would hold, its commits and the uncommitted work
+(HEAD: the uncommitted work alone)."""
 
 
 #: What may be said beside ``--backend codex`` and still asks for the model's review alone.
 _ASKS_NOTHING_MORE = {
-    "range_spec", "repo", "fmt", "out_path", "verbose", "cache", "backend", "review_model", "max_issues", "draws", "checker", "description",
+    "range_spec", "target", "repo", "fmt", "out_path", "verbose", "cache", "backend", "review_model", "max_issues", "draws", "checker",
+    "description",
 }
 
 
@@ -52,6 +54,8 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
 
 @click.command("review", epilog=_RANGE_HELP)
 @click.argument("range_spec", metavar="[RANGE]", required=False)
+@click.option("--base", "target", default=None, metavar="BRANCH",
+              help="Without RANGE: the branch that this one goes to (default: the one git knows)")
 @click.option("--repo", default=".", show_default=True, help="The repository, or a folder in it: the whole change is reviewed")
 @click.option("--format", "fmt", type=click.Choice(["text", "json", "markdown"]), default="text", show_default=True,
               help="Output: text for a terminal, markdown for a pull-request body, json for tools (the "
@@ -196,7 +200,7 @@ def _sections_option(_ctx: click.Context, _param: click.Parameter, value: str) -
               help="Also write the JSON report to this file")
 @click.option("--verbose", is_flag=True, default=False,
               help="Print progress on stderr: the graph snapshots as they build, and each model call")
-def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
+def review_command(range_spec: str | None, target: str | None, repo: str, fmt: str, min_severity: str, max_findings: int, fail_on: str,
                    no_model: bool, plain: bool, backend: str, review_model: str | None, max_issues: int | None, draws: int | None, checker: str | None,
                    cache: bool, llm: bool, llm_model: str, llm_findings: int | None, llm_draws: int,
                    with_context: bool, with_reach: bool, reach_tokens: int, reach_order: str,
@@ -256,6 +260,8 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         raise click.BadParameter("needs --units", param_hint="--units-only")
     if units and (plain or graph_tools or prompt_file):
         raise click.BadParameter("unit review has its own prompt and arms (--no-graph-context for no graph)", param_hint="--units")
+    if range_spec and target:
+        raise click.UsageError("--base names the branch for a review without RANGE: give one of the two")
     repo_path = _top(repo)
     if not (no_model or dump_units or verify_path):
         if backend == "codex" and os.environ.get(EXEC_ENV):
@@ -293,7 +299,7 @@ def review_command(range_spec: str | None, repo: str, fmt: str, min_severity: st
         click.echo("Note: --run-tests-here runs the change's own code on this machine, with your network and your tokens: use it "
                    "only on changes you trust", err=True)
     # a changed file the graphs will lack is said before they build (reviewed anyway, from its diff and text)
-    report = _review(repo_path, range_spec, cache=cache, graphs=graphs, log=log,
+    report = _review(repo_path, range_spec, target=target, cache=cache, graphs=graphs, log=log,
                      note=lambda m: click.echo(f"Note: {m}", err=True))
     _exit_if_nothing_to_review(report, fmt, out_path)  # before any model call: never after minutes of drafts
     if not (no_model or dump_units or verify_path):
@@ -395,14 +401,14 @@ def _top(folder: str) -> Path:
         sys.exit(2)
 
 
-def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Callable[[str], None],
+def _review(repo: Path, spec: str | None, *, cache: bool, graphs: bool, log: Callable[[str], None], target: str | None = None,
             note: Callable[[str], None] = lambda _m: None) -> Report:
     """The graph review of *spec* (or, with ``graphs`` False, just the diff), exiting 2 with the reason on an error.
     *note* hears each changed file the graphs will lack, before they build."""
     from code_intel.review.engine import review
 
     try:
-        return review(repo, spec, cache_dir=(repo / ".code-intel" / "review-cache") if cache else None, log=log,
+        return review(repo, spec, target=target, cache_dir=(repo / ".code-intel" / "review-cache") if cache else None, log=log,
                       graphs=graphs, note=note)
     except (ValueError, RuntimeError) as exc:
         click.echo(f"Error: {exc}", err=True)
