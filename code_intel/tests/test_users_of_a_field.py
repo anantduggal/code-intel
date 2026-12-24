@@ -1,0 +1,217 @@
+"""``callers``, ``impact`` and ``context`` know a field: who sets it, to what, and who reads it."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+from mcp.types import CallToolResult
+
+from code_intel.cli import cli
+from code_intel.db import GraphStore
+from code_intel.explorer.app import create_mcp_server
+from code_intel.freshness.revisions import resolve_graph
+from code_intel.mcp.resolve import resolve_symbol
+from code_intel.mcp.serving import ServingGraph
+from code_intel.tests.differential import Repo, build
+
+#: In Go a function has the name of a field. In both languages a type has the field of another one, and one field has no user.
+FILES = {
+    "shop.py": """\
+class Cart:
+    total: int = 5
+    cost: int = 0
+
+    def pay(self):
+        self.total = 4
+        if self.total > 3:
+            self.total += 1
+        return self.total
+
+
+class Bill(Cart):
+    nobody: int = 1
+
+    def cost(self):
+        return 1
+
+
+class Late(Bill): ...
+
+
+def check(cart: Cart, bill: Bill):
+    return cart.total + bill.total
+
+
+def guess(thing):
+    return thing.total
+
+
+def dear(cart: Cart):
+    cart.cost += 1
+
+
+def cheap(cart: Cart):
+    return cart.cost
+""",
+    "desk.py": "class Cart:\n    cost: int = 0\n",
+    "a.go": """\
+package shop
+
+var Limit = 3
+
+type Cart struct {
+	Total int
+	Price int
+}
+
+type Bill struct {
+	Cart
+	Nobody int
+}
+
+func Total() int { return 1 }
+
+func pay(c *Cart) int {
+	c.Total = 4
+	return c.Total + Limit
+}
+
+func owed(b Bill) int { return b.Total }
+
+func fresh() Cart { return Cart{Total: Total(), Price: 2} }
+
+func lend(c *Cart) *int { return &c.Total }
+""",
+    "go.mod": "module shop\n\ngo 1.21\n",
+}
+CART_PY = {("Cart.pay", "WRITES", (6, 8), ("4", "+= 1")), ("Cart.pay", "READS", (7, 8, 9), ()), ("check", "READS", (23,), ())}
+CART_GO = {
+    ("pay", "WRITES", (18,), ("4",)),
+    ("pay", "READS", (19,), ()),
+    ("owed", "READS", (22,), ()),
+    ("fresh", "WRITES", (24,), ("Total()",)),
+    ("lend", "WRITES", (26,), ("&c.Total",)),
+    ("lend", "READS", (26,), ()),
+}
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    repo = Repo(tmp_path_factory.mktemp("fields") / "repo")
+    for path, text in FILES.items():
+        repo.write(path, text)
+    repo.commit("shop")
+    build(repo.path, repo.path / ".code-intel" / "graph.db", incremental=False)
+    return repo.path
+
+
+def _command(repo: Path, *args: str) -> tuple[str, str]:
+    asked = CliRunner().invoke(cli, [*args, "--repo", str(repo), "--db", str(repo / ".code-intel" / "graph.db")])
+    return asked.stdout, asked.stderr
+
+
+def _users(repo: Path, name: str) -> set[tuple[str, str, tuple[int, ...], tuple[str, ...]]]:
+    data = json.loads(_command(repo, "callers", name, "--json")[0])
+    return {
+        (row["id"].split(":")[1], row["via"], tuple(at[0] for at in row["called_at"]), tuple(value for _, value in row.get("values", ())))
+        for row in data["callers"]
+    }
+
+
+def _tool(repo: Path, symbol: str, tool: str = "callers") -> str:
+    asked = asyncio.run(create_mcp_server(repo / ".code-intel" / "graph.db", repo_path=repo).call_tool(tool, {"symbol": symbol}))
+    blocks = asked.content if isinstance(asked, CallToolResult) else asked[0] if isinstance(asked, tuple) else asked
+    return "".join(getattr(block, "text", "") for block in blocks)
+
+
+@pytest.mark.parametrize(
+    ("name", "users"),
+    [
+        ("Cart.total", CART_PY),
+        ("shop.py:Cart.total", CART_PY),
+        ("shop.Cart.total", CART_PY),
+        ("Bill.total", CART_PY),  # inherited
+        ("Cart.Total", CART_GO),
+        ("a.go:Cart.Total", CART_GO),
+        ("Bill.Total", CART_GO),  # of the struct that it embeds
+        ("Price", {("fresh", "WRITES", (24,), ("2",))}),  # no other symbol has the name
+        ("Bill.nobody", set()),
+        ("Total", {("fresh", "CALLS", (24,), ())}),  # the function, as ever
+    ],
+)
+def test_a_name_finds_the_field_and_its_users(built: Path, name: str, users: set[object]) -> None:
+    assert _users(built, name) == users
+
+
+@pytest.mark.parametrize("tool", ["callers", "impact", "context"])
+def test_the_tools_name_who_sets_it_and_who_reads_it(built: Path, tool: str) -> None:
+    told = _tool(built, "Cart.Total", tool)
+    assert "No symbol" not in told
+    assert all(user in told for user in ("pay", "owed", "fresh")), told
+    beside = "`Total` is also a field: `Cart.Total` [a.go]."
+    assert _tool(built, "Total", tool).startswith(beside)
+    assert "`Bill.Total` is declared as `Cart.Total`" in _tool(built, "Bill.Total", tool)
+    assert "also a field" not in _tool(built, "check", tool)
+
+
+def test_the_answer_has_the_lines_of_code_and_what_no_link_explains(built: Path) -> None:
+    told = _tool(built, "shop.py:Cart.total")
+    assert "## Field Cart.total [shop.py:2]: 1 sets it, 2 read it" in told
+    assert "Cart.pay [shop.py:5] (Method), sets it; reads it\n   6 | self.total = 4\n   7 | if self.total > 3:\n" in told
+    linked, _, beside = told.partition("no link says what is meant there")
+    assert "guess" not in linked and "return thing.total" in beside
+    assert "cart.total" not in beside
+    assert "0 set it, 0 read it" in _tool(built, "Bill.nobody")
+    linked, _, beside = _tool(built, "Total").partition("another symbol of that name")
+    assert "c.Total" not in linked + beside and "no link says" not in linked and "Cart.Total [a.go] 4" in beside
+
+
+def test_a_possible_write_is_told_as_one_beside_a_sure_read_on_its_line(built: Path) -> None:
+    told = _tool(built, "Cart.Total")
+    assert "## Field Cart.Total [a.go:6]: 2 set it (1 more may), 3 read it\n" in told
+    assert "lend [a.go:26] (Function), may set it; reads it\n" in told
+
+
+def test_the_terminal_says_what_it_is(built: Path) -> None:
+    out, _ = _command(built, "callers", "Cart.Total")
+    assert "Users of Field shop:Cart.Total" in out and "4 set or read it" in out and "sets it to" in out
+    assert out.index("WRITES") < out.index("READS")
+    out, beside = _command(built, "callers", "Total")
+    assert "Callers of Function shop:Total" in out and beside.startswith("`Total` is also a field")
+    assert "Nobody in the graph sets or reads it" in _command(built, "callers", "Bill.nobody")[0]
+
+
+def test_a_name_of_two_fields_names_both(built: Path) -> None:
+    asked = json.loads(_command(built, "callers", "Cart.cost", "--json")[0])
+    assert [(c["id"], c["callers"]) for c in asked["candidates"]] == [("shop.py:Cart.cost:Field", 2), ("desk.py:Cart.cost:Field", 0)]
+    assert " users " in _command(built, "callers", "Cart.cost")[0]
+    told = _tool(built, "Cart.cost")
+    assert "names 2 symbols" in told and told.count("## Field Cart.cost") == 2
+
+
+def test_an_update_answers_as_a_full_build(built: Path, tmp_path: Path) -> None:
+    repo = Path(shutil.copytree(built, tmp_path / "repo"))
+    (repo / "shop.py").write_text(FILES["shop.py"].replace("self.total = 4", "self.total = 7\n        self.total = 8"))
+    (repo / "a.go").write_text(FILES["a.go"].replace("return b.Total }", "return b.Nobody }"))
+    build(repo, repo / ".code-intel" / "graph.db", incremental=True)
+    updated = [_users(repo, name) for name in ("Cart.total", "Cart.Total", "Nobody")]
+    build(repo, repo / ".code-intel" / "graph.db", incremental=False)
+    assert updated == [_users(repo, name) for name in ("Cart.total", "Cart.Total", "Nobody")]
+    assert ("Cart.pay", "WRITES", (6, 7, 9), ("7", "8", "+= 1")) in updated[0]
+    assert updated[2] == {("owed", "READS", (22,), ())}
+
+
+@pytest.mark.parametrize("name", ["Bill.cost", "Late.cost"])
+def test_a_method_of_the_type_hides_the_field_of_its_base(built: Path, name: str) -> None:
+    """Also where the name finds no method: with no symbol index, or through a class below."""
+    db = built / ".code-intel" / "graph.db"
+    with GraphStore(resolve_graph(db)) as store:
+        store.init_db(read_only=True)
+        for graph in (store, ServingGraph(store)):
+            assert resolve_symbol(name, graph, None).node_id is None
+            assert resolve_symbol("Late.total", graph, None).node_id == "shop.py:Cart.total:Field"

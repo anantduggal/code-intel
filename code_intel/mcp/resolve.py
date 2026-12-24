@@ -6,13 +6,16 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from code_intel.constants import ASIDE_KINDS
+from code_intel.constants import ASIDE_KINDS, NodeKind
 from code_intel.db import among
-from code_intel.mcp.serving import ServingGraph
+from code_intel.mcp.serving import QUALIFIED_NAME, ServingGraph
+from code_intel.mcp.tools.context import _query_outgoing_edges
 from search.symbols import SymbolIndex, normalize_name_query, pin_priority
 
 #: Candidates listed when a name is ambiguous.
 _MAX_CANDIDATES = 8
+#: Fields named beside the definition of the same name.
+_FIELDS_BESIDE = 3
 
 #: A group as the search answer shows it, so a pasted row resolves: its name (in backticks or not), then its kind and,
 #: for a process, its entry point's id: "shop (cancel) (Community)", "`checkout` (Process, entry `api.py:checkout:Function`)".
@@ -64,7 +67,7 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
 
     A community or process resolves by its exact name, or as the search answer shows it ("shop (cancel) (Community)"),
     when no definition has that name. A definition keeps a name it shares with a group (a process is named after its
-    entry point), and the answer then names the groups too, by id.
+    entry point), and the answer then names the groups too, by id. In the same way a field resolves by the name that no other has.
     """
     q = normalize_name_query(arg)
     if not q:
@@ -74,8 +77,11 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
     groups = _groups(q, symbols)
     ids = _named(q, adapter, symbols) or _in_file(q, adapter, symbols)
     if not ids:
-        return _group_or_nothing(q, groups, symbols)
-    also = _also_groups(q, groups, symbols)
+        fields, whence = fields_meant(q, adapter) if not groups else ([], "")
+        if len(fields) == 1:
+            return Resolution(fields[0], whence)
+        return _listed(q, fields, symbols) if fields else _group_or_nothing(q, groups, symbols)
+    also = _also_groups(q, groups, symbols) + also_fields(q, adapter)
     if len(ids) == 1:
         return Resolution(ids[0], also)
     if symbols is not None and _clear_best(q, ids, symbols):
@@ -93,6 +99,68 @@ def _named(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
     left_out = ["File", *(kind.value for kind in ASIDE_KINDS)]
     rows = adapter.query(f"SELECT id FROM CodeNode WHERE name = :q AND kind NOT {among('left_out')} ORDER BY id", {"q": q, "left_out": left_out})
     return [r[0] for r in rows]
+
+
+def fields_meant(q: str, adapter: Any) -> tuple[list[str], str]:
+    """The fields that ``q`` means (``_fields``), or where a type has it from another one, a base or in Go an embedded struct, the
+    field of that one, and a sentence that says so."""
+    path, _, dotted = q.rpartition(":")
+    owner, _, name = dotted.rpartition(".")
+    if (fields := _fields(q, adapter)) or not owner:
+        return fields, ""
+    types = _meant(_named(owner.rpartition(".")[2], adapter, None), path, owner, adapter)
+    seen = set(types)
+    while types := [t for t in types if adapter.find_node(_member(t, name, NodeKind.METHOD)) is None]:  # its own method hides the field
+        types = [t for t in dict.fromkeys(t for i in types for t in _has_fields_of(i, adapter)) if t not in seen]
+        seen.update(types)
+        if fields := [f for t in types if adapter.find_node(f := _member(t, name, NodeKind.FIELD)) is not None]:
+            declared = ", ".join(f"`{f.rsplit(':', 2)[1]}`" for f in fields)
+            return fields, f"`{dotted}` is declared as {declared}: `{owner}` has it from there.\n\n"
+    return [], ""
+
+
+def _fields(q: str, adapter: Any) -> list[str]:
+    """The fields named ``total``, ``Cart.total``, also with the module or package before it, or ``path:Cart.total``."""
+    path, _, dotted = q.rpartition(":")
+    name = dotted.rpartition(".")[2]
+    if isinstance(adapter, ServingGraph):
+        return _meant(adapter.fields(name), path, dotted, adapter)
+    fields = {"name": name, "fields": [kind.value for kind in ASIDE_KINDS]}
+    rows = adapter.query(f"SELECT id FROM CodeNode WHERE name = :name AND kind {among('fields')} ORDER BY id", fields)
+    return _meant([r[0] for r in rows], path, dotted, adapter)
+
+
+def _meant(ids: list[str], path: str, dotted: str, adapter: Any) -> list[str]:
+    """Those whose file ends in ``path``, where there is one, and whose qualified name ends in ``dotted``."""
+
+    def ends(node_id: str) -> bool:
+        file, name, _ = node_id.rsplit(":", 2)
+        if path and not f"/{file}".endswith(f"/{path}"):
+            return False
+        return f".{name}".endswith(f".{dotted}") or f".{adapter.find_node(node_id)[QUALIFIED_NAME]}".replace(":", ".").endswith(f".{dotted}")
+
+    return [i for i in ids if ends(i)]
+
+
+def _member(type_id: str, name: str, kind: NodeKind) -> str:
+    return f"{type_id.rpartition(':')[0]}.{name}:{kind}"
+
+
+def _has_fields_of(type_id: str, adapter: Any) -> list[str]:
+    """The bases of a type, and the structs that it embeds: each is a field with the name of its type."""
+    links = _query_outgoing_edges(adapter, type_id)
+    embedded = [t["id"] for t in links.get("USES_TYPE", ()) if adapter.find_node(_member(type_id, t["name"], NodeKind.FIELD)) is not None]
+    return [*(t["id"] for t in links.get("EXTENDS", ())), *embedded]
+
+
+def also_fields(q: str, adapter: Any) -> str:
+    """A line for the fields that share the name with a definition; ``""`` when none does."""
+    fields = _fields(q, adapter)
+    if not fields:
+        return ""
+    shown = ", ".join(f"`{i.rsplit(':', 2)[1]}` [{i.rsplit(':', 2)[0]}]" for i in fields[:_FIELDS_BESIDE])
+    more = f" and {len(fields) - _FIELDS_BESIDE} more" if len(fields) > _FIELDS_BESIDE else ""
+    return f"`{q}` is also a field: {shown}{more}. Ask with its type for who reads and who sets it.\n\n"
 
 
 def _in_file(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
