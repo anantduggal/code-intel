@@ -346,6 +346,13 @@ def _module_paths(root: Path) -> Modules:
     return mods
 
 
+def last_name(n):
+    """The name that `x.y.f` or `pkg.T` ends in; a plain name is it itself."""
+    while n.type == "generic_type":
+        n = part(n, "type")
+    return part(n, _SELECTED[n.type][1]) if n.type in _SELECTED else n
+
+
 def _import_path(rel_dir: str, mods: dict[str, str]) -> str | None:
     d = rel_dir
     while True:
@@ -1807,8 +1814,8 @@ class _CallWalker:
         else:
             operand, fld = (n.child_by_field_name(f) for f in _SELECTED[n.type])
             made = self.conversion(operand)  # `T.Method`
-            recv, name = made[0] if made is not None else self.infer(operand), text(fld, self.src)
-            return self._method_links(user, recv, name, n, EdgeType.REFERENCES)
+            recv = made[0] if made is not None else self.infer(operand)
+            return self._method_links(user, recv, fld, n, EdgeType.REFERENCES)
         if target is not None:
             self.reference(user, target, "same_file" if ipath == self.pkg.import_path else tier, conf, n)
         if ipath and name not in self.p._packages[ipath].funcs:
@@ -1841,13 +1848,13 @@ class _CallWalker:
     def reference(self, user: str, target: str, tier: str, conf: float, n, **extra) -> None:
         if target != user:
             self._refer(user, target)
-            self._edge(user, target, tier, conf, n.start_point[0] + 1, kind=EdgeType.REFERENCES, **extra)
+            self._edge(user, target, tier, conf, n, last_name(n), kind=EdgeType.REFERENCES, **extra)
 
-    def method_reference(self, user: str, method: str, conf: float, n, *, kind: EdgeType, **extra: str | bool) -> None:
-        """To a method as `meant` tells it."""
+    def method_reference(self, user: str, method: str, conf: float, n, named=None, *, kind: EdgeType, **extra: str | bool) -> None:
+        """To a method as `meant` tells it, which stands at ``named``, if the text says its name."""
         if method != user:
             self._refer(user, method)
-            self._link(user, method, "receiver_method", conf, n.start_point[0] + 1, kind=kind, **extra)
+            self._link(user, method, "receiver_method", conf, n, named, kind=kind, **extra)
 
     def _refer(self, user: str, target: str) -> None:
         """Dead code: ``user`` keeps ``target`` alive while it is alive itself."""
@@ -2305,17 +2312,16 @@ class _CallWalker:
 
     def _call(self, n, caller: str) -> None:
         if n.type == "type_conversion_expression":
-            named = self.generic_function(n)
+            named, written = self.generic_function(n), instantiated(n)
             pkg = self.p._packages.get(named[0]) if named is not None else None
-            if named is not None and pkg is not None:
-                self._function_edge(caller, pkg, str(pkg.function(named[1])), n.start_point[0] + 1)
+            if named is not None and written is not None and pkg is not None:
+                self._function_edge(caller, pkg, str(pkg.function(named[1])), n, last_name(part(written, "type")))
             return
         fn = n.child_by_field_name("function")
         while fn is not None and fn.type in ("parenthesized_expression", "index_expression", "generic_type"):
             fn = fn.child_by_field_name("operand") or fn.child_by_field_name("type") or (fn.named_children[0] if fn.named_children else None)
         if fn is None:
             return
-        line = n.start_point[0] + 1
         if fn.type == "identifier":
             name = text(fn, self.src)
             pkg = self.p._packages.get(self.gf.home(name))
@@ -2324,7 +2330,7 @@ class _CallWalker:
                 self.stats["skipped"] += 1
                 return
             if pkg is not None and target is not None:
-                return self._function_edge(caller, pkg, target, line)
+                return self._function_edge(caller, pkg, target, n, fn)
             self.stats["unresolved"] += 1
             return
         if fn.type == "selector_expression":
@@ -2340,7 +2346,7 @@ class _CallWalker:
                         self.stats["external"] += 1
                         return
                     if (target := pkg.function(name)) is not None:
-                        return self._edge(caller, target, "import_resolved", 1.0, line)
+                        return self._edge(caller, target, "import_resolved", 1.0, n, fld)
                     self.stats["unresolved"] += 1
                     return
             recv = self.infer(operand)
@@ -2349,30 +2355,30 @@ class _CallWalker:
             local = self.scopes.get(text(operand, self.src)) if operand.type == "identifier" else None
             if recv is None and local is not None and local.given:
                 for may_be in local.given:
-                    self._method_links(caller, may_be, name, n, EdgeType.CALLS, possible=True)
+                    self._method_links(caller, may_be, fld, n, EdgeType.CALLS, possible=True)
                 return
             if recv is None:
                 self.stats["unresolved"] += 1
                 return
-            return self._method_links(caller, recv, name, n, EdgeType.CALLS)
+            return self._method_links(caller, recv, fld, n, EdgeType.CALLS)
         self.stats["unresolved"] += 1
 
-    def _function_edge(self, caller: str, pkg: GoPackage, target: str, line: int) -> None:
+    def _function_edge(self, caller: str, pkg: GoPackage, target: str, n, named) -> None:
         if pkg is self.pkg:
             scope = "file" if target.startswith(self.gf.path + ":") else "package"
-            return self._edge(caller, target, "same_file", 1.0, line, scope=scope)
-        return self._edge(caller, target, "import_resolved", 1.0, line)
+            return self._edge(caller, target, "same_file", 1.0, n, named, scope=scope)
+        return self._edge(caller, target, "import_resolved", 1.0, n, named)
 
-    def _method_links(self, user: str, recv: GoType | None, name: str, n, kind: EdgeType, *, possible: bool = False) -> None:
-        """Links to the method that ``recv.name`` means, one of the module or of an interface from outside: a certain one if
+    def _method_links(self, user: str, recv: GoType | None, named, n, kind: EdgeType, *, possible: bool = False) -> None:
+        """Links to the method whose name stands at ``named`` behind a value of the type ``recv``, one of the module or of an interface from outside: a certain one if
         it is the same in every build that is likely, and possible ones to the others. ``possible``: ``recv`` is only what the
         value may be."""
-        for method, certain, twin in self.meant(recv, name, outside=kind == EdgeType.CALLS or self.p.is_interface(recv)):
+        for method, certain, twin in self.meant(recv, text(named, self.src), outside=kind == EdgeType.CALLS or self.p.is_interface(recv)):
             conf = 0.8 if certain and not possible else 0.5
             if kind == EdgeType.CALLS:
-                self._link(user, method, "receiver_method", conf, n.start_point[0] + 1, kind=kind, **twin)
+                self._link(user, method, "receiver_method", conf, n, named, kind=kind, **twin)
             else:
-                self.method_reference(user, method, conf, n, kind=kind, **twin)
+                self.method_reference(user, method, conf, n, named, kind=kind, **twin)
 
     def meant(self, recv: GoType | None, name: str, *, outside: bool = False) -> list[tuple[str, bool, dict[str, bool]]]:
         """The methods that ``recv.name`` may be in the builds of this file, each with whether it is certain; those of an
@@ -2391,18 +2397,25 @@ class _CallWalker:
         twin = {"build_twin": True} if len(likely) > 1 or missing else {}
         return [(node, alone and one, dict(twin)) for node, one in likely.items()]
 
-    def _edge(self, caller: str, target: str, tier: str, conf: float, line: int, *, kind: EdgeType = EdgeType.CALLS,
+    def _edge(self, caller: str, target: str, tier: str, conf: float, n, named, *, kind: EdgeType = EdgeType.CALLS,
               **extra: str | bool) -> None:
         for to, confidence, twin in self._builds(target, conf):
-            self._link(caller, to, tier, confidence, line, kind=kind, **twin, **extra)
+            self._link(caller, to, tier, confidence, n, named, kind=kind, **twin, **extra)
 
-    def _link(self, caller: str, target: str, tier: str, conf: float, line: int, *, kind: EdgeType = EdgeType.CALLS,
+    def _link(self, caller: str, target: str, tier: str, conf: float, n, named, *, kind: EdgeType = EdgeType.CALLS,
               **extra: str | bool) -> None:
+        """A link for the call or the use ``n``. ``named``: the node of the name that says what is meant; None where none stands there."""
+        line, place = n.start_point[0] + 1, {"call_at": self._place(named)} if named is not None else {}
         self.stats[tier if kind == EdgeType.CALLS else "used as a value"] += 1
         if kind == EdgeType.CALLS and "build_twin" in extra:  # in one of the builds the call is certain
             self._refer(caller, target)
         self.graph.add_edge(Edge(source_id=caller, target_id=target, type=kind, confidence=conf,
-                                 metadata={"resolution_tier": tier, "call_line": line, "source_line": line, "language": "go", **extra}))
+                                 metadata={"resolution_tier": tier, "call_line": line, **place, "source_line": line, "language": "go", **extra}))
+
+    def _place(self, named) -> list[int]:
+        """The line on which a name begins, from 1, and the characters before it there."""
+        row, column = named.start_point
+        return [row + 1, len(self.src[named.start_byte - column : named.start_byte].decode("utf-8", errors="replace"))]
 
     def _builds(self, target: str, conf: float) -> list[tuple[str, float, dict[str, bool]]]:
         """What a name that means ``target`` links to, each with its confidence and metadata: the declaration in this file,
