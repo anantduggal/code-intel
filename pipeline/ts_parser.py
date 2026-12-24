@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import re
 from collections import Counter
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,7 @@ from tree_sitter_typescript import language_tsx, language_typescript
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
-from pipeline.references import declares, is_script, names_read, places_of, shared_lines
+from pipeline.references import NAMED, declares, is_script, names_read, places_of, shared_lines
 from pipeline.source import read_source
 from pipeline.symbol_names import by_turn
 from pipeline.symbol_table import SymbolTable
@@ -267,16 +268,17 @@ def parse_ts_repo(
         except OSError:
             continue
 
-        grammar, parser = (TS_LANGUAGE, ts_parser_obj) if real_path.suffix in _TS_GRAMMAR_EXTENSIONS else (TSX_LANGUAGE, tsx_parser)
+        parser = ts_parser_obj if real_path.suffix in _TS_GRAMMAR_EXTENSIONS else tsx_parser
         tree = parse_ts(parser, source)
         PARSED[file_path] = (source, tree)
 
-        _update_file_metadata(node, tree, source)
-        symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path)
+        found = found_in(tree)
+        _update_file_metadata(node, tree, source, found)
+        symbol_nodes, defines_edges = _extract_ts_symbols(tree, source, file_path, found)
         own: dict[str, bool] = {}
         for sym_node in symbol_nodes:
             own[sym_node.name] = own.get(sym_node.name, False) or sym_node.id != f"{file_path}:{sym_node.name}:{sym_node.kind}"
-        facts = {"name_reads": names_read(tree, grammar, source, own), "shared_lines": shared_lines(tree.root_node), "script": is_script(tree.root_node)}
+        facts = {"name_reads": names_read(tree, source, own, found), "shared_lines": shared_lines(tree.root_node), "script": is_script(tree.root_node)}
         kept = {key: held for key, held in (node.metadata or {}).items() if key not in facts}
         node.metadata = {**kept, **{key: held for key, held in facts.items() if held or key == "name_reads"}}
 
@@ -291,12 +293,25 @@ def parse_ts_repo(
     return graph, symbol_table
 
 
-def _update_file_metadata(node: Node, tree: Tree, source: bytes) -> None:
+_Found = Mapping[str, list[SyntaxNode]]  # capture name -> nodes, in no order
+
+
+def found_in(tree: Tree) -> _Found:
+    """The definitions inside functions and objects, the loads of modules and the names of members, all in one walk through a file."""
+    return QueryCursor(_file_query(tree.language)).captures(tree.root_node)
+
+
+@functools.cache
+def _file_query(language: Language) -> Query:
+    return Query(language, " ".join((_NESTED, _LOADS, *NAMED)))
+
+
+def _update_file_metadata(node: Node, tree: Tree, source: bytes, found: _Found) -> None:
     # Valid declarations around a syntax error remain useful. Keep them and
     # expose the partial parse to callers that check the file's completeness.
     if tree.root_node.has_error:
         node.metadata = {**(node.metadata or {}), "parse_error": True}
-    imports = _extract_imports(tree, source)
+    imports = _extract_imports(tree, source, found)
     if imports:
         if node.metadata is None:
             node.metadata = {}
@@ -307,6 +322,7 @@ def _extract_ts_symbols(
     tree: Any,
     source: bytes,
     file_path: str,
+    found: _Found | None = None,
 ) -> tuple[list[Node], list[Edge]]:
     """Extract all symbol nodes and DEFINES edges from a parsed TS tree."""
     nodes: list[Node] = []
@@ -387,7 +403,7 @@ def _extract_ts_symbols(
     for node in nodes:
         if node.name in named and node.kind != NodeKind.METHOD:
             node.metadata = {**(node.metadata or {}), "exported": True}
-    _add_nested_symbols(tree, source, file_path, file_node_id, nodes, edges)
+    _add_nested_symbols((found or found_in(tree)).get("definition", ()), source, file_path, file_node_id, nodes, edges)
     return nodes, edges
 
 
@@ -398,7 +414,7 @@ def _exported_by_name(root: Any) -> set[str]:
     return {_node_text(spec.child_by_field_name("name")) for clause in clauses for spec in clause.named_children if spec.type == "export_specifier"}
 
 
-_NESTED_QUERY = """[
+_NESTED = """[
   (function_declaration) @definition (generator_function_declaration) @definition
   (class_declaration) @definition (abstract_class_declaration) @definition
   (variable_declarator name: (identifier) value: (_)) @definition
@@ -406,12 +422,9 @@ _NESTED_QUERY = """[
 ]"""
 
 
-@functools.cache
-def _nested_query(language: Language) -> Query:
-    return Query(language, _NESTED_QUERY)
-
-
-def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str, nodes: list[Node], edges: list[Edge]) -> None:
+def _add_nested_symbols(
+    definitions: Iterable[SyntaxNode], source: bytes, file_path: str, file_id: str, nodes: list[Node], edges: list[Edge]
+) -> None:
     """Named functions and classes inside a function become symbols of the definition that holds them, named
     ``outer.inner``, with ``nested_in`` as in Python (pipeline/parser.py). One inside unnamed functions only, as in a
     test's callback, belongs to the file and is named ``inner#1``, by its turn, because a file repeats such names.
@@ -422,8 +435,7 @@ def _add_nested_symbols(tree: Tree, source: bytes, file_path: str, file_id: str,
     constants = {n.name: n for n in nodes if n.kind == NodeKind.CONSTANT}
     taken = {n.id.rsplit(":", 2)[1] for n in nodes}
     turns: Counter[str] = Counter()
-    found = QueryCursor(_nested_query(tree.language)).captures(tree.root_node).get("definition", [])
-    for node in sorted(found, key=lambda n: n.start_byte):
+    for node in sorted(definitions, key=lambda n: n.start_byte):
         function = unwrap_expression(node.child_by_field_name("value")) if node.type in ("variable_declarator", "pair") else node
         if function is None or (function.type not in _FUNCTION_VALUES and function is not node):
             continue
@@ -994,7 +1006,7 @@ def _capture_source(node: Any, source: bytes) -> str:
     return full_source[:first_line_end]
 
 
-def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
+def _extract_imports(tree: Any, source: bytes, found: _Found | None = None) -> list[dict[str, Any]]:
     """Extract import metadata from a TS file for downstream Phase 38.
 
     Returns a list of dicts with keys: source, specifiers, type_only; ``reexport`` marks ``export ... from``,
@@ -1076,8 +1088,7 @@ def _extract_imports(tree: Any, source: bytes) -> list[dict[str, Any]]:
             **_whole(whole),
         })
 
-    if b"import" in source or b"require" in source:
-        imports.extend(_extract_loads(tree, own_require, source))
+    imports.extend(_extract_loads((found or found_in(tree)).get("load", ()), tree.root_node, own_require, source))
     return imports
 
 
@@ -1171,21 +1182,15 @@ def _extract_reexport(stmt: Any) -> dict[str, Any] | None:
     return {"source": _node_text(module).strip("'\""), "specifiers": specifiers, "type_only": type_only, "reexport": True, **_whole(named)}
 
 
-@functools.cache
-def _loads_query(language: Language) -> Query:
-    return Query(
-        language,
-        """(call_expression function: (import)) @call
-        ((call_expression function: (identifier) @name) @call (#eq? @name "require"))""",
-    )
+_LOADS = """(call_expression function: (import)) @load
+((call_expression function: (identifier) @_called) @load (#eq? @_called "require"))"""
 
 
-def _extract_loads(tree: Tree, own_require: bool, source: bytes) -> list[dict[str, Any]]:
+def _extract_loads(loads: Iterable[SyntaxNode], root: SyntaxNode, own_require: bool, source: bytes) -> list[dict[str, Any]]:
     """Every ``import('./m')`` and ``require('./m')`` with a fixed specifier, wherever it stands, and the names taken from it:
     ``const { a } = require('./m')``, ``require('./m').a``."""
     out: list[dict[str, Any]] = []
-    calls = QueryCursor(_loads_query(tree.language)).captures(tree.root_node).get("call", [])
-    for node in sorted(calls, key=lambda n: n.start_byte):
+    for node in sorted(loads, key=lambda n: n.start_byte):
         function, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
         if function is None or arguments is None:
             continue
@@ -1199,7 +1204,7 @@ def _extract_loads(tree: Tree, own_require: bool, source: bytes) -> list[dict[st
         record["loaded_by"] = "require" if is_require else "import"
         if not is_require or _runs_later(node):
             record["deferred"] = True
-        out.append({**record, **_whole(_loads_a_whole(node, is_require, tree.root_node, source))})
+        out.append({**record, **_whole(_loads_a_whole(node, is_require, root, source))})
     return out
 
 
