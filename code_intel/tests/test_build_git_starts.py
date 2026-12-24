@@ -29,8 +29,21 @@ def _project(tmp_path: Path) -> GitRepo:
     return repo
 
 
-def test_one_committed_edit_starts_git_at_most_seven_times(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+_APART = {
+    "shop/__init__.py": "",
+    "shop/till.py": "OPEN = 1\n",
+    "shop/cart.py": "from shop import till\n",
+    "docs/conf.py": "def setup(app):\n    return app\n",  # nothing imports it: dead-code asks what launches it
+}
+
+
+@pytest.mark.parametrize("more", [{}, _APART], ids=["code alone", "a file apart from the code"])
+def test_one_committed_edit_starts_git_at_most_seven_times(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, more: dict[str, str]) -> None:
     repo = _project(tmp_path)
+    for name, text in more.items():
+        repo.write(name, text)
+    if more:
+        repo.commit("more")
     db = tmp_path / "state" / "graph.db"
     build(repo.path, db, incremental=False)
     repo.write("prices.py", "def total(x):\n    return x + 12\n")
