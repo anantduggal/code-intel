@@ -247,6 +247,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **The explorer's dead-code list names everything that it counts.** Over the whole graph it listed only communities of three and more,
+  so in a small project it said "2 confirmed dead" above an empty list, and it stopped at 200 communities. What is in no such community
+  is listed by name now, with its file, line and reason, and a click selects it.
 - **`code-intel explore` shows all of the graph on its first view.** A small project opened on an empty sky and "No communities in this
   graph yet. Run `code-intel build` first", though it had just been built: only communities of three and more were drawn. What is in
   none of them is drawn now, too, by name with its file and calls, or as the files or folders that hold it when there are more than 80.
