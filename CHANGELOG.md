@@ -335,6 +335,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A TypeScript class that code names without `new` has a user.** `controllers: [Shop]`, `{ provide: Shop }`, `show(Shop)` and `x instanceof Shop` had no link
+  to the class, so a review saw no use of it. Nor had an enum whose value is read, `Kind.Big`, or a function inside another one that is handed on. Existing
+  graphs are rebuilt once.
 - **`diff-impact` and `code-intel review` are better about a module that became a package, and `diff-impact` about code that goes on running.** When
   `shop/api.py` becomes the package `shop/api/`, a name that its `__init__.py` takes over from a part is there, and its users are not told as broken any
   more. A name that is gone from the project is told, also for `from shop.api import rate`, and so is a method that a class lost on its way to a part.
