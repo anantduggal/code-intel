@@ -32,7 +32,7 @@ from code_intel.advanced.resolve import (
     resolution_note,
     resolve,
 )
-from code_intel.constants import MAY_RUN
+from code_intel.constants import ASIDE_EDGES, MAY_RUN
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.dispatch import StoredFits, groups_through, may_run
 from code_intel.graph import Place, joined_places, places_at, sure_places
@@ -492,7 +492,7 @@ def trace(
     types = tuple(t.upper() for t in edge_types) if edge_types else ("CALLS",)
     src_res, dst_res = resolve(adapter, source), resolve(adapter, target)
     result = TraceResult(source=src_res, target=dst_res, max_hops=max_hops, edge_types=types)
-    bad = [t for t in types if t not in TRACE_EDGE_TYPES]
+    bad = [t for t in types if t not in (*TRACE_EDGE_TYPES, *ASIDE_EDGES)]  # those lead to a field alone: no other question follows them
     if bad:
         result.error = f"unknown edge type(s) {', '.join(bad)}; use any of {', '.join(TRACE_EDGE_TYPES)}"
         return result
