@@ -16,7 +16,7 @@ By default a model reviews the change: a Claude model over those facts, and code
 where you are logged in to Codex, a Codex model that reads the files itself ([below](#the-model-review-the-default)). `--no-model` runs the graph checks alone, offline, for CI:
 
 ```
-$ code-intel review main...HEAD --no-model   # what the PR shows; also A..B, A (vs the working tree), or nothing
+$ code-intel review main...HEAD --no-model   # what the PR shows; also A..B, A (vs the working tree)
 ✖ ERROR   broken-call               src/click/_base_utils.py:7  (confidence 0.95)
     9 call(s) of `_split_opt` no longer match its signature
     `_split_opt` takes `(opt, sep)` (was `(opt)`); 9 call site(s) would raise TypeError, 9 in files this change does not touch.
@@ -30,8 +30,18 @@ $ code-intel review main...HEAD --no-model   # what the PR shows; also A..B, A (
     `strip_ansi` was renamed to `remove_ansi` but 26 reference(s) still use `strip_ansi`
 ```
 
-Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, `A` (the working tree against A,
-untracked files included), or nothing (uncommitted changes against `HEAD`). Files of the project that git
+**Without a range it reviews all that a pull request of this branch would hold**: its commits since it left the branch it
+goes to, and what is staged, not staged or new. What the other branch did since is not in it. `code-intel review HEAD`
+reviews the uncommitted work alone.
+
+That branch is the one that `gh pr create` was told, the one this branch follows (not its own pushed copy of the same
+name), or the default branch of the remote; where git has not noted that one, `main` or `master`. `--base BRANCH` names
+another. What is compared is said before a graph is built or a model is asked, and again in the first line of the output,
+with each default branch that this branch has another number of commits against, as with a second remote, and the
+`--base` that takes it. Where git knows no such branch, that line says so, and the uncommitted work alone is reviewed.
+
+Ranges: `A...B` (from the merge base, what a pull request shows), `A..B`, or `A` (the working tree against A,
+untracked files included). Files of the project that git
 ignores are not read, and of a file whose changes you hide from git (`git update-index --skip-worktree` or `--assume-unchanged`) a review
 reads what git holds. Output: `--format text|markdown|json`
 (`json` is the `code-intel.review/2` report), `--fail-on high|medium|low|blocker|major|minor|error|warning|never`, `--min-severity`,
@@ -484,7 +494,7 @@ It is a note on process, not a bug finding, so it is off by default.
 When `review-with-code-intel` is invoked, it runs two commands before the model reads anything, so a review never
 starts without code-intel's answer ([decision 0145](decisions/0145-the-review-skill-runs-code-intels-review-context-when-it-loads.md),
 [decision 0146](decisions/0146-the-review-skill-asks-the-model-to-answer-each-of-code-intels-findings.md)):
-- `code-intel review-context`, for the range in `CODE_INTEL_REVIEW_RANGE` (the uncommitted changes when it is
+- `code-intel review-context`, for the range in `CODE_INTEL_REVIEW_RANGE` (all that a pull request of the branch would hold when it is
   unset): every flag code-intel raises, with its proof and code;
 - `code-intel review-findings`: when `CODE_INTEL_REVIEW_FINDINGS` names a stored `code-intel review --format json`
   output, its issues numbered F1, F2, ... ("none given" otherwise). The model answers each one with a CONFIRMED or a
