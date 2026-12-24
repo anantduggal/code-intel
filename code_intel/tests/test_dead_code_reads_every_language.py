@@ -231,6 +231,12 @@ def test_a_large_file_is_read_in_time() -> None:
     assert reads["f5999"] == [47_995, 47_999] and "f11999" not in reads and seconds < 2
 
 
+def test_the_same_text_gives_the_same_names_in_the_same_order() -> None:
+    """tree-sitter gives what a query finds in another order at each parse. An update keeps the graph that a fresh build gives."""
+    text = "".join(f"import {{ a{i} }} from './m{i}'\nexport const c{i} = a{i}.d{i}(c{i // 2})\n" for i in range(50))
+    assert len({str(_seconds(text, {f"c{i}": False for i in range(50)})[0]) for _ in range(5)}) == 1
+
+
 def test_a_name_in_a_type_hides_nothing(tmp_path: Path) -> None:
     text = "function quote(s: string) { return s }\nexport function make() {\n  const f: (quote: string) => void = quote\n  return f\n}\nmake()\n"
     assert _dead(tmp_path, {"package.json": '{"name": "shop"}\n', "src/make.ts": text}) == {}

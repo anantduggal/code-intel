@@ -782,7 +782,8 @@ def names_read(tree: Tree, grammar: Language, source: bytes, own: Mapping[str, b
         for node in found:
             if node.start_byte not in declared and not (hidden and _is_variable(node, name, bound)):
                 lines.setdefault(name, set()).add(node.start_point[0] + 1)
-    return {name: _kept(sorted(at)) for name, at in lines.items()}
+    # a query gives its nodes in another order at each parse, and a graph is compared as it is written
+    return {name: _kept(sorted(at)) for name, at in sorted(lines.items())}
 
 
 def _kept(lines: list[int]) -> list[int]:
