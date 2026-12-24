@@ -1537,6 +1537,39 @@ def test_glob_lookup_keeps_public_extern_crate_aliases(tmp_path: Path) -> None:
     assert ("client/src/lib.rs:call:Function", "source/src/lib.rs:run:Function") in _calls(load_graph(db.parent))
 
 
+def test_a_path_on_an_inline_module_is_the_folder_of_the_files_in_it(tmp_path: Path) -> None:
+    """Rust Reference, the path attribute: `#[path = "."] mod with_ring { #[path = "api/x.rs"] mod x; }` reads api/x.rs
+    beside the file. rustls has its API tests in such a module."""
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    works = "use help::make_pair;\n#[test]\nfn {}() {{ make_pair(); }}\n"
+    files = {
+        "Cargo.toml": '[package]\nname = "help"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": "#![allow(dead_code)]\nmod part;\npub fn make_pair() {}\n",
+        # a file that is no mod.rs: its inline modules lie in part/, one with a path beside it
+        "src/part.rs": '#[path = "other"]\nmod named { pub mod near; }\nmod plain { pub mod deep; #[path = "x.rs"] pub mod given; }\n'
+                       "fn all() { named::near::near(); plain::deep::deep(); plain::given::given(); }\n",
+        "src/other/near.rs": "pub fn near() { crate::make_pair() }\n",
+        "src/part/plain/deep.rs": "pub fn deep() { crate::make_pair() }\n",
+        "src/part/plain/x.rs": "pub fn given() { crate::make_pair() }\n",
+        "tests/api.rs": '#[path = "."]\nmod with_ring {\n    #[path = "api/crypto.rs"]\n    mod crypto;\n    #[path = "api"]\n'
+                        "    mod below { mod resume; }\n}\n",
+        "tests/api/crypto.rs": works.format("crypto"), "tests/api/resume.rs": works.format("resume")}
+    repo = _repo(tmp_path, files)
+    rustc = shutil.which("rustc")
+    if rustc:
+        lib = tmp_path / "libhelp.rmeta"
+        for args in (["--crate-type=lib", "--crate-name=help", "-o", str(lib), "src/lib.rs"],
+                     ["--test", "--extern", f"help={lib}", "-o", str(tmp_path / "t.rmeta"), "tests/api.rs"]):
+            subprocess.run([rustc, "--edition=2021", "--emit=metadata", *args], cwd=repo, check=True, capture_output=True, timeout=60)
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    assert {(s.split(":")[1], t.split(":")[1]) for s, t in _calls(load_graph(db.parent))} == {
+        ("crypto", "make_pair"), ("resume", "make_pair"), ("all", "near"), ("all", "deep"), ("all", "given"),
+        ("near", "make_pair"), ("deep", "make_pair"), ("given", "make_pair")}
+
+
 def test_discover_crates() -> None:
     manifests = {
         "": {"workspace": {"members": ["crates/*"], "dependencies": {"core-x": {"path": "x", "package": "real-core"}}},
