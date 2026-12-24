@@ -159,7 +159,7 @@ def instructions(enabled: Iterable[str]) -> str:
     """Short server instructions: when to reach for these tools. The tool descriptions say what each one does."""
     on = set(enabled)
     extra = sorted(on - set(CORE_TOOLS) - {REVIEW_TOOL})
-    text = "Code graph of this repo. Ask it before grep: how does X work, who uses X, what breaks if X changes."
+    text = "Code graph of this repo. Use before grep: how X works, who uses X, what breaks."
     if REVIEW_TOOL in on:
         text += f" {REVIEW_TOOL}: every flag code-intel's checks raise on the change under review, with its code."
     if extra:
