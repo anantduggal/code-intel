@@ -30,6 +30,7 @@ from collections import defaultdict
 from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.dispatch import DISPATCHES, OTHERS_FIT
@@ -84,6 +85,7 @@ class Crate:
     deps: dict[str, str] = field(default_factory=dict)  # extern name -> package name
     macro_imports: list[tuple[str, set[str] | None]] = field(default_factory=list)  # #[macro_use] extern crate
     macro_exports: dict[str, Item] = field(default_factory=dict)
+    std_prelude: bool = True
 
 
 @dataclass
@@ -150,11 +152,17 @@ class Item:
     self_text: str | None = None  # impl members: the impl's self type text (``Foo<U>``)
     variants: dict[str, dict[str, str]] = field(default_factory=dict)  # enums: variant -> field (or index) -> type
     assoc: dict[str, tuple[Module, str]] = field(default_factory=dict)  # impl `type X = T;` -> (impl module, text)
+    impl_trait: Item | None = None
+    blanket_members: dict[str, Item] | None = None  # methods from the same impl of a trait for a type parameter
     await_output: tuple[Module, str] | None = None
     assoc_bounds: dict[str, list[str]] = field(default_factory=dict)  # traits: `type X: B + C;` -> bound texts
     ext_key: str | None = None  # methods of impls on types outside the workspace: their key in st.ext_impls
     around: tuple[tuple[str, tuple[str, ...]], ...] = ()  # functions and methods: (kind, attributes) of each impl and mod around
     block: tuple[str, tuple[str, ...]] | None = None  # functions of an `extern "abi"` block: the abi, the types it declares
+
+
+Resolved = (tuple[Literal["module"], Module] | tuple[Literal["item"], Item]
+            | tuple[Literal["variant"], Item, str] | tuple[Literal["external"], tuple[str, ...]])
 
 
 @dataclass
@@ -568,7 +576,12 @@ class RustPlugin(BaseLanguagePlugin):
 
     # definitions ------------------------------------------------------------------------------------------------
     def _emit_file(self, graph, symtab, st: _RepoState, rf: RustFile, fnode: Node, root, source: bytes) -> None:
+        assert rf.module is not None  # _place_files assigns even orphans a module
         emitter = _Emitter(self, graph, symtab, st, rf, fnode, source)
+        if rf.path == rf.module.crate.root:
+            rf.module.crate.std_prelude = not any(
+                re.fullmatch(r"#!\[\s*no_implicit_prelude\s*\]", text(c, source))
+                for c in root.named_children if c.type == "inner_attribute_item")
         emitter.file_cfg = [m.group(1) for c in root.named_children if c.type == "inner_attribute_item"
                             if (m := re.match(r"#!\[\s*(cfg\s*\(.*\))\s*\]$", text(c, source), re.DOTALL))]
         emitter.items(root, rf.module, prefix="", parent_id=fnode.id, is_test=rf.is_test)
@@ -676,6 +689,7 @@ class RustPlugin(BaseLanguagePlugin):
             item = st.items.get(method_id)
             if tr is None or item is None or item.kind != "method":
                 continue
+            item.impl_trait = tr
             decl = next((m for m in tr.members.get(item.name, ()) if m.kind == "method" and m.owner_item is tr), None)
             if decl is not None:
                 add(method_id, decl.node_id, EdgeType.IMPLEMENTS)
@@ -1613,6 +1627,7 @@ class _Emitter:
             qual_owner = self._q(module, prefix, f"<{owner} as {trait.replace('.', '::')}>")
         else:
             sym_owner, qual_owner = f"{prefix}{owner}", self._q(module, prefix, f"{owner}")
+        blanket = {} if trait and generics and self_text in generics else None
         for m in body.named_children:
             reader, signature, generated = self, m, None
             nn = m.child_by_field_name("name")
@@ -1648,6 +1663,9 @@ class _Emitter:
                     item.owner_item = self.st.items.get(parent_id)
                 reader._signature(signature, item, generics or {})
                 item.self_text = self_text
+                if blanket is not None:
+                    item.blanket_members = blanket
+                    blanket.setdefault(name, item)
                 if generated:
                     self._body(node.id, inv)
                 elif m.type == "function_item":

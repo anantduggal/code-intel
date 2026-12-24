@@ -24,11 +24,11 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterator
-from typing import ClassVar
+from typing import ClassVar, Literal, TypeGuard
 
 from code_intel.constants import EdgeType
 from code_intel.models import Edge
-from pipeline.languages.rust import Item
+from pipeline.languages.rust import Item, Resolved
 from pipeline.source import read_source
 
 _QUERY = """
@@ -265,7 +265,7 @@ class _TypeParser:
             self._skip_turbofish_colons()
             if self.peek() == "<":
                 args, assoc = self._generic_args(depth)
-            elif self.peek() == "(" and segs[-1] in _FN_TRAITS:
+            elif self.peek() == "(":  # callable trait syntax also permits an import alias
                 return self._fn_sugar(segs, depth)
             if self.peek() == "::":
                 self.take()
@@ -325,7 +325,7 @@ def _is_segment(tok: str) -> bool:
     return bool(re.match(r"[A-Za-z_]", tok)) and tok not in ("dyn", "impl", "as")
 
 
-_PARSED: dict[str, object] = {}
+_PARSED: dict[str, tuple | None] = {}
 
 
 def parse_type(text: str):
@@ -407,12 +407,13 @@ class CallTracer:
         self.QueryCursor = QueryCursor
         self.stats: dict[str, int] = defaultdict(int)
         self.seen: set[tuple[str, str, int]] = set()
-        self.ty_cache: dict[tuple, Ty | None] = {}
+        self.ty_cache: dict[tuple, Resolved | None] = {}
         self.macros_of_crate: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
         for item in st.items.values():
             if item.kind == "macro":
                 self.macros_of_crate[item.module.crate.root][item.name].append(item)
         self.file_of = {id(item): nid.rsplit(":", 2)[0] for nid, item in st.items.items()}
+        self.function_impls = self._function_impls()
         self.table_macros = {name for name, templates in st.fn_macros.items() if any(t[3] for t in templates)}
         self.twins = _twins(st)
         # uses that are not calls (a function passed as a value, a call written in a macro body): not CALLS edges,
@@ -687,8 +688,12 @@ class CallTracer:
         if recv is None:
             self.stats["method_unknown_receiver"] += 1
             return _NO_CALL
-        self.hint_closures(node, recv, _t(field, src), cache)
-        found = self.find_method(recv, _t(field, src))
+        name = _t(field, src)
+        self.hint_closures(node, recv, name, cache)
+        if recv.kind == "function":
+            member = self._function_method(recv.definition, name, frame)
+            return (member, "receiver_method", {"callable_impl": True}) if member else _NO_CALL
+        found = self.find_method(recv, name)
         if found is None:
             self.stats["method_unresolved_known_receiver" if recv.kind in ("item", "bound") else "method_external"] += 1
             return _NO_CALL
@@ -775,6 +780,9 @@ class CallTracer:
         if self.ref_only:
             self.ref(caller, callee)
             return
+        confidence = 0.8 if tier == "receiver_method" else 1.0
+        if extra.get("callable_impl"):
+            confidence = 0.5
         for target in self.twins.get(id(callee), (callee,)):
             key = (caller, target.node_id, line)
             if key in self.seen or not target.node_id:
@@ -785,7 +793,7 @@ class CallTracer:
             if target is not callee or id(callee) in self.twins:
                 meta["cfg_twin"] = True
             self.graph.add_edge(Edge(source_id=caller, target_id=target.node_id, type=EdgeType.CALLS,
-                                     confidence=0.8 if tier == "receiver_method" else 1.0, metadata=meta))
+                                     confidence=confidence, metadata=meta))
 
     # -- names and paths ---------------------------------------------------------------------------------------------
     def value(self, name: str, frame: Frame):
@@ -1054,7 +1062,7 @@ class CallTracer:
             return Ty("ext", path=segs, args=tuple(self.resolve_ast(a, scope, depth + 1) for a in args))
         return None
 
-    def _type_target(self, segs, scope: Scope):
+    def _type_target(self, segs, scope: Scope) -> Resolved | None:
         """What a type path resolves to: through a `use a::B as C;` inside the function body first, else from the
         scope's module (cached)."""
         for use in scope.uses:
@@ -1195,6 +1203,69 @@ class CallTracer:
                         return found
         return None
 
+    def _function_impls(self) -> dict[int, list[Item]]:
+        """Rust Reference, Function item types. Index blanket impls by callable arity and follow
+        local extension traits. This establishes candidates, not all type and output obligations."""
+        by_arity = defaultdict(list)
+        extensions = defaultdict(list)
+        seen = set()
+        for method in self.st.items.values():
+            block = method.blanket_members
+            if not block or not method.impl_trait or id(block) in seen:
+                continue
+            seen.add(id(block))
+            scope = Scope(method.module)
+            bounds = method.generics[method.self_text]
+            for bound in bounds:
+                ast = parse_type(bound)
+                if not _is_path(ast):
+                    continue
+                path = ast[1]
+                target = self._type_target(path, scope)
+                if "(args)" in ast[3]:
+                    core = (target[1][1:] if target and target[0] == "external"
+                            and target[1][0] in ("core", "std") else None)
+                    if ((target is None and len(path) == 1 and _is_fn_path(ast) and method.module.crate.std_prelude)
+                            or (core and len(core) == 2 and core[0] == "ops" and core[1] in _FN_TRAITS)):
+                        by_arity[len(ast[3]["(args)"])].append(method)
+                elif len(bounds) == 1 and target and target[0] == "item" and target[1].kind == "trait":
+                    extensions[id(target[1])].append(method)
+        for methods in by_arity.values():
+            reached = set()
+            for method in methods:
+                key = id(method.impl_trait)
+                if key not in reached:
+                    reached.add(key)
+                    methods.extend(extensions.get(key, ()))
+        return by_arity
+
+    def _function_method(self, function: Item, name: str, frame: Frame) -> Item | None:
+        node = self.graph.get_node(function.node_id)
+        if node.metadata.get("unsafe") or node.metadata.get("extern"):
+            return None
+        candidates = {}
+        for method in self.function_impls.get(len(function.params), ()):
+            trait = method.impl_trait
+            assert trait is not None and method.blanket_members  # indexed together by _function_impls
+            if not self._visible_trait(trait, frame):
+                continue
+            member = method.blanket_members.get(name) or self.trait_member(trait, name)
+            if member and not self.graph.get_node(member.node_id).metadata.get("associated"):
+                candidates[member.node_id] = member
+        return next(iter(candidates.values())) if len(candidates) == 1 else None
+
+    def _visible_trait(self, trait, frame: Frame) -> bool:
+        target = self.via_uses(trait.name, frame, "type") or self.res.in_module(
+            frame.module, trait.name, ns="type")
+        if target and target[0] == "item" and target[1] is trait:
+            return True
+        for use in (*frame.uses, *frame.module.uses):
+            if not use.glob and use.name != trait.name:  # aliases, including `use Trait as _`
+                target = use.target or self.res.resolve(use.module, use.path, ns="type")
+                if target and target[0] == "item" and target[1] is trait:
+                    return True
+        return False
+
     def find_method(self, ty: Ty | None, name: str, depth: int = 0):
         """(method item, through a trait bound?) for ``recv.name()``, or None."""
         if ty is None or depth > 4:
@@ -1316,6 +1387,8 @@ class CallTracer:
         item = target[1] if target[0] == "item" else None
         if item is not None and item.kind in ("const", "static"):
             return self.ty_text(item.ret, Scope(item.module))
+        if item is not None and item.kind == "fn":
+            return Ty("function", item)
         if item is not None and item.kind in ("struct", "union"):  # a unit struct value
             return Ty("item", item)
         return None
@@ -1394,6 +1467,8 @@ class CallTracer:
             if enum is not None:
                 return Ty("item", enum)
         item = self.path_value(node, src, frame)
+        if item is not None and item.kind == "fn":
+            return Ty("function", item)
         if item is not None and item.kind in ("const", "static", "assoc_const"):
             return self.ty_text(item.ret, Scope(item.module, {}, Ty("item", item.owner_item)
                                                  if item.owner_item is not None else None))
@@ -1481,6 +1556,8 @@ class CallTracer:
         """The type a call returns: a resolved function's; else a std method's on its receiver's type, a constructor's
         (`Some(x)`, a tuple struct, `Enum::Variant(..)`, `T::new(x)`) or a channel pair's."""
         callee, _tier, _extra = self.resolve_call(node, src, frame, cache)
+        if _extra and _extra.get("callable_impl"):
+            return None  # a possible impl cannot establish a concrete type for a chained call
         fn = _callee_of(node)
         if fn is None:
             return None
@@ -2052,7 +2129,7 @@ def _closures_to_typed_params(kids: list, params) -> Iterator[tuple]:
             yield c, params[j][1]
 
 
-def _is_path(ast) -> bool:
+def _is_path(ast) -> TypeGuard[tuple[Literal["path"], tuple[str, ...], list, dict]]:
     """Whether a parsed type is a path (``("path", segs, args, assoc)``)."""
     return ast is not None and ast[0] == "path"
 

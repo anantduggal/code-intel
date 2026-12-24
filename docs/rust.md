@@ -58,6 +58,10 @@ edges. On ripgrep, `code-intel impact Sink::matched` finds 10 symbols that will 
   `impact` and `trace` of an impl's method show it as possible, in one step, also when only one impl is known: a macro,
   an impl for a type parameter or another crate can add one. `metadata.dispatches` and `dispatches_open` mark the
   trait's method.
+- **Function items** can receive methods from blanket implementations constrained by a callable
+  trait and from traits that extend those implementations. The receiver must resolve to a function
+  and the argument count must match. A unique visible candidate stays possible (0.5) because
+  other bounds and the return type may still rule it out.
 - **Several impls of one generic trait** (`impl From<u32> for T`, `impl From<String> for T`): the impl whose trait
   argument matches the argument's type.
 - **A call to an item with cfg twins** links every twin, marked `metadata.cfg_twin`.

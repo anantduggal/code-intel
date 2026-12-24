@@ -951,6 +951,60 @@ def test_macro_calls_and_table_macros(built) -> None:
     assert (f"{calls_rs}:one:Function", f"{calls_rs}:two:Function") not in calls  # rows are data, not calls
 
 
+def test_function_item_methods_follow_visible_callable_impls(tmp_path: Path) -> None:
+    pytest.importorskip("tree_sitter_rust")
+    from code_intel.graph_diff import load_graph
+
+    lib = """
+        mod methods {
+            use std::ops::FnOnce as Callable;
+            pub trait Action {
+                fn run(self);
+                fn inspect(&self) {}
+            }
+            impl<F: Callable()> Action for F {
+                fn run(self) { self() }
+            }
+            pub trait Extended { fn go(self); }
+            impl<T: Action> Extended for T {
+                fn go(self) { self.run() }
+            }
+            pub trait WithArg { fn run(self); }
+            impl<F: FnOnce(u8)> WithArg for F {
+                fn run(self) { self(1) }
+            }
+            pub trait Hidden { fn go(self); }
+            impl<F: FnOnce()> Hidden for F {
+                fn go(self) { self() }
+            }
+        }
+        use methods::{Action as _, Extended, WithArg};
+        fn zero() {}
+        fn one(_: u8) {}
+        fn exercise() {
+            zero.run();
+            zero.inspect();
+            let f = zero;
+            f.go();
+            one.run();
+        }
+        struct Local;
+        impl Local { fn run(self) {} }
+        fn shadow(zero: Local) { zero.run(); }
+    """
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "funcs"\nversion = "0.1.0"\n', "src/lib.rs": lib})
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    calls = _calls(load_graph(db.parent))
+    targets = {t.split(":")[1]: e for (s, t), e in calls.items() if s == "src/lib.rs:exercise:Function"}
+    assert set(targets) == {
+        "methods.<F as Action>.run", "methods.Action.inspect", "methods.<T as Extended>.go",
+        "methods.<F as WithArg>.run",
+    }
+    assert all(e.confidence == 0.5 for e in targets.values())
+    assert [t for s, t in calls if s == "src/lib.rs:shadow:Function"] == ["src/lib.rs:Local.run:Method"]
+
+
 def test_terminal_commands_take_rust_paths(built) -> None:
     """`code-intel callers Cart::total` (and `Cart.total`, `cart::Cart::total`) resolve against Rust's `::` names."""
     repo, db, _g = built
