@@ -667,7 +667,7 @@ def issues_pass(
     say: Callable[[str], None] = lambda _m: None,
 ) -> Drafts:
     """The model's issues over the diff and code-intel's facts (``facts=False``: the diff alone, the plain-model
-    control): every draw's, each marked with its ``draw``. ``design`` (with facts): also every draw's
+    control): every draw's. ``design`` (with facts): also every draw's
     design notes. *checks*: the routed review skills (:func:`code_intel.review.skills.section`); the plain control gets
     none. *graph_tools*: the model has code-intel's graph as tools, and the backend's note
     (:data:`code_intel.review.graph_tools.GRAPH_NOTE`) gives it the steps of :data:`USE_CODE_INTEL`, so the prompt
@@ -769,7 +769,7 @@ def issues_pass(
     finally:
         timings["model_s"] = time.perf_counter() - start
     _say_unread(report, whole, answers)
-    for n, draw in enumerate(answers):
+    for draw in answers:
         steps: list[dict[str, Any]] = []
         told: list[list[dict[str, Any]]] = []
         for answer in (a for a in draw if isinstance(a, str)):
@@ -781,7 +781,7 @@ def issues_pass(
         mine: dict[tuple[object, ...], dict[str, Any]] = {}
         for c in (c for claims in itertools.zip_longest(*told) for c in claims if c is not None):
             mine.setdefault((c["path"], c["line"], c["what"], severity.said(c.get("severity")), c.get("new") is False), c)
-        out.issues += [c | {"draw": n} for c in mine.values()]
+        out.issues += mine.values()
         out.walk += steps
         walked.append([f"{w.get('path', '')}:{w.get('symbol', '')}" + ("!" if _breaks(w) else "") for w in steps])
     # proof the model walked the changed functions before its issues: per draw, the places it walked (a "!" where it

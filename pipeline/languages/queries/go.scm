@@ -1,4 +1,4 @@
-; code-intel's own Go captures (MIT, part of code-intel). Used with go-tags.scm.
+; code-intel's own Go captures (part of code-intel). Used with go-tags.scm.
 
 (package_clause (package_identifier) @package.name)
 

@@ -10,17 +10,19 @@ import {
   fetchCommunityMembers,
   fetchChanges,
   fetchCommunitiesOf,
-  fetchDeadCounts,
-  fetchDeadMembers,
+  fetchDead,
   fetchDegrees,
   fetchEdgesTouching,
   fetchImpact,
   fetchNodeConnections,
   fetchNodeInfo,
+  fetchOutside,
   fetchTrace,
   useGraphData,
 } from "@/hooks/useGraphData";
 import { DEAD_COLORS, IMPACT_COLORS, PATH_COLORS, deadShareColor, getRepoColor } from "@/lib/colors";
+import { deadByStar } from "@/lib/dead";
+import { whyEmpty } from "@/lib/empty";
 import { nameFromId, overlayKey } from "@/lib/hash";
 import { extendLayout, fibonacciShell, seededPoint } from "@/lib/layout";
 import { firstShown, pathEdgeKeys, pathHops, pathTint, pickPath } from "@/lib/path";
@@ -289,9 +291,26 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     [setData, unloadCommunity],
   );
 
+  /** A node that stands for files opens to them: to their names, or again to files and folders. */
+  const openFiles = useCallback(
+    async (node: GraphNode) => {
+      const found = await fetchOutside(node.files);
+      const shell = fibonacciShell([node.x, node.y, node.z], 24 + Math.sqrt(found.nodes.length) * 6, found.nodes.length);
+      const placed = found.nodes.map((n, i) => ({ ...n, x: shell[i][0], y: shell[i][1], z: shell[i][2] }));
+      const holds: GraphEdge[] = placed.filter((n) => n.memberCount !== undefined).map((n) => ({ source: node.id, target: n.id, type: "CONTAINS" }));
+      setData((d) => d && { ...mergeInto(d, placed, [...holds, ...found.edges]), outside: d.outside && { ...d.outside, nodes: [...d.outside.nodes.filter((n) => n.id !== node.id), ...placed] } });
+      setCameraTarget(computeNodeFocusTarget(node, placed));
+    },
+    [setData],
+  );
+
   // ---- selection
   const select = useCallback(
     (node: GraphNode, fly = true) => {
+      if (node.files) {
+        void openFiles(node);
+        return;
+      }
       setSelectedId(node.id);
       onSelectedNodeChange(node.isCommunity ? null : node.id);
       if (node.isCommunity) {
@@ -310,7 +329,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
       }
       if (fly) setCameraTarget(computeNodeFocusTarget(node, []));
     },
-    [onSelectedNodeChange, revealCommunity],
+    [onSelectedNodeChange, revealCommunity, openFiles],
   );
 
   /** The detail panel loaded the connections: highlight the node + the ones on screen, and frame them. */
@@ -370,6 +389,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
   /** Double-click: pull in 1-hop neighbours around the node. */
   const expandNeighbors = useCallback(
     async (node: GraphNode) => {
+      if (node.files) return openFiles(node);
       const conns = (await fetchNodeConnections(node.id)).filter((c) => c.type !== "MEMBER_OF" && c.type !== "CONTAINS");
       const cur = dataRef.current;
       if (!cur) return;
@@ -384,7 +404,7 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
       setSelectedId(node.id);
       setHighlighted(new Set([node.id, ...conns.map((c) => c.id)]));
     },
-    [setData],
+    [setData, openFiles],
   );
 
   /** Close the path overlay, and take out the hops it drew that are not graph edges. */
@@ -471,12 +491,13 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
     setHighlighted(null);
     setDead({ counts: null, members: null, loading: true, error: null });
     try {
+      const flagged = await fetchDead();
       if (!viewCommunity) {
-        const counts = await fetchDeadCounts();
-        setDead((d) => d && { ...d, counts, loading: false });
+        const { counts, others } = deadByStar(flagged, new Set((await fetchCommunities()).map((c) => c.id)));
+        setDead((d) => d && { ...d, counts, members: others, loading: false });
         return;
       }
-      const members = await fetchDeadMembers(viewCommunity);
+      const members = flagged.filter((m) => m.communityId === viewCommunity);
       const have = new Set(dataRef.current?.nodes.map((n) => n.id));
       await pullIn(members.filter((m) => !have.has(m.id)).slice(0, DEAD_PULL_LIMIT));
       setDead((d) => d && { ...d, members, loading: false });
@@ -843,7 +864,8 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
         {mode === "galaxy" ? (
           <GalaxyNav
             communities={communities}
-            focusedId={focusedCommunity}
+            outside={data?.outside?.nodes ?? []}
+            focusedId={focusedCommunity ?? selectedId}
             onFocus={(id) => {
               const n = dataRef.current?.nodes.find((x) => x.id === id);
               if (n) select(n);
@@ -884,7 +906,8 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
           {mode === "galaxy" ? (
             <span>
               <span className="font-mono text-foreground">{formatCount(stars.length)}</span> communities
-              {revealed.size > 0 && <> · <span className="font-mono text-foreground">{formatCount(shownNodes - stars.length)}</span> members bloomed</>}
+              {!!data?.outside?.count && <> · <span className="font-mono text-foreground">{formatCount(data.outside.count)}</span> definitions outside</>}
+              {revealed.size > 0 && <> · <span className="font-mono text-foreground">{formatCount([...membersByCommunity.current.values()].flat().length)}</span> members bloomed</>}
             </span>
           ) : (
             <span>
@@ -1079,7 +1102,9 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
       <div className="pointer-events-none absolute bottom-3 flex flex-col items-center gap-2" style={{ left: LEFT_W + 24, right: (rightOpen ? RIGHT_W : 0) + 24 }}>
         <div className="text-[11px] text-muted-foreground/80">
           {mode === "galaxy"
-            ? "Click a star to focus · double-click to drill in · fly close to bloom its members"
+            ? stars.length
+              ? "Click a star to focus · double-click to drill in · fly close to bloom its members"
+              : "Click a node for callers & callees · double-click to pull in neighbours · Esc clears"
             : "Click a node for callers & callees · double-click to pull in neighbours · Esc clears"}
         </div>
         <Legend mode={mode} overlay={impact?.result ? "impact" : traceTint ? "path" : changes?.result ? "changes" : dead ? "dead" : null} />
@@ -1106,7 +1131,14 @@ export function GraphWorkspace({ view, onDrill, initialNodeId, onSelectedNodeCha
       )}
       {!loading && !error && data && data.nodes.length === 0 && (
         <div className={cn("absolute inset-0 flex items-center justify-center text-sm text-muted-foreground")}>
-          {mode === "galaxy" ? "No communities in this graph yet. Run `code-intel build` first." : "This community has no members."}
+          {mode === "community" ? (
+            "This community has no members."
+          ) : (
+            <div className="glass max-w-md rounded-xl p-5" data-testid="empty">
+              <div className="font-medium text-foreground">This graph holds no function and no class</div>
+              {data.lookedAt && whyEmpty(data.lookedAt).map((line) => <p key={line} className="mt-2">{line}</p>)}
+            </div>
+          )}
         </div>
       )}
     </div>

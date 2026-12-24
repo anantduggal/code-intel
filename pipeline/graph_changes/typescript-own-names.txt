@@ -1,0 +1,2 @@
+In TypeScript and JavaScript, the name that a function or class written as a value gives itself, and the names a namespace exports, are
+known inside it and hide those of the file.

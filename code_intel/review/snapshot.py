@@ -35,6 +35,7 @@ from code_intel.review.scratch import ScratchDir, stop_waits
 from code_intel.review.sources import WORKTREE, Snapshot, WorkingFiles, read_listed, stored
 from code_intel.review.sources import read_blob as read_blob
 from code_intel.review.sources import read_file as read_file
+from pipeline import checker
 from pipeline.build_memory import build_collection_interval
 from pipeline.parse_cache import release_build_trees, with_parse_session
 from pipeline.repo_files import LookedFor, noted, noting_reads
@@ -265,6 +266,8 @@ def _code_version() -> str:
         root = pkg / sub
         for p in sorted(root.rglob("*.py")) if root.is_dir() else [root] if root.is_file() else []:
             h.update(f"{p.relative_to(pkg).as_posix()}:".encode() + hashlib.sha256(p.read_bytes()).digest())
+    for said in checker.asked():  # what they say is in the graph
+        h.update(said.encode() + b"\0")
     return h.hexdigest()[:12]
 
 
@@ -472,6 +475,8 @@ def _cached(repo: Path, sha: str, root: Path, files: list[str], cache_dir: Path 
         return built
     source = seed or _nearest(repo, sha, cache_dir, version)
     graph, asked = _derive(repo, sha, root, files, source, log)
+    if graph.unanswered:  # the next review asks again
+        return graph, asked
     try:
         refuse_links(cache_dir.parent)
         cache_dir.mkdir(parents=True, exist_ok=True)

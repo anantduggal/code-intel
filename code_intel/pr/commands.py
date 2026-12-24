@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 import click
 
 from code_intel.cli_graph.commands import _DEFAULT_DB, open_graph, staleness_note
-from code_intel.gitref import NO_COMMIT
+from code_intel.gitref import NO_COMMIT, target_branch
 from pipeline.git_head import no_commit_yet
 
 if TYPE_CHECKING:
@@ -45,13 +45,9 @@ def _git(repo: str, *args: str) -> str:
 
 
 def default_base(repo: str) -> str:
-    """The branch a local review compares against: origin's default branch, else main, else master."""
-    head = _git(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
-    candidates = [head] if head else []
-    candidates += ["origin/main", "main", "origin/master", "master"]
-    for ref in candidates:
-        if ref and _git(repo, "rev-parse", "--verify", "-q", ref + "^{commit}"):
-            return ref
+    """The branch that a local report compares against."""
+    if target := target_branch(repo):
+        return target
     raise click.UsageError(NO_COMMIT if no_commit_yet(repo) else "no base branch found (tried origin/HEAD, main, master): pass --base")
 
 
@@ -393,7 +389,7 @@ def _print_review_plan(report: dict[str, Any], diffs: Any) -> None:
 
 
 @click.command("prepush")
-@click.option("--base", default=None, help="Compare against (default: origin's default branch, else main)")
+@click.option("--base", default=None, help="Compare against (default: the branch that this one goes to, as `code-intel review` finds it)")
 @click.option("--db", default=_DEFAULT_DB, show_default=True, help="Graph built at this checkout")
 @click.option("--repo", default=".", show_default=True, help="Repository root")
 @click.option("--uncommitted/--committed", default=True, show_default=True, help="Include working-tree changes, not just commits")

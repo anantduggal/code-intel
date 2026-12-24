@@ -214,7 +214,6 @@ class NextPlugin(BaseFrameworkPlugin):
                 if not fp.startswith(_join(base, "")):
                     continue
                 kind, stem = routed.get(fp, (None, PurePosixPath(fp).name.rsplit(".", 1)[0]))
-                info = idx.module(fp)
                 in_app = "app" in routers and fp.startswith(routers["app"] + "/")
                 rel_base = fp[len(_join(base, "")) :]
                 top_level = rel_base.count("/") == 0 or (rel_base.startswith("src/") and rel_base.count("/") == 1)
@@ -223,6 +222,10 @@ class NextPlugin(BaseFrameworkPlugin):
                     or (in_app and (stem in _APP_FILES or stem in _METADATA_FILES or stem == "route"))
                     or (top_level and stem in ("middleware", "instrumentation", "instrumentation-client"))
                 )
+                actions = self._use_server(ctx, fp)
+                if not special and not actions:
+                    continue  # nearly every file: its exports are not read
+                info = idx.module(fp)
                 if special:
                     dflt = self._default_export(ctx, fp)
                     if dflt is not None:
@@ -230,7 +233,7 @@ class NextPlugin(BaseFrameworkPlugin):
                     for exported, local in info.named_exports.items():
                         if exported in _FRAMEWORK_EXPORTS or (stem == "route" and exported in _VERBS):
                             keep(fp, local, f"{exported} export of {stem}")
-                if self._use_server(ctx, fp):
+                if actions:
                     for local in info.named_exports.values():
                         keep(fp, local, 'server action (exported from a "use server" module)')
         return roots
