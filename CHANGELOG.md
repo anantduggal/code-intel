@@ -342,6 +342,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **`diff-impact` and `code-intel review` take an import of a library for a use of your own file with the same name.** Your own `StrEnum` in `app/utils/enum.py`
+  goes, and `from enum import StrEnum` elsewhere was called broken; so was `from redis import Redis` in `app/cache.py`, beside an `app/redis.py`. Both ask now
+  where Python looks: its own library, the folders that the settings install, and the folder of the program that is started.
 - **A Rust symbol is found by its path, by the server's tools as by the terminal.** `callers` with `Price::rate`, as rustc and the docs write it, said
   "No symbol named" to an agent. `Price::rated` of `impl Rated for Price`, a method that only the trait writes, `Bag::<u8>::open`, `Price::new()` and
   `crate::cart::total` were found by neither.
