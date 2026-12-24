@@ -1264,6 +1264,10 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **An edit in a TypeScript or JavaScript project is answered sooner.** After an edit an update traced every file again that imports the
+  edited one, directly or through others. Now it asks first whether the edited file shows them something else. The inside of a function
+  hardly ever does: then only the edited file is read. A review of such a change is ready sooner, too.
+  - Your next build builds the graph once in full.
 - **An edit of a Go, Rust, Java, Kotlin, C or C++ file no longer builds the Python and TypeScript beside it again.**
   `code-intel build --incremental` built the whole graph after such an edit. Now it does all files of the edited language
   again (Java together with Kotlin, C with C++), and the other languages keep their part of the graph. After an edit of a file
