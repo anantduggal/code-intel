@@ -339,6 +339,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Rust: a method is told dead only where no call can mean it.** In `unsafe { node.as_ref().unlink() }` the type of `node` is often not known, so the call has
+  no link, and `unlink` was told dead though it runs. It is `suspected` now, with the place of the call as the reason. Values in `LazyLock`, `LazyCell` and
+  `NonNull` have their type, so calls on them have their link.
 - **Rust: a type written in a function belongs to that function.** Where two functions each write a `struct Wr;` with an impl, as tests do, the second one's
   methods were told dead, and a trait that it implements was credited to the first one's `Wr`. Names of types and traits written in a function, in an impl, a
   signature or a field, are now looked up in the function, in those around it, then in the module.
