@@ -1,0 +1,2 @@
+A type that is written with a variable of a module (Reply = Order | Item) leads to the classes behind it (USES_TYPE), and to no outside
+module of the variable's name.
