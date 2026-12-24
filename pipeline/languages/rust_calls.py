@@ -30,7 +30,7 @@ from typing import ClassVar, Literal, TypeGuard
 from code_intel.constants import EdgeType
 from code_intel.graph import in_order
 from code_intel.models import Edge
-from pipeline.languages.rust import Item, Resolved
+from pipeline.languages.rust import _EXTERN_PRELUDE, Item, Resolved
 from pipeline.source import read_source
 
 _QUERY = """
@@ -1749,7 +1749,7 @@ class CallTracer:
         """`collect::<T>()`, `parse::<T>()` and their kin from their turbofish; `clone()` of a known type."""
         turbofish = self.turbofish(node, src, frame)
         if turbofish is not None and name in ("collect", "into", "sum", "product"):
-            return turbofish
+            return _collect_into(turbofish, recv) if name == "collect" else turbofish
         if turbofish is not None and name in ("parse", "try_into"):
             return _ext("Result", turbofish)
         if name in ("clone", "to_owned", "clone_from") and recv.kind in ("item", "tuple"):
@@ -1828,18 +1828,13 @@ class CallTracer:
     def fill_collect(self, target: Ty, call, src: bytes, frame: Frame, cache) -> Ty:
         """``let v: io::Result<Vec<_>> = iter.collect();``: the ``_`` is the iterator's element type (unwrapped from
         Result/Option when the target collects into one)."""
-        elem = self._collected(call, src, frame, cache)
-        if elem is None or target.kind != "ext":
-            return target
-        return _collect_into(target, elem)
-
-    def _collected(self, call, src: bytes, frame: Frame, cache) -> Ty | None:
-        """The element type of the iterator that ``iter.collect()`` drains; None for any other call, or when unknown."""
-        fn = call.child_by_field_name("function")
+        fn = _callee_of(call)
         if fn is None or fn.type != "field_expression" or _t(fn.child_by_field_name("field"), src) != "collect":
-            return None
+            return target
+        if self.resolve_call(call, src, frame, cache)[0] is not None:
+            return target
         it = self.infer(fn.child_by_field_name("value"), src, frame, cache)
-        return it.arg(0) if it is not None and it.kind == "ext" and it.last in _SEQ else None
+        return _collect_into(target, it)
 
     def turbofish(self, call, src: bytes, frame: Frame) -> Ty | None:
         fn = call.child_by_field_name("function")
@@ -2211,12 +2206,24 @@ def _bounding_traits(st: Ty) -> tuple | None:
     return None
 
 
-def _collect_into(target: Ty, elem: Ty) -> Ty:
-    """A std ``target`` with its missing element filled by ``elem``: ``Vec<_>``, or ``Result<Vec<_>, E>`` and
-    ``Option<Vec<_>>``, which take the Ok / Some type of an iterator of Results or Options; else ``target``."""
+def _std_type(ty: Ty) -> bool:
+    """Prelude and inferred types have a single segment. Keep the crate of an imported type, even through aliases."""
+    return ty.kind == "ext" and (len(ty.path) == 1 or (bool(ty.path) and ty.path[0] in _EXTERN_PRELUDE))
+
+
+def _collect_into(target: Ty, it: Ty | None) -> Ty:
+    """Iterator::collect<B: FromIterator<Self::Item>>. Result and Option collect the inner items
+    (core/src/iter/traits/iterator.rs, core/src/result.rs and core/src/option.rs)."""
+    # The iterator supplies collect. Its destination can live in another crate.
+    if it is None or not _std_type(it) or it.last not in _SEQ or target.kind != "ext":
+        return target
+    elem = it.arg(0)
+    if elem is None:
+        return target
     if target.last in ("Result", "Option") and target.args and target.args[0] is not None:
-        unwrapped = elem.arg(0) if elem.kind == "ext" and elem.last in ("Result", "Option") else elem
-        filled = _fill_seq(target.args[0], unwrapped)
+        if elem.kind != "ext" or elem.last != target.last:
+            return target
+        filled = _fill_seq(target.args[0], elem.arg(0))
         return Ty("ext", path=target.path, args=(filled, *target.args[1:])) if filled is not None else target
     filled = _fill_seq(target, elem)
     return filled if filled is not None else target
@@ -2225,7 +2232,7 @@ def _collect_into(target: Ty, elem: Ty) -> Ty:
 def _fill_seq(seq: Ty, elem: Ty | None) -> Ty | None:
     """``Vec<_>`` and the other sequences given ``elem`` as their element; None if ``seq`` is not one lacking it."""
     if seq.kind == "ext" and seq.last in _SEQ and seq.arg(0) is None:
-        return Ty("ext", path=seq.path, args=(elem,))
+        return Ty("ext", path=seq.path, args=(elem, *seq.args[1:]))
     return None
 
 
