@@ -21,6 +21,13 @@ _FIELDS_BESIDE = 3
 #: for a process, its entry point's id: "shop (cancel) (Community)", "`checkout` (Process, entry `api.py:checkout:Function`)".
 _SHOWN_GROUP = re.compile(r"^`*(?P<name>.+?)`* \((?P<kind>Community|Process)(?:, entry (?P<entry>[^)]*))?\)$")
 
+#: ``()`` or ``(id)`` behind a path that is typed as a call.
+_CALLED = re.compile(r"\([^()]*\)$")
+#: Where a path in Rust begins that begins at no name (reference, Path qualifiers).
+_FROM_HERE = frozenset({"", "crate", "self", "super"})
+#: A part of a path: a name, or ``<Price as Rated>``, a type seen as a trait.
+_Part = str | tuple[str, str]
+
 
 @dataclass
 class Resolution:
@@ -61,7 +68,8 @@ def _listed(q: str, ids: list[str], symbols: SymbolIndex | None) -> Resolution:
 def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resolution:
     """Resolve ``arg`` to a node id.
 
-    A full id is used as is, and ``path:name`` or ``path:Class.name`` is the name in that file. A name resolves when one definition is the clear best: the only case-exact, non-test
+    A full id is used as is, and ``path:name`` or ``path:Class.name`` is the name in that file. A path (``Price::rate``) is followed as its
+    language does (`by_path`). A name resolves when one definition is the clear best: the only case-exact, non-test
     definition of the highest kind (classes and functions before methods before constants). Otherwise the
     candidates are listed so the caller can pick one.
 
@@ -75,7 +83,7 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
     if adapter.find_node(q) is not None:
         return Resolution(q)
     groups = _groups(q, symbols)
-    ids = _named(q, adapter, symbols) or in_file(q, adapter, symbols)
+    ids = _named(q, adapter, symbols) or in_file(q, adapter, symbols) or by_path(q, adapter)
     if not ids:
         fields, whence = fields_meant(q, adapter) if not groups else ([], "")
         if len(fields) == 1:
@@ -163,6 +171,84 @@ def also_fields(q: str, adapter: Any) -> str:
     shown = ", ".join(f"`{i.rsplit(':', 2)[1]}` [{i.rsplit(':', 2)[0]}]" for i in fields[:_FIELDS_BESIDE])
     more = f" and {len(fields) - _FIELDS_BESIDE} more" if len(fields) > _FIELDS_BESIDE else ""
     return f"`{q}` is also a field: {shown}{more}. Ask with its type for who reads and who sets it.\n\n"
+
+
+def by_path(q: str, adapter: Any) -> list[str]:
+    """The definitions that a path means: ``cart::Price::rate``, as the code writes it or with dots; its first names may be left out. As Rust
+    looks a method up (reference, Paths): the type's own, else those of the traits that it implements, else what these traits write
+    themselves. The type arguments in a path and the brackets of a call say nothing of which one is meant."""
+    q = q if "::" in q else q.replace(".", "::")
+    if "::" not in q:
+        return []
+    called = _named(q.rpartition("::")[2], adapter, None)
+    if written := [i for i in called if f"::{_qualified(i, adapter)}".endswith(f"::{q}")]:
+        return written
+    parts = _parts(_CALLED.sub("", q))
+    whole = parts[0] == "crate"  # then all of it is there but the name of the crate
+    while parts and parts[0] in _FROM_HERE:
+        parts = parts[1:]
+    if not parts or not isinstance(name := parts[-1], str):
+        return []
+    if isinstance(parts[0], str):
+        parts[0] = parts[0].replace("-", "_")  # a crate, by the name of its package
+    named = [(i, _parts(_qualified(i, adapter))) for i in _named(name, adapter, None)]
+    named = [(i, path) for i, path in named if (len(path) == len(parts) + 1 if whole else len(path) >= len(parts))]
+    for means in (_is_same, _is_of_type):
+        if found := [i for i, path in named if all(map(means, parts, path[-len(parts) :]))]:
+            return found
+    return _written_by_a_trait(parts[:-1], name, whole, adapter)
+
+
+def _written_by_a_trait(owner: list[_Part], name: str, whole: bool, adapter: Any) -> list[str]:
+    """``Price::twice`` where only the trait ``Rated`` has a text of it, and `Price` implements that."""
+    if not owner:
+        return []
+    of_type, of_trait = (owner[-1], "") if isinstance(owner[-1], str) else owner[-1]
+    path = [*(["crate"] if whole else []), *(part for part in owner[:-1] if isinstance(part, str)), of_type]
+    types = by_path("::".join(path), adapter) if len(path) > 1 else _named(of_type, adapter, None)
+    types = [i for i in types if "::" in _qualified(i, adapter)]
+    traits = {t["id"]: t["name"] for i in types for t in _query_outgoing_edges(adapter, i).get("IMPLEMENTS", ())}
+    methods = [_member(i, name, NodeKind.METHOD) for i, trait in sorted(traits.items()) if of_trait in ("", trait)]
+    return [i for i in methods if adapter.find_node(i) is not None]
+
+
+def _qualified(node_id: str, adapter: Any) -> str:
+    node = adapter.find_node(node_id)
+    return (node[QUALIFIED_NAME] if node is not None else "") or ""
+
+
+def _parts(path: str) -> list[_Part]:
+    """``a::Bag::<u8>::open`` is a, Bag, open; ``<a::Price<T> as Rated>::rated`` is (Price, Rated), rated."""
+    texts, depth = [""], 0
+    for piece in re.split(r"(::|[<>])", path):
+        depth += (piece == "<") - (piece == ">")
+        if piece == "::" and not depth:
+            texts.append("")
+        else:
+            texts[-1] += piece
+    parts: list[_Part] = []
+    for n, text in enumerate(texts):
+        if not text.startswith("<"):
+            parts.append(_bare(text))
+        elif " as " in text:
+            of_type, _, of_trait = text[1:-1].partition(" as ")
+            parts.append((_bare(of_type), _bare(of_trait)))
+        elif n == 0:  # ``<Price>::new``; behind a name they are its arguments
+            parts.append(_bare(text[1:-1]))
+    return parts
+
+
+def _bare(written: str) -> str:
+    """The name of a type as it is written: without its path, its arguments, and what a reference to it has in front."""
+    return written.partition("<")[0].rpartition("::")[2].rpartition(" ")[2].strip("&*[] ")
+
+
+def _is_same(asked: _Part, stands: _Part) -> bool:
+    return asked == stands
+
+
+def _is_of_type(asked: _Part, stands: _Part) -> bool:
+    return asked == stands or (isinstance(stands, tuple) and stands[0] == asked)
 
 
 def in_file(q: str, adapter: Any, symbols: SymbolIndex | None = None) -> list[str]:
