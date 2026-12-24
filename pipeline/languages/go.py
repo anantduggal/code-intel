@@ -1435,7 +1435,7 @@ class GoPlugin(BaseLanguagePlugin):
             asked = [*(e.written for e in recv.embedded if isinstance(e, TypeRef)), *(f"{m}{a} {b}" for m, (a, b) in self.method_set(recv).items())]
             written = f"interface{{ {'; '.join(sorted(asked))} }}"
         elif isinstance(recv, TypeRef):
-            if not self._may_dispatch(recv):  # a type that embeds the interface has its methods
+            if not self.may_be_an_interface(recv):  # a type that embeds the interface has its methods
                 embedded = [e for e in self._embedded_in(recv) if self._has_from_outside(e, name)]
                 if len(embedded) != 1:
                     return None
@@ -1458,11 +1458,11 @@ class GoPlugin(BaseLanguagePlugin):
     def _has_from_outside(self, t: TypeRef, name: str) -> bool:
         """Whether a type of another module can be an interface with a method of that name. One with a small first letter
         belongs to a package of its own module."""
-        if t.pkg in self._packages or not name[:1].isupper() or not self._may_dispatch(t):
+        if t.pkg in self._packages or not name[:1].isupper() or not self.may_be_an_interface(t):
             return False
         return self._info(t) is None or name in self.method_set(t)
 
-    def _may_dispatch(self, recv: TypeRef) -> bool:
+    def may_be_an_interface(self, recv: TypeRef) -> bool:
         """Whether a type can be an interface. Every one of a package that is known is known."""
         return self.is_interface(recv) or (self._info(recv) is None and self.package(recv.pkg) is None)
 
@@ -2014,7 +2014,7 @@ class _CallWalker:
         def case(c) -> list:
             types = [x for x in c.children_by_field_name("type") if x.is_named]
             for x in types:
-                self.handover.give(self.type_of(x), operand[0], caller, x)
+                self.handover.asserted(self.type_of(x), operand[0], caller, x)
             self.scopes.open()
             self.scopes.declare(name, self.type_of(types[0]) if len(types) == 1 else operand[0])
             return [*c.named_children, self.scopes.close]
