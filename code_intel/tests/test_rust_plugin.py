@@ -3,6 +3,8 @@ grammar-missing path, incremental fallback, and the SCIP oracle's decoder and sc
 
 from __future__ import annotations
 
+import re
+import shutil
 import subprocess
 import textwrap
 from itertools import pairwise
@@ -13,6 +15,9 @@ from click.testing import CliRunner
 
 from code_intel.cli import cli
 from code_intel.constants import EdgeType, NodeKind
+from code_intel.db import GraphStore
+from code_intel.dispatch import only_possible
+from code_intel.mcp.tools.impact import _batch_query_callers
 from code_intel.models import Edge
 from code_intel.tests.graph_fixture import build_graph
 from pipeline.languages.rust import Crate, Item, Module, Resolver, RustPlugin, Use, _args, _norm, _RepoState, discover_crates
@@ -627,6 +632,72 @@ def test_calls_by_path_receiver_type_and_dispatch(built) -> None:
     assert (f"{calls_rs}:handle:Function", f"{lib}:<Owner as From<u32>>.from:Method") not in calls
     assert not any(s == f"{calls_rs}:handle:Function" and t.endswith((":type_id:Method", ":total:Function"))
                    for s, t in calls)
+
+
+DYN = """
+    #![allow(dead_code)]
+    use std::{rc::Rc, sync::Arc};
+    pub trait Flag { fn name(&self) -> u8; fn twice(&self) -> u8 { self.name() * 2 } }
+    pub struct A;
+    impl Flag for A { fn name(&self) -> u8 { 1 } }
+    pub struct B;
+    impl Flag for B { fn name(&self) -> u8 { 2 } fn twice(&self) -> u8 { 4 } }
+    trait Only { fn alone(&self) {} }
+    impl Only for A { fn alone(&self) {} }
+    pub const FLAGS: &[&dyn Flag] = &[&A, &B];
+    pub struct Held { all: Vec<Box<dyn Flag>>, one: Box<dyn Flag>, may: Option<Arc<dyn Flag>> }
+    pub fn lookup() -> Option<&'static dyn Flag> { None }
+    pub fn made() -> Box<dyn Flag> { Box::new(A) }
+    pub fn parameter(f: &dyn Flag) { f.name(); }
+    pub fn parameter_mut(f: &mut dyn Flag) { f.name(); }
+    pub fn parameter_send(f: &(dyn Flag + Send)) { f.name(); }
+    pub fn boxed_send(f: Box<(dyn Flag + Send + 'static)>) { f.name(); }
+    pub fn boxed(f: Box<dyn Flag>) { f.name(); }
+    pub fn arc(f: Arc<dyn Flag>) { f.name(); }
+    pub fn rc(f: Rc<dyn Flag>) { f.name(); }
+    pub fn bound<F: Flag>(f: F) { f.name(); }
+    pub fn constant() { for f in FLAGS.iter() { f.name(); } }
+    pub fn copied() { for f in FLAGS.iter().copied() { f.name(); } }
+    pub fn unpacked() { for &f in FLAGS.iter() { f.name(); } }
+    pub fn plain() { for f in FLAGS { f.name(); } }
+    pub fn index() { FLAGS[0].name(); }
+    pub fn slice(fs: &[Box<dyn Flag>]) { for f in fs { f.name(); } }
+    pub fn field_all(h: &Held) { for f in &h.all { f.name(); } }
+    pub fn field_one(h: &Held) { h.one.name(); }
+    pub fn field_may(h: &Held) { if let Some(f) = &h.may { f.name(); } }
+    pub fn some() { if let Some(f) = lookup() { f.name(); } }
+    pub fn returned() { made().name(); }
+    pub fn closure() { FLAGS.iter().for_each(|f| { f.name(); }); }
+    pub fn mapped() -> Vec<u8> { FLAGS.iter().map(|f| f.name()).collect() }
+    pub fn filtered() { for f in FLAGS.iter().filter(|f| f.name() > 1) { f.name(); } }
+    pub fn known(a: A) { a.name(); }
+    fn sole(o: &dyn Only) { o.alone(); }
+"""
+
+
+def test_a_call_through_a_trait_may_run_each_impl(tmp_path: Path) -> None:
+    """Who calls `<A as Flag>::name`: the call on an A for sure, each call on a `dyn Flag` or an `F: Flag` as possible."""
+    pytest.importorskip("tree_sitter_rust")
+    repo = _repo(tmp_path, {"Cargo.toml": '[package]\nname = "flags"\nversion = "0.1.0"\nedition = "2021"\n', "src/lib.rs": DYN})
+    rustc = shutil.which("rustc")
+    if rustc:
+        subprocess.run([rustc, "--edition=2021", "--crate-type=lib", "--emit=metadata", "--out-dir", str(tmp_path),
+                        "src/lib.rs"], cwd=repo, check=True, capture_output=True, timeout=60)
+    db = tmp_path / "out" / "graph.db"
+    assert CliRunner().invoke(cli, ["build", "--repo", str(repo), "--db", str(db)]).exit_code == 0
+    with GraphStore(db) as adapter:
+        adapter.init_db()
+
+        def callers(method: str) -> dict[str, bool]:
+            rows = _batch_query_callers(adapter, [f"src/lib.rs:{method}:Method"])
+            return {row["id"].split(":")[1]: only_possible(row) for row in rows if row["via"] == EdgeType.CALLS}
+
+        through = set(re.findall(r"pub fn (\w+)", DYN)) - {"lookup", "made", "known"} | {"Flag.twice"}
+        assert callers("<A as Flag>.name") == {**dict.fromkeys(through, True), "known": False}
+        assert callers("<B as Flag>.name") == dict.fromkeys(through, True)
+        assert callers("Flag.name") == dict.fromkeys(through, False)
+        # a macro, a blanket impl or another crate can add an impl, so a single one is no sure one
+        assert callers("<A as Only>.alone") == {"sole": True}
 
 
 def test_a_call_in_a_chain_is_on_the_line_that_names_its_method(tmp_path: Path) -> None:
