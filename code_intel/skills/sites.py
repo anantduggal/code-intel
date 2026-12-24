@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from code_intel.cli_graph.queries import node_info
+from code_intel.constants import ASIDE_KINDS
 from code_intel.db import LINKS, GraphStore, among
 from code_intel.freshness.revisions import graph_dir
 from code_intel.graph import places_at
@@ -543,8 +544,8 @@ def _graph_files(adapter: GraphStore, mounts: Mounts) -> dict[str, str]:
 def _graph_spans(adapter: GraphStore, paths: Collection[str]) -> dict[str, list[Span]]:
     rows = adapter.query(
         f"SELECT file_path, start_line, end_line, id FROM CodeNode WHERE file_path {among('paths')} AND start_line IS NOT NULL "
-        "AND end_line IS NOT NULL AND kind <> 'File' ORDER BY id",
-        {"paths": sorted(paths)},
+        f"AND end_line IS NOT NULL AND kind NOT {among('left_out')} ORDER BY id",
+        {"paths": sorted(paths), "left_out": ["File", *(kind.value for kind in ASIDE_KINDS)]},
     )
     found: dict[str, list[Span]] = defaultdict(list)
     for path, start, end, node_id in rows:

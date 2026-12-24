@@ -92,6 +92,9 @@
   build again.
 
 ### Added
+- **The graph has a kind for fields, and links for who reads and who sets them.** `Field`, `READS` and `WRITES` will say who takes the value
+  of `order.total`, who sets it, and to what. Nothing changes in the answers yet: TypeScript, Go and Python fill them in, each with an item of
+  its own.
 - **Rust: who calls a method through its trait.** With `for flag in FLAGS.iter() { flag.name_long() }` over `&dyn Flag`,
   `callers`, `impact` and `trace` of `<Threads as Flag>::name_long` show these calls, as possible ones. They showed none.
 - **"What is built on this class?" has an answer in TypeScript and JavaScript.** A class or interface is linked to each class, interface or type of the

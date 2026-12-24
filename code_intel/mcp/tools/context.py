@@ -8,7 +8,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, TypedDict
 
-from code_intel.db import LINKS, GraphStore, by_place, surest_first
+from code_intel.constants import ASIDE_EDGES
+from code_intel.db import LINKS, GraphStore, among, by_place, surest_first
 from code_intel.dispatch import called_through
 from code_intel.graph import Place, joined_places, places_at, sure_places
 from code_intel.mcp.code import Source
@@ -315,7 +316,7 @@ def _query_callers_callees(
 def _query_outgoing_edges(
     adapter: GraphStore | ServingGraph, symbol_id: str, scope: ScopeType = None
 ) -> dict[str, list[dict[str, Any]]]:
-    """Q3: Fetch all outgoing non-CALLS edges in a single query.
+    """Q3: Fetch all outgoing edges but CALLS and `ASIDE_EDGES` in a single query.
 
     Covers: STEP_IN_PROCESS, MEMBER_OF, EXTENDS, IMPLEMENTS, USES_TYPE.
     Returns dict keyed by edge type.
@@ -327,9 +328,9 @@ def _query_outgoing_edges(
     scope_clause, scope_params = build_scope_clause("b", scope)
     sql = (
         f"SELECT b.id, b.name, b.kind, b.file_path, r.type, b.metadata FROM {LINKS} "
-        f"WHERE a.id = :sid AND r.type <> 'CALLS'{scope_clause} ORDER BY r.type, {by_place('b')}"
+        f"WHERE a.id = :sid AND r.type NOT {among('left_out')}{scope_clause} ORDER BY r.type, {by_place('b')}"
     )
-    params: dict[str, Any] = {"sid": symbol_id}
+    params: dict[str, Any] = {"sid": symbol_id, "left_out": ["CALLS", *(kind.value for kind in ASIDE_EDGES)]}
     params.update(scope_params)
     rows = adapter.query(sql, params)
 
