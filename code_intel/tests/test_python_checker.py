@@ -565,3 +565,26 @@ def test_what_it_says_of_one_value_does_not_decide_for_a_variable_that_can_hold_
     assert _calls(tmp_path / "repo", said, app) == {"Cart.total": MAY_RUN, "Box.total": MAY_RUN}
     known = "from lib import Cart\n\n\ndef use(x, run=None):\n    if run is None:\n        run = x.total\n    return run()\n"
     assert _calls(tmp_path / "given", Answers({("app.py", 6, 16): [TOTAL]}), known) == {"Cart.total": MAY_RUN}  # or what is handed in
+
+
+BOTH = "x: Cart | Box, a, s: str"
+
+
+@pytest.mark.parametrize(
+    ("body", "links"),
+    [
+        ("match x:\n        case Box(): return\n    x.total()", {"Cart.total": 1.0}),
+        ("if not isinstance(x, Cart): x = Cart()\n    x.total()", {"Cart.total": 1.0}),
+        ("assert isinstance(x, Box); x = Cart()\n    x.total()", {"Cart.total": 1.0}),
+        ("isinstance(x, Box) or x.total()", {"Cart.total": 1.0}),
+        ("((not a) or x).total()", {"Cart.total": 1.0}),
+        ("(a or Cart()).total()", {"Cart.total": MAY_RUN}),  # nobody knows a, the checker neither
+        ("y = a if s else Cart()\n    y.total()", {"Cart.total": MAY_RUN}),
+    ],
+)
+def test_of_several_types_that_are_known_it_decides(tmp_path, body, links):
+    app = f"from lib import Box, Cart\n\n\ndef use({BOTH}):\n    {body}\n"
+    line = next(n for n, text in enumerate(app.splitlines(), 1) if ".total()" in text)
+    said = Answers({("app.py", line, app.splitlines()[line - 1].index("total")): [TOTAL]})
+    found = _calls(tmp_path / "repo", said, app)
+    assert {name: confidence for name, confidence in found.items() if name.endswith(".total")} == links
