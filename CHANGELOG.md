@@ -92,6 +92,8 @@
   build again.
 
 ### Added
+- **Rust: who calls a method through its trait.** With `for flag in FLAGS.iter() { flag.name_long() }` over `&dyn Flag`,
+  `callers`, `impact` and `trace` of `<Threads as Flag>::name_long` show these calls, as possible ones. They showed none.
 - **"What is built on this class?" has an answer in TypeScript and JavaScript.** A class or interface is linked to each class, interface or type of the
   project that its head names with `extends` or `implements`, also through an import, another name or `export *`. So `impact` of a base class names the
   classes below it, and `context` shows what a class is built on. Before, no TypeScript class had these links. Existing graphs are rebuilt once.
