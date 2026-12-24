@@ -1141,6 +1141,9 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The tests of a pull request run on five machines at once.** One job divides the test files by the seconds that they took in an
+  earlier run, and the check that a merge asks for is green only when every file ran in one part, once. Nothing changes in how
+  code-intel behaves.
 - 46 tests of an update of TypeScript, each with a repository of its own, are six: the cases stand side by side, each in a folder
   of its own.
 - A build of a Go project does less work to read the modules that it uses: a file of theirs was parsed again when any file of its package
