@@ -565,8 +565,7 @@ to check. The last prints the same numbered list for a harness.
 `coupling`, `tests_for`, `detect_changes` and `diff_impact`, which the default core set leaves out. `--tools` names
 another set. A later `code-intel setup` without `--review` or `--tools` registers the default again.
 
-`code-intel setup` itself writes the same loop as a short rule into CLAUDE.md, AGENTS.md and the Cursor rules, whenever
-`impact` is served.
+Without the pack, the server's instructions hold the same loop as a short rule whenever `impact` is served, and `code-intel rules` prints it.
 
 Every reviewer starts from the graph facts instead of grepping:
 - `review-area` reviews one group of changed symbols that call each other, in depth;

@@ -479,5 +479,5 @@ def test_setup_grep_hook_refusals(tmp_path):
 
 
 def test_rules_block_mentions_the_hook_only_when_it_is_on():
-    assert st.HOOK_RULE not in st.rules_block(["callers"], "g.db")
-    assert st.HOOK_RULE in st.rules_block(["callers"], "g.db", grep_hook=True)
+    assert st.HOOK_RULE not in st.rules_block()
+    assert st.HOOK_RULE in st.rules_block(grep_hook=True)
