@@ -8,7 +8,8 @@ import pytest
 
 from code_intel.constants import EdgeType
 from code_intel.graph import one_for_each_pair, places_of
-from code_intel.tests.go_fixture import link_module
+from code_intel.models import Edge
+from code_intel.tests.go_fixture import RecordingGraph, link_module
 
 pytest.importorskip("tree_sitter_go")
 
@@ -31,12 +32,17 @@ LIB = """
 DISK, MISSING = ["Disk.Load", "Disk.Save", "Store.Load", "Store.Save"], ["Missing.Error"]
 
 
+def _given(graph: RecordingGraph) -> list[Edge]:
+    """The links of places that hand a value over."""
+    return [e for e in graph.added if "via_interface" in (e.metadata or {})]
+
+
 def _handed(tmp_path: Path, code: str) -> list[str]:
     """What the code of f.go depends on by handing it over, sorted."""
     graph = link_module(tmp_path, {"lib.go": LIB, "f.go": f"package app\n{code}\n"})
-    edges = [e for e in graph.added if e.type == EdgeType.REFERENCES and e.source_id.startswith("f.go:")]
-    assert all(e.confidence == 0.8 for e in edges)
-    return sorted({e.target_id.split(":")[1] for e in edges if "via_interface" in e.metadata})
+    edges = [e for e in _given(graph) if e.source_id.startswith("f.go:")]
+    assert all(e.confidence == (1.0 if e.type == EdgeType.USES_TYPE else 0.8) for e in edges)
+    return sorted({e.target_id.split(":")[1] for e in edges})
 
 
 @pytest.mark.parametrize(
@@ -107,11 +113,9 @@ def test_each_place_that_hands_a_type_over_is_told(tmp_path: Path) -> None:
         }
     """
     graph = link_module(tmp_path, {"lib.go": LIB, "f.go": code})
-    handed = [e for e in graph.added if e.type == EdgeType.REFERENCES and e.source_id == "f.go:f:Function"]
+    handed = [e for e in _given(graph) if e.source_id == "f.go:f:Function"]
     links, _dangling, _double = one_for_each_pair(handed, graph.node_ids())
-    places = {
-        target.split(":")[1]: places_of(link.metadata) for (_user, target, _kind), link in links.items() if "via_interface" in link.metadata
-    }
+    places = {target.split(":")[1]: places_of(link.metadata) for (_user, target, _kind), link in links.items()}
     assert places == {method: [[3], [4], [5], [6]] for method in DISK}
 
 
@@ -170,7 +174,7 @@ def test_the_standard_librarys_interfaces_are_known(tmp_path: Path, wanted: str,
         func f(p *Pipe) {{ var x {wanted} = p; x.Close() }}
     """
     graph = link_module(tmp_path, {"f.go": code})
-    assert sorted(e.target_id.split(":")[1] for e in graph.added if e.type == EdgeType.REFERENCES) == methods
+    assert sorted(e.target_id.split(":")[1] for e in _given(graph)) == methods
     called = graph.calls("f.go:f", certain=False)
     assert called == (["f.go:Pipe.Close"] if wanted == "Mine" else [])  # a call on another module's interface links to nothing
 
@@ -207,7 +211,7 @@ def test_what_the_standard_library_is_given_depends_on_what_it_asks(tmp_path: Pa
         func f(p *Pipe) {{ {code} }}
     """
     graph = link_module(tmp_path, {"f.go": source})
-    assert [e.target_id.split(":")[1] for e in graph.added if e.type == EdgeType.REFERENCES] == methods
+    assert [e.target_id.split(":")[1] for e in _given(graph)] == methods
 
 
 @pytest.mark.parametrize(
@@ -235,4 +239,4 @@ def test_a_package_type_hides_a_builtin_one_of_its_name(tmp_path: Path) -> None:
     )
     assert graph.calls("a.go:f") == ["b.go:string.Show", "b.go:error.Fix"]
     assert graph.calls("other/o.go:g") == []
-    assert not [e for e in graph.added if e.type == EdgeType.REFERENCES]
+    assert not _given(graph)

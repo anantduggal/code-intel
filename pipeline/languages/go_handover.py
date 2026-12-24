@@ -1,7 +1,8 @@
 """Where Go code hands a value over as an interface: `return &NotFound{}` as an `error`, `serve(store)` for a `Store`.
 
 The place stops compiling when the type no longer has the methods the interface asks for, so it depends on each of them:
-a REFERENCES link to the method, and to the interface's own, with the interface in ``via_interface``, for each place. The places are
+a REFERENCES link to the method, and a USES_TYPE link to the interface's own, whose shape it needs and which it does not run, for each
+place, with the interface in ``via_interface``. The places are
 those where the language assigns a value to a type (Go spec, "Assignability"), asserts one or satisfies a constraint. An
 interface of another module is left out, unless it is the standard library's: its methods cannot be seen.
 """
@@ -11,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, ClassVar
 
+from code_intel.constants import EdgeType
 from pipeline.languages.engine import text
 from pipeline.languages.go_parse import instantiated
 from pipeline.languages.go_types import ERROR, TYPE_PARAMETER, EitherOf, FuncOf, GoType, InterfaceOf, ListOf, ParamOf, StructOf, TypeRef
@@ -56,12 +58,15 @@ class Handover:
         via = named.written.lstrip(".") if isinstance(named, TypeRef) else "interface"
         for name in self.p.method_set(wanted):
             offered, asked = self.w.meant(given, name), self.w.meant(wanted, name)
+            own = {method for method, _sure, _twin in offered}
             for method, sure, _twin in [*offered, *asked] if offered != asked else ():
                 if (user, method, n.start_byte) not in self._done:
                     self._done.add((user, method, n.start_byte))
-                    certain = 0.8 if sure and (not twin or any(method == m for m, _sure, _twin in asked)) else 0.5
-                    twin_of = {"build_twin": True} if certain < 0.8 else {}
-                    self.w.method_reference(user, method, certain, n, via_interface=via, **twin_of)
+                    same = sure and (not twin or any(method == m for m, _sure, _twin in asked))
+                    # which method of the value it is, is worked out; that the place needs the interface as it is, stands there
+                    kind, most = (EdgeType.REFERENCES, 0.8) if method in own else (EdgeType.USES_TYPE, 1.0)
+                    certain, twin_of = (most, {}) if same else (0.5, {"build_twin": True})
+                    self.w.method_reference(user, method, certain, n, kind=kind, via_interface=via, **twin_of)
 
     def _compared(self, a: GoType | None, b: GoType | None, user: str, n) -> None:
         """One of two compared values must be assignable to the type of the other (Go spec, "Comparison operators")."""
