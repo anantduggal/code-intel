@@ -684,6 +684,8 @@
   out of the window, change the owners and rows of the pages that cited it, and fail `code-intel docs --check`.
 
 ### Changed
+- **The Grep hook (`setup --grep-hook`) answers for the code as it is now.** The first Grep after an edit waits until the graph is up to
+  date. Callers in its answer came from the last build before. It waits for edits in Python, TypeScript and JavaScript.
 - **`code-intel review --description FILE` leaves out what the author names and accepts.** Once the review has found its issues, the model
   is asked for each whether the pull request's text names this very consequence and accepts it. Such an issue stands under "Left out", with
   its grade and the author's words, and the first line counts it. The search itself never reads the text, so it finds the same with and
