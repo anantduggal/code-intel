@@ -15,6 +15,7 @@ class TypeScriptPlugin(BaseLanguagePlugin):
     # v5.62.0: fn->fn recall 0.978 at precision 1.000 (decisions/0050).
     maturity = "L3"
     grammar_module = "tree_sitter_typescript"
+    quick_update = True
 
     def owns(self, rel_path: str) -> bool:
         from pipeline.fingerprint import _is_ts_source

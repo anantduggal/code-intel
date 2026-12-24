@@ -33,6 +33,11 @@ Every question of the command line (`callers`, `impact`, `where`, `dead`, `diff-
 edit, another branch, a new commit: it updates the graph as `build --incremental` does, with the options of the last build, and
 then answers. A line on stderr says so.
 
+**It waits for edits in Python, TypeScript and JavaScript.** In Go, Rust, Java, Kotlin, C and C++ an update still takes long, so after
+an edit there it answers from the last build as before, and names the changed file on stderr. `code-intel build --incremental` brings
+it in. In a project that has such files, it also leaves everything else that needs a build of the whole graph to the next build: a
+change of `go.mod` or `pyproject.toml`, a commit in which no Python, TypeScript or JavaScript changed.
+
 - Another build runs: the question waits for it and compares again.
 - No graph yet: the first question builds one, in `~/.cache/code-intel/graphs/` (or under `$XDG_CACHE_HOME`), so nothing is
   created in a project that has no `.code-intel/`. `code-intel build` makes the project's own, which is used from then on. The

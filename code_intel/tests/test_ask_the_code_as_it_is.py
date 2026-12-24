@@ -21,6 +21,7 @@ from code_intel.freshness.revisions import RevisionStore, graph_dir
 from code_intel.tests.differential import Repo, as_it_was, build, load_search, stored_db_diff
 from pipeline.checker import native_program
 from pipeline.fingerprint import resolve_repo_root
+from pipeline.languages import load_plugins
 
 SHOP = {
     "shop/cart.py": "from shop.tax import rate\n\n\ndef total(x):\n    return x + rate()\n",
@@ -28,11 +29,15 @@ SHOP = {
     "shop/order.py": "from shop.cart import total\n\n\ndef order():\n    return total(2)\n",
     "web/cart.ts": "export function total() {\n  return 1\n}\n",
     "web/page.ts": "import { total } from './cart'\n\nexport function page() {\n  return total()\n}\n",
+    ".github/workflows/ci.yml": "on: push\n",
+}
+#: Languages whose update no question waits for.
+NOT_QUICK = {
     "go.mod": "module example.com/shop\n\ngo 1.22\n",
     "cart.go": "package shop\n\nfunc Total() int { return 1 }\n\nfunc Order() int { return Total() }\n",
+    "tax.go": "package shop\n\nfunc Tax() int { return Total() }\n",
     "Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n',
     "src/lib.rs": "pub fn total() -> u32 {\n    1\n}\n\npub fn order() -> u32 {\n    total()\n}\n",
-    ".github/workflows/ci.yml": "on: push\n",
 }
 
 
@@ -141,8 +146,6 @@ def test_the_answer_is_that_of_a_fresh_build(repo: Repo, tmp_path: Path, change:
     [
         ("shop/order.py", "def order", "def bill", "shop/cart.py:total"),
         ("web/page.ts", "function page", "function sheet", "web/cart.ts:total"),
-        ("cart.go", "func Order", "func Bill", "cart.go:Total"),
-        ("src/lib.rs", "fn order", "fn bill", "src/lib.rs:total"),
     ],
 )
 def test_in_each_language(repo: Repo, path: str, old: str, new: str, symbol: str) -> None:
@@ -151,6 +154,101 @@ def test_in_each_language(repo: Repo, path: str, old: str, new: str, symbol: str
     assert before == {old.split()[1]}
     repo.write(path, SHOP[path].replace(old, new))
     assert _callers(symbol) == {new.split()[1]}
+
+
+def _with_go_and_rust(repo: Repo) -> None:
+    for path, text in NOT_QUICK.items():
+        repo.write(path, text)
+    repo.commit("go and rust")
+    build(repo.path, _db(repo), incremental=False)
+
+
+def _stderr(symbol: str) -> str:
+    return CliRunner().invoke(cli, ["callers", f"{symbol}:Function"], catch_exceptions=False).stderr
+
+
+def test_only_a_language_that_says_so_has_a_quick_update() -> None:
+    assert {plugin.id for plugin in load_plugins() if plugin.quick_update} == {"python", "typescript"}
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        ("cart.go", NOT_QUICK["cart.go"].replace("Order", "Bill")),
+        ("src/lib.rs", NOT_QUICK["src/lib.rs"].replace("order", "bill")),
+        ("more.go", "package shop\n\nfunc More() int { return Total() }\n"),
+        ("tax.go", None),
+        ("go.mod", NOT_QUICK["go.mod"].replace("shop", "store")),
+    ],
+)
+def test_no_question_waits_for_a_language_whose_update_takes_long(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, text: str | None, committed: bool
+) -> None:
+    _with_go_and_rust(repo)
+    go, rust = _callers("cart.go:Total"), _callers("src/lib.rs:total")
+    assert (go, rust) == ({"Order", "Tax"}, {"order"})
+    if text is None:
+        (repo.path / path).unlink()
+    else:
+        repo.write(path, text)
+    if committed:
+        repo.commit("edit")
+    with monkeypatch.context() as nothing:
+        _no_build(nothing)
+        assert (_callers("cart.go:Total"), _callers("src/lib.rs:total")) == (go, rust)
+        assert _callers("shop/cart.py:total") == {"order"}
+        assert _stderr("shop/cart.py:total") == (
+            f"{path} changed since the graph was built; the answer has it as before. `code-intel build --incremental` brings it in.\n"
+        )
+    _new_caller(repo)  # an edit in Python beside it
+    said = _stderr("shop/cart.py:total")
+    assert _callers("shop/cart.py:total") == {"order", "gift"} and "updating it" in said and path in said
+    assert (_callers("cart.go:Total"), _callers("src/lib.rs:total")) == (go, rust)
+    assert path in _stderr("shop/cart.py:total")
+    build(repo.path, _db(repo), incremental=True)
+    fresh = tmp_path / "fresh" / "graph.db"
+    build(repo.path, fresh, incremental=False)
+    assert not stored_db_diff(_db(repo), fresh)
+    assert not any(load_search(_db(repo)).diff(load_search(fresh)).values())
+    assert _stderr("shop/cart.py:total") == ""
+
+
+def test_no_question_waits_for_a_module_of_go_that_was_downloaded(repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOMODCACHE", str(tmp_path / "downloads"))
+    repo.write("row.go", 'package shop\n\nimport "example.com/table"\n\nfunc row(t *table.Table) { t.Add() }\n')
+    monkeypatch.setitem(NOT_QUICK, "go.mod", NOT_QUICK["go.mod"] + "\nrequire example.com/table v1.2.0\n")
+    _with_go_and_rust(repo)
+    module = tmp_path / "downloads" / "example.com" / "table@v1.2.0"
+    module.mkdir(parents=True)
+    (module / "table.go").write_text("package table\n\ntype Table struct{}\n\nfunc (t *Table) Add() {}\n")
+    _new_caller(repo)
+    assert f"{module} changed since the graph was built" in _stderr("shop/cart.py:total")
+    _no_build(monkeypatch)
+    assert _callers("shop/cart.py:total") == {"order", "gift"}
+
+
+@pytest.mark.parametrize("change", ["a commit alone", "a workflow", "a setting of Python", "most files of Python"])
+def test_no_question_builds_the_whole_graph_where_that_takes_long(repo: Repo, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    repo.write("pyproject.toml", '[project]\nname = "shop"\nversion = "1"\n')
+    for n in range(30):
+        repo.write(f"shop/m{n}.py", "from shop.tax import rate\n\nrate()\n")
+    _with_go_and_rust(repo)
+    if change == "most files of Python":
+        for n in range(30):
+            repo.write(f"shop/m{n}.py", f"from shop.cart import total\n\n\ndef m{n}():\n    return total(1)\n")
+        assert len(_callers("shop/cart.py:total")) == 31
+        assert json.loads((_db(repo).parent / "freshness.jsonl").read_text().splitlines()[-1])["incremental"]
+        return
+    if change == "a commit alone":
+        repo.write("notes.txt", "of no language\n")
+    if change == "a workflow":
+        _workflow(repo)
+    if change == "a setting of Python":
+        repo.write("pyproject.toml", '[project]\nname = "shop"\nversion = "2"\n')
+    repo.commit("change")
+    _no_build(monkeypatch)
+    assert _callers("shop/cart.py:total") == {"order"}
 
 
 def test_nothing_is_built_while_nothing_changes(repo: Repo, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -189,7 +287,7 @@ def test_a_question_says_why_it_builds(repo: Repo, monkeypatch: pytest.MonkeyPat
     build(repo.path, _db(repo), incremental=False)
     asked = lambda: CliRunner().invoke(cli, ["callers", "shop/tax.py:rate:Function"], catch_exceptions=False).stderr  # noqa: E731
     assert asked() == ""
-    repo.write("cart.go", SHOP["cart.go"] + "\n// which no update can follow yet, so everything is built\n")
+    repo.write("setup.py", "from setuptools import setup\n\nsetup(name='shop')\n")  # which no update can follow yet, so everything is built
     assert asked() == "The code changed since the graph was built: updating it...\n"
     monkeypatch.setattr("code_intel.__version__", "0.0.1")
     said = asked()

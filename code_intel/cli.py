@@ -241,6 +241,7 @@ def _ts_source(
 @click.option("--no-language", "no_language", multiple=True, metavar="ID", help="Skip a language plug-in (repeatable); see `code-intel languages`")
 @click.option("--wait", is_flag=True, default=False, help="Wait while another build runs here, instead of ending with exit code 3")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Print a JSON summary (progress goes to stderr)")
+@click.option("--for-a-question", is_flag=True, default=False, hidden=True, help="Only what a question waits for")
 @profile_build  # times the whole publication: lock, stage, build, publish
 def build(
     repo: str,
@@ -256,6 +257,7 @@ def build(
     no_language: tuple[str, ...] = (),
     wait: bool = False,
     as_json: bool = False,
+    for_a_question: bool = False,
 ) -> None:
     """Build the code graph of a repository into .code-intel/ (or --db): parse, resolve, analyse, index.
 
@@ -286,7 +288,7 @@ def build(
     # With --json, stdout carries only the summary: every progress line the build prints goes to stderr.
     with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
         mode, revision = _publish_build(repo_path, store, started, repo, db, verbose, enrich, full_enrichment, incremental,
-                                        frontend, exclude, exclude_file, config, no_language, initial, wait)
+                                        frontend, exclude, exclude_file, config, no_language, initial, wait, for_a_question)
     if as_json:
         click.echo(_build_json(mode, revision, time.perf_counter() - started, db, store.state_dir))
 
@@ -316,11 +318,11 @@ def require_files(repo_path: Path) -> None:
 def _publish_build(
     repo_path: Path, store: RevisionStore, started: float, repo: str, db: str, verbose: bool, enrich: bool,
     full_enrichment: bool, incremental: bool, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
-    config: Path | None, no_language: tuple[str, ...], initial: WorktreeStatus | None, wait: bool,
+    config: Path | None, no_language: tuple[str, ...], initial: WorktreeStatus | None, wait: bool, for_a_question: bool,
 ) -> tuple[str, Revision | None]:
     """Build into a staging revision and publish it, or find a stored one that serves. Returns the build's mode
     (full, incremental, current, or reuse: a kept revision published again) and the revision now published."""
-    served = (_stored_graph_serves(store, repo_path, frontend, exclude, exclude_file, config, no_language, verbose, initial)
+    served = (_stored_graph_serves(store, repo_path, frontend, exclude, exclude_file, config, no_language, verbose, initial, for_a_question)
               if incremental else None)
     if served is not None:
         return served
@@ -331,7 +333,7 @@ def _publish_build(
             try:
                 went_incremental, history = _build_into(
                     repo, str(staging / DATABASE), verbose, enrich, full_enrichment, incremental, frontend,
-                    exclude, exclude_file, config, no_language,
+                    exclude, exclude_file, config, no_language, for_a_question,
                 )
                 manifest = BuildManifest.load(staging)
                 BuildOptions.given(frontend, exclude, exclude_file, config, no_language, repo_path, store.state_dir).save(staging)
@@ -352,7 +354,7 @@ def _publish_build(
 
 def _stored_graph_serves(
     store: RevisionStore, repo_path: Path, frontend: str, exclude: tuple[str, ...], exclude_file: Path | None,
-    config: Path | None, no_language: tuple[str, ...], verbose: bool, initial: WorktreeStatus | None,
+    config: Path | None, no_language: tuple[str, ...], verbose: bool, initial: WorktreeStatus | None, for_a_question: bool,
 ) -> tuple[str, Revision | None] | None:
     """When a stored graph already is this build's result: the mode and revision ``_publish_build`` reports; else None.
 
@@ -361,7 +363,8 @@ def _stored_graph_serves(
     instead of a build.
     """
     started = time.perf_counter()
-    match = matching_revision(repo_path, store.reuse_order(), frontend, exclude, exclude_file, config, no_language, initial)
+    left: set[str] | None = set() if for_a_question else None
+    match = matching_revision(repo_path, store.reuse_order(), frontend, exclude, exclude_file, config, no_language, initial, left=left)
     if match is None:
         return None
     if match == store.input_dir():
@@ -409,6 +412,7 @@ def _build_into(
     exclude_file: Path | None = None,
     config: Path | None = None,
     no_language: tuple[str, ...] = (),
+    for_a_question: bool = False,
 ) -> tuple[bool, BuildHistory | None]:
     """Build in staging. Return whether the build was incremental and the history it observed."""
     repo_path = Path(repo).resolve()
@@ -465,7 +469,8 @@ def _build_into(
                 click.echo(printable(f"  [{elapsed:5.1f}s] {msg}"))
 
         try:
-            fallback = refresh(repo_path, db_path, frontend_root, _log_inc, scan, digest, disabled, ts=ts, history=history)
+            fallback = refresh(repo_path, db_path, frontend_root, _log_inc, scan, digest, disabled, ts=ts, history=history,
+                               for_a_question=for_a_question)
             if fallback is not None:
                 _log_inc(f"{fallback.reason} -- falling back to full build")
                 said = fallback.said

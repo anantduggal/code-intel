@@ -79,15 +79,20 @@ def up_to_date(db: str | Path, repo: str | Path | None = None) -> Path:
     there = resolve_graph(db).exists()
     if root is None or (there and not git_answers(root, *_given(options))):
         return resolve_graph(db)
-    home = db
+    home, left = db, set[str]()
     while True:
         store = RevisionStore(state_of(home))
-        if _is_current(store, root, options):
+        if _is_current(store, root, options, left):
+            if left:
+                click.echo(_as_of_the_last_build(left), err=True)
             return resolve_graph(home)
         if home == db and not ((there or store.current() is not None) and _may_write(store.state_dir)):  # a torn one was asked for here too
             home = _private(db, root)
         elif not store.wait():  # a build that ran may have been just the one that is needed
-            _update(home, root, options, store.input_dir())
+            last = store.input_dir()
+            _update(home, root, options, last)
+            if left and _still_left(left, last, store.input_dir()):
+                click.echo(_as_of_the_last_build(left), err=True)
             return resolve_graph(home)
 
 
@@ -153,11 +158,25 @@ def _given(options: BuildOptions) -> tuple[str, tuple[str, ...], Path | None, Pa
     return options.frontend, options.exclude, exclude_file, config, options.no_language
 
 
-def _is_current(store: RevisionStore, root: Path, options: BuildOptions) -> bool:
+def _still_left(left: set[str], last: Path | None, now: Path | None) -> bool:
+    """Whether the update left these files as they were. One that had to build the whole graph has read them."""
+    if last is None or now is None:
+        return False
+    before, after = ((manifest.read_files or {}) if (manifest := BuildManifest.load(folder)) else {} for folder in (last, now))
+    return all(before.get(path) == after.get(path) for path in left)
+
+
+def _as_of_the_last_build(left: set[str]) -> str:
+    """What the answer lacks: the edits of a language whose update takes longer than a question should wait."""
+    changed, it = (f"{min(left)} changed", "it") if len(left) == 1 else (f"{min(left)} and {len(left) - 1} more files changed", "them")
+    return f"{changed} since the graph was built; the answer has {it} as before. `code-intel build --incremental` brings {it} in."
+
+
+def _is_current(store: RevisionStore, root: Path, options: BuildOptions, left: set[str]) -> bool:
     current = store.input_dir()
     if current is None:
         return False
-    return matching_revision(root, [current], *_given(options), worktree_status(root), for_a_question=True) is not None
+    return matching_revision(root, [current], *_given(options), worktree_status(root), left=left) is not None
 
 
 def _update(home: Path, root: Path, options: BuildOptions, last: Path | None) -> None:
@@ -174,7 +193,7 @@ def _update(home: Path, root: Path, options: BuildOptions, last: Path | None) ->
     else:
         why = "The code changed since the graph was built: updating it..."
     click.echo(why, err=True)
-    arguments = ["--repo", str(root), "--db", str(home), "--incremental", "--wait", *options.arguments()]
+    arguments = ["--repo", str(root), "--db", str(home), "--incremental", "--wait", "--for-a-question", *options.arguments()]
     said = sys.stderr if whole else io.StringIO()
     try:
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_intel.constants import EdgeType, NodeKind
-from code_intel.freshness.current import graph_is_current
+from code_intel.freshness.current import graph_is_current, waited_for, without_what_is_left
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
@@ -131,6 +131,8 @@ class _Changes:
     fe: ChangedFileSet
     be_head: str
     whole_graph: bool = False  # another file changed that only the stages over the whole graph read
+    waits: frozenset[str] | None = None  # for a question that does not wait for all (``waited_for``)
+    left: frozenset[str] = frozenset()  # the changed files that it leaves to the next build
 
     @cached_property
     def be_gone(self) -> set[str]:
@@ -181,8 +183,10 @@ def refresh(
     *,
     ts: TsSource | None = None,
     history: BuildHistory | None = None,
+    for_a_question: bool = False,
 ) -> Fallback | None:
     """Bring the graph stored next to ``db_path`` up to date with the working tree; None when it is.
+    ``for_a_question``: as far as a question waits for it (:func:`~code_intel.freshness.current.waited_for`).
 
     ``digest`` is the build's inputs digest. ``disabled`` names the language
     plug-ins switched off (--no-language, [languages]); the caller validates the names. ``ts`` is where the build
@@ -195,7 +199,8 @@ def refresh(
     manifest = _usable_manifest(output_dir, repo_path, frontend_root, scan, disabled, history)
     if isinstance(manifest, Fallback):
         return manifest
-    if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None):
+    left: set[str] | None = set() if for_a_question else None
+    if graph_is_current(repo_path, db_path, frontend_root, manifest, digest, scan, history.head if history else None, left=left):
         log("Nothing changed since the last build (same commit, inputs and files) -- graph kept")
         no_op()  # --profile reports mode "noop": no stage after read_cache ran
         log("Incremental build complete")
@@ -207,7 +212,7 @@ def refresh(
     work = _load_stored_graph(output_dir, manifest)
     if isinstance(work, Fallback):
         return work
-    changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths, history)
+    changes = _find_changes(repo_path, frontend_root, work, scan, log, ts_real_paths, history, for_a_question=for_a_question)
     if isinstance(changes, Fallback):
         return changes
     if work.graph.unanswered:
@@ -236,6 +241,7 @@ def refresh(
         disabled,
         ts_real_paths,
         be_head=history.head if history else None,
+        waits=changes.waits,
     )
     log("Incremental build complete")
     return None
@@ -345,15 +351,20 @@ def _find_changes(
     log: Log,
     ts_real_paths: bool = False,
     history: BuildHistory | None = None,
+    *,
+    for_a_question: bool = False,
 ) -> _Changes | Fallback:
     """Source files that differ from what the stored build read, committed or not."""
     stage("find_changes")
     manifest = work.manifest
     if manifest.read_files is None:
         return Fallback("The stored build did not record what it read of each file")
-    if folder := manifest.looked_for.changed_folder():
+    waits, left = waited_for(manifest) if for_a_question else None, set[str]()
+    if waits is None and (folder := manifest.looked_for.changed_folder()):
         return Fallback(f"{folder} came, went or changed, and types are read there")
     now = noted().at_start = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
+    if waits is not None:
+        now = without_what_is_left(manifest, now, waits, left)
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
     links, whole_graph = manifest.looked_for.links, manifest.looked_for.whole_graph
     if (decides := decides_links(changed, links) or asked(beside, links)) is not None:
@@ -363,13 +374,12 @@ def _find_changes(
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
     be_head = history.head if history else _git_rev_parse(repo_path)
     fe_head = _git_rev_parse(frontend_root) if frontend_root and frontend_root.exists() and manifest.fe_commit_sha else ""
-    too_far = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head, history)
-    if too_far is not None:
-        return too_far
-    changes = _Changes(be, fe, be_head, whole_graph=any(asked(files, whole_graph) for files in (changed, beside)))
-    too_broad = _too_broad(changes, work.graph)
-    if too_broad is not None:
-        return too_broad
+    whole = any(asked(files, whole_graph) for files in (changed, beside))
+    changes = _Changes(be, fe, be_head, whole_graph=whole, waits=waits, left=frozenset(left))
+    if waits is None:  # else a build of the whole graph is what nobody should wait for
+        too_much = _too_far_behind(repo_path, frontend_root, manifest, be_head, fe_head, history) or _too_broad(changes, work.graph)
+        if too_much is not None:
+            return too_much
     log(f"Incremental: {changes.count} files changed (BE={changes.be.total_count}, FE={changes.fe.total_count})")
     return changes
 
@@ -610,12 +620,13 @@ def _resync_structure(
 ) -> None:
     log("Refreshing tracked files and folders...")
     stage("walk")
-    fresh_walk, in_scope = _root_skeleton(repo_path, scan, disabled, ts_real_paths, _counted(work))
+    fresh_walk, covered = _root_skeleton(repo_path, scan, disabled, ts_real_paths, _counted(work))
+    fresh_walk.remove_nodes({node.id for node in fresh_walk.iter_nodes() if node.file_path in changes.left})
     for node in fresh_walk.iter_nodes():
         if node.file_path in changes.be_paths:
             work.graph.add_node(node)
     # Folder/File skeleton: rebuild from the walk (new folders, deleted files, non-source files).
-    sync_stats = sync_file_structure(work.graph, fresh_walk, in_scope=in_scope)
+    sync_stats = sync_file_structure(work.graph, fresh_walk, in_scope=lambda path: covered(path) and path not in changes.left)
     log(f"File structure synced: {sync_stats}")
 
 
@@ -873,6 +884,7 @@ def _write_search_and_manifest(
     ts_real_paths: bool = False,
     *,
     be_head: str | None,
+    waits: frozenset[str] | None,
 ) -> None:
     """Search indexes, embeddings and the build manifest, in the order a full build writes them."""
     # Text representations come from the final graph, as a full build makes them. Merging only changed files'
@@ -912,6 +924,8 @@ def _write_search_and_manifest(
     manifest.inputs_digest = digest
     manifest.looked_for = noted().merge(work.manifest.looked_for)
     manifest.read_files = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, work.manifest.read_files)
+    if waits is not None:
+        manifest.read_files = without_what_is_left(work.manifest, manifest.read_files, waits, set())
     manifest.ts_at_real_paths = ts_real_paths
     manifest.excluded = work.manifest.excluded
     manifest.save(output_dir)
