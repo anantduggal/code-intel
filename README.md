@@ -163,7 +163,7 @@ Over HTTP, `code-intel serve` binds localhost and opens the graph read-only, and
 
 ## MCP server
 
-The default surface is six tools, so an agent loads about 1.1k tokens of tool definitions rather than about 4k.
+The default surface is six tools, so an agent loads about 500 tokens of tool definitions rather than about 5,400 for all of them.
 Each core tool takes a symbol name or an id. Each answers in plain text, or fails with `isError` and a `status`:
 `not_found`, `ambiguous_id` (with `candidates`), `index_missing`, `rejected`, `bad_input` or `bad_ref`.
 
