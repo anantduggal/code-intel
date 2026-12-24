@@ -188,23 +188,33 @@ jobs:
               github.event.pull_request.user.login == github.repository_owner &&
               github.event.pull_request.head.repo.full_name == github.repository &&
               '["3.13"]' || '["3.11", "3.12", "3.13"]') }}
+    permissions:
+      actions: read  # the reports of the parts, those of an earlier attempt too
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: part-${{ matrix.python }}-*
-          path: ${{ runner.temp }}/parts
-
-      - name: Every test file ran, once
-        run: python3 .github/scripts/test_parts.py gather 5 ${{ runner.temp }}/parts ${{ runner.temp }}/test-seconds.json
-
+      # First: a run that is red here only repeats what another job said, and tests_on_main.py goes by that other job.
       - name: Every part was green
         env:
           PARTS: ${{ needs.tests.result }}
         run: |
           echo "The parts of all Pythons together: $PARTS"
           [ "$PARTS" = success ]
+
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() }}
+
+      # "Re-run failed jobs" leaves the green parts out, and their reports belong to the attempt before. Without a token this step lists
+      # the newest attempt only; with one it asks for the whole run, and takes the newest report of each part.
+      - uses: actions/download-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          pattern: part-${{ matrix.python }}-*
+          path: ${{ runner.temp }}/parts
+          github-token: ${{ github.token }}
+
+      - name: Every test file ran, once
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/test_parts.py gather 5 ${{ runner.temp }}/parts ${{ runner.temp }}/test-seconds.json
 
       - uses: actions/upload-artifact@v4  # by these the next runs divide their files, once this commit is on main
         if: matrix.python == '3.13'

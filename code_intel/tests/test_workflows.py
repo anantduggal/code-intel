@@ -184,6 +184,9 @@ def test_the_tests_run_in_five_parts_and_the_check_that_a_merge_asks_for_waits_f
     for result, code in (("success", 0), ("failure", 1), ("cancelled", 1), ("skipped", 1), ("", 1)):
         ran = subprocess.run(["bash", "-e", "-c", green["run"]], env={"PARTS": result}, capture_output=True, check=False)
         assert ran.returncode == code, result
+    # "Re-run failed jobs" runs the red parts and this job again, not the green parts: without a token the download lists the newest attempt only
+    [reports] = [step for step in gather["steps"] if step.get("uses", "").startswith("actions/download-artifact@")]
+    assert reports["with"]["github-token"] == "${{ github.token }}" and gather["permissions"] == {"actions": "read", "contents": "read"}
 
 
 @pytest.mark.parametrize("name", ["test.yml", "test-macos.yml"])
@@ -499,6 +502,23 @@ def test_a_run_whose_failed_jobs_never_got_a_runner_is_re_run() -> None:
 def test_a_real_failure_or_no_failure_is_never_re_run(jobs: list) -> None:
     rerun, _ = _rerun_script().decide(jobs)
     assert not rerun
+
+
+def test_a_job_that_only_repeats_the_red_of_another_does_not_keep_the_run_from_being_re_run() -> None:
+    # A part of the tests without a runner makes the job that waits for all parts red as well, and that one did have a runner.
+    mod = _rerun_script()
+    steps = [step.get("name", "") for step in _load("test.yml")["jobs"]["pytest"]["steps"]]
+    assert steps[0] == mod.OTHERS  # before anything of its own can fail
+
+    def waits(*red: str) -> dict:
+        said = [{"name": name, "conclusion": "failure" if name in red else "success"} for name in ("Set up job", *steps)]
+        return {"name": "pytest", "conclusion": "failure", "runner_name": "GitHub Actions 5", "steps": said}
+
+    assert mod.decide([GREEN, NO_RUNNER, waits(mod.OTHERS)])[0]
+    assert mod.decide([GREEN, NO_RUNNER, waits(mod.OTHERS, "Every test file ran, once")])[0]  # and so its report is missing
+    assert not mod.decide([GREEN, RAN_RED, waits(mod.OTHERS)])[0]  # a part ran and failed
+    assert not mod.decide([GREEN, NO_RUNNER, waits("Every test file ran, once")])[0]  # a fault of its own
+    assert not mod.decide([GREEN, waits(mod.OTHERS)])[0]  # nobody was without a runner
 
 
 def test_the_re_run_is_asked_only_when_decided() -> None:
