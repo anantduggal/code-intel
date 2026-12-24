@@ -127,6 +127,11 @@ Python, Java and TypeScript are measured (below). Until a language is measured, 
 unmeasured: the mapping from index symbols to graph nodes (overloads, constructors) is checked per language, and Java
 and TypeScript each needed rules of their own (above).
 
+**rust-analyzer and scip-java run the project's own code.** `rust-analyzer scip .` starts its build scripts,
+procedural macros and any compiler wrapper its `.cargo/config.toml` names. Turning `cargo.buildScripts` and
+`procMacro` off with `--config-path` did not stop that (1.100.1). `scip-java index` runs its Maven or Gradle build.
+Make such an index only for a project you trust, or in a sandbox. `code-intel build` never starts an indexer.
+
 ## How well it works
 
 Measured with scip-python 0.6.8 by `eval/precise_mode.py`. Neither grader is pyright or Jedi, since scip-python is

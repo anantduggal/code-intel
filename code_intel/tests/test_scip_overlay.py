@@ -660,6 +660,14 @@ def test_an_incremental_build_keeps_the_precise_edges_of_unchanged_files(git_rep
     assert after[(RECEIPT, CART_TOTAL)] == "receiver_method"
 
 
+def test_the_help_says_which_indexers_run_the_projects_own_code() -> None:
+    """rust-analyzer starts build scripts and macros, scip-java the project's build: nobody should learn that afterwards."""
+    text = " ".join(CliRunner().invoke(cli, ["build", "--help"]).output.split())
+    assert "rust-analyzer and scip-java run the project's own code" in text
+    page = " ".join((Path(__file__).parents[2] / "docs" / "precise-mode.md").read_text().split())
+    assert "**rust-analyzer and scip-java run the project's own code.**" in page
+
+
 def test_adding_the_option_twice_leaves_one() -> None:
     from code_intel.scip.cli import add_scip_option
 
