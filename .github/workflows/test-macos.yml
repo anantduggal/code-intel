@@ -1,7 +1,6 @@
 name: macOS tests
 
-# Hosted Macs can stay queued until GitHub cancels the job. Releases run this
-# suite on a local Mac while the Tests workflow runs on Linux.
+# Hosted Macs can stay queued until GitHub cancels the job.
 on:
   schedule:
     - cron: "17 9 * * *"
