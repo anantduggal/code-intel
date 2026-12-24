@@ -10,6 +10,7 @@ lists with an installed toolchain.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence, Set
 from dataclasses import dataclass
 from functools import cache, reduce
 from itertools import chain, compress, groupby, takewhile
@@ -278,7 +279,7 @@ def _one_of(sets: list[int]) -> int:
     return once & ~more
 
 
-def programs(files: list[tuple[str, int, set[str]]]) -> list[str]:
+def programs(files: Sequence[tuple[str, int, Set[str]]]) -> list[str]:
     """The build_condition of each file of a package, given with its build_rank and the names it declares, where a file has a
     `main` beside another program. One that only `-tags` compiles, or that no build can have beside the `main` of another
     file, is a program of its own (`go run gen.go`): it has a build for itself, without the files that declare one of its

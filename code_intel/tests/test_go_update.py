@@ -59,7 +59,8 @@ def assert_equal(graph: KnowledgeGraph, fresh: KnowledgeGraph) -> None:
     """In every node, link, metadata and their order, and in what is kept for the next update; this may know of more packages that were
     looked for outside than are needed now."""
     kept, wanted = (json.loads(json.dumps(each.kept["go"])) for each in (graph, fresh))
-    assert kept.pop("others").items() >= wanted.pop("others").items()
+    for outside in ("others", "outside"):
+        assert kept.pop(outside).items() >= wanted.pop(outside).items()
     assert [vars(n) for n in graph.iter_nodes()] == [vars(n) for n in fresh.iter_nodes()]
     assert [vars(e) for e in graph.iter_edges()] == [vars(e) for e in fresh.iter_edges()]
     assert kept == wanted
