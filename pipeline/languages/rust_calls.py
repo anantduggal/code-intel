@@ -1079,45 +1079,11 @@ class CallTracer:
     def via_uses(self, name: str, frame: Frame, ns: str) -> tuple | None:
         return self._by_uses((name,), frame.uses, frame.module, ns)
 
-    def _by_uses(self, segs, uses: list[Use], module: Module, ns: str) -> Resolved | None:
-        """What the `use`s in force in a function say of a path's first name: those of the innermost block first, in each its named ones
-        before its globs, and all of them before the module's own names (Rust Reference, scopes of names)."""
-        for _block, group in groupby(uses, key=lambda use: use.block):
-            here = list(group)
-            for use in here:
-                if not use.glob and use.name == segs[0]:
-                    found = self.res.resolve(use.module, (*use.path, *segs[1:]), ns=ns)
-                    if found is not None:
-                        return found
-            for use in here:
-                found = self._by_glob(use, segs, module, ns) if use.glob else None
-                if found is not None:
-                    return found
-        return None
-
-    def _by_glob(self, use: Use, segs, module: Module, ns: str) -> Resolved | None:
-        """What a path's first name is in the module or enum of a glob. A type or module that ``module`` may not see is not brought in, and
-        what a glob of another crate brings in is not known."""
-        within = self.res.resolve(use.module, use.path, ns="type")
-        if within is None or within[0] == "external":
-            return None
-        if within[0] == "item":
-            named = within[1].kind == "enum" and ns != "type" and len(segs) == 1 and segs[0] in within[1].variants
-            return ("variant", within[1], segs[0]) if named else None
-        found = self.res.member(within, segs[0], module, ns=ns if len(segs) == 1 else "type")
-        if ns == "type" and found is not None and not self._may_see(within, found, segs[0], module):
-            return None
-        for i, segment in enumerate(segs[1:], 2):
-            found = self.res.member(found, segment, module, ns=ns if i == len(segs) else "type") if found is not None else None
-        return found
-
-    @staticmethod
-    def _may_see(within: Resolved, found: Resolved, name: str, module: Module) -> bool:
-        if found[0] == "item":
-            return found[1].scope is None or found[1].module.lets_see(found[1].scope, module)
-        if found[0] == "module" and within[0] == "module" and within[1].children.get(name) is found[1]:
-            return name in within[1].public_children or within[1].lets_see(within[1].child_scopes.get(name, ()), module)
-        return True
+    def _by_uses(self, segs, uses: list[Use], module: Module, ns: str) -> tuple | None:
+        """What the `use`s in force in a function say of a path: those of the innermost block first, and all of them before the module's own
+        names (Rust Reference, scopes of names)."""
+        blocks = (self.res.by_uses(list(group), tuple(segs), module, ns) for _block, group in groupby(uses, key=lambda use: use.block))
+        return next((found for found in blocks if found is not None), None)
 
     def segments(self, node, src: bytes) -> tuple[list[str], object]:
         """Path segments of a scoped identifier; the second value is a leading ``<T as Trait>`` node, if any."""

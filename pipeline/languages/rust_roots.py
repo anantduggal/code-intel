@@ -186,7 +186,7 @@ class _PublicReach:
         return types
 
     def _nameable(self, item: Item) -> bool:
-        return item.module.crate.kind == "lib" and self.is_pub(item) and (id(item) in self.items or id(item.module) in self.reach)
+        return item.module.crate.kind == "lib" and self.is_pub(item) and (id(item) in self.items or id(item.module.real) in self.reach)
 
     def _signature_types(self, item: Item) -> Iterator[Item]:
         """Resolve aliases where the signature is written. An impl can import different names from its owner."""
