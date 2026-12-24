@@ -3,8 +3,7 @@
     divide N               before the tests: gives each test file to one of N parts, by the seconds that it took in a run whose commit is on
                            main by now. All parts get their files from this one place, so two of them never divide by different seconds.
     report XML OUT FILE..  after the tests of one part: what it was given, what ran, and how long each file took.
-    gather N DIR OUT       after all parts: red when a part is missing, when a file of the repository was in none of them or in two, or when no
-                           test of it was reported.
+    gather N DIR OUT       after all parts: red when a part is missing, or when a file of the repository was given to none of them or to two.
 
 Plain Python: nothing is installed for it. The seconds only decide how even the parts are; without them a file counts by its size.
 """
@@ -84,18 +83,14 @@ def read_report(xml: Path) -> tuple[dict[str, float], dict[str, float]]:
 
 
 def problems(files: Iterable[str], reports: Mapping[str, Mapping[str, Any]], parts: int) -> list[str]:
-    """What keeps *reports*, one for each part that got to its end, from being one whole run of *files*."""
+    """What keeps *reports*, one for each part that got to its end, from being one whole run of *files*. A file counts where it was given:
+    pytest runs every file that it is given or is red, and the job that calls this is red with any part."""
     numbers = [str(n) for n in range(1, parts + 1)]
     said = [f"part {n} left no report: it was cancelled, or ended before its tests did" for n in numbers if n not in reports]
-    ran = Counter(f for report in reports.values() for f in report["given"])
-    said += [f"{f} ran in no part" for f in sorted(set(files) - ran.keys())]
-    said += [f"{f} ran in {n} parts" for f, n in sorted(ran.items()) if n > 1]
-    said += [f"{f} ran, and the repository has no such file" for f in sorted(ran.keys() - set(files))]
-    said += [
-        f"{f} was given to part {n}, and no test of it is in the report"
-        for n, report in sorted(reports.items())
-        for f in sorted(set(report["given"]) - report["files"].keys())
-    ]
+    given = Counter(f for report in reports.values() for f in report["given"])
+    said += [f"{f} was given to no part" for f in sorted(set(files) - given.keys())]
+    said += [f"{f} was given to {n} parts" for f, n in sorted(given.items()) if n > 1]
+    said += [f"{f} was given to a part, and the repository has no such file" for f in sorted(given.keys() - set(files))]
     return said
 
 

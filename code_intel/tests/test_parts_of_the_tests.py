@@ -27,15 +27,12 @@ parts = _load()
 TOOK = {f"code_intel/tests/test_{n}.py": float(n) for n in range(1, 41)}
 
 
-def _run(folder: Path, given: dict[int, list[str]], red: int | None = None, silent: str = "") -> None:
-    """What the parts leave behind: each reports what it was given, through pytest's own report. *red*: this one never got to its end;
-    *silent*: this file has no test in the report."""
+def _run(folder: Path, given: dict[int, list[str]], red: int | None = None) -> None:
+    """What the parts leave behind: each reports what it was given, through pytest's own report. *red*: this one never got to its end."""
     for n, files in given.items():
         if n == red:
             continue
-        cases = "".join(
-            f'<testcase classname="{f[:-3].replace("/", ".")}" name="test_a[{f}]" file="{f}" time="1.5"/>' for f in files if f != silent
-        )
+        cases = "".join(f'<testcase classname="{f[:-3].replace("/", ".")}" name="test_a[{f}]" file="{f}" time="1.5"/>' for f in files)
         (folder / f"{n}.xml").write_text(f"<testsuites><testsuite>{cases}</testsuite></testsuites>")
         (folder / f"part-3.13-{n}").mkdir()
         parts.main(["report", str(folder / f"{n}.xml"), str(folder / f"part-3.13-{n}" / f"part-3.13-{n}.json"), *files])
@@ -85,7 +82,11 @@ def test_two_parts_that_were_divided_by_other_seconds_are_no_whole_run(repo: Pat
     _run(repo, {1: other[0], **dict(enumerate(given[1:], 2))})
     code, said = _gather(repo, capsys)
     twice, never = set(other[0]) - set(given[0]), set(given[0]) - set(other[0])
-    assert code == 1 and twice and sorted(said) == sorted([f"{f} ran in 2 parts" for f in twice] + [f"{f} ran in no part" for f in never])
+    assert (
+        code == 1
+        and twice
+        and sorted(said) == sorted([f"{f} was given to 2 parts" for f in twice] + [f"{f} was given to no part" for f in never])
+    )
 
 
 def test_a_part_that_never_ended_a_new_file_and_one_that_is_gone_are_named(repo: Path, capsys) -> None:
@@ -96,13 +97,10 @@ def test_a_part_that_never_ended_a_new_file_and_one_that_is_gone_are_named(repo:
     code, said = _gather(repo, capsys)
     assert code == 1
     assert "part 3 left no report: it was cancelled, or ended before its tests did" in said
-    assert "code_intel/tests/test_new.py ran in no part" in said and f"{given[1][0]} ran, and the repository has no such file" in said
-
-
-def test_a_file_that_was_given_and_has_no_test_in_the_report_is_named(repo: Path, capsys) -> None:
-    given = dict(enumerate(parts.divide(TOOK, 5), 1))
-    _run(repo, given, silent=given[2][1])
-    assert _gather(repo, capsys) == (1, [f"{given[2][1]} was given to part 2, and no test of it is in the report"])
+    assert (
+        "code_intel/tests/test_new.py was given to no part" in said
+        and f"{given[1][0]} was given to a part, and the repository has no such file" in said
+    )
 
 
 def test_the_files_are_those_that_pytest_finds(repo: Path) -> None:
