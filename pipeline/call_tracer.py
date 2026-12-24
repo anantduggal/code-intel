@@ -2001,6 +2001,7 @@ def _walk_scope_calls(
     every node of every scope, so it reads ``node.type`` once. An explicit stack, not recursion (see
     ``_walk_scope_statement``): pre-order, and an inner scope's span closes after its last child, as in a recursive walk."""
     stack: list[tuple[Any, int]] = [(node, -1)]  # (node, -1) to enter it; (inner scope, its comps index) to close it
+    stands = _Stands(node)
     while stack:
         node, here = stack.pop()
         if here >= 0:
@@ -2009,10 +2010,11 @@ def _walk_scope_calls(
         kind = node.type
         if kind in _DEFINITIONS and _collect_nested_def(node, nested):
             continue
+        stands_in = stands.enter(node, kind)
         if kind == "call":
             _walk_for_calls(node, out, source_node_id, file_path, enclosing_class_id, aliases, descend=False)
         elif kind in _VALUE_NODES:
-            _add_value_ref(node, out, source_node_id, file_path, enclosing_class_id)
+            _add_value_ref(node, out, source_node_id, file_path, enclosing_class_id, stands_in)
         if kind in _INNER_SCOPES:
             stack.append((node, len(comps)))
             comps.append((node, len(out), -1))
@@ -2058,10 +2060,11 @@ def _walk_scope_statement(
     An explicit stack, not recursion: one long expression (a generated table, a sum of thousands of terms) nests
     thousands of nodes deep. Pre-order, children left to right: the order a recursive walk visits them in.
     """
-    stack = [node]
+    stack, stands = [node], _Stands(node)
     while stack:
         node = stack.pop()
         kind = node.type
+        stands_in = stands.enter(node, kind)
         if kind in _DEFINITIONS:
             _extract_from_children([node], out, file_path, file_node_id, graph, class_name, class_node_id)
             continue
@@ -2072,7 +2075,7 @@ def _walk_scope_statement(
                 out.append(raw)
         elif kind in _VALUE_NODES:
             owner_id = _existing(graph, class_node_id) if class_name else None
-            _add_value_ref(node, out, owner_id or file_node_id, file_path, None)
+            _add_value_ref(node, out, owner_id or file_node_id, file_path, None, stands_in)
         stack.extend(reversed(node.children))
 
 
@@ -2091,10 +2094,11 @@ def _walk_for_calls(
     (``get_style = console.get_style``); a bare call to that name is parsed as
     the call of each. An explicit stack, not recursion (see ``_walk_scope_statement``), in the same pre-order.
     """
-    stack = [node]
+    stack, stands = [node], _Stands(node) if descend else None
     while stack:
         node = stack.pop()
         kind = node.type
+        stands_in = stands.enter(node, kind) if stands is not None else ""
         if kind == "call":
             raws = _alias_calls(node, aliases, source_node_id, file_path, enclosing_class_id)
             if not raws:
@@ -2102,7 +2106,7 @@ def _walk_for_calls(
                 raws = [raw] if raw is not None else []
             out.extend(raws)
         elif descend and kind in _VALUE_NODES:
-            _add_value_ref(node, out, source_node_id, file_path, enclosing_class_id)
+            _add_value_ref(node, out, source_node_id, file_path, enclosing_class_id, stands_in)
         if not descend:
             return  # only the first node is ever walked without its children
         stack.extend(reversed(node.children))
@@ -2113,11 +2117,13 @@ def _walk_for_calls(
 _VALUE_NODES = frozenset({"identifier", "attribute", "string", "dotted_name"})
 
 
-def _add_value_ref(node: Any, out: _Found, source_node_id: str, file_path: str, enclosing_class_id: str | None) -> None:
+def _add_value_ref(
+    node: Any, out: _Found, source_node_id: str, file_path: str, enclosing_class_id: str | None, stands_in: str = "",
+) -> None:
     """A name or ``a.b`` that is read, wherever it stands (``_is_read``), is resolved as a call to it would be, and marked
     ``as_value``: a ``REFERENCES`` edge, or a property's read."""
     if node.type == "string":
-        path = _path_in(node) if _is_read(node) else None
+        path = _path_in(node) if _is_read(node, stands_in) else None
         name = path.replace(":", ".").rpartition(".")[2] if path is not None else ""
         told = _told(node) if name == path and enclosing_class_id is not None else None  # its own object? ``on_own`` says so
         if path is not None and (name != path or told is not None):
@@ -2133,7 +2139,7 @@ def _add_value_ref(node: Any, out: _Found, source_node_id: str, file_path: str, 
     name_node = node if node.type == "identifier" else node.child_by_field_name("attribute")
     in_a_function = not source_node_id.endswith(f":{NodeKind.CLASS}")  # in the body of a class its methods and fields are bare names, too
     known = out.named.alone if node is name_node and in_a_function else out.named.all
-    if name_node.text not in known or (read := _is_read(node)) is None:
+    if name_node.text not in known or (read := _is_read(node, stands_in)) is None:
         return
     raw = _parse_callee(node, node.start_point[0] + 1, 0, source_node_id, file_path, enclosing_class_id)
     if raw is not None:
@@ -2141,7 +2147,7 @@ def _add_value_ref(node: Any, out: _Found, source_node_id: str, file_path: str, 
         sets = use is not None and use.writes
         raw.as_value, raw.only_sets = True, not use.reads if use is not None and sets else not read
         raw.sets = use.value if use is not None and sets else None
-        raw.as_base = _is_base(node)
+        raw.as_base = stands_in == "base"
         out.append(raw)
 
 
@@ -2179,9 +2185,36 @@ _IN_TYPES = frozenset({
 })
 
 
-def _is_read(node: Any) -> bool | None:
+class _Stands:
+    """What a walk stands in, as it goes from the top down: ``type`` in a written type, ``base`` where a class names what it is based on, and
+    not in the parts of these that are read (``Query(1)`` in ``Annotated[int, Query(1)]``). Handed down, for to climb from each name through all
+    that holds it takes a sum of 10,000 texts 10,000 steps for each of them, and each step searches from the top of the file."""
+
+    def __init__(self, start: Any) -> None:
+        self._spans: list[tuple[int, str]] = []  # where each part ends that the walk stands in, and what it is
+        around = start.parent.type if start.parent is not None else ""
+        if around == "type" or (around == "class_definition" and start.type == "argument_list"):
+            self._spans.append((start.end_byte, "type" if around == "type" else "base"))
+
+    def enter(self, node: Any, kind: str) -> str:
+        spans = self._spans
+        if not spans and kind != "type":
+            return ""
+        while spans and node.start_byte >= spans[-1][0]:
+            spans.pop()
+        if kind == "type":
+            spans.append((node.end_byte, "type"))
+        elif spans and spans[-1][1]:
+            if kind == "subscript" and spans[-1][1] == "base":  # ``Base`` and not ``T`` of ``class Cart(Base[T])``
+                spans += [(node.end_byte, ""), (node.child_by_field_name("value").end_byte, "base")]
+            elif kind not in _IN_TYPES and kind not in _VALUE_NODES and kind != "argument_list":  # that of the bases: any other is a call's
+                spans.append((node.end_byte, ""))
+        return spans[-1][1] if spans else ""
+
+
+def _is_read(node: Any, stands_in: str) -> bool | None:
     """Whether the name, ``a.b`` or text that *node* is gets read where it stands; False where it is set (``lib.LIMIT = 9``). None where
-    another link says it already, what a call calls, a written type, an import, and where the name is bound."""
+    another link says it already, what a call calls, a written type, an import, and where the name is bound. *stands_in*: ``_Stands``."""
     parent = node.parent
     binds = _BINDS.get(parent.type, "")
     if binds is None or (binds and parent.child_by_field_name(binds) == node):
@@ -2190,21 +2223,9 @@ def _is_read(node: Any) -> bool | None:
         call, called = (parent, node) if parent.type == "call" else (parent.parent, parent)
         if call.type == "call" and call.child_by_field_name("function") == called:
             return None
-    if set_on_a_type(node) is not None:
+    if parent.type == "type" and set_on_a_type(node) is not None:
         return False
-    while parent.type in _IN_TYPES:
-        parent = parent.parent
-    return None if parent.type == "type" else True
-
-
-def _is_base(node: Any) -> bool:
-    """Whether the name is one that a class is based on: ``Base`` and not ``T`` of ``class Cart(Base[T])``."""
-    child, parent = node, node.parent
-    while parent.type in _IN_TYPES:
-        if parent.type == "subscript" and parent.child_by_field_name("value") != child:
-            return False
-        child, parent = parent, parent.parent
-    return parent.type == "argument_list" and parent.parent.type == "class_definition"
+    return None if stands_in == "type" else True
 
 
 def _path_in(string: Any) -> str | None:

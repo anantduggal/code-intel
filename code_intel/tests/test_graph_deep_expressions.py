@@ -57,6 +57,34 @@ def test_walkers_keep_the_recursive_pre_order() -> None:
         assert [r.call_name for r in out if not r.as_value] == ["a", "b", "c", "d"]
 
 
+@pytest.mark.parametrize(
+    ("code", "read"),
+    [
+        ("class Cart(Base[T], lib.Other, make(x), metaclass=M): ...\n", {"Base": "base", "T": "", "Other": "base", "x": "", "M": ""}),
+        (
+            "total: Annotated[Optional[Order], Query(LIMIT)] = START\n",
+            {"Annotated": "type", "Optional": "type", "Order": "type", "LIMIT": "", "START": ""},
+        ),
+        ("TEXT = " + " + ".join(["NAME"] * 5_000) + "\n", {"NAME": ""}),
+    ],
+    ids=["a class", "a written type", "a long sum"],
+)
+def test_a_walk_hands_down_what_it_stands_in(code: str, read: dict[str, str]) -> None:
+    """A climb from each name of the sum goes through all of it, and each step of it searches from the top of the file."""
+    from pipeline.call_tracer import PY_LANGUAGE, _Stands
+
+    [statement] = Parser(PY_LANGUAGE).parse(code.encode()).root_node.children
+    start = statement.child_by_field_name("superclasses") or statement  # a header is walked from what it holds
+    stack, stands, found = [start], _Stands(start), dict[str, set[str]]()
+    while stack:
+        node = stack.pop()
+        inside = stands.enter(node, node.type)
+        if node.type == "identifier":
+            found.setdefault(node.text.decode(), set()).add(inside)
+        stack.extend(reversed(node.children))
+    assert {name: found[name] for name in read} == {name: {inside} for name, inside in read.items()}
+
+
 class _NoWayUp:
     """A tree node that cannot be asked for its parent, which tree-sitter finds from the file's root each time."""
 
