@@ -266,6 +266,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Go: `x.(Closer)` no longer counts as a use of what x's own interface asks for.** With `x` a `Loader`, the line was listed as one that a change of
+  `Loader.Load` breaks. Go asks that of a type, `x.(*File)`, and of an interface nothing. The same for each case of a type switch. Where both interfaces
+  ask for a method of one name, the line is named as a possible one, since `go vet` refuses two shapes of it.
 - **Python: a call on a value that may be one of several is linked to each that is known.** `(a or b).run()`, a parameter
   declared `A | B`, an entry of a `dict[str, Cart | None]`, `if (m := find()): m.go()`, and an attribute that one method sets to a `Cart` and
   another to a value of no known type: `callers` and `impact` left these calls out. Each class that is known has a possible
