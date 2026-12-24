@@ -33,6 +33,9 @@ class Browser:
     def __init__(self, profile: Path) -> None:
         assert PROGRAM, "no Chrome or Chromium here"
         flags = ["--headless=new", "--no-first-run", "--disable-extensions", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+        # Without them Chrome on a Mac asks for the keychain of whoever runs the tests, and with another HOME there is none: a window
+        # stands on the screen, and the browser waits for it.
+        flags += ["--use-mock-keychain", "--password-store=basic"]
         flags += ["--remote-debugging-port=0", f"--user-data-dir={profile}", *(["--no-sandbox"] if os.getenv("CI") else [])]
         self._log = profile.with_suffix(".log")
         with self._log.open("wb") as log:
