@@ -95,17 +95,10 @@ top-level statement holding the error is dropped, and the File node carries `met
 
 ## How it is graded
 
-`eval/oracle/ts_calls_oracle.mjs` asks the TypeScript compiler what each call calls. With TypeScript 6.0.3, of the calls whose
-target is in the repository (tests, examples and benchmarks included):
-
-| Project | Commit | Calls | Certain link to the right target | Certain links the compiler contradicts |
-|---|---|---|---|---|
-| hono | f740898a | 14,928 | 92% | 2 |
-| TanStack query | 40991b16 | 27,301 | 91% | 2 |
-| ky | 1feef4d0 | 4,239 | 61% | 0 |
-| taxonomy, a Next.js app | 298a8857 | 472 | 81% | 0 |
-
-In taxonomy, 372 more calls have no answer from the compiler, because its packages were not installed.
+`eval/oracle/ts_calls_oracle.mjs` asks the TypeScript compiler what each call calls; it never sees the graph. The
+[benchmarks page](benchmarks.md) shows what it says of umami, a Next.js app, and valibot, a library for schemas: how many calls have
+a certain link to the right definition, outside tests and in tests, how many have none, and how many links the compiler contradicts.
+A script writes that page, with the commit that it measured.
 
 ## Not handled yet
 
