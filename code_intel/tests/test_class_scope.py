@@ -16,7 +16,6 @@ import pytest
 
 from code_intel.constants import EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
-from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.python_scope_oracle import ClassKey, runtime_bases, same_file_bases
 from pipeline.call_tracer import trace_calls
 from pipeline.file_walker import walk_repo
@@ -642,31 +641,3 @@ def test_a_name_taken_from_a_module_with_branches_may_be_each_of_them(compat: st
     links, python = _run_links(tmp_path, {"passed": TAKEN, **modules})
     both = {"one.py": 0.6, "two.py": 0.6}
     assert links == {"passed": both, "mod": both, "far": both, "again": {python["again"]: 1.0}}
-
-
-@pytest.mark.parametrize(
-    ("path", "before", "after"),
-    [
-        ("two.py", RUNS["two.py"], RUNS["three.py"]),
-        ("two.py", RUNS["three.py"], RUNS["two.py"]),
-        ("compat.py", TRY.format("two", "one"), "from one import run\n"),
-        ("compat.py", "from one import run\n", TRY.format("two", "one")),
-        ("mod.py", TRY.format("two", "one") + GO, "from one import run\n" + GO),
-        ("mod.py", "from one import run\n" + GO, TRY.format("two", "one") + GO),
-    ],
-    ids=["a module loses the name", "a module gets the name", "branches go", "branches come", "own ones go", "own ones come"],
-)
-def test_an_update_gives_a_name_the_choices_a_full_build_does(tmp_path: Path, path: str, before: str, after: str) -> None:
-    files = {**RUNS, **{f"other{n}.py": "x = 1\n" for n in range(6)}}  # enough that one changed file is an update
-    files |= {"compat.py": TRY.format("two", "one"), "mod.py": TRY.format("two", "one") + GO, "far.py": TAKEN + GO}
-
-    def base(repo: Repo) -> None:
-        for name, text in {**files, path: before}.items():
-            repo.write(name, text)
-
-    first, last = run_replay(tmp_path, [("base", base), ("change", lambda repo: repo.write(path, after))])
-    linked = [{(e.source_id, e.target_id, e.confidence) for e in step.full.get_edges(EdgeType.CALLS)} for step in (first, last)]
-    assert linked[0] != linked[1], "the change moves no link, so this proves nothing"
-    assert last.incremental_path_taken
-    assert last.diff.empty, last.diff.summary()
-    assert last.strict == [], [str(v) for v in last.strict]

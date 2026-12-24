@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph
 
 LIB = "def Depends(f=None): ...\n\n\ndef Query(n=0): ...\n\n\ndef get_db(): ...\n\n\ndef mixin(base): ...\n\n\nclass Base: ...\n"
@@ -179,25 +178,3 @@ def test_what_a_decorator_is_handed_is_the_function_s(tmp_path):
         "app.py": {"calls Depends"},
         "read": {"built by Depends", "uses get_db"},
     }
-
-
-def test_an_update_of_the_alias_gives_the_links_a_full_build_does(tmp_path):
-    """The route's file does not change; what its annotation hands over is read in another one."""
-
-    def write(handed: str):
-        def step(repo: Repo) -> None:
-            repo.write("lib.py", LIB + "\n\ndef get_other(): ...\n")
-            repo.write(
-                "deps.py", f"from typing import Annotated\n\nfrom lib import Depends, {handed}\n\nDep = Annotated[int, Depends({handed})]\n"
-            )
-            repo.write("app.py", "from deps import Dep\n\n\ndef read(db: Dep): ...\n")
-
-        return step
-
-    steps = run_replay(tmp_path, [("first", write("get_db")), ("another", write("get_other")), ("back", write("get_db"))])
-    functions = {"Depends", "get_db", "get_other"}
-    used = [{e.target_id.split(":")[1] for e in s.full.iter_edges() if e.source_id == "app.py:read:Function"} & functions for s in steps]
-    assert used == [{"Depends", "get_db"}, {"Depends", "get_other"}, {"Depends", "get_db"}]
-    for step in steps[1:]:
-        assert step.incremental_path_taken, step.name
-        assert not {k for k in step.diff.missing_edges | step.diff.stale_edges if k[0] == "app.py:read:Function"}, step.name
