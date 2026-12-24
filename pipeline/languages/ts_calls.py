@@ -34,9 +34,11 @@ from tree_sitter import Node
 from code_intel.constants import GIVEN, LOADS, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph, Place, in_order, places_of
 from code_intel.models import Edge
+from code_intel.models import Node as GraphNode
 from pipeline.api_client_mapper import place_requests
 from pipeline.languages import ts_builtins as builtin
 from pipeline.languages.ts_dispatch import TAKES_PLACE, link_dispatch
+from pipeline.languages.ts_field_uses import FieldUses, set_anew
 from pipeline.languages.ts_given import Given
 from pipeline.languages.ts_kept import given_to, is_svelte, kept, of_store, opened
 from pipeline.languages.ts_loads import Loads
@@ -1070,6 +1072,11 @@ class TsCallTracer:
         kinds = (NodeKind.METHOD, NodeKind.FUNCTION)
         return {n.name for nodes in self.nodes_by_file.values() for n in nodes if n.kind in kinds}
 
+    @cached_property
+    def fields(self) -> set[str]:
+        """The names that fields have anywhere."""
+        return {n.name for n in self.graph.iter_nodes() if n.kind == NodeKind.FIELD}
+
     def of_that_name(self, method: str, *, static: bool, written: bool = False) -> str:
         """The one that is meant of a getter, a setter and a static member with the same name in a class."""
         for each in self.namesakes.get(method, ()):
@@ -1391,6 +1398,7 @@ class TsCallTracer:
                     source = source or m.tree.root_node.text  # each time a copy of it
                     node = declared_method(member, source, owner)
                     self.graph.add_node(node)
+                    self.graph.remove_nodes({f"{node.id.rsplit(':', 1)[0]}:{NodeKind.FIELD}"})  # one symbol for it: it is no value
                     self.graph.add_edge(Edge(source_id=owner.id, target_id=node.id, type=EdgeType.DEFINES))
                     self.nodes_by_file[path].append(node)
                     info.methods[name] = node.id
@@ -1411,7 +1419,7 @@ class TsCallTracer:
             w = self._walk(m)
             self.given.exported(w)
             w.link_possible()
-            for e in w.edges:
+            for e in (*w.edges, *w.fields.edges(), *set_anew(self, ((n.id, self.class_of(n.id)) for n in w.own_classes()))):
                 self.graph.add_edge(e)
             added += len(w.edges)
         added += self._link_module_values()
@@ -1713,6 +1721,16 @@ def _bound_names(node: Any) -> dict[str, int | None]:
     return {name: lines[name][0] if len(lines[name]) == 1 else None for name in names_bound_by(node)}
 
 
+def _whose_this(this: Any) -> tuple[Any, Any]:
+    """The function that gives ``this`` its meaning, or the file, and the object literal that this function is a method of."""
+    function = _function_around(this)
+    while function.type == "arrow_function":
+        function = _function_around(function)
+    member = function.parent if function.type == "function_expression" else function
+    holder = member.parent if member is not None and member.type in ("pair", "method_definition") else None
+    return function, holder if holder is not None and holder.type == "object" else None
+
+
 def _overloads(m: Module, functions: list[Any]) -> list[tuple[Module, Any]]:
     """A function with overloads is seen through them; its own signature is hidden."""
     return [(m, f) for f in functions if f.type in ("method_signature", "function_signature")] or [(m, f) for f in functions]
@@ -1940,6 +1958,7 @@ class _Walker:
                 spans.append((n.start_line, n.end_line or n.start_line, n.id))
         self.spans = spans
         self.outside = m.component or f"{m.path}:{Path(m.path).name}:File"  # whose code that is which stands in no other symbol
+        self.fields = FieldUses(self)
         self.kinds = {n.id: n.kind for n in tracer.nodes_by_file.get(m.path, ())}
         self._owner_cache: dict[tuple[int, bool], str] = {}
         self.functions_at = {
@@ -2351,22 +2370,32 @@ class _Walker:
 
     def used_member(self, node: Any) -> None:
         """``a.name`` and ``a["name"]`` that are not called: a getter runs when it is read, and a setter when it is written. A method
-        or function that is handed on, ``run(this.save.bind(this))``, is used there."""
+        or function that is handed on, ``run(this.save.bind(this))``, is used there. Any other member is a field that is read or set."""
         taken = _taken(node)
-        holder = _text(taken[0]) if taken is not None else ""
-        by_other_name = holder in self.m.imports and self.m.imports[holder][1] == "*"  # ``export { check as verify }``: ``all.verify``
-        if taken is None or not (by_other_name or taken[1] in self.tr.used_uncalled) or _is_called(node):
+        if taken is None or _is_called(node):
             return
-        found = self._resolved(node) if node.type == "member_expression" else self.member(self.infer(taken[0]), taken[1])
-        self.used_without_a_call(node, *found, _uses(node))
+        holder = _text(taken[0])
+        by_other_name = holder in self.m.imports and self.m.imports[holder][1] == "*"  # ``export { check as verify }``: ``all.verify``
+        if by_other_name or taken[1] in self.tr.used_uncalled:
+            target, tier = self._resolved(node) if node.type == "member_expression" else self.member(self.infer(taken[0]), taken[1])
+            if target is not None:
+                self.used_without_a_call(node, target, tier, _uses(node))
+                return
+        if taken[1] in self.tr.fields:
+            self.fields.member(node, *taken)
 
     def taken_apart(self, pattern: Any) -> None:
         """``const { size } = box`` and ``({ size }: Box) => size`` read ``box.size``."""
         keys = [part.child_by_field_name("key") or part.child_by_field_name("left") or part for part in pattern.named_children]
-        names = {name: key for key in keys if (name := _text(key) if key.type in _TAKEN_NAMES else _fixed_text(key)) in self.tr.used_uncalled}
+        named = {name: key for key in keys if (name := _text(key) if key.type in _TAKEN_NAMES else _fixed_text(key)) is not None}
+        names = {name: key for name, key in named.items() if name in self.tr.used_uncalled or name in self.tr.fields}
         ty = self.of_pattern(pattern) if names else None
         for name, key in names.items() if ty is not None else ():
-            self.used_without_a_call(key, *self.member(ty, name), (False,))
+            target, tier = self.member(ty, name)
+            if target is not None:
+                self.used_without_a_call(key, target, tier, (False,))
+            else:
+                self.fields.taken(key, ty, name)
 
     def of_pattern(self, pattern: Any) -> Any:
         """The type of what a pattern takes apart, also of one inside another: ``{ first: { size } }``, ``[{ size }]``."""
@@ -2505,6 +2534,8 @@ class _Walker:
             self.used_member(node)
         elif t == "object_pattern":
             self.taken_apart(node)
+        elif t == "object":
+            self.fields.literal(node)
         if t == "call_expression":
             self.call(node)
         elif t == "new_expression":
@@ -2691,7 +2722,10 @@ class _Walker:
         if call.type == "new_expression":
             c = self.class_value(_unwrap(call.child_by_field_name("constructor")))
             return _overloads(c.module, c.functions.get("constructor", [])) if c is not None else []
-        fn = _unwrap(self.callee(call))
+        return self.functions_behind(_unwrap(self.callee(call)))
+
+    def functions_behind(self, fn: Any) -> list[tuple[Module, Any]]:
+        """The declarations of the function that an expression stands for: the callee of a call, or the name of a tag."""
         if fn is None:
             return []
         if fn.type == "identifier":
@@ -2826,14 +2860,19 @@ class _Walker:
         on = self.infer(fn.child_by_field_name("object"))
         return args[1] if on is None or on[0] not in ("class", "static", "obj", "ns") else None
 
+    def said_of(self, literal: Any) -> list[Any]:
+        """The types that are written for the place an object literal stands in, None for one that cannot be read."""
+        return [self.tr.ty_from_annotation(m, ann) for m, ann in self.expected(literal)]
+
+    def said_of_this(self, this: Any) -> list[Any]:
+        """The same for ``this`` in a method of such a literal."""
+        literal = _whose_this(this)[1]
+        return self.said_of(literal) if literal is not None else []
+
     def this_ty(self, this: Any) -> Any:
         """The type of ``this``: the object literal whose method it stands in, or the class."""
-        function = _function_around(this)
-        while function.type == "arrow_function":
-            function = _function_around(function)
-        member = function.parent if function.type == "function_expression" else function
-        obj = member.parent if member is not None and member.type in ("pair", "method_definition") else None
-        if obj is None or obj.type != "object":
+        function, obj = _whose_this(this)
+        if obj is None:
             if function.type in ("function_declaration", "function_expression", "generator_function", "generator_function_declaration"):
                 given = self.given_this(function)  # what calls it decides
                 return self.infer(given) if given is not None else None
@@ -3026,6 +3065,8 @@ class _Walker:
                 self.tr.requests.call(self, node, _arguments(node))
             return
         self.tr.stats["unresolved"] += 1
+        if (taken := _taken(fn)) is not None:  # ``this.onSave()`` runs what the field holds
+            self.fields.member(fn, *taken)
         arguments = _arguments(node)
         self.tr.requests.call(self, node, arguments)
         self.tr.loads.call(self, node, arguments)
@@ -3055,6 +3096,7 @@ class _Walker:
         c = self.class_value(made)
         if c is not None and c.node_id is not None:
             self.edge(node, made, c.node_id, self._tier(c.module), "new")
+            self.fields.made(node, c, _arguments(node))
         elif c is None:
             self.tr.requests.new(self, node, _arguments(node))
             self.tr.given.outside(self, node, _arguments(node))
@@ -3071,9 +3113,14 @@ class _Walker:
                 metadata = {"resolution_tier": "receiver_method", **place, "call_kind": "possible", "language": "typescript"}
                 self.edges.append(Edge(source_id=caller, target_id=target, type=EdgeType.CALLS, confidence=0.5, metadata=metadata))
 
+    def own_classes(self) -> list[GraphNode]:
+        return [n for n in self.tr.nodes_by_file.get(self.m.path, ()) if n.kind == NodeKind.CLASS]
+
     def jsx(self, node: Any) -> None:
         name = node.child_by_field_name("name")
         if name is not None and (name.type != "identifier" or _text(name)[:1].isupper()):
+            types = (self.tr.ty_from_annotation(m, _parameter_type(f, 0)) for m, f in self.functions_behind(name) if f is not None)
+            self.fields.properties(node, list(types))
             self.shows(node, name)
 
     def shows(self, node: Any, name: Any) -> None:
