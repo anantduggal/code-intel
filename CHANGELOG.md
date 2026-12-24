@@ -277,6 +277,7 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **A build with the type checker that is stopped leaves no folder behind.** It could leave up to 40 MB in the temp folder each time.
 - **Rust follows calls on a local type or import named `String`.** An explicit path to the standard
   string type still resolves independently.
 - **"Who uses this class?" names every line, also where it is a type or is imported.** Asked who uses `Mail`, code-intel named the function `send` and the
