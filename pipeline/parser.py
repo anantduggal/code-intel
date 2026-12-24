@@ -17,6 +17,7 @@ from tree_sitter import Language, Parser, Tree
 from code_intel.constants import TYPING_ONLY, EdgeType, NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
+from pipeline import py_shown
 from pipeline.languages.of_file import LANGUAGE, is_python
 from pipeline.package_names import ProjectFolders, TestNames
 from pipeline.parse_cache import cached_parse
@@ -95,15 +96,15 @@ def parse_repo(
         for edge in defines_edges:
             graph.add_edge(edge)
 
-        _note_file(node, _extract_import_metadata(tree, Places(read_source(repo_path / file_path))), gaps)
+        _note_file(node, _extract_import_metadata(tree, Places(read_source(repo_path / file_path))), gaps, py_shown.digest(tree))
 
     return graph, symbol_table
 
 
-def _note_file(node: Node, py_imports: list[Any], gaps: tuple[Gap, ...]) -> None:
-    """Store on a File node its imports (read by import_resolver without re-reading the file) and the statements
-    read edited (``parse_gaps``: [first line, last line, how], :mod:`pipeline.py_recover`)."""
-    notes: dict[str, Any] = {}
+def _note_file(node: Node, py_imports: list[Any], gaps: tuple[Gap, ...], shown: list[str]) -> None:
+    """Store on a File node its imports (read by import_resolver without re-reading the file), the statements
+    read edited (``parse_gaps``: [first line, last line, how], :mod:`pipeline.py_recover`) and what it shows to other files."""
+    notes: dict[str, Any] = {"shown": shown}
     if py_imports:
         notes["py_imports"] = py_imports
     if gaps:
