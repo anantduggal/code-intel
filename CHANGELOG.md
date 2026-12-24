@@ -260,6 +260,9 @@
   (`pytest code_intel/tests/test_cli_touches.py`).
 
 ### Fixed
+- **Go: who depends on a method no longer lists the places that hand another type over.** `write(YAML{})`, where `write` takes a `Render`, was listed for
+  `JSON.Render` and every other type that fits, though only a `YAML` can be in there. `impact`, `callers` and `trace` name it now for `YAML.Render`,
+  and for the interface's own method, whose shape the place needs. A value that comes as an interface still leads to each type that fits.
 - **`query` shows the ranks and the processes of its results wherever they are asked for.** With `include=["all"]` the place in the
   list and the rank in each index were missing beside the snippets. With `["process_groups"]` the processes were missing as soon as
   the results lay in a backend and a `frontend/` folder; they are sections within each now, and a line says so when no result
