@@ -106,7 +106,8 @@ def unparenthesized(node: Any | None) -> Any | None:
 
 
 def call_hint(value: Any | None) -> list[str] | None:
-    """``T(...)`` -> constructor T; ``a.b(...)`` -> call_attr a.b (``a`` a plain name); else None."""
+    """``T(...)`` -> constructor T; ``a.b(...)`` -> call_attr a.b (``a`` a plain name); else None. ``object.__new__(T)`` makes a T,
+    as the language says; ``super().__new__(cls)`` -> call_attr, as ``cls.__new__(cls)``."""
     if value is None or value.type != "call":
         return None
     fn = value.child_by_field_name("function")
@@ -116,6 +117,11 @@ def call_hint(value: Any | None) -> list[str] | None:
         return ["constructor", name_text(fn)]
     if fn.type == "attribute":
         obj = fn.child_by_field_name("object")
+        if name_text(fn) in ("object.__new__", "super().__new__"):
+            made = next((name_text(argument) for argument in value.child_by_field_name("arguments").named_children), "")
+            if name_text(fn) == "super().__new__":
+                return ["call_attr", "super().__new__"] if made == "cls" else None
+            return ["constructor", made] if made.isidentifier() else None
         if obj is not None and obj.type == "identifier":
             return ["call_attr", name_text(fn)]
     return None
@@ -303,10 +309,9 @@ def class_attr_types(cls_node: Any, qualified: str) -> dict[str, list[str]]:
 
 
 def _agreed(hints: list[list[str]]) -> list[str] | None:
-    """The one hint an attribute's assignments agree on, annotations (a parameter's type assigned to it) winning over
-    inferred ones; None when they differ. Given the attribute's own annotations, those alone decide."""
-    annotated = [h for h in hints if h[0] == "annotation"]
-    distinct = {tuple(h) for h in (annotated or hints)}
+    """The one hint an attribute's assignments agree on; None when they differ: the tracer then reads what each gives. Given
+    the attribute's own annotations, those alone decide."""
+    distinct = {tuple(h) for h in hints}
     return list(next(iter(distinct))) if len(distinct) == 1 else None
 
 

@@ -22,10 +22,10 @@ from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from code_intel.constants import EdgeType, NodeKind
+from code_intel.constants import ASIDE_EDGES, EdgeType, NodeKind
 from code_intel.freshness.current import graph_is_current, waited_for, without_what_is_left
 from code_intel.freshness.delta import StorageDelta, StorageFingerprint, consume_normalized_delta, storage_fingerprint
-from code_intel.freshness.unreadable import as_noted, keep_texts, without_what_cannot_be_read
+from code_intel.freshness.unreadable import as_noted, as_read_here, keep_texts
 from code_intel.graph import KnowledgeGraph
 from code_intel.profiling import no_op, stage
 from pipeline import checker
@@ -62,6 +62,7 @@ from pipeline.name_cascade import (
     files_mentioning,
     graph_definitions,
 )
+from pipeline.package_names import tests_say_the_same
 from pipeline.parse_cache import release_build_trees
 from pipeline.parser import parse_repo
 from pipeline.process_detector import detect_processes
@@ -364,14 +365,17 @@ def _find_changes(
     if waits is None and (folder := manifest.looked_for.changed_folder()):
         return Fallback(f"{folder} came, went or changed, and types are read there")
     now = noted().at_start = source_states(scan, repo_path, frontend_root, ts_real_paths, manifest.looked_for, manifest.read_files)
-    if for_a_question:
-        now = without_what_cannot_be_read(manifest.read_files, now, {"": repo_path}, left)
     if waits is not None:
         now = without_what_is_left(manifest, now, waits, left)
+    now = as_read_here(now)
+    left |= dict.fromkeys(noted().as_before, "")
     changed, beside = changed_sources(manifest.read_files, now), changed_beside(manifest.read_files, now)
     links, whole_graph = manifest.looked_for.links, manifest.looked_for.whole_graph
     if (decides := decides_links(changed, links) or asked(beside, links)) is not None:
         return Fallback(f"{decides} changed, which decides links in files that did not")
+    moved = next((path for files in (changed, beside) for path in files.added + files.removed), None)
+    if moved is not None and not tests_say_the_same(repo_path, manifest.looked_for):
+        return Fallback(f"{moved} came or went, and the settings for pytest take other files for tests now")
     be, fe, other = by_language(changed)
     if other:
         return Fallback(f"{len(other)} changed file(s) of a language without incremental support (e.g. {other[0]})")
@@ -547,14 +551,14 @@ def _invalidate_routes(graph: KnowledgeGraph, removed: set[str], cascade: set[st
 
 
 def cascade_files(graph: KnowledgeGraph, removed_node_ids: set[str]) -> set[str]:
-    """Files whose imports, calls or value references targeted a removed symbol (one level, per D-03): they must be
+    """Files whose imports, calls, value references or uses of a field targeted a removed symbol (one level, per D-03): they must be
     re-resolved."""
     removed_symbol_ids = {nid for nid in removed_node_ids if not nid.endswith(":File")}
     if not removed_symbol_ids:
         return set()
     files: set[str] = set()
     for edge in graph.iter_edges():
-        if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES) and edge.target_id in removed_symbol_ids:
+        if edge.type in (EdgeType.IMPORTS, EdgeType.CALLS, EdgeType.REFERENCES, *ASIDE_EDGES) and edge.target_id in removed_symbol_ids:
             source = graph.get_node(edge.source_id)
             if source:
                 files.add(source.file_path)
@@ -934,7 +938,7 @@ def _write_search_and_manifest(
         manifest.read_files = without_what_is_left(work.manifest, manifest.read_files, changes.waits, {})
     manifest.read_files = as_noted(manifest.read_files, {"": repo_path})
     manifest.as_before = sorted(noted().as_before)
-    keep_texts(output_dir, manifest.read_files, {"": repo_path}, changes.be_paths)
+    keep_texts(output_dir, manifest.read_files, {"": repo_path}, changes.paths)
     manifest.ts_at_real_paths = ts_real_paths
     manifest.excluded = work.manifest.excluded
     manifest.save(output_dir)

@@ -33,12 +33,15 @@ from code_intel.graph import KnowledgeGraph
 from code_intel.models import Edge, Node
 from pipeline import repo_files
 from pipeline.agent_guides import folder_purposes
+from pipeline.handed_over import handed_over
+from pipeline.languages.ts_given import given_paths
 from pipeline.languages.ts_loads import loaded_exports
 from pipeline.launchers import launched_modules
 from pipeline.overrides import override_roots
 from pipeline.package_names import pyproject, read_small, table
 from pipeline.references import MAX_LINES_PER_NAME
 from pipeline.source import read_source_text
+from pipeline.test_paths import is_test_path
 from pipeline.ts_file_walker import _TS_EXTENSIONS
 from pipeline.unseen_uses import unseen_uses
 from pipeline.unused_imports import NOQA, mark_dead_imports, unread_imports_of
@@ -116,22 +119,6 @@ def _classify_exported(node: Node, graph: KnowledgeGraph) -> str | None:
     if node.file_path.endswith("__init__.py"):
         return "alive_exported: __init__.py re-export"
     return None
-
-
-# Test files by layout, in every language: Python (tests/, test_*.py, *_test.py), Go (*_test.go), JS / TS (*.test.ts,
-# *.spec.tsx, __tests__/, test/). Why: the rule knew only Python's layout, so a TS function called only by its
-# spec file looked alive instead of "only reachable through test files".
-_TEST_PATH_RE = re.compile(
-    r"(^|/)(tests?|__tests__|spec|specs)/"
-    r"|(^|/)test_[^/]*\.py$"
-    r"|_test\.(py|go)$"
-    r"|\.(test|spec)\.[cm]?[jt]sx?$"
-)
-
-
-def is_test_path(file_path: str) -> bool:
-    """True when *file_path* is test code by its location or name (see ``_TEST_PATH_RE``)."""
-    return bool(_TEST_PATH_RE.search(file_path))
 
 
 def _in_test_code(node: Node) -> bool:
@@ -1966,6 +1953,8 @@ def detect_dead_code(
             callers_of[target].add(node.id)
             caller_confidence[(node.id, target)] = 1.0  # also where a possible call names the same two
     loaded, perhaps_loaded = loaded_exports(graph)
+    given, perhaps_given = handed_over(graph, given_paths(graph))
+    perhaps_loaded = perhaps_given | perhaps_loaded
     for loader, targets in loaded.items():
         for target in targets:
             callers_of[target].add(loader)
@@ -2075,6 +2064,10 @@ def detect_dead_code(
     }
 
     logger.info("Alive classifications: %d", len(alive_reasons))
+
+    for nid, reason in given.items():  # a package has them, and calls what it wants
+        if nid in symbol_by_id:
+            alive_reasons.setdefault(nid, f"alive_reference: {reason}")
 
     # 3b. Forward BFS from entry points (FWD-01 through FWD-05)
     forward_alive = _forward_bfs(graph, symbol_ids, alive_reasons)

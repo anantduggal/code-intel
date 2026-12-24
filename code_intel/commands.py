@@ -68,7 +68,7 @@ _ROWS = (
     _Row(
         "explore",
         "code_intel.explorer.command:explore",
-        "Open the 3D graph explorer: serve the graph on localhost and open /explorer/ in a browser.",
+        "Open the graph explorer: serve the graph on localhost and open /explorer/ in a browser.",
     ),
     _Row(
         "impact",

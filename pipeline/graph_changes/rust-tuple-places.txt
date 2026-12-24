@@ -1,0 +1,1 @@
+A name in a Rust tuple pattern has the type of its place, also behind `_` and `..`, so calls on it lead to the right method.

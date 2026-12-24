@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from code_intel.constants import ASIDE_KINDS
+from code_intel.db import among
 from code_intel.mcp.serving import ServingGraph
 from search.symbols import SymbolIndex, normalize_name_query, pin_priority
 
@@ -82,13 +84,14 @@ def resolve_symbol(arg: str, adapter: Any, symbols: SymbolIndex | None) -> Resol
 
 
 def _named(q: str, adapter: Any, symbols: SymbolIndex | None) -> list[str]:
-    """The ids of the non-File definitions named ``q``: best first from the symbol index when there is one, else sorted
-    by id from the serving graph or the database."""
+    """The ids of the definitions named ``q``, no File and none of `ASIDE_KINDS`: best first from the symbol index when there is one, else
+    sorted by id from the serving graph or the database."""
     if symbols is not None:
         return [i for i in symbols.exact(q) if symbols.entries[i].kind != "File"]
     if isinstance(adapter, ServingGraph):
         return adapter.named(q)
-    rows = adapter.query("SELECT id FROM CodeNode WHERE name = :q AND kind <> 'File' ORDER BY id", {"q": q})
+    left_out = ["File", *(kind.value for kind in ASIDE_KINDS)]
+    rows = adapter.query(f"SELECT id FROM CodeNode WHERE name = :q AND kind NOT {among('left_out')} ORDER BY id", {"q": q, "left_out": left_out})
     return [r[0] for r in rows]
 
 
