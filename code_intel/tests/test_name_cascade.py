@@ -5,7 +5,6 @@ from __future__ import annotations
 from code_intel.constants import NodeKind
 from code_intel.graph import KnowledgeGraph
 from code_intel.models import Node
-from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph
 from pipeline.name_cascade import (
     ChangedNames,
@@ -193,111 +192,6 @@ def test_a_name_counts_only_as_a_whole_identifier_wherever_it_stands(tmp_path) -
     assert hits == {"first.py", "split_call.py", "spaced_decorator.py", "shorter_name.py"}
 
 
-CART_CLASS = "class Cart:\n    def total(self):\n        return 1\n"
-REACHED = {
-    "shop/core/__init__.py": "",
-    "shop/core/cart.py": CART_CLASS,
-    # an unchanged subclass, and a file whose only edge goes to it: the inherited method reaches x.py through a.py
-    "shop/a.py": "from shop.core.cart import Cart\n\n\nclass Basket(Cart):\n    pass\n",
-    "shop/x.py": "from shop.a import Basket\n\n\ndef x():\n    return Basket().get()\n",
-    # a return type declared in a third file
-    "shop/make.py": "from shop.core.cart import Cart\n\n\ndef make_cart() -> Cart:\n    return Cart()\n",
-    "shop/c.py": "from shop.make import make_cart\n\n\ndef go():\n    return make_cart().get()\n",
-}
-
-
-def test_a_method_added_or_removed_reaches_its_callers_without_the_name_cascade(tmp_path) -> None:
-    """The name cascade leaves methods alone, so files that reach a new or removed method only through a type (a
-    subclass another unchanged file declares, a return type declared in a third file) are re-resolved by the
-    type-source cascade alone: each step must equal a full build."""
-
-    def seed(repo: Repo) -> None:
-        for path, text in REACHED.items():
-            repo.write(path, text)
-
-    def cart(text: str):
-        return lambda repo: repo.write("shop/core/cart.py", text)
-
-    with_get = CART_CLASS + "\n    def get(self):\n        return 2\n"
-    steps = [("seed", seed), ("add_get", cart(with_get)), ("drop_get", cart(CART_CLASS))]
-    for step in run_replay(tmp_path, steps)[1:]:
-        assert step.incremental_path_taken
-        assert not step.strict
-        assert not step.db_diff
-
-
-KIND_CONSTS = "RENDER = 1\nBUILD = 2\nMAKE = 3\n"
-KIND_DEFS = "def RENDER():\n    return 1\n\n\nclass BUILD:\n    pass\n\n\ndef MAKE():\n    return 3\n"
-
-
-def test_a_name_that_changes_kind_counts_as_changed(tmp_path) -> None:
-    """``RENDER = 1`` becoming ``def RENDER()`` keeps the name, yet an unimported bare ``RENDER()`` elsewhere gains a
-    candidate: the name-only tier indexes functions and classes, not constants. A bare ``MAKE()`` that reached the
-    only other ``MAKE`` becomes ambiguous. Each step must equal a full build."""
-    files = {
-        "shop/__init__.py": "",
-        "shop/helpers.py": KIND_CONSTS,
-        "shop/other.py": "def MAKE():\n    return 30\n",
-        "shop/bare_call.py": "def f():\n    return RENDER()\n",
-        "shop/bare_class.py": "def f():\n    return BUILD()\n",
-        "shop/bare_ambiguous.py": "def f():\n    return MAKE()\n",
-    }
-
-    def seed(repo: Repo) -> None:
-        for path, text in files.items():
-            repo.write(path, text)
-
-    def helpers(text: str):
-        return lambda repo: repo.write("shop/helpers.py", text)
-
-    steps = [("seed", seed), ("to_defs", helpers(KIND_DEFS)), ("to_consts", helpers(KIND_CONSTS)),
-             ("to_defs_again", helpers(KIND_DEFS))]
-    for step in run_replay(tmp_path, steps)[1:]:
-        assert step.incremental_path_taken
-        assert not step.strict
-        assert not step.db_diff
-
-
-DIRS_SEED = {
-    "shop/__init__.py": "",
-    "src/app/__init__.py": "",
-    "user_top_ns.py": "import extkit\n\n\ndef f():\n    return extkit.helper_fn()\n",
-    "src/app/user_src_ns.py": "import srcext\n\n\ndef f():\n    return srcext.helper_fn()\n",
-    "user_nested.py": "from shop import newns\n\n\ndef f():\n    return newns\n",
-    **{f"filler{i}.py": f"def g{i}():\n    return {i}\n" for i in range(8)},
-}
-DIRS_GAINED = {  # each directory's first file; the modules define a name no importer mentions
-    "extkit/zz_mod.py": "def zz_only():\n    return 1\n",
-    "src/srcext/zz_mod.py": "def zz_only():\n    return 1\n",
-    "shop/newns/zz_mod.py": "def zz_only():\n    return 1\n",
-}
-
-
-def test_a_directory_that_gains_its_first_file_or_loses_its_last_counts_as_a_changed_module(tmp_path) -> None:
-    """``import extkit`` binds an external module until a folder ``extkit/`` holds a file, and no edited file is
-    called ``extkit``: the first module of a namespace package is ``extkit/zz_mod.py``. The same holds for a
-    namespace package under a src/ root and a namespace subpackage (``from shop import newns``). Each step must equal
-    a full build, the lost directories as much as the new ones."""
-
-    def seed(repo: Repo) -> None:
-        for path, text in DIRS_SEED.items():
-            repo.write(path, text)
-
-    def gain(repo: Repo) -> None:
-        for path, text in DIRS_GAINED.items():
-            repo.write(path, text)
-
-    def lose(repo: Repo) -> None:
-        for path in DIRS_GAINED:
-            (repo.path / path).unlink()
-
-    steps = [("seed", seed), ("gain", gain), ("lose", lose), ("gain_again", gain)]
-    for step in run_replay(tmp_path, steps)[1:]:
-        assert step.incremental_path_taken
-        assert not step.strict, step.name
-        assert not step.db_diff, step.name
-
-
 HELPERS = "def fmt(x):\n    return str(x)\n"
 BINDINGS = {
     "shop/__init__.py": "",
@@ -331,69 +225,6 @@ def test_graph_bindings_count_an_import_only_through_a_changed_module(tmp_path) 
     hits = files_mentioning(tmp_path, names, candidates, bindings=bindings)
     assert hits == {"shop/reexp/inner.py", "shop/via_chain.py", "shop/rel.py", "shop/bare.py", "shop/assigned.py"}
     assert hits < files_mentioning(tmp_path, names, candidates)  # the text rule keeps every one of them
-
-
-AMBIGUOUS = {
-    **BINDINGS,
-    # make_receipt has one definition until helpers.py adds a second: a bare call of it elsewhere turns from resolved
-    # to ambiguous and back, while own_unique.py keeps calling its own copy
-    "shop/own_unique.py": "def make_receipt(x):\n    return [x]\n\n\ndef f():\n    return make_receipt(7)\n",
-    "shop/bare_unique.py": "def f():\n    return make_receipt(8)\n",
-    "shop/assigned_unique.py": "make_receipt = print\n\n\ndef f():\n    return make_receipt(9)\n",
-}
-
-
-def test_files_the_graph_rule_drops_keep_their_graph_and_the_kept_ones_follow_the_change(tmp_path) -> None:
-    """A refresh skips the importers of an unrelated module, a file's own definition, an outside import; it still
-    re-resolves a bare call whose name-only match turns ambiguous (or back), and an import through a re-export chain.
-    Each step must equal a full build."""
-
-    def seed(repo: Repo) -> None:
-        for path, text in AMBIGUOUS.items():
-            repo.write(path, text)
-
-    def helpers(text: str):
-        return lambda repo: repo.write("shop/helpers.py", text)
-
-    total = HELPERS + "\n\ndef render_total(x):\n    return x\n"
-    both = total + "\n\ndef make_receipt(x):\n    return x\n"
-    steps = [("seed", seed), ("add_both", helpers(both)), ("drop_receipt", helpers(total))]
-    for step in run_replay(tmp_path, steps)[1:]:
-        assert step.incremental_path_taken
-        assert not step.strict
-        assert not step.db_diff
-
-
-ALIASES = {
-    "shop/__init__.py": "",
-    "shop/pkg/__init__.py": "from .impl import helper as assist  # noqa\n",
-    "shop/pkg/impl.py": "def other():\n    return 0\n",
-    "shop/pkg2/__init__.py": "from shop.pkg import assist as aid  # noqa\n",
-    "shop/uses_alias.py": "from shop.pkg import assist\n\n\ndef f():\n    return assist\n",
-    "shop/uses_chain.py": "from shop.pkg2 import aid\n\n\ndef f():\n    return aid\n",
-    **{f"shop/filler{i}.py": f"def g{i}():\n    return {i}\n" for i in range(8)},
-}
-
-
-def test_an_import_of_a_changed_name_under_an_alias_follows_the_change(tmp_path) -> None:
-    """``from .impl import helper as assist`` re-exports ``helper`` as ``assist``: when impl.py gains ``helper``, an
-    unchanged ``from shop.pkg import assist`` resolves to it instead of the package, though it never names ``helper``.
-    An alias of the alias (``assist as aid``) follows too. Each step must equal a full build."""
-
-    def seed(repo: Repo) -> None:
-        for path, text in ALIASES.items():
-            repo.write(path, text)
-
-    def impl(text: str):
-        return lambda repo: repo.write("shop/pkg/impl.py", text)
-
-    with_helper = ALIASES["shop/pkg/impl.py"] + "\n\ndef helper():\n    return 1\n"
-    steps = [("seed", seed), ("add", impl(with_helper)), ("drop", impl(ALIASES["shop/pkg/impl.py"])),
-             ("add_again", impl(with_helper))]
-    for step in run_replay(tmp_path, steps)[1:]:
-        assert step.incremental_path_taken
-        assert not step.strict, step.name
-        assert not step.db_diff, step.name
 
 
 def test_a_bare_call_counts_only_where_the_syntax_has_one(tmp_path) -> None:

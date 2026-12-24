@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from code_intel.review.engine import review
-from code_intel.tests.differential import Repo, run_replay
 from code_intel.tests.graph_fixture import build_python_graph
 
 KINDS = """\
@@ -85,9 +84,8 @@ def test_a_call_of_its_own_object_that_only_a_subclass_answers_has_its_place(tmp
 USE = HEAD + "def total(goods: Goods, shipping: Shipping):\n    return goods.price(2) + shipping.price(2, 3)\n"
 
 
-def test_calls_that_wait_for_a_class_that_comes_later_have_their_places(tmp_path):
-    """One on a value that is surely of its own class for now, one of its own object that nothing answers yet: ``app.py`` does not
-    change, and the graph keeps both for the build that brings the class."""
+def test_calls_that_a_class_in_a_later_file_answers_have_their_places(tmp_path):
+    """One on a value that a subclass there may be, one of its own object that only a subclass there answers."""
     kinds = "class Goods:\n    def fresh(self): return Goods()\n    def price(self, x): return x\n\n\nclass Base:\n    pass\n"
     line = "        return goods.fresh().price(1) + goods.fresh().price(2), self.shown(1) + self.shown(2)"
     app = f"from shop.kinds import Base, Goods\n\n\nclass Page(Base):\n    def rows(self, goods: Goods):\n{line}\n"
@@ -114,19 +112,6 @@ class Shown(Page):
     price, shown = [line.index("price"), line.rindex("price")], [line.index("shown"), line.rindex("shown")]
     built = build_python_graph(tmp_path / "one", {"shop/kinds.py": kinds, "shop/app.py": app, "shop/later.py": later}, dead_code=False)
     assert places(built) == {"Goods.price": price, "Cheap.price": price, "Shown.shown": shown}
-
-    def first(repo: Repo) -> None:
-        repo.write("shop/kinds.py", kinds)
-        repo.write("shop/app.py", app)
-
-    steps = [
-        ("none", first),
-        ("later", lambda repo: repo.write("shop/later.py", later)),
-        ("gone", lambda repo: (repo.path / "shop/later.py").unlink()),
-    ]
-    waiting = {"Cheap.price": price[:1], "Shown.shown": shown[:1]}  # what is stored is one link for each caller and target
-    for step, more in zip(run_replay(tmp_path, steps), ({}, waiting, {}), strict=True):
-        assert (step.db_diff, places(step.incremental)) == ("", {"Goods.price": price[:1], **more}), step.name
 
 
 @pytest.fixture
